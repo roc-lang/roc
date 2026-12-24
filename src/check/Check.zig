@@ -1045,6 +1045,11 @@ implicit_parse_mode: ImplicitParseMode = .validate,
 /// Implicit parser relations a queueing drain resolved whose derived-parser
 /// validation the owning walk has not run yet, stacked by drain.
 implicit_parse_requests: std.ArrayListUnmanaged(ImplicitParseRequest) = .empty,
+/// Binders checking retires every use of: a lookup of one becomes a
+/// runtime error, so a closure's capture of one reads nothing
+/// (`removeRetiredClosureCaptures`). Judged once, after the last erroneous-use
+/// sweep, because each sweep can still retire the uses of more binders.
+retired_use_binders: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
 /// Tracks bindings whose defining expression is known erroneous and whose
 /// subsequent local lookups must therefore become explicit runtime errors.
 erroneous_value_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
@@ -1162,6 +1167,15 @@ hoist_selected_exprs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, u32) = .{},
 /// Unit-valued roots that validate one refutable destructure, keyed by the
 /// source destructure pattern.
 hoist_selected_pattern_validations: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, u32) = .{},
+/// The bindings whose schemes enclose each recorded refutable destructure
+/// validation candidate, keyed by the destructure pattern: the definitions of
+/// the top-level group being checked and the local function bindings around
+/// the destructure. Only a binding generalizes, so these are the schemes that
+/// can quantify a type variable of the destructure's right-hand side. Each
+/// value is a range of `hoist_validation_enclosing_patterns`.
+hoist_validation_enclosing: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, HoistValidationEnclosing) = .{},
+/// The binding patterns `hoist_validation_enclosing` ranges over.
+hoist_validation_enclosing_patterns: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty,
 /// Expressions whose original subtrees were replaced with explicit runtime
 /// errors after hoist selection had already seen them. Selected roots and
 /// dependencies inside these subtrees must be pruned before publication.
@@ -1383,6 +1397,7 @@ dispatch_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
 scratch_freeze_map: collections.DenseMapUnmanaged(Var, Var) = .empty,
 scratch_freeze_order: std.ArrayListUnmanaged(Var) = .empty,
 scratch_freeze_vars: std.ArrayListUnmanaged(Var) = .empty,
+scratch_freeze_walk: std.ArrayListUnmanaged(FreezeStep) = .empty,
 /// Bindings one of whose eligible edges has settled to a ground instance.
 /// Only their edges encode a replay shape.
 dispatch_replay_bindings: std.AutoHashMapUnmanaged(DispatchReplayBinding, void) = .empty,
@@ -1452,6 +1467,8 @@ use_replay_sources: std.ArrayListUnmanaged(UseReplaySource) = .empty,
 use_replay_source_heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 use_replay_shapes: std.ArrayListUnmanaged(u8) = .empty,
 use_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
+/// How many uses took a replay source's settled instance.
+replayed_use_count: u32 = 0,
 /// Queue positions a use's settling processed ahead of the drain's cursor.
 use_settled_entries: std.AutoHashMapUnmanaged(usize, void) = .empty,
 /// The use whose relations are settling, if any.
@@ -2200,6 +2217,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .active_codec_owner_region = .lexical,
     .implicit_parse_mode = .lexical,
     .implicit_parse_requests = .frame_partitioned,
+    .retired_use_binders = .settled,
     .erroneous_value_patterns = .settled,
     .erroneous_patterns_swept = .settled,
     .binder_source_exprs = .keyed,
@@ -2226,6 +2244,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .hoist_selected_bindings = .keyed,
     .hoist_selected_exprs = .keyed,
     .hoist_selected_pattern_validations = .keyed,
+    .hoist_validation_enclosing = .keyed,
+    .hoist_validation_enclosing_patterns = .keyed,
     .hoist_invalidated_exprs = .keyed,
     .hoist_retired_binders = .keyed,
     .hoist_retired_binder_walk = .scratch,
@@ -2283,6 +2303,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_freeze_map = .scratch,
     .scratch_freeze_order = .scratch,
     .scratch_freeze_vars = .scratch,
+    .scratch_freeze_walk = .scratch,
     .dispatch_replay_bindings = .keyed,
     .pending_replay_shape_edge = .lexical,
     .pending_replay_shape = .lexical,
@@ -2322,6 +2343,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_replay_source_heads = .keyed,
     .use_replay_shapes = .keyed,
     .use_replay_trees = .keyed,
+    .replayed_use_count = .keyed,
     .use_settled_entries = .scratch,
     .settling_use = .lexical,
     .scratch_use_owned = .scratch,
@@ -3922,6 +3944,12 @@ const HoistFrame = struct {
 comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(HoistFrame) == 40);
 }
+
+/// A range of `hoist_validation_enclosing_patterns`.
+const HoistValidationEnclosing = struct {
+    start: u32,
+    len: u32,
+};
 
 const CompletedHoistResult = struct {
     promotion_dependency: ?HoistPromotionDependencyId,
@@ -7774,6 +7802,19 @@ fn recordHoistPatternValidationCandidate(
     if (builtin.mode == .debug) std.debug.assert(completed.hoist_position == hoist_position);
     if (!completed.hoist_position.allowsSelection() or !completed.top_level_equivalent) return;
 
+    const enclosing_start: u32 = @intCast(self.hoist_validation_enclosing_patterns.items.len);
+    try self.hoist_validation_enclosing_patterns.appendSlice(self.gpa, self.local_procedure_candidate_stack.items);
+    if (self.group_stack.getLastOrNull()) |frame| {
+        const order = self.check_order orelse hoistSelectionInvariant("a top-level group is being checked without a check order");
+        for (order.sccs[frame.group_index].defs) |def_idx| {
+            try self.hoist_validation_enclosing_patterns.append(self.gpa, self.cir.store.getDef(def_idx).pattern);
+        }
+    }
+    try self.hoist_validation_enclosing.put(self.gpa, pattern, .{
+        .start = enclosing_start,
+        .len = @as(u32, @intCast(self.hoist_validation_enclosing_patterns.items.len)) - enclosing_start,
+    });
+
     try self.hoist_deferred_roots.append(self.gpa, .{ .pattern_validation = .{
         .validation = .{
             .base_expr = expr,
@@ -8605,6 +8646,8 @@ const HoistSelectionTestState = struct {
         checker.hoist_selected_bindings = .{};
         checker.hoist_selected_exprs = .{};
         checker.hoist_selected_pattern_validations = .{};
+        checker.hoist_validation_enclosing = .{};
+        checker.hoist_validation_enclosing_patterns = .empty;
         checker.hoist_invalidated_exprs = .{};
         checker.hoist_retired_binders = .{};
         checker.rejected_instantiation_exprs = .{};
@@ -8642,6 +8685,8 @@ const HoistSelectionTestState = struct {
         self.checker.hoist_selected_bindings.deinit(self.allocator);
         self.checker.hoist_selected_exprs.deinit(self.allocator);
         self.checker.hoist_selected_pattern_validations.deinit(self.allocator);
+        self.checker.hoist_validation_enclosing.deinit(self.allocator);
+        self.checker.hoist_validation_enclosing_patterns.deinit(self.allocator);
         self.checker.hoist_invalidated_exprs.deinit(self.allocator);
         self.checker.hoist_retired_binders.deinit(self.allocator);
         self.checker.rejected_instantiation_exprs.deinit(self.allocator);
@@ -10453,6 +10498,31 @@ test "a class a default reached renders its pre-default type inside a frozen cla
     try std.testing.expect(restored.content == .structure and restored.content.structure == .empty_record);
 }
 
+test "a type graph with a cycle is not frozen" {
+    // Replay freezes only a ground instance it can share as the type the
+    // source settled to. A cycle the freeze walk reaches is an infinite type,
+    // which the settled infinite-type check later poisons, so it is refused.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("FrozenCycle", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const element = try store.fresh();
+    const cyclic = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ element, element }),
+    } } });
+    try store.union_(element, cyclic, store.resolveVar(cyclic).desc);
+    try std.testing.expectEqual(@as(?Var, null), try checker.freezeTypeGraph(cyclic));
+
+    // A class shared by two positions is not a cycle.
+    const leaf = try store.freshFromContent(.{ .structure = .empty_record });
+    const shared = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ leaf, leaf }),
+    } } });
+    _ = (try checker.freezeTypeGraph(shared)).?;
+    defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
+}
+
 test "a frozen copy carries exactly the flags an instantiated copy carries" {
     // Replay shares a frozen copy of a settled instance among later uses in
     // place of a fresh instance. The copy keeps the flags that describe the
@@ -10483,6 +10553,28 @@ test "a frozen copy carries exactly the flags an instantiated copy carries" {
     try std.testing.expectEqual(expected, store.resolveVar(copy).desc.flags);
     try std.testing.expect(!store.varDefaultDecided(copy));
     try std.testing.expectEqual(original_flags, store.resolveVar(original).desc.flags);
+}
+
+test "a frozen copy is an unlisted-tags tail exactly when its original is" {
+    // The mark lives beside the descriptor rather than in its flags, and it
+    // decides whether a match on the frozen type is exhaustive.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("FrozenTail", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const marked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    try store.markUnlistedTagsTail(marked);
+    const unmarked = try store.freshFromContent(.{ .structure = .empty_tag_union });
+    const pair = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ marked, unmarked }),
+    } } });
+
+    const copy = (try checker.freezeTypeGraph(pair)).?;
+    defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
+    const elems = store.sliceVars(store.resolveVar(copy).desc.content.structure.tuple.elems);
+    try std.testing.expect(store.isUnlistedTagsTail(elems[0]));
+    try std.testing.expect(!store.isUnlistedTagsTail(elems[1]));
 }
 
 test "an expected type a default chose reuses its pristine backup" {
@@ -13763,7 +13855,30 @@ fn bindBindingSchemeVar(self: *Self, scheme_var: Var, alias_var: Var) Allocator.
 /// Whether the post-generalization graph reachable from `root_var` contains a
 /// quantified variable.
 fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
-    if (self.types.resolveVar(root_var).desc.rank == .generalized) return true;
+    const AnyGeneralized = struct {
+        fn stop(_: @This(), _: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
+            return desc.rank == .generalized;
+        }
+    };
+    return try self.findInTypeGraph(root_var, AnyGeneralized{});
+}
+
+/// Whether a type variable class is quantified and carries a static dispatch
+/// constraint, so each instance of its scheme supplies evidence for it.
+fn isConstrainedGeneralizedVar(desc: types_mod.Descriptor) bool {
+    if (desc.rank != .generalized) return false;
+    return switch (desc.content) {
+        .flex => |flex| flex.constraints.len() > 0,
+        .rigid => |rigid| rigid.constraints.len() > 0,
+        .alias, .structure, .err, .field_presence => false,
+    };
+}
+
+/// Walk the post-generalization graph reachable from `root_var`, visiting
+/// each class once, until `visitor.stop` accepts one; whether one was
+/// accepted. Aliases are walked through their arguments and backing, and a
+/// nominal type through its arguments.
+fn findInTypeGraph(self: *Self, root_var: Var, visitor: anytype) Allocator.Error!bool {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     self.binding_scheme_classification_stack.clearRetainingCapacity();
@@ -13772,8 +13887,8 @@ fn typeHasGeneralizedVar(self: *Self, root_var: Var) Allocator.Error!bool {
     try self.binding_scheme_classification_stack.append(self.gpa, root_var);
     while (self.binding_scheme_classification_stack.pop()) |pending_var| {
         const resolved = self.types.resolveVar(pending_var);
-        if (resolved.desc.rank == .generalized) return true;
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        if (try visitor.stop(resolved.var_, resolved.desc)) return true;
 
         switch (resolved.desc.content) {
             .err, .field_presence => {},
@@ -18228,7 +18343,26 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
+    try self.removeRetiredClosureCaptures();
 }
+
+/// A closure's capture of a binder checking retires every use of is a use of
+/// it too: the closure's body no longer reads the binder, so constructing the
+/// closure must not read it either. Runs once, after the last erroneous-use
+/// sweep, so the published captures name only binders a procedure can read.
+fn removeRetiredClosureCaptures(self: *Self) Allocator.Error!void {
+    if (self.retired_use_binders.count() == 0) return;
+    try self.cir.store.removeRetiredClosureCaptures(RetiredUseBinders{ .binders = &self.retired_use_binders });
+}
+
+/// The capture filter `removeRetiredClosureCaptures` hands the node store.
+const RetiredUseBinders = struct {
+    binders: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+
+    pub fn retiresCapture(self: RetiredUseBinders, pattern: CIR.Pattern.Idx) bool {
+        return self.binders.contains(pattern);
+    }
+};
 
 /// Resolves the foreign functions a module's lookups name to their owners'
 /// invoking records.
@@ -18659,9 +18793,14 @@ fn hoistedRootIsIntrinsicallyKept(
     root: *hoist_roots.SelectedHoistedRoot,
     concreteness: *HoistedTypeConcreteness,
 ) Allocator.Error!bool {
-    if (root.body == .pattern_validation or root.body == .valueless_binding) {
+    if (root.body == .valueless_binding) {
         root.value_kind = .discarded;
         return true;
+    }
+
+    if (root.body == .pattern_validation) {
+        root.value_kind = .discarded;
+        return !try self.validationNeedsEnclosingEvidence(root.body.pattern_validation);
     }
 
     const type_var = if (root.pattern.get()) |pattern|
@@ -18707,6 +18846,44 @@ fn hoistedRootIsIntrinsicallyKept(
     if (!try self.hoistedRootTypeIsConcrete(concreteness, .data_constant, type_var)) return false;
     root.value_kind = .proven_data_constant;
     return true;
+}
+
+/// Whether a refutable destructure validation's right-hand side needs
+/// evidence that an enclosing function supplies: its type reaches a
+/// quantified variable with a static dispatch constraint that an enclosing
+/// binding's scheme quantifies (its type reaches the variable too). Each
+/// instance of that function supplies its own evidence and can give the
+/// right-hand side a different value, so no single evaluation, which has no
+/// evidence of its own, validates the destructure (design.md "Compile-Time
+/// Constants and Hoisted Roots"). A constrained variable no enclosing scheme
+/// reaches is fixed by no instance and needs no evidence from one.
+fn validationNeedsEnclosingEvidence(self: *Self, validation: hoist_roots.PatternValidation) Allocator.Error!bool {
+    var constrained: std.ArrayListUnmanaged(Var) = .empty;
+    defer constrained.deinit(self.gpa);
+    const Collect = struct {
+        gpa: Allocator,
+        out: *std.ArrayListUnmanaged(Var),
+        fn stop(collect: @This(), class: Var, desc: types_mod.Descriptor) Allocator.Error!bool {
+            if (isConstrainedGeneralizedVar(desc)) try collect.out.append(collect.gpa, class);
+            return false;
+        }
+    };
+    _ = try self.findInTypeGraph(ModuleEnv.varFrom(validation.base_expr), Collect{ .gpa = self.gpa, .out = &constrained });
+    if (constrained.items.len == 0) return false;
+
+    const Reaches = struct {
+        targets: []const Var,
+        fn stop(reaches: @This(), class: Var, _: types_mod.Descriptor) Allocator.Error!bool {
+            for (reaches.targets) |target| if (target == class) return true;
+            return false;
+        }
+    };
+    const enclosing = self.hoist_validation_enclosing.get(validation.scrutinee_pattern) orelse
+        hoistSelectionInvariant("a refutable destructure validation root has no recorded enclosing bindings");
+    for (self.hoist_validation_enclosing_patterns.items[enclosing.start..][0..enclosing.len]) |binding| {
+        if (try self.findInTypeGraph(ModuleEnv.varFrom(binding), Reaches{ .targets = constrained.items })) return true;
+    }
+    return false;
 }
 
 fn debugVerifyKeptHoistedRootDependencies(self: *Self, concreteness: *HoistedTypeConcreteness) Allocator.Error!void {
@@ -33384,6 +33561,20 @@ const Expected = struct {
         };
     }
 
+    /// The expectation of an expression whose annotation is erroneous, which
+    /// declares no type: everything but the annotation.
+    fn withoutAnnotation(self: Expected) Expected {
+        return .{
+            .annotation = null,
+            .expected_type = self.expected_type,
+            .contextual_type = self.contextual_type,
+            .branch_result = self.branch_result,
+            .branch_target = self.branch_target,
+            .comptime_condition_warnings = self.comptime_condition_warnings,
+            .hoist_position = self.hoist_position,
+        };
+    }
+
     fn withMaterializedAnnotation(self: Expected, expected_type: ExpectedType) Expected {
         return .{
             .annotation = null,
@@ -35381,14 +35572,6 @@ const ExprCheckFrame = struct {
                 .annotation = self.annotation,
                 .binding_pattern = self.binding_pattern,
             });
-            // An erroneous annotation declares no type, so the definition's
-            // right-hand side becomes the runtime error even when the
-            // relation never met the annotation's error (design.md "Every
-            // Rejection Is Explicit Recovery").
-            const annotation_erroneous = if (self.annotation) |annotation_idx|
-                checker.cir.store.getAnnotation(annotation_idx).erroneous
-            else
-                false;
             // An annotation-only or hosted declaration has no body, whatever
             // its annotation says, so it has no executable value to retire:
             // every reference to one with an erroneous annotation is already
@@ -35396,9 +35579,14 @@ const ExprCheckFrame = struct {
             // declaration the platform's hosted section maps.
             const expr_kind = checker.cir.store.exprKind(self.expr_idx);
             const names_value = expr_kind != .e_anno_only and expr_kind != .e_hosted_lambda;
-            if (names_value and (!annotation_result.isEstablished() or annotation_erroneous)) {
-                // Suppression by an erroneous annotation does not establish
-                // the relation either; its executable value must be retired.
+            // An erroneous annotation of a value is never related to it
+            // (`beginExprCheckFrame`).
+            std.debug.assert(!names_value or self.annotation == null or
+                !checker.cir.store.getAnnotation(self.annotation.?).erroneous);
+            if (names_value and !annotation_result.isEstablished()) {
+                // Suppression by an error in the expected type does not
+                // establish the relation either; the executable value must be
+                // retired.
                 // The diagnostic belongs to checking, but later stages need an
                 // explicit executable value. End-of-check poisoning replaces this
                 // expression with a runtime error while the binding retains the
@@ -35417,12 +35605,10 @@ const ExprCheckFrame = struct {
                 // child. The kept wrapper's checked type is the annotation's, so
                 // this requires an annotation that itself declares a function; a
                 // wrapper whose function shape came only from a `_` hole filled by
-                // the erroneous body has no declared callable type, and neither
-                // does an annotation that is itself erroneous (for example, one
-                // naming an undeclared type). Other annotated values are the
-                // executable boundary and must themselves become the runtime error.
-                const is_method_callable = !annotation_erroneous and
-                    isFunctionDef(&checker.cir.store, self.expr_idx) and
+                // the erroneous body has no declared callable type. Other
+                // annotated values are the executable boundary and must
+                // themselves become the runtime error.
+                const is_method_callable = isFunctionDef(&checker.cir.store, self.expr_idx) and
                     checker.varIsFunctionType(anno_vars.anno_var_backup) and
                     checker.exprDefinesMethod(self.expr_idx);
                 if (names_value and !is_method_callable) {
@@ -35437,10 +35623,9 @@ const ExprCheckFrame = struct {
                 _ = try checker.unify(self.expr_var_raw, backup, env);
             } else {
                 // The expression is error-free, so a suppressed relation means
-                // the annotation itself is erroneous (for example, it names a
-                // recursive alias or an undeclared type). The annotation gives
-                // the expression no instantiable type, so the expression must
-                // itself become the runtime error.
+                // the expected type is erroneous. It gives the expression no
+                // instantiable type, so the expression must itself become the
+                // runtime error.
                 if (names_value and annotation_result == .suppressed_by_error) {
                     try checker.markErroneousValueExpr(self.expr_idx);
                 }
@@ -35452,6 +35637,15 @@ const ExprCheckFrame = struct {
         }
 
         if (self.mb_anno_vars == null) {
+            if (self.annotation) |annotation_idx| {
+                // The annotation is erroneous and declares no type. The body
+                // was checked without it, so nothing the body solved is
+                // related to it; the expression itself is the runtime error,
+                // whose checked type is the annotation's.
+                std.debug.assert(checker.cir.store.getAnnotation(annotation_idx).erroneous);
+                try checker.markErroneousValueExpr(self.expr_idx);
+                _ = try checker.unify(self.expr_var_raw, ModuleEnv.varFrom(annotation_idx), env);
+            }
             if (try checker.varReachesError(self.expr_var)) {
                 try checker.markErroneousValueExpr(self.expr_idx);
                 checker.call_operand_type_error_exprs.items[nodeSlot(self.expr_idx)] = true;
@@ -35660,11 +35854,17 @@ fn beginExprCheckFrame(
 
     // Materialize an annotation once at the expression frame that owns it.
     // `mb_anno_vars` and `nested_expected` already hold the values for an
-    // expression with neither an annotation nor an expected type.
-    if (expr == .e_closure) {
-        frame.expr_var = expr_var_raw;
-    } else if (expected.annotation) |annotation_idx| {
-        const took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
+    // expression with neither an annotation nor an expected type. An
+    // annotation whose generated type is erroneous declares no type, so its
+    // body is checked as if unannotated and nothing the body solves is
+    // related to the annotation (design.md "Every Rejection Is Explicit
+    // Recovery"); the frame retires the expression once it is checked, and
+    // only the retired expression takes the annotation's type. An
+    // annotation-only or hosted declaration has no body to check apart from
+    // its annotation and no value to retire, so it keeps the annotation.
+    var took_over = false;
+    const materialized_annotation: ?CIR.Annotation.Idx = if (expr == .e_closure) null else if (expected.annotation) |annotation_idx| blk: {
+        took_over = try self.takeOverRetainedAnnotation(annotation_idx, env);
         if (!took_over) try self.generateAnnotationType(annotation_idx, env);
         if (self.bounding_annotation == annotation_idx) {
             self.bounding_annotation = null;
@@ -35672,6 +35872,16 @@ fn beginExprCheckFrame(
         }
         try self.recordPredeclaredBodySlots(annotation_idx);
         frame.annotation = annotation_idx;
+        if (!self.cir.store.getAnnotation(annotation_idx).erroneous or
+            expr == .e_anno_only or expr == .e_hosted_lambda) break :blk annotation_idx;
+        frame.nested_expected = expected.withoutAnnotation();
+        break :blk null;
+    } else null;
+    if (expr == .e_closure) {
+        frame.expr_var = expr_var_raw;
+    } else if (frame.annotation != null and materialized_annotation == null) {
+        frame.expr_var = try self.fresh(env, expr_region);
+    } else if (materialized_annotation) |annotation_idx| {
         const anno_var = ModuleEnv.varFrom(annotation_idx);
         const anno_backup = if (took_over)
             self.retainedAnnotationBackup(annotation_idx) orelse try self.expectedTypeBackup(anno_var, env)
@@ -35688,7 +35898,7 @@ fn beginExprCheckFrame(
             .var_ = anno_var,
             .context = .type_annotation,
         }).withBranchResult(anno_var, .annotated);
-    } else if (expected.expected_type) |expected_type| {
+    } else if (frame.nested_expected.expected_type) |expected_type| {
         const expected_backup = try self.expectedTypeBackup(expected_type.var_, env);
         frame.expr_var = try self.fresh(env, expr_region);
         frame.mb_anno_vars = AnnoVars{
@@ -35697,7 +35907,7 @@ fn beginExprCheckFrame(
             .backup_shared = expected_backup.shared,
             .context = expected_type.context,
         };
-        frame.nested_expected = expected.withBranchResult(expected_type.var_, .inferred);
+        frame.nested_expected = frame.nested_expected.withBranchResult(expected_type.var_, .inferred);
     } else {
         frame.expr_var = expr_var_raw;
     }
@@ -36345,6 +36555,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                     },
                     .erroneous_annotation => {
                         try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                        try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                         try self.markErroneousNameUse(expr_idx, expr_var);
                         break :blk;
                     },
@@ -36356,6 +36567,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 try self.binderIsErroneous(lookup.pattern_idx))
             {
                 try self.noteLocalLookupForLocalProcedures(lookup.pattern_idx);
+                try self.retired_use_binders.put(self.gpa, lookup.pattern_idx, {});
                 try self.markErroneousNameUse(expr_idx, expr_var);
                 break :blk;
             }
@@ -47437,6 +47649,7 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
         }
 
         const ident = self.getPatternIdent(entry.pattern_idx) orelse continue;
+        try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_use = .{
             .ident = ident,
             .region = self.cir.store.getExprRegion(entry.expr_idx),
@@ -58254,8 +58467,9 @@ noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error
 /// Freeze a copy of a settled source's ground instance for replayed edges to
 /// share (design.md "Concrete dispatch replay"), and name that copy in the
 /// source's scheme-use substitution. Null when the instance holds a row that
-/// is not closed directly, or the substitution names a variable that is
-/// neither in the instance nor one of the source's own nested requirements.
+/// is not closed directly or a cycle, or the substitution names a variable
+/// that is neither in the instance nor one of the source's own nested
+/// requirements.
 fn freezeDispatchReplaySource(
     self: *Self,
     instantiation: DispatchTargetInstantiation,
@@ -58290,7 +58504,7 @@ fn freezeDispatchReplaySource(
 
 /// Copy the ground type graph at `root` into fresh outermost-rank classes and
 /// freeze them; `scratch_freeze_map` maps each original class to its copy.
-/// Null when the graph holds a row that is not closed directly.
+/// Null when the graph holds a row that is not closed directly or a cycle.
 fn freezeTypeGraph(self: *Self, root: Var) Allocator.Error!?Var {
     if (!try self.freezeTypeGraphRoots(&.{root}, .ground)) return null;
     return self.scratch_freeze_map.get(self.types.resolveVar(root).var_).?;
@@ -58305,33 +58519,60 @@ const FreezeFunctions = enum {
     unbound_effects,
 };
 
+/// One step of the freeze walk: entering a class, or leaving it once every
+/// class it reaches has been walked.
+const FreezeStep = struct { var_: Var, leave: bool };
+
 /// Copy the type graph reachable from `roots` into fresh outermost-rank
 /// classes and freeze them; `scratch_freeze_map` maps each original class to
 /// its copy. False when the graph holds a variable, a row that is not closed
-/// directly, or a function whose effect is open where `functions` rules it
-/// out.
+/// directly, a function whose effect is open where `functions` rules it out,
+/// or a cycle. Nominal types are walked through their arguments only, so a
+/// cycle is an infinite or anonymously recursive type, which the settled
+/// infinite-type check rejects and poisons (design.md "Concrete dispatch
+/// replay"): it is not the ground type it will settle to.
 fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFunctions) Allocator.Error!bool {
     self.scratch_freeze_map.clearRetainingCapacity();
     self.scratch_freeze_order.clearRetainingCapacity();
-    const stack = &self.scratch_ground_vars;
-    stack.clearRetainingCapacity();
-    try stack.appendSlice(self.gpa, roots);
-    while (stack.pop()) |next| {
-        const resolved = self.types.resolveVar(next);
+    const walk = &self.scratch_freeze_walk;
+    walk.clearRetainingCapacity();
+    for (roots) |root| try walk.append(self.gpa, .{ .var_ = root, .leave = false });
+    while (walk.pop()) |step| {
+        if (step.leave) {
+            // Every class this one reaches has its copy, so its own copy
+            // takes its content now. The copy stands for a fresh instance of
+            // the original's type, so it keeps exactly the flags an
+            // instantiated copy keeps; it is frozen below.
+            const original = self.types.resolveVar(step.var_).desc;
+            const content = try self.frozenContent(&self.scratch_freeze_map, original.content);
+            const copy = self.scratch_freeze_map.get(step.var_).?;
+            try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = original.flags.copied() });
+            if (self.types.isUnlistedTagsTail(step.var_)) try self.types.markUnlistedTagsTail(copy);
+            continue;
+        }
+        const resolved = self.types.resolveVar(step.var_);
         const entry = try self.scratch_freeze_map.getOrPut(self.gpa, resolved.var_);
-        if (entry.found_existing) continue;
+        if (entry.found_existing) {
+            // A copy is still the placeholder exactly while the walk is
+            // inside its class, since no frozen content is a flex: reaching
+            // it again closes a cycle.
+            if (self.types.resolveVar(entry.value_ptr.*).desc.content == .flex) return false;
+            continue;
+        }
         // A frozen copy has its original's region and joins no solver
-        // environment, so no generalization boundary ever reaches it.
+        // environment, so no generalization boundary ever reaches it. It is
+        // a placeholder flex until the walk leaves its class.
         const frozen_var = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
         try self.setVarRegion(frozen_var, self.getRegionAt(resolved.var_));
         entry.value_ptr.* = frozen_var;
         try self.scratch_freeze_order.append(self.gpa, resolved.var_);
+        try walk.append(self.gpa, .{ .var_ = resolved.var_, .leave = true });
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
             .field_presence => {},
             .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
+                try self.appendFreezeSteps(&.{self.types.getAliasBackingVar(alias)});
+                try self.appendFreezeSteps(self.types.sliceAliasAllArgs(alias));
             },
             .structure => |flat| switch (flat) {
                 .empty_record, .empty_tag_union => {},
@@ -58340,52 +58581,44 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
                         .ground => return false,
                         .unbound_effects => {},
                     }
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+                    try self.appendFreezeSteps(&.{func.ret});
+                    try self.appendFreezeSteps(self.types.sliceVars(func.args));
+                    try self.appendFreezeSteps(self.types.sliceVars(func.effect_deps));
                 },
                 .fn_pure, .fn_effectful => |func| {
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+                    try self.appendFreezeSteps(&.{func.ret});
+                    try self.appendFreezeSteps(self.types.sliceVars(func.args));
+                    try self.appendFreezeSteps(self.types.sliceVars(func.effect_deps));
                 },
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .tuple => |tuple| try self.appendFreezeSteps(self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try self.appendFreezeSteps(self.types.sliceNominalArgs(nominal)),
                 .record => |record| {
                     if (!self.varIsStructure(record.ext, .empty_record)) return false;
-                    try stack.append(self.gpa, record.ext);
+                    try self.appendFreezeSteps(&.{record.ext});
                     const fields = self.types.getRecordFieldsSlice(record.fields);
                     for (fields.items(.presence)) |presence| switch (presence.decode()) {
-                        .required => |field_var| try stack.append(self.gpa, field_var),
-                        .unknown => |unknown| {
-                            try stack.append(self.gpa, unknown.var_);
-                            try stack.append(self.gpa, unknown.presence);
-                        },
+                        .required => |field_var| try self.appendFreezeSteps(&.{field_var}),
+                        .unknown => |unknown| try self.appendFreezeSteps(&.{ unknown.var_, unknown.presence }),
                     };
                 },
                 .tag_union => |tag_union| {
                     if (!self.varIsStructure(tag_union.ext, .empty_tag_union)) return false;
-                    try stack.append(self.gpa, tag_union.ext);
+                    try self.appendFreezeSteps(&.{tag_union.ext});
                     const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
+                    for (tags.items(.args)) |args| try self.appendFreezeSteps(self.types.sliceVars(args));
                 },
             },
         }
     }
     for (self.scratch_freeze_order.items) |original| {
-        const content = try self.frozenContent(&self.scratch_freeze_map, self.types.resolveVar(original).desc.content);
-        // The copy stands for a fresh instance of the original's type, so it
-        // keeps exactly the flags an instantiated copy keeps; it is frozen
-        // below.
-        const flags = self.types.resolveVar(original).desc.flags.copied();
-        const copy = self.scratch_freeze_map.get(original).?;
-        try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = flags });
-        if (self.types.isUnlistedTagsTail(original)) try self.types.markUnlistedTagsTail(copy);
-    }
-    for (self.scratch_freeze_order.items) |original| {
         try self.types.freezeClass(self.scratch_freeze_map.get(original).?);
     }
     return true;
+}
+
+fn appendFreezeSteps(self: *Self, vars: []const Var) Allocator.Error!void {
+    try self.scratch_freeze_walk.ensureUnusedCapacity(self.gpa, vars.len);
+    for (vars) |var_| self.scratch_freeze_walk.appendAssumeCapacity(.{ .var_ = var_, .leave = false });
 }
 
 fn varIsStructure(self: *const Self, var_: Var, comptime tag: std.meta.Tag(types_mod.FlatType)) bool {
@@ -59257,6 +59490,37 @@ fn excludeUseFromReplay(self: *Self, use_idx: u32) void {
     if (use.state == .pending) use.state = .settled;
 }
 
+/// RULE: a replayed use's relations are skipped (design.md "Whole-use
+/// replay"), including in an entry whose receiver also carries another use's
+/// relations: two uses that pass the same value queue their relations on one
+/// receiver. Processing a replayed use's relation would select a target for
+/// a callable whose other copies nothing else settles, leaving them
+/// undetermined. Drop such relations from the queued entry at
+/// `entry_index`, and return whether any relation is left to process.
+fn dropReplayedUseRelations(self: *Self, env: *Env, entry_index: usize) Allocator.Error!bool {
+    const entry = &env.deferred_static_dispatch_constraints.items()[entry_index];
+    const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
+    const first_replayed = for (constraints, 0..) |constraint, offset| {
+        if (self.relationOfReplayedUse(constraint)) break offset;
+    } else return true;
+
+    var kept: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer kept.deinit(self.gpa);
+    try kept.appendSlice(self.gpa, constraints[0..first_replayed]);
+    for (constraints[first_replayed + 1 ..]) |constraint| {
+        if (!self.relationOfReplayedUse(constraint)) try kept.append(self.gpa, constraint);
+    }
+    if (kept.items.len == 0) return false;
+    const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
+    entry.constraints = kept_range;
+    return true;
+}
+
+fn relationOfReplayedUse(self: *const Self, constraint: StaticDispatchConstraint) bool {
+    const use_idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse return false;
+    return self.use_instances.items[use_idx].state == .replayed;
+}
+
 /// Whether none of a use's copied relations has been settled or selected a
 /// target, so its first processed relation is the first of them to act.
 fn useRelationsUntouched(self: *const Self, use_idx: u32) bool {
@@ -59655,6 +59919,7 @@ fn replayUse(self: *Self, source_idx: u32, use_idx: u32, env: *Env) Allocator.Er
     // Relations the unifications below queue belong to a replayed use and
     // are skipped.
     self.use_instances.items[use_idx].state = .replayed;
+    self.replayed_use_count += 1;
     for (relations.items) |relation| {
         if (self.types.resolveVar(relation.target).var_ == self.types.resolveVar(relation.source).var_) continue;
         // The use's variable is passed second so it stays its class's
@@ -61225,6 +61490,8 @@ fn resumeStaticDispatchDrain(
             };
             break :pick index;
         };
+        if (self.replayed_use_count != 0 and
+            !try self.dropReplayedUseRelations(env, entry_index)) continue;
         try self.linkEntryUses(env.deferred_static_dispatch_constraints.items()[entry_index]);
         switch (try self.processDeferredDispatchEntry(env, drain, entry_index)) {
             .next => {},
@@ -72107,7 +72374,9 @@ fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
 /// Find the source region of the string literal whose `from_quote` or
 /// `from_interpolation` constraint resolved into `dispatcher_var`, for error
 /// reporting. A `from_quote` constraint carries no region, but the literal's
-/// dispatch plan records its source node; an interpolation carries its own.
+/// dispatch plan records its source node and the constraint's own callable,
+/// which tells it apart from every other literal sharing its receiver; an
+/// interpolation carries its own region.
 fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConstraint, dispatcher_var: Var) ?Region {
     switch (constraint.origin.literalKind() orelse return null) {
         .numeral => return null,
@@ -72115,16 +72384,29 @@ fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConst
         .quote => {},
     }
     const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
-    const plan = self.matchingLiteralDispatchPlan(
+    const plan = self.constraintLiteralDispatchPlan(
         self.cir.store.literalDispatchPlans(),
-        .quote,
+        constraint,
         dispatcher_root,
-    ) orelse self.matchingLiteralDispatchPlan(
+    ) orelse self.constraintLiteralDispatchPlan(
         self.retired_literal_dispatch_plans.items,
-        .quote,
+        constraint,
         dispatcher_root,
     ) orelse return null;
     return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+}
+
+/// The dispatch plan of the literal occurrence whose conversion is `constraint`.
+fn constraintLiteralDispatchPlan(
+    self: *Self,
+    plans: []const LiteralDispatchPlan,
+    constraint: StaticDispatchConstraint,
+    dispatcher_root: Var,
+) ?LiteralDispatchPlan {
+    for (plans) |plan| {
+        if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) return plan;
+    }
+    return null;
 }
 
 const ReportedConstraintError = struct {
