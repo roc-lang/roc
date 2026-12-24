@@ -574,11 +574,20 @@ const Cycle = struct {
             try self.forEachUse(body, @intCast(index), args, &sharing);
         }
         // The names one statement gives another local, whose every use reads a
-        // field in the same segment: such a read is of the other local.
+        // field in the same segment: such a read is of the other local. The
+        // use can be of a name given to the name. That one is later in the
+        // list, since a node is found after every node that dominates it.
         var source_of = collections.DenseMap(LocalId, LocalId).init(arena);
-        for (aliases.items) |alias| {
+        var remaining = aliases.items.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const alias = aliases.items[remaining];
             const uses = mentions.get(alias.name).?;
-            if (uses.writes == 1 and !uses.read_whole and !shared_set.contains(alias.name)) try source_of.put(alias.name, alias.source);
+            if (uses.writes == 1 and !uses.read_whole and !shared_set.contains(alias.name)) {
+                try source_of.put(alias.name, alias.source);
+            } else {
+                mentions.getPtr(alias.source).?.read_whole = true;
+            }
         }
         const shared = try arena.alloc(LocalId, shared_set.count());
         var keys = shared_set.constKeyIterator();
@@ -631,14 +640,17 @@ const Cycle = struct {
             }
 
             fn readField(ctx: *@This(), local: LocalId, stmt: CFStmtId) Allocator.Error!void {
-                try ctx.readThrough(ctx.source_of.get(local) orelse local, stmt);
+                try ctx.readThrough(local, stmt);
             }
 
             fn readAlias(ctx: *@This(), source: LocalId, name: LocalId, stmt: CFStmtId) Allocator.Error!void {
                 if (ctx.source_of.contains(name)) try ctx.readThrough(source, stmt) else try ctx.read(source);
             }
 
-            fn readThrough(ctx: *@This(), local: LocalId, stmt: CFStmtId) Allocator.Error!void {
+            /// `stmt` needs only fields of what `name` names.
+            fn readThrough(ctx: *@This(), name: LocalId, stmt: CFStmtId) Allocator.Error!void {
+                var local = name;
+                while (ctx.source_of.get(local)) |source| local = source;
                 const at = ctx.index.get(local) orelse return;
                 try ctx.field_reads.append(ctx.arena, .{ .shared = at, .segment = @intCast(ctx.segment / ctx.index.count()), .stmt = stmt });
                 ctx.need(at);
@@ -2318,48 +2330,85 @@ test "a join parameter only some jumps give a value crosses a cut" {
     for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
 }
 
+/// What happens to a struct after a call that waits.
+const LaterUse = enum {
+    /// One field is read.
+    field,
+    /// The field is read through another name of the struct.
+    through_name,
+    /// The field is read through a name of another name.
+    through_two_names,
+    /// The field is read, and a name of another name of the struct is
+    /// returned whole.
+    whole_name,
+};
+
 test "a record holds a struct's one field a later segment reads, not the struct" {
-    var f = try Fixture.init();
-    defer f.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var struct_fields: [4]layout_mod.StructField = undefined;
-    for (&struct_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .u64 };
-    const wide = try f.layouts.putStructFields(&struct_fields);
-    const param = try f.local(.u64);
-    const value = try f.local(wide);
-    const name = try f.local(wide);
-    const before_call = try f.local(.u64);
-    const after_call = try f.local(.u64);
-    const nested = try f.local(.u64);
-    const proc = try f.declare(&.{ param, value }, .derived);
-    // After the call, the field is read through another name of the struct.
-    const read_field = try f.stmt(.{ .assign_ref = .{ .target = after_call, .op = .field(name, 2), .next = try f.ret(after_call) } });
-    const read = try f.stmt(.{ .assign_ref = .{ .target = name, .op = .local(value), .next = read_field } });
-    const call = try f.call(nested, proc, &.{ before_call, value }, .ordinary, read);
-    const body = try f.stmt(.{ .assign_ref = .{ .target = before_call, .op = .field(value, 1), .next = call } });
-    f.define(proc, try f.unlessZero(param, body));
-    const before = f.store.procSpecCount();
-
-    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
-
-    try f.expectConstantStack(arena, before);
-    var saved: usize = 0;
-    for (before..f.store.procSpecCount()) |index| {
-        try expectAssignedBeforeRead(&f, arena, procAt(index));
-        var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpecImmediate(procAt(index)).body.get().?, arena);
-        while (try walk.next()) |stmt_id| {
-            const stmt = f.store.getCFStmt(stmt_id);
-            if (stmt != .assign_low_level or stmt.assign_low_level.op != .ptr_store) continue;
-            const stored = f.store.localLayout(GuardedList.at(f.store.getLocalSpan(stmt.assign_low_level.args), 1));
-            try testing.expect(stored != wide);
-            saved += @intFromBool(stored == .u64);
+    for (std.enums.values(LaterUse)) |later| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var struct_fields: [4]layout_mod.StructField = undefined;
+        for (&struct_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .u64 };
+        const wide = try f.layouts.putStructFields(&struct_fields);
+        const wide_ptr = try f.layouts.insertPtr(wide);
+        const param = try f.local(.u64);
+        const value = try f.local(wide);
+        const target = try f.local(wide_ptr);
+        const names: [2]LocalId = .{ try f.local(wide), try f.local(wide) };
+        const before_call = try f.local(.u64);
+        const after_call = try f.local(.u64);
+        const nested = try f.local(.u64);
+        const proc = try f.declare(&.{ param, value, target }, .derived);
+        var rest = try f.ret(after_call);
+        if (later == .whole_name) rest = try f.stmt(.{ .assign_low_level = .{
+            .target = try f.local(.zst),
+            .op = .ptr_store,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.ptr_store.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{ target, names[1] }),
+            .next = rest,
+        } });
+        const read_from = switch (later) {
+            .field => value,
+            .through_name, .whole_name => names[0],
+            .through_two_names => names[1],
+        };
+        rest = try f.stmt(.{ .assign_ref = .{ .target = after_call, .op = .field(read_from, 2), .next = rest } });
+        if (later == .through_two_names or later == .whole_name) {
+            rest = try f.stmt(.{ .assign_ref = .{ .target = names[1], .op = .local(names[0]), .next = rest } });
         }
+        if (later != .field) rest = try f.stmt(.{ .assign_ref = .{ .target = names[0], .op = .local(value), .next = rest } });
+        const call = try f.call(nested, proc, &.{ before_call, value, target }, .ordinary, rest);
+        const body = try f.stmt(.{ .assign_ref = .{ .target = before_call, .op = .field(value, 1), .next = call } });
+        f.define(proc, try f.unlessZero(param, body));
+        const before = f.store.procSpecCount();
+
+        try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
+
+        try f.expectConstantStack(arena, before);
+        var saved_fields: usize = 0;
+        var saved_structs: usize = 0;
+        for (before..f.store.procSpecCount()) |index| {
+            try expectAssignedBeforeRead(&f, arena, procAt(index));
+            var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpecImmediate(procAt(index)).body.get().?, arena);
+            while (try walk.next()) |stmt_id| {
+                const stmt = f.store.getCFStmt(stmt_id);
+                if (stmt != .assign_low_level or stmt.assign_low_level.op != .ptr_store) continue;
+                const args = f.store.getLocalSpan(stmt.assign_low_level.args);
+                // The body's own write is not a save.
+                if (GuardedList.at(args, 0) == target) continue;
+                const stored = f.store.localLayout(GuardedList.at(args, 1));
+                saved_fields += @intFromBool(stored == .u64);
+                saved_structs += @intFromBool(stored == wide);
+            }
+        }
+        // What is saved is saved where a walk starts and at each level below,
+        // and the walk's result goes to whoever started it.
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 3), saved_fields);
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 2 else 0), saved_structs);
     }
-    // The field is saved where a walk starts and at each level below, and the
-    // walk's result goes to whoever started it.
-    try testing.expectEqual(@as(usize, 3), saved);
 }
 
 /// Check which nodes of the graph with `edges` start a segment when the nodes
