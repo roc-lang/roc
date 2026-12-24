@@ -12024,13 +12024,15 @@ pub const Builder = struct {
     fn chainCall(self: *Builder, expr: ExprId) Allocator.Error!?ChainCall {
         switch (self.bodies().expr(expr).data) {
             .dispatch_call, .type_dispatch_call => {},
-            else => return null,
+            .numeral, .str, .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .structural_eq, .structural_hash, .method_eq, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         }
         const plan_id = self.bodies().dispatchPlan(@backingInt(expr)) orelse invariant("a dispatch had no checked plan");
         const call_plan = self.dispatchPlan(plan_id);
+        // A `map` dispatch on a type with a `map` method carries the map
+        // result mode, which a direct resolution calls as a value does.
         switch (call_plan.result_mode) {
-            .value => {},
-            else => return null,
+            .value, .map => {},
+            .equality, .hash, .parser_for, .encoder_for, .map_effectful => return null,
         }
         const producer = self.dispatchProducer(call_plan.resolution) orelse return null;
         const operands = call_plan.argsSlice(self.view.view.static_dispatch_plans);

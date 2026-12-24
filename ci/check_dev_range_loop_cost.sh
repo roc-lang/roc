@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Bound what a `for` loop over a range costs per iteration in a dev build.
 #
-# A dev build runs `for i in 0..<n` through the ordinary iterator machinery:
-# each iteration calls the range's step function, which builds and takes apart
-# records and tags. Nothing in the compiler treats iterators specially there,
-# so this loop measures how cheaply dev code calls closures, copies aggregates,
-# lays out a generic procedure's frame, and builds values in the Boxy runtime.
+# Under --specialize=no a `for` loop over an iterator it builds itself runs as
+# a counter or index loop, so these loops cost about what a `while` loop does;
+# one over budget there means the loop went back to calling step functions.
+# Under --specialize=yes each iteration calls the range's step function, which
+# builds and takes apart records and tags, so the loops there measure how
+# cheaply dev code calls closures and copies aggregates.
 #
-# test/cli/dev_range_loop.roc sums the numbers below a count taken from the
-# command line. This builds it under each specialization strategy, runs it
-# under Valgrind at two counts, and divides the growth in executed instructions
-# by the extra iterations. Instruction counts are exact and repeatable, so this
+# test/cli/dev_range_loop.roc sums a run of numbers whose length comes from
+# the command line, with a `for` loop over a range, over a chain of adapters
+# on a range, or over a list. This builds it under each specialization
+# strategy, runs each loop under Valgrind at two counts, and divides the
+# growth in executed instructions by the extra iterations. Instruction counts are exact and repeatable, so this
 # measures the generated code rather than the machine it runs on.
 #
 # Only instructions in the program's own procedures (`roc__*`) and the Boxy
@@ -49,20 +51,25 @@ short_count="x"
 long_count="xxxxxxxxxxx"
 extra_iterations=$(((${#long_count} - ${#short_count}) * 1000))
 
-# strategy:largest instruction count per iteration
+# loop:strategy:largest instruction count per iteration
 budgets=(
-    "no:3600"
-    "yes:850"
+    "for:no:NO_FOR"
+    "chain:no:NO_CHAIN"
+    "list:no:NO_LIST"
+    "for:yes:YES_FOR"
+    "chain:yes:YES_CHAIN"
+    "list:yes:YES_LIST"
 )
 
 count_instructions() {
     local exe="$1"
-    local count="$2"
+    local loop="$2"
+    local count="$3"
     local log="$tmp_dir/callgrind.log"
     local profile="$tmp_dir/callgrind.out"
 
-    if ! valgrind --tool=callgrind --callgrind-out-file="$profile" "$exe" for "$count" >/dev/null 2>"$log"; then
-        echo "the fixture failed with a ${#count}-byte count argument" >&2
+    if ! valgrind --tool=callgrind --callgrind-out-file="$profile" "$exe" "$loop" "$count" >/dev/null 2>"$log"; then
+        echo "the fixture's $loop loop failed with a ${#count}-byte count argument" >&2
         cat "$log" >&2
         return 1
     fi
@@ -135,19 +142,23 @@ PY
 
 failed=0
 for entry in "${budgets[@]}"; do
-    strategy="${entry%%:*}"
-    budget="${entry##*:}"
+    loop="${entry%%:*}"
+    rest="${entry#*:}"
+    strategy="${rest%%:*}"
+    budget="${rest#*:}"
     exe="$tmp_dir/dev-range-loop-$strategy"
 
-    "$roc_bin" build --opt=dev --specialize="$strategy" --no-cache --output="$exe" "$fixture" >/dev/null
-    short_instructions="$(count_instructions "$exe" "$short_count")" || exit 1
-    long_instructions="$(count_instructions "$exe" "$long_count")" || exit 1
+    if [ ! -e "$exe" ]; then
+        "$roc_bin" build --opt=dev --specialize="$strategy" --no-cache --output="$exe" "$fixture" >/dev/null
+    fi
+    short_instructions="$(count_instructions "$exe" "$loop" "$short_count")" || exit 1
+    long_instructions="$(count_instructions "$exe" "$loop" "$long_count")" || exit 1
     per_iteration=$(((long_instructions - short_instructions) / extra_iterations))
 
     if [ "$per_iteration" -le "$budget" ]; then
-        echo "dev range loop with --specialize=$strategy: $per_iteration instructions per iteration (budget $budget)"
+        echo "dev $loop loop with --specialize=$strategy: $per_iteration instructions per iteration (budget $budget)"
     else
-        echo "dev range loop with --specialize=$strategy: $per_iteration instructions per iteration, over its budget of $budget" >&2
+        echo "dev $loop loop with --specialize=$strategy: $per_iteration instructions per iteration, over its budget of $budget" >&2
         failed=1
     fi
 done
@@ -156,11 +167,11 @@ if [ "$failed" -eq 0 ]; then exit 0; fi
 
 cat >&2 <<EOF
 
-A \`for\` loop over a range has become more expensive in dev builds. To see
-where its instructions go, profile the fixture:
+A \`for\` loop has become more expensive in dev builds. To see where its
+instructions go, profile the fixture, naming the loop that went over:
 
     roc build --opt=dev --no-cache --output=/tmp/dev-range-loop $fixture
-    valgrind --tool=callgrind --dump-instr=yes /tmp/dev-range-loop for $long_count
+    valgrind --tool=callgrind --dump-instr=yes /tmp/dev-range-loop <loop> $long_count
     callgrind_annotate callgrind.out.*
 
 Callgrind prints load addresses in place of names. Subtract the load address,
