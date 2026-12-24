@@ -273,6 +273,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13704_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13707_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13710_test.zig"));
+    std.testing.refAllDecls(@import("codec_protocol.zig"));
     std.testing.refAllDecls(@import("test/issue_13731_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13761_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13769_test.zig"));

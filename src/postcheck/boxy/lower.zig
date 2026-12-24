@@ -5562,7 +5562,7 @@ test "a worker's readable name is its owner or module, then what it is" {
     try std.testing.expectEqualStrings("Pdf.render.lambda@42", try perfNameLabel(a, .{ .owner = "Pdf.render", .text = "lambda@", .number = 42 }));
     try std.testing.expectEqualStrings("Pdf.render.entry", try perfNameLabel(a, .{ .owner = "Pdf.render", .text = "entry" }));
     try std.testing.expectEqualStrings("structural.is_eq", try perfNameLabel(a, .{ .text = "structural.", .suffix = "is_eq" }));
-    try std.testing.expectEqualStrings("Pdf.codec.record_body", try perfNameLabel(a, .{ .module = "Pdf", .text = "codec.", .suffix = "record_body" }));
+    try std.testing.expectEqualStrings("Pdf.codec.encode_helper", try perfNameLabel(a, .{ .module = "Pdf", .text = "codec.", .suffix = "encode_helper" }));
 }
 
 test "an export name that already begins with its module is not prefixed again" {
@@ -5848,7 +5848,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
         // A template's worker carries its procedure's source name.
         const name: []const u8 = switch (worker.key) {
             .codec => |piece| switch (program.codec.pieces.items[piece].kind) {
-                inline .constructor, .runtime, .encode_helper, .parse_helper, .record_body, .tuple_body, .list_body, .dict_body, .tag_body, .value_thunk, .key_thunk, .tag_spec, .field_names_step => |kind| "boxy.codec." ++ @tagName(kind),
+                inline .constructor, .runtime, .encode_helper, .parse_helper, .field_names_step => |kind| "boxy.codec." ++ @tagName(kind),
             },
             .template => |key| blk: {
                 const view = program.module(key.module);

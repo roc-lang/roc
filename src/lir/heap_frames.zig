@@ -783,14 +783,16 @@ const Chain = struct {
 
     fn lowLevel(self: *Chain, target: LocalId, op: LIR.LowLevel, args: []const LocalId, immediate: u32) Allocator.Error!void {
         const store = self.cycle.store;
-        try self.append(.{ .assign_low_level = .{
-            .target = target,
-            .op = op,
-            .rc_effect = try store.addRcEffect(op.rcEffect()),
-            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .immediate = immediate }),
-            .args = try store.addLocalSpan(args),
-            .next = undefined, // `finish` links the chain
-        } });
+        try self.append(.{
+            .assign_low_level = .{
+                .target = target,
+                .op = op,
+                .rc_effect = try store.addRcEffect(op.rcEffect()),
+                .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .immediate = immediate }),
+                .args = try store.addLocalSpan(args),
+                .next = undefined, // `finish` links the chain
+            },
+        });
     }
 
     fn finish(self: *Chain, last: CFStmtId) Allocator.Error!CFStmtId {
@@ -878,11 +880,13 @@ const SegmentBuilder = struct {
     }
 
     fn loadSlot(self: *SegmentBuilder, chain: *Chain, local: LocalId, slot: ?u32) Allocator.Error!void {
-        const index = slot orelse return chain.append(.{ .assign_struct = .{
-            .target = local,
-            .fields = .empty(),
-            .next = undefined, // `finish` links the chain
-        } });
+        const index = slot orelse return chain.append(.{
+            .assign_struct = .{
+                .target = local,
+                .fields = .empty(),
+                .next = undefined, // `finish` links the chain
+            },
+        });
         try chain.lowLevel(local, .ptr_load, &.{try self.slotAddress(chain, self.record, index)}, 0);
     }
 
@@ -1214,12 +1218,14 @@ const SegmentBuilder = struct {
         try chain.lowLevel(cycle.unit, .ptr_store, &.{ cell_slot, cell }, 0);
         try chain.lowLevel(cycle.unit, .frame_set_resume, &.{bottom}, 0);
         try self.saveActivation(&chain, head, saved);
-        try chain.append(.{ .assign_call = .{
-            .target = cycle.unit,
-            .proc = callee,
-            .args = try store.addLocalSpan(args),
-            .next = undefined, // `finish` links the chain
-        } });
+        try chain.append(.{
+            .assign_call = .{
+                .target = cycle.unit,
+                .proc = callee,
+                .args = try store.addLocalSpan(args),
+                .next = undefined, // `finish` links the chain
+            },
+        });
         try chain.lowLevel(cycle.unit, .frame_stack_leave, &.{cycle.frames}, 0);
         try chain.lowLevel(value, .ptr_load, &.{cell}, 0);
         const first = try chain.finish(try store.addCFStmt(.{ .ret = .{ .value = value } }, origin));

@@ -5,11 +5,11 @@
 //!
 //! A derivation is lowered once per content identity, as a *family* of
 //! workers: an erased constructor (the dictionary entry of `parser_for` or
-//! `encoder_for`), the runtime callable the constructor returns, one direct
-//! helper per encoded or parsed type, and the erased callbacks the format's
-//! container methods receive. Every format method call is the exact checked
-//! call of the derivation's contract (or of a nested structural derivation's
-//! contract the family reaches), selected by method name and subject type.
+//! `encoder_for`), the runtime callable the constructor returns, and one
+//! direct helper per encoded or parsed type. Every format method call is the
+//! exact checked call of the derivation's contract (or of a nested structural
+//! derivation's contract the family reaches), selected by method name and
+//! subject type.
 //!
 //! The constructor evaluates `rename_field` for every record field the
 //! family reaches, in the order the checked codec visits them, and the
@@ -31,6 +31,8 @@ const layouts_mod = @import("layouts.zig");
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedModule;
 const static_dispatch = check.StaticDispatchRegistry;
+const codec_protocol = check.CodecProtocol;
+const WriteContainer = codec_protocol.WriteContainer;
 const LIR = lir_core.LIR;
 const LocalId = LIR.LocalId;
 const CFStmtId = LIR.CFStmtId;
@@ -109,9 +111,8 @@ pub const Family = struct {
     names: std.ArrayList(NameEntry) = .empty,
     /// The first name of each record's fields, by record type.
     record_names: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
-    /// Explicit dict key route by dict type (`TypeId`) and key type (`TypeId`).
+    /// Explicit dict key route by dict type.
     dict_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
-    key_routes: collections.DenseMapUnmanaged(TypeId, static_dispatch.DictKeyRoute) = .empty,
     /// The function values the family calls: local procedures, whose values
     /// a use builds in its own body, where they are declared, and the
     /// dictionaries of forwarded calls, which a use supplies from its own
@@ -139,22 +140,6 @@ pub const PieceKind = enum(u8) {
     encode_helper,
     /// `a`: value type, `b`: result type.
     parse_helper,
-    /// `a`: record type.
-    record_body,
-    /// `a`: tuple type.
-    tuple_body,
-    /// `a`: list type.
-    list_body,
-    /// `a`: dict type.
-    dict_body,
-    /// `a`: union type, `b`: tag name.
-    tag_body,
-    /// `a`: value type, `b`: writer function type.
-    value_thunk,
-    /// `a`: key type, `b`: writer function type.
-    key_thunk,
-    /// `a`: union type, `b`: the `parse_tag_union` function type.
-    tag_spec,
     /// `a`: iterator type. Not part of a family.
     field_names_step,
 };
@@ -164,15 +149,14 @@ pub const PieceKind = enum(u8) {
 pub const Piece = struct { family: collections.OptionalU32, kind: PieceKind, a: u32 = 0, b: u32 = 0 };
 
 /// What a piece's `a` and `b` hold, for a stored function naming it.
-pub const PieceOperands = enum { none, types, type_and_name, type_and_word };
+pub const PieceOperands = enum { none, types, type_and_word };
 
 /// What a piece of `kind` holds in its `a` and `b`.
 pub fn pieceOperands(kind: PieceKind) PieceOperands {
     return switch (kind) {
         .constructor, .runtime => .none,
-        .encode_helper, .parse_helper, .value_thunk, .key_thunk, .tag_spec => .types,
-        .tag_body => .type_and_name,
-        .record_body, .tuple_body, .list_body, .dict_body, .field_names_step => .type_and_word,
+        .encode_helper, .parse_helper => .types,
+        .field_names_step => .type_and_word,
     };
 }
 
@@ -189,7 +173,7 @@ pub fn restorePiece(program: *Program, module: ModuleIndex, root: collections.Op
     const family: collections.OptionalU32 = if (root.get()) |derivation| .some(try familyFor(program, module, @fromBackingInt(derivation))) else .none;
     const erased = switch (kind) {
         .encode_helper, .parse_helper => false,
-        .constructor, .runtime, .record_body, .tuple_body, .list_body, .dict_body, .tag_body, .value_thunk, .key_thunk, .tag_spec, .field_names_step => true,
+        .constructor, .runtime, .field_names_step => true,
     };
     return try pieceWorker(program, module, .{ .family = family, .kind = kind, .a = a, .b = b }, params, ret, captures, erased);
 }
@@ -209,7 +193,6 @@ pub const State = struct {
             family.names.deinit(allocator);
             family.record_names.deinit(allocator);
             family.dict_routes.deinit(allocator);
-            family.key_routes.deinit(allocator);
             family.locals.deinit(allocator);
             family.dict_slots.deinit(allocator);
         }
@@ -1198,15 +1181,6 @@ fn collectCalls(program: *Program, family_index: u32, forwarded_refs: []const u3
                 } else {
                     route_entry.value_ptr.* = call.dict_key_route;
                 }
-                const dict_args = builtinArgs(program, dict_ty, .dict) orelse invariant("dict key route subject was not a Dict nominal");
-                const key_entry = try family.key_routes.getOrPut(allocator, dict_args[0]);
-                if (key_entry.found_existing) {
-                    if (key_entry.value_ptr.* != call.dict_key_route) {
-                        invariant("generated dict calls on one key type disagreed on dict key route");
-                    }
-                } else {
-                    key_entry.value_ptr.* = call.dict_key_route;
-                }
             }
             const entry = try family.calls.getOrPut(allocator, .{ .method = method, .subject = subject });
             if (!entry.found_existing) {
@@ -1371,11 +1345,6 @@ fn recordFields(program: *Program, record_ty: TypeId) []const types.Field {
 fn dictKeyRoute(program: *const Program, family_index: u32, dict_ty: TypeId) static_dispatch.DictKeyRoute {
     return program.codec.families.items[family_index].dict_routes.get(dict_ty) orelse
         invariant("a generated dict codec lacked a checker-authored dict_key_route");
-}
-
-fn dictKeyRouteForKey(program: *const Program, family_index: u32, key_ty: TypeId) static_dispatch.DictKeyRoute {
-    return program.codec.families.items[family_index].key_routes.get(key_ty) orelse
-        invariant("a generated dict key thunk lacked a checker-authored dict_key_route");
 }
 
 /// Record every record the family reaches, in the order the checked codec
@@ -1553,16 +1522,6 @@ fn helperWorker(program: *Program, family_index: u32, kind: Kind, value_ty: Type
     return pieceWorker(program, family.module, .{ .family = .some(family_index), .kind = piece_kind, .a = @backingInt(value_ty), .b = @backingInt(ret) }, params, ret, &.{}, false);
 }
 
-/// An erased callback of the family: `captures` are the captured value's
-/// type (when it has one) followed by the encoding and the names.
-fn callbackWorker(program: *Program, family_index: u32, piece: Piece, fn_ty: TypeId, values: []const TypeId) Allocator.Error!WorkerId {
-    const family = program.codec.families.items[family_index];
-    const captures = try std.mem.concat(program.allocator, TypeId, &.{ values, &.{ family.encoding, family.names_ty } });
-    defer program.allocator.free(captures);
-    const function = functionOf(program, fn_ty);
-    return pieceWorker(program, family.module, piece, program.store.span(function.args), function.ret, captures, true);
-}
-
 // -- Hooks --
 
 /// Number of forwarded `.constraint` dictionaries a codec piece's family takes in its type table.
@@ -1732,8 +1691,6 @@ pub fn lowerIntrinsic(b: *Builder, intrinsic: checked.IntrinsicId, params: []con
     const worker = b.currentWorker().*;
     var gen: Gen = .{ .b = b, .family = .none, .piece = .none };
     const result = switch (intrinsic) {
-        // A spec is the erased callable that parses its union's tags.
-        .parse_tag_union => try b.emitErasedCall(params[0], try b.program.store.intern(.{ .function = .{ .args = worker.params[1..2], .ret = worker.ret, .effectful = false } }), params[1..2], worker.ret),
         .field_names_rename_fields => try gen.renameFields(params[0], params[1], worker.params[1], worker.ret),
         .field_names_shortest_name => try gen.nameBound(params[0], worker.params[0], .shortest),
         .field_names_longest_name => try gen.nameBound(params[0], worker.params[0], .longest),
@@ -1765,14 +1722,6 @@ pub fn lowerPiece(b: *Builder, index: u32) Allocator.Error!void {
         .runtime => try gen.lowerRuntime(),
         .encode_helper => try gen.lowerEncodeHelper(@fromBackingInt(piece.a), @fromBackingInt(piece.b)),
         .parse_helper => try gen.lowerParseHelper(@fromBackingInt(piece.a), @fromBackingInt(piece.b)),
-        .record_body => try gen.lowerRecordBody(@fromBackingInt(piece.a)),
-        .tuple_body => try gen.lowerTupleBody(@fromBackingInt(piece.a)),
-        .list_body => try gen.lowerListBody(.list),
-        .dict_body => try gen.lowerListBody(.dict),
-        .tag_body => try gen.lowerTagBody(@fromBackingInt(piece.a), @fromBackingInt(piece.b)),
-        .value_thunk => try gen.lowerValueThunk(@fromBackingInt(piece.a)),
-        .key_thunk => try gen.lowerKeyThunk(@fromBackingInt(piece.a)),
-        .tag_spec => try gen.lowerTagSpec(@fromBackingInt(piece.a)),
         .field_names_step => try gen.lowerFieldNamesStep(@fromBackingInt(piece.a)),
     }
 }
@@ -2172,17 +2121,6 @@ const Gen = struct {
         return target;
     }
 
-    /// Pack callback `worker` capturing `values` (of `value_types`), then
-    /// the encoding and the names.
-    fn packCallback(self: *Gen, worker: WorkerId, values: []const LocalId, value_types: []const TypeId) Allocator.Error!LocalId {
-        const fam_ = self.fam().*;
-        const captured = try std.mem.concat(self.b.allocator, LocalId, &.{ values, &.{ self.encoding, self.names } });
-        defer self.b.allocator.free(captured);
-        const capture_types = try std.mem.concat(self.b.allocator, TypeId, &.{ value_types, &.{ fam_.encoding, fam_.names_ty } });
-        defer self.b.allocator.free(capture_types);
-        return try self.packFamilyClosure(worker, captured, capture_types);
-    }
-
     /// The inputs of the family's workers: the descriptors of its types and
     /// its forwarded `.callable` dictionaries, which this worker's are.
     fn familyInputs(self: *Gen) Allocator.Error![]Body.Word {
@@ -2342,13 +2280,6 @@ const Gen = struct {
         try b.finishErasedProc(frame.start.entry, frame.body_start, args, frame.ret_layout, frame.start.capture_ptr);
     }
 
-    /// Bind a callback's trailing encoding and names captures.
-    fn bindCallbackCaptures(self: *Gen, captures: []const LocalId) []const LocalId {
-        self.encoding = captures[captures.len - 2];
-        self.names = captures[captures.len - 1];
-        return captures[0 .. captures.len - 2];
-    }
-
     // -- Constructor and runtime --
 
     fn lowerConstructor(self: *Gen) Allocator.Error!void {
@@ -2416,13 +2347,12 @@ const Gen = struct {
             },
             .dict => {
                 const entries = try self.callFormat("to_list", value_ty, &.{value});
-                const len = try self.listLen(entries.value, entries.ty);
-                return try self.encodeContainer("encode_dict", value_ty, .dict_body, @backingInt(value_ty), 0, &.{entries.value}, &.{entries.ty}, &.{ state, len }, ret_ty);
+                return try self.encodeItems(.dict, entries.ty, value_ty, entries.value, state, ret_ty);
             },
             .set => {
                 const list = try self.callFormat("to_list", value_ty, &.{value});
                 // A set is written as a list whose contract subject is the set.
-                return try self.encodeList(list.ty, value_ty, list.value, state, ret_ty);
+                return try self.encodeItems(.list, list.ty, value_ty, list.value, state, ret_ty);
             },
             .custom => |resolved| {
                 const encoder = try self.callResolved(resolved, &.{self.encoding});
@@ -2430,11 +2360,8 @@ const Gen = struct {
                 const written = try self.b.emitErasedCall(encoder.value, encoder.ty, &.{ value, state }, runtime.ret);
                 return try self.injectTry(written, runtime.ret, ret_ty);
             },
-            .list => |list_ty| return try self.encodeList(list_ty, list_ty, value, state, ret_ty),
-            .tuple => |tuple_ty| {
-                const count = try self.u64Value(program_.store.span(program_.store.get(tuple_ty).tuple).len);
-                return try self.encodeContainer("encode_tuple", tuple_ty, .tuple_body, @backingInt(tuple_ty), 0, &.{value}, &.{tuple_ty}, &.{ state, count }, ret_ty);
-            },
+            .list => |list_ty| return try self.encodeItems(.list, list_ty, list_ty, value, state, ret_ty),
+            .tuple => |tuple_ty| return try self.encodeTuple(tuple_ty, value, state, ret_ty),
             .box => |payload_ty| {
                 const unboxed = try self.local(payload_ty);
                 try self.b.emitLowLevel(unboxed, .box_unbox, &.{value});
@@ -2446,49 +2373,184 @@ const Gen = struct {
                 const written = try self.callFormat(method, value_ty, &.{ value, state });
                 return try self.injectTry(written.value, written.ty, ret_ty);
             },
-            .record => |record_ty| {
-                const count = try self.u64Value(recordFields(program_, record_ty).len);
-                return try self.encodeContainer("encode_record", record_ty, .record_body, @backingInt(record_ty), 0, &.{value}, &.{record_ty}, &.{ state, count }, ret_ty);
-            },
+            .record => |record_ty| return try self.encodeRecord(record_ty, value, state, ret_ty),
             .tag_union => |union_ty| return try self.encodeTagUnion(union_ty, value, state, ret_ty),
         }
     }
 
-    fn encodeList(self: *Gen, list_ty: TypeId, subject: TypeId, list: LocalId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
-        const len = try self.listLen(list, list_ty);
-        return try self.encodeContainer("encode_list", subject, .list_body, @backingInt(list_ty), 0, &.{list}, &.{list_ty}, &.{ state, len }, ret_ty);
+    /// A container partly written: the format's own container value, and the
+    /// state after what is written so far.
+    const Written = struct { container: Typed, state: LocalId };
+
+    /// Call container method `method` for `subject`, which moves to the
+    /// container's next position. A failure is this worker's result.
+    fn containerStep(self: *Gen, method: []const u8, subject: TypeId, args: []const LocalId, ret_ty: TypeId) Allocator.Error!Written {
+        const stepped = try self.callFormat(method, subject, args);
+        const ok = try self.unwrap(stepped.value, stepped.ty, .{ .ret = ret_ty });
+        const ok_ty = (try requireTry(self.program(), stepped.ty)).ok;
+        return .{
+            .container = try self.field(ok, ok_ty, "container"),
+            .state = (try self.field(ok, ok_ty, "rest")).value,
+        };
     }
 
-    /// Call container method `method` (for `subject`) with `leading`
-    /// arguments and the body callback `body_kind` capturing `captured`.
-    fn encodeContainer(
-        self: *Gen,
-        method: []const u8,
-        subject: TypeId,
-        body_kind: PieceKind,
-        a: u32,
-        b_arg: u32,
-        captured: []const LocalId,
-        captured_types: []const TypeId,
-        leading: []const LocalId,
-        ret_ty: TypeId,
-    ) Allocator.Error!LocalId {
-        const program_ = self.program();
-        const resolved = try lookupCall(program_, self.familyIndex(), method, subject);
-        const method_fn = switch (resolved) {
-            .callable => |callable| callable.fn_ty,
-            .checked_error => |fn_ty| fn_ty,
-            .structural => invariant("a container encoder method resolved to a structural derivation"),
-            .forwarded => invariant("a generated codec format method was forwarded"),
+    /// Write `value` at the position `reached`.
+    fn writeValue(self: *Gen, reached: Written, value: LocalId, value_ty: TypeId, ret_ty: TypeId) Allocator.Error!Written {
+        const written = try self.callHelper(.encoder, value_ty, ret_ty, &.{ value, reached.state });
+        return .{ .container = reached.container, .state = try self.unwrap(written, ret_ty, .{ .ret = ret_ty }) };
+    }
+
+    /// Move to the next part of `kind`'s container, which `label` names when
+    /// the parts are named, and write `value` there.
+    fn writePart(self: *Gen, kind: WriteContainer, subject: TypeId, before: Written, label: ?LocalId, value: LocalId, value_ty: TypeId, ret_ty: TypeId) Allocator.Error!Written {
+        const method = kind.methods().part;
+        const reached = if (label) |label_value|
+            try self.containerStep(method, subject, &.{ before.container.value, before.state, label_value }, ret_ty)
+        else
+            try self.containerStep(method, subject, &.{ before.container.value, before.state }, ret_ty);
+        return try self.writeValue(reached, value, value_ty, ret_ty);
+    }
+
+    /// End `kind`'s container, which is the value's whole result.
+    fn endContainer(self: *Gen, kind: WriteContainer, subject: TypeId, before: Written, ret_ty: TypeId) Allocator.Error!LocalId {
+        const ended = try self.callFormat(kind.methods().end, subject, &.{ before.container.value, before.state });
+        return try self.injectTry(ended.value, ended.ty, ret_ty);
+    }
+
+    /// Declare a join carrying a partly written container like `like`, which
+    /// becomes its parameters. Returns its body's hole.
+    const WrittenJoin = struct {
+        id: LIR.JoinPointId,
+        written: Written,
+        body: CFStmtId,
+
+        fn jump(join: WrittenJoin, gen: *Gen, value: Written) Allocator.Error!void {
+            if (value.container.ty != join.written.container.ty) invariant("a format's container methods disagreed on their container type");
+            try gen.jump(join.id, &.{ join.written.container.value, join.written.state }, &.{ value.container.value, value.state });
+        }
+    };
+
+    fn writtenJoin(self: *Gen, container_ty: TypeId) Allocator.Error!WrittenJoin {
+        const id = self.b.freshJoin();
+        const written: Written = .{
+            .container = .{ .value = try self.local(container_ty), .ty = container_ty },
+            .state = try self.local(self.fam().state),
         };
-        const method_args = fnArgs(program_, method_fn);
-        const body_ty = method_args[method_args.len - 1];
-        const body_worker = try callbackWorker(program_, self.familyIndex(), .{ .family = self.family, .kind = body_kind, .a = a, .b = b_arg }, body_ty, captured_types);
-        const body = try self.packCallback(body_worker, captured, captured_types);
-        const all = try std.mem.concat(self.b.allocator, LocalId, &.{ leading, &.{body} });
-        defer self.b.allocator.free(all);
-        const written = try self.callResolved(resolved, all);
-        return try self.injectTry(written.value, written.ty, ret_ty);
+        const body = try self.declareJoin(id, &.{ written.container.value, written.state }, &.{});
+        return .{ .id = id, .written = written, .body = body };
+    }
+
+    fn encodeRecord(self: *Gen, record_ty: TypeId, record: LocalId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
+        const program_ = self.program();
+        const fields = try self.b.allocator.dupe(types.Field, recordFields(program_, record_ty));
+        defer self.b.allocator.free(fields);
+        var written = try self.containerStep(WriteContainer.record.methods().start, record_ty, &.{ state, try self.u64Value(fields.len) }, ret_ty);
+        const base_index = if (fields.len == 0) 0 else self.recordNameBase(record_ty);
+        for (fields, 0..) |field_info, index| {
+            const storage = try program_.layouts.fieldStorage(field_info);
+            const stored = try self.b.readField(record_ty, record, @intCast(index), storage);
+            const name_value = try self.renamed(base_index + @as(u32, @intCast(index)));
+            const missing_ok = if (field_info.kind == .inline_slot) try missingTryOk(program_, field_info.ty) else null;
+            if (field_info.kind == .inline_slot and missing_ok == null) {
+                written = try self.writePart(.record, record_ty, written, name_value, stored, field_info.ty, ret_ty);
+                continue;
+            }
+            // A field that may be missing is written only when present.
+            const after = try self.writtenJoin(written.container.ty);
+            const present_text = if (field_info.kind == .presence_slot) layouts_mod.present_label else "Ok";
+            const missing_hole = try self.branchTag(stored, storage, present_text);
+            const present = try self.payload(stored, storage, present_text, 0);
+            try after.jump(self, try self.writePart(.record, record_ty, written, name_value, present.value, present.ty, ret_ty));
+            self.b.hole = missing_hole;
+            try after.jump(self, written);
+            self.b.hole = after.body;
+            written = after.written;
+        }
+        return try self.endContainer(.record, record_ty, written, ret_ty);
+    }
+
+    fn encodeTuple(self: *Gen, tuple_ty: TypeId, tuple: LocalId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
+        const program_ = self.program();
+        const items = try self.b.allocator.dupe(TypeId, program_.store.span(program_.store.get(tuple_ty).tuple));
+        defer self.b.allocator.free(items);
+        var written = try self.containerStep(WriteContainer.tuple.methods().start, tuple_ty, &.{ state, try self.u64Value(items.len) }, ret_ty);
+        for (items, 0..) |item_ty, index| {
+            const item = try self.b.readField(tuple_ty, tuple, @intCast(index), item_ty);
+            written = try self.writePart(.tuple, tuple_ty, written, null, item, item_ty, ret_ty);
+        }
+        return try self.endContainer(.tuple, tuple_ty, written, ret_ty);
+    }
+
+    /// The items of `list` (of `list_ty`) as a list, or as a dict whose
+    /// entries they are, written in a loop.
+    fn encodeItems(self: *Gen, comptime kind: enum { list, dict }, list_ty: TypeId, subject: TypeId, list: LocalId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
+        const program_ = self.program();
+        const container_kind: WriteContainer = switch (kind) {
+            .list => .list,
+            .dict => .dict,
+        };
+        const elem_ty = listElem(program_, list_ty);
+        const len = try self.listLen(list, list_ty);
+        const started = try self.containerStep(container_kind.methods().start, subject, &.{ state, len }, ret_ty);
+        const head = self.b.freshJoin();
+        const index = try self.b.closedLocal(.u64);
+        const container = try self.local(started.container.ty);
+        const current = try self.local(self.fam().state);
+        const params = [_]LocalId{ index, container, current };
+        const head_body = try self.declareJoin(head, &params, &.{});
+        try self.jump(head, &params, &.{ try self.u64Value(0), started.container.value, started.state });
+        self.b.store.shapes.loop = true;
+        self.b.hole = head_body;
+        const more = try self.branchIf(try self.lowLevelLayout(.bool_not, &.{try self.isEq(index, len)}, .bool));
+        const elem = try self.local(elem_ty);
+        try self.b.emitListLowLevel(elem, .list_get_unsafe, &.{ list, index }, elem_ty, list_ty);
+        const before: Written = .{ .container = .{ .value = container, .ty = started.container.ty }, .state = current };
+        const written = switch (kind) {
+            .list => try self.writePart(.list, subject, before, null, elem, elem_ty, ret_ty),
+            .dict => blk: {
+                const items = program_.store.span(program_.store.get(elem_ty).tuple);
+                const key_ty = items[0];
+                const value_ty = items[1];
+                const methods = WriteContainer.dict.methods();
+                const key = try self.b.readField(elem_ty, elem, 0, key_ty);
+                const entry = try self.containerStep(methods.part, subject, &.{ before.container.value, before.state }, ret_ty);
+                const keyed = try self.writeKey(subject, key, key_ty, entry.state, ret_ty);
+                const reached = try self.containerStep(methods.after_key.?, subject, &.{ entry.container.value, keyed }, ret_ty);
+                const item_value = try self.b.readField(elem_ty, elem, 1, value_ty);
+                break :blk try self.writeValue(reached, item_value, value_ty, ret_ty);
+            },
+        };
+        if (written.container.ty != started.container.ty) invariant("a format's container methods disagreed on their container type");
+        try self.jump(head, &params, &.{ try self.addOne(index), written.container.value, written.state });
+        self.b.hole = more;
+        return try self.endContainer(container_kind, subject, before, ret_ty);
+    }
+
+    /// Write a dict key by the dict's checked key route. Returns the state
+    /// after it.
+    fn writeKey(self: *Gen, dict_ty: TypeId, key: LocalId, key_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
+        const program_ = self.program();
+        const on_err: OnErr = .{ .ret = ret_ty };
+        switch (dictKeyRoute(program_, self.familyIndex(), dict_ty)) {
+            .scalar_key => {
+                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
+                var buf: [40]u8 = undefined;
+                const written = try self.callFormat(scalarMethod(&buf, "encode_key_", scalar), key_ty, &.{ self.encoding, key, state });
+                return try self.unwrap(written.value, written.ty, on_err);
+            },
+            .unit_tag_key => {
+                const text = try self.unitTagName(key, key_ty);
+                const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
+                return try self.unwrap(written.value, written.ty, on_err);
+            },
+            .codec_with_key_start => {
+                const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
+                const opened = try self.unwrap(started.value, started.ty, on_err);
+                const written = try self.callHelper(.encoder, key_ty, ret_ty, &.{ key, opened });
+                return try self.unwrap(written, ret_ty, on_err);
+            },
+            .none => invariant("generated dict encoder key had .none dict_key_route"),
+        }
     }
 
     fn encodeTagUnion(self: *Gen, union_ty: TypeId, value: LocalId, state: LocalId, ret_ty: TypeId) Allocator.Error!LocalId {
@@ -2519,184 +2581,15 @@ const Gen = struct {
             for (payloads, 0..) |*slot, payload_index| slot.* = (try self.b.tagPayloadValue(value, union_ty, tag_info.name, @intCast(payload_index))).value;
             const tag_name = try self.b.strLiteral(program_.store.nameText(tag_info.name));
             const count = try self.u64Value(payload_types.len);
-            const written = try self.encodeContainer("encode_tag", union_ty, .tag_body, @backingInt(union_ty), @backingInt(tag_info.name), payloads, payload_types, &.{ state, tag_name, count }, ret_ty);
-            try self.jump(merged.id, &.{merged.param}, &.{written});
+            var written = try self.containerStep(WriteContainer.tag.methods().start, union_ty, &.{ state, tag_name, count }, ret_ty);
+            for (payload_types, payloads) |payload_ty, payload_value| {
+                written = try self.writePart(.tag, union_ty, written, null, payload_value, payload_ty, ret_ty);
+            }
+            try self.jump(merged.id, &.{merged.param}, &.{try self.endContainer(.tag, union_ty, written, ret_ty)});
             if (miss) |hole| self.b.hole = hole;
         }
         self.b.hole = merged.after;
         return merged.param;
-    }
-
-    /// A container body callback: `(container_state, writer) -> Try`.
-    const BodyFrame = struct { frame: Erased, values: []const LocalId, state: LocalId, writer: LocalId, writer_ty: TypeId, ret_ty: TypeId };
-
-    fn beginBody(self: *Gen) Allocator.Error!BodyFrame {
-        const frame = try self.beginErased();
-        const values = self.bindCallbackCaptures(frame.captures);
-        const worker = self.b.currentWorker().*;
-        return .{ .frame = frame, .values = values, .state = frame.args[0], .writer = frame.args[1], .writer_ty = worker.params[1], .ret_ty = worker.ret };
-    }
-
-    /// Write one item through `writer`: its value-writing thunk, preceded by
-    /// `leading` arguments. Returns the container state after it.
-    fn writeItem(self: *Gen, body: BodyFrame, state: LocalId, leading: []const LocalId, value: LocalId, value_ty: TypeId) Allocator.Error!LocalId {
-        const program_ = self.program();
-        const writer_args = fnArgs(program_, body.writer_ty);
-        const thunk_ty = writer_args[writer_args.len - 1];
-        const thunk_worker = try callbackWorker(program_, self.familyIndex(), .{ .family = self.family, .kind = .value_thunk, .a = @backingInt(value_ty), .b = @backingInt(thunk_ty) }, thunk_ty, &.{value_ty});
-        const thunk = try self.packCallback(thunk_worker, &.{value}, &.{value_ty});
-        const args = try std.mem.concat(self.b.allocator, LocalId, &.{ &.{state}, leading, &.{thunk} });
-        defer self.b.allocator.free(args);
-        const written = try self.b.emitErasedCall(body.writer, body.writer_ty, args, fnRet(program_, body.writer_ty));
-        return try self.unwrap(written, fnRet(program_, body.writer_ty), .{ .ret = body.ret_ty });
-    }
-
-    fn finishBody(self: *Gen, body: BodyFrame, state: LocalId) Allocator.Error!void {
-        try self.ret(try self.tryOk(body.ret_ty, state));
-        try self.finishErased(body.frame);
-    }
-
-    fn lowerRecordBody(self: *Gen, record_ty: TypeId) Allocator.Error!void {
-        const program_ = self.program();
-        const body = try self.beginBody();
-        const record = body.values[0];
-        const fields = try self.b.allocator.dupe(types.Field, recordFields(program_, record_ty));
-        defer self.b.allocator.free(fields);
-        const base_index = self.recordNameBase(record_ty);
-        var state = body.state;
-        for (fields, 0..) |field_info, index| {
-            const storage = try program_.layouts.fieldStorage(field_info);
-            const stored = try self.b.readField(record_ty, record, @intCast(index), storage);
-            const name_value = try self.renamed(base_index + @as(u32, @intCast(index)));
-            const missing_ok = if (field_info.kind == .inline_slot) try missingTryOk(program_, field_info.ty) else null;
-            if (field_info.kind == .inline_slot and missing_ok == null) {
-                state = try self.writeItem(body, state, &.{name_value}, stored, field_info.ty);
-                continue;
-            }
-            // A field that may be missing is written only when present.
-            const state_ty = self.b.currentWorker().params[0];
-            const merged = try self.merge(state_ty);
-            const present_text = if (field_info.kind == .presence_slot) layouts_mod.present_label else "Ok";
-            const missing_hole = try self.branchTag(stored, storage, present_text);
-            const present = try self.payload(stored, storage, present_text, 0);
-            const written = try self.writeItem(body, state, &.{name_value}, present.value, present.ty);
-            try self.jump(merged.id, &.{merged.param}, &.{written});
-            self.b.hole = missing_hole;
-            try self.jump(merged.id, &.{merged.param}, &.{state});
-            self.b.hole = merged.after;
-            state = merged.param;
-        }
-        try self.finishBody(body, state);
-    }
-
-    fn lowerTupleBody(self: *Gen, tuple_ty: TypeId) Allocator.Error!void {
-        const program_ = self.program();
-        const body = try self.beginBody();
-        const tuple = body.values[0];
-        const items = try self.b.allocator.dupe(TypeId, program_.store.span(program_.store.get(tuple_ty).tuple));
-        defer self.b.allocator.free(items);
-        var state = body.state;
-        for (items, 0..) |item_ty, index| {
-            const item = try self.b.readField(tuple_ty, tuple, @intCast(index), item_ty);
-            state = try self.writeItem(body, state, &.{}, item, item_ty);
-        }
-        try self.finishBody(body, state);
-    }
-
-    fn lowerTagBody(self: *Gen, union_ty: TypeId, tag_name: NameId) Allocator.Error!void {
-        const body = try self.beginBody();
-        const variant = try self.b.closedVariant(union_ty, tag_name);
-        const payload_types = try self.b.allocator.dupe(TypeId, variant.payloads);
-        defer self.b.allocator.free(payload_types);
-        var state = body.state;
-        for (payload_types, body.values) |payload_ty, payload_value| {
-            state = try self.writeItem(body, state, &.{}, payload_value, payload_ty);
-        }
-        try self.finishBody(body, state);
-    }
-
-    const ListKind = enum { list, dict };
-
-    /// A list's or dict's body: one writer call per element, in a loop.
-    fn lowerListBody(self: *Gen, kind: ListKind) Allocator.Error!void {
-        const program_ = self.program();
-        const body = try self.beginBody();
-        const list = body.values[0];
-        const list_ty = self.b.currentWorker().capture_types[0];
-        const elem_ty = switch (program_.store.get(list_ty)) {
-            .list => |elem| elem,
-            .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a generated list encoder's elements are not a list"),
-        };
-        const len = try self.listLen(list, list_ty);
-        const head = self.b.freshJoin();
-        const index = try self.b.closedLocal(.u64);
-        const state_ty = self.b.currentWorker().params[0];
-        const state = try self.local(state_ty);
-        const head_body = try self.declareJoin(head, &.{ index, state }, &.{});
-        try self.jump(head, &.{ index, state }, &.{ try self.u64Value(0), body.state });
-        self.b.store.shapes.loop = true;
-        self.b.hole = head_body;
-        const more = try self.branchIf(try self.lowLevelLayout(.bool_not, &.{try self.isEq(index, len)}, .bool));
-        const elem = try self.local(elem_ty);
-        try self.b.emitListLowLevel(elem, .list_get_unsafe, &.{ list, index }, elem_ty, list_ty);
-        const next_state = switch (kind) {
-            .list => try self.writeItem(body, state, &.{}, elem, elem_ty),
-            .dict => blk: {
-                const items = program_.store.span(program_.store.get(elem_ty).tuple);
-                const key_ty = items[0];
-                const value_ty = items[1];
-                const key = try self.b.readField(elem_ty, elem, 0, key_ty);
-                const item_value = try self.b.readField(elem_ty, elem, 1, value_ty);
-                const writer_args = fnArgs(program_, body.writer_ty);
-                const key_writer_ty = writer_args[1];
-                const key_worker = try callbackWorker(program_, self.familyIndex(), .{ .family = self.family, .kind = .key_thunk, .a = @backingInt(key_ty), .b = @backingInt(key_writer_ty) }, key_writer_ty, &.{key_ty});
-                const key_thunk = try self.packCallback(key_worker, &.{key}, &.{key_ty});
-                break :blk try self.writeItem(body, state, &.{key_thunk}, item_value, value_ty);
-            },
-        };
-        try self.jump(head, &.{ index, state }, &.{ try self.addOne(index), next_state });
-        self.b.hole = more;
-        try self.finishBody(body, state);
-    }
-
-    fn lowerValueThunk(self: *Gen, value_ty: TypeId) Allocator.Error!void {
-        const frame = try self.beginErased();
-        const values = self.bindCallbackCaptures(frame.captures);
-        const worker = self.b.currentWorker().*;
-        const result = try self.callHelper(.encoder, value_ty, worker.ret, &.{ values[0], frame.args[0] });
-        try self.ret(result);
-        try self.finishErased(frame);
-    }
-
-    fn lowerKeyThunk(self: *Gen, key_ty: TypeId) Allocator.Error!void {
-        const program_ = self.program();
-        const frame = try self.beginErased();
-        const values = self.bindCallbackCaptures(frame.captures);
-        const worker = self.b.currentWorker().*;
-        const key = values[0];
-        const state = frame.args[0];
-        const result = switch (dictKeyRouteForKey(program_, self.familyIndex(), key_ty)) {
-            .scalar_key => blk: {
-                const scalar = scalarOf(program_, key_ty) orelse invariant("scalar dict key route had a non-scalar key");
-                var buf: [40]u8 = undefined;
-                const method = std.fmt.bufPrint(&buf, "encode_key_{s}", .{@tagName(scalar)}) catch unreachable; // scalar names are short
-                const written = try self.callFormat(method, key_ty, &.{ self.encoding, key, state });
-                break :blk try self.injectTry(written.value, written.ty, worker.ret);
-            },
-            .unit_tag_key => blk: {
-                const text = try self.unitTagName(key, key_ty);
-                const written = try self.callFormat("encode_key_str", try self.strTy(), &.{ self.encoding, text, state });
-                break :blk try self.injectTry(written.value, written.ty, worker.ret);
-            },
-            .codec_with_key_start => blk: {
-                const started = try self.callFormat("encode_key_start", null, &.{ self.encoding, state });
-                const opened = try self.unwrap(started.value, started.ty, .{ .ret = worker.ret });
-                break :blk try self.callHelper(.encoder, key_ty, worker.ret, &.{ key, opened });
-            },
-            .none => invariant("generated dict encoder key had .none dict_key_route"),
-        };
-        try self.ret(result);
-        try self.finishErased(frame);
     }
 
     /// The name of the payload-free tag `value` holds.
@@ -2839,19 +2732,7 @@ const Gen = struct {
                 try self.ret(try self.injectTry(result.value, result.ty, ret_ty));
             },
             .record => |record_ty| try self.parseRecord(record_ty, value_ty, state, ret_ty),
-            .tag_union => |union_ty| {
-                const resolved = try lookupCall(program_, self.familyIndex(), "parse_tag_union", union_ty);
-                const method_fn = switch (resolved) {
-                    .callable => |callable| callable.fn_ty,
-                    .checked_error => |fn_ty| fn_ty,
-                    .structural => invariant("parse_tag_union resolved to a structural derivation"),
-                    .forwarded => invariant("a generated codec format method was forwarded"),
-                };
-                const worker = try callbackWorker(program_, self.familyIndex(), .{ .family = self.family, .kind = .tag_spec, .a = @backingInt(union_ty), .b = @backingInt(method_fn) }, try self.specType(method_fn), &.{});
-                const spec = try self.packCallback(worker, &.{}, &.{});
-                const result = try self.callResolved(resolved, &.{ self.encoding, spec, state });
-                try self.ret(try self.injectTry(result.value, result.ty, ret_ty));
-            },
+            .tag_union => |union_ty| try self.parseTagUnion(union_ty, value_ty, state, ret_ty),
         }
     }
 
@@ -3067,6 +2948,43 @@ const Gen = struct {
         const ended = try self.callFormat("parse_tuple_end", tuple_ty, &.{ self.encoding, cursor, len });
         const rest = try self.unwrap(ended.value, ended.ty, on_err);
         try self.ret(try self.parsedOk(ret_ty, try self.b.buildStruct(value_ty, values), rest));
+    }
+
+    /// A tag union: the format reads the tag's name, which selects the tag,
+    /// then moves to each of its payloads and ends the value.
+    fn parseTagUnion(self: *Gen, union_ty: TypeId, value_ty: TypeId, state: LocalId, ret_ty: TypeId) Allocator.Error!void {
+        const program_ = self.program();
+        const on_err: OnErr = .{ .ret = ret_ty };
+        const started = try self.callFormat(codec_protocol.parse_tag_start, union_ty, &.{ self.encoding, state });
+        const ok = try self.unwrap(started.value, started.ty, on_err);
+        const ok_ty = (try requireTry(program_, started.ty)).ok;
+        const tag_name = (try self.field(ok, ok_ty, "tag")).value;
+        const container = (try self.field(ok, ok_ty, "container")).value;
+        const rest = (try self.field(ok, ok_ty, "rest")).value;
+        const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, union_ty));
+        defer self.b.allocator.free(tags);
+        for (tags) |tag_info| {
+            const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
+            const miss = try self.branchIf(try self.lowLevelLayout(.str_is_eq, &.{ tag_name, literal }, .bool));
+            const payload_types = try self.b.allocator.dupe(TypeId, program_.store.span(tag_info.payloads));
+            defer self.b.allocator.free(payload_types);
+            const payloads = try self.b.allocator.alloc(LocalId, payload_types.len);
+            defer self.b.allocator.free(payloads);
+            const count = try self.u64Value(payload_types.len);
+            var cursor = rest;
+            for (payload_types, payloads, 0..) |payload_ty, *payload_value, index| {
+                const reached = try self.callFormat(codec_protocol.parse_tag_payload, union_ty, &.{ self.encoding, container, cursor, try self.u64Value(index), count });
+                const parsed = try self.parseWith(payload_ty, try self.unwrap(reached.value, reached.ty, on_err), ret_ty, on_err);
+                payload_value.* = parsed.value;
+                cursor = parsed.rest;
+            }
+            const ended = try self.callFormat(codec_protocol.parse_tag_end, union_ty, &.{ self.encoding, container, cursor, count });
+            const after = try self.unwrap(ended.value, ended.ty, on_err);
+            try self.ret(try self.parsedOk(ret_ty, try self.b.buildTag(value_ty, tag_info.name, payloads), after));
+            self.b.hole = miss;
+        }
+        const unknown = try self.callFormat(codec_protocol.unknown_tag, null, &.{ self.encoding, tag_name });
+        try self.failWith(unknown.value, (try requireTry(program_, ret_ty)).err, on_err);
     }
 
     /// A record: one loop over the format's field events. Each field's slot
@@ -3389,89 +3307,6 @@ const Gen = struct {
                 invariant("a field handle has an unexpected field");
         }
         return self.b.buildStruct(handle_ty, &values);
-    }
-
-    /// The function type of a union's spec: the options record of
-    /// `ParseTagUnionSpec.parse` at the format method's encoding, state,
-    /// and error row, to the parse result.
-    fn specType(self: *Gen, method_fn: TypeId) Allocator.Error!TypeId {
-        const program_ = self.program();
-        const encoding_ty = fnArgs(program_, method_fn)[0];
-        const state_ty = fnArgs(program_, method_fn)[2];
-        const result_ty = fnRet(program_, method_fn);
-        const parts = try requireTry(program_, result_ty);
-        const u64_ty = try self.u64Ty();
-        const step_result = try self.tryType(result_ty, state_ty, parts.err);
-        const start_fn = try self.store().intern(.{ .function = .{ .args = &.{ state_ty, u64_ty }, .ret = step_result, .effectful = false } });
-        const next_fn = try self.store().intern(.{ .function = .{ .args = &.{ state_ty, u64_ty, u64_ty }, .ret = step_result, .effectful = false } });
-        var fields = [_]types.Field{
-            .{ .name = try self.name("encoding"), .ty = encoding_ty, .kind = .inline_slot },
-            .{ .name = try self.name("finish_payloads"), .ty = start_fn, .kind = .inline_slot },
-            .{ .name = try self.name("missing"), .ty = parts.err, .kind = .inline_slot },
-            .{ .name = try self.name("next_payload"), .ty = next_fn, .kind = .inline_slot },
-            .{ .name = try self.name("start_payloads"), .ty = start_fn, .kind = .inline_slot },
-            .{ .name = try self.name("state"), .ty = state_ty, .kind = .inline_slot },
-            .{ .name = try self.name("tag"), .ty = try self.strTy(), .kind = .inline_slot },
-        };
-        std.mem.sort(types.Field, &fields, self.store(), struct {
-            fn lessThan(s: *types.Store, a: types.Field, b: types.Field) bool {
-                return s.nameLessThan(a.name, b.name);
-            }
-        }.lessThan);
-        const options = try self.store().intern(.{ .record = .{ .fields = &fields, .ext = null } });
-        return self.store().intern(.{ .function = .{ .args = &.{options}, .ret = result_ty, .effectful = false } });
-    }
-
-    /// A union's spec: match the tag name the format read, then parse that
-    /// tag's payloads between the format's payload callbacks.
-    fn lowerTagSpec(self: *Gen, union_ty: TypeId) Allocator.Error!void {
-        const program_ = self.program();
-        const frame = try self.beginErased();
-        _ = self.bindCallbackCaptures(frame.captures);
-        const worker = self.b.currentWorker().*;
-        const ret_ty = worker.ret;
-        const options_ty = worker.params[0];
-        const options = frame.args[0];
-        const tag_name = (try self.field(options, options_ty, "tag")).value;
-        self.encoding = (try self.field(options, options_ty, "encoding")).value;
-        const state = (try self.field(options, options_ty, "state")).value;
-        const start_fn = try self.field(options, options_ty, "start_payloads");
-        const next_fn = try self.field(options, options_ty, "next_payload");
-        const finish_fn = try self.field(options, options_ty, "finish_payloads");
-        const missing = (try self.field(options, options_ty, "missing")).value;
-        const on_err: OnErr = .{ .ret = ret_ty };
-        const value_ty = for (recordFields(program_, try self.b.structuralType((try requireTry(program_, ret_ty)).ok))) |field_info| {
-            if (std.mem.eql(u8, self.store().nameText(field_info.name), "value")) break field_info.ty;
-        } else invariant("a tag-union spec's result has no value");
-        const tags = try self.b.allocator.dupe(types.Tag, unionTags(program_, union_ty));
-        defer self.b.allocator.free(tags);
-        for (tags) |tag_info| {
-            const literal = try self.b.strLiteral(program_.store.nameText(tag_info.name));
-            const miss = try self.branchIf(try self.lowLevelLayout(.str_is_eq, &.{ tag_name, literal }, .bool));
-            const payload_types = try self.b.allocator.dupe(TypeId, program_.store.span(tag_info.payloads));
-            defer self.b.allocator.free(payload_types);
-            const count = try self.u64Value(payload_types.len);
-            const started = try self.b.emitErasedCall(start_fn.value, start_fn.ty, &.{ state, count }, fnRet(program_, start_fn.ty));
-            var cursor = try self.unwrap(started, fnRet(program_, start_fn.ty), on_err);
-            const payloads = try self.b.allocator.alloc(LocalId, payload_types.len);
-            defer self.b.allocator.free(payloads);
-            for (payload_types, payloads, 0..) |payload_ty, *payload_value, index| {
-                const parsed = try self.parseWith(payload_ty, cursor, ret_ty, on_err);
-                payload_value.* = parsed.value;
-                cursor = parsed.rest;
-                if (index + 1 < payload_types.len) {
-                    const separated = try self.b.emitErasedCall(next_fn.value, next_fn.ty, &.{ cursor, try self.u64Value(index + 1), count }, fnRet(program_, next_fn.ty));
-                    cursor = try self.unwrap(separated, fnRet(program_, next_fn.ty), on_err);
-                }
-            }
-            const finished_try = try self.b.emitErasedCall(finish_fn.value, finish_fn.ty, &.{ cursor, count }, fnRet(program_, finish_fn.ty));
-            const rest = try self.unwrap(finished_try, fnRet(program_, finish_fn.ty), on_err);
-            try self.ret(try self.parsedOk(ret_ty, try self.b.buildTag(value_ty, tag_info.name, payloads), rest));
-            self.b.hole = miss;
-        }
-        // A tag name the union lacks.
-        try self.ret(try self.tryErr(ret_ty, missing));
-        try self.finishErased(frame);
     }
 
     // -- Field sets --

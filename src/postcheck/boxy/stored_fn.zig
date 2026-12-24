@@ -995,10 +995,6 @@ const MetadataReader = struct {
                         try self.typeRef();
                         try self.typeRef();
                     },
-                    .type_and_name => {
-                        try self.typeRef();
-                        try self.name();
-                    },
                     .type_and_word => {
                         try self.typeRef();
                         _ = try self.word();
@@ -1558,10 +1554,6 @@ const Encoder = struct {
                         try self.typeOf(input.typeOf());
                         try self.typeOf(input.typeOf());
                     },
-                    .type_and_name => {
-                        try self.typeOf(input.typeOf());
-                        try self.name(try input.name());
-                    },
                     .type_and_word => {
                         try self.typeOf(input.typeOf());
                         try self.word(input.word());
@@ -1671,10 +1663,6 @@ const Encoder = struct {
                     .types => {
                         try self.typeOf(@fromBackingInt(piece.a));
                         try self.typeOf(@fromBackingInt(piece.b));
-                    },
-                    .type_and_name => {
-                        try self.typeOf(@fromBackingInt(piece.a));
-                        try self.name(@fromBackingInt(piece.b));
                     },
                     .type_and_word => {
                         try self.typeOf(@fromBackingInt(piece.a));
@@ -2006,10 +1994,6 @@ const Decoder = struct {
                     .types => {
                         a = @backingInt(self.typeOf());
                         b_operand = @backingInt(self.typeOf());
-                    },
-                    .type_and_name => {
-                        a = @backingInt(self.typeOf());
-                        b_operand = @backingInt(try self.name());
                     },
                     .type_and_word => {
                         a = @backingInt(self.typeOf());
