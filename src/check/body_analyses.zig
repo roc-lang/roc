@@ -53,7 +53,9 @@ pub const NodeFlags = packed struct(u8) {
     recursive_decl: bool = false,
     /// A binder bound by a recursive value declaration.
     recursive_binder: bool = false,
-    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`).
+    /// The binder of a local scheme alias (`bindsLocalSchemeAlias`), or of a
+    /// name on the chain from a method to the local function it names
+    /// (`Builder.markMethodAliases`).
     scheme_alias_binder: bool = false,
     /// A defaulted-field default expression.
     default: bool = false,
@@ -956,12 +958,18 @@ pub const ModuleIndex = struct {
         fn indexDeclarations(self: *Builder) Allocator.Error!void {
             const env = self.env;
             const store = &env.store;
+            // Associated values of body-local types that name another local.
+            var named_values: std.ArrayList(PatternId) = .empty;
+            defer named_values.deinit(self.allocator);
+            var decl_exprs = collections.DenseMap(PatternId, ExprId).init(self.allocator);
+            defer decl_exprs.deinit();
             for (env.method_defs.entries.items()) |entry| {
                 if (store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
                 const statement: StatementId = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
                 const decl = store.statementView(statement).s_decl.decode();
-                if (store.exprKind(decl.expr) != .e_runtime_error) continue;
-                self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                const kind = store.exprKind(decl.expr);
+                if (kind == .e_runtime_error) self.node_flags[@backingInt(statement)].rejected_method_decl = true;
+                if (kind == .e_lookup_local) try named_values.append(self.allocator, decl.pattern);
             }
 
             var recursively_referenced = collections.DenseMap(u32, void).init(self.allocator);
@@ -983,6 +991,7 @@ pub const ModuleIndex = struct {
                 const statement: StatementId = @fromBackingInt(@intCast(raw));
                 const data = store.statementAs(statement, .s_decl) orelse continue;
                 const decl = data;
+                if (named_values.items.len > 0) try decl_exprs.put(decl.pattern, decl.expr);
                 if (self.node_flags[@backingInt(decl.pattern)].promoted_pattern) continue;
                 if (bindsLocalSchemeAlias(env, decl.pattern, decl.expr)) {
                     self.node_flags[@backingInt(decl.pattern)].scheme_alias_binder = true;
@@ -1008,6 +1017,38 @@ pub const ModuleIndex = struct {
                 self.node_flags[@backingInt(statement)].recursive_decl = true;
                 for (binders.items) |binder| self.node_flags[@backingInt(binder)].recursive_binder = true;
             }
+            for (named_values.items) |pattern| self.markMethodAliases(pattern, &decl_exprs);
+        }
+
+        /// Mark the associated value `pattern` as an alias when its chain of
+        /// local names reaches a function. It is then a method, which owns no
+        /// value (design.md "Methods Never Capture"): a use of it lowers the
+        /// function it names. Every name on the chain is marked with it.
+        fn markMethodAliases(self: *Builder, pattern: PatternId, decl_exprs: *const collections.DenseMap(PatternId, ExprId)) void {
+            const store = &self.env.store;
+            const function = self.chainFunction(pattern, decl_exprs) orelse return;
+            var name = pattern;
+            while (name != function) {
+                self.node_flags[@backingInt(name)].scheme_alias_binder = true;
+                name = store.exprView(decl_exprs.get(name).?).e_lookup_local.get(.pattern_idx);
+            }
+        }
+
+        /// The binder of the lambda or closure that the chain of local names
+        /// starting at `pattern` reaches, if it reaches one.
+        fn chainFunction(self: *Builder, pattern: PatternId, decl_exprs: *const collections.DenseMap(PatternId, ExprId)) ?PatternId {
+            const store = &self.env.store;
+            var name = pattern;
+            // Each hop follows one declaration, so a chain longer than their
+            // number repeats, and reaches no function.
+            for (0..decl_exprs.count()) |_| {
+                const expr = decl_exprs.get(name) orelse return null;
+                const kind = store.exprKind(expr);
+                if (kind == .e_lambda or kind == .e_closure) return name;
+                if (kind != .e_lookup_local) return null;
+                name = store.exprView(expr).e_lookup_local.get(.pattern_idx);
+            }
+            return null;
         }
     };
 };

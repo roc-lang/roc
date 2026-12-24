@@ -9713,12 +9713,17 @@ local procedure a dispatch selects directly as its nested worker, and treats a
 method selection with runtime captures as an invariant failure.
 
 The checked method registry also determines how a local method declaration
-becomes a value. Its captures of other local procedures are immutable callable
-graph edges, reserved before following a recursive edge, rather than reads of
-declaration-order-dependent runtime binders. The graph retains its declaration
-instance, instantiated type inputs, and callable representation. This rule
-does not apply to ordinary closures, whose invocation-specific values remain
-runtime captures even when their code is identical.
+becomes a value. A method bound to a name rather than a lambda (`g = C.f`) owns
+no value: whether or not its type has variables, it is an alias like a scheme
+alias (`ModuleIndex.isSchemeAlias`), and each use lowers the function its chain
+of names reaches. A method that refers to it therefore captures nothing for it,
+and the two may be recursive. A method's captures of other local procedures are
+immutable callable graph edges, reserved before following a recursive edge,
+rather than reads of declaration-order-dependent runtime binders. The graph
+retains its declaration instance, instantiated type inputs, and callable
+representation. This rule does not apply to ordinary closures, whose
+invocation-specific values remain runtime captures even when their code is
+identical.
 
 ### Body-Local Type Context
 

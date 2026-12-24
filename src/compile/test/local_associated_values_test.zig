@@ -170,3 +170,56 @@ test "local associated values: a type's values and a nested type's values read e
         \\main! = |_args| if offset(7.U64) == (22, 22) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local associated values: a method calls a sibling bound to another method" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\offset = |m| {
+        \\    outer : U64 -> U64
+        \\    outer = |n| n + 10
+        \\    named = outer
+        \\    C := [C(U64)].{
+        \\        double : U64 -> U64
+        \\        double = |n| n * 2
+        \\        same : U64 -> U64
+        \\        same = C.double
+        \\        add_ten : U64 -> U64
+        \\        add_ten = named
+        \\        both : U64 -> U64
+        \\        both = |n| C.same(n) + C.add_ten(n)
+        \\    }
+        \\    C.both(m)
+        \\}
+        \\
+        \\main! = |_args| if offset(7.U64) == 31 { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: a method is recursive through a sibling bound to it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        f : U64 -> U64
+        \\        f = |n| if n == 0 { 9 } else { C.g(n - 1) }
+        \\        g : U64 -> U64
+        \\        g = C.f
+        \\    }
+        \\    C.g(m)
+        \\}
+        \\
+        \\main! = |_args| if offset(7.U64) == 9 { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local associated values: an unannotated method is recursive through a sibling bound to it" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\offset = |m| {
+        \\    C := [C(U64)].{
+        \\        f = |n| if n == 0 { 9 } else { C.g(n - 1) }
+        \\        g = C.f
+        \\    }
+        \\    C.g(m)
+        \\}
+        \\
+        \\main! = |_args| if offset(7.U64) == 9 { Ok({}) } else { Err(Exit(1)) }
+    );
+}
