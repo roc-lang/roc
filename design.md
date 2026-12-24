@@ -6951,23 +6951,21 @@ written in, whether the type is declared at the top level or in a function
 body. Canonicalization adds the associated values, `expect`s and nested type
 declarations of a type declared in a function body to the enclosing block as
 statements, in source order, directly after the type's declaration; it does not
-order them, because
-which of them a lookup through an alias names is the checker's answer
-(Associated Item Lookup Through Aliases). When checking enters a block, before
-its first statement, it puts each such run of statements in dependency order
-in place (`Check.orderLocalAssociatedStatements`,
+order them, because which of them a lookup through an alias names is the
+checker's answer (Associated Item Lookup Through Aliases). When checking enters
+a block, before its first statement, it puts each such run of statements in
+dependency order in place (`Check.orderLocalAssociatedStatements`,
 `DependencyGraph.orderLocalAssociatedStatements`): a depth-first walk in source
 order that emits each statement after the ones it names, so statements keep
 their source order except that a value another one names moves ahead of it. The
 type declarations of a run evaluate nothing and go first. A run covers the
-values of nested types too, since they and the outer type's values may name each
-other. Types declared one after the other share a run, which changes nothing:
-a declaration is in scope only after it, so an earlier type's values never name
-a later type's.
-References are the ones the top-level check order counts, lambda bodies
-included. A block's statements are checked, evaluated and lowered in that one
-order, so no later stage meets a statement that names an associated value ahead
-of its binding.
+values of nested types too, since they and the outer type's values may name
+each other. Types declared one after the other share a run, which changes
+nothing: a declaration is in scope only after it, so an earlier type's values
+never name a later type's. References are the ones the top-level check order
+counts, lambda bodies included. A block's statements are checked, evaluated and
+lowered in that one order, so no later stage meets a statement that names an
+associated value ahead of its binding.
 
 Functions may name each other in a cycle. Associated values that are not
 functions may not, and each value in such a cycle is reported as a circular
@@ -9639,27 +9637,26 @@ settle, each lineage selecting one adds that reference for the candidates
 enclosing the lineage's outermost dispatch site, recorded when the site's
 constraint was created. The captures canonicalization lists are not that proof:
 they omit local functions and globally resolvable patterns, and a value named
-through an alias. A
-declaration is a local function by the parser's declaration form: its body is
-a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
-is the same classification the checked local-procedure role makes from the
-declaration's canonical lambda or closure. A promoted
-local procedure outputs a `promoted_proc` checked statement in place of its
-binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
-pattern's scheme; references resolve to `promoted_top_level_proc`, so it
-specializes exactly like a top-level procedure. Hoisting treats a lookup of it
-as known, so a top-level-equivalent call through a local helper is selected
-as a hoisted root. Lexically context-dependent local procedures are unchanged.
-A method declared by a type in a function body is such a local binding: the
-method registry resolves its dispatch target to the promoted template when
-checking promoted it, and to the local procedure otherwise. A dispatch whose
-selected target is an unpromoted local procedure, or derives a dispatch that
-selects one, needs that procedure's declaration context, so post-solve root
-pruning never keeps a root containing one. The same holds for a structural
-comparison or hash whose component dispatch selects one, and for a lookup
-whose instantiated scheme requirement resolves to one. A method's local
-procedure is the binding's own lambda or closure, or the local function its
-chain of local bindings reaches, as the method registry resolves it.
+through an alias. A declaration is a local function by the parser's declaration
+form: its body is a lambda, with grouping parentheses transparent, so `f = (|x|
+x)` is one. This is the same classification the checked local-procedure role
+makes from the declaration's canonical lambda or closure. A promoted local
+procedure outputs a `promoted_proc` checked statement in place of its binding,
+its own procedure template (`ProcBaseKind.promoted_local`), and its pattern's
+scheme; references resolve to `promoted_top_level_proc`, so it specializes
+exactly like a top-level procedure. Hoisting treats a lookup of it as known, so
+a top-level-equivalent call through a local helper is selected as a hoisted
+root. Lexically context-dependent local procedures are unchanged. A method
+declared by a type in a function body is such a local binding: the method
+registry resolves its dispatch target to the promoted template when checking
+promoted it, and to the local procedure otherwise. A dispatch whose selected
+target is an unpromoted local procedure, or derives a dispatch that selects
+one, needs that procedure's declaration context, so post-solve root pruning
+never keeps a root containing one. The same holds for a structural comparison
+or hash whose component dispatch selects one, and for a lookup whose
+instantiated scheme requirement resolves to one. A method's local procedure is
+the binding's own lambda or closure, or the local function its chain of local
+bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
 selects. Only a module that declares a method in a function body can select a
@@ -24089,13 +24086,13 @@ through an alias and retired every use of an erroneous value. The captures
 canonicalization lists on a closure predate both, and no stage after checking
 reads them. An ordinary local function is not a binder read: a use of it
 constructs the function from its declaration. The exception is a local function
-that captures a reassignable binder, which keeps the value the binder had at its
-declaration. A site outside that function's body that selects it also lists the
-function's own binder (`CheckedCapture.Kind.snapshotting_proc`), because the
-binder's value in the enclosing frame may have changed since. A site's needs propagate to its lexical
-parent the same way, and the walk records which site binds each binder so the
-subtraction is exact. Recursive selections make this a least fixpoint, solved
-after the walk over the recorded selections.
+that captures a reassignable binder, which keeps the value the binder had at
+its declaration. A site outside that function's body that selects it also lists
+the function's own binder (`CheckedCapture.Kind.snapshotting_proc`), because
+the binder's value in the enclosing frame may have changed since. A site's
+needs propagate to its lexical parent the same way, and the walk records which
+site binds each binder so the subtraction is exact. Recursive selections make
+this a least fixpoint, solved after the walk over the recorded selections.
 
 Monotype's capture identity for a nested procedure (lambda, closure, or local
 procedure) is the types, in the requesting frame, of the binders its site's

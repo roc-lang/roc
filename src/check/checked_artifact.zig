@@ -21543,9 +21543,9 @@ const NestedProcSiteBuilder = struct {
     }
 
     /// Record that the innermost open site's own body selects the local
-    /// procedure `local`. The enclosing
-    /// template body holds every binder a procedure it selects needs, so a
-    /// selection outside every site records nothing.
+    /// procedure `local`. The enclosing template body holds every binder a
+    /// procedure it selects needs, so a selection outside every site records
+    /// nothing.
     fn selectLocalProc(self: *NestedProcSiteBuilder, local: LocalProcedureBinding) Allocator.Error!void {
         const site = self.innermostOpenSite() orelse return;
         try self.selected_procs.append(self.allocator, .{ .site = site, .proc_expr = local.expr, .binder = local.binder });
