@@ -27,6 +27,8 @@ pub const CanonicalNames = @import("canonical_names.zig");
 pub const CheckedNames = CanonicalNames;
 pub const CanonicalTypeKeys = @import("canonical_type_keys.zig");
 pub const StaticDispatchRegistry = @import("static_dispatch_registry.zig");
+/// The format methods derived codecs call for containers and tags.
+pub const CodecProtocol = @import("codec_protocol.zig");
 pub const CheckedTraverse = @import("checked_traverse.zig");
 pub const CheckedReachability = @import("checked_reachability.zig");
 pub const HoistRoots = @import("can").HoistRoots;

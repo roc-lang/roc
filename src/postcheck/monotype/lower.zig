@@ -4,6 +4,7 @@ const std = @import("std");
 const FixedPoint = @import("../fixed_point.zig");
 const TypeDigestHasher = @import("base").TypeDigestHasher;
 const check = @import("check");
+const codec_protocol = check.CodecProtocol;
 const can = @import("can");
 const builtins = @import("builtins");
 const base = @import("base");
@@ -60848,7 +60849,7 @@ const BodyContext = struct {
     ) Allocator.Error!*const FrozenPreparedCodecCall {
         const method_name = switch (kind) {
             .parser => "parse_dict_start",
-            .encoder => "encode_dict",
+            .encoder => codec_protocol.WriteContainer.dict.methods().start,
         };
         return try self.frozenFormatCodecCallInner(kind, method_name, dict_cursor.contract_view, dict_cursor.contract_derivation, dict_cursor, mark_mode);
     }
@@ -61859,14 +61860,36 @@ const BodyContext = struct {
         ret_ty: Type.TypeId,
     };
 
-    /// A container encoder's element loop over `len_local`, writing each
-    /// element through `writer_expr`.
+    /// The format methods writing one container, and the types they pass on.
+    const EncodeContainer = struct {
+        methods: codec_protocol.WriteContainer.Methods,
+        cursor: CheckedCodecCursor,
+        state_ty: Type.TypeId,
+        ret_ty: Type.TypeId,
+        /// What the format keeps about the container between its methods.
+        container_ty: Type.TypeId,
+        /// The result of every method but the last: `Try({ container :
+        /// container, rest : state }, err)`.
+        step_ty: Type.TypeId,
+        container_field: names.RecordFieldNameId,
+        rest_field: names.RecordFieldNameId,
+    };
+
+    /// How far a container has been written.
+    const EncodePosition = struct {
+        container: DraftExprId,
+        state: DraftExprId,
+    };
+
+    /// A container encoder's element loop from index zero to `len_local`.
     const EncodeLoop = struct {
-        method: EncodeContainerMethod,
-        len_local: DraftLocalId,
+        container: EncodeContainer,
+        started: EncodeWritten,
         index_local: DraftLocalId,
-        loop_state_local: DraftLocalId,
-        writer_expr: DraftExprId,
+        container_local: DraftLocalId,
+        state_local: DraftLocalId,
+        /// The state each pass starts from.
+        head: EncodePosition,
     };
 
     /// One pending piece of a generated encoder. Each piece allocates its
@@ -61874,8 +61897,6 @@ const BodyContext = struct {
     /// direct walk would, waiting on a frame for each component it encodes.
     const EncodeTask = union(enum) {
         shape: struct { inputs: EncodeInputs, value: EncodeValue, enter_contract: bool = false, value_local: DraftLocalId = undefined, backing_local: DraftLocalId = undefined, backing_ty: Type.TypeId = undefined },
-        /// A callback lambda writing the value into the state it is given.
-        value_thunk: struct { inputs: EncodeInputs, value_ty: Type.TypeId, value_expr: DraftExprId, state_ty: Type.TypeId, ret_ty: Type.TypeId, state_local: DraftLocalId = undefined, thunk_ty: Type.TypeId = undefined },
         /// A call to the helper encoding the value's type.
         helper_call: struct { inputs: EncodeInputs, value: EncodeValue, enter_contract: bool = false },
         /// The helper encoding values of a type.
@@ -61893,56 +61914,56 @@ const BodyContext = struct {
             state_local: DraftLocalId = undefined,
             encoding_local: DraftLocalId = undefined,
         },
-        tuple: struct { inputs: EncodeInputs, value: EncodeValue, item_tys: []Type.TypeId, u64_ty: Type.TypeId = undefined, method: EncodeContainerMethod = undefined, body_state_local: DraftLocalId = undefined, writer_local: DraftLocalId = undefined },
-        /// Tuple items or tag payloads written one after another, each
-        /// sequenced after the previous item's state.
+        /// Tuple items or tag payloads written one after another.
         items: struct {
             inputs: EncodeInputs,
+            value: EncodeValue,
             kind: enum { tuple_items, tag_payloads },
+            /// The tag, when its payloads are the items.
             tag_name: ?names.TagNameId = null,
-            value_expr: DraftExprId,
             item_tys: []const Type.TypeId,
-            payload_exprs: []const DraftExprId,
-            state_expr: DraftExprId,
-            method: EncodeContainerMethod,
-            writer_expr: DraftExprId,
+            owned_item_tys: []Type.TypeId = &.{},
+            payload_exprs: []const DraftExprId = &.{},
+            container: EncodeContainer = undefined,
+            position: EncodePosition = undefined,
             index: usize = 0,
-            written: std.ArrayList(EncodeWrittenItem) = .empty,
+            written: std.ArrayList(EncodeWritten) = .empty,
         },
         /// `list_local` binds a list that is not already a local read: the
         /// length and every item's read in the loop read it.
-        list: struct { inputs: EncodeInputs, value: EncodeValue, elem_ty: Type.TypeId, elem_cursor: CheckedCodecCursor, loop: EncodeLoop = undefined, body_state_local: DraftLocalId = undefined, writer_local: DraftLocalId = undefined, len_value: DraftExprId = undefined, u64_ty: Type.TypeId = undefined, list_ty: Type.TypeId = undefined, list_local: ?DraftLocalId = null },
+        list: struct {
+            inputs: EncodeInputs,
+            value: EncodeValue,
+            elem_ty: Type.TypeId,
+            elem_cursor: CheckedCodecCursor,
+            loop: EncodeLoop = undefined,
+            len_local: DraftLocalId = undefined,
+            len_value: DraftExprId = undefined,
+            list_ty: Type.TypeId = undefined,
+            list_local: ?DraftLocalId = null,
+            element_expr: DraftExprId = undefined,
+            element_local: DraftLocalId = undefined,
+            position: EncodePosition = undefined,
+            written: std.ArrayList(EncodeWritten) = .empty,
+        },
         dict: struct {
             inputs: EncodeInputs,
             value: EncodeValue,
             key_ty: Type.TypeId,
             item_ty: Type.TypeId,
             loop: EncodeLoop = undefined,
+            len_local: DraftLocalId = undefined,
+            len_value: DraftExprId = undefined,
             entries_local: DraftLocalId = undefined,
             entries_ty: Type.TypeId = undefined,
             entries_expr: DraftExprId = undefined,
-            body_state_local: DraftLocalId = undefined,
-            writer_local: DraftLocalId = undefined,
-            len_value: DraftExprId = undefined,
-            u64_ty: Type.TypeId = undefined,
-        },
-        /// One pass of a list or dict element loop.
-        loop_body: struct { inputs: EncodeInputs, kind: enum { list, dict }, elem_ty: Type.TypeId, elem_cursor: CheckedCodecCursor, key_ty: Type.TypeId, entry_ty: Type.TypeId, value_expr: DraftExprId, loop: EncodeLoop, done_cond: DraftExprId = undefined, finish_body: DraftExprId = undefined },
-        list_element: struct { inputs: EncodeInputs, elem_ty: Type.TypeId, elem_cursor: CheckedCodecCursor, value_expr: DraftExprId, loop: EncodeLoop, element_expr: DraftExprId = undefined, element_local: DraftLocalId = undefined, index_expr: DraftExprId = undefined },
-        dict_entry: struct {
-            inputs: EncodeInputs,
-            key_ty: Type.TypeId,
-            value_ty: Type.TypeId,
-            entry_ty: Type.TypeId,
-            entries_expr: DraftExprId,
-            loop: EncodeLoop,
-            index_expr: DraftExprId = undefined,
             item_value_expr: DraftExprId = undefined,
-            key_writer: DraftExprId = undefined,
+            position: EncodePosition = undefined,
+            written: std.ArrayList(EncodeWritten) = .empty,
         },
-        key_thunk: struct { inputs: EncodeInputs, dict_cursor: CheckedCodecCursor, key_ty: Type.TypeId, key_expr: DraftExprId, state_ty: Type.TypeId, ret_ty: Type.TypeId, state_local: DraftLocalId = undefined, thunk_ty: Type.TypeId = undefined },
         key_to_state: struct { inputs: EncodeInputs, dict_cursor: CheckedCodecCursor, value: EncodeValue, start_expr: DraftExprId = undefined, opened_local: DraftLocalId = undefined },
         null_try: struct { inputs: EncodeInputs, value: EncodeValue, info: TryNullInfo, ok_pat: DraftPatId = undefined, try_info: TryInfo = undefined },
+        /// Record fields written one after another.
         record: struct {
             inputs: EncodeInputs,
             value: EncodeValue,
@@ -61950,21 +61971,8 @@ const BodyContext = struct {
             renamed_field_locals: []const DraftLocalId = &.{},
             owned_renamed_field_locals: ?[]DraftLocalId = null,
             owned_renamed_field_values: ?[]DraftExprId = null,
-            u64_ty: Type.TypeId = undefined,
-            method: EncodeContainerMethod = undefined,
-            body_state_local: DraftLocalId = undefined,
-            writer_local: DraftLocalId = undefined,
-        },
-        /// Record fields written one after another, each sequenced after the
-        /// previous field's state.
-        record_fields: struct {
-            inputs: EncodeInputs,
-            value_expr: DraftExprId,
-            record_fields: []const Type.Field,
-            renamed_field_locals: []const DraftLocalId,
-            state_expr: DraftExprId,
-            method: EncodeContainerMethod,
-            writer_expr: DraftExprId,
+            container: EncodeContainer = undefined,
+            position: EncodePosition = undefined,
             index: usize = 0,
             field_value_expr: DraftExprId = undefined,
             field_form: enum { present, optional, slot } = .present,
@@ -61972,10 +61980,11 @@ const BodyContext = struct {
             field_try_info: TryInfo = undefined,
             slot: Builder.OptionalSlotInfo = undefined,
             present_pat: DraftPatId = undefined,
-            written: std.ArrayList(EncodeWrittenItem) = .empty,
+            written: std.ArrayList(EncodeWritten) = .empty,
+            /// What writes a field that may be missing when it is present.
+            present_written: std.ArrayList(EncodeWritten) = .empty,
+            present_position: EncodePosition = undefined,
         },
-        /// A present field's value written through the field writer.
-        present_field: struct { inputs: EncodeInputs, state_expr: DraftExprId, method: EncodeContainerMethod, renamed_field_expr: DraftExprId, writer_expr: DraftExprId, value_ty: Type.TypeId, value_expr: DraftExprId },
         tag_union: struct {
             inputs: EncodeInputs,
             value: EncodeValue,
@@ -61989,27 +61998,15 @@ const BodyContext = struct {
             payload_tys: []Type.TypeId = &.{},
             payload_exprs: []DraftExprId = &.{},
         },
-        tag_branch: struct {
-            inputs: EncodeInputs,
-            tag_union_ty: Type.TypeId,
-            tag: Type.Tag,
-            payload_exprs: []const DraftExprId,
-            payload_tys: []const Type.TypeId,
-            state_expr: DraftExprId,
-            state_ty: Type.TypeId,
-            ret_ty: Type.TypeId,
-            tag_name_expr: DraftExprId = undefined,
-            u64_ty: Type.TypeId = undefined,
-            method: EncodeContainerMethod = undefined,
-            body_state_local: DraftLocalId = undefined,
-            writer_local: DraftLocalId = undefined,
-        },
     };
 
-    /// A written item's result and the local its successor's state binds.
-    const EncodeWrittenItem = struct {
+    /// A fallible step of an encoder and the locals its result binds.
+    const EncodeWritten = struct {
         try_expr: DraftExprId,
-        done_local: DraftLocalId,
+        /// Binds the container a format method returned; writing a value
+        /// returns only a state.
+        container_local: ?DraftLocalId,
+        state_local: DraftLocalId,
     };
 
     const EncodeResult = union(enum) {
@@ -62022,9 +62019,6 @@ const BodyContext = struct {
         /// How many times the frame's task has been stepped. A tag union or
         /// record steps once per tag or field, so this is as wide as a span.
         stage: u32 = 0,
-        /// The callable-body demand scope this frame entered, left when the
-        /// frame finishes.
-        scope: ?CallableBodyDemandScope = null,
     };
 
     const EncodeStep = union(enum) {
@@ -62083,10 +62077,8 @@ const BodyContext = struct {
         }
     }
 
-    /// Leave the frame's demand scope and free what it owns. Idempotent.
+    /// Free what the frame owns. Idempotent.
     fn releaseEncodeFrame(self: *BodyContext, frame: *EncodeFrame) void {
-        if (frame.scope) |scope| scope.leave();
-        frame.scope = null;
         switch (frame.task) {
             .def => |*def| {
                 if (def.helper_plan) |plan| {
@@ -62100,11 +62092,20 @@ const BodyContext = struct {
                 }
                 def.plan_inputs = null;
             },
-            .tuple => |*tuple| {
-                self.allocator.free(tuple.item_tys);
-                tuple.item_tys = &.{};
+            .items => |*items| {
+                self.allocator.free(items.owned_item_tys);
+                items.owned_item_tys = &.{};
+                items.written.deinit(self.allocator);
+                items.written = .empty;
             },
-            .items => |*items| items.written.deinit(self.allocator),
+            .list => |*list| {
+                list.written.deinit(self.allocator);
+                list.written = .empty;
+            },
+            .dict => |*dict| {
+                dict.written.deinit(self.allocator);
+                dict.written = .empty;
+            },
             .record => |*record| {
                 self.allocator.free(record.record_fields);
                 record.record_fields = &.{};
@@ -62112,8 +62113,11 @@ const BodyContext = struct {
                 record.owned_renamed_field_locals = null;
                 if (record.owned_renamed_field_values) |values| self.allocator.free(values);
                 record.owned_renamed_field_values = null;
+                record.written.deinit(self.allocator);
+                record.written = .empty;
+                record.present_written.deinit(self.allocator);
+                record.present_written = .empty;
             },
-            .record_fields => |*fields| fields.written.deinit(self.allocator),
             .tag_union => |*tag_union| {
                 self.allocator.free(tag_union.tags);
                 tag_union.tags = &.{};
@@ -62124,7 +62128,7 @@ const BodyContext = struct {
                 self.allocator.free(tag_union.payload_exprs);
                 tag_union.payload_exprs = &.{};
             },
-            .shape, .value_thunk, .helper_call, .list, .dict, .loop_body, .list_element, .dict_entry, .key_thunk, .key_to_state, .null_try, .present_field, .tag_branch => {},
+            .shape, .helper_call, .key_to_state, .null_try => {},
         }
     }
 
@@ -62137,28 +62141,6 @@ const BodyContext = struct {
         frame.stage += 1;
         switch (frame.task) {
             .shape => |*task| return try self.stepEncodeShape(task, stage, input),
-            .value_thunk => |*task| {
-                if (stage == 0) {
-                    task.thunk_ty = try self.encodeValueThunkType(task.state_ty, task.ret_ty);
-                    task.state_local = try self.addLocal(self.builder.symbols.fresh(), task.state_ty);
-                    frame.scope = try self.enterCallableBodyDemandScope(&.{task.state_ty}, &.{ task.value_ty, task.inputs.encoding_ty });
-                    return .{ .child = .{ .helper_call = .{ .inputs = task.inputs, .value = .{
-                        .shape_ty = task.value_ty,
-                        .value_expr = task.value_expr,
-                        .state_expr = try self.localExpr(task.state_local, task.state_ty),
-                        .state_ty = task.state_ty,
-                        .ret_ty = task.ret_ty,
-                    } } } };
-                }
-                frame.scope.?.leave();
-                frame.scope = null;
-                return encodeExpr(try self.lowerGeneratedCodecCallbackLambda(
-                    .encoder,
-                    task.thunk_ty,
-                    &.{.{ .local = task.state_local, .ty = task.state_ty }},
-                    input.?.expr,
-                ));
-            },
             .helper_call => |*task| {
                 if (stage == 0) {
                     if (!task.enter_contract) {
@@ -62208,292 +62190,9 @@ const BodyContext = struct {
                 }));
             },
             .def => |*task| return try self.stepEncodeDef(task, stage, input),
-            .tuple => |*task| {
-                if (stage == 0) {
-                    task.u64_ty = try self.primitiveType(.u64);
-                    const tuple_ty = try self.exprType(task.value.value_expr);
-                    task.method = try self.resolveEncodeContainerMethod("encode_tuple", .tuple, task.inputs.cursor, task.value.state_ty, task.value.ret_ty);
-                    task.body_state_local = try self.addLocal(self.builder.symbols.fresh(), task.method.container_state_ty);
-                    task.writer_local = try self.addLocal(self.builder.symbols.fresh(), task.method.writer_ty);
-                    frame.scope = try self.enterCallableBodyDemandScope(
-                        &.{ task.method.container_state_ty, task.method.writer_ty },
-                        &.{ tuple_ty, task.inputs.encoding_ty },
-                    );
-                    return .{ .child = .{ .items = .{
-                        .inputs = task.inputs,
-                        .kind = .tuple_items,
-                        .value_expr = task.value.value_expr,
-                        .item_tys = task.item_tys,
-                        .payload_exprs = &.{},
-                        .state_expr = try self.localExpr(task.body_state_local, task.method.container_state_ty),
-                        .method = task.method,
-                        .writer_expr = try self.localExpr(task.writer_local, task.method.writer_ty),
-                    } } };
-                }
-                frame.scope.?.leave();
-                frame.scope = null;
-                const u64_ty = task.u64_ty;
-                const body_lambda = try self.lowerGeneratedCodecCallbackLambda(
-                    .encoder,
-                    task.method.body_ty,
-                    &.{
-                        .{ .local = task.body_state_local, .ty = task.method.container_state_ty },
-                        .{ .local = task.writer_local, .ty = task.method.writer_ty },
-                    },
-                    input.?.expr,
-                );
-                return encodeExpr(try self.lowerEncodeContainerMethodCall(
-                    task.method,
-                    &.{ task.value.state_expr, try self.intLiteralExpr(@intCast(task.item_tys.len), u64_ty), body_lambda },
-                ));
-            },
-            .items => |*task| {
-                if (stage != 0) {
-                    const item_writer = input.?.expr;
-                    const item_try = try self.addExpr(.{
-                        .ty = task.method.container_result_ty,
-                        .data = .{ .call_value = .{
-                            .callee = task.writer_expr,
-                            .args = try self.addExprSpan(&[_]DraftExprId{ task.state_expr, item_writer }),
-                        } },
-                    });
-                    const item_done_local = try self.addLocal(self.builder.symbols.fresh(), task.method.container_state_ty);
-                    try task.written.append(self.allocator, .{ .try_expr = item_try, .done_local = item_done_local });
-                    task.state_expr = try self.localExpr(item_done_local, task.method.container_state_ty);
-                    task.index += 1;
-                }
-                if (task.index < task.item_tys.len) {
-                    const item_ty = task.item_tys[task.index];
-                    const item_expr = switch (task.kind) {
-                        .tuple_items => try self.addExpr(.{ .ty = item_ty, .data = .{ .tuple_access = .{
-                            .tuple = task.value_expr,
-                            .elem_index = @intCast(task.index),
-                        } } }),
-                        .tag_payloads => task.payload_exprs[task.index],
-                    };
-                    var child_inputs = task.inputs;
-                    child_inputs.cursor = switch (task.kind) {
-                        .tuple_items => stepCursorTupleItem(task.inputs.cursor, task.index),
-                        .tag_payloads => self.stepCursorTagPayload(task.inputs.cursor, task.tag_name.?, task.index),
-                    };
-                    return .{ .child = .{ .value_thunk = .{
-                        .inputs = child_inputs,
-                        .value_ty = item_ty,
-                        .value_expr = item_expr,
-                        .state_ty = task.method.state_ty,
-                        .ret_ty = task.method.result_ty,
-                    } } };
-                }
-                return encodeExpr(try self.foldEncodeWritten(task.method, task.written.items, try self.tryOk(task.method.container_result_ty, task.state_expr)));
-            },
-            .list => |*task| {
-                if (stage == 0) {
-                    task.u64_ty = try self.primitiveType(.u64);
-                    const list_ty = try self.exprType(task.value.value_expr);
-                    task.list_ty = list_ty;
-                    if (self.draft.exprs.items[@backingInt(task.value.value_expr)].data != .local) {
-                        task.list_local = try self.addLocal(self.builder.symbols.fresh(), list_ty);
-                    }
-                    const method = try self.resolveEncodeContainerMethod("encode_list", .list, task.inputs.cursor, task.value.state_ty, task.value.ret_ty);
-                    task.body_state_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-                    task.writer_local = try self.addLocal(self.builder.symbols.fresh(), method.writer_ty);
-                    const len_local = try self.addLocal(self.builder.symbols.fresh(), task.u64_ty);
-                    const index_local = try self.addLocal(self.builder.symbols.fresh(), task.u64_ty);
-                    const loop_state_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-                    task.len_value = try self.lowLevelExpr(.list_len, &.{try self.encodeListRead(task.value.value_expr, task.list_local, list_ty)}, task.u64_ty);
-                    frame.scope = try self.enterCallableBodyDemandScope(
-                        &.{ method.container_state_ty, method.writer_ty },
-                        &.{ list_ty, task.inputs.encoding_ty, task.u64_ty },
-                    );
-                    task.loop = .{
-                        .method = method,
-                        .len_local = len_local,
-                        .index_local = index_local,
-                        .loop_state_local = loop_state_local,
-                        .writer_expr = try self.localExpr(task.writer_local, method.writer_ty),
-                    };
-                    return .{ .child = .{ .loop_body = .{
-                        .inputs = task.inputs,
-                        .kind = .list,
-                        .elem_ty = task.elem_ty,
-                        .elem_cursor = task.elem_cursor,
-                        .key_ty = undefined,
-                        .entry_ty = undefined,
-                        .value_expr = try self.encodeListRead(task.value.value_expr, task.list_local, list_ty),
-                        .loop = task.loop,
-                    } } };
-                }
-                const loop_expr = try self.encodeLoopExpr(task.loop, task.body_state_local, task.u64_ty, input.?.expr);
-                frame.scope.?.leave();
-                frame.scope = null;
-                const method = task.loop.method;
-                const body_lambda = try self.lowerGeneratedCodecCallbackLambda(
-                    .encoder,
-                    method.body_ty,
-                    &.{
-                        .{ .local = task.body_state_local, .ty = method.container_state_ty },
-                        .{ .local = task.writer_local, .ty = method.writer_ty },
-                    },
-                    loop_expr,
-                );
-                const encode_list = try self.lowerEncodeContainerMethodCall(
-                    method,
-                    &.{ task.value.state_expr, try self.localExpr(task.loop.len_local, task.u64_ty), body_lambda },
-                );
-                const with_len = try self.wrapLet(task.loop.len_local, task.u64_ty, task.len_value, encode_list, task.value.ret_ty);
-                const local = task.list_local orelse return encodeExpr(with_len);
-                return encodeExpr(try self.wrapLet(local, task.list_ty, task.value.value_expr, with_len, task.value.ret_ty));
-            },
-            .dict => |*task| return try self.stepEncodeDict(frame, task, stage, input),
-            .loop_body => |*task| {
-                if (stage == 0) {
-                    const u64_ty = try self.primitiveType(.u64);
-                    const bool_ty = try self.primitiveType(.bool);
-                    const index_expr = try self.localExpr(task.loop.index_local, u64_ty);
-                    const len_expr = try self.localExpr(task.loop.len_local, u64_ty);
-                    task.done_cond = try self.lowLevelExpr(.num_is_eq, &.{ index_expr, len_expr }, bool_ty);
-                    task.finish_body = try self.addExpr(.{
-                        .ty = task.loop.method.container_result_ty,
-                        .data = .{ .break_ = try self.tryOk(task.loop.method.container_result_ty, try self.localExpr(task.loop.loop_state_local, task.loop.method.container_state_ty)) },
-                    });
-                    return switch (task.kind) {
-                        .list => .{ .child = .{ .list_element = .{
-                            .inputs = task.inputs,
-                            .elem_ty = task.elem_ty,
-                            .elem_cursor = task.elem_cursor,
-                            .value_expr = task.value_expr,
-                            .loop = task.loop,
-                        } } },
-                        .dict => .{ .child = .{ .dict_entry = .{
-                            .inputs = task.inputs,
-                            .key_ty = task.key_ty,
-                            .value_ty = task.elem_ty,
-                            .entry_ty = task.entry_ty,
-                            .entries_expr = task.value_expr,
-                            .loop = task.loop,
-                        } } },
-                    };
-                }
-                return encodeExpr(try self.ifExpr(task.done_cond, task.finish_body, input.?.expr, task.loop.method.container_result_ty));
-            },
-            .list_element => |*task| {
-                const method = task.loop.method;
-                const u64_ty = try self.primitiveType(.u64);
-                if (stage == 0) {
-                    task.index_expr = try self.localExpr(task.loop.index_local, u64_ty);
-                    task.element_expr = try self.lowLevelExpr(.list_get_unsafe, &.{ task.value_expr, task.index_expr }, task.elem_ty);
-                    task.element_local = try self.addLocal(self.builder.symbols.fresh(), task.elem_ty);
-                    var elem_inputs = task.inputs;
-                    elem_inputs.cursor = task.elem_cursor;
-                    return .{ .child = .{ .value_thunk = .{
-                        .inputs = elem_inputs,
-                        .value_ty = task.elem_ty,
-                        .value_expr = try self.localExpr(task.element_local, task.elem_ty),
-                        .state_ty = method.state_ty,
-                        .ret_ty = method.result_ty,
-                    } } };
-                }
-                const element_writer = input.?.expr;
-                const element_try = try self.addExpr(.{
-                    .ty = method.container_result_ty,
-                    .data = .{ .call_value = .{
-                        .callee = task.loop.writer_expr,
-                        .args = try self.addExprSpan(&[_]DraftExprId{
-                            try self.localExpr(task.loop.loop_state_local, method.container_state_ty),
-                            element_writer,
-                        }),
-                    } },
-                });
-                const element_done_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-                const continue_expr = try self.encodeLoopContinue(method, task.index_expr, element_done_local, u64_ty);
-                const after_element = try self.sequenceEncodeTry(element_try, method.container_result_ty, element_done_local, continue_expr, method.container_result_ty);
-                return encodeExpr(try self.wrapLet(task.element_local, task.elem_ty, task.element_expr, after_element, method.container_result_ty));
-            },
-            .dict_entry => |*task| {
-                const method = task.loop.method;
-                const u64_ty = try self.primitiveType(.u64);
-                const dict_cursor = task.inputs.cursor;
-                switch (stage) {
-                    0 => {
-                        task.index_expr = try self.localExpr(task.loop.index_local, u64_ty);
-                        const entry_expr = try self.lowLevelExpr(.list_get_unsafe, &.{ task.entries_expr, task.index_expr }, task.entry_ty);
-                        const key_expr = try self.addExpr(.{ .ty = task.key_ty, .data = .{ .tuple_access = .{
-                            .tuple = entry_expr,
-                            .elem_index = 0,
-                        } } });
-                        const entry_expr_for_value = try self.lowLevelExpr(.list_get_unsafe, &.{ task.entries_expr, task.index_expr }, task.entry_ty);
-                        task.item_value_expr = try self.addExpr(.{ .ty = task.value_ty, .data = .{ .tuple_access = .{
-                            .tuple = entry_expr_for_value,
-                            .elem_index = 1,
-                        } } });
-                        var key_inputs = task.inputs;
-                        key_inputs.cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 0);
-                        return .{ .child = .{ .key_thunk = .{
-                            .inputs = key_inputs,
-                            .dict_cursor = dict_cursor,
-                            .key_ty = task.key_ty,
-                            .key_expr = key_expr,
-                            .state_ty = method.state_ty,
-                            .ret_ty = method.result_ty,
-                        } } };
-                    },
-                    1 => {
-                        task.key_writer = input.?.expr;
-                        var val_inputs = task.inputs;
-                        val_inputs.cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 1);
-                        return .{ .child = .{ .value_thunk = .{
-                            .inputs = val_inputs,
-                            .value_ty = task.value_ty,
-                            .value_expr = task.item_value_expr,
-                            .state_ty = method.state_ty,
-                            .ret_ty = method.result_ty,
-                        } } };
-                    },
-                    else => {
-                        const value_writer = input.?.expr;
-                        const value_try = try self.addExpr(.{
-                            .ty = method.container_result_ty,
-                            .data = .{ .call_value = .{
-                                .callee = task.loop.writer_expr,
-                                .args = try self.addExprSpan(&[_]DraftExprId{
-                                    try self.localExpr(task.loop.loop_state_local, method.container_state_ty),
-                                    task.key_writer,
-                                    value_writer,
-                                }),
-                            } },
-                        });
-                        const value_done_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-                        const continue_expr = try self.encodeLoopContinue(method, task.index_expr, value_done_local, u64_ty);
-                        return encodeExpr(try self.sequenceEncodeTry(value_try, method.container_result_ty, value_done_local, continue_expr, method.container_result_ty));
-                    },
-                }
-            },
-            .key_thunk => |*task| {
-                // A dict key is written by the same kind of thunk a value
-                // uses, so the format controls how a key is rendered rather
-                // than receiving a Str the driver already committed to.
-                if (stage == 0) {
-                    task.thunk_ty = try self.functionType(&.{task.state_ty}, task.ret_ty);
-                    task.state_local = try self.addLocal(self.builder.symbols.fresh(), task.state_ty);
-                    return .{ .child = .{ .key_to_state = .{
-                        .inputs = task.inputs,
-                        .dict_cursor = task.dict_cursor,
-                        .value = .{
-                            .shape_ty = task.key_ty,
-                            .value_expr = task.key_expr,
-                            .state_expr = try self.localExpr(task.state_local, task.state_ty),
-                            .state_ty = task.state_ty,
-                            .ret_ty = task.ret_ty,
-                        },
-                    } } };
-                }
-                return encodeExpr(try self.lowerGeneratedCodecCallbackLambda(
-                    .encoder,
-                    task.thunk_ty,
-                    &.{.{ .local = task.state_local, .ty = task.state_ty }},
-                    input.?.expr,
-                ));
-            },
+            .items => |*task| return try self.stepEncodeItems(task, stage, input),
+            .list => |*task| return try self.stepEncodeList(task, stage, input),
+            .dict => |*task| return try self.stepEncodeDict(task, stage, input),
             .key_to_state => |*task| {
                 const value = task.value;
                 if (stage == 0) {
@@ -62598,124 +62297,332 @@ const BodyContext = struct {
                     .branches = try self.addBranchSpan(&branches),
                 } } }));
             },
-            .record => |*task| return try self.stepEncodeRecord(frame, task, stage, input),
-            .record_fields => |*task| return try self.stepEncodeRecordFields(task, stage, input),
-            .present_field => |*task| {
-                if (stage == 0) return .{ .child = .{ .value_thunk = .{
-                    .inputs = task.inputs,
-                    .value_ty = task.value_ty,
-                    .value_expr = task.value_expr,
-                    .state_ty = task.method.state_ty,
-                    .ret_ty = task.method.result_ty,
-                } } };
-                return encodeExpr(try self.addExpr(.{
-                    .ty = task.method.container_result_ty,
-                    .data = .{ .call_value = .{
-                        .callee = task.writer_expr,
-                        .args = try self.addExprSpan(&[_]DraftExprId{ task.state_expr, task.renamed_field_expr, input.?.expr }),
-                    } },
-                }));
-            },
+            .record => |*task| return try self.stepEncodeRecord(task, stage, input),
             .tag_union => |*task| return try self.stepEncodeTagUnion(task, stage, input),
-            .tag_branch => |*task| {
-                if (stage == 0) {
-                    if (task.payload_exprs.len != task.payload_tys.len) Common.invariant("tag union encode payload arity mismatch");
-                    task.tag_name_expr = try self.stringExpr(self.nameStore().tagLabelText(task.tag.name), try self.primitiveType(.str));
-                    task.u64_ty = try self.primitiveType(.u64);
-                    task.method = try self.resolveEncodeContainerMethod("encode_tag", .tag, task.inputs.cursor, task.state_ty, task.ret_ty);
-                    task.body_state_local = try self.addLocal(self.builder.symbols.fresh(), task.method.container_state_ty);
-                    task.writer_local = try self.addLocal(self.builder.symbols.fresh(), task.method.writer_ty);
-                    var capture_tys = std.ArrayList(Type.TypeId).empty;
-                    defer capture_tys.deinit(self.allocator);
-                    try capture_tys.appendSlice(self.allocator, task.payload_tys);
-                    try capture_tys.append(self.allocator, task.inputs.encoding_ty);
-                    frame.scope = try self.enterCallableBodyDemandScope(
-                        &.{ task.method.container_state_ty, task.method.writer_ty },
-                        capture_tys.items,
-                    );
-                    return .{ .child = .{ .items = .{
-                        .inputs = task.inputs,
-                        .kind = .tag_payloads,
-                        .tag_name = task.tag.name,
-                        .value_expr = undefined,
-                        .item_tys = task.payload_tys,
-                        .payload_exprs = task.payload_exprs,
-                        .state_expr = try self.localExpr(task.body_state_local, task.method.container_state_ty),
-                        .method = task.method,
-                        .writer_expr = try self.localExpr(task.writer_local, task.method.writer_ty),
-                    } } };
-                }
-                frame.scope.?.leave();
-                frame.scope = null;
-                const u64_ty = task.u64_ty;
-                const payloads_lambda = try self.lowerGeneratedCodecCallbackLambda(
-                    .encoder,
-                    task.method.body_ty,
-                    &.{
-                        .{ .local = task.body_state_local, .ty = task.method.container_state_ty },
-                        .{ .local = task.writer_local, .ty = task.method.writer_ty },
-                    },
-                    input.?.expr,
-                );
-                return encodeExpr(try self.lowerEncodeContainerMethodCall(
-                    task.method,
-                    &.{ task.state_expr, task.tag_name_expr, try self.intLiteralExpr(@intCast(task.payload_tys.len), u64_ty), payloads_lambda },
-                ));
-            },
         }
     }
 
-    /// Sequence written items from the last to the first around `tail`: each
-    /// item's result binds its successor's state.
-    fn foldEncodeWritten(self: *BodyContext, method: EncodeContainerMethod, written: []const EncodeWrittenItem, tail: DraftExprId) Allocator.Error!DraftExprId {
+    fn encodeContainer(
+        self: *BodyContext,
+        kind: codec_protocol.WriteContainer,
+        cursor: CheckedCodecCursor,
+        value: EncodeValue,
+    ) Allocator.Error!EncodeContainer {
+        const methods = kind.methods();
+        const container_field = try self.nameStoreMut().internRecordFieldLabel("container");
+        const rest_field = try self.nameStoreMut().internRecordFieldLabel("rest");
+        const prepared = try self.frozenFormatCodecCall(.encoder, methods.start, cursor);
+        const step_ty = functionShape(self.typeStore(), prepared.callable_ty, "a container's start method was not a function").ret;
+        const step_ok_ty = self.tryInfo(step_ty).ok_ty;
+        self.assertSameType(self.recordFieldType(step_ok_ty, rest_field), value.state_ty, "a container's start method returned a different state type");
+        return .{
+            .methods = methods,
+            .cursor = cursor,
+            .state_ty = value.state_ty,
+            .ret_ty = value.ret_ty,
+            .container_ty = self.recordFieldType(step_ok_ty, container_field),
+            .step_ty = step_ty,
+            .container_field = container_field,
+            .rest_field = rest_field,
+        };
+    }
+
+    /// Call the method that starts a container.
+    fn encodeContainerStart(
+        self: *BodyContext,
+        container: EncodeContainer,
+        args: []const DraftExprId,
+        arg_tys: []const Type.TypeId,
+    ) Allocator.Error!EncodeWritten {
+        return try self.encodeContainerStep(container, try self.lowerEncodeFormatMethod(
+            container.methods.start,
+            args,
+            arg_tys,
+            container.cursor,
+            container.cursor,
+            container.step_ty,
+        ));
+    }
+
+    /// Call the method that runs before a container's next part, or between
+    /// an entry's key and value. `name` is a record field's.
+    fn encodeContainerPart(
+        self: *BodyContext,
+        container: EncodeContainer,
+        method_name: []const u8,
+        position: EncodePosition,
+        name: ?DraftExprId,
+    ) Allocator.Error!EncodeWritten {
+        const args = [_]DraftExprId{ position.container, position.state, name orelse undefined }; // sliced to the arguments present
+        const arg_tys = [_]Type.TypeId{ container.container_ty, container.state_ty, if (name) |expr| try self.exprType(expr) else undefined }; // sliced alike
+        const arity: usize = if (name == null) 2 else 3;
+        return try self.encodeContainerStep(container, try self.lowerEncodeFormatMethod(
+            method_name,
+            args[0..arity],
+            arg_tys[0..arity],
+            container.cursor,
+            container.cursor,
+            container.step_ty,
+        ));
+    }
+
+    fn encodeContainerStep(self: *BodyContext, container: EncodeContainer, try_expr: DraftExprId) Allocator.Error!EncodeWritten {
+        return .{
+            .try_expr = try_expr,
+            .container_local = try self.addLocal(self.builder.symbols.fresh(), container.container_ty),
+            .state_local = try self.addLocal(self.builder.symbols.fresh(), container.state_ty),
+        };
+    }
+
+    /// Call the method that ends a container.
+    fn encodeContainerEnd(self: *BodyContext, container: EncodeContainer, position: EncodePosition) Allocator.Error!DraftExprId {
+        return try self.lowerEncodeFormatMethod(
+            container.methods.end,
+            &.{ position.container, position.state },
+            &.{ container.container_ty, container.state_ty },
+            container.cursor,
+            container.cursor,
+            container.ret_ty,
+        );
+    }
+
+    /// The position after `written`, which `written` binds.
+    fn encodePositionAfter(self: *BodyContext, container: EncodeContainer, before: ?EncodePosition, written: EncodeWritten) Allocator.Error!EncodePosition {
+        return .{
+            .container = if (written.container_local) |local| try self.localExpr(local, container.container_ty) else before.?.container,
+            .state = try self.localExpr(written.state_local, container.state_ty),
+        };
+    }
+
+    /// Append `written`, moving `position` past it.
+    fn appendEncodeWritten(
+        self: *BodyContext,
+        container: EncodeContainer,
+        list: *std.ArrayList(EncodeWritten),
+        position: *EncodePosition,
+        written: EncodeWritten,
+    ) Allocator.Error!void {
+        try list.append(self.allocator, written);
+        position.* = try self.encodePositionAfter(container, position.*, written);
+    }
+
+    /// The result of writing a value: a state, or the encoder's error.
+    fn encodedValue(self: *BodyContext, container: EncodeContainer, try_expr: DraftExprId) Allocator.Error!EncodeWritten {
+        return .{
+            .try_expr = try_expr,
+            .container_local = null,
+            .state_local = try self.addLocal(self.builder.symbols.fresh(), container.state_ty),
+        };
+    }
+
+    /// `Ok({ container, rest })`: a container written up to `position`.
+    fn encodePositionOk(self: *BodyContext, container: EncodeContainer, position: EncodePosition) Allocator.Error!DraftExprId {
+        const fields = [_]DraftFieldExpr{
+            .{ .name = container.container_field, .value = position.container },
+            .{ .name = container.rest_field, .value = position.state },
+        };
+        return try self.tryOk(container.step_ty, try self.addExpr(.{
+            .ty = self.tryInfo(container.step_ty).ok_ty,
+            .data = .{ .record = try self.addFieldExprSpan(&fields) },
+        }));
+    }
+
+    /// Run `written` in order, then `tail`, which their locals are bound in.
+    fn foldEncodeWritten(
+        self: *BodyContext,
+        container: EncodeContainer,
+        written: []const EncodeWritten,
+        tail: DraftExprId,
+        out_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
         var result = tail;
         var index = written.len;
         while (index > 0) {
             index -= 1;
-            result = try self.sequenceEncodeTry(written[index].try_expr, method.container_result_ty, written[index].done_local, result, method.container_result_ty);
+            const step = written[index];
+            result = if (step.container_local) |container_local|
+                try self.sequenceTryRecord(step.try_expr, container.step_ty, container_local, container.container_field, step.state_local, container.rest_field, result, out_ty)
+            else
+                try self.sequenceEncodeTry(step.try_expr, container.ret_ty, step.state_local, result, out_ty);
         }
         return result;
     }
 
-    /// Continue a container loop at the next index with the state `done_local`
-    /// binds.
-    fn encodeLoopContinue(
+    fn stepEncodeItems(
         self: *BodyContext,
-        method: EncodeContainerMethod,
-        index_expr: DraftExprId,
-        done_local: DraftLocalId,
-        u64_ty: Type.TypeId,
-    ) Allocator.Error!DraftExprId {
-        const next_index = try self.lowLevelExpr(.num_plus, &.{ index_expr, try self.intLiteralExpr(1, u64_ty) }, u64_ty);
-        return try self.addExpr(.{ .ty = method.container_result_ty, .data = .{ .continue_ = .{
-            .values = try self.addExprSpan(&[_]DraftExprId{
-                next_index,
-                try self.localExpr(done_local, method.container_state_ty),
-            }),
+        task: *@FieldType(EncodeTask, "items"),
+        stage: u32,
+        input: ?EncodeResult,
+    ) Allocator.Error!EncodeStep {
+        const value = task.value;
+        if (stage == 0) {
+            const u64_ty = try self.primitiveType(.u64);
+            const count = try self.intLiteralExpr(@intCast(task.item_tys.len), u64_ty);
+            const started = switch (task.kind) {
+                .tuple_items => blk: {
+                    task.container = try self.encodeContainer(.tuple, task.inputs.cursor, value);
+                    break :blk try self.encodeContainerStart(task.container, &.{ value.state_expr, count }, &.{ value.state_ty, u64_ty });
+                },
+                .tag_payloads => blk: {
+                    task.container = try self.encodeContainer(.tag, task.inputs.cursor, value);
+                    const str_ty = try self.primitiveType(.str);
+                    const name = try self.stringExpr(self.nameStore().tagLabelText(task.tag_name.?), str_ty);
+                    break :blk try self.encodeContainerStart(task.container, &.{ value.state_expr, name, count }, &.{ value.state_ty, str_ty, u64_ty });
+                },
+            };
+            try task.written.append(self.allocator, started);
+            task.position = try self.encodePositionAfter(task.container, null, started);
+        } else {
+            try self.appendEncodeWritten(task.container, &task.written, &task.position, try self.encodedValue(task.container, input.?.expr));
+            task.index += 1;
+        }
+        if (task.index == task.item_tys.len) {
+            return encodeExpr(try self.foldEncodeWritten(task.container, task.written.items, try self.encodeContainerEnd(task.container, task.position), value.ret_ty));
+        }
+        const item_ty = task.item_tys[task.index];
+        var item_inputs = task.inputs;
+        item_inputs.cursor = switch (task.kind) {
+            .tuple_items => stepCursorTupleItem(task.inputs.cursor, task.index),
+            .tag_payloads => self.stepCursorTagPayload(task.inputs.cursor, task.tag_name.?, task.index),
+        };
+        const item_expr = switch (task.kind) {
+            .tuple_items => try self.addExpr(.{ .ty = item_ty, .data = .{ .tuple_access = .{
+                .tuple = value.value_expr,
+                .elem_index = @intCast(task.index),
+            } } }),
+            .tag_payloads => task.payload_exprs[task.index],
+        };
+        try self.appendEncodeWritten(task.container, &task.written, &task.position, try self.encodeContainerPart(task.container, task.container.methods.part, task.position, null));
+        return .{ .child = .{ .helper_call = .{ .inputs = item_inputs, .value = .{
+            .shape_ty = item_ty,
+            .value_expr = item_expr,
+            .state_expr = task.position.state,
+            .state_ty = value.state_ty,
+            .ret_ty = value.ret_ty,
+        } } } };
+    }
+
+    /// Start a container of `len_local` elements and the loop that writes
+    /// them.
+    fn beginEncodeLoop(
+        self: *BodyContext,
+        kind: codec_protocol.WriteContainer,
+        cursor: CheckedCodecCursor,
+        value: EncodeValue,
+        len_local: DraftLocalId,
+    ) Allocator.Error!EncodeLoop {
+        const u64_ty = try self.primitiveType(.u64);
+        const container = try self.encodeContainer(kind, cursor, value);
+        const started = try self.encodeContainerStart(
+            container,
+            &.{ value.state_expr, try self.localExpr(len_local, u64_ty) },
+            &.{ value.state_ty, u64_ty },
+        );
+        const container_local = try self.addLocal(self.builder.symbols.fresh(), container.container_ty);
+        const state_local = try self.addLocal(self.builder.symbols.fresh(), container.state_ty);
+        return .{
+            .container = container,
+            .started = started,
+            .index_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty),
+            .container_local = container_local,
+            .state_local = state_local,
+            .head = .{
+                .container = try self.localExpr(container_local, container.container_ty),
+                .state = try self.localExpr(state_local, container.state_ty),
+            },
+        };
+    }
+
+    /// The jump to the next element, from `position` after this one.
+    fn encodeLoopContinue(self: *BodyContext, loop: EncodeLoop, position: EncodePosition) Allocator.Error!DraftExprId {
+        const u64_ty = try self.primitiveType(.u64);
+        const next_index = try self.lowLevelExpr(.num_plus, &.{
+            try self.localExpr(loop.index_local, u64_ty),
+            try self.intLiteralExpr(1, u64_ty),
+        }, u64_ty);
+        return try self.addExpr(.{ .ty = loop.container.ret_ty, .data = .{ .continue_ = .{
+            .values = try self.addExprSpan(&[_]DraftExprId{ next_index, position.container, position.state }),
         } } });
     }
 
-    /// The loop running a container's element pass from index zero.
-    fn encodeLoopExpr(
-        self: *BodyContext,
-        loop: EncodeLoop,
-        body_state_local: DraftLocalId,
-        u64_ty: Type.TypeId,
-        loop_body: DraftExprId,
-    ) Allocator.Error!DraftExprId {
+    /// Start the container, write each element with `element_body`, and end
+    /// the container after the last one.
+    fn finishEncodeLoop(self: *BodyContext, loop: EncodeLoop, len_local: DraftLocalId, element_body: DraftExprId) Allocator.Error!DraftExprId {
+        const container = loop.container;
+        const u64_ty = try self.primitiveType(.u64);
+        const bool_ty = try self.primitiveType(.bool);
+        const done = try self.lowLevelExpr(.num_is_eq, &.{
+            try self.localExpr(loop.index_local, u64_ty),
+            try self.localExpr(len_local, u64_ty),
+        }, bool_ty);
+        const finish = try self.addExpr(.{
+            .ty = container.ret_ty,
+            .data = .{ .break_ = try self.encodeContainerEnd(container, .{
+                .container = try self.localExpr(loop.container_local, container.container_ty),
+                .state = try self.localExpr(loop.state_local, container.state_ty),
+            }) },
+        });
+        const first = try self.encodePositionAfter(container, null, loop.started);
         const params = [_]BodyTypedLocal{
             .{ .local = loop.index_local, .ty = u64_ty },
-            .{ .local = loop.loop_state_local, .ty = loop.method.container_state_ty },
+            .{ .local = loop.container_local, .ty = container.container_ty },
+            .{ .local = loop.state_local, .ty = container.state_ty },
         };
-        const initial_values = [_]DraftExprId{
-            try self.intLiteralExpr(0, u64_ty),
-            try self.localExpr(body_state_local, loop.method.container_state_ty),
-        };
-        return try self.addExpr(.{ .ty = loop.method.container_result_ty, .data = .{ .loop_ = .{
+        const loop_expr = try self.addExpr(.{ .ty = container.ret_ty, .data = .{ .loop_ = .{
             .params = try self.addTypedLocalSpan(&params),
-            .initial_values = try self.addExprSpan(&initial_values),
-            .body = loop_body,
+            .initial_values = try self.addExprSpan(&[_]DraftExprId{ try self.intLiteralExpr(0, u64_ty), first.container, first.state }),
+            .body = try self.ifExpr(done, finish, element_body, container.ret_ty),
         } } });
+        return try self.foldEncodeWritten(container, &.{loop.started}, loop_expr, container.ret_ty);
+    }
+
+    fn stepEncodeList(
+        self: *BodyContext,
+        task: *@FieldType(EncodeTask, "list"),
+        stage: u32,
+        input: ?EncodeResult,
+    ) Allocator.Error!EncodeStep {
+        const value = task.value;
+        const u64_ty = try self.primitiveType(.u64);
+        if (stage == 0) {
+            task.list_ty = try self.exprType(value.value_expr);
+            if (self.draft.exprs.items[@backingInt(value.value_expr)].data != .local) {
+                task.list_local = try self.addLocal(self.builder.symbols.fresh(), task.list_ty);
+            }
+            task.len_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+            task.len_value = try self.lowLevelExpr(.list_len, &.{try self.encodeListRead(value.value_expr, task.list_local, task.list_ty)}, u64_ty);
+            task.loop = try self.beginEncodeLoop(.list, task.inputs.cursor, value, task.len_local);
+            task.position = task.loop.head;
+            const container = task.loop.container;
+            task.element_expr = try self.lowLevelExpr(.list_get_unsafe, &.{
+                try self.encodeListRead(value.value_expr, task.list_local, task.list_ty),
+                try self.localExpr(task.loop.index_local, u64_ty),
+            }, task.elem_ty);
+            task.element_local = try self.addLocal(self.builder.symbols.fresh(), task.elem_ty);
+            try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodeContainerPart(container, container.methods.part, task.position, null));
+            var elem_inputs = task.inputs;
+            elem_inputs.cursor = task.elem_cursor;
+            return .{ .child = .{ .helper_call = .{ .inputs = elem_inputs, .value = .{
+                .shape_ty = task.elem_ty,
+                .value_expr = try self.localExpr(task.element_local, task.elem_ty),
+                .state_expr = task.position.state,
+                .state_ty = value.state_ty,
+                .ret_ty = value.ret_ty,
+            } } } };
+        }
+        const container = task.loop.container;
+        try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodedValue(container, input.?.expr));
+        const element_body = try self.wrapLet(
+            task.element_local,
+            task.elem_ty,
+            task.element_expr,
+            try self.foldEncodeWritten(container, task.written.items, try self.encodeLoopContinue(task.loop, task.position), value.ret_ty),
+            value.ret_ty,
+        );
+        const encoded = try self.finishEncodeLoop(task.loop, task.len_local, element_body);
+        const with_len = try self.wrapLet(task.len_local, u64_ty, task.len_value, encoded, value.ret_ty);
+        const local = task.list_local orelse return encodeExpr(with_len);
+        return encodeExpr(try self.wrapLet(local, task.list_ty, value.value_expr, with_len, value.ret_ty));
     }
 
     fn stepEncodeShape(
@@ -62793,7 +62700,7 @@ const BodyContext = struct {
             .list => |elem_ty| return .{ .tail = .{ .list = .{ .inputs = task.inputs, .value = value, .elem_ty = elem_ty, .elem_cursor = stepCursorBuiltinNominalArg(cursor, .list, 0) } } },
             .tuple => |items| {
                 const item_tys = try GuardedList.dupe(self.allocator, Type.TypeId, self.typeStore().span(items));
-                return .{ .tail = .{ .tuple = .{ .inputs = task.inputs, .value = value, .item_tys = item_tys } } };
+                return .{ .tail = .{ .items = .{ .inputs = task.inputs, .value = value, .kind = .tuple_items, .item_tys = item_tys, .owned_item_tys = item_tys } } };
             },
             .box => |payload_ty| {
                 var unboxed = value;
@@ -62936,78 +62843,94 @@ const BodyContext = struct {
 
     fn stepEncodeDict(
         self: *BodyContext,
-        frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "dict"),
         stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
-        const dict_ty = task.value.shape_ty;
+        const value = task.value;
         const dict_cursor = task.inputs.cursor;
-        if (stage == 0) {
-            const entry_ty = try self.tupleType(&.{ task.key_ty, task.item_ty });
-            task.entries_ty = try self.listType(entry_ty);
-            task.entries_expr = try self.lowerDictToList(dict_ty, dict_cursor, task.entries_ty, task.value.value_expr);
-            task.entries_local = try self.addLocal(self.builder.symbols.fresh(), task.entries_ty);
-            task.u64_ty = try self.primitiveType(.u64);
-            const method = try self.resolveEncodeContainerMethod("encode_dict", .dict, dict_cursor, task.value.state_ty, task.value.ret_ty);
-            task.body_state_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-            task.writer_local = try self.addLocal(self.builder.symbols.fresh(), method.writer_ty);
-            const len_local = try self.addLocal(self.builder.symbols.fresh(), task.u64_ty);
-            const index_local = try self.addLocal(self.builder.symbols.fresh(), task.u64_ty);
-            const loop_state_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-            task.len_value = try self.lowLevelExpr(.list_len, &.{try self.localExpr(task.entries_local, task.entries_ty)}, task.u64_ty);
-            frame.scope = try self.enterCallableBodyDemandScope(
-                &.{ method.container_state_ty, method.writer_ty },
-                &.{ task.entries_ty, task.inputs.encoding_ty, task.u64_ty },
-            );
-            const entries_expr = try self.localExpr(task.entries_local, task.entries_ty);
-            task.loop = .{
-                .method = method,
-                .len_local = len_local,
-                .index_local = index_local,
-                .loop_state_local = loop_state_local,
-                .writer_expr = try self.localExpr(task.writer_local, method.writer_ty),
-            };
-            return .{ .child = .{ .loop_body = .{
-                .inputs = task.inputs,
-                .kind = .dict,
-                .elem_ty = task.item_ty,
-                .elem_cursor = undefined,
-                .key_ty = task.key_ty,
-                .entry_ty = entry_ty,
-                .value_expr = entries_expr,
-                .loop = task.loop,
-            } } };
-        }
-        const loop_expr = try self.encodeLoopExpr(task.loop, task.body_state_local, task.u64_ty, input.?.expr);
-        frame.scope.?.leave();
-        frame.scope = null;
-        const method = task.loop.method;
-        const body_lambda = try self.lowerGeneratedCodecCallbackLambda(
-            .encoder,
-            method.body_ty,
-            &.{
-                .{ .local = task.body_state_local, .ty = method.container_state_ty },
-                .{ .local = task.writer_local, .ty = method.writer_ty },
+        const u64_ty = try self.primitiveType(.u64);
+        switch (stage) {
+            0 => {
+                const entry_ty = try self.tupleType(&.{ task.key_ty, task.item_ty });
+                task.entries_ty = try self.listType(entry_ty);
+                task.entries_expr = try self.lowerDictToList(value.shape_ty, dict_cursor, task.entries_ty, value.value_expr);
+                task.entries_local = try self.addLocal(self.builder.symbols.fresh(), task.entries_ty);
+                task.len_local = try self.addLocal(self.builder.symbols.fresh(), u64_ty);
+                task.len_value = try self.lowLevelExpr(.list_len, &.{try self.localExpr(task.entries_local, task.entries_ty)}, u64_ty);
+                task.loop = try self.beginEncodeLoop(.dict, dict_cursor, value, task.len_local);
+                task.position = task.loop.head;
+                const key_expr = try self.dictEntryPart(task.entries_local, task.entries_ty, task.loop.index_local, entry_ty, 0, task.key_ty);
+                task.item_value_expr = try self.dictEntryPart(task.entries_local, task.entries_ty, task.loop.index_local, entry_ty, 1, task.item_ty);
+                const container = task.loop.container;
+                try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodeContainerPart(container, container.methods.part, task.position, null));
+                var key_inputs = task.inputs;
+                key_inputs.cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 0);
+                return .{ .child = .{ .key_to_state = .{
+                    .inputs = key_inputs,
+                    .dict_cursor = dict_cursor,
+                    .value = .{
+                        .shape_ty = task.key_ty,
+                        .value_expr = key_expr,
+                        .state_expr = task.position.state,
+                        .state_ty = value.state_ty,
+                        .ret_ty = value.ret_ty,
+                    },
+                } } };
             },
-            loop_expr,
-        );
-        const encode_dict = try self.lowerEncodeContainerMethodCall(
-            method,
-            &.{ task.value.state_expr, try self.localExpr(task.loop.len_local, task.u64_ty), body_lambda },
-        );
-        const with_len = try self.wrapLet(task.loop.len_local, task.u64_ty, task.len_value, encode_dict, task.value.ret_ty);
-        return encodeExpr(try self.wrapLet(task.entries_local, task.entries_ty, task.entries_expr, with_len, task.value.ret_ty));
+            1 => {
+                const container = task.loop.container;
+                try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodedValue(container, input.?.expr));
+                try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodeContainerPart(container, container.methods.after_key.?, task.position, null));
+                var item_inputs = task.inputs;
+                item_inputs.cursor = stepCursorBuiltinNominalArg(dict_cursor, .dict, 1);
+                return .{ .child = .{ .helper_call = .{ .inputs = item_inputs, .value = .{
+                    .shape_ty = task.item_ty,
+                    .value_expr = task.item_value_expr,
+                    .state_expr = task.position.state,
+                    .state_ty = value.state_ty,
+                    .ret_ty = value.ret_ty,
+                } } } };
+            },
+            else => {
+                const container = task.loop.container;
+                try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodedValue(container, input.?.expr));
+                const entry_body = try self.foldEncodeWritten(container, task.written.items, try self.encodeLoopContinue(task.loop, task.position), value.ret_ty);
+                const encoded = try self.finishEncodeLoop(task.loop, task.len_local, entry_body);
+                const with_len = try self.wrapLet(task.len_local, u64_ty, task.len_value, encoded, value.ret_ty);
+                return encodeExpr(try self.wrapLet(task.entries_local, task.entries_ty, task.entries_expr, with_len, value.ret_ty));
+            },
+        }
     }
 
+    /// The key (`part` zero) or value of the entry a dict encoder's loop is
+    /// at.
+    fn dictEntryPart(
+        self: *BodyContext,
+        entries_local: DraftLocalId,
+        entries_ty: Type.TypeId,
+        index_local: DraftLocalId,
+        entry_ty: Type.TypeId,
+        part: u32,
+        part_ty: Type.TypeId,
+    ) Allocator.Error!DraftExprId {
+        const entry = try self.lowLevelExpr(.list_get_unsafe, &.{
+            try self.localExpr(entries_local, entries_ty),
+            try self.localExpr(index_local, try self.primitiveType(.u64)),
+        }, entry_ty);
+        return try self.addExpr(.{ .ty = part_ty, .data = .{ .tuple_access = .{ .tuple = entry, .elem_index = part } } });
+    }
+
+    /// Each field waits on its value; a field that may be missing matches on
+    /// its presence around what writes it.
     fn stepEncodeRecord(
         self: *BodyContext,
-        frame: *EncodeFrame,
         task: *@FieldType(EncodeTask, "record"),
         stage: u32,
         input: ?EncodeResult,
     ) Allocator.Error!EncodeStep {
         const value = task.value;
+        const str_ty = try self.primitiveType(.str);
         if (stage == 0) {
             const ret_info = self.tryInfo(value.ret_ty);
             self.assertSameType(ret_info.ok_ty, value.state_ty, "encoder_for record return Ok type differed from state type");
@@ -63018,7 +62941,6 @@ const BodyContext = struct {
                 .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .hole => Common.invariant("encoder_for record requested for a non-record shape"),
             });
 
-            const str_ty = try self.primitiveType(.str);
             const precomputed = if (task.inputs.precomputed_plan) |plan| self.parserPlanGet(plan, value.shape_ty, task.inputs.cursor) else null;
             if (precomputed) |record| {
                 if (record.renamed_field_locals.len != task.record_fields.len) Common.invariant("encoder_for precomputed renamed field arity differed from record field count");
@@ -63035,110 +62957,35 @@ const BodyContext = struct {
                 task.renamed_field_locals = locals;
             }
 
-            task.u64_ty = try self.primitiveType(.u64);
-            task.method = try self.resolveEncodeContainerMethod("encode_record", .record, task.inputs.cursor, value.state_ty, value.ret_ty);
-            task.body_state_local = try self.addLocal(self.builder.symbols.fresh(), task.method.container_state_ty);
-            task.writer_local = try self.addLocal(self.builder.symbols.fresh(), task.method.writer_ty);
-            var capture_tys = std.ArrayList(Type.TypeId).empty;
-            defer capture_tys.deinit(self.allocator);
-            if (task.record_fields.len != 0) {
-                try capture_tys.append(self.allocator, try self.exprType(value.value_expr));
-                try capture_tys.append(self.allocator, task.inputs.encoding_ty);
-                for (task.renamed_field_locals) |_| try capture_tys.append(self.allocator, str_ty);
-            }
-            frame.scope = try self.enterCallableBodyDemandScope(
-                &.{ task.method.container_state_ty, task.method.writer_ty },
-                capture_tys.items,
+            const u64_ty = try self.primitiveType(.u64);
+            task.container = try self.encodeContainer(.record, task.inputs.cursor, value);
+            const started = try self.encodeContainerStart(
+                task.container,
+                &.{ value.state_expr, try self.intLiteralExpr(@intCast(task.record_fields.len), u64_ty) },
+                &.{ value.state_ty, u64_ty },
             );
-            return .{ .child = .{ .record_fields = .{
-                .inputs = task.inputs,
-                .value_expr = value.value_expr,
-                .record_fields = task.record_fields,
-                .renamed_field_locals = task.renamed_field_locals,
-                .state_expr = try self.localExpr(task.body_state_local, task.method.container_state_ty),
-                .method = task.method,
-                .writer_expr = try self.localExpr(task.writer_local, task.method.writer_ty),
-            } } };
-        }
-        frame.scope.?.leave();
-        frame.scope = null;
-        const str_ty = try self.primitiveType(.str);
-        const u64_ty = task.u64_ty;
-        const fields_lambda = try self.lowerGeneratedCodecCallbackLambda(
-            .encoder,
-            task.method.body_ty,
-            &.{
-                .{ .local = task.body_state_local, .ty = task.method.container_state_ty },
-                .{ .local = task.writer_local, .ty = task.method.writer_ty },
-            },
-            input.?.expr,
-        );
-        var body = try self.lowerEncodeContainerMethodCall(
-            task.method,
-            &.{ value.state_expr, try self.intLiteralExpr(@intCast(task.record_fields.len), u64_ty), fields_lambda },
-        );
-        if (task.owned_renamed_field_values) |renamed_field_values| {
-            var index = task.renamed_field_locals.len;
-            while (index > 0) {
-                index -= 1;
-                body = try self.wrapLet(task.renamed_field_locals[index], str_ty, renamed_field_values[index], body, value.ret_ty);
-            }
-        }
-        return encodeExpr(body);
-    }
-
-    /// Each field waits on its value writer; a field that may be missing
-    /// matches on its presence around that writer.
-    fn stepEncodeRecordFields(
-        self: *BodyContext,
-        task: *@FieldType(EncodeTask, "record_fields"),
-        stage: u32,
-        input: ?EncodeResult,
-    ) Allocator.Error!EncodeStep {
-        const method = task.method;
-        if (stage != 0) {
-            const written = input.?.expr;
-            const field_try = switch (task.field_form) {
-                .present => written,
-                .optional => blk: {
-                    const optional_info = task.optional_info;
-                    const field_ty = task.record_fields[task.index].ty;
-                    const missing_tag = self.monoTagByText(optional_info.err_ty, "Missing");
-                    if (self.typeStore().span(missing_tag.payloads).len != 0) Common.invariant("Missing marker unexpectedly had payloads");
-                    const missing_payload_pat = try self.addPat(.{ .ty = optional_info.err_ty, .data = .{ .tag = .{
-                        .name = missing_tag.name,
-                        .payloads = .empty(),
-                    } } });
-                    const missing_backing_pat = try self.addPat(.{ .ty = optional_info.backing_ty, .data = .{ .tag = .{
-                        .name = task.field_try_info.err_tag.name,
-                        .payloads = try self.addPatSpan(&[_]DraftPatId{missing_payload_pat}),
-                    } } });
-                    const missing_pat = try self.addPat(.{
-                        .ty = field_ty,
-                        .data = .{ .nominal = missing_backing_pat },
-                    });
-                    break :blk try self.encodeFieldPresenceMatch(method, task.field_value_expr, task.present_pat, written, missing_pat, task.state_expr);
-                },
-                .slot => blk: {
-                    const missing_pat = try self.addPat(.{ .ty = task.record_fields[task.index].ty, .data = .{ .tag = .{
-                        .name = task.slot.missing_tag.name,
-                        .payloads = .empty(),
-                    } } });
-                    break :blk try self.encodeFieldPresenceMatch(method, task.field_value_expr, task.present_pat, written, missing_pat, task.state_expr);
-                },
-            };
-            const after_field_local = try self.addLocal(self.builder.symbols.fresh(), method.container_state_ty);
-            try task.written.append(self.allocator, .{ .try_expr = field_try, .done_local = after_field_local });
-            task.state_expr = try self.localExpr(after_field_local, method.container_state_ty);
+            try task.written.append(self.allocator, started);
+            task.position = try self.encodePositionAfter(task.container, null, started);
+        } else {
+            try self.finishEncodedRecordField(task, try self.encodedValue(task.container, input.?.expr));
             task.index += 1;
         }
-        if (task.index >= task.record_fields.len) {
-            return encodeExpr(try self.foldEncodeWritten(method, task.written.items, try self.tryOk(method.container_result_ty, task.state_expr)));
+        const container = task.container;
+        if (task.index == task.record_fields.len) {
+            var body = try self.foldEncodeWritten(container, task.written.items, try self.encodeContainerEnd(container, task.position), value.ret_ty);
+            if (task.owned_renamed_field_values) |renamed_field_values| {
+                var index = task.renamed_field_locals.len;
+                while (index > 0) {
+                    index -= 1;
+                    body = try self.wrapLet(task.renamed_field_locals[index], str_ty, renamed_field_values[index], body, value.ret_ty);
+                }
+            }
+            return encodeExpr(body);
         }
 
         const field = task.record_fields[task.index];
         const field_cursor = self.stepCursorRecordField(task.inputs.cursor, field.name);
-        task.field_value_expr = try self.addFieldAccessExpr(task.value_expr, field.name, field.ty);
+        task.field_value_expr = try self.addFieldAccessExpr(value.value_expr, field.name, field.ty);
         var value_ty = field.ty;
         var value_expr = task.field_value_expr;
         var value_cursor = field_cursor;
@@ -63180,40 +63027,72 @@ const BodyContext = struct {
         } else {
             task.field_form = .present;
         }
-        const str_ty = try self.primitiveType(.str);
+        const name = try self.localExpr(task.renamed_field_locals[task.index], str_ty);
+        const opened = try self.encodeContainerPart(container, container.methods.part, task.position, name);
+        const value_state = switch (task.field_form) {
+            .present => blk: {
+                try self.appendEncodeWritten(container, &task.written, &task.position, opened);
+                break :blk task.position.state;
+            },
+            .optional, .slot => blk: {
+                task.present_position = task.position;
+                task.present_written.clearRetainingCapacity();
+                try self.appendEncodeWritten(container, &task.present_written, &task.present_position, opened);
+                break :blk task.present_position.state;
+            },
+        };
         var field_inputs = task.inputs;
         field_inputs.cursor = value_cursor;
-        return .{ .child = .{ .present_field = .{
-            .inputs = field_inputs,
-            .state_expr = task.state_expr,
-            .method = method,
-            .renamed_field_expr = try self.localExpr(task.renamed_field_locals[task.index], str_ty),
-            .writer_expr = task.writer_expr,
-            .value_ty = value_ty,
+        return .{ .child = .{ .helper_call = .{ .inputs = field_inputs, .value = .{
+            .shape_ty = value_ty,
             .value_expr = value_expr,
-        } } };
+            .state_expr = value_state,
+            .state_ty = value.state_ty,
+            .ret_ty = value.ret_ty,
+        } } } };
     }
 
-    /// Match a maybe-missing field: a present value writes through
-    /// `present_body`, and a missing one passes `state_expr` through.
-    fn encodeFieldPresenceMatch(
-        self: *BodyContext,
-        method: EncodeContainerMethod,
-        field_value_expr: DraftExprId,
-        present_pat: DraftPatId,
-        present_body: DraftExprId,
-        missing_pat: DraftPatId,
-        state_expr: DraftExprId,
-    ) Allocator.Error!DraftExprId {
-        const missing_body = try self.tryOk(method.container_result_ty, state_expr);
-        const branches = [_]DraftBranch{
-            .{ .pat = present_pat, .body = present_body },
-            .{ .pat = missing_pat, .body = missing_body },
+    /// Record that the field at `task.index` was written with `written`.
+    fn finishEncodedRecordField(self: *BodyContext, task: *@FieldType(EncodeTask, "record"), written: EncodeWritten) Allocator.Error!void {
+        const container = task.container;
+        const field_ty = task.record_fields[task.index].ty;
+        const missing_pat = switch (task.field_form) {
+            .present => return try self.appendEncodeWritten(container, &task.written, &task.position, written),
+            .optional => blk: {
+                const optional_info = task.optional_info;
+                const missing_tag = self.monoTagByText(optional_info.err_ty, "Missing");
+                if (self.typeStore().span(missing_tag.payloads).len != 0) Common.invariant("Missing marker unexpectedly had payloads");
+                const missing_payload_pat = try self.addPat(.{ .ty = optional_info.err_ty, .data = .{ .tag = .{
+                    .name = missing_tag.name,
+                    .payloads = .empty(),
+                } } });
+                const missing_backing_pat = try self.addPat(.{ .ty = optional_info.backing_ty, .data = .{ .tag = .{
+                    .name = task.field_try_info.err_tag.name,
+                    .payloads = try self.addPatSpan(&[_]DraftPatId{missing_payload_pat}),
+                } } });
+                break :blk try self.addPat(.{ .ty = field_ty, .data = .{ .nominal = missing_backing_pat } });
+            },
+            .slot => try self.addPat(.{ .ty = field_ty, .data = .{ .tag = .{
+                .name = task.slot.missing_tag.name,
+                .payloads = .empty(),
+            } } }),
         };
-        return try self.addExpr(.{ .ty = method.container_result_ty, .data = .{ .match_ = .{
-            .scrutinee = field_value_expr,
+        try self.appendEncodeWritten(container, &task.present_written, &task.present_position, written);
+        const present_body = try self.foldEncodeWritten(
+            container,
+            task.present_written.items,
+            try self.encodePositionOk(container, task.present_position),
+            container.step_ty,
+        );
+        const branches = [_]DraftBranch{
+            .{ .pat = task.present_pat, .body = present_body },
+            .{ .pat = missing_pat, .body = try self.encodePositionOk(container, task.position) },
+        };
+        const matched = try self.addExpr(.{ .ty = container.step_ty, .data = .{ .match_ = .{
+            .scrutinee = task.field_value_expr,
             .branches = try self.addBranchSpan(&branches),
         } } });
+        try self.appendEncodeWritten(container, &task.written, &task.position, try self.encodeContainerStep(container, matched));
     }
 
     fn stepEncodeTagUnion(
@@ -63248,19 +63127,9 @@ const BodyContext = struct {
             task.index += 1;
         }
         if (task.index == task.tags.len) {
-            if (@import("builtin").mode == .debug and task.branch_count == 0) {
-                if (self.frozen_codec_calls) |prepared_calls| {
-                    _ = try prepared_calls.formatCall(
-                        self.allocator,
-                        .encoder,
-                        "encode_tag",
-                        task.inputs.cursor.contract_view,
-                        task.inputs.cursor.contract_derivation,
-                        task.inputs.cursor,
-                        .skip,
-                    );
-                }
-            }
+            // A union with no inhabited tag calls none of the format's tag
+            // methods, and one with no payload calls none before a payload.
+            if (@import("builtin").mode == .debug) try self.debugMarkSkippedEncodeContainer(.tag, task.inputs.cursor);
             return encodeExpr(try self.addExpr(.{ .ty = task.value.ret_ty, .data = .{ .match_ = .{
                 .scrutinee = task.value.value_expr,
                 .branches = try self.addBranchSpan(task.branches[0..task.branch_count]),
@@ -63281,15 +63150,13 @@ const BodyContext = struct {
             .name = tag.name,
             .payloads = try self.addPatSpan(payload_pats),
         } } });
-        return .{ .child = .{ .tag_branch = .{
+        return .{ .child = .{ .items = .{
             .inputs = task.inputs,
-            .tag_union_ty = task.value_ty,
-            .tag = tag,
+            .value = task.value,
+            .kind = .tag_payloads,
+            .tag_name = tag.name,
+            .item_tys = task.payload_tys,
             .payload_exprs = task.payload_exprs,
-            .payload_tys = task.payload_tys,
-            .state_expr = task.value.state_expr,
-            .state_ty = task.value.state_ty,
-            .ret_ty = task.value.ret_ty,
         } } };
     }
 
@@ -63298,118 +63165,6 @@ const BodyContext = struct {
             .args = try self.typeStore().addSpan(arg_tys),
             .ret = ret_ty,
         } });
-    }
-
-    fn encodeValueThunkType(self: *BodyContext, state_ty: Type.TypeId, ret_ty: Type.TypeId) Allocator.Error!Type.TypeId {
-        return try self.functionType(&.{state_ty}, ret_ty);
-    }
-
-    const EncodeContainerKind = enum { tag, record, tuple, list, dict };
-
-    const EncodeContainerMethod = struct {
-        lookup: MethodLookup,
-        callee: DraftFnSlot,
-        callable_ty: Type.TypeId,
-        state_ty: Type.TypeId,
-        result_ty: Type.TypeId,
-        container_state_ty: Type.TypeId,
-        container_result_ty: Type.TypeId,
-        writer_ty: Type.TypeId,
-        body_ty: Type.TypeId,
-    };
-
-    fn resolveEncodeContainerMethod(
-        self: *BodyContext,
-        method_name: []const u8,
-        kind: EncodeContainerKind,
-        subject_cursor: CheckedCodecCursor,
-        state_ty: Type.TypeId,
-        result_ty: Type.TypeId,
-    ) Allocator.Error!EncodeContainerMethod {
-        const prepared = try self.frozenFormatCodecCall(.encoder, method_name, subject_cursor);
-        const callable_ty = prepared.callable_ty;
-        const method_fn = functionShape(self.typeStore(), callable_ty, "container encoder method was not a function");
-        const method_args = self.typeStore().span(method_fn.args);
-        const expected_arity: usize = if (kind == .tag) 4 else 3;
-        if (method_args.len != expected_arity) Common.invariant("container encoder method had an unexpected arity");
-        self.assertSameType(GuardedList.at(method_args, 0), state_ty, "container encoder input state type differed from the encoder state type");
-        self.assertSameType(method_fn.ret, result_ty, "container encoder result type differed from the encoder result type");
-
-        const u64_ty = try self.primitiveType(.u64);
-        const str_ty = try self.primitiveType(.str);
-        const body_index: usize = expected_arity - 1;
-        if (kind == .tag) {
-            self.assertSameType(GuardedList.at(method_args, 1), str_ty, "tag encoder name argument was not Str");
-            self.assertSameType(GuardedList.at(method_args, 2), u64_ty, "tag encoder payload count argument was not U64");
-        } else {
-            self.assertSameType(GuardedList.at(method_args, 1), u64_ty, "container encoder item count argument was not U64");
-        }
-
-        const body_ty = GuardedList.at(method_args, body_index);
-        const body_fn = functionShape(self.typeStore(), body_ty, "container encoder body callback was not a function");
-        const body_args = self.typeStore().span(body_fn.args);
-        if (body_args.len != 2) Common.invariant("container encoder body callback had an unexpected arity");
-        const container_state_ty = GuardedList.at(body_args, 0);
-        const writer_ty = GuardedList.at(body_args, 1);
-        const container_result_ty = body_fn.ret;
-
-        const outer_result = self.tryInfo(result_ty);
-        self.assertSameType(outer_result.ok_ty, state_ty, "container encoder result Ok type differed from the encoder state type");
-        const container_result = self.tryInfo(container_result_ty);
-        self.assertSameType(container_result.ok_ty, container_state_ty, "container encoder callback result Ok type differed from its state type");
-        self.assertSameType(container_result.err_ty, outer_result.err_ty, "container encoder callback and outer result error types differed");
-
-        const writer_fn = functionShape(self.typeStore(), writer_ty, "container encoder writer was not a function");
-        const writer_args = self.typeStore().span(writer_fn.args);
-        const expected_writer_arity: usize = switch (kind) {
-            .record, .dict => 3,
-            .tag, .tuple, .list => 2,
-        };
-        if (writer_args.len != expected_writer_arity) Common.invariant("container encoder writer had an unexpected arity");
-        self.assertSameType(GuardedList.at(writer_args, 0), container_state_ty, "container encoder writer state type differed from the callback state type");
-        self.assertSameType(writer_fn.ret, container_result_ty, "container encoder writer result type differed from the callback result type");
-        if (kind == .record) self.assertSameType(GuardedList.at(writer_args, 1), str_ty, "record encoder field name argument was not Str");
-        if (kind == .dict) {
-            const key_writer_fn = functionShape(self.typeStore(), GuardedList.at(writer_args, 1), "dict encoder key writer was not a function");
-            const key_writer_args = self.typeStore().span(key_writer_fn.args);
-            if (key_writer_args.len != 1) Common.invariant("dict encoder key writer had an unexpected arity");
-            self.assertSameType(GuardedList.at(key_writer_args, 0), state_ty, "dict encoder key writer state type differed from the encoder state type");
-            self.assertSameType(key_writer_fn.ret, result_ty, "dict encoder key writer result type differed from the encoder result type");
-        }
-
-        const value_writer_ty = GuardedList.at(writer_args, expected_writer_arity - 1);
-        const value_writer_fn = functionShape(self.typeStore(), value_writer_ty, "container encoder value writer was not a function");
-        const value_writer_args = self.typeStore().span(value_writer_fn.args);
-        if (value_writer_args.len != 1) Common.invariant("container encoder value writer had an unexpected arity");
-        self.assertSameType(GuardedList.at(value_writer_args, 0), state_ty, "container encoder value writer state type differed from the encoder state type");
-        self.assertSameType(value_writer_fn.ret, result_ty, "container encoder value writer result type differed from the encoder result type");
-
-        return .{
-            .lookup = prepared.lookup,
-            .callee = prepared.callee,
-            .callable_ty = callable_ty,
-            .state_ty = state_ty,
-            .result_ty = result_ty,
-            .container_state_ty = container_state_ty,
-            .container_result_ty = container_result_ty,
-            .writer_ty = writer_ty,
-            .body_ty = body_ty,
-        };
-    }
-
-    fn lowerEncodeContainerMethodCall(
-        self: *BodyContext,
-        method: EncodeContainerMethod,
-        args: []const DraftExprId,
-    ) Allocator.Error!DraftExprId {
-        return try self.addExpr(.{
-            .ty = method.result_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(method.callee),
-                .args = try self.addExprSpan(args),
-                .captures = try self.methodTargetCaptureSpan(method.lookup),
-            } },
-        });
     }
 
     /// A lambda a generated parser or encoder body builds and hands to a
@@ -64292,6 +64047,20 @@ const BodyContext = struct {
         return true;
     }
 
+    /// Note that nothing may call some of the methods that write `kind`.
+    fn debugMarkSkippedEncodeContainer(
+        self: *BodyContext,
+        kind: codec_protocol.WriteContainer,
+        cursor: CheckedCodecCursor,
+    ) Allocator.Error!void {
+        const prepared_calls = self.frozen_codec_calls orelse return;
+        const methods = kind.methods();
+        var buffer: [4][]const u8 = undefined;
+        for (methods.all(&buffer)) |method_name| {
+            _ = try prepared_calls.formatCall(self.allocator, .encoder, method_name, cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+        }
+    }
+
     fn debugMarkSkippedEncoderTagPayloads(
         self: *BodyContext,
         union_cursor: CheckedCodecCursor,
@@ -64349,13 +64118,14 @@ const BodyContext = struct {
             }
             if (self.setPayloadType(shape_ty)) |payload_ty| {
                 _ = try prepared_calls.formatCall(self.allocator, .encoder, "to_list", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
-                _ = try prepared_calls.formatCall(self.allocator, .encoder, "encode_list", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+                try self.debugMarkSkippedEncodeContainer(.list, cursor);
                 try pending.append(self.allocator, .{ .ty = payload_ty, .cursor = stepCursorBuiltinNominalArg(cursor, .set, 0) });
                 continue;
             }
             if (self.dictEntryShape(shape_ty)) |dict| {
                 _ = try prepared_calls.formatCall(self.allocator, .encoder, "to_list", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
-                if (try prepared_calls.formatCall(self.allocator, .encoder, "encode_dict", cursor.contract_view, cursor.contract_derivation, cursor, .skip)) |dict_call| {
+                try self.debugMarkSkippedEncodeContainer(.dict, cursor);
+                if (try prepared_calls.formatCall(self.allocator, .encoder, codec_protocol.WriteContainer.dict.methods().start, cursor.contract_view, cursor.contract_derivation, cursor, .peek)) |dict_call| {
                     const key_cursor = stepCursorBuiltinNominalArg(cursor, .dict, 0);
                     switch (dict_call.dict_key_route) {
                         .scalar_key => if (self.scalarCodecMethodName(dict.key_ty, "encode_key_")) |key_method| {
@@ -64374,18 +64144,18 @@ const BodyContext = struct {
             }
             switch (shapeContent(self.typeStore(), shape_ty)) {
                 .list => |elem_ty| {
-                    _ = try prepared_calls.formatCall(self.allocator, .encoder, "encode_list", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+                    try self.debugMarkSkippedEncodeContainer(.list, cursor);
                     try pending.append(self.allocator, .{ .ty = elem_ty, .cursor = stepCursorBuiltinNominalArg(cursor, .list, 0) });
                 },
                 .box => |payload_ty| try pending.append(self.allocator, .{ .ty = payload_ty, .cursor = stepCursorBuiltinNominalArg(cursor, .box, 0) }),
                 .tuple => |span| {
-                    _ = try prepared_calls.formatCall(self.allocator, .encoder, "encode_tuple", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+                    try self.debugMarkSkippedEncodeContainer(.tuple, cursor);
                     for (0..span.len) |index| {
                         try pending.append(self.allocator, .{ .ty = self.spanTypeAt(span, index), .cursor = stepCursorTupleItem(cursor, index) });
                     }
                 },
                 .record, .zst => {
-                    _ = try prepared_calls.formatCall(self.allocator, .encoder, "encode_record", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+                    try self.debugMarkSkippedEncodeContainer(.record, cursor);
                     _ = try prepared_calls.formatCall(self.allocator, .encoder, "rename_field", cursor.contract_view, cursor.contract_derivation, null, .skip);
                     const fields = self.recordFieldsForShape(shape_ty);
                     for (0..GuardedList.borrowLen(fields)) |index| {
@@ -64400,7 +64170,7 @@ const BodyContext = struct {
                     }
                 },
                 .tag_union => |span| {
-                    _ = try prepared_calls.formatCall(self.allocator, .encoder, "encode_tag", cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+                    try self.debugMarkSkippedEncodeContainer(.tag, cursor);
                     const tags = self.typeStore().tagSpan(span);
                     for (0..GuardedList.borrowLen(tags)) |tag_idx| {
                         const tag = GuardedList.at(tags, tag_idx);
@@ -65801,30 +65571,58 @@ const BodyContext = struct {
         return true;
     }
 
-    fn prepareEncodeContainerFormatCodecCall(
+    /// Request the format methods that write `kind`. A container with no
+    /// parts is only started and ended.
+    fn prepareEncodeContainerFormatCodecCalls(
         self: *BodyContext,
         boundary_expr: DraftExprId,
         shape_node: NodeId,
         subject_cursor: CheckedCodecCursor,
         boundary_callable_node: NodeId,
-        method_name: []const u8,
+        kind: codec_protocol.WriteContainer,
+        has_parts: bool,
     ) Allocator.Error!bool {
         const boundary = try self.graph.functionNodes(boundary_callable_node);
         if (boundary.args.len != 1) Common.invariant("structural encoder constructor did not have one encoding argument");
         const runtime = try self.graph.functionNodes(boundary.ret);
         if (runtime.args.len != 2) Common.invariant("structural encoder runtime did not have value and state arguments");
         const state_node = runtime.args[1];
-        const exact = try self.requiredGeneratedCodecTarget(method_name, subject_cursor);
-        if (self.preparedRequiredCodecCallExists(boundary_expr, .encoder, exact)) return false;
-
-        const target_node = exact.callable_node;
-        const target = try self.graph.functionNodes(target_node);
-        if (target.args.len < 1) Common.invariant("container encoder target had no state argument");
-        try relateRequestComponent(self.graph, target.args[0], state_node);
-        try relateRequestComponent(self.graph, target.ret, runtime.ret);
-
-        try self.appendPreparedRequiredCodecCall(boundary_expr, .encoder, shape_node, exact);
-        return true;
+        const outer_err = (try self.graphTryPayloads(runtime.ret)).err;
+        const container_name = try self.nameStoreMut().internRecordFieldLabel("container");
+        const rest_name = try self.nameStoreMut().internRecordFieldLabel("rest");
+        const methods = kind.methods();
+        // The first method's container is every later one's.
+        var container_node: ?NodeId = null;
+        var added = false;
+        var buffer: [4][]const u8 = undefined;
+        for (methods.all(&buffer)) |method_name| {
+            const is_start = std.mem.eql(u8, method_name, methods.start);
+            const is_end = std.mem.eql(u8, method_name, methods.end);
+            if (!has_parts and !is_start and !is_end) continue;
+            const exact = try self.requiredGeneratedCodecTarget(method_name, subject_cursor);
+            const target = try self.graph.functionNodes(exact.callable_node);
+            const state_index: usize = if (is_start) 0 else 1;
+            if (target.args.len <= state_index) Common.invariant("a container encoder method had no state argument");
+            try relateRequestComponent(self.graph, target.args[state_index], state_node);
+            if (!is_start) try relateRequestComponent(self.graph, target.args[0], container_node.?);
+            if (is_end) {
+                try relateRequestComponent(self.graph, target.ret, runtime.ret);
+            } else {
+                const payloads = try self.graphTryPayloads(target.ret);
+                try relateRequestComponent(self.graph, payloads.err, outer_err);
+                try relateRequestComponent(self.graph, try self.graph.recordFieldNode(payloads.ok, rest_name), state_node);
+                const container = try self.graph.recordFieldNode(payloads.ok, container_name);
+                if (container_node) |first| {
+                    try relateRequestComponent(self.graph, container, first);
+                } else {
+                    container_node = container;
+                }
+            }
+            if (self.preparedRequiredCodecCallExists(boundary_expr, .encoder, exact)) continue;
+            try self.appendPreparedRequiredCodecCall(boundary_expr, .encoder, shape_node, exact);
+            added = true;
+        }
+        return added;
     }
 
     fn typeIsBuiltinTry(self: *BodyContext, ty: Type.TypeId) bool {
@@ -66948,7 +66746,7 @@ const BodyContext = struct {
                     const elem_cursor = stepCursorBuiltinNominalArg(cursor, .set, 0);
                     var added = switch (kind) {
                         .parser => try self.prepareParseListFormatCodecCalls(boundary_expr, try self.graph.newNode(.{ .list = named.args[0] }), cursor, boundary_callable_node),
-                        .encoder => try self.prepareEncodeContainerFormatCodecCall(boundary_expr, shape_node, cursor, boundary_callable_node, "encode_list"),
+                        .encoder => try self.prepareEncodeContainerFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node, .list, true),
                     };
                     added = try self.prepareSetCollectionCodecCall(
                         boundary_expr,
@@ -66971,9 +66769,9 @@ const BodyContext = struct {
                             break :blk .{ .added = parse_prep.added, .dict_key_route = parse_prep.dict_key_route };
                         },
                         .encoder => blk: {
-                            const encode_call = (try self.generatedCodecCall("encode_dict", cursor)) orelse
-                                Common.invariant("checked generated dict encoder contract was missing encode_dict");
-                            const added_encode = try self.prepareEncodeContainerFormatCodecCall(boundary_expr, shape_node, cursor, boundary_callable_node, "encode_dict");
+                            const encode_call = (try self.generatedCodecCall(codec_protocol.WriteContainer.dict.methods().start, cursor)) orelse
+                                Common.invariant("a checked generated dict encoder's contract did not start a dict");
+                            const added_encode = try self.prepareEncodeContainerFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node, .dict, true);
                             break :blk .{ .added = added_encode, .dict_key_route = encode_call.checked.dict_key_route };
                         },
                     };
@@ -67010,7 +66808,7 @@ const BodyContext = struct {
                 const elem_cursor = stepCursorBuiltinNominalArg(cursor, .list, 0);
                 added = switch (kind) {
                     .parser => try self.prepareParseListFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node),
-                    .encoder => try self.prepareEncodeContainerFormatCodecCall(boundary_expr, shape_node, cursor, boundary_callable_node, "encode_list"),
+                    .encoder => try self.prepareEncodeContainerFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node, .list, true),
                 };
                 added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, elem, elem_cursor, false, boundary_callable_node, seen) or added;
             },
@@ -67021,7 +66819,7 @@ const BodyContext = struct {
             .tuple => |items| {
                 added = switch (kind) {
                     .parser => try self.prepareParseTupleFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node),
-                    .encoder => try self.prepareEncodeContainerFormatCodecCall(boundary_expr, shape_node, cursor, boundary_callable_node, "encode_tuple"),
+                    .encoder => try self.prepareEncodeContainerFormatCodecCalls(boundary_expr, shape_node, cursor, boundary_callable_node, .tuple, true),
                 };
                 for (items, 0..) |item, index| {
                     added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, item, stepCursorTupleItem(cursor, index), false, boundary_callable_node, seen) or added;
@@ -67075,12 +66873,13 @@ const BodyContext = struct {
                         false,
                     ) or added;
                 } else {
-                    added = try self.prepareEncodeContainerFormatCodecCall(
+                    added = try self.prepareEncodeContainerFormatCodecCalls(
                         boundary_expr,
                         shape_node,
                         cursor,
                         boundary_callable_node,
-                        "encode_record",
+                        .record,
+                        fields.len != 0,
                     ) or added;
                     if (fields.len != 0) {
                         added = try self.prepareRenameRecordFieldCodecCall(
@@ -67117,12 +66916,13 @@ const BodyContext = struct {
                         cursor,
                         boundary_callable_node,
                     ),
-                    .encoder => try self.prepareEncodeContainerFormatCodecCall(
+                    .encoder => try self.prepareEncodeContainerFormatCodecCalls(
                         boundary_expr,
                         shape_node,
                         cursor,
                         boundary_callable_node,
-                        "encode_tag",
+                        .tag,
+                        true,
                     ),
                 };
                 for ((try self.graph.tagRowNodes(structural_node)).tags) |tag| {
