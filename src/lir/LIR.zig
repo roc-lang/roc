@@ -1034,6 +1034,19 @@ pub const RcAtomicity = enum(u1) {
     single_thread,
 };
 
+/// Where the join parameter an `initialize_join_param` write defines gets its
+/// ownership unit.
+pub const JoinParamUnit = enum(u8) {
+    /// The value's own unit moves into the parameter. A value read out of a
+    /// container leaves that container.
+    moved,
+    /// The retain ARC emits after the write supplies it. The value keeps its
+    /// own unit, and a container it was read out of stays whole.
+    retained,
+    /// The parameter has none: it borrows the value.
+    borrowed,
+};
+
 /// Why a `set_local` writes its target.
 pub const SetLocalWriteMode = enum {
     replace_existing,
@@ -1808,10 +1821,8 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
-        /// Set by ARC on an `initialize_join_param` write into a borrowed
-        /// join parameter: the parameter borrows the value and the write
-        /// transfers no unit.
-        borrowed: bool = false,
+        /// Set by ARC on an `initialize_join_param` write.
+        param_unit: JoinParamUnit = .moved,
         next: CFStmtId,
     },
     debug: struct {

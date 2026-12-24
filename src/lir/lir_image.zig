@@ -125,7 +125,9 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v94: a `for` loop's step slot is a dynamic operation (`erased_slot`).
 /// v95: a dynamic packing records whether its placement is decided at run
 ///      time (`heap_if_refcounted`).
-pub const FORMAT_VERSION: u32 = 95;
+/// v96: a `set_local` states where its join parameter's unit comes from
+/// (`JoinParamUnit`).
+pub const FORMAT_VERSION: u32 = 96;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
