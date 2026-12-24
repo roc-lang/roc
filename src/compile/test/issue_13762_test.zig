@@ -2,7 +2,9 @@
 //! top-level record destructure that repeats a field binds nothing through the
 //! duplicate field, so a lookup of a name only the duplicate's sub-pattern
 //! would bind reports that nothing has that name, whether it comes before or
-//! after the destructure, and checking finishes.
+//! after the destructure, and checking finishes. The same holds for the other
+//! names a rejected part of a destructure would bind: a list rest after its
+//! list's first, a rest outside a list, and an `as` over a malformed pattern.
 
 const std = @import("std");
 const roc_target = @import("roc_target");
@@ -17,6 +19,7 @@ const CheckModuleError = compile_build.InitError ||
 const ReportCounts = struct {
     duplicate_field: usize = 0,
     name_not_in_scope: usize = 0,
+    other_errors: usize = 0,
 };
 
 fn checkModuleReports(source: []const u8) CheckModuleError!ReportCounts {
@@ -42,8 +45,13 @@ fn checkModuleReports(source: []const u8) CheckModuleError!ReportCounts {
     var counts = ReportCounts{};
     for (drained) |module_reports| {
         for (module_reports.reports) |report| {
-            if (std.mem.eql(u8, report.title, "Duplicate Record Field")) counts.duplicate_field += 1;
-            if (std.mem.eql(u8, report.title, "Name Not In Scope")) counts.name_not_in_scope += 1;
+            if (std.mem.eql(u8, report.title, "Duplicate Record Field")) {
+                counts.duplicate_field += 1;
+            } else if (std.mem.eql(u8, report.title, "Name Not In Scope")) {
+                counts.name_not_in_scope += 1;
+            } else if (report.severity != .warning) {
+                counts.other_errors += 1;
+            }
         }
     }
     return counts;
@@ -80,4 +88,92 @@ test "issue 13762: a binder nested in a duplicate field of a top-level destructu
         \\
     );
     try std.testing.expectEqual(ReportCounts{ .duplicate_field = 1, .name_not_in_scope = 1 }, counts);
+}
+
+test "issue 13762: the first of two fields with one label keeps its binder" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = a
+        \\{ a, a: b } = { a: 1 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .duplicate_field = 1 }, counts);
+}
+
+test "issue 13762: a label repeated in a nested record pattern is no duplicate" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = c + b
+        \\{ a: { b: c }, b } = { a: { b: 1 }, b: 2 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{}, counts);
+}
+
+test "issue 13762: a named record rest binds its name" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = others
+        \\{ a, ..others } = { a: 1, c: 2 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{}, counts);
+}
+
+test "issue 13762: a second list rest binds nothing" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\{ l: [.. as a, .. as b] } = { l: [1] }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 1 }, counts);
+}
+
+test "issue 13762: a list rest after an unnamed one binds nothing" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\{ l: [.., .. as b] } = { l: [1] }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 1 }, counts);
+}
+
+test "issue 13762: the first of two list rests keeps its binder" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = a
+        \\{ l: [.. as a, .. as b] } = { l: [1] }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .other_errors = 1 }, counts);
+}
+
+test "issue 13762: a rest outside a list binds nothing" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\(a, .. as b) = (1, 2)
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 1 }, counts);
+}
+
+test "issue 13762: an `as` over a malformed pattern binds nothing" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\({ a? } as b) = { a: 1 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 2 }, counts);
 }

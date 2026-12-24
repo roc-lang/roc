@@ -747,9 +747,13 @@ fn recordValueDecl(
 /// the declaration declares, so that each resolves like a plainly named
 /// declaration when referenced ahead of it.
 ///
-/// A record pattern field whose label an earlier field of the same pattern
-/// already has is a duplicate field, which binds nothing: canonicalization
-/// reports it and drops it with every name its sub-pattern would bind.
+/// Only names canonicalization binds are registered, because a reference to a
+/// registered name waits for its binder. Canonicalization reports and drops
+/// each of these, so none of them binds a name:
+/// - a record pattern field whose label an earlier field of the same pattern
+///   already has, with every name its sub-pattern contains
+/// - a list rest after the first rest of its list, and a rest outside a list
+/// - an `as` whose inner pattern is malformed
 ///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
@@ -765,6 +769,7 @@ fn recordDestructuredValueNames(
         switch (self.store.getPattern(pattern_idx)) {
             .ident => |p| try self.addDeclValueName(scope_idx, decl_idx, p.ident_tok),
             .as => |p| {
+                if (self.store.getPattern(p.pattern) == .malformed) continue;
                 try self.addDeclValueName(scope_idx, decl_idx, p.name);
                 try pending.append(self.gpa, p.pattern);
             },
@@ -785,19 +790,31 @@ fn recordDestructuredValueNames(
                     }
                 }
             },
-            .list_rest => |p| {
-                if (p.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+            .list => |p| {
+                var has_rest = false;
+                for (self.store.patternSlice(p.patterns)) |item| {
+                    switch (self.store.getPattern(item)) {
+                        .list_rest => |rest| {
+                            if (has_rest) continue;
+                            has_rest = true;
+                            if (rest.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+                        },
+                        else => try pending.append(self.gpa, item),
+                    }
+                }
             },
             .tag => |p| {
                 for (self.store.patternSlice(p.args)) |arg| try pending.append(self.gpa, arg);
             },
-            inline .list, .tuple => |p| {
+            .tuple => |p| {
                 for (self.store.patternSlice(p.patterns)) |item| try pending.append(self.gpa, item);
             },
             // A `var` binder is rejected outside a block, where names are not
             // referenced ahead of their declaration. Alternatives are rejected
             // in a declaration pattern, and a string pattern cannot start a
             // declaration, so neither binds a name here.
+            // A rest reaches this switch only outside a list, where it is rejected.
+            .list_rest,
             .var_ident,
             .alternatives,
             .int,
