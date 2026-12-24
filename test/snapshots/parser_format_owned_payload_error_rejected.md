@@ -41,11 +41,11 @@ PARSER ERROR TYPE MISMATCH - parser_format_owned_payload_error_rejected.md:27:10
 	(report
 		(severity runtime_error)
 		(title "Parser Error Type Mismatch")
-		(region (start 27 10) (end 27 37))
+		(region (start 22 10) (end 22 37))
 		(headline
 			(reflow "Every operation in a derived parser must use the same format-owned error type."))
 		(document
-			(source-region (file "parser_format_owned_payload_error_rejected.md") (start 27 10) (end 27 37) (annotation error) (line-text "\tparse = Shape.parser_for(Format.{})"))
+			(source-region (file "parser_format_owned_payload_error_rejected.md") (start 22 10) (end 22 37) (annotation error) (line-text "\tparse = Shape.parser_for(Format.{})"))
 			(line-break)
 			(reflow "One operation uses the error type:")
 			(line-break)
@@ -69,22 +69,14 @@ PARSER ERROR TYPE MISMATCH - parser_format_owned_payload_error_rejected.md:27:10
 # TOKENS
 ~~~zig
 UpperIdent,OpColonEqual,OpenCurly,CloseCurly,Dot,OpenCurly,
-LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,Comma,UpperIdent,Comma,UpperIdent,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,Comma,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,LowerIdent,Comma,LowerIdent,OpColon,UpperIdent,CloseCurly,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,
-LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,Comma,LowerIdent,OpBar,OpenCurly,
-LowerIdent,OpAssign,UpperIdent,NoSpaceDotUpperIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,Comma,OpenCurly,
-LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,
-LowerIdent,Comma,
-LowerIdent,Comma,
-LowerIdent,OpColon,OpBar,LowerIdent,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,
-LowerIdent,OpColon,OpBar,LowerIdent,Comma,Underscore,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,
-LowerIdent,OpColon,OpBar,LowerIdent,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,
-LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,StringStart,StringPart,StringEnd,CloseRound,Comma,
-CloseCurly,CloseRound,
-KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
-UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseRound,OpFatArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,StringStart,StringPart,OpenStringInterpolation,LowerIdent,CloseStringInterpolation,StringPart,StringEnd,CloseRound,CloseRound,
-CloseCurly,
-CloseCurly,
+LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,UpperIdent,Comma,LowerIdent,OpColon,OpenCurly,CloseCurly,Comma,LowerIdent,OpColon,UpperIdent,CloseCurly,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,LowerIdent,OpBar,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,StringStart,StringPart,StringEnd,Comma,LowerIdent,OpColon,OpenCurly,CloseCurly,Comma,LowerIdent,OpColon,LowerIdent,CloseCurly,CloseRound,
+LowerIdent,OpColon,UpperIdent,Comma,OpenCurly,CloseCurly,Comma,UpperIdent,Comma,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,Underscore,Comma,LowerIdent,Comma,Underscore,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
+LowerIdent,OpColon,UpperIdent,Comma,OpenCurly,CloseCurly,Comma,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,Underscore,Comma,LowerIdent,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
+LowerIdent,OpColon,UpperIdent,Comma,OpenCurly,CloseCurly,Comma,UpperIdent,Comma,UpperIdent,OpArrow,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,Underscore,Comma,Underscore,Comma,Underscore,OpBar,UpperIdent,NoSpaceOpenRound,StringStart,StringPart,StringEnd,CloseRound,
 CloseCurly,
 UpperIdent,OpColonEqual,OpenCurly,CloseCurly,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,OpArrow,OpenRound,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,OpenCurly,LowerIdent,OpColon,UpperIdent,Comma,LowerIdent,OpColon,UpperIdent,CloseCurly,Comma,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,CloseRound,CloseRound,
@@ -110,25 +102,17 @@ EndOfFile,
 				(args))
 			(ty-record)
 			(associated
-				(s-type-anno (name "parse_tag_union")
+				(s-type-anno (name "parse_tag_start")
 					(ty-fn
 						(ty (name "Format"))
-						(ty-apply
-							(ty (name "Encoding.ParseTagUnionSpec"))
-							(ty-var (raw "a"))
-							(ty (name "Format"))
-							(ty (name "Str"))
-							(ty-tag-union
-								(tags
-									(ty-apply
-										(ty (name "Syntax"))
-										(ty (name "Str"))))))
 						(ty (name "Str"))
 						(ty-apply
 							(ty (name "Try"))
 							(ty-record
-								(anno-record-field (name "value")
-									(ty-var (raw "a")))
+								(anno-record-field (name "tag")
+									(ty (name "Str")))
+								(anno-record-field (name "container")
+									(ty-record))
 								(anno-record-field (name "rest")
 									(ty (name "Str"))))
 							(ty-tag-union
@@ -137,76 +121,96 @@ EndOfFile,
 										(ty (name "Syntax"))
 										(ty (name "Str"))))))))
 				(s-decl
-					(p-ident (raw "parse_tag_union"))
+					(p-ident (raw "parse_tag_start"))
 					(e-lambda
 						(args
-							(p-ident (raw "encoding"))
-							(p-ident (raw "spec"))
+							(p-underscore)
 							(p-ident (raw "state")))
-						(e-block
-							(statements
-								(s-decl
-									(p-ident (raw "result"))
-									(e-apply
-										(e-ident (raw "Encoding.ParseTagUnionSpec.parse"))
-										(e-ident (raw "spec"))
-										(e-record
-											(field (field "tag")
-												(e-string
-													(e-string-part (raw "Item"))))
-											(field (field "encoding"))
-											(field (field "state"))
-											(field (field "start_payloads")
-												(e-lambda
-													(args
-														(p-ident (raw "s"))
-														(p-underscore))
-													(e-apply
-														(e-tag (raw "Ok"))
-														(e-ident (raw "s")))))
-											(field (field "next_payload")
-												(e-lambda
-													(args
-														(p-ident (raw "s"))
-														(p-underscore)
-														(p-underscore))
-													(e-apply
-														(e-tag (raw "Ok"))
-														(e-ident (raw "s")))))
-											(field (field "finish_payloads")
-												(e-lambda
-													(args
-														(p-ident (raw "s"))
-														(p-underscore))
-													(e-apply
-														(e-tag (raw "Ok"))
-														(e-ident (raw "s")))))
-											(field (field "missing")
-												(e-apply
-													(e-tag (raw "Syntax"))
-													(e-string
-														(e-string-part (raw "unknown tag"))))))))
-								(e-match
-									(e-ident (raw "result"))
-									(branches
-										(branch
-											(p-tag (raw "Ok")
-												(p-ident (raw "value")))
-											(e-apply
-												(e-tag (raw "Ok"))
-												(e-ident (raw "value"))))
-										(branch
-											(p-tag (raw "Err")
-												(p-tag (raw "Syntax")
-													(p-ident (raw "message"))))
-											(e-apply
-												(e-tag (raw "Err"))
-												(e-apply
-													(e-tag (raw "Syntax"))
-													(e-string
-														(e-string-part (raw "caught "))
-														(e-ident (raw "message"))
-														(e-string-part (raw ""))))))))))))))
+						(e-apply
+							(e-tag (raw "Ok"))
+							(e-record
+								(field (field "tag")
+									(e-string
+										(e-string-part (raw "Item"))))
+								(field (field "container")
+									(e-record))
+								(field (field "rest")
+									(e-ident (raw "state")))))))
+				(s-type-anno (name "parse_tag_payload")
+					(ty-fn
+						(ty (name "Format"))
+						(ty-record)
+						(ty (name "Str"))
+						(ty (name "U64"))
+						(ty (name "U64"))
+						(ty-apply
+							(ty (name "Try"))
+							(ty (name "Str"))
+							(ty-tag-union
+								(tags
+									(ty-apply
+										(ty (name "Syntax"))
+										(ty (name "Str"))))))))
+				(s-decl
+					(p-ident (raw "parse_tag_payload"))
+					(e-lambda
+						(args
+							(p-underscore)
+							(p-underscore)
+							(p-ident (raw "state"))
+							(p-underscore)
+							(p-underscore))
+						(e-apply
+							(e-tag (raw "Ok"))
+							(e-ident (raw "state")))))
+				(s-type-anno (name "parse_tag_end")
+					(ty-fn
+						(ty (name "Format"))
+						(ty-record)
+						(ty (name "Str"))
+						(ty (name "U64"))
+						(ty-apply
+							(ty (name "Try"))
+							(ty (name "Str"))
+							(ty-tag-union
+								(tags
+									(ty-apply
+										(ty (name "Syntax"))
+										(ty (name "Str"))))))))
+				(s-decl
+					(p-ident (raw "parse_tag_end"))
+					(e-lambda
+						(args
+							(p-underscore)
+							(p-underscore)
+							(p-ident (raw "state"))
+							(p-underscore))
+						(e-apply
+							(e-tag (raw "Ok"))
+							(e-ident (raw "state")))))
+				(s-type-anno (name "unknown_tag")
+					(ty-fn
+						(ty (name "Format"))
+						(ty-record)
+						(ty (name "Str"))
+						(ty (name "Str"))
+						(ty-tag-union
+							(tags
+								(ty-apply
+									(ty (name "Syntax"))
+									(ty (name "Str")))))))
+				(s-decl
+					(p-ident (raw "unknown_tag"))
+					(e-lambda
+						(args
+							(p-underscore)
+							(p-underscore)
+							(p-underscore)
+							(p-underscore))
+						(e-apply
+							(e-tag (raw "Syntax"))
+							(e-string
+								(e-string-part (raw "unknown tag"))))))))
 		(s-type-decl
 			(header (name "Payload")
 				(args))
@@ -279,160 +283,113 @@ EndOfFile,
 ~~~
 # FORMATTED
 ~~~roc
-Format := {}.{
-	parse_tag_union : Format, Encoding.ParseTagUnionSpec(a, Format, Str, [Syntax(Str)]), Str -> Try({ value : a, rest : Str }, [Syntax(Str)])
-	parse_tag_union = |encoding, spec, state| {
-		result = Encoding.ParseTagUnionSpec.parse(
-			spec,
-			{
-				tag: "Item",
-				encoding,
-				state,
-				start_payloads: |s, _| Ok(s),
-				next_payload: |s, _, _| Ok(s),
-				finish_payloads: |s, _| Ok(s),
-				missing: Syntax("unknown tag"),
-			},
-		)
-		match result {
-			Ok(value) => Ok(value)
-			Err(Syntax(message)) => Err(Syntax("caught ${message}"))
-		}
-	}
-}
-
-Payload := {}.{
-	parser_for : Format -> (Str -> Try({ value : Payload, rest : Str }, [PayloadError(Str)]))
-	parser_for = |_| |_| Err(PayloadError("child"))
-}
-
-expect {
-	Shape : [Item(Payload)]
-	parse = Shape.parser_for(Format.{})
-	match parse("") {
-		Err(PayloadError("child")) => True
-		_ => False
-	}
-}
+NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
-		(p-assign (ident "parser_format_owned_payload_error_rejected.Format.parse_tag_union"))
+		(p-assign (ident "parser_format_owned_payload_error_rejected.Format.parse_tag_start"))
 		(e-lambda
 			(args
-				(p-assign (ident "encoding"))
-				(p-assign (ident "spec"))
+				(p-underscore)
 				(p-assign (ident "state")))
-			(e-block
-				(s-let
-					(p-assign (ident "result"))
-					(e-call (constraint-fn-var 458)
-						(e-lookup-external
-							(builtin))
-						(e-lookup-local
-							(p-assign (ident "spec")))
-						(e-record
-							(fields
-								(field (name "tag")
-									(e-string
-										(e-literal (string "Item"))))
-								(field (name "encoding")
-									(e-lookup-local
-										(p-assign (ident "encoding"))))
-								(field (name "state")
-									(e-lookup-local
-										(p-assign (ident "state"))))
-								(field (name "start_payloads")
-									(e-lambda
-										(args
-											(p-assign (ident "s"))
-											(p-underscore))
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "s")))))))
-								(field (name "next_payload")
-									(e-lambda
-										(args
-											(p-assign (ident "s"))
-											(p-underscore)
-											(p-underscore))
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "s")))))))
-								(field (name "finish_payloads")
-									(e-lambda
-										(args
-											(p-assign (ident "s"))
-											(p-underscore))
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "s")))))))
-								(field (name "missing")
-									(e-tag (name "Syntax")
-										(args
-											(e-string
-												(e-literal (string "unknown tag"))))))))))
-				(e-match
-					(match
-						(cond
-							(e-lookup-local
-								(p-assign (ident "result"))))
-						(branches
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "value")))))))
-							(branch
-								(patterns
-									(pattern (degenerate false)
-										(p-applied-tag)))
-								(value
-									(e-tag (name "Err")
-										(args
-											(e-tag (name "Syntax")
-												(args
-													(e-block
-														(s-let
-															(p-assign (ident "#interp_0"))
-															(e-lookup-local
-																(p-assign (ident "message"))))
-														(e-interpolation (constraint-fn-var 470) (dispatcher-var 84)
-															(first
-																(e-literal (string "caught ")))
-															(parts
-																(e-lookup-local
-																	(p-assign (ident "#interp_0")))
-																(e-literal (string ""))))))))))))))))
+			(e-tag (name "Ok")
+				(args
+					(e-record
+						(fields
+							(field (name "tag")
+								(e-string
+									(e-literal (string "Item"))))
+							(field (name "container")
+								(e-empty_record))
+							(field (name "rest")
+								(e-lookup-local
+									(p-assign (ident "state")))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "Format") (local))
-				(ty-apply (name "Encoding.ParseTagUnionSpec") (builtin)
-					(ty-rigid-var (name "a"))
-					(ty-lookup (name "Format") (local))
-					(ty-lookup (name "Str") (builtin))
-					(ty-tag-union
-						(ty-tag-name (name "Syntax")
-							(ty-lookup (name "Str") (builtin)))))
 				(ty-lookup (name "Str") (builtin))
 				(ty-apply (name "Try") (builtin)
 					(ty-record
-						(field (field "value")
-							(ty-rigid-var-lookup (ty-rigid-var (name "a"))))
+						(field (field "tag")
+							(ty-lookup (name "Str") (builtin)))
+						(field (field "container")
+							(ty-record))
 						(field (field "rest")
 							(ty-lookup (name "Str") (builtin))))
 					(ty-tag-union
 						(ty-tag-name (name "Syntax")
 							(ty-lookup (name "Str") (builtin))))))))
+	(d-let
+		(p-assign (ident "parser_format_owned_payload_error_rejected.Format.parse_tag_payload"))
+		(e-lambda
+			(args
+				(p-underscore)
+				(p-underscore)
+				(p-assign (ident "state"))
+				(p-underscore)
+				(p-underscore))
+			(e-tag (name "Ok")
+				(args
+					(e-lookup-local
+						(p-assign (ident "state"))))))
+		(annotation
+			(ty-fn (effectful false)
+				(ty-lookup (name "Format") (local))
+				(ty-record)
+				(ty-lookup (name "Str") (builtin))
+				(ty-lookup (name "U64") (builtin))
+				(ty-lookup (name "U64") (builtin))
+				(ty-apply (name "Try") (builtin)
+					(ty-lookup (name "Str") (builtin))
+					(ty-tag-union
+						(ty-tag-name (name "Syntax")
+							(ty-lookup (name "Str") (builtin))))))))
+	(d-let
+		(p-assign (ident "parser_format_owned_payload_error_rejected.Format.parse_tag_end"))
+		(e-lambda
+			(args
+				(p-underscore)
+				(p-underscore)
+				(p-assign (ident "state"))
+				(p-underscore))
+			(e-tag (name "Ok")
+				(args
+					(e-lookup-local
+						(p-assign (ident "state"))))))
+		(annotation
+			(ty-fn (effectful false)
+				(ty-lookup (name "Format") (local))
+				(ty-record)
+				(ty-lookup (name "Str") (builtin))
+				(ty-lookup (name "U64") (builtin))
+				(ty-apply (name "Try") (builtin)
+					(ty-lookup (name "Str") (builtin))
+					(ty-tag-union
+						(ty-tag-name (name "Syntax")
+							(ty-lookup (name "Str") (builtin))))))))
+	(d-let
+		(p-assign (ident "parser_format_owned_payload_error_rejected.Format.unknown_tag"))
+		(e-lambda
+			(args
+				(p-underscore)
+				(p-underscore)
+				(p-underscore)
+				(p-underscore))
+			(e-tag (name "Syntax")
+				(args
+					(e-string
+						(e-literal (string "unknown tag"))))))
+		(annotation
+			(ty-fn (effectful false)
+				(ty-lookup (name "Format") (local))
+				(ty-record)
+				(ty-lookup (name "Str") (builtin))
+				(ty-lookup (name "Str") (builtin))
+				(ty-tag-union
+					(ty-tag-name (name "Syntax")
+						(ty-lookup (name "Str") (builtin)))))))
 	(d-let
 		(p-assign (ident "parser_format_owned_payload_error_rejected.Payload.parser_for"))
 		(e-lambda
@@ -511,7 +468,7 @@ expect {
 										(e-block
 											(s-let
 												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 494)
+												(e-call (constraint-fn-var 428)
 													(e-lookup-local
 														(p-assign (ident "parse")))
 													(e-string
@@ -569,15 +526,15 @@ expect {
 }")
 						(e-list
 							(elems
-								(e-call (constraint-fn-var 521)
+								(e-call (constraint-fn-var 455)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 524)
+								(e-call (constraint-fn-var 458)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 528)
+								(e-call (constraint-fn-var 462)
 									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
 									(e-lookup-local
 										(p-var-assign (ident "#expect_slot_2")))))))))))
@@ -591,7 +548,10 @@ expect {
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "Format, Encoding.ParseTagUnionSpec(a, Format, Str, [Syntax(Str)]), Str -> Try({ rest: Str, value: a }, [Syntax(Str)])"))
+		(patt (type "Format, Str -> Try({ container: {}, rest: Str, tag: Str }, [Syntax(Str)])"))
+		(patt (type "Format, {}, Str, U64, U64 -> Try(Str, [Syntax(Str)])"))
+		(patt (type "Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])"))
+		(patt (type "Format, {}, Str, Str -> [Syntax(Str)]"))
 		(patt (type "Format -> (Str -> Try({ rest: Str, value: Payload }, [PayloadError(Str)]))")))
 	(type_decls
 		(nominal (type "Format")
@@ -601,6 +561,9 @@ expect {
 		(alias (type "Shape")
 			(ty-header (name "Shape"))))
 	(expressions
-		(expr (type "Format, Encoding.ParseTagUnionSpec(a, Format, Str, [Syntax(Str)]), Str -> Try({ rest: Str, value: a }, [Syntax(Str)])"))
+		(expr (type "Format, Str -> Try({ container: {}, rest: Str, tag: Str }, [Syntax(Str)])"))
+		(expr (type "Format, {}, Str, U64, U64 -> Try(Str, [Syntax(Str)])"))
+		(expr (type "Format, {}, Str, U64 -> Try(Str, [Syntax(Str)])"))
+		(expr (type "Format, {}, Str, Str -> [Syntax(Str)]"))
 		(expr (type "Format -> (Str -> Try({ rest: Str, value: Payload }, [PayloadError(Str)]))"))))
 ~~~
