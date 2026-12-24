@@ -11647,9 +11647,9 @@ and the absolute index of its owner parameter in the checked module's evidence
 pool. Monotype uses the lexical coordinate; Boxy uses the owner index to bind
 and capture a dictionary without recovering ownership from a receiver type.
 The owner parameter records the first edge at its scheme's own scope that
-hands it on, or, when there is none, the first in a generalized local procedure
-nested in that scope that hands on it or that procedure's own parameter stating
-the same requirement, a use or a dispatch edge (whose evidence is the alias
+hands it on, or, when there is none, the first in a generalized local nested in
+that scope that hands on it or that local's own parameter stating the same
+requirement, a use or a dispatch edge (whose evidence is the alias
 scope's when the edge is bound to an alias), with the scope holding the edge
 and the parameter of the instantiated scheme that edge fills
 (`EvidenceParamRecord.forwarded`), so a caller building the requirement's
@@ -20409,12 +20409,22 @@ as the lookup's evidence names it. A use of a procedure alias builds the
 dictionaries of its chain's first scope in a declaration context of that
 scope (`Builder.aliasUseDictionaries`), so a codec those dictionaries build
 for the procedure the chain reaches finds its instance through the chain the
-same way, whether or not anything hands the requirement on further. A
-relation that names no variable of the generalized local procedure holding the
-edge can be a requirement of that procedure's scheme and of an enclosing
+same way, whether or not anything hands the requirement on further. A local
+scheme alias can also name a local procedure that captures values, which no
+such chain reaches. Every use of a local alias therefore enters the alias's
+own scope inside the scope holding the use, with that scope's dictionaries
+built in a declaration context of it (`Builder.localAliasDeclaration`), and
+follows the alias's lookup there as an edge like any other
+(`Builder.forwardedUse`). A
+relation that names no variable of the generalized local holding the
+edge can be a requirement of that local's scheme and of an enclosing
 scheme at once. The two are one requirement
 (`EvidenceParamRecord.statesRequirementOf`), so an edge that fills a parameter
 with the inner one hands the enclosing one on as well, from the inner scope.
+No use instantiates that scope for the enclosing one: it is entered at the
+enclosing scope's own types and evidence, like a scope a method is reached in
+without an instance (Body-Local Type Context), an alias's as well as a
+procedure's (`Builder.enterUnenteredAlias`).
 `test/cli/WidenClosedImplDeclarationContext.roc` runs that case and local
 procedures built from a declaration context whose own requirements and
 bodies call a method at a wider row; `test/cli/ForwardedLocalCodecRequirement.roc`

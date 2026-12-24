@@ -1352,7 +1352,7 @@ pub const RootRequest = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 244);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 240);
 }
 
 /// An ordered subset of a `RootRequestTable`'s requests, by their `order`s.
@@ -15927,7 +15927,6 @@ const EvidencePass = struct {
                     // scheme that states it.
                     .nested_scopes => {
                         const scope_id = position.scope.get() orelse continue;
-                        if (!self.scopeIsProcedure(scope_id)) continue;
                         const scopes = self.templates.dispatch_scopes.items();
                         var enclosing: ?DispatchScopeId = scope_id;
                         while (enclosing) |inner| {
@@ -15943,14 +15942,6 @@ const EvidencePass = struct {
             },
             .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
-    }
-
-    /// Whether `scope_id` is a local procedure's own, rather than the scope of
-    /// a local alias, whose one lookup its uses enter as part of the alias's
-    /// chain.
-    fn scopeIsProcedure(self: *const EvidencePass, scope_id: DispatchScopeId) bool {
-        const kind = self.module.moduleEnvConst().store.exprKind(self.templates.dispatch_scopes.items()[@backingInt(scope_id)].checked_expr);
-        return kind == .e_lambda or kind == .e_closure;
     }
 
     /// A generated body records one checked edge per source occurrence.
@@ -42675,8 +42666,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x05, 0xF1, 0xE0, 0x72, 0xBC, 0xF2, 0x5A, 0x82, 0x32, 0x60, 0xB5, 0x64, 0xCB, 0x34, 0x80, 0x97,
-        0xDF, 0xB0, 0x62, 0xDB, 0xD8, 0xA3, 0xAF, 0xED, 0x2D, 0x58, 0x2E, 0x4B, 0x2D, 0x8F, 0xA6, 0xA2,
+        0x60, 0x21, 0xD6, 0x7E, 0x29, 0x42, 0xAB, 0x59, 0x91, 0x16, 0xA4, 0x99, 0x65, 0x3A, 0x70, 0x57,
+        0x61, 0x74, 0x98, 0xB4, 0xD2, 0x4B, 0x3B, 0xF7, 0xE7, 0x5B, 0x7B, 0xA3, 0x5D, 0xB4, 0x27, 0x47,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

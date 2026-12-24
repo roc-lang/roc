@@ -207,6 +207,59 @@ forward_via_closure = |x| {
 	go(0.U8)
 }
 
+# The local function, which captures the caller's value, is used through an
+# alias, an alias of that alias, and an alias used in another local function.
+via_captured_alias : b -> (Str -> Try(Str, []))
+	where [b.status : b -> [Ok(Str), Err(Str)]]
+via_captured_alias = |x| {
+	go = |_n| with_custom(x)
+	again = go
+	again({})
+}
+
+via_captured_alias_chain = |x| {
+	go = |_n| with_custom(x)
+	again = go
+	more = again
+	more({})
+}
+
+via_captured_alias_nested : b -> (Str -> Try(Str, []))
+	where [b.status : b -> [Ok(Str), Err(Str)]]
+via_captured_alias_nested = |x| {
+	go = |_n| with_custom(x)
+	again = go
+	outer = |_m| again({})
+	outer(1.U8)
+}
+
+# The alias's uses take the caller's variable and a type of their own, whose
+# codec is built where the alias is used.
+via_captured_alias_generic : b -> (Str -> Try(Str, []))
+	where [b.status : b -> [Ok(Str), Err(Str)]]
+via_captured_alias_generic = |x| {
+	go = |y| {
+		_captured = x
+		with_custom(y)
+	}
+	again = go
+	first = again(x)
+	second = again(Job.Pending)
+	|state| {
+		once = first(state)?
+		second(once)
+	}
+}
+
+# Nothing uses the alias.
+via_captured_alias_unused : b -> (Str -> Try(Str, []))
+	where [b.status : b -> [Ok(Str), Err(Str)]]
+via_captured_alias_unused = |x| {
+	go = |_n| with_custom(x)
+	_other = go
+	go({})
+}
+
 # Nothing uses the local function, so only its own body states the
 # requirement.
 via_closure_unused : b -> (Str -> Try(Str, []))
@@ -310,4 +363,18 @@ expect fwd(Job.Failed)("") == Ok("Err(broken)")
 expect {
 	go = |y| with_custom(y)
 	go(Job.Failed)("") == Ok("Err(broken)")
+}
+expect via_captured_alias(Job.Pending)("") == Ok("Ok(cv)")
+expect via_captured_alias_chain(Job.Failed)("") == Ok("Err(broken)")
+expect via_captured_alias_nested(Job.Pending)("") == Ok("Ok(cv)")
+expect via_captured_alias_generic(Job.Failed)("") == Ok("Err(broken)Ok(cv)")
+expect via_captured_alias_unused(Job.Failed)("") == Ok("Err(broken)")
+expect {
+	again = with_custom
+	again(Job.Pending)("") == Ok("Ok(cv)")
+}
+expect {
+	go = |y| with_custom(y)
+	again = go
+	again(Job.Failed)("") == Ok("Err(broken)")
 }
