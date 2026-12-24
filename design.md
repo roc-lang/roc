@@ -26401,7 +26401,8 @@ program wrote it too, but keeps its literal conversion
 that the field is a number. These reports take their types through
 `Check.snapshotVarForError`, which does this for each class that carries the
 `default_decided` flag and whose type is `Dec`; a type holding no flagged class
-never reads the record list. The same number type written by the program, as in
+never reads the record list. The unifier's own mismatch reports take their
+types through it as well (`unify.Env.error_snapshots`). The same number type written by the program, as in
 `1.5.Dec`, carries no flag and is shown by name.
 
 These reports do name a default:
