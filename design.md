@@ -34107,26 +34107,28 @@ copies the owner's current bytes (a loop parameter passed along unchanged
 through an alias), become no-ops.
 
 An operand of a returned construction that the result storage holds (see
-below), whose storage owner still has a slot of its own after parts and
-carried values are placed, such as a loop parameter the loop's exit returns
-as `Ok(phase)` directly or through an alias, moves into the caller's result
+below), whose storage owner still has a slot of its own after parts and carried
+values are placed, such as a loop parameter the loop's exit returns as
+`Ok(phase)` directly or through an alias, moves into the caller's result
 storage with the owner's whole storage group, placed so the operand's bytes
 land at its offset in the construction; neither building the result nor
 returning it copies the operand. Unlike a part, the owner may have many
 definitions and live across the whole procedure, so it is checked against the
-result storage as one region that every result local shares: the owner must
-be an immutable memory local outside deferred captures that fits inside the
-construction at that position, no reader of its group may be live on entry to
-a statement that writes overlapping result bytes (another result local's
-definition or one of its parts', a `ret` of a local the result storage does
-not hold, or a frame-replacing call), the construction itself excepted
-because it leaves its operands in place (not another definition of the same
-result local), and no reader of overlapping result
-bytes may be live on entry to a statement that writes the owner's group, nor,
-when the owner is a procedure parameter the prologue unpacks into the result
-storage, on entry to the procedure. Locals that share the result storage are
-bound before the prologue unpacks arguments, so such a parameter is unpacked
-straight into it.
+result storage as one region that every result local shares: the owner must be
+an immutable memory local outside deferred captures that fits inside the
+construction and is aligned at that position, no reader of its group may be
+live on entry to a statement that writes overlapping result bytes (another
+result local's definition or one of its parts', a `ret` of a local the result
+storage does not hold, or a frame-replacing call), and no reader of overlapping
+result bytes may be live on entry to a statement that writes the owner's group,
+nor, when the owner is a procedure parameter the prologue unpacks into the
+result storage, on entry to the procedure. The construction itself writes every
+byte outside the operands it finds in place, so each member of the owner's
+group live on entry to it must lie within one of those operands. A record that
+the construction stores in one field while storing one of the record's own
+operands in another is therefore placed at the record's field or not at all.
+Locals that share the result storage are bound before the prologue unpacks
+arguments, so such a parameter is unpacked straight into it.
 
 An item of a list literal is defined directly in the list's allocation, where
 the literal stores it, so the literal writes only the list's header and the
