@@ -5018,10 +5018,48 @@ recursively. When the final expression is an `if` or a `match`, its condition
 and every branch's final expression are diagrammed too, and only the branch
 that ran has values to show.
 
+#### Only a failure pays for its diagram
+
+An expect that records its values holds several times the code it was written
+with, all of which is checked, lowered and compiled. Most expects pass, and
+every command checks them, so a pure expect records nothing until it has
+failed. `roc test` first runs every expect as it is written. When some fail,
+it compiles their modules a second time with every top-level expect recording
+its values, runs only the expects that failed, and gives the first run's
+failures the diagrams the second drew (`ExpectDiagramPass`). A pure expect
+computes the same values every time it runs. The second compilation starts
+from the modules with failures and compiles only them and what they import
+(`BuildEnv.diagramStarts`): a module that imports one of them is not needed,
+and would have to be compiled again if it were, because its cache key names
+its imports. When the root file or its platform's root file is among them, the
+second compilation starts from the root file as the first did. The imports come from the first run's cache entries, and running
+the same failing test again finds the recording modules in the cache too, with
+their outcomes ("Test outcome files").
+
+Two kinds of expect record their values the first time they run:
+
+- An `expect!`, because running it again would repeat its effects.
+- Every expect of a run optimized for size or speed, which prints each result
+  as soon as the results before it are done.
+
+Which expects a module records is an input of its canonicalization
+(`ModuleEnv.expect_diagrams`), chosen by the command for each module
+(`ExpectDiagramDemand`). It is part of the module's canonicalized and checked
+cache keys, so a module compiled both ways has two entries. Every command but
+`roc test` compiles every module with only its `expect!`s recording.
+
+The second run compiles the sources the first one did. When a source or a file
+one imports changed in between, the second run may compute other values than
+the ones that failed, so the failures are reported without diagrams. Any other
+error of the second run is the command's error. What its build writes, such as
+compile-time `dbg` output, the first run's build already wrote, so it is
+discarded.
+
 #### Captures are canonicalization sugar
 
-`Can` rewrites the final expression so that it stores each intermediate value
-as it is computed. The rewrite uses only CIR that exists for other reasons
+`Can` rewrites the final expression of an expect that records its values so
+that it stores each intermediate value as it is computed. The rewrite uses
+only CIR that exists for other reasons
 (`s_var`, `s_reassign`, `s_decl`, `e_block`, `e_if`, `e_list`, a call to
 `Str.inspect`, `e_expect_err`, and the builtin `Try` tags), so checking,
 both post-check lowerings, LIR, ARC and every backend handle a diagrammed
@@ -8016,6 +8054,17 @@ read of the binding it names is an ordinary use, which instantiates that
 binding's scheme; the binding itself still generalizes, so other uses of it
 at other types stay valid. Variables of the alias's type that nothing pins
 are closed when the module finishes, as every weak value's are.
+
+The value's type can still name a variable the requirement's type takes
+from another app binding (a `for` clause's binder solved to `List(a)` by
+`init! = |_| []`). The value's entry wrapper quantifies it, and a literal
+or polymorphic constant instance in the value's body whose type names it
+is a literal requirement of the wrapper. The platform's read of the value
+is the requirement's edge (`LiteralEdge.requirement`), so the app's
+checking makes the instance's root at the solved requirement, and Boxy
+derives the read's literal arguments from its instantiation, as it does
+for a platform's use of an app procedure (`Builder.restoreConstUse`).
+Pinned by `issue_13688_test.zig`.
 
 Because the value is weak, every use of it shares its one type: an
 application reading `main` at a closed type that differs from the one the
@@ -21215,8 +21264,10 @@ is filed per strategy only because of its stored images, Stored Images).
   its literals there, so `roc check` and `roc build` report such a
   literal's rejection under either strategy
   (`test/fx-open/rejected_quote_in_main_result.roc`); when the binding is
-  a value such as `main! = run!`, the edge instantiates the binding's entry wrapper, and
-  `PlatformRequirementEdge.invokes` says which), a
+  a value such as `main! = run!`, or a required value at a type that is not
+  a function's ("Platform-Required Values"), the edge instantiates the
+  binding's entry wrapper, and `PlatformRequirementEdge.invokes` says
+  which), a
   generalized local function's use or construction; a use of a local
   function whose scope quantifies only the enclosing scheme's variables
   instantiates nothing, and checking publishes its substitution with each
