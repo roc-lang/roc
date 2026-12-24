@@ -132,6 +132,7 @@ pub const ExportRecord = struct {
     rc_borrowed_params: u64,
     rc_ret_lenders: u64,
     rc_read_only_params: u64,
+    rc_checked_params: u64,
     rc_ret_unique_fields: u64,
     rc_ret_borrowed: bool,
     rc_ret_unique: bool,
@@ -195,10 +196,10 @@ pub fn exportRecordsDigest(allocator: Allocator, records: []const ExportRecord) 
         }
     }.lessThan);
     var hasher = base.Sha256.init(.{});
-    hasher.update("roc.boxy.export_records.v6");
+    hasher.update("roc.boxy.export_records.v7");
     for (sorted) |record| {
         hasher.update(&record.identity);
-        inline for (.{ record.rc_borrowed_params, record.rc_ret_lenders, record.rc_read_only_params, record.rc_ret_unique_fields }) |word| hasher.update(std.mem.asBytes(&word));
+        inline for (.{ record.rc_borrowed_params, record.rc_ret_lenders, record.rc_read_only_params, record.rc_checked_params, record.rc_ret_unique_fields }) |word| hasher.update(std.mem.asBytes(&word));
         hasher.update(&[_]u8{ @intFromBool(record.rc_ret_borrowed), @intFromBool(record.rc_ret_unique), @intFromBool(record.may_leave_pending), @intFromBool(record.tail_carry) });
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.rc_ret_conditions.len))));
         hasher.update(std.mem.sliceAsBytes(record.rc_ret_conditions));
@@ -326,6 +327,7 @@ pub fn encodeParts(allocator: Allocator, entry: Entry) Allocator.Error!Encoded {
         try appendU64(&bytes, allocator, record.rc_borrowed_params);
         try appendU64(&bytes, allocator, record.rc_ret_lenders);
         try appendU64(&bytes, allocator, record.rc_read_only_params);
+        try appendU64(&bytes, allocator, record.rc_checked_params);
         try appendU64(&bytes, allocator, record.rc_ret_unique_fields);
         try bytes.append(allocator, @intFromBool(record.rc_ret_borrowed));
         try bytes.append(allocator, @intFromBool(record.rc_ret_unique));
@@ -389,10 +391,10 @@ pub fn piecesKey(image_key: Key) Key {
 }
 
 /// The bytes of an export record with no return conditions, outcome rows or
-/// needs: its identity, six 64-bit masks, six flags, and its condition
+/// needs: its identity, seven 64-bit masks, six flags, and its condition
 /// count, outcome-word count, needs length, slot fill count and template
 /// position.
-const min_export_record_size = 32 + 6 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
+const min_export_record_size = 32 + 7 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
 
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);
@@ -453,6 +455,7 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
             .rc_borrowed_params = reader.word64(),
             .rc_ret_lenders = reader.word64(),
             .rc_read_only_params = reader.word64(),
+            .rc_checked_params = reader.word64(),
             .rc_ret_unique_fields = reader.word64(),
             .rc_ret_borrowed = reader.flag(),
             .rc_ret_unique = reader.flag(),
@@ -714,10 +717,10 @@ test "a Boxy object entry round-trips through its bytes" {
     const conditions = [_]u32{ 3, 9 };
     var entry: Entry = .{
         .exports = &.{
-            .{ .identity = @splat(1), .rc_borrowed_params = 5, .rc_ret_lenders = 1, .rc_read_only_params = 4, .rc_ret_unique_fields = 0, .rc_ret_borrowed = true, .rc_ret_unique = false, .may_leave_pending = true, .tail_carry = false, .rc_ret_conditions = &conditions, .rc_outcomes = &.{ 0, 0, 1, 1 }, .nonescaping_fn_params = 6, .capture_reuse_fn_params = 2, .template = .some(6), .visible = true },
-            .{ .identity = @splat(2), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 2, .rc_ret_borrowed = false, .rc_ret_unique = true, .may_leave_pending = false, .tail_carry = true, .rc_ret_conditions = &.{} },
+            .{ .identity = @splat(1), .rc_borrowed_params = 5, .rc_ret_lenders = 1, .rc_read_only_params = 4, .rc_checked_params = 1, .rc_ret_unique_fields = 0, .rc_ret_borrowed = true, .rc_ret_unique = false, .may_leave_pending = true, .tail_carry = false, .rc_ret_conditions = &conditions, .rc_outcomes = &.{ 0, 0, 1, 1 }, .nonescaping_fn_params = 6, .capture_reuse_fn_params = 2, .template = .some(6), .visible = true },
+            .{ .identity = @splat(2), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 2, .rc_ret_borrowed = false, .rc_ret_unique = true, .may_leave_pending = false, .tail_carry = true, .rc_ret_conditions = &.{} },
             // A template the object names without emitting its worker.
-            .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .template = .some(11), .procedure = false },
+            .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .template = .some(11), .procedure = false },
         },
         .exports_digest = undefined,
         .hosted_symbols = &.{ "roc_fx_stdout_line", "roc_fx_stdin_line" },
@@ -751,7 +754,7 @@ test "a Boxy object entry round-trips through its bytes" {
     try std.testing.expectEqual(@as(usize, 0), (file_offset + bytes.len - entry.image.len) % image_alignment);
 
     // Needs lists round-trip with the rest of their export record.
-    const needs_records: []const ExportRecord = &.{.{ .identity = @splat(3), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .table_needs = "a needs list" }};
+    const needs_records: []const ExportRecord = &.{.{ .identity = @splat(3), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .table_needs = "a needs list" }};
     const needs_entry: Entry = .{
         .exports = needs_records,
         .exports_digest = try exportRecordsDigest(allocator, needs_records),
@@ -767,12 +770,12 @@ test "a Boxy object entry round-trips through its bytes" {
 
 test "an export records digest is a function of the records in identity order" {
     const allocator = std.testing.allocator;
-    const first: ExportRecord = .{ .identity = @splat(1), .rc_borrowed_params = 1, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .visible = true };
+    const first: ExportRecord = .{ .identity = @splat(1), .rc_borrowed_params = 1, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .visible = true };
     var second = first;
     second.identity = @splat(2);
     const baseline = try exportRecordsDigest(allocator, &.{ first, second });
     try std.testing.expectEqual(baseline, try exportRecordsDigest(allocator, &.{ second, first }));
-    inline for (.{ "rc_borrowed_params", "rc_ret_lenders", "rc_read_only_params", "rc_ret_unique_fields" }) |field| {
+    inline for (.{ "rc_borrowed_params", "rc_ret_lenders", "rc_read_only_params", "rc_checked_params", "rc_ret_unique_fields" }) |field| {
         var changed = second;
         @field(changed, field) ^= 1;
         try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
@@ -859,8 +862,8 @@ fn decodeInvalidScopeTemplateRecord(invalid: ExportRecord) Allocator.Error!void 
 test "Debug builds reject a procedure-less Boxy object export record that is visible or locates no template" {
     if (!base.checks_cache_contents) return error.SkipZigTest;
     for ([_]ExportRecord{
-        .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .template = .some(11), .visible = true, .procedure = false },
-        .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .procedure = false },
+        .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .template = .some(11), .visible = true, .procedure = false },
+        .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .procedure = false },
     }) |invalid| {
         try base.death_test.expectPanic("Boxy object cache entry is not the one this compiler's encoder wrote", decodeInvalidScopeTemplateRecord, .{invalid});
     }
@@ -870,7 +873,7 @@ test "an export record with no conditions, outcomes or needs takes exactly its m
     const gpa = std.testing.allocator;
     const empty = try encode(gpa, .{ .exports = &.{}, .exports_digest = try exportRecordsDigest(gpa, &.{}), .hosted_symbols = &.{}, .pieces = "" });
     defer gpa.free(empty);
-    const records: []const ExportRecord = &.{.{ .identity = @splat(4), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{} }};
+    const records: []const ExportRecord = &.{.{ .identity = @splat(4), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{} }};
     const one = try encode(gpa, .{ .exports = records, .exports_digest = try exportRecordsDigest(gpa, records), .hosted_symbols = &.{}, .pieces = "" });
     defer gpa.free(one);
     try std.testing.expectEqual(@as(usize, min_export_record_size), one.len - empty.len);
@@ -926,6 +929,7 @@ test "a Boxy object export digest round-trip releases every failed allocation" {
                 .rc_borrowed_params = 1,
                 .rc_ret_lenders = 2,
                 .rc_read_only_params = 3,
+                .rc_checked_params = 5,
                 .rc_ret_unique_fields = 4,
                 .rc_ret_borrowed = true,
                 .rc_ret_unique = false,
