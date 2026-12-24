@@ -9714,10 +9714,12 @@ rather than taking an instance of its scheme, whether the use names the binding
 or dispatches to it: an unannotated function around the use or in its recursive
 group, one whose annotation has holes, or an unannotated method of a body-local
 type whose statement is not checked yet (Associated Values Of Body-Local
-Types). Checking records each such use with the candidates enclosing it
-(`Check.shared_type_uses`, `Check.shared_dispatch_uses`). When the type it
-shares ends up holding a quantified variable, a function around those
-candidates quantifies it. A candidate between that function and the use whose
+Types). A use of a checked local function instantiates its scheme, which still
+shares the variables its type has from an enclosing function
+(`Check.localFunctionOuterVars`). Checking records each such use with the
+candidates enclosing it (`Check.shared_type_uses`,
+`Check.shared_dispatch_uses`). When a variable it shares ends up quantified, a
+function around those candidates quantifies it. A candidate between that function and the use whose
 own type reaches the variable, as a part of it or through a requirement on one
 of its variables, quantifies it like any other: each of its uses supplies the
 variable and the requirements on it. A candidate whose own type does not reach
