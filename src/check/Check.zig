@@ -72184,12 +72184,9 @@ fn deriveBlockerForError(self: *Self, component: Var) Allocator.Error!problem.De
             .structure => |flat| switch (flat) {
                 .fn_pure, .fn_effectful, .fn_unbound => .function,
                 .nominal_type => .missing_method,
-                // `typeStructuralDeriveBlocker` blocks only on functions and nominals
-                .record, .empty_record, .tuple, .tag_union, .empty_tag_union => unreachable,
+                .record, .empty_record, .tuple, .tag_union, .empty_tag_union => unreachable, // the derive walk blocks only on functions and nominals
             },
-            // `typeStructuralDeriveBlocker` blocks only on functions and
-            // nominals, and `resolveThroughAliases` never stops at an alias
-            .flex, .rigid, .alias, .err, .field_presence => unreachable,
+            .flex, .rigid, .alias, .err, .field_presence => unreachable, // the derive walk blocks only on functions and nominals; resolveThroughAliases follows aliases
         },
     };
 }
