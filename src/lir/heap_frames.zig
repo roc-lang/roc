@@ -382,9 +382,8 @@ const Cycle = struct {
             .ret_layout = if (role == .start and spec.dyn_result == .none) spec.ret_layout else .zst,
             .emission_unit = spec.emission_unit,
             .tail_group = if (role == .start) .none else .some(self.group),
-            .shapes = spec.shapes.merged(.{ .switch_stmt = true, .struct_build = true }),
+            .shapes = spec.shapes.merged(.{ .switch_stmt = true, .struct_build = true, .carries_saved_locals = role != .resume_waiting }),
             .origin = spec.origin,
-            .carries_saved_locals = role != .resume_waiting,
             .stack_probe = spec.stack_probe,
         }, store.procLoc(source));
         try store.copyProcDebugInfo(id, source);

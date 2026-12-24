@@ -7580,7 +7580,7 @@ fn emitProcSpecBody(
             try self.emitStoreOp(.i32, @intCast(i * 4));
         }
         self.pending_cell = .{ .idx = own_cell, .val_type = .i32 };
-        if (proc.reads_caller_drives) {
+        if (proc.shapes.reads_caller_drives) {
             // A cell in the erased ABI's last argument belongs to the runtime
             // that invoked this procedure, and makes its calls.
             try self.emitLocalGet(erased_invocation orelse

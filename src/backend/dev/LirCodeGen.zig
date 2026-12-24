@@ -20470,7 +20470,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             var hot_reload_code_ref_slot: ?i32 = null;
             // The erased ABI's last argument, saved before anything else
             // reuses its register.
-            const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
+            const invocation_slot: ?i32 = if (proc.abi != .roc and proc.shapes.reads_caller_drives) blk: {
                 const slot = self.codegen.allocStackSlot(8);
                 try self.saveIncomingPointerArg(slot, 5);
                 break :blk slot;

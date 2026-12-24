@@ -114,7 +114,7 @@ pub fn run(
         }
         const caller = store.getProcSpecPtr(@fromBackingInt(deferred.caller));
         caller.uses_pending_cell = true;
-        if (drive == .unless_caller_drives) caller.reads_caller_drives = true;
+        if (drive == .unless_caller_drives) caller.shapes.reads_caller_drives = true;
     }
     for (direct_calls.items) |call| {
         if (!may_pend.isSet(call.callee)) continue;
@@ -127,7 +127,7 @@ pub fn run(
         updated.extra = try store.addOptionalStmtRow(LIR.CallExtra, extra);
         const caller = store.getProcSpecPtr(@fromBackingInt(call.caller));
         caller.uses_pending_cell = true;
-        if (drive == .unless_caller_drives) caller.reads_caller_drives = true;
+        if (drive == .unless_caller_drives) caller.shapes.reads_caller_drives = true;
     }
 }
 

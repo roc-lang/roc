@@ -2088,7 +2088,17 @@ pub const ProcShapes = packed struct(u32) {
     /// A 128-bit integer or Dec literal, which such an operation may take as
     /// an operand.
     wide_literal: bool = false,
-    reserved: u12 = 0,
+    /// An `unless_caller_drives` statement of an erased-callable procedure:
+    /// the entry records whether the erased-call runtime made the call. The
+    /// tail-drive pass, which adds the statement, sets it.
+    reads_caller_drives: bool = false,
+    /// Bytes a local held, as parameters or loaded from a record, in a
+    /// procedure Heap Frames adds to continue an activation. They need not be
+    /// a live value there: the local can be waiting for its first value, or
+    /// have given its value or part of it away. Evaluators must not inspect
+    /// them as live values.
+    carries_saved_locals: bool = false,
+    reserved: u10 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
@@ -2176,10 +2186,6 @@ pub const LirProcSpec = struct {
     module_worker: bool = false,
     /// Exact self-tail sites produced by LIR construction, consumed by TRMC/TCE.
     tail_calls: OptionalTailCalls = .none,
-    /// Set by the tail-drive pass on an erased-callable procedure with an
-    /// `unless_caller_drives` statement: its entry records whether the
-    /// erased-call runtime made the call.
-    reads_caller_drives: bool = false,
     /// Set by the tail-drive pass on a procedure with a statement that defers
     /// an erased call or makes a call that can leave one pending. The
     /// procedure has a pending cell: its caller's (`takesPendingCell`), the
@@ -2208,12 +2214,6 @@ pub const LirProcSpec = struct {
     /// Who wrote this procedure's body. Every procedure built from another's
     /// body keeps its source's origin.
     origin: base.ProcOrigin = .program,
-    /// Set on a procedure Heap Frames adds to continue an activation. Its
-    /// parameters, and what it loads from a record, are the bytes a local
-    /// held, which need not be a live value there: the local can be waiting
-    /// for its first value, or have given its value or part of it away.
-    /// Evaluators must not inspect those bytes as live values.
-    carries_saved_locals: bool = false,
     /// Explicit native-stack probing requirement for this proc.
     stack_probe: StackProbe = .default,
     /// Final ARC ownership signature persisted for indirect runtime dispatch.

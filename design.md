@@ -32942,7 +32942,7 @@ ARC placed means the same on both sides of a cut, and no later stage learns
 anything new about reference counting. The records are not Roc values: nothing
 retains, releases or inspects them. A saved local need not hold a live value: it
 can be waiting for its first one, or have given its value or part of it away.
-So `LirProcSpec.carries_saved_locals` marks the procedures that receive or load
+So `ProcShapes.carries_saved_locals` marks the procedures that receive or load
 such bytes, and the interpreter does not check them as it checks a value.
 
 **Erased and runtime recursion.** The pass sees direct calls only, so a derived

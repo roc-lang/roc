@@ -3046,7 +3046,7 @@ pub const MonoLlvmCodeGen = struct {
         if (proc.uses_pending_cell and self.pending_cell == null) {
             const own_cell = try self.allocPendingCell();
             self.pending_cell = own_cell;
-            if (proc.reads_caller_drives) {
+            if (proc.shapes.reads_caller_drives) {
                 // A cell in the erased ABI's last argument belongs to the
                 // runtime that invoked this procedure, and makes its calls.
                 const ptr_ty = try self.ptrType();
