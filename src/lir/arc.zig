@@ -9691,6 +9691,103 @@ fn expectForwardedWrapperOwnsItsOperand(depth: usize, nested: bool) (Allocator.E
     try testing.expectEqual(@as(usize, 0), f.countRc(argument, .incref) + f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
 }
 
+test "RC forwarded wrapper owns a part of its container only when that part is not read again" {
+    const Beside = enum {
+        nothing,
+        other_part_after,
+        same_part_after,
+        whole_container_after,
+        earlier_read_of_same_part_after,
+        earlier_read_of_other_part_after,
+    };
+    for (std.enums.values(Beside)) |beside| {
+        for ([_]bool{ false, true }) |nested| {
+            var f = try ArcTest.init(testing.allocator);
+            defer f.deinit();
+            const wrapped_layout = try f.layouts.putStructFields(&.{
+                .{ .index = 0, .layout = f.list_i64 },
+                .{ .index = 1, .layout = .i64 },
+            });
+            const pair_layout = try f.layouts.putStructFields(&.{
+                .{ .index = 0, .layout = f.list_i64 },
+                .{ .index = 1, .layout = f.list_i64 },
+            });
+            const outer_layout = try f.layouts.putStructFields(&.{
+                .{ .index = 0, .layout = pair_layout },
+                .{ .index = 1, .layout = f.list_i64 },
+            });
+            // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+            const taken = try f.local(wrapped_layout);
+            const field = try f.local(f.list_i64);
+            const changed = try f.local(f.list_i64);
+            const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+                changed,
+                &.{field},
+                LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+                try f.ret(changed),
+            )), f.list_i64);
+            // forward(wrapped): forwarded = take(wrapped); ret forwarded
+            const param = try f.local(wrapped_layout);
+            const forwarded = try f.local(f.list_i64);
+            const forward = try f.addProc(&.{param}, try f.store.addCFStmt(.{ .assign_call = .{
+                .proc = take,
+                .target = forwarded,
+                .args = try f.span(&.{param}),
+                .next = try f.ret(forwarded),
+            } }, .test_fixture), f.list_i64);
+
+            // wrap(container): pair = container, or container.0 when nested;
+            // part = pair.0; wrapped = { part, count }; result = forward(wrapped)
+            const container = try f.local(if (nested) outer_layout else pair_layout);
+            const pair = if (nested) try f.local(pair_layout) else container;
+            const part = try f.local(f.list_i64);
+            const other = try f.local(f.list_i64);
+            const count = try f.local(.i64);
+            const wrapped = try f.local(wrapped_layout);
+            const result = try f.local(f.list_i64);
+            const len = try f.local(.i64);
+            const read_later = switch (beside) {
+                .nothing, .whole_container_after => container,
+                .other_part_after, .same_part_after, .earlier_read_of_same_part_after, .earlier_read_of_other_part_after => other,
+            };
+            const ret = try f.ret(result);
+            var after = if (beside == .nothing) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
+            switch (beside) {
+                .other_part_after => after = try f.assignRefField(other, pair, 1, after),
+                .same_part_after => after = try f.assignRefField(other, pair, 0, after),
+                .nothing, .whole_container_after, .earlier_read_of_same_part_after, .earlier_read_of_other_part_after => {},
+            }
+            var body = try f.assignRefField(part, pair, 0, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ part, count }, try f.store.addCFStmt(.{ .assign_call = .{
+                .proc = forward,
+                .target = result,
+                .args = try f.span(&.{wrapped}),
+                .next = after,
+            } }, .test_fixture))));
+            switch (beside) {
+                .earlier_read_of_same_part_after => body = try f.assignRefField(other, pair, 0, body),
+                .earlier_read_of_other_part_after => body = try f.assignRefField(other, pair, 1, body),
+                .nothing, .other_part_after, .same_part_after, .whole_container_after => {},
+            }
+            if (nested) body = try f.assignRefField(pair, container, 0, body);
+            _ = try f.addProc(&.{container}, body, f.list_i64);
+
+            const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+            defer testing.allocator.free(rc);
+            var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+            defer solution.deinit();
+
+            // Where the part's unit has no later use it moves into the
+            // wrapper, so `take` can mutate the list in place. Where it has
+            // one, the wrapper borrows and only `take` retains the list.
+            const borrows = switch (beside) {
+                .nothing, .other_part_after, .earlier_read_of_other_part_after => false,
+                .same_part_after, .whole_container_after, .earlier_read_of_same_part_after => true,
+            };
+            try testing.expectEqual(borrows, solution.isBorrowed(wrapped));
+        }
+    }
+}
+
 test "RC wrapper forwarded to a position that only reads it borrows its operand" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

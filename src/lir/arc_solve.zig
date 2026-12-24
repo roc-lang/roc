@@ -1157,6 +1157,10 @@ const Solver = struct {
     /// procedure it was lifted from, so the dead-lender transfer can ask
     /// what its lender does afterwards.
     lender_borrows: std.ArrayList(LenderBorrow),
+    /// Every reachable operation that builds a single-unit aggregate from its
+    /// operand or writes a value into a join parameter: the definitions
+    /// through which a merged borrow takes a unit when it is demanded.
+    merged_defs: std.ArrayList(LenderBorrow),
     visibility_facts: std.ArrayList(VisibilityFact),
     unique_facts: std.ArrayList(UniqueFact),
     address_taken: std.bit_set.DynamicBitSetUnmanaged,
@@ -1259,6 +1263,7 @@ pub fn solveWithOptions(
         .param_uses = .empty,
         .binding_facts = .empty,
         .lender_borrows = .empty,
+        .merged_defs = .empty,
         .visibility_facts = .empty,
         .unique_facts = .empty,
         .address_taken = .{},
@@ -1291,6 +1296,7 @@ pub fn solveWithOptions(
         solver.param_uses.deinit(allocator);
         solver.binding_facts.deinit(allocator);
         solver.lender_borrows.deinit(allocator);
+        solver.merged_defs.deinit(allocator);
         solver.visibility_facts.deinit(allocator);
         solver.unique_facts.deinit(allocator);
         solver.address_taken.deinit(allocator);
@@ -1464,9 +1470,11 @@ pub fn solveWithOptions(
         defer merged_borrows.deinit(allocator);
         const call_of_target = try callOfTarget(&solver);
         defer allocator.free(call_of_target);
+        var merged_defs = try lenderBorrowRows(&solver, solver.merged_defs.items, .target);
+        defer merged_defs.deinit(allocator);
         while (true) {
             changed.clearRetainingCapacity();
-            try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, call_of_target, &changed);
+            try demandConsumedMergedBorrows(&solver, &param_graph, &binding, &merged_borrows, &merged_defs, call_of_target, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &binding_updates, &binding, changed.items);
@@ -4149,7 +4157,7 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 /// borrow is retained where it is consumed and its lenders are released at
 /// their own deaths; owning the merged borrow instead moves its sources'
 /// units into it, so the consumer (or a complete read of the aggregate's
-/// payload) can take that unit, which never costs more. A merged borrow the
+/// payload) can take that unit. A merged borrow the
 /// solve leaves owned (no lender qualifies) is demanded too, so its sources
 /// move their units into it as an owned aggregate or join parameter always
 /// does. These consumptions demand a borrowed merged borrow:
@@ -4166,7 +4174,11 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   passes it, or a borrowed binding that borrows through it, to a position
 ///   that is itself one of these. Dismantle analysis may give that call an
 ///   owned variant that takes the read or forwards the unit to one that
-///   does, and that variant takes the unit the merged borrow can hold;
+///   does, and that variant takes the unit the merged borrow can hold. This
+///   demands the merged borrow only where it takes over a unit nothing needs
+///   any more (`OperandPlaces.takesUnit`): the callee may consume its
+///   parameter on some paths and only a part of it, so a merged borrow that
+///   had to retain its operand would pay more than the callee's own retain;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
@@ -4181,6 +4193,7 @@ fn demandConsumedMergedBorrows(
     graph: *const ParamModeGraph,
     binding: *const BindingResult,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
+    merged_defs: *const EdgeRows,
     call_of_target: []const OptionalU32,
     demanded: *std.ArrayList(u32),
 ) SolveError!void {
@@ -4196,10 +4209,7 @@ fn demandConsumedMergedBorrows(
         try demanded.append(allocator, @intCast(index));
     }
 
-    // Walk everything a consumed value borrows through. A borrowed parameter
-    // reached here is consumed by its procedure, so an owned variant can take
-    // the unit of the argument at that position: the argument is consumed
-    // too, through any number of procedures that only forward it.
+    // Walk everything a consumed value borrows through.
     for (solver.direct_calls.items) |call| {
         const mask = openWorkerParams(solver, call.callee);
         if (mask == 0) continue;
@@ -4215,11 +4225,13 @@ fn demandConsumedMergedBorrows(
     }
     var lent = std.ArrayList(u32).empty;
     defer lent.deinit(allocator);
+    var arguments = std.ArrayList(u32).empty;
+    defer arguments.deinit(allocator);
     while (work.pop()) |source| {
         if (visited.isSet(source)) continue;
         visited.set(source);
         if (paramIsBorrowed(solver, source)) {
-            try graph.appendVariantArguments(solver, source, &work);
+            try graph.appendVariantArguments(solver, source, &arguments);
             continue;
         }
         if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
@@ -4230,6 +4242,47 @@ fn demandConsumedMergedBorrows(
             continue;
         }
         try lent.append(allocator, source);
+    }
+
+    // A borrowed parameter reached above is consumed by its procedure, so an
+    // owned variant can take the unit of the argument at that position: walk
+    // what each such argument borrows through, and so on through any number
+    // of procedures that only forward it. The merged borrows each pass
+    // reaches are asked in procedure order, so that a pass orders the uses
+    // of each procedure once.
+    if (arguments.items.len != 0) {
+        var passed = try visited.clone(allocator);
+        defer passed.deinit(allocator);
+        var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
+        defer places.deinit();
+        var asked = std.ArrayList(OperandPlaces.Asked).empty;
+        defer asked.deinit(allocator);
+        while (true) {
+            while (arguments.pop()) |source| {
+                if (passed.isSet(source)) continue;
+                passed.set(source);
+                if (paramIsBorrowed(solver, source)) {
+                    try graph.appendVariantArguments(solver, source, &arguments);
+                    continue;
+                }
+                if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+                if (merged_borrows.isSet(source)) {
+                    try asked.append(allocator, places.ask(source));
+                    continue;
+                }
+                try appendDefSources(solver, source, &arguments);
+                try lent.append(allocator, source);
+            }
+            if (asked.items.len == 0) break;
+            std.mem.sortUnstable(OperandPlaces.Asked, asked.items, {}, OperandPlaces.Asked.lessThan);
+            for (asked.items) |merged_borrow| {
+                if (!try places.takesUnit(merged_borrow.local)) continue;
+                solver.demand[merged_borrow.local] = true;
+                try demanded.append(allocator, merged_borrow.local);
+                try appendDefSources(solver, merged_borrow.local, &arguments);
+            }
+            asked.clearRetainingCapacity();
+        }
     }
 
     // Walk what a procedure returns: every value of an owned return, and
@@ -4257,6 +4310,227 @@ fn demandConsumedMergedBorrows(
         try appendLentReturns(solver, call_of_target, source, &work);
     }
 }
+
+/// Asks whether a merged borrow, once demanded, takes over a unit that its
+/// operand holds and nothing needs afterwards. The operand names a place: a
+/// binding, and the fields and payloads read out of it to reach the operand.
+/// When nothing reads that place after the merged borrow is built, the unit
+/// moves into it, out of the container when the operand is a part of one.
+/// When something does, the place keeps its unit and the merged borrow would
+/// retain another. Reads of the container's other parts need neither.
+const OperandPlaces = struct {
+    solver: *const Solver,
+    merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
+    /// The indices of `Solver.merged_defs` by target.
+    merged_defs: *const EdgeRows,
+    /// The ordered uses of the procedure a query last asked about.
+    order: ?UseOrder = null,
+    order_proc: u32 = 0,
+    /// The parts that lead from the current query's root to its operand.
+    path: std.ArrayList(LIR.RefOp) = .empty,
+    /// The place `reads` describes, which the order's marks are made from.
+    read_root: OptionalU32 = .none,
+    read_path: std.ArrayList(LIR.RefOp) = .empty,
+    reads: std.ArrayList(u32) = .empty,
+    members: std.ArrayList(Member) = .empty,
+
+    /// A merged borrow to ask about and the procedure defining it.
+    const Asked = struct {
+        local: u32,
+        proc: u32,
+
+        fn lessThan(_: void, a: Asked, b: Asked) bool {
+            return if (a.proc != b.proc) a.proc < b.proc else a.local < b.local;
+        }
+    };
+
+    /// A binding that reads part of a place's root: `depth` of the path's
+    /// parts lead to it, or it is at or inside the place (or may overlap it)
+    /// when `depth` is the path's length.
+    const Member = struct { local: u32, depth: u32 };
+
+    const Overlap = enum { same, disjoint, partial };
+
+    fn deinit(self: *OperandPlaces) void {
+        const allocator = self.solver.allocator;
+        if (self.order) |*order| order.deinit();
+        self.path.deinit(allocator);
+        self.read_path.deinit(allocator);
+        self.reads.deinit(allocator);
+        self.members.deinit(allocator);
+    }
+
+    fn ask(self: *const OperandPlaces, local: u32) Asked {
+        const defs = self.merged_defs.row(local);
+        return .{ .local = local, .proc = if (defs.len == 0) 0 else self.solver.merged_defs.items[defs[0]].proc };
+    }
+
+    /// Whether demanding `local` moves a unit into it at some definition. A
+    /// join parameter that takes a unit on one path and would retain on
+    /// another is worth owning: its consumer can then take the unit on the
+    /// first path, and pays one retain either way on the second.
+    fn takesUnit(self: *OperandPlaces, local: u32) SolveError!bool {
+        const solver = self.solver;
+        const defs = self.merged_defs.row(local);
+        if (solver.join_param.isSet(local)) {
+            // A statement that binds the parameter without a write gives it
+            // a fresh value or its own read.
+            if (defs.len < solver.join_def_offsets[local + 1] - solver.join_def_offsets[local]) return true;
+        }
+        var retains = false;
+        for (defs) |index| {
+            const def = solver.merged_defs.items[index];
+            const source = solver.domain.indexOf(def.flow.source) orelse continue;
+            if (solver.defs[source] == .immortal) continue;
+            if (try self.movesUnit(def)) return true;
+            retains = true;
+        }
+        return !retains;
+    }
+
+    /// Whether the unit of `built`'s operand can move into it. An operand
+    /// that is itself an undemanded aggregate holds no unit of its own, so
+    /// the question passes to the operand of that aggregate.
+    fn movesUnit(self: *OperandPlaces, built: LenderBorrow) SolveError!bool {
+        const solver = self.solver;
+        var def = built;
+        while (true) {
+            const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true);
+            if (try self.readAfter(def, root)) return false;
+            if (!self.merged_borrows.isSet(root) or solver.join_param.isSet(root) or solver.demand[root]) return true;
+            def = solver.merged_defs.items[self.merged_defs.row(root)[0]];
+        }
+    }
+
+    /// Finds the place of `operand`: returns its root and leaves the parts
+    /// that lead from there in `path`. A borrow other than a part read (an
+    /// element of a list, or a borrowed call result) cannot move out of its
+    /// lender, so its place is the whole lender.
+    fn resolve(self: *OperandPlaces, operand: u32) SolveError!u32 {
+        const solver = self.solver;
+        self.path.clearRetainingCapacity();
+        var cursor = operand;
+        while (!self.merged_borrows.isSet(cursor) and !solver.demand[cursor]) {
+            const lender = switch (solver.defs[cursor]) {
+                .borrow_capable => |source| source,
+                .borrow_many, .immortal, .none, .multi, .fresh => break,
+            };
+            if (self.partRead(cursor)) |op| {
+                if (!isSameValue(op)) try self.path.append(solver.allocator, op.withSource(@fromBackingInt(0)));
+            } else {
+                self.path.clearRetainingCapacity();
+            }
+            cursor = lender;
+        }
+        std.mem.reverse(LIR.RefOp, self.path.items);
+        return cursor;
+    }
+
+    /// The reference operation that defines `local`, when one does.
+    fn partRead(self: *const OperandPlaces, local: u32) ?LIR.RefOp {
+        const stmt = self.solver.def_stmt[local].get() orelse return null;
+        return switch (self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*) {
+            .assign_ref => |assign| assign.op,
+            else => null,
+        };
+    }
+
+    fn isSameValue(op: LIR.RefOp) bool {
+        return switch (op.kind) {
+            .local, .list_reinterpret, .nominal => true,
+            .field, .tag_payload, .tag_payload_struct, .discriminant => false,
+        };
+    }
+
+    /// How two parts read out of one value relate.
+    fn overlap(a: LIR.RefOp, b: LIR.RefOp) Overlap {
+        if (a.withSource(@fromBackingInt(0)) == b.withSource(@fromBackingInt(0))) return .same;
+        if (a.kind == .field and b.kind == .field) return .disjoint;
+        if (a.kind == .field or b.kind == .field) return .partial;
+        // Two payloads: of different variants, or of one.
+        if (a.variant_index != b.variant_index) return .disjoint;
+        return if (a.kind == .tag_payload and b.kind == .tag_payload) .disjoint else .partial;
+    }
+
+    /// Whether the place at `path` of `root` is read after `def`.
+    fn readAfter(self: *OperandPlaces, def: LenderBorrow, root: u32) SolveError!bool {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        if (self.order == null or self.order_proc != def.proc) {
+            if (self.order) |*order| order.deinit();
+            self.order = null;
+            self.read_root = .none;
+            self.order = try UseOrder.initFromStore(allocator, solver.store, @as(LIR.LirProcSpecId, @fromBackingInt(def.proc)));
+            self.order_proc = def.proc;
+        }
+        const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(root)));
+        if (self.read_root != OptionalU32.some(root) or !std.mem.eql(LIR.RefOp, self.read_path.items, self.path.items)) {
+            self.read_root = .none;
+            try self.collectReads(root);
+            try self.order.?.markAmong(local, self.reads.items);
+            self.read_path.clearRetainingCapacity();
+            try self.read_path.appendSlice(allocator, self.path.items);
+            self.read_root = .some(root);
+        }
+        return self.order.?.after(@backingInt(def.stmt), local);
+    }
+
+    /// Collects the statements that need the unit of the place at `path` of
+    /// `root`. Reading a part out of a value into a borrow needs nothing;
+    /// the reads of that borrow do. The reads of another merged borrow of
+    /// the place are not counted: only building it is.
+    fn collectReads(self: *OperandPlaces, root: u32) SolveError!void {
+        const solver = self.solver;
+        const allocator = solver.allocator;
+        const place: u32 = @intCast(self.path.items.len);
+        self.reads.clearRetainingCapacity();
+        self.members.clearRetainingCapacity();
+        try self.members.append(allocator, .{ .local = root, .depth = 0 });
+        while (self.members.pop()) |member| {
+            const local: LIR.LocalId = @fromBackingInt(@intCast(solver.domain.localAt(member.local)));
+            for (self.order.?.topology.reads_of.row(local)) |read| {
+                const stmt = solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
+                var depth = place;
+                if (stmt == .assign_ref and stmt.assign_ref.op.kind != .discriminant) {
+                    const op = stmt.assign_ref.op;
+                    // A part that holds no counted data is a copy of bytes.
+                    const part = solver.domain.indexOf(stmt.assign_ref.target) orelse continue;
+                    if (isSameValue(op)) {
+                        depth = member.depth;
+                    } else if (member.depth < place) {
+                        switch (overlap(op, self.path.items[member.depth])) {
+                            .same => depth = member.depth + 1,
+                            .disjoint => continue,
+                            .partial => {},
+                        }
+                    }
+                    if (self.borrowsFrom(part, member.local)) {
+                        try self.members.append(allocator, .{ .local = part, .depth = depth });
+                        continue;
+                    }
+                }
+                try self.reads.append(allocator, read);
+                const target = switch (stmt) {
+                    .assign_call => |assign| assign.target,
+                    .assign_low_level => |assign| assign.target,
+                    else => continue,
+                };
+                const result = solver.domain.indexOf(target) orelse continue;
+                if (self.borrowsFrom(result, member.local)) try self.members.append(allocator, .{ .local = result, .depth = place });
+            }
+        }
+    }
+
+    /// Whether `local` is an undemanded borrow of `lender` other than a
+    /// merged one.
+    fn borrowsFrom(self: *const OperandPlaces, local: u32, lender: u32) bool {
+        if (self.merged_borrows.isSet(local) or self.solver.demand[local]) return false;
+        return switch (self.solver.defs[local]) {
+            .borrow_capable => |source| source == lender,
+            .borrow_many, .immortal, .none, .multi, .fresh => false,
+        };
+    }
+};
 
 /// The direct call that defines each ARC local, by dense index: the call a
 /// once-bound result names, absent for every other local. A join parameter's
@@ -4357,7 +4631,7 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *BindingResult) SolveError!void {
     if (solver.lender_borrows.items.len == 0) return;
     const allocator = solver.allocator;
-    var inputs = try lenderBorrowInputs(solver);
+    var inputs = try lenderBorrowRows(solver, solver.lender_borrows.items, .source);
     defer inputs.deinit(allocator);
     var demanded = std.ArrayList(u32).empty;
     defer demanded.deinit(allocator);
@@ -4412,15 +4686,15 @@ fn demandDeadLenderBorrows(solver: *Solver, updates: *BindingUpdates, binding: *
     }
 }
 
-/// The indices of `solver.lender_borrows` by the input each borrows.
-fn lenderBorrowInputs(solver: *const Solver) Allocator.Error!EdgeRows {
+/// The indices of `borrows` by the local each names at `end` of its flow.
+fn lenderBorrowRows(solver: *const Solver, borrows: []const LenderBorrow, comptime end: std.meta.FieldEnum(OwnershipFlow)) Allocator.Error!EdgeRows {
     const local_count = solver.domain.arc_to_local.len;
-    const keys = try solver.allocator.alloc(u32, solver.lender_borrows.items.len);
+    const keys = try solver.allocator.alloc(u32, borrows.len);
     defer solver.allocator.free(keys);
-    // An input outside the ARC domain lends nothing; its borrows take the
-    // row past the last local.
-    for (solver.lender_borrows.items, keys) |slice, *key| {
-        key.* = solver.domain.indexOf(slice.flow.source) orelse @intCast(local_count);
+    // A local outside the ARC domain neither lends nor borrows; its rows
+    // follow the last local's.
+    for (borrows, keys) |borrow, *key| {
+        key.* = solver.domain.indexOf(@field(borrow.flow, @tagName(end))) orelse @intCast(local_count);
     }
     return EdgeRows.build(solver.allocator, local_count + 1, keys);
 }
@@ -4740,7 +5014,9 @@ fn liftAggregateBinding(solver: *Solver, proc_index: u32, current: LIR.CFStmtId,
         1 => {
             try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = target, .source = counted.? } });
             try solver.binding_facts.append(allocator, .{ .aggregate_unit = .{ .target = target, .source = counted.? } });
-            try solver.lender_borrows.append(allocator, .{ .flow = .{ .target = target, .source = counted.? }, .stmt = current, .proc = proc_index });
+            const built: LenderBorrow = .{ .flow = .{ .target = target, .source = counted.? }, .stmt = current, .proc = proc_index };
+            try solver.lender_borrows.append(allocator, built);
+            try solver.merged_defs.append(allocator, built);
         },
         else => {
             try solver.binding_facts.append(allocator, .{ .fresh = target });
@@ -5030,7 +5306,11 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 // demand on it is a demand on the value.
                 .initialize_join_param => if (assign.target != assign.value) {
                     try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = assign.value } });
-                    try solver.binding_facts.append(allocator, .{ .join_write = .{ .target = assign.target, .source = assign.value } });
+                    const write: OwnershipFlow = .{ .target = assign.target, .source = assign.value };
+                    try solver.binding_facts.append(allocator, .{ .join_write = write });
+                    if (solver.domain.indexOf(assign.target) != null) {
+                        try solver.merged_defs.append(allocator, .{ .flow = write, .stmt = current, .proc = proc_index });
+                    }
                 } else {
                     try solver.binding_facts.append(allocator, .{ .multi = assign.target });
                 },

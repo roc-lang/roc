@@ -30101,7 +30101,17 @@ rules, when:
   variant that does (see "Mode Specialization"), and that variant takes the
   unit its argument holds. So a list wrapped in a record is appended to in
   place however many procedures only pass the record along before one of
-  them appends;
+  them appends. This rule applies only where the merged borrow would take
+  over a unit that nothing needs afterwards: its operand's place (a binding,
+  and the fields and payloads read out of it to reach the operand) is not
+  read again once the merged borrow is built. The procedure may consume its
+  parameter on some paths only, and only a part of it, so a merged borrow
+  that had to retain a place still in use would retain more, and more often,
+  than the procedure's own retain does. Reads of the container's other parts
+  leave the place alone, so an encoder that wraps each field of a record in
+  turn hands each one over, and one that wraps the whole record once per
+  field lends it until the last. An element of a list, or any other borrow
+  that cannot move out of its lender, has the whole lender as its place;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that
