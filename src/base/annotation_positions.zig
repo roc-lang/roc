@@ -20,7 +20,10 @@ pub const Positions = packed struct(u8) {
     /// An occurrence stands after a record's `..`, so an argument substituted
     /// for it must be a record row.
     record_row: bool = false,
-    padding: u3 = 0,
+    /// An occurrence stands after a tag union's `..`, so an argument
+    /// substituted for it must be a tag union row.
+    tag_row: bool = false,
+    padding: u2 = 0,
 
     fn join(self: Positions, other: Positions) Positions {
         return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
@@ -44,6 +47,7 @@ pub const Positions = packed struct(u8) {
         if (self.opposite) result = result.join(reference.nested().swap());
         result.whole_body = self.whole_body and reference.whole_body;
         result.record_row = self.record_row or (self.whole_body and reference.record_row);
+        result.tag_row = self.tag_row or (self.whole_body and reference.tag_row);
         return result;
     }
 
@@ -97,6 +101,9 @@ pub fn Solver(comptime Adapter: type) type {
             children: []const Adapter.Annotation,
             /// A record's field types, and the annotation after its `..`.
             record: struct { fields: []const Adapter.Annotation, ext: ?Adapter.Annotation },
+            /// A tag union's tags' payload types, and the annotation after
+            /// its `..`.
+            tag_union: struct { payloads: []const Adapter.Annotation, ext: ?Adapter.Annotation },
             function: struct { args: []const Adapter.Annotation, ret: Adapter.Annotation },
             apply: struct { reference: Reference, args: []const Adapter.Annotation },
         };
@@ -185,6 +192,15 @@ pub fn Solver(comptime Adapter: type) type {
                         if (record.ext) |ext| {
                             var row = inside;
                             row.record_row = true;
+                            try self.push(ext, row);
+                        }
+                    },
+                    .tag_union => |tag_union| {
+                        const inside = item.positions.nested();
+                        try self.pushSlice(tag_union.payloads, inside);
+                        if (tag_union.ext) |ext| {
+                            var row = inside;
+                            row.tag_row = true;
                             try self.push(ext, row);
                         }
                     },

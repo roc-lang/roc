@@ -7601,13 +7601,18 @@ requirement decided by the record the caller supplies, as for any open record
 
 An application must pass a record row for each formal its declaration writes
 after a record's `..`: `Wrap({ b : Str })`, `Wrap({})` and `Wrap(b)` are
-types, and `Wrap(U8)` is a Type Mismatch at the application
-(`Check.requireRecordRowArguments`). A nominal type is not a record row, even
-when its backing is a record. Which formals these are is part of the formal's
-declaration positions (`base.annotation_positions`, `Positions.record_row`):
-a formal is one when the declaration's body names it after a record's `..`,
-or passes it for such a formal of another declaration, there directly or
-through an alias that stands for its argument (`Same(b)` where `Same(a) : a`). The positions are solved over the declarations'
+types, and `Wrap(U8)` is a Type Mismatch at the application. A tag union's
+`..` is the same: `Tags(U8)` where `Tags(r) := [A, ..r]` is a Type Mismatch at
+`U8`, and a variable argument takes the kind (`Check.requireRowArguments`).
+The report says what the argument stands for (`row_kind_type_argument`). A
+nominal type is no row of either kind, even when its backing is a record or a
+tag union. Which formals these are is part of the formal's declaration
+positions (`base.annotation_positions`, `Positions.record_row`,
+`Positions.tag_row`): a formal is one when the declaration's body names it
+after that kind of row's `..`, or passes it for such a formal of another
+declaration, there directly or through an alias that stands for its argument
+(`Same(b)` where `Same(a) : a`). A formal written after both kinds of `..` is
+reported at its declaration (below), so its arguments are not checked again. The positions are solved over the declarations'
 source, so the answer does not depend on which declaration is generated first,
 and holds for a recursive reference, an alias naming a nominal declared after
 it, and an imported declaration.
@@ -7616,10 +7621,31 @@ The mark rides the class: copies carry it, a merge keeps it while the class is
 a flex or rigid, and an uncommitted record tail drops it, being a record row
 already. A rigid relates to no structure, so within its definition it needs no
 check; only its copies, which are flexes, are checked against what they meet.
-A flex is never both a record row and a tag row. A rigid an annotation writes
-as both a record's and a tag union's `..` holds both marks, the checker
-rejects the tag row once at the annotation (`validateSettledValueRows`), and
-its copies are record rows.
+A flex is never both a record row and a tag row. A variable that one row of
+an annotation, a type declaration or a platform's `requires` ends as one kind
+is reported where another row writes it after the other kind's `..`
+(`Check.requireAnnotatedRowExtKind`, `row_kind_conflict`), and that row is
+erroneous, so a declaration whose backing holds it is invalid. A type with no
+body to relate, such as a `requires` signature or an unused declaration, is
+rejected there too.
+
+A tag row's variable refuses a literal's type exactly as a record row's does
+(`Unifier.checkTagRowKind`). When a relation fails because a row variable's
+kind refused it, the unifier keeps that variable
+(`TypeMismatch.row_kind_refusal`), and the report adds what it stands for and
+so what it can only be, while the type shown is still that variable.
+
+Publication gives a variable required to be a record row the empty record as
+its row default wherever it is reached (`SealedTypeView.rowDefault`), not only
+as a record's tail: `v : Wrap` leaves its argument a variable only the mark
+constrains, and it seals to the empty record. Reaching such a variable as a
+tag row's tail as well is the same compiler invariant violation as reaching
+one variable as both kinds of tail.
+
+Recording a mark writes only the class's flag, never its content or its links,
+and the unifier enforces it on every later relation, so this rule adds no
+Rewrite Inventory entry (Solver-Mutating Rewrites); its accepted and rejected
+sides are pinned by src/check/test/row_kind_test.zig.
 
 Every consumer after checking reads a record's extension chain as ending in a
 record row (Boxy's record conversion, dispatch evidence's row walk), so a
