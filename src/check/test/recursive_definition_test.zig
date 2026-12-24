@@ -15,7 +15,13 @@ const helpers =
     \\    keep = |_, f| |n| f(n)
     \\}
     \\
+    \\log! : U64 => {}
+    \\
     \\effectful! : (U64 -> U64) => (U64 -> U64)
+    \\effectful! = |f| {
+    \\    log!(0)
+    \\    f
+    \\}
     \\
 ;
 
@@ -154,7 +160,7 @@ test "invalid recursion: the tip names an associated item as its definition does
         \\Local := [A].{
         \\        count = same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))
         \\    }
-    , "Invalid Recursion", &.{"\ncount = |arg| same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))(arg)"}, &.{});
+    , "Invalid Recursion", &.{" count = |arg| same(|n| if n == 0.U64 0.U64 else Local.count(n - 1))(arg)"}, &.{});
 }
 
 test "invalid recursion: the tip stands in for a definition of several lines" {
