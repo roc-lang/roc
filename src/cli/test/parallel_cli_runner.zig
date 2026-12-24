@@ -1845,6 +1845,14 @@ const reserve_of_shared_empty_stdout =
 
 /// Each append copies the requested range of a view of the destination's own
 /// allocation, and leaves every source list as it was.
+const issue_14374_recursive_box_stdout =
+    \\True
+    \\True
+    \\even odd
+    \\base 1 step 1
+    \\
+;
+
 const issue_13882_append_sublist_stdout =
     "prefix [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
     "prefix bytes [100, 101, 140, 141, 142, 143, 144, 145, 146, 147]\n" ++
@@ -1919,6 +1927,10 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "a copy-on-write list op given no-op arguments leaves a shared list unchanged (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/no_op_copy_on_write_keeps_shared_list.roc", .stdout_exact = no_op_copy_on_write_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14374: recursive functions made through a Box (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_14374_recursive_function_through_box.roc", .stdout_exact = issue_14374_recursive_box_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14374: recursive functions made through a Box (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_14374_recursive_function_through_box.roc", .stdout_exact = issue_14374_recursive_box_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14374: recursive functions made through a Box (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_14374_recursive_function_through_box.roc", .stdout_exact = issue_14374_recursive_box_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14374: recursive functions made through a Box (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_14374_recursive_function_through_box.roc", .stdout_exact = issue_14374_recursive_box_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13882: append_sublist copies a range of another view of its own allocation (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size" }, .roc_file = "test/echo/issue_13882_append_sublist_shared_allocation.roc", .stdout_exact = issue_13882_append_sublist_stdout } } },

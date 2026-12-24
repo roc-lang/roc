@@ -2501,7 +2501,7 @@ const Lowerer = struct {
                         const ty = try l.lowerLocalTy(id);
                         try self.add(.{ .ty = ty });
                         if (l.recursive_value_locals.contains(id)) {
-                            try self.add(.{ .ty = try l.boxedRecursiveSlotTypeOfType(ty) });
+                            try self.add(.{ .ty = try l.recursiveSlotTypeOfType(ty) });
                             // Binding the local also names its slot at the
                             // runtime backing; see `rememberRecursiveSlotLocalForType`.
                             const runtime_ty = l.runtimeBackingType(ty);
@@ -3574,8 +3574,7 @@ const Lowerer = struct {
 
     fn captureFieldStorageType(self: *Lowerer, capture: SolvedType.Capture, env: Env, ty: Type.TypeId) Common.LowerError!Type.TypeId {
         if (!self.captureUsesRecursiveSlotStorage(capture)) return ty;
-        if (try self.solvedTypeAlreadyHasRecursiveSlotStorage(.{ .ty = capture.ty, .env = env })) return ty;
-        return try self.boxedRecursiveSlotTypeOfType(ty);
+        return try self.recursiveSlotTypeForStorage(ty, try self.solvedRecursiveSlotStorage(.{ .ty = capture.ty, .env = env }));
     }
 
     fn captureUsesRecursiveSlotStorage(self: *Lowerer, capture: SolvedType.Capture) bool {
@@ -13799,6 +13798,14 @@ const Lowerer = struct {
                 !try self.result.layouts.acceptsAtHoles(self.allocator, source_layout, target_layout) and
                 !try self.layoutsEquivalent(target_layout, source_layout))
             {
+                // `Box(function)` is the callable itself, so it has no payload
+                // to convert: the other side is the slot of a recursive value
+                // of that type, which boxes the callable once more.
+                if (self.result.layouts.getLayout(target_layout).tag == .erased_callable or
+                    self.result.layouts.getLayout(source_layout).tag == .erased_callable)
+                {
+                    return .{ .tail = .{ .box = .{ .target = target, .source = source, .source_layout = source_layout, .next = next } } };
+                }
                 return .{ .tail = if (target_content == .list)
                     .{ .list = .{ .conversion = task, .target_elem_ty = target_content.list, .source_elem_ty = source_content.list } }
                 else
@@ -14706,43 +14713,92 @@ const Lowerer = struct {
         try gop.value_ptr.append(self.allocator, ty);
     }
 
-    fn solvedTypeAlreadyHasRecursiveSlotStorage(self: *Lowerer, ty: Ref) Common.LowerError!bool {
+    /// Which type a recursive value's slot has. A slot is always a `Box`
+    /// allocation of its own, reserved before the value exists.
+    const RecursiveSlotStorage = enum {
+        /// The value is a `Box` with an allocation of its own, whose type the
+        /// slot takes.
+        value,
+        /// The slot is a `Box` of the value.
+        boxed,
+        /// The value is an erased callable. A `Box` of one is the callable
+        /// itself, so the slot is a `Box` of that `Box`.
+        boxed_erased_callable,
+    };
+
+    /// The slot storage of a value of type `ty`, which may still be lowering.
+    /// Agrees with `recursiveSlotStorage` of the lowered type.
+    fn solvedRecursiveSlotStorage(self: *Lowerer, ty: Ref) Common.LowerError!RecursiveSlotStorage {
+        if (try self.solvedIsErasedCallable(ty)) return .boxed_erased_callable;
         var visited: std.AutoHashMapUnmanaged(Ref, void) = .empty;
         defer visited.deinit(self.allocator);
         var current = ty;
         while (true) {
             const root = self.resolveRef(current);
-            if ((try visited.getOrPut(self.allocator, root)).found_existing) return false;
+            if ((try visited.getOrPut(self.allocator, root)).found_existing) return .boxed;
 
             const content = self.solved.types.get(root.ty);
-            if (content == .box) return true;
-            if (content != .named) return false;
-            const backing = content.named.backing.get() orelse return false;
+            if (content == .box) {
+                return if (try self.solvedIsErasedCallable(.{ .ty = content.box, .env = root.env })) .boxed else .value;
+            }
+            if (content != .named) return .boxed;
+            const backing = content.named.backing.get() orelse return .boxed;
             current = .{ .ty = backing.ty, .env = root.env };
         }
     }
 
-    fn typeAlreadyHasRecursiveSlotStorage(self: *Lowerer, ty: Type.TypeId) Common.LowerError!bool {
-        var visited = collections.DenseMap(Type.TypeId, void).init(self.allocator);
-        defer visited.deinit();
-        return try self.typeAlreadyHasRecursiveSlotStorageInner(ty, &visited);
-    }
-
-    fn typeAlreadyHasRecursiveSlotStorageInner(
-        self: *Lowerer,
-        ty: Type.TypeId,
-        visited: *collections.DenseMap(Type.TypeId, void),
-    ) Common.LowerError!bool {
+    /// Whether `ty`, through transparent aliases, lowers to an erased callable.
+    fn solvedIsErasedCallable(self: *Lowerer, ty: Ref) Common.LowerError!bool {
+        var visited: std.AutoHashMapUnmanaged(Ref, void) = .empty;
+        defer visited.deinit(self.allocator);
         var current = ty;
         while (true) {
-            if (visited.contains(current)) return false;
+            const root = self.resolveRef(current);
+            if ((try visited.getOrPut(self.allocator, root)).found_existing) Common.invariant("transparent alias chain reached slot selection as a cycle");
+            const content = self.solved.types.get(root.ty);
+            if (content == .erased) return true;
+            if (content == .func) {
+                return self.solved.types.get(self.resolveRef(.{ .ty = content.func.callable, .env = root.env }).ty) == .erased;
+            }
+            if (content != .named or content.named.kind != .alias) return false;
+            const backing = content.named.backing.get() orelse Common.invariant("transparent alias reached slot selection without a backing type");
+            current = .{ .ty = backing.ty, .env = root.env };
+        }
+    }
+
+    fn recursiveSlotStorage(self: *Lowerer, ty: Type.TypeId) Common.LowerError!RecursiveSlotStorage {
+        if (try self.isErasedCallableValueType(ty)) return .boxed_erased_callable;
+        var visited = collections.DenseMap(Type.TypeId, void).init(self.allocator);
+        defer visited.deinit();
+        var current = ty;
+        while (true) {
+            if (visited.contains(current)) return .boxed;
             try visited.put(current, {});
 
             const content = self.types.get(current);
-            if (content == .box) return true;
-            if (content != .named) return false;
-            const backing = content.named.backing.get() orelse return false;
+            if (content == .box) return if (try self.isErasedCallableValueType(content.box)) .boxed else .value;
+            if (content != .named) return .boxed;
+            const backing = content.named.backing.get() orelse return .boxed;
             current = backing.ty;
+        }
+    }
+
+    /// Whether `ty`, through transparent aliases, is an erased callable.
+    fn isErasedCallableValueType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!bool {
+        var seen = collections.DenseMap(Type.TypeId, void).init(self.allocator);
+        defer seen.deinit();
+        var current = ty;
+        while (true) {
+            if ((try seen.getOrPut(current)).found_existing) Common.invariant("transparent alias chain reached layout lowering as a cycle");
+            switch (self.types.get(current)) {
+                .erased_fn => return true,
+                .named => |named| {
+                    if (named.kind != .alias) return false;
+                    const backing = named.backing.get() orelse Common.invariant("transparent alias reached layout lowering without a backing type");
+                    current = backing.ty;
+                },
+                .primitive, .record, .capture_record, .tuple, .tag_union, .callable, .list, .box, .erased_capture_ptr, .zst, .hole => return false,
+            }
         }
     }
 
@@ -14751,16 +14807,21 @@ const Lowerer = struct {
     }
 
     fn recursiveSlotTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!Type.TypeId {
-        if (try self.typeAlreadyHasRecursiveSlotStorage(ty)) return ty;
-        return try self.boxedRecursiveSlotTypeOfType(ty);
+        return try self.recursiveSlotTypeForStorage(ty, try self.recursiveSlotStorage(ty));
     }
 
-    fn boxedRecursiveSlotTypeOfType(self: *Lowerer, ty: Type.TypeId) Common.LowerError!Type.TypeId {
+    fn recursiveSlotTypeForStorage(self: *Lowerer, ty: Type.TypeId, storage: RecursiveSlotStorage) Common.LowerError!Type.TypeId {
+        if (storage == .value) return ty;
         if (self.recursive_slot_types.get(ty)) |existing| return existing;
         if (self.worker_callback) {
             self.missingWorkerPreparation("Solved-LIR worker referenced an unprepared recursive slot type");
         }
-        const slot_ty = try self.types.add(.{ .box = ty });
+        const payload_ty = switch (storage) {
+            .value => unreachable, // returned above
+            .boxed => ty,
+            .boxed_erased_callable => try self.types.add(.{ .box = ty }),
+        };
+        const slot_ty = try self.types.add(.{ .box = payload_ty });
         try self.recursive_slot_types.put(ty, slot_ty);
         return slot_ty;
     }
@@ -15513,7 +15574,7 @@ const Lowerer = struct {
                 },
                 .list => |elem| return .{ .child = elem },
                 .box => |elem| {
-                    if (!try self.isErasedCallableValueType(elem)) return .{ .child = elem };
+                    if (!try self.lowerer.isErasedCallableValueType(elem)) return .{ .child = elem };
                     self.graph.setNode(node, .erased_callable);
                     return .{ .done = .{ .input = layout.localGraphInput(node) } };
                 },
@@ -15559,25 +15620,6 @@ const Lowerer = struct {
             const payloads = try allocator.alloc(RefPayload, len);
             @memset(payloads, .zst);
             return .{ .kind = .{ .refs = .{ .refs = refs, .payloads = payloads } } };
-        }
-
-        /// Whether `ty`, through transparent aliases, is an erased callable.
-        fn isErasedCallableValueType(self: *LayoutGraphBuilder, ty: Type.TypeId) Common.LowerError!bool {
-            var seen = collections.DenseMap(Type.TypeId, void).init(self.lowerer.allocator);
-            defer seen.deinit();
-            var current = ty;
-            while (true) {
-                if ((try seen.getOrPut(current)).found_existing) Common.invariant("transparent alias chain reached layout lowering as a cycle");
-                switch (self.lowerer.types.get(current)) {
-                    .erased_fn => return true,
-                    .named => |named| {
-                        if (named.kind != .alias) return false;
-                        const backing = named.backing.get() orelse Common.invariant("transparent alias reached layout lowering without a backing type");
-                        current = backing.ty;
-                    },
-                    .primitive, .record, .capture_record, .tuple, .tag_union, .callable, .list, .box, .erased_capture_ptr, .zst, .hole => return false,
-                }
-            }
         }
 
         fn declaredOrderHasPadding(self: *LayoutGraphBuilder, declared_order: Type.Span) bool {

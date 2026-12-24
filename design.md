@@ -9845,7 +9845,13 @@ value is lowered, the ordinary statement lowering runs inside the tuple's
 initializer, and the initializer ends with the locals that lowering bound. A
 recursive `let` therefore binds one local or a tuple of locals; LIR lowering
 gives each such local a zeroed boxed slot before the initializer runs and
-stores its part of the value once the initializer completes. A zero-sized
+stores its part of the value once the initializer completes. The slot is an
+allocation of its own, reserved before the value exists. A value that is a `Box`
+with its own allocation has a slot of its own type, and every other value's slot
+is a `Box` of it. `Box(function)` is the erased callable itself ("Sealed Roc
+Object Boundary"), so it is no slot: a value that is an erased callable has a slot
+of type `Box(Box(function))`, and so does one that is a `Box(function)`. Both
+are a box whose payload is the callable. A zero-sized
 value's slot is a `box_of_zst`, whose payload is the value's own layout. The store
 addresses the slot's Box itself (`ptr_store` accepts a Box address and borrows
 it), so the slot stays alive through the store even when no callable captured
