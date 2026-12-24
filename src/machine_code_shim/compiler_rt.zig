@@ -1,4 +1,4 @@
-//! Private 32-bit libcall support for the machine-code shim.
+//! Private 32-bit libcall support for the machine-code and interpreter shims.
 //! The build places unmodified Zig compiler-rt sources beside this root.
 //! The explicit helpers below have local binding and cannot be supplied or
 //! interposed by the platform. Arithmetic remains owned by the Zig toolchain.
