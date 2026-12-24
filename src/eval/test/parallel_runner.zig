@@ -761,10 +761,8 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
                 };
             },
             .allocations_at_most => |expected| blk: {
-                var compiled = (if (expected.optimized)
-                    helpers.compileProgram(allocator, io, tc.source_kind, tc.source, tc.imports, helpers.allocation_test_lower_options)
-                else
-                    helpers.compileProgram(allocator, io, tc.source_kind, tc.source, tc.imports, .{})) catch {
+                const wasm_lowering: helpers.WasmLowering = if (tc.skip.wasm or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
+                var compiled = helpers.compileProgramWithWasm(allocator, io, tc.source_kind, tc.source, tc.imports, allocationLowerOptions(expected, tc.specialization_strategy), wasm_lowering) catch {
                     return .{
                         .status = .fail,
                         .message = "INVALID_SYNTAX—skipped allocation test has parse/check/lower errors",
@@ -914,7 +912,7 @@ fn backendTimeoutBudgetMs(io: std.Io, index: usize, standard_deadline_ms: ?i64) 
 fn runSingleTestInner(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout_ms: u64) RunnerError!TestOutcome {
     return switch (tc.expected) {
         .inspect_str => runInspectTest(io, allocator, tc.source_kind, tc.source, tc.imports, tc.expected, tc.skip, tc.specialization_strategy, timeout_ms),
-        .allocations_at_most => |expected| runAllocationTest(io, allocator, tc.source_kind, tc.source, tc.imports, expected, tc.skip),
+        .allocations_at_most => |expected| runAllocationTest(io, allocator, tc.source_kind, tc.source, tc.imports, expected, tc.skip, tc.specialization_strategy),
         .comptime_f32_bits, .comptime_f64_bits, .comptime_f32_list_bits, .comptime_f64_list_bits => runComptimeFloatBitsTest(io, allocator, tc.source_kind, tc.source, tc.imports, tc.expected),
         .problem => runTestProblem(io, allocator, tc.source_kind, tc.source, tc.imports),
         .crash => runCrashTest(io, allocator, tc.source_kind, tc.source, tc.imports, tc.skip, tc.specialization_strategy, false, timeout_ms),
@@ -1068,6 +1066,8 @@ fn materializedComptimeFloatBitsMatch(
         import_views[index] = check.CheckedArtifact.importedView(artifact);
     }
 
+    const runtime_requests = try resources.checked_artifact.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
         allocator,
         .{
@@ -1075,7 +1075,7 @@ fn materializedComptimeFloatBitsMatch(
             .imports = import_views,
         },
         .{
-            .requests = resources.checked_artifact.root_requests.runtime_requests.items(),
+            .requests = runtime_requests,
             .static_data_requests = &.{static_request},
             .include_internal_static_data = true,
         },
@@ -1146,6 +1146,15 @@ fn materializedListBitsMatch(
     return true;
 }
 
+fn allocationLowerOptions(expected: TestCase.AllocationExpectation, specialization_strategy: base.SpecializationStrategy) helpers.LowerToLirOptions {
+    var options: helpers.LowerToLirOptions = if (expected.optimized)
+        helpers.allocation_test_lower_options
+    else
+        .{};
+    options.specialization_strategy = specialization_strategy;
+    return options;
+}
+
 fn runAllocationTest(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1154,11 +1163,14 @@ fn runAllocationTest(
     imports: []const helpers.ModuleSource,
     expected: TestCase.AllocationExpectation,
     skip: TestCase.Skip,
+    specialization_strategy: base.SpecializationStrategy,
 ) RunnerError!TestOutcome {
-    var compiled = if (expected.optimized)
-        try helpers.compileProgram(allocator, io, source_kind, src, imports, helpers.allocation_test_lower_options)
+    const skips = if (comptime coverage_mode)
+        [NUM_BACKENDS]bool{ skip.interpreter, true, true, true }
     else
-        try helpers.compileProgram(allocator, io, source_kind, src, imports, .{});
+        [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, true };
+    const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
+    var compiled = try helpers.compileProgramWithWasm(allocator, io, source_kind, src, imports, allocationLowerOptions(expected, specialization_strategy), wasm_lowering);
     defer compiled.deinit(allocator);
 
     const timings = EvalTimings{
@@ -1166,11 +1178,6 @@ fn runAllocationTest(
         .canonicalize_ns = compiled.resources.canonicalize_ns,
         .typecheck_ns = compiled.resources.typecheck_ns,
     };
-
-    const skips = if (comptime coverage_mode)
-        [NUM_BACKENDS]bool{ skip.interpreter, true, true, true }
-    else
-        [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, true };
 
     const eval_fns = [NUM_BACKENDS]BackendEvalWithStatsFn{
         helpers.lirInterpreterStrWithStats,
@@ -1708,6 +1715,9 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .var_in_binder_pattern,
         .type_redeclared,
         .file_import_not_found,
@@ -1749,6 +1759,7 @@ fn canDiagnosticIsError(diag: anytype) bool {
         .duplicate_tag,
         .f64_pattern_literal,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .return_outside_fn,
         .control_flow_in_expect,

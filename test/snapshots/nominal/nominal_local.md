@@ -129,7 +129,7 @@ test = |{}| {
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -158,7 +158,7 @@ test = |{}| {
 						(args
 							(p-assign (ident "_fmt"))
 							(p-assign (ident "s")))
-						(e-call (constraint-fn-var 287)
+						(e-call (constraint-fn-var 260)
 							(e-lookup-external
 								(builtin))
 							(e-lookup-local

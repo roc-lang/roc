@@ -814,6 +814,12 @@ pub const Instantiator = struct {
     /// the copy stands for the annotation itself, which the definition's
     /// body must fit (design.md "Polarity").
     close_bounded_row_exts: bool = false,
+    /// When set, each closed tag row is copied with a fresh extension, which
+    /// is recorded here with the closed extension it replaces: an
+    /// expected-shape copy guides construction, and a row it meets can hold
+    /// a residual tail that repeats a tag the row lists (design.md "Expected
+    /// Shape Context").
+    opened_closed_exts: ?*std.ArrayListUnmanaged(OpenedClosedExt) = null,
 
     /// A rank-1 scheme can contain quantified leaves below monomorphic
     /// structural nodes. While instantiating such a scheme, copy exactly the
@@ -892,6 +898,11 @@ pub const Instantiator = struct {
     /// tail position, where the row default closes it to the empty row
     /// (design.md "Methods On Open Rows").
     constrained_row_tail_copies: ?*DenseMap(Var, void) = null,
+    /// When set, the fresh copy of every record field kind whose source is
+    /// a flex variable (an undetermined kind, design.md "Field Kinds") is
+    /// appended here, so the checker's finalize sweep can commit a copy
+    /// nothing pins (`Check.defaultLiteralFieldKinds`).
+    field_kind_copies: ?*std.ArrayListUnmanaged(Var) = null,
     /// How to resolve polarity vars (see `PolarityVarBehavior`). `.close`
     /// reproduces the written (closed) row and is the safe default.
     polarity_var_behavior: PolarityVarBehavior = .close,
@@ -1080,6 +1091,13 @@ pub const Instantiator = struct {
         /// coercion's reach (design.md "Closed Result Rows At Template
         /// Boundaries").
         defer_open,
+    };
+
+    /// A closed tag row's extension that a copy replaced with `fresh`
+    /// (`opened_closed_exts`).
+    pub const OpenedClosedExt = struct {
+        fresh: Var,
+        closed: Var,
     };
 
     /// A polarity marker this instantiation resolved open: the fresh flex
@@ -1859,6 +1877,9 @@ pub const Instantiator = struct {
                 const copied = try self.pushLeafCopy(resolved_var, Content{ .structure = FlatType.empty_tag_union }, flags);
                 // A copy of a tail a match closed carries that closing.
                 if (flags.uncommitted_tag_tail) try self.store.carryTagTailClosing(resolved_var, self.scratch().value_stack.getLast());
+                // A copy of an unlisted-tags tail is one too, whose
+                // declaration no relation has named yet.
+                if (resolved.word.unlistedTagsTail()) try self.store.markUnlistedTagsTail(self.scratch().value_stack.getLast());
                 return copied;
             },
             .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => {
@@ -2066,6 +2087,21 @@ pub const Instantiator = struct {
         return &self.store.static_dispatch_constraints.items()[frame.fresh_start + frame.cons_idx];
     }
 
+    /// Whether `var_` resolves to a type constructor rather than a leaf.
+    ///
+    /// A copied requirement is a new obligation of the copied receiver, and
+    /// dispatch resolves each obligation at its own callable. So a structural
+    /// callable root is always copied, even when nothing below it is
+    /// generalized (`d.config : {} -> Str`); its children follow ordinary
+    /// sharing. A leaf callable that is not generalized is a variable of an
+    /// enclosing scope, which every copy must keep naming.
+    fn isStructuralVar(self: *const Self, var_: Var) bool {
+        return switch (self.store.resolveVarWord(var_).word.kind) {
+            .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => true,
+            .flex, .rigid, .field_presence, .err => false,
+        };
+    }
+
     fn stepFlexLike(self: *Self, frame: *FlexLikeFrame) std.mem.Allocator.Error!bool {
         const machine = self.scratch();
         while (true) {
@@ -2095,7 +2131,7 @@ pub const Instantiator = struct {
                         base.invariant("an instantiation reached a deferred requirement callable before its use linked it", .{});
                     }
                     self.current_reach = .nested;
-                    if (!try self.requestVar(constraint.fn_var, false)) return false;
+                    if (!try self.requestVar(constraint.fn_var, self.isStructuralVar(constraint.fn_var))) return false;
                 },
                 .await_fn => {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
@@ -2380,6 +2416,15 @@ pub const Instantiator = struct {
         }
     }
 
+    fn recordFieldKindCopy(self: *Self, source_kind: Var, fresh_kind: Var) std.mem.Allocator.Error!void {
+        const sink = self.field_kind_copies orelse return;
+        const source = self.store.resolveVar(source_kind);
+        if (source.desc.content != .flex) return;
+        const fresh = self.store.resolveVar(fresh_kind);
+        if (fresh.var_ == source.var_) return;
+        try sink.append(self.store.gpa, fresh.var_);
+    }
+
     fn recordConstrainedRowTailCopy(self: *Self, source_ext: Var, fresh_ext: Var) std.mem.Allocator.Error!void {
         const sink = self.constrained_row_tail_copies orelse return;
         const constraints = switch (self.store.resolveVar(source_ext).desc.content) {
@@ -2407,9 +2452,10 @@ pub const Instantiator = struct {
             const field = self.store.record_fields.get(@fromBackingInt(@intCast(@backingInt(source_fields.start) + i)));
             const fresh_type_var = machine.value_stack.items[vars_idx];
             vars_idx += 1;
-            const fresh_presence = if (field.presence.presenceVar()) |_| blk: {
+            const fresh_presence = if (field.presence.presenceVar()) |source_presence_var| blk: {
                 const fresh_presence_var = machine.value_stack.items[vars_idx];
                 vars_idx += 1;
+                try self.recordFieldKindCopy(source_presence_var, fresh_presence_var);
                 break :blk RecordField.Presence.unknown(fresh_presence_var, fresh_type_var);
             } else RecordField.Presence.required(fresh_type_var);
             try machine.pending_fields.append(self.store.gpa, RecordField{
@@ -2433,6 +2479,14 @@ pub const Instantiator = struct {
                         frame.tags_range = try self.store.appendTags(machine.pending_tags.items[frame.tags_base..]);
                         machine.pending_tags.items.len = frame.tags_base;
                         frame.stage = .await_ext;
+                        if (self.opened_closed_exts) |sink| {
+                            if (self.store.resolveVarWord(frame.ext).word.kind == .empty_tag_union) {
+                                const fresh_ext = try self.store.freshFromContentWithRank(.{ .flex = Flex.init() }, self.current_rank);
+                                try sink.append(self.store.gpa, .{ .fresh = fresh_ext, .closed = frame.ext });
+                                try machine.value_stack.append(self.store.gpa, fresh_ext);
+                                continue;
+                            }
+                        }
                         // The ext is the position a polarity marker occupies,
                         // so it keeps this union's own reach.
                         self.current_reach = frame.saved_reach;
