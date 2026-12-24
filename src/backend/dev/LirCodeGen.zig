@@ -5220,7 +5220,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .frame_top => {
                     const reg = try self.emitPointerPlus(GuardedList.at(args, 0), 0);
                     try self.emitLoad(widths.word_width, reg, reg, 0);
-                    try self.emitSubImm(widths.word_width, reg, reg, @intCast(self.recordSizeOf(ll.ret_layout)));
+                    try self.emitAddPtrImmAny(reg, reg, -@as(i32, @intCast(self.recordSizeOf(ll.ret_layout))));
                     return .{ .general_reg = reg };
                 },
                 .frame_set_resume => {
@@ -5252,9 +5252,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitPointerPlus(self: *Self, local: LocalId, offset: u32) Allocator.Error!GeneralReg {
             const src_reg = try self.ensureInGeneralReg(try self.emitValueLocal(local));
             const dst_reg = try self.allocTempGeneral();
-            try self.emitMovRegReg(widths.word_width, dst_reg, src_reg);
+            try self.emitAddPtrImmAny(dst_reg, src_reg, @intCast(offset));
             self.codegen.freeGeneral(src_reg);
-            if (offset != 0) try self.emitAddImm(widths.word_width, dst_reg, dst_reg, @intCast(offset));
             return dst_reg;
         }
 
