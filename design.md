@@ -9611,7 +9611,12 @@ declaration's canonical lambda or closure. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
-specializes exactly like a top-level procedure. Hoisting treats a lookup of it
+specializes exactly like a top-level procedure. A use made while its type still
+belongs to the enclosing function's inference (`inner = |x| outer(x)` called in
+`outer`) instantiates nothing, so checking records no scheme use for it; its
+site evidence is the scheme's own requirements and variables, each shared with
+the use, which the enclosing scheme's evidence supplies. An unpromoted local
+procedure's shared use is published the same way. Hoisting treats a lookup of it
 as known, so a top-level-equivalent call through a local helper is selected
 as a hoisted root. Lexically context-dependent local procedures are unchanged.
 A method declared by a type in a function body is such a local binding: the

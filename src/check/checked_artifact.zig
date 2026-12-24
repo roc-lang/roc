@@ -18457,27 +18457,43 @@ const EvidencePass = struct {
     /// order) into a contiguous `evidence_refs` range, and record the
     /// substitution the instantiation applied to the scheme.
     fn evidenceRefsForRecord(self: *EvidencePass, record_idx: u32, unpinned: UnpinnedRecordEvidence) Allocator.Error!?RecordSiteSpans {
-        const module_env = self.module.moduleEnvConst();
-        const record = module_env.scheme_uses.items()[record_idx];
+        const record = self.module.moduleEnvConst().scheme_uses.items()[record_idx];
         if (record.slot_kind == @backingInt(ModuleEnv.SchemeUseRecord.Slot.where_method_use)) {
             checkedArtifactInvariant("where-method callable relation reached scheme-use evidence emission", .{});
         }
-        const pairs = module_env.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
+        return self.evidenceRefsForSubstitution(@fromBackingInt(@intCast(record.scheme_root)), record.pairs_start, record.pairs_len, unpinned);
+    }
+
+    /// Resolve the obligations of a use that shares every variable of the
+    /// scheme at `scheme_root`, which checking writes no record for: the use's
+    /// substitution is empty.
+    fn evidenceRefsForSharedUse(self: *EvidencePass, scheme_root: Var, unpinned: UnpinnedRecordEvidence) Allocator.Error!RecordSiteSpans {
+        return (try self.evidenceRefsForSubstitution(scheme_root, 0, 0, unpinned)).?;
+    }
+
+    fn evidenceRefsForSubstitution(
+        self: *EvidencePass,
+        scheme_root: Var,
+        pairs_start: u32,
+        pairs_len: u32,
+        unpinned: UnpinnedRecordEvidence,
+    ) Allocator.Error!?RecordSiteSpans {
+        const pairs = self.module.moduleEnvConst().scheme_use_pairs.items()[pairs_start..][0..pairs_len];
         // Resolution against an enclosing evidence chain depends on that
         // chain, so only chain-free resolutions are shared. Every empty
         // substitution of one scheme is the same substitution, wherever its
         // record's empty range sits in the pair pool.
         const key: ?RecordSubstitutionKey = if (evidenceChainIsEmpty(self.current_chain)) .{
-            .scheme_root = record.scheme_root,
-            .pairs_start = if (record.pairs_len == 0) 0 else record.pairs_start,
-            .pairs_len = record.pairs_len,
+            .scheme_root = @backingInt(scheme_root),
+            .pairs_start = if (pairs_len == 0) 0 else pairs_start,
+            .pairs_len = pairs_len,
             .unpinned = unpinned,
         } else null;
         if (key) |shared| if (self.record_spans_by_substitution.get(shared)) |spans| return spans;
 
         var params = std.ArrayListUnmanaged(EvidenceParam).empty;
         defer params.deinit(self.allocator);
-        try self.enumerateParams(@fromBackingInt(@intCast(record.scheme_root)), &params);
+        try self.enumerateParams(scheme_root, &params);
 
         var entries = std.ArrayListUnmanaged(static_dispatch.CheckedEvidence).empty;
         defer entries.deinit(self.allocator);
@@ -18498,7 +18514,7 @@ const EvidencePass = struct {
         // stores it. Either way the pairs name each quantified variable's copy.
         const spans: RecordSiteSpans = .{
             .refs = try self.appendEvidenceRefs(entries.items),
-            .subst = try self.appendSiteSubstitution(@fromBackingInt(@intCast(record.scheme_root)), pairs, &.{}),
+            .subst = try self.appendSiteSubstitution(scheme_root, pairs, &.{}),
         };
         if (key) |shared| try self.record_spans_by_substitution.put(self.allocator, shared, spans);
         return spans;
@@ -18902,64 +18918,67 @@ const EvidencePass = struct {
             return;
         }
 
-        // A monomorphic local procedure use does not instantiate a scheme, so
-        // checking has no SchemeUseRecord for it. Its declaration scope still
-        // owns an explicit evidence schema; publish that schema's finished
-        // vector from the settled source variables now, with the use's
-        // substitution: each of the scope's variables is shared, so it is
-        // its own instance. The substitution is published even for a scope
-        // with no evidence parameter, because the scope's literal
+        // A use of a local procedure whose type is not generalized yet does
+        // not instantiate a scheme, so checking has no SchemeUseRecord for it.
+        // The procedure still owns an explicit evidence schema: its dispatch
+        // scope's, or its template's when it was promoted. Publish that
+        // schema's finished vector from the settled source variables now, with
+        // the use's substitution: each of the scheme's variables is shared, so
+        // it is its own instance. The substitution is published even for a
+        // scheme with no evidence parameter, because the scheme's literal
         // requirements are instantiated through it: a read of a polymorphic
         // constant at a type naming only the enclosing scheme's variables
         // (`inner = |x| [other, (holder.run)(x)]`) is such a requirement,
         // and the use forwards it to the enclosing scheme (design.md
         // "Literal Arguments").
-        if (rec.ref == .local_proc) {
-            const local = rec.ref.local_proc;
-            const scope_id = local.dispatch_scope orelse return;
-            const raw_scope = @backingInt(scope_id);
-            if (raw_scope >= self.templates.dispatch_scopes.items().len) {
-                checkedArtifactInvariant("local procedure use named an evidence scope outside the checked template table", .{});
-            }
-            const scope = self.templates.dispatch_scopes.items()[raw_scope];
-            if (scope.checked_expr != local.expr) {
-                checkedArtifactInvariant("local procedure use evidence scope belonged to a different checked expression", .{});
-            }
-            const params = try self.paramsForScope(scope_id, scope.scheme_var);
-
-            self.current_chain = chain;
-            defer self.current_chain = &.{};
-            var entries = std.ArrayListUnmanaged(static_dispatch.CheckedEvidence).empty;
-            defer entries.deinit(self.allocator);
-            try entries.ensureTotalCapacity(self.allocator, params.len);
-            for (params) |param| {
-                const evidence = (try self.evidenceForVar(
-                    param,
-                    param.dispatcher_var,
-                    param.constraint.fn_var,
-                    .commit,
-                )) orelse checkedArtifactInvariant(
-                    "monomorphic local procedure evidence remained unresolved after checking",
-                    .{},
-                );
-                entries.appendAssumeCapacity(evidence);
-            }
-            const span = try self.appendEvidenceRefs(entries.items);
-            const subst = try self.appendSiteSubstitution(scope.scheme_var, &.{}, &.{});
-            try self.site_seen.put(site_key, {});
-            try self.site_evidence.append(self.allocator, .{
-                .key = site_key,
-                .start = span.start,
-                .len = span.len,
-                .subst_start = subst.start,
-                .subst_len = subst.len,
-            });
-        }
-
-        // References that do not become specialization edges intentionally
-        // have no site evidence. Shared recursive uses are explicit records
-        // and therefore returned through the branch above.
-        return;
+        const scheme_root: Var, const unpinned: UnpinnedRecordEvidence = switch (rec.ref) {
+            .local_proc => |local| scope: {
+                const raw_scope = @backingInt(local.dispatch_scope orelse return);
+                if (raw_scope >= self.templates.dispatch_scopes.items().len) {
+                    checkedArtifactInvariant("local procedure use named an evidence scope outside the checked template table", .{});
+                }
+                const scope = self.templates.dispatch_scopes.items()[raw_scope];
+                if (scope.checked_expr != local.expr) {
+                    checkedArtifactInvariant("local procedure use evidence scope belonged to a different checked expression", .{});
+                }
+                break :scope .{ scope.scheme_var, .commit };
+            },
+            // A promoted procedure's template publishes its binding pattern's
+            // scheme, and its uses are procedure values.
+            .promoted_top_level_proc => .{ ModuleEnv.varFrom(self.module.expr(rec.expr).data.e_lookup_local.pattern_idx), .from_callable },
+            // References that do not become specialization edges intentionally
+            // have no site evidence. Shared recursive uses are explicit records
+            // and therefore returned through the branch above.
+            .local_param,
+            .local_value,
+            .local_mutable_version,
+            .pattern_binder,
+            .selected_hoisted_const,
+            .top_level_const,
+            .imported_const,
+            .top_level_proc,
+            .imported_proc,
+            .hosted_proc,
+            .platform_required_declaration,
+            .platform_required_checked_error,
+            .platform_required_const,
+            .platform_required_proc,
+            => return,
+        };
+        self.current_chain = chain;
+        defer self.current_chain = &.{};
+        const spans = try self.evidenceRefsForSharedUse(scheme_root, unpinned);
+        // A promoted procedure whose scheme quantifies and requires nothing is
+        // not instantiated at its uses.
+        if (rec.ref == .promoted_top_level_proc and spans.refs.len == 0 and spans.subst.len == 0) return;
+        try self.site_seen.put(site_key, {});
+        try self.site_evidence.append(self.allocator, .{
+            .key = site_key,
+            .start = spans.refs.start,
+            .len = spans.refs.len,
+            .subst_start = spans.subst.start,
+            .subst_len = spans.subst.len,
+        });
     }
 
     /// One obligation of a function stored as data (`UnpinnedRecordEvidence.from_callable`).
