@@ -2203,7 +2203,14 @@ pub const LirProcSpec = struct {
     /// object-cache entry carries them, and a body-less `external` proc gets
     /// them back, so callers of a cached proc compile as they would against
     /// its body.
-    rc_read_only_params: u64 = 0,
+    rc_read_only_params: u16 = 0,
+    /// The owned parameter positions whose unit may reach a runtime
+    /// uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
+    /// caller holding a borrow of such an argument across the call detaches
+    /// the borrow so the argument arrives unshared; an object-cache entry
+    /// carries the mask so callers of a cached proc detach as they would
+    /// against its body.
+    rc_checked_params: u16 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
@@ -2237,7 +2244,7 @@ pub const LirProcSpec = struct {
     capture_reuse_fn_params: u64 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(LirProcSpec) == 264);
+        std.debug.assert(@sizeOf(LirProcSpec) == 256);
     }
 
     /// The body ARC analyzes and places reference counts in. A static
