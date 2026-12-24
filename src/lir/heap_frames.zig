@@ -207,8 +207,9 @@ const Body = struct {
     /// For each shared local whose record holds some of its fields instead of
     /// its value, those fields; empty for the rest.
     fields_of: []const []const SavedField,
-    /// The slot each `assign_ref` of such a field reads, in the segments that
-    /// need the local on entry.
+    /// In the segments that need such a local on entry: the slot each
+    /// `assign_ref` of one of those fields reads, and `none` for an
+    /// `assign_ref` that names the local again only for such reads.
     field_reads: collections.DenseMapUnmanaged(CFStmtId, SlotRef),
     /// The dynamic locals the procedure's `frame_alloc` places.
     region_locals: []const LocalId,
@@ -514,7 +515,8 @@ const Cycle = struct {
         return body;
     }
 
-    /// A read of one field of a closed shared local.
+    /// An `assign_ref` of one field of a closed shared local, or one that
+    /// gives the local another name for such reads.
     const FieldRead = struct { shared: u32, segment: u32, stmt: CFStmtId };
 
     /// Find what each segment needs from the segments before it. Lists the
@@ -526,32 +528,57 @@ const Cycle = struct {
         const segment_count = body.heads.len + 1;
 
         // A local only one segment mentions never leaves it.
-        var first_segment = collections.DenseMap(LocalId, u32).init(arena);
+        const Mentions = struct { first_segment: u32, writes: u32 = 0, read_whole: bool = false };
+        const Alias = struct { name: LocalId, source: LocalId };
+        var mentions = collections.DenseMap(LocalId, Mentions).init(arena);
         var shared_set = collections.DenseMap(LocalId, void).init(arena);
+        var aliases = std.ArrayList(Alias).empty;
         const Sharing = struct {
-            first: *collections.DenseMap(LocalId, u32),
+            mentions: *collections.DenseMap(LocalId, Mentions),
             shared: *collections.DenseMap(LocalId, void),
+            aliases: *std.ArrayList(Alias),
+            arena: Allocator,
             segment: u32,
 
-            fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
-                const entry = try ctx.first.getOrPut(local);
+            fn mention(ctx: *@This(), local: LocalId) Allocator.Error!*Mentions {
+                const entry = try ctx.mentions.getOrPut(local);
                 if (!entry.found_existing) {
-                    entry.value_ptr.* = ctx.segment;
-                } else if (entry.value_ptr.* != ctx.segment) {
+                    entry.value_ptr.* = .{ .first_segment = ctx.segment };
+                } else if (entry.value_ptr.first_segment != ctx.segment) {
                     try ctx.shared.put(local, {});
                 }
+                return entry.value_ptr;
             }
 
-            const write = read;
+            fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
+                (try ctx.mention(local)).read_whole = true;
+            }
+
             const update = read;
 
+            fn write(ctx: *@This(), local: LocalId) Allocator.Error!void {
+                (try ctx.mention(local)).writes += 1;
+            }
+
             fn readField(ctx: *@This(), local: LocalId, _: CFStmtId) Allocator.Error!void {
-                try ctx.read(local);
+                _ = try ctx.mention(local);
+            }
+
+            fn readAlias(ctx: *@This(), source: LocalId, name: LocalId, _: CFStmtId) Allocator.Error!void {
+                _ = try ctx.mention(source);
+                try ctx.aliases.append(ctx.arena, .{ .name = name, .source = source });
             }
         };
         for (body.nodes, 0..) |_, index| {
-            var sharing: Sharing = .{ .first = &first_segment, .shared = &shared_set, .segment = body.segment_of[index] };
+            var sharing: Sharing = .{ .mentions = &mentions, .shared = &shared_set, .aliases = &aliases, .arena = arena, .segment = body.segment_of[index] };
             try self.forEachUse(body, @intCast(index), args, &sharing);
+        }
+        // The names one statement gives another local, whose every use reads a
+        // field in the same segment: such a read is of the other local.
+        var source_of = collections.DenseMap(LocalId, LocalId).init(arena);
+        for (aliases.items) |alias| {
+            const uses = mentions.get(alias.name).?;
+            if (uses.writes == 1 and !uses.read_whole and !shared_set.contains(alias.name)) try source_of.put(alias.name, alias.source);
         }
         const shared = try arena.alloc(LocalId, shared_set.count());
         var keys = shared_set.constKeyIterator();
@@ -592,6 +619,7 @@ const Cycle = struct {
             mentioned: *BitSet,
             read_whole: *BitSet,
             field_reads: *std.ArrayList(FieldRead),
+            source_of: *const collections.DenseMap(LocalId, LocalId),
             arena: Allocator,
             run: usize,
             segment: usize,
@@ -603,6 +631,14 @@ const Cycle = struct {
             }
 
             fn readField(ctx: *@This(), local: LocalId, stmt: CFStmtId) Allocator.Error!void {
+                try ctx.readThrough(ctx.source_of.get(local) orelse local, stmt);
+            }
+
+            fn readAlias(ctx: *@This(), source: LocalId, name: LocalId, stmt: CFStmtId) Allocator.Error!void {
+                if (ctx.source_of.contains(name)) try ctx.readThrough(source, stmt) else try ctx.read(source);
+            }
+
+            fn readThrough(ctx: *@This(), local: LocalId, stmt: CFStmtId) Allocator.Error!void {
                 const at = ctx.index.get(local) orelse return;
                 try ctx.field_reads.append(ctx.arena, .{ .shared = at, .segment = @intCast(ctx.segment / ctx.index.count()), .stmt = stmt });
                 ctx.need(at);
@@ -634,6 +670,7 @@ const Cycle = struct {
                 .mentioned = &body.mentioned,
                 .read_whole = read_whole,
                 .field_reads = field_reads,
+                .source_of = &source_of,
                 .arena = arena,
                 .run = run_index * shared.len,
                 .segment = body.segment_of[first] * shared.len,
@@ -718,8 +755,10 @@ const Cycle = struct {
             for (body.region_locals) |local| try uses.write(local);
         } else {
             const stmt = store.getCFStmt(node.stmt);
-            if (self.readsClosedField(stmt)) {
+            if (self.readsClosedStruct(stmt, .field)) {
                 try uses.readField(stmt.assign_ref.op.source, node.stmt);
+            } else if (self.readsClosedStruct(stmt, .local)) {
+                try uses.readAlias(stmt.assign_ref.op.source, stmt.assign_ref.target, node.stmt);
             } else {
                 try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
             }
@@ -756,11 +795,12 @@ const Cycle = struct {
         };
     }
 
-    /// Whether `stmt` only copies a field out of a closed struct.
-    fn readsClosedField(self: *const Cycle, stmt: CFStmt) bool {
+    /// Whether `stmt` only copies a field of a closed struct, or, for `.local`,
+    /// the struct.
+    fn readsClosedStruct(self: *const Cycle, stmt: CFStmt, kind: LIR.RefOp.Kind) bool {
         if (stmt != .assign_ref) return false;
         const read = stmt.assign_ref;
-        return read.op.kind == .field and read.extra == .none and
+        return read.op.kind == kind and read.extra == .none and
             self.store.localDyn(read.op.source) == null and self.store.localDyn(read.target) == null and
             self.layouts.getLayout(self.store.localLayout(read.op.source)).tag == .struct_;
     }
@@ -805,11 +845,13 @@ const Cycle = struct {
         for (reads) |read| {
             if (!body.liveIn(read.segment, index)) continue;
             const stmt = store.getCFStmtImmediate(read.stmt).assign_ref;
+            if (stmt.op.kind == .local) continue;
             const field_layout = store.localLayout(stmt.target);
             if (savedField(fields.items, stmt.op.index, field_layout) != null) continue;
             try fields.append(self.arena, .{ .index = stmt.op.index, .layout = field_layout, .slot = undefined }); // set once the record has the field
             bytes += self.layouts.layoutSize(self.layouts.getLayout(field_layout));
         }
+        if (fields.items.len == 0) return null;
         const whole = self.layouts.layoutSize(self.layouts.getLayout(store.localLayout(body.shared[index])));
         return if (2 * bytes <= whole) fields.items else null;
     }
@@ -847,7 +889,7 @@ const Cycle = struct {
                 for (field_reads[first_read..next_read]) |read| {
                     if (!body.liveIn(read.segment, index)) continue;
                     const stmt = store.getCFStmtImmediate(read.stmt).assign_ref;
-                    try body.field_reads.put(self.arena, read.stmt, savedField(fields, stmt.op.index, store.localLayout(stmt.target)).?.slot);
+                    try body.field_reads.put(self.arena, read.stmt, if (stmt.op.kind == .local) .none else savedField(fields, stmt.op.index, store.localLayout(stmt.target)).?.slot);
                 }
                 saved_fields.* = fields;
                 continue;
@@ -1571,7 +1613,8 @@ const SegmentBuilder = struct {
                 const slot = body.field_reads.get(source) orelse return stmt;
                 var chain: Chain = .{ .cycle = self.cycle, .origin = store.stmtOrigin(source) };
                 try self.loadSlot(&chain, s.target, switch (slot) {
-                    .none => invariant("heap frames reached a saved field without a slot", .{}),
+                    // The reads of this name load their own slots.
+                    .none => return .{ .init_uninitialized = .{ .target = s.target, .next = s.next } },
                     .zero_sized => null,
                     .slot => |index| index,
                 });
@@ -2286,11 +2329,14 @@ test "a record holds a struct's one field a later segment reads, not the struct"
     const wide = try f.layouts.putStructFields(&struct_fields);
     const param = try f.local(.u64);
     const value = try f.local(wide);
+    const name = try f.local(wide);
     const before_call = try f.local(.u64);
     const after_call = try f.local(.u64);
     const nested = try f.local(.u64);
     const proc = try f.declare(&.{ param, value }, .derived);
-    const read = try f.stmt(.{ .assign_ref = .{ .target = after_call, .op = .field(value, 2), .next = try f.ret(after_call) } });
+    // After the call, the field is read through another name of the struct.
+    const read_field = try f.stmt(.{ .assign_ref = .{ .target = after_call, .op = .field(name, 2), .next = try f.ret(after_call) } });
+    const read = try f.stmt(.{ .assign_ref = .{ .target = name, .op = .local(value), .next = read_field } });
     const call = try f.call(nested, proc, &.{ before_call, value }, .ordinary, read);
     const body = try f.stmt(.{ .assign_ref = .{ .target = before_call, .op = .field(value, 1), .next = call } });
     f.define(proc, try f.unlessZero(param, body));
