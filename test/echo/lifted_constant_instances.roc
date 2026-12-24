@@ -17,8 +17,8 @@ bang = Show.new(|s| Str.concat(s, "!"))
 make_num : {} -> Show(U64)
 make_num = |_| Show.new(|n| n.to_str())
 
-go : s, a -> Str where [s.go : s, a -> Str]
-go = |s, x| s.go(x)
+call_go : s, a -> Str where [s.go : s, a -> Str]
+call_go = |s, x| s.go(x)
 
 Step :: [Run(U64 -> Str), Stop].{
 	make = { f: |g| Run(g) }.f
@@ -68,22 +68,26 @@ bare_tag = Found({ call: |_| "payload" })
 in_tag : [Found(Fn), Lost]
 in_tag = bare_tag
 
+call_last : List(Fn) -> Str
+call_last = |fns| match List.last(fns) {
+	Ok(x) => (x.call)(1)
+	Err(_) => "none"
+}
+
+call_found : [Found(Fn), Lost] -> Str
+call_found = |tag| match tag {
+	Found(x) => (x.call)(1)
+	Lost => "lost"
+}
+
 main! = |_args| {
-	echo!(Str.inspect((num.go(5), Show.go(num, 6), go(num, 7), go(bang, "x"), (make_num({}).run)(8))))
-	echo!(Str.inspect((run_step.step(5), Step.step(Stop, 1))))
+	echo!("${Str.inspect((num.go(5), Show.go(num, 6), call_go(num, 7), call_go(bang, "x"), (make_num({}).run)(8)))}\n")
+	echo!("${Str.inspect((run_step.step(5), Step.step(Stop, 1)))}\n")
 
 	local : Item
 	local = { n: 2, name: "local" }
-	echo!(Str.inspect((top.id(), local.id(), top.both(), local.both(), id_of(top), Item.id(local))))
+	echo!("${Str.inspect((top.id(), local.id(), top.both(), local.both(), id_of(top), Item.id(local)))}\n")
 
-	from_list = match List.last(in_list) {
-		Ok(x) => (x.call)(1)
-		Err(_) => "none"
-	}
-	from_tag = match in_tag {
-		Found(x) => (x.call)(1)
-		Lost => "lost"
-	}
-	echo!(Str.inspect(((lifted.call)(1), from_list, (in_tuple.0.call)(1), from_tag)))
+	echo!("${Str.inspect(((lifted.call)(1), call_last(in_list), (in_tuple.0.call)(1), call_found(in_tag)))}\n")
 	Ok({})
 }
