@@ -171,6 +171,13 @@ const SlotRef = union(enum) {
     slot: u32,
 };
 
+/// A field of a shared local that a later segment reads, and its slot.
+const SavedField = struct {
+    index: u32,
+    layout: layout_mod.Idx,
+    slot: SlotRef,
+};
+
 /// One procedure of the cycle, cut into segments.
 const Body = struct {
     source: ProcId,
@@ -197,6 +204,12 @@ const Body = struct {
     /// The record's slot of each shared local that some later segment needs:
     /// of its value, or of a dynamic local's address.
     slot_of: []const collections.OptionalU32,
+    /// For each shared local whose record holds some of its fields instead of
+    /// its value, those fields; empty for the rest.
+    fields_of: []const []const SavedField,
+    /// The slot each `assign_ref` of such a field reads, in the segments that
+    /// need the local on entry.
+    field_reads: collections.DenseMapUnmanaged(CFStmtId, SlotRef),
     /// The dynamic locals the procedure's `frame_alloc` places.
     region_locals: []const LocalId,
     /// The local holding the start of the region those take on the frame
@@ -398,6 +411,8 @@ const Cycle = struct {
             .assigned = .{},
             .mentioned = .{},
             .slot_of = &.{},
+            .fields_of = &.{},
+            .field_reads = .empty,
             .region_locals = &.{},
             .pins = .empty,
             .record_ptr = undefined, // set below, once the slots are known
@@ -493,13 +508,21 @@ const Cycle = struct {
         body.heads = heads.items;
         body.segment_of = segment_of;
 
-        try self.solveLocals(&body, succ, pred, order, spec.args);
-        try self.layOutRecord(&body);
+        var field_reads = std.ArrayList(FieldRead).empty;
+        var read_whole = BitSet{};
+        try self.solveLocals(&body, succ, pred, order, spec.args, &field_reads, &read_whole);
+        try self.layOutRecord(&body, field_reads.items, read_whole);
         return body;
     }
 
-    /// Find what each segment needs from the segments before it.
-    fn solveLocals(self: *Cycle, body: *Body, succ: Adjacency, pred: Adjacency, order: Order, args: LIR.LocalSpan) Allocator.Error!void {
+    /// A read of one field of a closed shared local.
+    const FieldRead = struct { shared: u32, segment: u32, stmt: CFStmtId };
+
+    /// Find what each segment needs from the segments before it. Lists the
+    /// reads of single fields of shared locals in `field_reads`, and records
+    /// in `read_whole`, laid out as `body.live_in`, which locals each segment
+    /// reads in any other way.
+    fn solveLocals(self: *Cycle, body: *Body, succ: Adjacency, pred: Adjacency, order: Order, args: LIR.LocalSpan, field_reads: *std.ArrayList(FieldRead), read_whole: *BitSet) Allocator.Error!void {
         const arena = self.arena;
         const segment_count = body.heads.len + 1;
 
@@ -522,6 +545,10 @@ const Cycle = struct {
 
             const write = read;
             const update = read;
+
+            fn readField(ctx: *@This(), local: LocalId, _: CFStmtId) Allocator.Error!void {
+                try ctx.read(local);
+            }
         };
         for (body.nodes, 0..) |_, index| {
             var sharing: Sharing = .{ .first = &first_segment, .shared = &shared_set, .segment = body.segment_of[index] };
@@ -538,6 +565,7 @@ const Cycle = struct {
         body.live_in = try BitSet.initEmpty(arena, segment_count * shared.len);
         body.assigned = try BitSet.initEmpty(arena, segment_count * shared.len);
         body.mentioned = try BitSet.initEmpty(arena, segment_count * shared.len);
+        read_whole.* = try BitSet.initEmpty(arena, segment_count * shared.len);
         if (shared.len == 0) return;
 
         // Liveness over straight-line runs of nodes.
@@ -563,11 +591,25 @@ const Cycle = struct {
             killed: *BitSet,
             assigned: *BitSet,
             mentioned: *BitSet,
+            read_whole: *BitSet,
+            field_reads: *std.ArrayList(FieldRead),
+            arena: Allocator,
             run: usize,
             segment: usize,
 
             fn read(ctx: *@This(), local: LocalId) Allocator.Error!void {
                 const at = ctx.index.get(local) orelse return;
+                ctx.read_whole.set(ctx.segment + at);
+                ctx.need(at);
+            }
+
+            fn readField(ctx: *@This(), local: LocalId, stmt: CFStmtId) Allocator.Error!void {
+                const at = ctx.index.get(local) orelse return;
+                try ctx.field_reads.append(ctx.arena, .{ .shared = at, .segment = @intCast(ctx.segment / ctx.index.count()), .stmt = stmt });
+                ctx.need(at);
+            }
+
+            fn need(ctx: *@This(), at: u32) void {
                 ctx.mentioned.set(ctx.segment + at);
                 if (!ctx.killed.isSet(ctx.run + at)) ctx.needed.set(ctx.run + at);
             }
@@ -591,6 +633,9 @@ const Cycle = struct {
                 .killed = &killed,
                 .assigned = &body.assigned,
                 .mentioned = &body.mentioned,
+                .read_whole = read_whole,
+                .field_reads = field_reads,
+                .arena = arena,
                 .run = run_index * shared.len,
                 .segment = body.segment_of[first] * shared.len,
             };
@@ -674,7 +719,11 @@ const Cycle = struct {
             for (body.region_locals) |local| try uses.write(local);
         } else {
             const stmt = store.getCFStmt(node.stmt);
-            try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+            if (self.readsClosedField(stmt)) {
+                try uses.readField(stmt.assign_ref.op.source, node.stmt);
+            } else {
+                try body_clone.tryForEachStmtRead(store, stmt, &visit, Visit.read);
+            }
             // A write through a local reads and changes it.
             if (body_clone.definedTarget(stmt) == null) {
                 if (body_clone.writtenLocal(stmt)) |local| try uses.update(local);
@@ -708,6 +757,15 @@ const Cycle = struct {
         };
     }
 
+    /// Whether `stmt` only copies a field out of a closed struct.
+    fn readsClosedField(self: *const Cycle, stmt: CFStmt) bool {
+        if (stmt != .assign_ref) return false;
+        const read = stmt.assign_ref;
+        return read.op.kind == .field and read.extra == .none and
+            self.store.localDyn(read.op.source) == null and self.store.localDyn(read.target) == null and
+            self.layouts.getLayout(self.store.localLayout(read.op.source)).tag == .struct_;
+    }
+
     /// Whether `stmt` is the `frame_alloc` of a procedure.
     fn placesRegion(self: *const Cycle, stmt_id: CFStmtId) bool {
         const stmt = self.store.getCFStmtImmediate(stmt_id);
@@ -732,18 +790,69 @@ const Cycle = struct {
         }
     };
 
+    /// The fields later segments read of closed shared local `index`, or null
+    /// when the record holds the whole value: when some segment that needs the
+    /// local uses it otherwise, or the fields are most of its bytes, which one
+    /// copy of the whole moves with less code.
+    fn fieldsToSave(self: *Cycle, body: *const Body, index: usize, reads: []const FieldRead, read_whole: BitSet) Allocator.Error!?[]SavedField {
+        const store = self.store;
+        if (reads.len == 0 or body.liveIn(0, index)) return null;
+        for (1..body.heads.len + 1) |segment| {
+            if (!body.liveIn(segment, index)) continue;
+            if (body.assigns(segment, index) or read_whole.isSet(segment * body.shared.len + index)) return null;
+        }
+        var fields = std.ArrayList(SavedField).empty;
+        var bytes: u64 = 0;
+        for (reads) |read| {
+            if (!body.liveIn(read.segment, index)) continue;
+            const stmt = store.getCFStmtImmediate(read.stmt).assign_ref;
+            const field_layout = store.localLayout(stmt.target);
+            if (savedField(fields.items, stmt.op.index, field_layout) != null) continue;
+            try fields.append(self.arena, .{ .index = stmt.op.index, .layout = field_layout, .slot = undefined }); // set once the record has the field
+            bytes += self.layouts.layoutSize(self.layouts.getLayout(field_layout));
+        }
+        const whole = self.layouts.layoutSize(self.layouts.getLayout(store.localLayout(body.shared[index])));
+        return if (2 * bytes <= whole) fields.items else null;
+    }
+
+    fn savedField(fields: []const SavedField, index: u32, value: layout_mod.Idx) ?*const SavedField {
+        for (fields) |*field| if (field.index == index and field.layout == value) return field;
+        return null;
+    }
+
     /// Give every local a later segment needs, and everything else that
     /// outlives a segment, a slot of the record.
-    fn layOutRecord(self: *Cycle, body: *Body) Allocator.Error!void {
+    fn layOutRecord(self: *Cycle, body: *Body, field_reads: []FieldRead, read_whole: BitSet) Allocator.Error!void {
         const store = self.store;
         const slot_of = try self.arena.alloc(collections.OptionalU32, body.shared.len);
+        const fields_of = try self.arena.alloc([]const SavedField, body.shared.len);
+        body.fields_of = fields_of;
+        std.mem.sort(FieldRead, field_reads, {}, struct {
+            fn lessThan(_: void, a: FieldRead, b: FieldRead) bool {
+                return if (a.shared != b.shared) a.shared < b.shared else @backingInt(a.stmt) < @backingInt(b.stmt);
+            }
+        }.lessThan);
+        var next_read: usize = 0;
         var record: RecordLayout = .{ .cycle = self };
-        for (body.shared, slot_of, 0..) |local, *slot, index| {
+        for (body.shared, slot_of, fields_of, 0..) |local, *slot, *saved_fields, index| {
             slot.* = .none;
+            saved_fields.* = &.{};
+            const first_read = next_read;
+            while (next_read < field_reads.len and field_reads[next_read].shared == index) next_read += 1;
             const needed = for (1..body.heads.len + 1) |segment| {
                 if (body.liveIn(segment, index)) break true;
             } else false;
             if (!needed) continue;
+            if (try self.fieldsToSave(body, index, field_reads[first_read..next_read], read_whole)) |fields| {
+                for (fields) |*field| field.slot = try record.addValue(field.layout);
+                for (field_reads[first_read..next_read]) |read| {
+                    if (!body.liveIn(read.segment, index)) continue;
+                    const stmt = store.getCFStmtImmediate(read.stmt).assign_ref;
+                    try body.field_reads.put(self.arena, read.stmt, savedField(fields, stmt.op.index, store.localLayout(stmt.target)).?.slot);
+                }
+                saved_fields.* = fields;
+                continue;
+            }
             const value = store.getLocal(local);
             const saved = if (value.dyn != null) .opaque_ptr else value.layout_idx;
             if (saved == .zst) continue;
@@ -1140,6 +1249,8 @@ const SegmentBuilder = struct {
             try chain.lowLevel(self.record, .frame_top, &.{self.cycle.frames}, 0);
             for (body.shared, 0..) |local, index| {
                 if (!body.liveIn(self.segment, index) or !body.mentions(self.segment, index)) continue;
+                // Each read of a saved field loads its slot where it is.
+                if (body.fields_of[index].len != 0) continue;
                 if (store.localDyn(local) != null) {
                     const address = try store.addLocal(.{ .layout_idx = .opaque_ptr });
                     try self.loadSlot(&chain, address, body.slot_of[index].get());
@@ -1456,7 +1567,18 @@ const SegmentBuilder = struct {
                 s.next = try self.edge(s.next);
                 return if (self.mode == .native) stmt else self.machineDyn(source, stmt);
             },
-            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |*s| {
+            .assign_ref => |*s| {
+                s.next = try self.edge(s.next);
+                const slot = body.field_reads.get(source) orelse return stmt;
+                var chain: Chain = .{ .cycle = self.cycle, .origin = store.stmtOrigin(source) };
+                try self.loadSlot(&chain, s.target, switch (slot) {
+                    .none => invariant("heap frames reached a saved field without a slot", .{}),
+                    .zero_sized => null,
+                    .slot => |index| index,
+                });
+                return self.takeStmt(try chain.finish(s.next));
+            },
+            inline .init_uninitialized, .assign_literal, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |*s| {
                 s.next = try self.edge(s.next);
                 return stmt;
             },
@@ -1564,8 +1686,18 @@ const SegmentBuilder = struct {
         const cycle = self.cycle;
         if (!self.hasRecord()) try chain.lowLevel(self.record, .frame_push, &.{cycle.frames}, 0);
         for (saved) |shared| {
-            const slot = self.body.slot_of[shared].get() orelse continue;
             const local = self.body.shared[shared];
+            for (self.body.fields_of[shared]) |field| {
+                const slot = switch (field.slot) {
+                    .none => invariant("heap frames reached a saved field without a slot", .{}),
+                    .zero_sized => continue,
+                    .slot => |index| index,
+                };
+                const value = try cycle.store.addLocal(.{ .layout_idx = field.layout });
+                try chain.append(.{ .assign_ref = .{ .target = value, .op = .field(local, field.index), .next = undefined } }); // `finish` links the chain
+                try chain.lowLevel(cycle.unit, .ptr_store, &.{ try self.slotAddress(chain, self.record, slot), value }, 0);
+            }
+            const slot = self.body.slot_of[shared].get() orelse continue;
             const value = if (cycle.store.localDyn(local) == null) local else try self.addressOf(chain, local);
             const address = try self.slotAddress(chain, self.record, slot);
             try chain.lowLevel(cycle.unit, .ptr_store, &.{ address, value }, 0);
@@ -2142,6 +2274,47 @@ test "a join parameter only some jumps give a value crosses a cut" {
     try f.expectConstantStack(arena, before);
     try expectAssignedBeforeRead(&f, arena, proc);
     for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
+}
+
+test "a record holds a struct's one field a later segment reads, not the struct" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var struct_fields: [4]layout_mod.StructField = undefined;
+    for (&struct_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .u64 };
+    const wide = try f.layouts.putStructFields(&struct_fields);
+    const param = try f.local(.u64);
+    const value = try f.local(wide);
+    const before_call = try f.local(.u64);
+    const after_call = try f.local(.u64);
+    const nested = try f.local(.u64);
+    const proc = try f.declare(&.{ param, value }, .derived);
+    const read = try f.stmt(.{ .assign_ref = .{ .target = after_call, .op = .field(value, 2), .next = try f.ret(after_call) } });
+    const call = try f.call(nested, proc, &.{ before_call, value }, .ordinary, read);
+    const body = try f.stmt(.{ .assign_ref = .{ .target = before_call, .op = .field(value, 1), .next = call } });
+    f.define(proc, try f.unlessZero(param, body));
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
+
+    try f.expectConstantStack(arena, before);
+    var saved: usize = 0;
+    for (before..f.store.procSpecCount()) |index| {
+        try expectAssignedBeforeRead(&f, arena, procAt(index));
+        var walk = try body_clone.ReachableStmts.initWithAllocator(&f.store, f.store.getProcSpecImmediate(procAt(index)).body.get().?, arena);
+        while (try walk.next()) |stmt_id| {
+            const stmt = f.store.getCFStmt(stmt_id);
+            if (stmt != .assign_low_level or stmt.assign_low_level.op != .ptr_store) continue;
+            const stored = f.store.localLayout(GuardedList.at(f.store.getLocalSpan(stmt.assign_low_level.args), 1));
+            try testing.expect(stored != wide);
+            saved += @intFromBool(stored == .u64);
+        }
+    }
+    // The field is saved where a walk starts and at each level below, and the
+    // walk's result goes to whoever started it.
+    try testing.expectEqual(@as(usize, 3), saved);
 }
 
 /// Check which nodes of the graph with `edges` start a segment when the nodes

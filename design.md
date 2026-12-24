@@ -32838,6 +32838,8 @@ activation's record, and replaces its own frame with the callee's
 (Frame-Replacing Calls). A segment that finishes the member pops the record and
 replaces its frame with the segment that the record below names, passing the
 result on. The segments share one tail group, so native stack use is constant.
+A struct whose later segments only read fields of it has those fields in the
+record instead, unless they are most of its bytes.
 The procedure the rest of the program calls keeps its id and signature and runs
 the first segment natively. It enters a frame stack only at its first cut, so
 following a value with nothing nested in it costs what it did.

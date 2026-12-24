@@ -726,16 +726,16 @@ pub fn EqEval(comptime Ctx: type) type {
             comparing: enum { nothing, key, value } = .nothing,
         };
 
-        /// What to compare next, or the answer.
-        const Next = union(enum) { pair: Pair, finished: bool };
+        /// What to do next, or the answer.
+        const Next = union(enum) { step: Step, finished: bool };
 
         pub fn eq(ctx: Ctx, pending: *Ctx.Pending, lhs: Operand, rhs: Operand) Error!bool {
-            var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
+            var step = try ctx.eqStep(lhs, rhs);
             while (true) {
-                const equal = switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
+                const equal = switch (step) {
                     .done => |equal| equal,
                     .retarget => |target| {
-                        pair = target;
+                        step = try ctx.eqStep(target.lhs, target.rhs);
                         continue;
                     },
                     .always_equal => true,
@@ -750,7 +750,7 @@ pub fn EqEval(comptime Ctx: type) type {
                     .tag_union => |tag_union| switch (try ctx.variants(tag_union)) {
                         .different => false,
                         .extension => |extension| {
-                            pair = extension;
+                            step = try ctx.eqStep(extension.lhs, extension.rhs);
                             continue;
                         },
                         .same => |discriminant| blk: {
@@ -772,42 +772,76 @@ pub fn EqEval(comptime Ctx: type) type {
                         break :blk counts[0] == counts[1];
                     },
                 };
-                pair = switch (if (equal) try afterEqual(ctx, pending) else afterUnequal(ctx, pending)) {
-                    .pair => |next| next,
+                step = switch (if (equal) try afterEqual(ctx, pending) else try afterUnequal(ctx, pending)) {
+                    .step => |next| next,
                     .finished => |answer| return answer,
                 };
             }
         }
 
-        /// What follows an equal comparison: the next operands of the
-        /// innermost unfinished value, which leaves `pending` with its last
-        /// part.
+        /// What follows an equal comparison: the innermost unfinished value's
+        /// next part that has parts of its own, or whatever an unequal part
+        /// before it leads to. The value leaves `pending` with its last part.
         fn afterEqual(ctx: Ctx, pending: *Ctx.Pending) Error!Next {
             while (pending.last()) |frame| switch (frame.*) {
                 .components => |*state| {
                     const aggregate = state.aggregate;
-                    const index = state.index;
-                    state.index += 1;
-                    if (state.index == state.count) pending.drop();
-                    if (try ctx.componentOperands(aggregate, index)) |pair| return .{ .pair = pair };
+                    const count = state.count;
+                    var index = state.index;
+                    while (index != count) {
+                        const component = try ctx.componentOperands(aggregate, index);
+                        index += 1;
+                        const pair = component orelse continue;
+                        const step = try ctx.eqStep(pair.lhs, pair.rhs);
+                        if (comparedWhole(step)) |equal| {
+                            if (equal) continue;
+                            return afterUnequal(ctx, pending);
+                        }
+                        if (index == count) pending.drop() else state.index = index;
+                        return .{ .step = step };
+                    }
+                    pending.drop();
                 },
                 .payloads => |*state| {
-                    const now = state.*;
-                    state.index += 1;
-                    if (state.index == state.count) pending.drop();
-                    return .{ .pair = try ctx.payloadOperands(now.tag_union, now.discriminant, now.index) };
+                    const tag_union = state.tag_union;
+                    const discriminant = state.discriminant;
+                    const count = state.count;
+                    var index = state.index;
+                    while (index != count) {
+                        const pair = try ctx.payloadOperands(tag_union, discriminant, index);
+                        index += 1;
+                        const step = try ctx.eqStep(pair.lhs, pair.rhs);
+                        if (comparedWhole(step)) |equal| {
+                            if (equal) continue;
+                            return afterUnequal(ctx, pending);
+                        }
+                        if (index == count) pending.drop() else state.index = index;
+                        return .{ .step = step };
+                    }
+                    pending.drop();
                 },
                 .items => |*state| {
                     const list = state.list;
-                    const index = state.index;
-                    state.index += 1;
-                    if (state.index == state.len) pending.drop();
-                    return .{ .pair = try ctx.itemOperands(list, index) };
+                    const len = state.len;
+                    var index = state.index;
+                    while (index != len) {
+                        const pair = try ctx.itemOperands(list, index);
+                        index += 1;
+                        const step = try ctx.eqStep(pair.lhs, pair.rhs);
+                        if (comparedWhole(step)) |equal| {
+                            if (equal) continue;
+                            return afterUnequal(ctx, pending);
+                        }
+                        if (index == len) pending.drop() else state.index = index;
+                        return .{ .step = step };
+                    }
+                    pending.drop();
                 },
                 .entries => |*state| {
                     if (state.comparing == .key) {
                         state.comparing = .value;
-                        return .{ .pair = ctx.valueOperands(state.entries, state.index, state.candidate) };
+                        const pair = ctx.valueOperands(state.entries, state.index, state.candidate);
+                        return .{ .step = try ctx.eqStep(pair.lhs, pair.rhs) };
                     }
                     if (state.comparing == .value) state.index += 1;
                     if (state.index == state.len) {
@@ -815,7 +849,7 @@ pub fn EqEval(comptime Ctx: type) type {
                         continue;
                     }
                     state.lookup = ctx.startLookup(state.entries, state.index);
-                    if (nextKey(ctx, state)) |pair| return .{ .pair = pair };
+                    if (try nextKey(ctx, state)) |step| return .{ .step = step };
                     pending.drop();
                     return afterUnequal(ctx, pending);
                 },
@@ -826,12 +860,12 @@ pub fn EqEval(comptime Ctx: type) type {
         /// What follows an unequal comparison: an unequal key has other
         /// candidates, and every other unequal part makes the value holding it
         /// unequal.
-        fn afterUnequal(ctx: Ctx, pending: *Ctx.Pending) Next {
+        fn afterUnequal(ctx: Ctx, pending: *Ctx.Pending) Error!Next {
             while (pending.last()) |frame| switch (frame.*) {
                 .components, .payloads, .items => pending.drop(),
                 .entries => |*state| {
                     if (state.comparing == .key) {
-                        if (nextKey(ctx, state)) |pair| return .{ .pair = pair };
+                        if (try nextKey(ctx, state)) |step| return .{ .step = step };
                     }
                     pending.drop();
                 },
@@ -839,12 +873,22 @@ pub fn EqEval(comptime Ctx: type) type {
             return .{ .finished = false };
         }
 
-        /// The key of the next right entry that may be left entry
-        /// `state.index`'s, to compare with it.
-        fn nextKey(ctx: Ctx, state: *EntriesFrame) ?Pair {
+        /// The answer of a step that leaves nothing more to compare.
+        inline fn comparedWhole(step: Step) ?bool {
+            return switch (step) {
+                .done => |equal| equal,
+                .always_equal => true,
+                .retarget, .components, .tag_union, .list, .entries => null,
+            };
+        }
+
+        /// How to compare left entry `state.index`'s key with the key of the
+        /// next right entry that may be its equal.
+        fn nextKey(ctx: Ctx, state: *EntriesFrame) Error!?Step {
             state.candidate = ctx.nextCandidate(state.entries, &state.lookup) orelse return null;
             state.comparing = .key;
-            return ctx.keyOperands(state.entries, state.index, state.candidate);
+            const pair = ctx.keyOperands(state.entries, state.index, state.candidate);
+            return try ctx.eqStep(pair.lhs, pair.rhs);
         }
     };
 }
@@ -914,13 +958,13 @@ pub fn HashEval(comptime Ctx: type) type {
         };
 
         pub fn hash(ctx: Ctx, pending: *Ctx.Pending, root: Operand, initial: Hasher) Error!Hasher {
-            var value = root;
             var hasher = initial;
+            var step = try ctx.hashStep(root, hasher);
             while (true) {
-                switch (try ctx.hashStep(value, hasher)) {
+                switch (step) {
                     .done => |result| hasher = result,
                     .retarget => |operand| {
-                        value = operand;
+                        step = try ctx.hashStep(operand, hasher);
                         continue;
                     },
                     .nothing => {},
@@ -933,7 +977,7 @@ pub fn HashEval(comptime Ctx: type) type {
                     // The variant's index in its row, then its payloads.
                     .tag_union => |tag_union| switch (try ctx.variant(tag_union)) {
                         .extension => |operand| {
-                            value = operand;
+                            step = try ctx.hashStep(operand, hasher);
                             continue;
                         },
                         .variant => |variant| {
@@ -950,34 +994,58 @@ pub fn HashEval(comptime Ctx: type) type {
                     },
                     .entries => |entries| pending.push(.{ .entries = .{ .entries = entries, .index = 0, .len = ctx.entryCount(entries), .given = hasher, .combined = 0 } }),
                 }
-                value = (try nextValue(ctx, pending, &hasher)) orelse return hasher;
+                step = (try nextStep(ctx, pending, &hasher)) orelse return hasher;
             }
         }
 
-        /// The next part of the innermost unfinished value, which leaves
-        /// `pending` with its last part. `hasher` holds what the last part
-        /// hashed to, and is left holding what the next one is fed.
-        fn nextValue(ctx: Ctx, pending: *Ctx.Pending, hasher: *Hasher) Error!?Operand {
+        /// How to hash the innermost unfinished value's next part that has
+        /// parts of its own. The value leaves `pending` with its last part.
+        /// `hasher` holds what the last part hashed to, and is left holding
+        /// what the next one is fed.
+        fn nextStep(ctx: Ctx, pending: *Ctx.Pending, hasher: *Hasher) Error!?Step {
             while (pending.last()) |frame| switch (frame.*) {
                 .components => |*state| {
                     const aggregate = state.aggregate;
-                    const index = state.index;
-                    state.index += 1;
-                    if (state.index == state.count) pending.drop();
-                    if (try ctx.componentOperand(aggregate, index)) |value| return value;
+                    const count = state.count;
+                    var index = state.index;
+                    while (index != count) {
+                        const component = try ctx.componentOperand(aggregate, index);
+                        index += 1;
+                        const step = try ctx.hashStep(component orelse continue, hasher.*);
+                        if (hashedWhole(step, hasher)) continue;
+                        if (index == count) pending.drop() else state.index = index;
+                        return step;
+                    }
+                    pending.drop();
                 },
                 .payloads => |*state| {
-                    const now = state.*;
-                    state.index += 1;
-                    if (state.index == state.count) pending.drop();
-                    return try ctx.payloadOperand(now.tag_union, now.discriminant, now.index);
+                    const tag_union = state.tag_union;
+                    const discriminant = state.discriminant;
+                    const count = state.count;
+                    var index = state.index;
+                    while (index != count) {
+                        const payload = try ctx.payloadOperand(tag_union, discriminant, index);
+                        index += 1;
+                        const step = try ctx.hashStep(payload, hasher.*);
+                        if (hashedWhole(step, hasher)) continue;
+                        if (index == count) pending.drop() else state.index = index;
+                        return step;
+                    }
+                    pending.drop();
                 },
                 .items => |*state| {
                     const list = state.list;
-                    const index = state.index;
-                    state.index += 1;
-                    if (state.index == state.len) pending.drop();
-                    return try ctx.itemOperand(list, index);
+                    const len = state.len;
+                    var index = state.index;
+                    while (index != len) {
+                        const item = try ctx.itemOperand(list, index);
+                        index += 1;
+                        const step = try ctx.hashStep(item, hasher.*);
+                        if (hashedWhole(step, hasher)) continue;
+                        if (index == len) pending.drop() else state.index = index;
+                        return step;
+                    }
+                    pending.drop();
                 },
                 .entries => |*state| {
                     if (state.index != 0) state.combined ^= ctx.finish(hasher.*);
@@ -989,10 +1057,21 @@ pub fn HashEval(comptime Ctx: type) type {
                     hasher.* = state.given;
                     const index = state.index;
                     state.index += 1;
-                    return ctx.entryOperand(state.entries, index);
+                    return try ctx.hashStep(ctx.entryOperand(state.entries, index), hasher.*);
                 },
             };
             return null;
+        }
+
+        /// Whether `step` leaves nothing more to hash. `hasher` takes what it
+        /// hashed to.
+        inline fn hashedWhole(step: Step, hasher: *Hasher) bool {
+            switch (step) {
+                .done => |result| hasher.* = result,
+                .nothing => {},
+                .retarget, .components, .tag_union, .list, .entries => return false,
+            }
+            return true;
         }
     };
 }
