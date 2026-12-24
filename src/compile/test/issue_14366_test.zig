@@ -1,9 +1,10 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/14366.
 //!
 //! A local function may be called while its type is still being inferred,
-//! because it calls its enclosing function or a method declared further down. The call supplies everything the local function's
-//! `where` requirements and literals need, so the program lowers and gives the
-//! right answer under both specialization strategies.
+//! because it calls its enclosing function or a method declared further down.
+//! The call supplies everything the local function's `where` requirements and
+//! literals need, so the program lowers and gives the right answer under both
+//! specialization strategies.
 const std = @import("std");
 const base = @import("base");
 const eval = @import("eval");
