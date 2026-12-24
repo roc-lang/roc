@@ -1221,6 +1221,17 @@ pub const UndeterminedType = struct {
     /// can default to has `method_name`, so an annotation naming a built-in
     /// type cannot help. Always false for other subjects.
     builtin_candidates_lack_method: bool = false,
+    /// For a shared-literal subject: the two literals are arguments of two
+    /// calls to one mutable variable, which is why they share a type.
+    through_var: ?ThroughVar = null,
+
+    /// A mutable variable two literals of different kinds were passed to.
+    pub const ThroughVar = struct {
+        /// The variable's name.
+        ident: Ident.Idx,
+        /// The other literal, passed in another call to the variable.
+        other_literal_region: base.Region,
+    };
 
     pub const Subject = enum {
         number_literal,
