@@ -15834,7 +15834,7 @@ const EvidencePass = struct {
         try self.retireUnreachedForwardedCodecCalls();
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecContracts();
 
-        self.recordForwardedRequirements();
+        try self.recordForwardedRequirements();
 
         std.mem.sort(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, {}, siteEvidenceLessThan);
         std.mem.sort(static_dispatch.DestructuredUse, self.destructured_uses.items, {}, destructuredUseLessThan);
@@ -15884,61 +15884,65 @@ const EvidencePass = struct {
     /// dictionaries taken from the same scope, so any of them gives the same
     /// instance. An edge in the scheme's own scope is recorded where there
     /// is one, since a caller enters no other scope to reach it.
-    fn recordForwardedRequirements(self: *EvidencePass) void {
-        for ([_]ForwardingEdges{ .own_scope, .nested_scopes }) |edges| {
-            for (self.site_evidence.items) |site| {
-                self.recordForwardedFrom(edges, .{ .start = site.start, .len = site.len }, .{ .use = @fromBackingInt(site.key) }, self.site_seen.get(site.key).?);
+    fn recordForwardedRequirements(self: *EvidencePass) Allocator.Error!void {
+        var nested: std.ArrayListUnmanaged(NestedForward) = .empty;
+        defer nested.deinit(self.allocator);
+        for (self.site_evidence.items) |site| {
+            try self.recordForwardedFrom(&nested, .{ .start = site.start, .len = site.len }, .{ .use = @fromBackingInt(site.key) }, self.site_seen.get(site.key).?);
+        }
+        // A node bound to an alias records the evidence of the alias's
+        // scope, whose parameters its chain hands on to the target's.
+        for (self.evidence_nodes.items, self.evidence_node_positions.items, 0..) |node, position, raw| switch (node.nested) {
+            .resolved, .through_alias => |span| try self.recordForwardedFrom(&nested, span, .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }, position),
+            .from_callable => {},
+        };
+        // A relation naming no variable of a local is one requirement of the
+        // local's scheme and of each enclosing scheme that states it.
+        const pool = self.templates.evidence_params_pool.items();
+        const scopes = self.templates.dispatch_scopes.items();
+        for (nested.items) |forward| {
+            var enclosing: ?DispatchScopeId = forward.forwarded.scope.get();
+            while (enclosing) |inner| {
+                enclosing = scopes[@backingInt(inner)].parent.get();
+                const params = if (enclosing) |outer| scopes[@backingInt(outer)].evidence_params else forward.template_params;
+                for (pool[params.start..][0..params.len]) |*param| {
+                    if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
+                    if (param.statesRequirementOf(&pool[forward.owner])) param.forwarded = forward.forwarded;
+                }
             }
-            // A node bound to an alias records the evidence of the alias's
-            // scope, whose parameters its chain hands on to the target's.
-            for (self.evidence_nodes.items, self.evidence_node_positions.items, 0..) |node, position, raw| switch (node.nested) {
-                .resolved, .through_alias => |span| self.recordForwardedFrom(edges, span, .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }, position),
-                .from_callable => {},
-            };
         }
     }
 
-    /// Which edges handing a scheme's requirements on `recordForwardedFrom`
-    /// records: those in the scheme's own scope, or those in the generalized
-    /// locals it encloses.
-    const ForwardingEdges = enum { own_scope, nested_scopes };
+    /// An edge in a generalized local that hands captured codec requirement
+    /// `owner` on, in the published params of the template `template_params`
+    /// are of. A scheme around the local records it only when no edge in its
+    /// own scope hands the requirement on.
+    const NestedForward = struct {
+        owner: u32,
+        forwarded: static_dispatch.ForwardedRequirement,
+        template_params: artifact_serialize.Span,
+    };
 
+    /// Record the captured codec requirements `edge`, whose evidence is
+    /// `span`, hands on from the scope it stands in, and append those a
+    /// scheme around that scope can state to `nested`.
     fn recordForwardedFrom(
         self: *EvidencePass,
-        edges: ForwardingEdges,
+        nested: *std.ArrayListUnmanaged(NestedForward),
         span: artifact_serialize.Span,
         edge: static_dispatch.RequirementEdge,
         position: EdgePosition,
-    ) void {
+    ) Allocator.Error!void {
         const pool = self.templates.evidence_params_pool.items();
         for (self.evidence_refs.items[span.start..][0..span.len], 0..) |entry, index| switch (entry.resolution) {
             .constraint => |constraint| {
                 const owner = constraint.scheme_param orelse continue;
                 if (pool[owner].source != .scheme_requirement) continue;
                 const forwarded: static_dispatch.ForwardedRequirement = .{ .edge = edge, .callee_param = @intCast(index), .scope = position.scope };
-                switch (edges) {
-                    // Depth zero is the innermost scope around the edge, the
-                    // scope whose parameter `scheme_param` names.
-                    .own_scope => if (constraint.index.depth == 0 and pool[owner].forwarded.edge == .none) {
-                        pool[owner].forwarded = forwarded;
-                    },
-                    // A relation naming no variable of a local is one
-                    // requirement of the local's scheme and of each enclosing
-                    // scheme that states it.
-                    .nested_scopes => {
-                        const scope_id = position.scope.get() orelse continue;
-                        const scopes = self.templates.dispatch_scopes.items();
-                        var enclosing: ?DispatchScopeId = scope_id;
-                        while (enclosing) |inner| {
-                            enclosing = scopes[@backingInt(inner)].parent.get();
-                            const params = if (enclosing) |outer| scopes[@backingInt(outer)].evidence_params else position.template_params;
-                            for (pool[params.start..][0..params.len]) |*param| {
-                                if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
-                                if (param.statesRequirementOf(&pool[owner])) param.forwarded = forwarded;
-                            }
-                        }
-                    },
-                }
+                // Depth zero is the innermost scope around the edge, the
+                // scope whose parameter `scheme_param` names.
+                if (constraint.index.depth == 0 and pool[owner].forwarded.edge == .none) pool[owner].forwarded = forwarded;
+                if (position.scope != .none) try nested.append(self.allocator, .{ .owner = owner, .forwarded = forwarded, .template_params = position.template_params });
             },
             .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
