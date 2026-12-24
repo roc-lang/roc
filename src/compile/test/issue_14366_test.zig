@@ -1,8 +1,7 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/14366.
 //!
-//! A local function that captures nothing may be called while its type is
-//! still being inferred, because it calls its enclosing function or a method
-//! declared further down. The call supplies everything the local function's
+//! A local function may be called while its type is still being inferred,
+//! because it calls its enclosing function or a method declared further down. The call supplies everything the local function's
 //! `where` requirements and literals need, so the program lowers and gives the
 //! right answer under both specialization strategies.
 const std = @import("std");
@@ -166,4 +165,53 @@ test "issue 14366: a local helper calls a method declared further down, speciali
 
 test "issue 14366: a local helper calls a method declared further down, boxy" {
     try expectAppRuns(later_method, .boxy);
+}
+
+const helper_as_value =
+    \\outer = |v, n| {
+    \\    inner = |x, m| outer(x, m)
+    \\    helpers = [inner]
+    \\    if n == 0.U64 {
+    \\        v == v
+    \\    } else {
+    \\        match helpers {
+    \\            [f, ..] => f(v, n - 1)
+    \\            [] => False
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    if outer("s", 2) { Ok({}) } else { Err(Exit(1)) }
+    \\}
+;
+
+test "issue 14366: a local helper that calls its enclosing function is stored in a list, specialized" {
+    try expectAppRuns(helper_as_value, .lss);
+}
+
+test "issue 14366: a local helper that calls its enclosing function is stored in a list, boxy" {
+    try expectAppRuns(helper_as_value, .boxy);
+}
+
+// `inner` captures `k`, so it stays a local procedure, and `v == v` is a
+// requirement about the whole record that `v`'s open row ends.
+const capturing_open_record =
+    \\outer = |v, n| {
+    \\    k = n
+    \\    inner = |x| outer(x, k - 1)
+    \\    if n == 0.U64 { v == v and v.x == 1.U8 } else { inner(v) }
+    \\}
+    \\
+    \\main! = |_args| {
+    \\    if outer({ x: 1, y: "s" }, 2) { Ok({}) } else { Err(Exit(1)) }
+    \\}
+;
+
+test "issue 14366: a capturing helper passes its enclosing function an open record, specialized" {
+    try expectAppRuns(capturing_open_record, .lss);
+}
+
+test "issue 14366: a capturing helper passes its enclosing function an open record, boxy" {
+    try expectAppRuns(capturing_open_record, .boxy);
 }
