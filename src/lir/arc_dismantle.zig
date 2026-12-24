@@ -1929,6 +1929,10 @@ const ReadKind = struct {
     /// every path from the view's definition, so a use it never reaches runs
     /// after no take and observes nothing taken.
     union_whole_use: bool = false,
+    /// The fields the statement reads through mentions of borrows of the
+    /// candidate's stored units: field-read forests and lent results. At a
+    /// whole-move site these are the fields its other operands read.
+    borrowed: u64 = 0,
 };
 
 /// A point past which some of a container's refcounted fields are observed
@@ -5142,11 +5146,15 @@ pub fn compute(
                         const outcomes = solution.outcomeSpanForCall(store, @fromBackingInt(@intCast(owner)), call_stmt.assign_call.proc);
                         const refinement = (try arc_solve.findOutcomeRefinement(gpa, store, layouts, call_stmt.assign_call.target, call_stmt.assign_call.next, outcomes, .absent)) orelse continue;
                         const position_bit = arc_sig.paramBit(position).?;
-                        var any_restitution = false;
+                        var restitutable: arc_sig.ParamMask = 0;
                         for (solution.sigTable().outcomesOf(.{ .outcomes = outcomes })) |outcome| {
-                            any_restitution = any_restitution or (outcome.restituted_params & position_bit) != 0;
+                            restitutable |= outcome.restituted_params;
                         }
-                        if (!any_restitution) continue;
+                        if ((restitutable & position_bit) == 0) continue;
+                        // The caller admits the outcome convention only when
+                        // every position a row names is owned: each one must
+                        // carry a unit the callee can hand back.
+                        if ((restitutable & callee_sig.borrowed_params) != 0) continue;
                         try field_restitutions.append(gpa, .{
                             .call_arg = .{ .stmt = call_stmt_id, .position = position },
                             .projection = read.stmt,
@@ -5191,7 +5199,7 @@ pub fn compute(
                             for (analysis.mentions.group(borrower)) |mention| {
                                 const slot = try read_kinds.getOrPut(@fromBackingInt(mention));
                                 const only_union = lent_by_union and (!slot.found_existing or slot.value_ptr.union_whole_use);
-                                slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = only_union };
+                                slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = only_union, .borrowed = ~@as(u64, 0) };
                             }
                         }
                     };
@@ -5255,6 +5263,7 @@ pub fn compute(
                                         slot.value_ptr.site = false;
                                         slot.value_ptr.bit |= bit;
                                     }
+                                    slot.value_ptr.borrowed |= bit;
                                 }
                             }
                             for (forest.items) |borrower| forest_mark[borrower] = false;
@@ -5321,10 +5330,16 @@ pub fn compute(
                         }
                         var whole_move_mask: u64 = 0;
                         for (whole_move_sites.items) |*site| {
-                            // A container nothing reads after the move is
-                            // not retained for it: its whole unit moves.
+                            // A container nothing reads after the move or
+                            // beside it is not retained for it: its whole
+                            // unit moves. A field another operand of the
+                            // statement reads through a borrow stays in the
+                            // container's unit while the receiver runs, so
+                            // the receiver's unit of it is never the only one
+                            // that borrow relies on.
                             const observed = future_fields.observed(site.next);
-                            site.mask = if (observed == 0 and shell_bit != 0) 0 else rc_mask & ~observed;
+                            const beside = (read_kinds.get(site.stmt) orelse dismantleInvariant("ARC dismantle lost a whole use's observation")).borrowed;
+                            site.mask = if (observed == 0 and beside == 0 and shell_bit != 0) 0 else rc_mask & ~(observed | beside);
                             whole_move_mask |= site.mask;
                         }
                         if (wants_deaths) {
