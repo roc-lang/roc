@@ -1306,7 +1306,7 @@ item type; generated identity, kind, depth, and tier are explicit inputs,
 never inferred from backing shape or names.
 
 **Generated opaque evidence** (`FieldNames`, `FieldName`,
-`ParseTagUnionSpec`, and kin): one declared backing policy—the higher
+and kin): one declared backing policy—the higher
 declared score wins; an equal score must either mean exactly equivalent
 backings or be covered by a separately declared deterministic semantic
 tie-break; traversal/operand order is never the tie-break (Slice 0 records

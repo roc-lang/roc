@@ -2461,7 +2461,7 @@ one walk; the dependency graph never interprets a type declaration itself.
 Every other method lookup on a type follows the same rule. An alias
 declaration owns no methods (an alias cannot have an associated block), so a
 static-dispatch receiver, the format type whose methods a generated codec
-calls (`encode_record`, `parse_record_start`, ...), and a codec receiver
+calls (`encode_record_start`, `parse_record_start`, ...), and a codec receiver
 classified for scheme ownership are each resolved through their aliases to the
 terminal type first: a nominal type's declaration owns the methods, and a
 structural backing derives them. The format method is still instantiated
@@ -10839,7 +10839,7 @@ call carrying the requirement is among the owner's operands, so the owner is
 the crash alone rather than evaluating a call whose callee cannot run. Each
 instantiated relation records the expression that instantiated it
 (`InstantiationDispatcher.instantiation_expr`), and a derivation's
-requirement (`parse_tag_union` for a tag union's `parser_for`) belongs to the
+requirement (`parse_tag_start` for a tag union's `parser_for`) belongs to the
 relation it derives (`dispatch_derivation_by_child_fn_var`). A requirement
 the owner instantiated itself, such as a derived `is_eq`'s where-clause at
 `x == x`, is the owner's own dispatch. Evaluating an expression that
@@ -10911,9 +10911,7 @@ specialization's body through the same call-site body generator, over the
 specialization's parameters (`lowerCallsiteIntrinsicWrapperAtNode`); Boxy
 lowers the wrapper's worker through `Codec.lowerIntrinsic`. The
 specialization's request is the callable request, so the body defers exactly
-as a call's does. A `ParseTagUnionSpec.parse` body reads its payload parsers
-from the spec value, so it lowers the same in any specialization, with or
-without a codec contract.
+as a call's does.
 Direct-call result queries apply the intrinsic's declared result source to the
 same callable request used by call-site lowering. They do not draft the wrapper's
 placeholder body to obtain a result type.
@@ -11090,9 +11088,8 @@ procedure body, synthesize a fake source function, or infer generated behavior
 from a missing procedure template.
 
 The Boxy strategy represents compiler-owned opaque serialization evidence
-explicitly. `Encoding.FieldName.FieldNames(_shape)`,
-`Encoding.FieldName(_shape)`, and `Encoding.ParseTagUnionSpec(a, encoding, state, err)` are not the
-zero-sized source backings that keep their implementation hidden from Roc
+explicitly. `Encoding.FieldName.FieldNames(_shape)` and
+`Encoding.FieldName(_shape)` are not the zero-sized source backings that keep their implementation hidden from Roc
 code. They have compiler-defined runtime representations whose complete shape
 is selected by checking and Boxy lowering. Generic format workers can receive,
 store, and return those ordinary opaque values without specializing on the
@@ -11100,22 +11097,21 @@ phantom `_shape` parameter. Their compiler intrinsics consume the committed
 representation directly; they do not recover a shape from source syntax or a
 type descriptor.
 
-Derived container encoders carry two explicit state types. The outer state is
-accepted and returned by `encode_tag`, `encode_record`, `encode_tuple`, and
-`encode_list`, and by each value-writer callback. The container callback and
-its field or item writer instead thread a format-owned cursor type, which
-may differ from the outer state. Checking validates that associated cursor type
-through the format method's complete callback protocol;
-Monotype consumes the same checked method shape when generating callbacks. It
-must never assume that the two state types are equal or reconstruct one from
-the other.
+Derived container encoders carry two explicit types. The state is what every
+encoding operation takes and returns. The container is a format-owned type
+that a container's start method returns, each step method takes and returns,
+and the end method takes; the encoder only carries it. Checking relates one
+container type through all of a container's methods
+(`Check.validateEncodeContainerMethods`), and lowering reads it from their
+checked types. It must never assume that the two types are equal or
+reconstruct one from the other.
 
-Container format methods receive their value writers as ordinary callable
-arguments. Those generated writers retain their own prepared codec plans;
-the format method itself needs only its checked callable type and evidence,
-so its specialization does not inherit the enclosing generated-codec contract.
-Calls from that method to ordinary helpers share specializations with calls
-from scalar format methods at the same type and evidence.
+A format method never receives a function from a derived codec. The codec
+calls the format's method for each step (`check.CodecProtocol` names them),
+then writes or reads the part itself, so every call that descends into a part
+is a direct call between generated procedures. That is what lets Heap Frames
+keep a deeply nested value's waiting activations on the heap: a format method
+that called back into the codec would hold its own native frame while it did.
 
 Canonicalization records each recognized associated underscore opt-in as an
 `e_derived_method` CIR expression carrying its exact derived-method kind and the
@@ -11177,20 +11173,14 @@ call of its own procedure builds its own local procedures from its worker
 chain, since they are this body's values. Building a local procedure's value
 anywhere else is a compiler bug.
 
-Boxy generated encoders call the same format methods, with the same callback
-protocols, as the checked derivation contract names. A tag union of any
-variant arity calls `encode_tag` with a payload-items callback. `Dict`
-calls `encode_dict`; its entry writer receives the container state and two
-thunks, and the key thunk calls the format's key protocol (`encode_key_start`,
-`encode_key_str`, or the scalar's `encode_key_<scalar>`). `Set` calls
-`encode_list` with `Set` as the call subject. A record field stored in a
-presence slot is written from its `Present` payload, and a `Missing` slot is
-skipped. The runtime worker captures every field name its contract renames.
-Each callback it packs captures the encoding, the value it writes, and only
-the renamed names its own value reaches: a record-fields callback captures its
-record's names, and every callback also captures the names of each callback it
-packs, closed over the planned callback edges. A field whose value contains no
-record therefore captures no names. A generated codec constructor keeps its checked callable
+Boxy generated encoders call the same format methods as the checked
+derivation contract names. A dict's keys are written by the dict's checked key
+route (`encode_key_start`, `encode_key_str`, or the scalar's
+`encode_key_<scalar>`). `Set` calls the list methods with `Set` as the call
+subject. A record field stored in a presence slot is written from its
+`Present` payload, and a `Missing` slot is skipped. The runtime worker
+captures the encoding and every field name its contract renames, and passes
+both to the helper of each type it reads or writes. A generated codec constructor keeps its checked callable
 representation. When the runtime worker it returns has a different
 representation (for example, a presence slot where the constructor's return
 names an inline required field), the constructor's pack boundary adapts the
@@ -11364,8 +11354,8 @@ runtime input state. Formats with no configurable behavior can still use a
 zero-sized internal encoding value.
 
 The error type is inferred from the format methods. Every operation in a
-generated parser uses that same error type, including nested custom parsers
-and tag payload callbacks. A custom parser translates domain errors explicitly
+generated parser uses that same error type, including nested custom parsers. A
+custom parser translates domain errors explicitly
 if they differ from the format's errors. Encoder error types unify with the
 public function's returned error type.
 When a concrete encode operation cannot fail, its error type is empty, so
@@ -11527,12 +11517,6 @@ stores the runtime worker's recipe, whose captures include the forwarded
 dictionaries the constructor captured, and `.lss` stores the generated runtime
 with the evidence of the procedure that built it, which Monotype restores it
 against.
-
-A `ParseTagUnionSpec` describes exactly one union. A payload that is itself a
-tag union is parsed with that union's own spec, never with the enclosing
-union's. The derived parser that builds a spec builds its payload parsers too,
-under its own contract and with its own renamed field names, and stores them
-in the spec; `ParseTagUnionSpec.parse` calls them.
 
 The evidence schema of a binding includes its explicitly captured codec
 requirements as well as constraints attached to variables in its callable.
@@ -11721,8 +11705,8 @@ The checker also records each `Dict`'s key route explicitly as `DictKeyRoute`
 (`none`, `scalar_key`, `unit_tag_key`, `codec_with_key_start`) on `Dict`'s
 generated codec calls whose subject is the dict (`parse_dict_start`,
 `parse_dict_next`, `parse_dict_after_key`, `parse_dict_after_entry`,
-`with_capacity`, and `insert` for derived parsers; `encode_dict` and `to_list`
-for derived encoders), and `.none` on all other calls. A `Dict(k, v)` receives
+`with_capacity`, and `insert` for derived parsers; the `encode_dict_*` methods
+and `to_list` for derived encoders), and `.none` on all other calls. A `Dict(k, v)` receives
 `.scalar_key` when the checker validated its key as a scalar (`Bool`, `Str`,
 or numeric scalar rendered via `parse_key_<k>` / `encode_key_<k>` against key
 `k`), `.unit_tag_key` when it closed and validated its key as a unit tag union
@@ -11773,7 +11757,7 @@ cursor** `(contract_view, contract_derivation, checked_ty)`:
   identity terminates nested structural activation on cycles.
 - Phase B threads `cursor: CheckedCodecCursor` through every parser entry point
   (`lowerStructuralParser`, `lowerParseShapeHelperCall`,
-  `lowerParseTagUnionSpecValue`, and scalar/container helpers), every
+  `lowerParseTagUnionFromState`, and scalar/container helpers), every
   `EncodeTask` step, and every support check. Entering a contract derivation `D`
   at `(D.view, D, D.shape_ty)`—at root entry (`lowerStructuralParser`,
   `lowerStructuralEncoderFor`, or `emitStoredCodecRuntimeBody`) or immediately
@@ -11810,14 +11794,9 @@ cursor** `(contract_view, contract_derivation, checked_ty)`:
   Generated bodies perform no method lookup, synthesize no specialization
   request, and never reconstruct a call from shape.
 
-The closed codec representations (`FieldNames`, `FieldName`, and
-`ParseTagUnionSpec(S, encoding, state, err)`) and their `.at_freeze`
-compile-time materializations remain functions of their sealed type arguments
-alone. When `lowerParseTagUnionSpecValue` constructs a `ParseTagUnionSpec`
-value at a tag-union cursor, it steps that cursor into each `(tag_name,
-payload_index)` to lower that payload's parser closure and precomputed plan
-inputs, so equal sealed unions instantiated from distinct cursors share one
-opaque spec type while executing their own cursor-specific payload parsers.
+The closed codec representations (`FieldNames` and `FieldName`) and their
+`.at_freeze` compile-time materializations remain functions of their sealed
+type arguments alone.
 
 Debug compiler builds audit that every producer-required call and every
 nested contract transition in `FrozenPreparedCodecCalls` was consumed during
@@ -11991,7 +11970,11 @@ parse strings, `U64`, tag unions, and records uses these method shapes:
 ```roc
 encoding.parse_str : encoding, state -> Try({ value : Str, rest : state }, err)
 encoding.parse_u64 : encoding, state -> Try({ value : U64, rest : state }, err)
-encoding.parse_tag_union : encoding, Encoding.ParseTagUnionSpec(a, encoding, state, err), state -> Try({ value : a, rest : state }, err)
+
+encoding.parse_tag_start : encoding, state -> Try({ tag : Str, container : c, rest : state }, err)
+encoding.parse_tag_payload : encoding, c, state, U64, U64 -> Try(state, err)
+encoding.parse_tag_end : encoding, c, state, U64 -> Try(state, err)
+encoding.unknown_tag : encoding, Str -> err
 
 encoding.parse_record_start : encoding, state -> Try([Counted({ len : U64, rest : state }), Uncounted(state)], err)
 encoding.parse_record_field : encoding, Encoding.FieldName.FieldNames(_shape), state -> Try(
@@ -12136,15 +12119,16 @@ representation. Tag-name renaming can use an analogous construction-time
 transformation later; record field renaming does not require the compiler to
 know any tag-union convention.
 
-The generated code uses direct static calls. Tag spec matching is compiler-
-generated exact matching over the concrete tag labels; userspace does not pass a
-matcher function to spec operations. It does not pass user callbacks,
-does not build a runtime interpretation plan, and does not route shape handling
-through a central dispatch function. Generic userspace format code produces
-record field events, iterates opaque field sets, and calls opaque tag spec
-operations. The record loop and field dispatch are compiler-generated for the
-concrete shape; tag spec operations are compiler primitives specialized for the
-concrete tag-union shape and lower to direct code.
+The generated code uses direct static calls. Tag matching is compiler-
+generated exact matching of the name `parse_tag_start` read over the concrete
+tag labels. The parser calls `parse_tag_payload` before each payload it parses,
+with the payload's index and the tag's payload count, then `parse_tag_end`
+with the count; `unknown_tag` constructs the error for a name that is no
+label. The generated code does not build a runtime interpretation plan, and
+does not route shape handling through a central dispatch function. Generic
+userspace format code produces record field events and iterates opaque field
+sets. The record loop, field dispatch and tag dispatch are compiler-generated
+for the concrete shape.
 
 The compiler representation of a generated record parser is a linear typed
 control-flow plan, not a tree that copies a field parser into every event route.
@@ -12377,7 +12361,7 @@ The exact derived parser type for a header record with mixed field shapes is:
 ))
 ```
 
-Because `Encoding.HttpHeaderEncoding` does not define `parse_tag_union`, trying
+Because `Encoding.HttpHeaderEncoding` does not define `parse_tag_start`, trying
 to parse a header record that contains a tag union is a compile-time
 static-dispatch error:
 
@@ -12876,12 +12860,11 @@ wrapper body).
 
 #### Codec Representations
 
-A codec representation is the generated-private `FieldNames`, `FieldName` or
-`ParseTagUnionSpec` value a derived parser builds for a format's methods. It
-is the only runtime representation of its named type at its arguments: no
-value of the type has the declared public backing as its layout, and a
-`FieldNames` consumer reads the renamed field names, and a
-`ParseTagUnionSpec` consumer the payload parsers, from the generated backing.
+A codec representation is the generated-private `FieldNames` or `FieldName`
+value a derived parser builds for a format's methods. It is the only runtime
+representation of its named type at its arguments: no value of the type has
+the declared public backing as its layout, and a `FieldNames` consumer reads
+the renamed field names from the generated backing.
 
 **A closed codec type has one Monotype.** A codec type whose shape is decided
 is the generated representation, which is a function of its type arguments
@@ -12894,14 +12877,6 @@ alone:
   one `FieldName(S)` item per field of `S` followed by the shortest and
   longest renamed name lengths (`BodyContext.generatedFieldNamesBackingNode`,
   the constructor a derived parser's `parse_record_field` call uses too).
-- `ParseTagUnionSpec(S, encoding, state, err)` with `S` a closed tag union (or
-  the empty tag union) is backed by one payload parser `state, encoding ->
-  Try({ value : payload, rest : state }, err)` per payload of each tag of `S`
-  (`BodyContext.generatedParseTagUnionSpecBackingNode`, which a derived
-  parser's `parse_tag_union` call uses too). The derived parser fills each
-  with a lambda that parses the payload under the derived parser's own codec
-  contract, so `ParseTagUnionSpec.parse` calls the parsers it finds in the
-  spec and needs no contract of its own.
 
 Monotype builds the representation wherever it makes such a type:
 
@@ -12913,9 +12888,8 @@ Monotype builds the representation wherever it makes such a type:
   `InstGraph.freezeRelations` across body drafts, context-free roots, nominal
   backings, and demand-shaped template roots), for a type whose shape was
   decided after it was instantiated or closes at freeze (`.at_freeze`: open
-  record or tag rows whose extension closes to empty, unresolved
-  `FieldNames`/`FieldName` shapes with an empty-record default, and unresolved
-  `ParseTagUnionSpec` shapes finalizing to the empty tag union).
+  record rows whose extension closes to empty, and unresolved
+  `FieldNames`/`FieldName` shapes with an empty-record default).
 
 Every specialization that meets a value of such a type therefore names the
 same Monotype, however the value got there: a function value carried in a
@@ -12930,9 +12904,7 @@ for record shapes, so no value of that type exists anywhere, and a
 `FieldNames` operation on such a subject lowers as the zero-branch match on it
 (`fieldNamesShapeHasNoProducer`), as a body consuming any proven-uninhabited
 value does. `fns = [FieldNames.shortest_name]` read only by `fns.len()` is one:
-no use fixes the shape, so it is decided. Likewise derived parsers build a
-`ParseTagUnionSpec` only over a tag union, and `ParseTagUnionSpec.parse` over
-any other closed shape lowers as the zero-branch match on its spec.
+no use fixes the shape, so it is decided.
 
 **A shape that is still open.** A codec type whose shape is still open takes
 the representation through relations:
@@ -12945,8 +12917,7 @@ the representation through relations:
   passes through an unannotated generic helper.
 - The representation's own checked-public named type denotes it too: the
   `FieldNames(shape)` a codec contract substitutes for that parameter's
-  variable, the parameter's annotation, the type the checker infers for a
-  `ParseTagUnionSpec.parse` argument, or the type a body instantiates for a
+  variable, the parameter's annotation, or the type a body instantiates for a
   list item, a tag payload, a helper's result or a captured binder that holds
   the value. The opaque relation relates the two types' arguments and the
   public class takes the representation, and ordinary unification joins the
@@ -16764,7 +16735,7 @@ parser. Checking settles each selected method's requirements, commits its
 unconstrained error-row extension, and unifies its whole error type with the
 enclosing contract. It does not compose child error tags into a larger row.
 This equality applies to format primitives, collection protocols, nominal
-parsers, generated nested parsers, and tag payload callbacks. Non-row errors
+parsers, and generated nested parsers. Non-row errors
 such as `Str` obey the same equality. Incompatible children are rejected during
 checking; no runtime boundary translates them implicitly.
 
@@ -16793,19 +16764,14 @@ their errors are related. Generated call evidence records the exact resulting
 callables and target substitutions. A normalized callable row cannot recover
 which overlapping row variables checking selected; lowering carries that
 substitution alongside the nested evidence rather than inferring it again.
-Tag-union shape, payload and field-name evidence remains part of the
-generated spec; it does not authorize a different error representation.
+Field-name evidence does not authorize a different error representation.
 
-`ParseTagUnionSpec(shape, encoding, state, err)` binds the complete producer
-contract. Its `parse` options and result use those same parameters: a format
-cannot substitute different encoding, cursor, or error types and translate the
-result afterward. Such translation occurs outside the spec boundary; custom
-payload validation translates domain errors before returning the format error.
-Checking establishes this through ordinary nominal-argument unification.
-Both lowerers preserve all four parameters in generated spec identities.
-In particular, when the checked format method decodes a nominal's backing,
-the spec and the method result both name that backing. The enclosing parser,
-not the format method, constructs the public nominal.
+A tag union demands `parse_tag_start`, `parse_tag_end` and
+`unknown_tag : encoding, Str -> err`, and `parse_tag_payload` when some tag has
+a payload. They take the parser's own encoding and state, relate one container
+type, and fail with the format's error; an operation at another type is
+rejected during checking. Custom payload validation translates domain errors
+before returning the format error.
 
 ### Derived Dict Parser Duplicate Keys
 
@@ -20156,10 +20122,7 @@ callable carries the caller's instantiation: a `where` requirement whose
 interface mentions the variable (the dictionary's methods), or any
 parameter holding a nominal over a callable payload, whose callable's
 interface its methods hide from the signature
-(the argument traversal of `SealedSchemeSlots`). This includes
-`Encoding.ParseTagUnionSpec`: its nominal exposes the parsed shape, but its
-callback exchanges the format invocation's error row in both arguments and
-results. Sealing the format's row would change that callback's ABI.
+(the argument traversal of `SealedSchemeSlots`).
 A bounded flex that unification
 tied to a rigid or a closed row is not a flex, so genuine row polymorphism
 (`[A, ..r] -> [A, B, ..r]`) and every other quantified variable keep their
@@ -25145,7 +25108,7 @@ The demand of a variable is one of three values, the same scale
   literal, interpolation or inspection, iteration, any function type that
   mentions the variable (lambda sets are program-specific), an argument of a
   builtin whose representation follows its argument's structure (`FieldNames`,
-  `FieldName`, `ParseTagUnionSpec`, `Iter`, `Stream`), a variable used as a row
+  `FieldName`, `Iter`, `Stream`), a variable used as a row
   extension, and a variable the scheme's root type does not mention.
 
 A template's demand vector is a per-component on-demand analysis
@@ -32638,6 +32601,56 @@ The concurrent-release tests in `src/builtins/atomic_rc_test.zig` run in the
 builtins module tests and, under ThreadSanitizer, in
 `zig build run-test-builtins-tsan`, which checks the orderings against the
 memory model rather than against the host CPU.
+
+### Heap Frames
+
+Following a value with a compiler-written operation uses native stack bounded
+by the value's type, never by the value. Derived `is_eq`, `to_hash`,
+`parser_for` and `encoder_for`, and `Str.inspect`, call themselves once per
+level of a recursive type's value. Lowering emits that recursion as ordinary
+direct calls, and `src/lir/heap_frames.zig` gives it a form whose waiting
+activations live on the heap.
+
+**Which procedures.** Every procedure states where its body came from
+(`LirProcSpec.origin`): `derived` for a body the compiler wrote from a type's
+structure, `builtin` for Builtin's Roc code, and `program` for everything else.
+The pass finds the cycles that direct calls form among bodies that are not
+`program`, and rewrites a cycle when one member follows a type's structure (a
+`derived` body, or a Builtin body a structural equality or hash was substituted
+into, which its `ProcShapes.structural_op` records) and some call within the
+cycle must return to its caller. A cycle of frame-replacing calls already runs
+in constant stack. A recursion the program wrote keeps its native frames:
+following the value is then the program's own code, and Roc's recursion uses
+the stack. So does a cycle through a program's custom method.
+
+**The rewrite.** Each member is cut at its calls into the cycle, into segments.
+Each segment is a procedure that runs from one cut to the next. At a cut it
+writes the locals a later segment reads, and the point to resume at, into the
+activation's record, and replaces its own frame with the callee's
+(Frame-Replacing Calls). A segment that finishes the member pops the record and
+replaces its frame with the segment that the record below names, passing the
+result on. The segments share one tail group, so native stack use is constant.
+The procedure the rest of the program calls keeps its id and signature and runs
+the first segment natively. It enters a frame stack only at its first cut, so
+following a value with nothing nested in it costs what it did.
+
+**The frame stack** (`builtins.frame_stack`) is a stack of records in the native
+frame of the procedure that entered the cycle. Its first records go in inline
+storage there, so a shallow value allocates nothing. Deeper ones go in heap
+chunks that at least double in size and never move, so a record's address is
+stable. A crash abandons the stack as it abandons every other allocation.
+
+**Ownership.** The pass runs after ARC and moves values as bytes. A record's slot
+holds exactly what the local held, so every reference count, borrow and transfer
+ARC placed means the same on both sides of a cut, and no later stage learns
+anything new about reference counting. The records are not Roc values: nothing
+retains, releases or inspects them.
+
+**Erased and runtime recursion.** The pass sees direct calls only, so a derived
+codec never hands a format method a function that descends (Structural
+Serialization Methods). The Boxy runtime's descriptor-guided equality, hashing
+and inspection keep their work on an explicit stack of their own
+(`src/boxy_runtime/walk.zig`).
 
 ### Queued Teardown
 

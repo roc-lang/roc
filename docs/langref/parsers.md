@@ -187,10 +187,10 @@ parse_headers = Encoding.HttpHeader.parser_for()
 Formats can be implemented in packages, too, without any changes to the types they parse.
 
 Each format owns its error type. Every parsing operation—including a nested type's custom
-`parser_for`—returns that same error type, so a format can handle or retry failures from any
-part of the value. For JSON, that's `[InvalidJson(Str)]`; a custom parser that validates a
-domain value translates its validation errors into `InvalidJson` explicitly. Returning an
-incompatible error from a nested parser is a compile-time error.
+`parser_for`—returns that same error type, and the first failure ends the whole parse. For
+JSON, that's `[InvalidJson(Str)]`; a custom parser that validates a domain value translates
+its validation errors into `InvalidJson` explicitly. Returning an incompatible error from a
+nested parser is a compile-time error.
 
 A format that supports required record fields also defines
 `missing_field : encoding, Str -> err`. It receives the missing field's name and constructs
@@ -201,10 +201,73 @@ according to the key type's `is_eq`, the later entry replaces the earlier one. (
 even when the two keys look different in the input: as `F64` keys, `0.0` and `-0.0` are equal.)
 This is the same for every format, and a format can't change it.
 
-For tag unions, the format receives an
-`Encoding.ParseTagUnionSpec(shape, encoding, state, err)`. Its `parse` method uses
-those same encoding, state, and error types for the payload callbacks. Passing a
-different type is a compile-time error, even if the format converts the result afterward.
+### Reading Tags
+
+A format reads a tag union's value with four methods. The parser calls them in order, and
+parses each payload itself in between:
+
+```roc
+parse_tag_start : encoding, state -> Try({ tag : Str, container : c, rest : state }, err)
+parse_tag_payload : encoding, c, state, U64, U64 -> Try(state, err)
+parse_tag_end : encoding, c, state, U64 -> Try(state, err)
+unknown_tag : encoding, Str -> err
+```
+
+1. `parse_tag_start` reads the tag's name.
+2. If the type has no tag with that name, `unknown_tag` constructs the error, and parsing ends there.
+3. `parse_tag_payload` moves to the next payload. It runs before every payload, including the first one,
+   and it receives the payload's index and how many payloads the tag has.
+4. `parse_tag_end` runs after the last payload. It also receives the number of payloads, because for a
+   tag without any payloads (like `Active`) it's the only method which finds out that there aren't any.
+
+The `container` is whatever the format wants to remember about the value being read, such as whether the
+tag was written as a string or as an object. Its type, `c`, is up to the format. A format with nothing to
+remember can use `{}`.
+
+### Writing Containers
+
+Encoders write lists, tuples, records, tags, and dictionaries in the same step-by-step way. For example,
+these are the methods for lists:
+
+```roc
+encode_list_start : state, U64 -> Try({ container : c, rest : state }, err)
+encode_list_item : c, state -> Try({ container : c, rest : state }, err)
+encode_list_end : c, state -> Try(state, err)
+```
+
+`encode_list_start` receives the number of items. Then `encode_list_item` runs before each item (including
+the first one), and after each call, the encoder writes that item. Last, `encode_list_end` runs once. Here's how a
+format that writes lists like `[1; 2; 3]` into a `Str` might implement them, using the container to
+remember whether a separator goes before the next item:
+
+```roc
+encode_list_start = |state, _count| Ok({ container: { is_first: True }, rest: "${state}[" })
+
+encode_list_item = |{ is_first }, state| {
+    rest = if is_first state else "${state}; "
+    Ok({ container: { is_first: False }, rest })
+}
+
+encode_list_end = |_container, state| Ok("${state}]")
+```
+
+The other containers differ only in which steps they have:
+
+| Container | Methods |
+| --------- | ------- |
+| Lists and sets | `encode_list_start`, `encode_list_item`, `encode_list_end` |
+| Tuples | `encode_tuple_start`, `encode_tuple_item`, `encode_tuple_end` |
+| Records | `encode_record_start`, `encode_record_field`, `encode_record_end` |
+| Tags | `encode_tag_start`, `encode_tag_payload`, `encode_tag_end` |
+| Dictionaries | `encode_dict_start`, `encode_dict_entry`, `encode_dict_after_key`, `encode_dict_end` |
+
+- `encode_record_field` also receives the name of the field: `c, state, Str -> …`
+- `encode_tag_start` also receives the name of the tag: `state, Str, U64 -> …`
+- `encode_dict_entry` runs before each key, and `encode_dict_after_key` runs between a key and its value.
+
+By design, a format never receives a function that writes the items. Since the encoder is what moves from
+one part of the value to the next, it can keep track of nested values on the heap, so encoding a deeply nested
+value can't overflow the stack.
 
 ## Performance
 
@@ -227,3 +290,15 @@ assembly happens [at compile time](#parsers-at-compile-time).
 
 Encoding works the same way: `Json.to_str` writes the JSON text directly from the value, without
 building an intermediate representation first.
+
+### Deeply Nested Values
+
+[Recursive types](types#recursive) can hold values that are nested as deeply as you like, such as a
+long chain of comments replying to each other. Parsing and encoding them doesn't overflow the stack. Once a value
+nests inside another value of the same type, the parser or encoder keeps its place in the outer value on the
+heap instead, reusing the same few allocations throughout. So, how deeply a value can nest is limited only by
+memory. The same is true of [derived](static-dispatch#compiler-derived-methods) `is_eq` and `to_hash` methods,
+and of `Str.inspect`.
+
+This doesn't cover code you write yourself. If a custom `parser_for` recursively calls itself, each of those
+calls uses the stack, like any other recursive function does.
