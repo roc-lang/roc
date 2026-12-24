@@ -4445,7 +4445,7 @@ const OperandPlaces = struct {
 
     /// Finds the place of `operand`: returns its root and leaves the parts
     /// that lead from there in `path`. A borrow other than a part read (an
-    /// element of a list, or a borrowed call result) cannot move out of its
+    /// item of a list, or a borrowed call result) cannot move out of its
     /// lender, so its place is the whole lender.
     fn resolve(self: *OperandPlaces, operand: u32) SolveError!u32 {
         const solver = self.solver;
@@ -4470,10 +4470,8 @@ const OperandPlaces = struct {
     /// The reference operation that defines `local`, when one does.
     fn partRead(self: *const OperandPlaces, local: u32) ?LIR.RefOp {
         const stmt = self.solver.def_stmt[local].get() orelse return null;
-        return switch (self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*) {
-            .assign_ref => |assign| assign.op,
-            else => null,
-        };
+        const defining = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt))).*;
+        return if (defining == .assign_ref) defining.assign_ref.op else null;
     }
 
     fn isSameValue(op: LIR.RefOp) bool {
@@ -4555,12 +4553,15 @@ const OperandPlaces = struct {
     /// The undemanded borrow of `lender`, other than a merged one, that the
     /// statement `read` defines, when it defines one.
     fn borrowBuiltBy(self: *const OperandPlaces, read: u32, lender: u32) ?u32 {
-        const target = switch (self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*) {
-            .assign_ref => |assign| assign.target,
-            .assign_call => |assign| assign.target,
-            .assign_low_level => |assign| assign.target,
-            else => return null,
-        };
+        const stmt = self.solver.store.getCFStmtImmediate(@fromBackingInt(@intCast(read))).*;
+        const target = if (stmt == .assign_ref)
+            stmt.assign_ref.target
+        else if (stmt == .assign_call)
+            stmt.assign_call.target
+        else if (stmt == .assign_low_level)
+            stmt.assign_low_level.target
+        else
+            return null;
         const local = self.solver.domain.indexOf(target) orelse return null;
         return if (self.borrowsFrom(local, lender)) local else null;
     }

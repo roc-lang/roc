@@ -30128,7 +30128,7 @@ rules, when:
   than the procedure's own retain does. Reads of the container's other parts
   leave the place alone, so an encoder that wraps each field of a record in
   turn hands each one over, and one that wraps the whole record once per
-  field lends it until the last. An element of a list, or any other borrow
+  field lends it until the last. An item of a list, or any other borrow
   that cannot move out of its lender, has the whole lender as its place;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a

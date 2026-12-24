@@ -9769,11 +9769,8 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
             };
             const ret = try f.ret(result);
             var after = if (beside == .nothing or with_container or beside == .same_part_before_call) ret else try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), ret);
-            switch (beside) {
-                .other_part_after => after = try f.assignRefField(other, pair, 1, after),
-                .same_part_after => after = try f.assignRefField(other, pair, 0, after),
-                else => {},
-            }
+            if (beside == .other_part_after) after = try f.assignRefField(other, pair, 1, after);
+            if (beside == .same_part_after) after = try f.assignRefField(other, pair, 0, after);
             var call = try f.store.addCFStmt(.{ .assign_call = .{
                 .proc = forward,
                 .target = result,
@@ -9782,11 +9779,8 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
             } }, .test_fixture);
             if (beside == .same_part_before_call) call = try f.assignLowLevel(len, &.{read_later}, LIR.LowLevel.RcEffect.none(), call);
             var body = try f.assignRefField(part, pair, 0, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ part, count }, call)));
-            switch (beside) {
-                .earlier_read_of_same_part_after => body = try f.assignRefField(other, pair, 0, body),
-                .earlier_read_of_other_part_after => body = try f.assignRefField(other, pair, 1, body),
-                else => {},
-            }
+            if (beside == .earlier_read_of_same_part_after) body = try f.assignRefField(other, pair, 0, body);
+            if (beside == .earlier_read_of_other_part_after) body = try f.assignRefField(other, pair, 1, body);
             if (nested) body = try f.assignRefField(pair, container, 0, body);
             _ = try f.addProc(&.{container}, body, f.list_i64);
 
