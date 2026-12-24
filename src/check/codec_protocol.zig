@@ -12,6 +12,10 @@ pub const WriteContainer = enum {
     list,
     dict,
 
+    /// When an encoder calls a method of a container.
+    pub const Role = enum { start, part, after_key, end };
+
+    /// The names of the methods that write a container.
     pub const Methods = struct {
         start: []const u8,
         /// Runs before each field, item, payload or entry.
@@ -21,13 +25,17 @@ pub const WriteContainer = enum {
         end: []const u8,
 
         /// Every method, in the order an encoder first calls it.
-        pub fn all(self: *const Methods, buffer: *[4][]const u8) []const []const u8 {
-            buffer.* = .{ self.start, self.part, self.end, self.end };
+        pub fn all(self: *const Methods, buffer: *[4]Method) []const Method {
+            const end: Method = .{ .role = .end, .name = self.end };
+            buffer.* = .{ .{ .role = .start, .name = self.start }, .{ .role = .part, .name = self.part }, end, end };
             const after_key = self.after_key orelse return buffer[0..3];
-            buffer[2] = after_key;
+            buffer[2] = .{ .role = .after_key, .name = after_key };
             return buffer;
         }
     };
+
+    /// One method of a container.
+    pub const Method = struct { role: Role, name: []const u8 };
 
     pub fn methods(self: WriteContainer) Methods {
         return switch (self) {
@@ -40,23 +48,34 @@ pub const WriteContainer = enum {
     }
 };
 
+/// Reads a tag's name, before any payload.
 pub const parse_tag_start = "parse_tag_start";
 /// Runs before each payload.
 pub const parse_tag_payload = "parse_tag_payload";
+/// Runs after the last payload.
 pub const parse_tag_end = "parse_tag_end";
 /// The format's error for a tag the union does not have.
 pub const unknown_tag = "unknown_tag";
 
 test "a dict's methods include the one between a key and its value" {
-    var buffer: [4][]const u8 = undefined;
+    var buffer: [4]WriteContainer.Method = undefined;
     const dict = WriteContainer.dict.methods();
     try std.testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "encode_dict_start", "encode_dict_entry", "encode_dict_after_key", "encode_dict_end" }),
+        @as([]const WriteContainer.Method, &.{
+            .{ .role = .start, .name = "encode_dict_start" },
+            .{ .role = .part, .name = "encode_dict_entry" },
+            .{ .role = .after_key, .name = "encode_dict_after_key" },
+            .{ .role = .end, .name = "encode_dict_end" },
+        }),
         dict.all(&buffer),
     );
     const list = WriteContainer.list.methods();
     try std.testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "encode_list_start", "encode_list_item", "encode_list_end" }),
+        @as([]const WriteContainer.Method, &.{
+            .{ .role = .start, .name = "encode_list_start" },
+            .{ .role = .part, .name = "encode_list_item" },
+            .{ .role = .end, .name = "encode_list_end" },
+        }),
         list.all(&buffer),
     );
 }

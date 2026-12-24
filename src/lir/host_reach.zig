@@ -55,6 +55,9 @@ fn stmtReach(store: *const LirStore, stmt: LIR.CFStmt) Reach {
             // through its descriptor.
             .call_erased, .eq, .hash, .inspect => .yes,
             .frame_alloc,
+            .frame_region,
+            .place,
+            .address,
             .table_entry,
             .copy,
             .field_addr,

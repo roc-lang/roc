@@ -64410,9 +64410,9 @@ const BodyContext = struct {
     ) Allocator.Error!void {
         const prepared_calls = self.frozen_codec_calls orelse return;
         const methods = kind.methods();
-        var buffer: [4][]const u8 = undefined;
-        for (methods.all(&buffer)) |method_name| {
-            _ = try prepared_calls.formatCall(self.allocator, .encoder, method_name, cursor.contract_view, cursor.contract_derivation, cursor, .skip);
+        var buffer: [4]codec_protocol.WriteContainer.Method = undefined;
+        for (methods.all(&buffer)) |step| {
+            _ = try prepared_calls.formatCall(self.allocator, .encoder, step.name, cursor.contract_view, cursor.contract_derivation, cursor, .skip);
         }
     }
 
@@ -65956,12 +65956,12 @@ const BodyContext = struct {
         // The first method's container is every later one's.
         var container_node: ?NodeId = null;
         var added = false;
-        var buffer: [4][]const u8 = undefined;
-        for (methods.all(&buffer)) |method_name| {
-            const is_start = std.mem.eql(u8, method_name, methods.start);
-            const is_end = std.mem.eql(u8, method_name, methods.end);
+        var buffer: [4]codec_protocol.WriteContainer.Method = undefined;
+        for (methods.all(&buffer)) |step| {
+            const is_start = step.role == .start;
+            const is_end = step.role == .end;
             if (!has_parts and !is_start and !is_end) continue;
-            const exact = try self.requiredGeneratedCodecTarget(method_name, subject_cursor);
+            const exact = try self.requiredGeneratedCodecTarget(step.name, subject_cursor);
             const target = try self.graph.functionNodes(exact.callable_node);
             const state_index: usize = if (is_start) 0 else 1;
             if (target.args.len <= state_index) Common.invariant("a container encoder method had no state argument");

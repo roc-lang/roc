@@ -50,6 +50,7 @@ fn headerSize(word_bytes: u32) u32 {
     return std.mem.alignForward(u32, header_words * word_bytes, record_alignment);
 }
 
+/// A stack of records, in the native frame of the procedure that entered it.
 pub const FrameStack = extern struct {
     /// The end of the last record: the start of the next one. First, so
     /// generated code reads it at the stack's own address.

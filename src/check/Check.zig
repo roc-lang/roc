@@ -69322,12 +69322,12 @@ fn validateEncodeContainerMethods(
 ) Allocator.Error!DerivedParseValidation {
     const container_var = try self.fresh(env, region);
     const methods = kind.methods();
-    var buffer: [4][]const u8 = undefined;
-    for (methods.all(&buffer)) |method_text| {
-        const is_start = std.mem.eql(u8, method_text, methods.start);
-        const is_end = std.mem.eql(u8, method_text, methods.end);
+    var buffer: [4]codec_protocol.WriteContainer.Method = undefined;
+    for (methods.all(&buffer)) |step| {
+        const is_start = step.role == .start;
+        const is_end = step.role == .end;
         if (!has_parts and !is_start and !is_end) continue;
-        const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(method_text));
+        const method_name = try @constCast(self.cir).insertIdent(base.Ident.for_text(step.name));
         const method = switch (try self.formatMethodForEncoding(encoding_var, method_name, env, region)) {
             .method => |method| method,
             .missing => return try self.reportDerivedCodecMissingMethod(encoding_var, method_name, constraint, env, failure_expr),

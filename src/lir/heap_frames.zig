@@ -2235,8 +2235,8 @@ test "a join parameter only some jumps give a value crosses a cut" {
     const early = try f.local(.u64);
     const nested = try f.local(.u64);
     const proc = try f.declare(&.{param}, .derived);
-    const early_id: LIR.JoinPointId = @fromBackingInt(0);
-    const late_id: LIR.JoinPointId = @fromBackingInt(1);
+    const early_id: LIR.JoinPointId = @fromBackingInt(1);
+    const late_id: LIR.JoinPointId = @fromBackingInt(2);
 
     // The later join waits for the cycle, then reads `payload` if `present`.
     const waits = try f.call(nested, proc, &.{param}, .ordinary, try f.unlessZero(present, try f.ret(payload)));
