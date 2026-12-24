@@ -3502,6 +3502,11 @@ pub const TypeMatchMode = enum {
     /// concretely uninhabited is indistinguishable from a variable slot here,
     /// so callers use this mode only for a declaration known to be generic.
     declared_variable_slots_match_any,
+    /// As `exact`, except that a tag union on the right may list tags the left
+    /// does not: every tag of the left is on the right with matching payloads,
+    /// at every position. A `row_widen` takes a value of the left type to the
+    /// right one.
+    right_rows_include_left,
 };
 
 /// Transaction nodes already proven equal to a class member. Resolving a
@@ -3606,7 +3611,7 @@ const TypeViewEqlScan = struct {
         // different meanings, so it keeps the two orderings apart.
         const pair_key = switch (scan.mode) {
             .exact => typePairKey(raw_lhs, raw_rhs),
-            .declared_variable_slots_match_any => orderedTypePairKey(raw_lhs, raw_rhs),
+            .declared_variable_slots_match_any, .right_rows_include_left => orderedTypePairKey(raw_lhs, raw_rhs),
         };
         const gop = try scan.visited.getOrPut(pair_key);
         if (gop.found_existing) return .{ .value = true };
@@ -3639,6 +3644,13 @@ const TypeViewEqlScan = struct {
             .tag_union => |lhs| {
                 const lhs_tags = type_view.tagSpan(lhs);
                 const rhs_tags = type_view.tagSpan(rhs_content.tag_union);
+                switch (scan.mode) {
+                    .exact, .declared_variable_slots_match_any => {},
+                    .right_rows_include_left => {
+                        if (!try scan.addIncludedTagPairs(items, lhs_tags, rhs_tags)) return .{ .value = false };
+                        return .{ .group = .all };
+                    },
+                }
                 if (lhs_tags.len != rhs_tags.len) return .{ .value = false };
                 for (lhs_tags, rhs_tags) |lhs_tag, rhs_tag| {
                     if (!std.mem.eql(u8, name_store.tagLabelText(lhs_tag.name), name_store.tagLabelText(rhs_tag.name)) or
@@ -3671,6 +3683,23 @@ const TypeViewEqlScan = struct {
         const rhs = scan.type_view.span(rhs_span);
         if (lhs.len != rhs.len) return false;
         for (lhs, rhs) |lhs_ty, rhs_ty| try addPair(items, lhs_ty, rhs_ty);
+        return true;
+    }
+
+    /// List the payload pairs of the tags of `lhs`, each at the tag of the
+    /// same name in `rhs`; false when `rhs` lacks one or its arity differs.
+    /// Both rows are in label order.
+    fn addIncludedTagPairs(scan: *TypeViewEqlScan, items: Eval.Items, lhs: []const Tag, rhs: []const Tag) std.mem.Allocator.Error!bool {
+        var next: usize = 0;
+        for (lhs) |lhs_tag| {
+            const label = scan.name_store.tagLabelText(lhs_tag.name);
+            const rhs_tag = while (next < rhs.len) {
+                const candidate = rhs[next];
+                next += 1;
+                if (std.mem.eql(u8, scan.name_store.tagLabelText(candidate.name), label)) break candidate;
+            } else return false;
+            if (!try scan.addSpanPairs(items, lhs_tag.payloads, rhs_tag.payloads)) return false;
+        }
         return true;
     }
 
@@ -5562,6 +5591,39 @@ test "monotype digest keeps aliases opaque" {
     // "structurally equal implies digest equal".
     try std.testing.expect(try store.typeEql(&name_store, str, aliased));
     try std.testing.expect(try store.typeEql(&name_store, nominal, alias_over_nominal));
+}
+
+test "monotype type matching by included rows accepts a wider row on the right only, at every depth" {
+    const allocator = std.testing.allocator;
+    var name_store = names.NameStore.init(allocator);
+    defer name_store.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    const err_name = try name_store.internTagLabel("Err");
+    const extra_name = try name_store.internTagLabel("Extra");
+    const ok_name = try name_store.internTagLabel("Ok");
+    const str = try store.internPrimitive(&name_store, .str);
+    const int = try store.internPrimitive(&name_store, .u64);
+    const err_tag: Store.TagInput = .{ .name = err_name, .checked_name = err_name, .payloads = &.{str} };
+    const extra_tag: Store.TagInput = .{ .name = extra_name, .checked_name = extra_name, .payloads = &.{} };
+    const ok_tag: Store.TagInput = .{ .name = ok_name, .checked_name = ok_name, .payloads = &.{str} };
+    const ok_int_tag: Store.TagInput = .{ .name = ok_name, .checked_name = ok_name, .payloads = &.{int} };
+    const narrow = try store.internTagUnion(&name_store, &.{ err_tag, ok_tag });
+    const wide = try store.internTagUnion(&name_store, &.{ err_tag, extra_tag, ok_tag });
+    const other_payload = try store.internTagUnion(&name_store, &.{ err_tag, extra_tag, ok_int_tag });
+
+    try std.testing.expect(try store.typeMatches(&name_store, narrow, narrow, .right_rows_include_left));
+    try std.testing.expect(try store.typeMatches(&name_store, narrow, wide, .right_rows_include_left));
+    try std.testing.expect(!try store.typeMatches(&name_store, wide, narrow, .right_rows_include_left));
+    try std.testing.expect(!try store.typeMatches(&name_store, narrow, other_payload, .right_rows_include_left));
+    try std.testing.expect(!try store.typeMatches(&name_store, narrow, wide, .exact));
+
+    const narrow_list = try store.internList(&name_store, narrow);
+    const wide_list = try store.internList(&name_store, wide);
+    try std.testing.expect(try store.typeMatches(&name_store, narrow_list, wide_list, .right_rows_include_left));
+    try std.testing.expect(!try store.typeMatches(&name_store, wide_list, narrow_list, .right_rows_include_left));
+    try std.testing.expect(!try store.typeMatches(&name_store, narrow_list, wide, .right_rows_include_left));
 }
 
 test "monotype type equality treats aliases as their backing" {

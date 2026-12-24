@@ -80,6 +80,27 @@ call_found = |tag| match tag {
 	Lost => "lost"
 }
 
+# A constant's bare `Ok` is lifted into the `Try` a wider use has.
+stopped = Stop(Ok(1.U64))
+
+wide_stopped : [Send, Stop(Try(U64, U64))]
+wide_stopped = stopped
+
+ask : ({} -> [Send([Text])]) -> [Send([Text])]
+ask = |make| make({})
+
+asks : Bool -> Bool
+asks = |b| b
+
+asked = if asks(False) {
+	Stop(Ok(1.U64))
+} else {
+	ask(|_| Send(Text))
+}
+
+wide_asked : [Send([Text, Image]), Stop(Try(U64, U64))]
+wide_asked = asked
+
 main! = |_args| {
 	echo!("${Str.inspect((num.go(5), Show.go(num, 6), call_go(num, 7), call_go(bang, "x"), (make_num({}).run)(8)))}\n")
 	echo!("${Str.inspect((run_step.step(5), Step.step(Stop, 1)))}\n")
@@ -89,5 +110,6 @@ main! = |_args| {
 	echo!("${Str.inspect((top.id(), local.id(), top.both(), local.both(), id_of(top), Item.id(local)))}\n")
 
 	echo!("${Str.inspect(((lifted.call)(1), call_last(in_list), (in_tuple.0.call)(1), call_found(in_tag)))}\n")
+	echo!("${Str.inspect((wide_stopped, wide_asked))}\n")
 	Ok({})
 }

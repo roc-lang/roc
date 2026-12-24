@@ -52846,18 +52846,48 @@ const BodyContext = struct {
             if (!try self.graph.typeIsResolved(instance_node)) {
                 try relateRequestComponent(self.graph, instance_node, try self.graph.importMonoIndependent(ty));
             }
-            for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
+            const roots = self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance });
+            for (roots) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
-                const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.constantInstanceRootMono(root_view, argument);
+                const root_ty = try self.constantInstanceRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
                 Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
+            }
+            // A body specialized at a row its request determines, which can
+            // be wider than the row checking instantiated its template at,
+            // reads at that row an instance checking named at the narrower
+            // one. The value keeps its own row and is widened into the
+            // body's, as a read of any value is (design.md "Closed Result
+            // Rows At Template Boundaries"). The body's row carries no
+            // constraint and takes no value from outside the body, so every
+            // instance whose rows the read's include holds this value.
+            if (try self.bodyRowIsRequestDetermined()) {
+                for (roots) |candidate| {
+                    const root_view = &self.builder.moduleViews()[candidate.view];
+                    const root_ty = try self.constantInstanceRootMono(root_view, constantInstanceArgument(root_view, candidate.root));
+                    if (!try self.typeStore().typeMatches(self.nameStore(), root_ty, ty, .right_rows_include_left)) continue;
+                    const value = (try self.readConstantInstanceRoot(root_view, candidate.root, try self.graph.importMonoIndependent(root_ty))) orelse
+                        Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
+                    return try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(request_node), .{ .row_widen = .{ .value = value } });
+                }
             }
         }
         return switch (read) {
             .open_inspect_override => null,
             .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
+        };
+    }
+
+    /// Whether the template whose body this context lowers is specialized at
+    /// the result row its request holds rather than at the row its use
+    /// recorded (`Builder.requestDeterminedSubstitution`).
+    fn bodyRowIsRequestDetermined(self: *BodyContext) Allocator.Error!bool {
+        const view = self.builder.moduleForDigest(names.procTemplateModuleDigest(self.owner_template));
+        const template = view.templates.get(self.owner_template.template);
+        return switch (try self.builder.requestDeterminedResultRow(view, template.checked_fn_root)) {
+            .none => false,
+            .variable => true,
         };
     }
 
@@ -52888,6 +52918,11 @@ const BodyContext = struct {
     fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
+    }
+
+    /// The literal argument an entry of the instance index names.
+    fn constantInstanceArgument(root_view: ModuleView, root_id: checked.ComptimeRootId) checked.LiteralArgumentRoot {
+        return root_view.compile_time_roots.root(root_id).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
     }
 
     /// The value of instance root `root_id` of `root_view` at `request_node`:

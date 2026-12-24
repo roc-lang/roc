@@ -7623,7 +7623,8 @@ records and tag unions into it as any nominal type's does, so an opaque type
 relates to those two structures the same way: visibility was checking's to
 decide, and the relation only carries callable flow between two values of one
 layout. Checking lifts no other structure, so an opaque `Id :: U64` still
-relates to no bare `U64` (Row Joins). Pinned by `issue_14377_test.zig` and
+relates to no bare `U64` (Row Joins). Pinned by `issue_14377_test.zig`,
+`constant_instance_read_test.zig` and
 `test/echo/lifted_constant_instances.roc`.
 
 ### Record Row Variables
@@ -8255,8 +8256,15 @@ instance's root at its one instantiation. The read takes that instantiation for 
 it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
-instance of `items` fixes. A read that finds no instance is a compiler bug,
-with one exception:
+instance of `items` fixes. A body specialized at a result row its request
+determines (Closed Result Rows At Template Boundaries) can hold a wider row
+than the one checking instantiated its template at, and checking names no
+instance at the wider one. Its read takes an instance whose rows the read's
+include (`TypeMatchMode.right_rows_include_left`), at the instance's own row,
+under a `row_widen` to the read's (Row Joins). The variable that row ends in
+is an input of nothing in the template's type and carries no constraint, so
+every such instance holds one value. A read that finds no instance is a
+compiler bug, with one exception:
 inspection's call of a `to_inspect` override whose owner takes type arguments
 (`T(a) -> Str`) computes the binding it is bound to in place
 (`InstanceRead.open_inspect_override`). Inspection reaches the owner at
