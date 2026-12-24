@@ -1119,9 +1119,13 @@ pub const DictSeedMode = enum { runtime, comptime_zero };
 /// - Remains constant within a single program run
 ///
 /// Note: On most operating systems, this will be affected by ASLR and different each run.
-/// WebAssembly has no addresses to randomize, so its seed is a constant.
+/// A function's address in WebAssembly is its table index, which is constant for
+/// the entire build.
+///
+/// This says nothing about the target it is compiled for: LLVM output uses
+/// builtins compiled for WebAssembly and retargeted, and a program must agree
+/// with a runtime compiled for the target itself.
 pub fn dictPseudoSeed() callconv(.c) u64 {
-    if (comptime builtin.cpu.arch.isWasm()) return dict_runtime_seed_marker;
     const address: *const volatile *const anyopaque = &dict_seed_source.function;
     return @as(u64, @intCast(@intFromPtr(address.*))) | dict_runtime_seed_marker;
 }
