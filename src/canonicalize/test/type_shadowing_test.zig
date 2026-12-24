@@ -104,3 +104,60 @@ test "type redeclaration in the same scope is an error" {
     }
     try testing.expectEqual(@as(usize, 1), redeclaration_count);
 }
+
+test "a type nested in a shadowing block-local type is not a redeclaration" {
+    const source =
+        \\{
+        \\    Item := [].{
+        \\        Part := [Outer]
+        \\    }
+        \\    {
+        \\        Item := [].{
+        \\            Part := [Inner]
+        \\        }
+        \\        part : Item.Part
+        \\        part = Item.Part.Inner
+        \\        part
+        \\    }
+        \\}
+    ;
+
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+
+    _ = try test_env.canonicalizeExpr();
+
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+
+    var shadowing_count: usize = 0;
+    for (diagnostics) |diag| {
+        if (diag != .type_shadowed_warning) return error.UnexpectedDiagnostic;
+        shadowing_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), shadowing_count);
+}
+
+test "a block names the nested types of its local types by their paths" {
+    const source =
+        \\{
+        \\    Item := [].{
+        \\        Part := [].{
+        \\            Piece := [Only]
+        \\        }
+        \\    }
+        \\    piece : Item.Part.Piece
+        \\    piece = Item.Part.Piece.Only
+        \\    piece
+        \\}
+    ;
+
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+
+    _ = try test_env.canonicalizeExpr();
+
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+    try testing.expectEqual(@as(usize, 0), diagnostics.len);
+}
