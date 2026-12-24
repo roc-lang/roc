@@ -1679,7 +1679,8 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
 /// loop parameter the loop's exit returns wrapped in a tag: then neither
 /// building the result nor returning it copies the operand. The owner's whole
 /// storage group moves there, placed so the operand lands at its offset in
-/// the construction, when the owner fits inside the result.
+/// the construction, when the owner fits inside the result and is aligned
+/// there.
 ///
 /// The caller's result storage is one region of bytes, which every result
 /// local of the procedure shares. Besides their definitions (and their
@@ -1687,8 +1688,9 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
 /// The owner's group joins it when the owner is memory the emitter accesses
 /// only at LIR statements, and the two never need different bytes at once:
 /// no reader of the owner's group is live on entry to a statement that writes
-/// overlapping result bytes, other than the construction itself, which leaves
-/// its operands in place; no reader of overlapping result bytes is live on
+/// overlapping result bytes, where the construction itself overlaps only the
+/// readers outside the operands it finds in place (see
+/// `constructionInterferes`); no reader of overlapping result bytes is live on
 /// entry to a statement that writes the owner's group; and, when the owner is
 /// a procedure parameter, none is live on entry to the procedure, where the
 /// prologue writes it. Result storage is not part of the frame, so no lifetime
@@ -1696,7 +1698,7 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
 fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) void {
     if (self.result_candidates.items.len == 0) return;
     const accesses = stack.sortedAccesses();
-    for (self.part_candidates.items) |candidate| {
+    for (self.part_candidates.items, 0..) |candidate, candidate_index| {
         const target = candidate.target;
         if (self.place(target) != .result) continue;
         const owner = self.storageRoot(candidate.part);
@@ -1706,8 +1708,10 @@ fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) vo
         const start = candidate.offset - operand_offset;
         const end = start + ops.slotSize(owner);
         if (end > ops.slotSize(target) or !self.carryable(stack, owner)) continue;
+        const alignment = ops.slotAlignment(owner);
+        if (alignment > ops.slotAlignment(target) or start % alignment != 0) continue;
         if (self.view_states.items[@backingInt(owner)] == .parameter and self.resultBytesLiveIn(stack, accesses, start, end, entry, ops)) continue;
-        if (self.resultWritesInterfere(stack, accesses, target, self.indexes.nodeOf(candidate.stmt).?, owner, start, ops)) continue;
+        if (self.resultWritesInterfere(stack, accesses, candidate_index, owner, start, ops)) continue;
         if (self.ownerWritesInterfere(stack, accesses, owner, start, ops)) continue;
 
         var cursor = @backingInt(owner);
@@ -1727,9 +1731,14 @@ fn placeResultParts(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) vo
 
 /// Whether a member of `owner`'s group, whose bytes would start at `start` in
 /// the result storage, is live on entry to a statement that writes result
-/// bytes they would overlap, other than the definition of `target` at node
-/// `construction`, which leaves the owner's bytes in place.
-fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, target: LocalId, construction: u32, owner: LocalId, start: u32, ops: anytype) bool {
+/// bytes they would overlap. The construction of the part candidate at
+/// `candidate_index` writes only the bytes outside the operands it finds in
+/// place.
+fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, candidate_index: usize, owner: LocalId, start: u32, ops: anytype) bool {
+    const candidate = self.part_candidates.items[candidate_index];
+    const target = candidate.target;
+    const construction = self.indexes.nodeOf(candidate.stmt).?;
+    if (self.constructionInterferes(stack, accesses, candidate_index, owner, start, ops)) return true;
     const end = start + ops.slotSize(owner);
     for (self.result_candidates.items) |result| {
         if (self.place(result) != .result) continue;
@@ -1753,6 +1762,41 @@ fn resultWritesInterfere(self: *const Self, stack: *const StackPlan, accesses: [
     for (self.result_writes.items) |write| {
         if (write.returned) |returned| if (self.place(returned) == .result) continue;
         if (self.groupLiveIn(stack, accesses, owner, self.indexes.nodeOf(write.stmt).?)) return true;
+    }
+    return false;
+}
+
+/// Whether the construction of the part candidate at `candidate_index` would
+/// overwrite bytes of `owner`'s group, starting at `start` in the result
+/// storage, that a member live on entry to it reads. The construction leaves
+/// each operand of the group that sits at its own offset in place and writes
+/// everything else, so a live member must lie within one such operand. A
+/// member that does not, such as an enclosing record the construction also
+/// stores in another field, is still read while the construction writes its
+/// other fields over it.
+fn constructionInterferes(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, candidate_index: usize, owner: LocalId, start: u32, ops: anytype) bool {
+    // The candidates of one construction are adjacent.
+    const candidates = self.part_candidates.items;
+    const stmt = candidates[candidate_index].stmt;
+    var first = candidate_index;
+    while (first > 0 and candidates[first - 1].stmt == stmt) first -= 1;
+    var last = candidate_index + 1;
+    while (last < candidates.len and candidates[last].stmt == stmt) last += 1;
+
+    const construction = self.indexes.nodeOf(stmt).?;
+    var member = @backingInt(owner);
+    while (member != no_member) : (member = self.group_next.items[member]) {
+        const reader: LocalId = @fromBackingInt(@intCast(member));
+        const index = stack.localIndex(reader).?;
+        const span = self.value_accesses.items[index];
+        if (!stack.liveIn(index, accesses[span.start..span.end], construction)) continue;
+        const reader_start = start + self.storageOffset(reader);
+        const reader_end = reader_start + ops.slotSize(reader);
+        for (candidates[first..last]) |operand| {
+            if (self.storageRoot(operand.part) != owner) continue;
+            if (start + self.storageOffset(operand.part) != operand.offset) continue;
+            if (reader_start >= operand.offset and reader_end <= operand.offset + ops.slotSize(operand.part)) break;
+        } else return true;
     }
     return false;
 }
@@ -2067,6 +2111,15 @@ const TestOps = struct {
     parts: bool = false,
     /// The procedure returns every local's layout through a result pointer.
     result_storage: bool = false,
+    /// Locals whose size or alignment is not 8 bytes.
+    shapes: []const Shape = &.{},
+
+    const Shape = struct { local: LocalId, size: u32 = 8, alignment: u32 = 8 };
+
+    fn shape(self: TestOps, local: LocalId) Shape {
+        for (self.shapes) |candidate| if (candidate.local == local) return candidate;
+        return .{ .local = local };
+    }
 
     pub fn isCandidate(self: TestOps, local: LocalId) bool {
         return switch (self.store.getLocal(local).layout_idx) {
@@ -2100,8 +2153,12 @@ const TestOps = struct {
         return self.parts and !self.isCandidate(value);
     }
 
-    pub fn slotSize(_: TestOps, _: LocalId) u32 {
-        return 8;
+    pub fn slotSize(self: TestOps, local: LocalId) u32 {
+        return self.shape(local).size;
+    }
+
+    pub fn slotAlignment(self: TestOps, local: LocalId) u32 {
+        return self.shape(local).alignment;
     }
 
     pub fn reachesHost(self: TestOps, stmt: CFStmtId) bool {
@@ -2308,6 +2365,9 @@ test "a local live into a shared continuation from two arms merges there" {
         }
         pub fn slotSize(self: @This(), local: LocalId) u32 {
             return self.inner.slotSize(local);
+        }
+        pub fn slotAlignment(self: @This(), local: LocalId) u32 {
+            return self.inner.slotAlignment(local);
         }
         pub fn reachesHost(self: @This(), stmt: CFStmtId) bool {
             return self.inner.reachesHost(stmt);
@@ -3020,4 +3080,109 @@ test "issue 13472 an operand another definition of its result reads elsewhere ke
     try std.testing.expect(value_plan.place(branches.wrapped) == .result);
     try std.testing.expect(value_plan.place(branches.first) == .slot);
     try std.testing.expect(value_plan.place(branches.second) == .slot);
+}
+
+/// Test fixture: a procedure that builds an inner record of two operands and
+/// returns an outer record that stores the first of them, one more operand,
+/// and, for `.stores_inner`, the inner record itself.
+const SharedOperand = struct {
+    store: LirStore,
+    input: LocalId,
+    shared: LocalId,
+    other: LocalId,
+    inner: LocalId,
+    outer: LocalId,
+
+    const Use = enum { stores_inner, releases_inner_after, drops_inner };
+
+    fn init(gpa: Allocator) Allocator.Error!SharedOperand {
+        var store = LirStore.init(gpa);
+        errdefer store.deinit();
+        return .{
+            .input = try store.addLocal(.{ .layout_idx = .str }),
+            .shared = try store.addLocal(.{ .layout_idx = .str }),
+            .other = try store.addLocal(.{ .layout_idx = .str }),
+            .inner = try store.addLocal(.{ .layout_idx = .str }),
+            .outer = try store.addLocal(.{ .layout_idx = .str }),
+            .store = store,
+        };
+    }
+
+    fn deinit(self: *SharedOperand) void {
+        self.store.deinit();
+    }
+
+    /// The outer record's operands are 8 bytes each from offset 0, and the
+    /// inner record's 16 bytes start with `shared`.
+    fn plan(self: *SharedOperand, value_plan: *Self, use: Use, inner_alignment: u32) Allocator.Error!void {
+        const store = &self.store;
+        const callee_param = try store.addLocal(.{ .layout_idx = .str });
+        const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+        const args = try store.addLocalSpan(&.{self.input});
+        var next = try store.addCFStmt(.{ .ret = .{ .value = self.outer } }, .test_fixture);
+        if (use == .releases_inner_after) next = try store.addCFStmt(.{ .decref = .{
+            .value = self.inner,
+            .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+            .next = next,
+        } }, .test_fixture);
+        const fields = switch (use) {
+            .stores_inner => try store.addLocalSpan(&.{ self.input, self.shared, self.input, self.inner }),
+            .releases_inner_after, .drops_inner => try store.addLocalSpan(&.{ self.input, self.shared, self.input }),
+        };
+        next = try store.addCFStmt(.{ .assign_struct = .{ .target = self.outer, .fields = fields, .next = next } }, .test_fixture);
+        next = try store.addCFStmt(.{ .assign_struct = .{ .target = self.inner, .fields = try store.addLocalSpan(&.{ self.shared, self.other }), .next = next } }, .test_fixture);
+        next = try store.addCFStmt(.{ .assign_call = .{ .target = self.other, .proc = callee, .args = args, .next = next } }, .test_fixture);
+        const body = try store.addCFStmt(.{ .assign_call = .{ .target = self.shared, .proc = callee, .args = args, .next = next } }, .test_fixture);
+        // The outer record has two definitions, so its operands are placed as
+        // a result's and not as a part's.
+        const other_ret = try store.addCFStmt(.{ .ret = .{ .value = self.outer } }, .test_fixture);
+        const other_build = try store.addCFStmt(.{ .assign_struct = .{ .target = self.outer, .fields = try store.addLocalSpan(&.{self.input}), .next = other_ret } }, .test_fixture);
+        const done = try store.addLocal(.{ .layout_idx = .bool });
+        const branch = try store.addCFStmt(.{ .switch_stmt = .{ .cond = done, .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = other_build }}), .default_branch = body } }, .test_fixture);
+        const params = try store.addLocalSpan(&.{ self.input, done });
+        const frame = try store.addLocalSpan(&.{ self.shared, self.other, self.inner, self.outer });
+        try value_plan.plan(store, params, frame, branch, TestOps{ .store = store, .parts = true, .result_storage = true, .shapes = &.{
+            .{ .local = self.inner, .size = 16, .alignment = inner_alignment },
+            .{ .local = self.outer, .size = 40 },
+        } });
+    }
+};
+
+test "issue 14353 a record whose operand its enclosing result also stores is placed at its own offset" {
+    const gpa = std.testing.allocator;
+    var records = try SharedOperand.init(gpa);
+    defer records.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    // Leaving `shared` at offset 8 of the result would put the inner record
+    // where the result's third field is written.
+    try records.plan(&value_plan, .stores_inner, 8);
+    try std.testing.expect(value_plan.place(records.outer) == .result);
+    try std.testing.expectEqual(View{ .source = records.outer, .offset = 24 }, value_plan.place(records.inner).part);
+    try std.testing.expectEqual(View{ .source = records.outer, .offset = 24 }, value_plan.place(records.shared).part);
+    try std.testing.expectEqual(View{ .source = records.outer, .offset = 32 }, value_plan.place(records.other).part);
+}
+
+test "issue 14353 a record read after its operand is stored in a result keeps its own slot" {
+    const gpa = std.testing.allocator;
+    var records = try SharedOperand.init(gpa);
+    defer records.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try records.plan(&value_plan, .releases_inner_after, 8);
+    try std.testing.expect(value_plan.place(records.inner) == .slot);
+
+    // Nothing reads the record once the result stores its operand.
+    try records.plan(&value_plan, .drops_inner, 8);
+    try std.testing.expectEqual(View{ .source = records.outer, .offset = 8 }, value_plan.place(records.inner).part);
+}
+
+test "issue 14353 a record keeps its own slot where the result storage would not align it" {
+    const gpa = std.testing.allocator;
+    var records = try SharedOperand.init(gpa);
+    defer records.deinit();
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try records.plan(&value_plan, .drops_inner, 16);
+    try std.testing.expect(value_plan.place(records.inner) == .slot);
 }

@@ -1019,7 +1019,7 @@ alias_hidden_exts: ?*std.ArrayListUnmanaged(Var) = null,
 alias_hidden_ext_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// Roots `finishAliasDeclarationParameters` has added as parameters.
 alias_hidden_ext_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
-nominal_positions: std.AutoHashMapUnmanaged(NominalPositionKey, ?[]annotation_positions.Positions) = .empty,
+nominal_positions: annotation_positions.Filed = .empty,
 annotation_implicit_open_exts: collections.DenseMapUnmanaged(CIR.Annotation.Idx, ImplicitOpenExtRange) = .empty,
 /// The `implicit_open_exts` ranges of top-level VALUE bindings that do not
 /// generalize (a weak shared row; design.md "Polarity"). Grounded to `[]`
@@ -30307,7 +30307,6 @@ fn walkApplicationArgumentReaches(self: *Self, apply: CIR.TypeAnno.Apply, env: *
 }
 
 const annotation_positions = @import("annotation_positions.zig");
-const NominalPositionKey = struct { owner: *const ModuleEnv, statement: CIR.Statement.Idx };
 
 fn annotationPositionOwner(context: *const anyopaque, owner: *const ModuleEnv, identity: base.ModuleIdentity.Idx) *const ModuleEnv {
     const self: *const Self = @ptrCast(@alignCast(context));
@@ -30331,13 +30330,17 @@ const ApplicationPositions = union(enum) {
     }
 };
 
+fn positionOwnerResolver(self: *const Self) annotation_positions.OwnerResolver {
+    return .{
+        .context = self,
+        .builtin_owner = self.builtin_ctx.builtin_module,
+        .resolve = annotationPositionOwner,
+    };
+}
+
 /// Classify a type application in this module by where its arguments stand.
 fn applicationPositions(self: *Self, apply: CIR.TypeAnno.Apply) std.mem.Allocator.Error!ApplicationPositions {
-    return switch (try annotation_positions.classify(self.gpa, .{
-        .builtin_owner = self.builtin_ctx.builtin_module,
-        .context = self,
-        .resolve = annotationPositionOwner,
-    }, self.cir, apply)) {
+    return switch (try annotation_positions.classify(self.gpa, self.positionOwnerResolver(), &self.nominal_positions, self.cir, apply)) {
         .builtin => .builtin,
         .invalid => .invalid,
         .declaration => |declaration| if (try self.declarationPositions(declaration.owner, declaration.statement)) |positions|
@@ -30348,17 +30351,7 @@ fn applicationPositions(self: *Self, apply: CIR.TypeAnno.Apply) std.mem.Allocato
 }
 
 fn declarationPositions(self: *Self, owner: *const ModuleEnv, statement: CIR.Statement.Idx) std.mem.Allocator.Error!?[]annotation_positions.Positions {
-    const key = NominalPositionKey{ .owner = owner, .statement = statement };
-    const entry = try self.nominal_positions.getOrPut(self.gpa, key);
-    if (!entry.found_existing) {
-        entry.value_ptr.* = null;
-        entry.value_ptr.* = try annotation_positions.analyzeDeclaration(self.gpa, .{
-            .context = self,
-            .builtin_owner = self.builtin_ctx.builtin_module,
-            .resolve = annotationPositionOwner,
-        }, owner, statement);
-    }
-    return entry.value_ptr.*;
+    return try annotation_positions.declarationPositions(self.gpa, self.positionOwnerResolver(), &self.nominal_positions, .{ .owner = owner, .statement = statement });
 }
 
 fn nominalArgumentPosition(context: *anyopaque, nominal: types_mod.NominalType, index: u32, surrounding: Polarity) std.mem.Allocator.Error!?Instantiator.NominalArgumentPosition {

@@ -3325,6 +3325,11 @@ pub const MonoLlvmCodeGen = struct {
             return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
         }
 
+        /// The alignment in bytes of `local`'s storage, at least 1.
+        pub fn slotAlignment(self: PlanOps, local: LocalId) u32 {
+            return @intCast(self.codegen.alignmentForLayout(self.codegen.localLayout(local)).toByteUnits() orelse 1);
+        }
+
         /// Whether executing `stmt` can reach the host other than through
         /// its allocator.
         pub fn reachesHost(self: PlanOps, stmt: CFStmtId) bool {
