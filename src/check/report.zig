@@ -2407,7 +2407,7 @@ pub const ReportBuilder = struct {
 
             const expected_type = try report.addOwnedString(try self.getFormattedString(types.expected_snapshot));
 
-            try report.document.addText("But the nominal type needs it to one of:");
+            try report.document.addText("But the nominal type needs it to be one of:");
             try report.document.addLineBreaks(2);
             try report.document.addCodeBlock(expected_type);
 
