@@ -3,6 +3,7 @@ const std = @import("std");
 const base = @import("base");
 const can = @import("can");
 const Allocator = std.mem.Allocator;
+const annotation_positions = @This();
 const ModuleEnv = can.ModuleEnv;
 const CIR = can.CIR;
 /// Shared exact occurrence classes.
@@ -14,14 +15,23 @@ pub const OwnerResolver = struct {
     resolve: *const fn (*const anyopaque, *const ModuleEnv, base.ModuleIdentity.Idx) *const ModuleEnv,
 };
 
+/// A declaration and the module that declares it.
+pub const Key = struct { owner: *const ModuleEnv, statement: CIR.Statement.Idx };
+
+/// Every declaration analyzed so far: the positions of its formals, or null
+/// for one whose positions reach a rejected declaration. The map owns the
+/// slices.
+pub const Filed = std.AutoHashMapUnmanaged(Key, ?[]Positions);
+
 const Analysis = base.annotation_positions.Solver(Adapter);
 const Adapter = struct {
-    pub const Key = struct { owner: *const ModuleEnv, statement: CIR.Statement.Idx };
+    pub const Key = annotation_positions.Key;
     pub const Annotation = CIR.TypeAnno.Idx;
     resolver: OwnerResolver,
+    filed: *const Filed,
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
-    fn declarationReference(key: Key) Analysis.Reference {
+    fn declarationReference(key: Adapter.Key) Analysis.Reference {
         // Platform for-clause aliases carry an abstract rigid backing. Their
         // application arguments are explicit source bookkeeping, with no
         // structural function position supplied by the abstract declaration.
@@ -62,7 +72,12 @@ const Adapter = struct {
         };
     }
 
-    pub fn declaration(_: *Adapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
+    pub fn solved(self: *const Adapter, key: Adapter.Key) base.annotation_positions.Solved {
+        const positions = self.filed.get(key) orelse return .unknown;
+        return if (positions) |known| .{ .positions = known } else .invalid;
+    }
+
+    pub fn declaration(_: *Adapter, key: Adapter.Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
         const header, const body, const transparent = switch (key.owner.store.statementKind(key.statement)) {
             .s_alias_decl => decl_blk: {
                 const decl = key.owner.store.statementView(key.statement).s_alias_decl.decode();
@@ -98,7 +113,7 @@ const Adapter = struct {
         return .{ .body = body, .formal_count = formals.len, .transparent = transparent };
     }
 
-    pub fn node(self: *Adapter, key: Key, initial: Annotation) Allocator.Error!Analysis.Node {
+    pub fn node(self: *Adapter, key: Adapter.Key, initial: Annotation) Allocator.Error!Analysis.Node {
         const owner = key.owner;
         var annotation = initial;
         while (owner.store.typeAnnoKind(annotation) == .rigid_var_lookup) annotation = owner.store.typeAnnoView(annotation).rigid_var_lookup.get(.ref);
@@ -175,8 +190,8 @@ pub const builtin_argument: Positions = .{ .used = true, .same = true };
 
 /// Classify a canonical application by where its arguments get their
 /// positions.
-pub fn classify(allocator: Allocator, resolver: OwnerResolver, owner: *const ModuleEnv, apply: CIR.TypeAnno.Apply) Allocator.Error!Application {
-    var adapter = Adapter{ .allocator = allocator, .resolver = resolver };
+pub fn classify(allocator: Allocator, resolver: OwnerResolver, filed: *const Filed, owner: *const ModuleEnv, apply: CIR.TypeAnno.Apply) Allocator.Error!Application {
+    var adapter = Adapter{ .allocator = allocator, .resolver = resolver, .filed = filed };
     const args = owner.store.sliceTypeAnnos(apply.args);
     return switch (adapter.reference(owner, apply.base)) {
         .builtin => .builtin,
@@ -189,10 +204,20 @@ pub fn classify(allocator: Allocator, resolver: OwnerResolver, owner: *const Mod
     };
 }
 
-/// Analyze a canonical declaration; the caller owns the result.
-pub fn analyzeDeclaration(allocator: Allocator, resolver: OwnerResolver, owner: *const ModuleEnv, statement: CIR.Statement.Idx) Allocator.Error!?[]Positions {
-    var analysis = Analysis.init(allocator, .{ .allocator = allocator, .resolver = resolver });
+/// A canonical declaration's positions, borrowed from `filed`, or null when
+/// it is rejected. Analyzing a declaration files every declaration it
+/// reaches.
+pub fn declarationPositions(allocator: Allocator, resolver: OwnerResolver, filed: *Filed, key: Key) Allocator.Error!?[]Positions {
+    if (filed.get(key)) |positions| return positions;
+    var analysis = Analysis.init(allocator, .{ .allocator = allocator, .resolver = resolver, .filed = filed });
     defer analysis.adapter.children.deinit(allocator);
     defer analysis.deinit();
-    return try analysis.analyze(.{ .owner = owner, .statement = statement });
+    if (!try analysis.analyze(key)) {
+        try filed.put(allocator, key, null);
+        return null;
+    }
+    try filed.ensureUnusedCapacity(allocator, @intCast(analysis.declarations.items.len));
+    var solution = analysis.solution();
+    while (solution.next()) |declared| filed.putAssumeCapacityNoClobber(declared.key, declared.positions);
+    return filed.get(key).?;
 }
