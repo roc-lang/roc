@@ -107,7 +107,7 @@ expect {
 				(e-if
 					(if-branches
 						(if-branch
-							(e-dispatch-call (method "is_lt") (constraint-fn-var 295)
+							(e-dispatch-call (method "is_lt") (constraint-fn-var 256)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "x"))))
@@ -132,101 +132,39 @@ expect {
 						(ty-tag-name (name "IsNegative")))))))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "result"))
-								(e-match
-									(match
-										(cond
-											(e-call (constraint-fn-var 302)
-												(e-lookup-local
-													(p-assign (ident "f")))
-												(e-num (value "3"))))
-										(branches
-											(branch
-												(patterns
-													(pattern (degenerate false)
-														(p-nominal-external (builtin)
-															(p-applied-tag))))
-												(value
-													(e-lookup-local
-														(p-assign (ident "#ok")))))
-											(branch
-												(patterns
-													(pattern (degenerate false)
-														(p-nominal-external (builtin)
-															(p-applied-tag))))
-												(value
-													(e-expect-err (snippet "f(3)?")
-														(e-lookup-local
-															(p-assign (ident "#err"))))))))))
-							(e-block
-								(s-let
-									(p-assign (ident "#expect_value_1"))
-									(e-method-eq (negated "false")
-										(lhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_0"))
-													(e-lookup-local
-														(p-assign (ident "result"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_0"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_0")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_0")))))
-										(rhs
-											(e-num (value "3")))))
-								(s-reassign
-									(p-var-assign (ident "#expect_slot_1"))
-									(e-nominal-external
-										(builtin)
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "#expect_value_1")))))))
+			(s-let
+				(p-assign (ident "result"))
+				(e-match
+					(match
+						(cond
+							(e-call (constraint-fn-var 261)
 								(e-lookup-local
-									(p-assign (ident "#expect_value_1")))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	result = f(3)?
-	result == 3
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 322)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
+									(p-assign (ident "f")))
+								(e-num (value "3"))))
+						(branches
+							(branch
+								(patterns
+									(pattern (degenerate false)
+										(p-nominal-external (builtin)
+											(p-applied-tag))))
+								(value
 									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 326)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+										(p-assign (ident "#ok")))))
+							(branch
+								(patterns
+									(pattern (degenerate false)
+										(p-nominal-external (builtin)
+											(p-applied-tag))))
+								(value
+									(e-expect-err (snippet "f(3)?")
+										(e-lookup-local
+											(p-assign (ident "#err"))))))))))
+			(e-method-eq (negated "false")
+				(lhs
+					(e-lookup-local
+						(p-assign (ident "result"))))
+				(rhs
+					(e-num (value "3")))))))
 ~~~
 # TYPES
 ~~~clojure
