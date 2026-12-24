@@ -18427,7 +18427,7 @@ const DraftCallableBindingCallee = struct {
 /// (`restoredConstantInstance`).
 const InstanceRead = enum {
     /// A compile-time root names the instance: the read's edge, or the
-    /// read's closed type.
+    /// constant's type as the read instantiates it.
     named,
     /// Inspection's call of a `to_inspect` override whose `T -> Str`
     /// instance mentions the owner's type arguments: inspection reaches the
@@ -52811,9 +52811,10 @@ const BodyContext = struct {
     /// `constant` of `view`, read at `request_node`, when the constant is
     /// polymorphic (design.md "Polymorphic Constants"): the instance root
     /// the read's edge names, through the edges of the scopes it forwards
-    /// the instance to, or the one the read's closed type names, as a
-    /// literal's root is read (`restoredLiteralArgument`), each decided
-    /// variable of that type at its one instantiation. Null, and the
+    /// the instance to, or the one at the constant's type as the read
+    /// instantiates it (`constantInstanceNode`), as a literal's root is read
+    /// (`restoredLiteralArgument`), each decided variable of that type at its
+    /// one instantiation. Null, and the
     /// reader computes the constant at the read, exactly for a monomorphic
     /// constant (which has no instances), for the instance root's own
     /// evaluation, and for a `.open_inspect_override` read. Any other read
@@ -52833,15 +52834,17 @@ const BodyContext = struct {
         // root, in this body's module, whatever the request's type is
         // resolved to yet.
         if (edge) |use_edge| if (try self.restoredEdgeConstantInstance(view, constant, request_node, use_edge)) |restored| return restored;
-        // The read's type is closed but for variables no specialization input
-        // reaches: each is decided (design.md "Decided Variables"), and the
-        // instance is the one at its one instantiation, which checking
-        // sealed the instance root's type at. The live cells take that
-        // instantiation before the instance is read at them.
-        if (try self.graph.typeIsSpecializationChoiceDefaultable(request_node)) {
-            const ty = try self.graph.specializationChoiceTypeViewForNode(request_node);
-            if (!try self.graph.typeIsResolved(request_node)) {
-                try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
+        // The instance's type is closed but for variables no specialization
+        // input reaches: each is decided (design.md "Decided Variables"), and
+        // the instance is the one at its one instantiation, which checking
+        // sealed the instance root's type at. The live cells, which the
+        // request shares, take that instantiation before the instance is read
+        // at them.
+        const instance_node = try self.constantInstanceNode(view, wrapper.template, request_node);
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(instance_node)) {
+            const ty = try self.graph.specializationChoiceTypeViewForNode(instance_node);
+            if (!try self.graph.typeIsResolved(instance_node)) {
+                try relateRequestComponent(self.graph, instance_node, try self.graph.importMonoIndependent(ty));
             }
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
@@ -52856,6 +52859,24 @@ const BodyContext = struct {
             .open_inspect_override => null,
             .named => Common.invariantFmt("a read of polymorphic constant root {d} names no instance (edge {s})", .{ @backingInt(constant), if (edge) |use_edge| @tagName(use_edge) else "none" }),
         };
+    }
+
+    /// The type of the instance a read at `request_node` names, of the
+    /// polymorphic constant whose entry wrapper is `wrapper` of `view`: the
+    /// constant's own type at the substitution the request gives its scheme,
+    /// as checking typed the instance's root. The read's type differs from it
+    /// where the read lifts a record or tag union of the constant's type into
+    /// a named type (design.md "Uncommitted Record Tails"): the method
+    /// `|x| x.n` called on a named record is a function of that named type,
+    /// and its instance is a function of the bare record.
+    fn constantInstanceNode(self: *BodyContext, view: ModuleView, wrapper: names.ProcTemplate, request_node: NodeId) Allocator.Error!NodeId {
+        const template = view.templates.get(wrapper.template);
+        const schema = templateSchemaIn(view, &template);
+        const subst = try self.substitutionAtRequest(schema, try self.graphFunctionNode(&.{}, request_node));
+        var instance_ctx = try BodyContext.init(self.allocator, self.builder, view, wrapper, self.graph, self.draft);
+        defer instance_ctx.deinit();
+        try instance_ctx.seedSubstitution(schema, subst);
+        return (try self.graph.functionNodes(try instance_ctx.instNode(template.checked_fn_root))).ret;
     }
 
     /// The Monotype of the type of a polymorphic constant's instance root

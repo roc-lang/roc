@@ -198,7 +198,7 @@ const UnifyFinishAction = union(enum) {
         lhs: Type.TypeVarId,
         rhs: Type.TypeVarId,
     },
-    link_structural_to_inspectable_named: struct {
+    link_structural_to_lifted_named: struct {
         structural: Type.TypeVarId,
         named: Type.TypeVarId,
     },
@@ -3644,12 +3644,12 @@ const Solver = struct {
             // unification relates through the named type's backing when it
             // may read that backing, and not at all otherwise.
             if (left_tag == .named and right_tag != .named) {
-                const backing = liftedPairBacking(left_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                const backing = liftedPairBacking(left_content, right_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                 try work.append(self.allocator, .{ .first = backing, .second = right });
                 continue;
             }
             if (right_tag == .named and left_tag != .named) {
-                const backing = liftedPairBacking(right_content) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
+                const backing = liftedPairBacking(right_content, left_tag) orelse return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
                 try work.append(self.allocator, .{ .first = left, .second = backing });
                 continue;
             }
@@ -4682,7 +4682,7 @@ const Solver = struct {
 
     /// Whether `root`'s class is nominal while `id` is a structural Monotype.
     /// A structural instance joins a nominal class only through
-    /// `link_structural_to_inspectable_named`, which lifts it into that
+    /// `link_structural_to_lifted_named`, which lifts it into that
     /// nominal type: the class is then an instance of the nominal type, though
     /// its structural vars keep their `leaf_origins` entry. A leaf of the
     /// structural Monotype linked there would resolve to the nominal type, and
@@ -4971,8 +4971,8 @@ const Solver = struct {
             try self.pushUnifyPair(stack, a, backing);
             return;
         }
-        if (try self.unifyInspectableNamedBacking(stack, finish_index, a, b, left, right, structural_isolated)) return;
-        if (try self.unifyInspectableNamedBacking(stack, finish_index, b, a, right, left, structural_isolated)) return;
+        if (try self.unifyLiftedNamedBacking(stack, finish_index, a, b, left, right, structural_isolated)) return;
+        if (try self.unifyLiftedNamedBacking(stack, finish_index, b, a, right, left, structural_isolated)) return;
         if (try self.unifyPublicNamedBacking(a, b, right)) return;
         if (try self.unifyPublicNamedBacking(b, a, left)) return;
 
@@ -5132,7 +5132,7 @@ const Solver = struct {
     /// as opposed to settling a callable slot or an alias's own backing.
     fn joinsTypeRoots(action: UnifyFinishAction) bool {
         return switch (action) {
-            .link_rhs_to_lhs, .link_structural_to_inspectable_named, .merge_root_slot_tags => true,
+            .link_rhs_to_lhs, .link_structural_to_lifted_named, .merge_root_slot_tags => true,
             .none, .link_var_to_root => false,
         };
     }
@@ -5188,7 +5188,7 @@ const Solver = struct {
                 }
                 try self.reunifyMovedPair(stack, link.var_, link.target, structural_isolated);
             },
-            .link_structural_to_inspectable_named => |link| {
+            .link_structural_to_lifted_named => |link| {
                 const structural_root = self.program.types.rootCompressed(link.structural);
                 const named_root = self.program.types.rootCompressed(link.named);
                 if (structural_root == named_root or self.program.types.isOwnedNamedBacking(structural_root)) return;
@@ -5304,7 +5304,7 @@ const Solver = struct {
         return true;
     }
 
-    fn unifyInspectableNamedBacking(
+    fn unifyLiftedNamedBacking(
         self: *Solver,
         stack: *std.ArrayList(UnifyFrame),
         finish_index: usize,
@@ -5317,10 +5317,8 @@ const Solver = struct {
         const structural_tag = std.meta.activeTag(structural_content);
         if (structural_tag == .named or structural_tag == .link or structural_tag == .unbound) return false;
         if (std.meta.activeTag(named_content) != .named) return false;
-        const named = named_content.named;
-        if (named.kind == .alias) return false;
-        const backing = named.backing.get() orelse return false;
-        if (backing.use != .inspectable) return false;
+        if (named_content.named.kind == .alias) return false;
+        const backing_ty = liftedPairBacking(named_content, structural_tag) orelse return false;
 
         const working_structural = if (structural_isolated)
             structural_ty
@@ -5328,12 +5326,12 @@ const Solver = struct {
             try self.program.types.add(structural_content);
         if (!structural_isolated) {
             self.lift_count += 1;
-            stack.items[finish_index].finish.action = .{ .link_structural_to_inspectable_named = .{
+            stack.items[finish_index].finish.action = .{ .link_structural_to_lifted_named = .{
                 .structural = structural_ty,
                 .named = named_ty,
             } };
         }
-        try self.pushIsolatedStructuralPair(stack, working_structural, backing.ty);
+        try self.pushIsolatedStructuralPair(stack, working_structural, backing_ty);
         return true;
     }
 
@@ -5588,16 +5586,28 @@ const Solver = struct {
         try self.program.types.set(private_root, .{ .tag_union = try self.addLabelOrderedTags(joined.items) });
     }
 
-    /// The backing `unifyRoots` relates a bare structure to when it meets
-    /// this named type: an alias's backing (`transparentAliasBacking`) and an
-    /// inspectable backing (`unifyInspectableNamedBacking`). A named type
-    /// whose backing only fixes its runtime layout relates to no bare
-    /// structure.
-    fn liftedPairBacking(named_content: Type.Content) ?Type.TypeVarId {
+    /// The backing `unifyRoots` relates a bare structure of kind
+    /// `structural` to when it meets this named type: an alias's backing
+    /// (`transparentAliasBacking`), an inspectable backing, and an opaque
+    /// type's checked public backing when the structure is a record or a tag
+    /// union (both `unifyLiftedNamedBacking`). Those are the structures
+    /// checking lifts into a named type, an opaque one included in its own
+    /// module, and a lift changes no layout (design.md "Uncommitted Record
+    /// Tails"). An opaque type relates to no other bare structure.
+    fn liftedPairBacking(named_content: Type.Content, structural: std.meta.Tag(Type.Content)) ?Type.TypeVarId {
         const named = named_content.named;
         const backing = named.backing.get() orelse return null;
-        if (named.kind != .alias and backing.use != .inspectable) return null;
-        return backing.ty;
+        if (named.kind == .alias) return backing.ty;
+        return switch (backing.use) {
+            .inspectable => backing.ty,
+            .runtime_layout_only => switch (structural) {
+                .record, .tag_union => switch (backing.authority) {
+                    .checked_public => backing.ty,
+                    .generated_private => null,
+                },
+                .link, .mono, .image, .unbound, .primitive, .hole, .zst, .named, .tuple, .list, .box, .func, .lambda_set, .erased => null,
+            },
+        };
     }
 
     fn transparentAliasBacking(content: Type.Content) ?Type.TypeVarId {
@@ -7448,6 +7458,74 @@ test "uninhabited types unify structurally and join their callable slots" {
     try std.testing.expectEqual(program.types.root(left_callable), program.types.root(right_callable));
     const members = program.types.view().memberSpan(program.types.rootContent(left_callable).lambda_set);
     try std.testing.expectEqual(@as(usize, 2), members.len);
+}
+
+test "an opaque type relates to a bare record or tag union, the structures checking lifts, and to no other" {
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    const field_name = try lifted.names.internRecordFieldLabel("run");
+    const tag_name = try lifted.names.internTagLabel("Run");
+    const module = try lifted.names.internModuleIdentity(&(@as([32]u8, @splat(0x3D))));
+    const type_name = try lifted.names.internTypeName("Show");
+    var program = Ast.Program.init(allocator, lifted);
+    lifted = undefined;
+    defer program.deinit();
+    var solver = try Solver.init(allocator, &program);
+    defer solver.deinit();
+
+    const Shape = enum { record, tag_union };
+    const Fixture = struct {
+        program: *Ast.Program,
+        field: @TypeOf(field_name),
+        tag: @TypeOf(tag_name),
+        def: MonoType.TypeDef,
+
+        /// `shape` holding a function whose callable slot is `callable`.
+        fn structure(self: @This(), shape: Shape, callable: Type.TypeVarId) Allocator.Error!Type.TypeVarId {
+            const types = &self.program.types;
+            const func = try types.add(.{ .func = .{ .args = .empty(), .callable = callable, .ret = try types.add(.zst) } });
+            return switch (shape) {
+                .record => try types.add(.{ .record = try types.addFields(&.{.{ .name = self.field, .ty = func, .default = .none }}) }),
+                .tag_union => try types.add(.{ .tag_union = try types.addTags(&.{.{ .name = self.tag, .checked_name = self.tag, .payloads = try types.addSpan(&.{func}) }}) }),
+            };
+        }
+
+        fn opaqueOver(self: @This(), backing: Type.TypeVarId, authority: MonoType.BackingAuthority) Allocator.Error!Type.TypeVarId {
+            return try self.program.types.add(.{ .named = .{
+                .named_type = .{ .module = .{} },
+                .def = self.def,
+                .kind = .@"opaque",
+                .args = .empty(),
+                .backing = .some(.{ .ty = backing, .use = .runtime_layout_only, .authority = authority }),
+            } });
+        }
+    };
+    const fixture: Fixture = .{ .program = &program, .field = field_name, .tag = tag_name, .def = .{ .module = module, .type_name = type_name } };
+
+    for ([_]Shape{ .record, .tag_union }, 1..) |shape, lambda| {
+        const bare_callable = try program.types.add(.{ .lambda_set = try program.types.addMembers(&.{.{
+            .lambda = @fromBackingInt(@intCast(lambda)),
+            .captures = .empty(),
+            .inst = Ast.Polymorphism.identity(0),
+        }}) });
+        const opaque_callable = try program.types.add(.unbound);
+        const bare = try fixture.structure(shape, bare_callable);
+        const opaque_ty = try fixture.opaqueOver(try fixture.structure(shape, opaque_callable), .checked_public);
+
+        try std.testing.expect(try solver.typesCompatible(opaque_ty, bare));
+        try std.testing.expect(try solver.typesCompatible(bare, opaque_ty));
+        try solver.unify(opaque_ty, bare);
+        try std.testing.expectEqual(program.types.rootCompressed(opaque_ty), program.types.rootCompressed(bare));
+        try std.testing.expectEqual(program.types.rootCompressed(opaque_callable), program.types.rootCompressed(bare_callable));
+        try std.testing.expect(program.types.rootContent(bare) == .named);
+    }
+
+    const u64_ty = try program.types.add(.{ .primitive = .u64 });
+    const opaque_u64 = try fixture.opaqueOver(try program.types.add(.{ .primitive = .u64 }), .checked_public);
+    try std.testing.expect(!try solver.typesCompatible(opaque_u64, u64_ty));
+    const record = try fixture.structure(.record, try program.types.add(.unbound));
+    const private = try fixture.opaqueOver(try fixture.structure(.record, try program.types.add(.unbound)), .generated_private);
+    try std.testing.expect(!try solver.typesCompatible(private, record));
 }
 
 test "root-slot read unification shares callables without joining a lifted pair" {
