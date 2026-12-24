@@ -2,9 +2,9 @@
 //! type store.
 //!
 //! Checking canonicalizes the store before sealing it
-//! (`types.Store.canonicalizeAndSealReached`), so every child a descriptor
-//! names is its class's checked representative and every record and tag
-//! union row the view can reach is flat. A checked type id of a source type is that representative's bit
+//! (`types.Store.canonicalizeAndSeal`), so every child a descriptor names is
+//! its class's checked representative and every record and tag union row is
+//! flat. A checked type id of a source type is that representative's bit
 //! pattern, and the view renders it as a `CheckedTypePayload` without
 //! allocating: child ids alias the store's own variable pools, and record
 //! fields, tags and constraints are handles that read the store's rows one at

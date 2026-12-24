@@ -2722,12 +2722,16 @@ pub const ReportBuilder = struct {
     ) Allocator.Error!Report {
         var report = try Report.init(self.gpa, "Unbound Where Receiver", "", .runtime_error, .source);
         errdefer report.deinit();
+        const requirement_name, const requirement_kind = switch (data.requirement) {
+            .method => |method_name| .{ D.ident(method_name).withAnnotation(.symbol), D.bytes("method to it.") },
+            .where_alias => |alias_name| .{ D.ident(alias_name).withAnnotation(.inline_code), D.bytes("requirements to it.") },
+        };
         try D.renderSliceInto(&.{
             D.bytes("The type variable"),
             D.ident(data.type_var_name).withAnnotation(.inline_code),
             D.bytes("is not introduced by this annotation's type or a connected method constraint, so this where clause cannot add the"),
-            D.ident(data.method_name).withAnnotation(.symbol),
-            D.bytes("method to it."),
+            requirement_name,
+            requirement_kind,
         }, self, &report, &report.headline);
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);

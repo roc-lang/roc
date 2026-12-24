@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const core = @import("lir_core");
+const base = @import("base");
 const body_clone = @import("body_clone.zig");
 const collections = @import("collections");
 
@@ -754,10 +755,16 @@ const Analysis = struct {
     /// join's body then observe it. Every other statement observes what it
     /// reads.
     ///
-    /// A join parameter has a write on every edge into its join, so whether
-    /// it differs is the union over every write the exit reaches. The walk
-    /// repeats until no write marks another parameter, and only its last
-    /// round, which reads against the complete set, can report nothing.
+    /// A local may be defined on several paths, and a join parameter has a
+    /// write on every edge into its join, so how a local differs is the union
+    /// over every definition the exit reaches. A walk can reach a read before
+    /// a definition that widens what it reads, so the walk repeats until no
+    /// definition widens any local, and only its last round, which reads
+    /// against the complete union, can report nothing. Each repeat strictly
+    /// widens some local's difference. A per-field difference comes only from
+    /// a struct definition and nests no deeper than the struct layouts of the
+    /// locals it describes, and a struct cannot hold itself by value, so each
+    /// local can widen only finitely often and the walk terminates.
     fn exitObserves(
         self: *Analysis,
         exit_body: CFStmtId,
@@ -770,7 +777,7 @@ const Analysis = struct {
         var seen = collections.DenseMap(CFStmtId, void).init(self.scratch);
         var work = std.ArrayList(CFStmtId).empty;
         while (true) {
-            probe.marked_param = false;
+            probe.widened = false;
             seen.clearRetainingCapacity();
             try work.append(self.scratch, exit_body);
             while (work.pop()) |current| {
@@ -790,7 +797,7 @@ const Analysis = struct {
                     try body_clone.appendSuccessors(self.store, &work, current, self.scratch);
                 }
             }
-            if (!probe.marked_param) return false;
+            if (!probe.widened) return false;
         }
     }
 
@@ -885,8 +892,9 @@ const Analysis = struct {
 /// How a local's value on the threaded path differs from the original path.
 const Difference = union(enum) {
     whole,
-    /// A struct built in the exit; per field, how it differs, or null when the
-    /// field is the same.
+    /// A struct built in the exit, joined over every definition the walk
+    /// reached; per field, how it differs, or null when the field is the same
+    /// on every path.
     fields: []const ?Difference,
 };
 
@@ -895,8 +903,8 @@ const ExitProbe = struct {
     skipped: *const collections.DenseMap(LocalId, void),
     differs: collections.DenseMap(LocalId, Difference),
     hit: bool = false,
-    /// Whether this round of the walk marked a join parameter it had not.
-    marked_param: bool = false,
+    /// Whether this round of the walk widened how some local differs.
+    widened: bool = false,
 
     fn noteSkipped(probe: *ExitProbe, local: LocalId) void {
         if (probe.skipped.contains(local)) probe.hit = true;
@@ -904,6 +912,21 @@ const ExitProbe = struct {
 
     fn noteObserved(probe: *ExitProbe, local: LocalId) void {
         if (probe.differs.contains(local)) probe.hit = true;
+    }
+
+    /// Join `difference` into how `local` differs, noting whether that widened
+    /// it.
+    fn widen(probe: *ExitProbe, local: LocalId, difference: Difference) ResourceError!void {
+        const entry = try probe.differs.getOrPut(local);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = difference;
+            probe.widened = true;
+            return;
+        }
+        if (try joinDifference(probe.analysis.scratch, entry.value_ptr.*, difference)) |joined| {
+            entry.value_ptr.* = joined;
+            probe.widened = true;
+        }
     }
 
     /// Record what a pure definition's target differs by and report true,
@@ -922,16 +945,13 @@ const ExitProbe = struct {
                     },
                     .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => .whole,
                 };
-                if (target) |difference| try probe.differs.put(assign.target, difference);
+                if (target) |difference| try probe.widen(assign.target, difference);
                 return true;
             },
             .assign_literal => return true,
             .set_local => |assign| switch (assign.mode) {
                 .initialize_join_param => {
-                    if (probe.differs.contains(assign.value) and !probe.differs.contains(assign.target)) {
-                        try probe.differs.put(assign.target, .whole);
-                        probe.marked_param = true;
-                    }
+                    if (probe.differs.contains(assign.value)) try probe.widen(assign.target, .whole);
                     return true;
                 },
                 .replace_existing => return false,
@@ -944,7 +964,7 @@ const ExitProbe = struct {
                     field.* = probe.differs.get(GuardedList.at(locals, index));
                     if (field.* != null) any = true;
                 }
-                if (any) try probe.differs.put(assign.target, .{ .fields = fields });
+                if (any) try probe.widen(assign.target, .{ .fields = fields });
                 return true;
             },
             .init_uninitialized,
@@ -976,6 +996,79 @@ const ExitProbe = struct {
             .crash,
             => return false,
         }
+    }
+};
+
+/// The union of `old` and `new`, or null when `new` adds nothing to `old`.
+/// A whole difference covers any per-field one; two per-field differences
+/// join field by field. Nested structs nest as deeply as the source does, so
+/// the walk keeps its frames in heap storage (design.md "Stack Safety").
+fn joinDifference(allocator: Allocator, old: Difference, new: Difference) ResourceError!?Difference {
+    const root_old = switch (old) {
+        .whole => return null,
+        .fields => |fields| fields,
+    };
+    const root_new = switch (new) {
+        .whole => return .whole,
+        .fields => |fields| fields,
+    };
+    var frames = std.ArrayList(JoinFrame).empty;
+    defer frames.deinit(allocator);
+    try frames.append(allocator, JoinFrame.init(root_old, root_new));
+    while (true) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.next == frame.old.len) {
+            const finished = frames.pop().?;
+            const result: ?Difference = if (finished.joined) |fields| .{ .fields = fields } else null;
+            if (frames.items.len == 0) return result;
+            const parent = &frames.items[frames.items.len - 1];
+            if (result) |widened| try parent.set(allocator, widened);
+            parent.next += 1;
+            continue;
+        }
+        const field = frame.new[frame.next] orelse {
+            frame.next += 1;
+            continue;
+        };
+        const existing = frame.old[frame.next] orelse {
+            try frame.set(allocator, field);
+            frame.next += 1;
+            continue;
+        };
+        const old_fields = switch (existing) {
+            .whole => {
+                frame.next += 1;
+                continue;
+            },
+            .fields => |fields| fields,
+        };
+        switch (field) {
+            .whole => {
+                try frame.set(allocator, .whole);
+                frame.next += 1;
+            },
+            .fields => |new_fields| try frames.append(allocator, JoinFrame.init(old_fields, new_fields)),
+        }
+    }
+}
+
+/// One struct level of `joinDifference`: the field pairs left to join, and
+/// the widened copy of `old`, made at the first field that widens.
+const JoinFrame = struct {
+    old: []const ?Difference,
+    new: []const ?Difference,
+    next: usize = 0,
+    joined: ?[]?Difference = null,
+
+    fn init(old: []const ?Difference, new: []const ?Difference) JoinFrame {
+        if (old.len != new.len) base.invariant("{s}", .{"definitions of one local built structs with different field counts"});
+        return .{ .old = old, .new = new };
+    }
+
+    /// Record `widened` as the joined difference of the field at `next`.
+    fn set(frame: *JoinFrame, allocator: Allocator, widened: Difference) ResourceError!void {
+        if (frame.joined == null) frame.joined = try allocator.dupe(?Difference, frame.old);
+        frame.joined.?[frame.next] = widened;
     }
 };
 
@@ -1098,7 +1191,7 @@ fn flagLoop(exit_reads: ExitReads, true_flag: TrueFlag, header_test: HeaderTest)
     return .{ .store = store, .proc = proc, .done_arm = loop.done_arm, .exit = loop.exit, .merge = loop.merge, .first_fresh_join = joins.next_join_point };
 }
 
-const ExitReads = enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done };
+const ExitReads = enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done, branch_alias_done, branch_tuples_done };
 const TrueFlag = enum { tag, bool_literal };
 const HeaderTest = enum { discriminant, bool_not, bool_not_inline_exit };
 
@@ -1117,6 +1210,7 @@ fn addFlagLoop(
     const loop_body = joins.freshJoinPoint();
     const merge = joins.freshJoinPoint();
     const after = joins.freshJoinPoint();
+    const shared = joins.freshJoinPoint();
 
     const local = struct {
         fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
@@ -1151,6 +1245,73 @@ fn addFlagLoop(
                 carry = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = value, .mode = .initialize_join_param, .next = carry } }, .test_fixture);
             }
             break :blk carry;
+        },
+        .branch_alias_done, .branch_tuples_done => blk: {
+            // `shared` is a parameterless join whose body reads `alias`, which
+            // each arm of a switch on `$state` defines before jumping to it.
+            // With `branch_alias_done` the first arm binds `alias` to a
+            // literal and the default arm to `$done`; with
+            // `branch_tuples_done` the arms build `(Bool.False, $done)` and
+            // `($done, Bool.False)` and the body reads field 0, which is
+            // `$done` on the default arm's path. The pass reads no layouts, so
+            // the tuple's local takes any.
+            const alias = try local(store, .bool);
+            const read = try store.addCFStmt(.{ .assign_ref = .{
+                .target = exit_value,
+                .op = if (exit_reads == .branch_alias_done) .local(alias) else .field(alias, 0),
+                .next = ret,
+            } }, .test_fixture);
+            const first_arm = if (exit_reads == .branch_alias_done)
+                try store.addCFStmt(.{ .assign_literal = .{
+                    .target = alias,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture)
+            else struct_first: {
+                // `Bool.False` as a tuple field.
+                const false_first = try local(store, .bool);
+                const build = try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ false_first, done }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+                break :struct_first try store.addCFStmt(.{ .assign_literal = .{
+                    .target = false_first,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = build,
+                } }, .test_fixture);
+            };
+            const default_arm = if (exit_reads == .branch_alias_done)
+                try store.addCFStmt(.{ .assign_ref = .{
+                    .target = alias,
+                    .op = .local(done),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture)
+            else struct_default: {
+                // `Bool.False` as a tuple field.
+                const false_default = try local(store, .bool);
+                const build = try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ done, false_default }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+                break :struct_default try store.addCFStmt(.{ .assign_literal = .{
+                    .target = false_default,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = build,
+                } }, .test_fixture);
+            };
+            const choose = try store.addCFStmt(.{ .switch_stmt = .{
+                .cond = state,
+                .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = first_arm }}),
+                .default_branch = default_arm,
+            } }, .test_fixture);
+            break :blk try store.addCFStmt(.{ .join = .{
+                .id = shared,
+                .params = .empty(),
+                .body = read,
+                .remainder = choose,
+            } }, .test_fixture);
         },
         .steps, .done => try store.addCFStmt(.{ .assign_ref = .{
             .target = exit_value,
@@ -1302,7 +1463,7 @@ fn addFlagLoop(
             .body = after_body,
             .remainder = header_join,
         } }, .test_fixture),
-        .steps, .done, .tuple_steps, .tuple_done => header_join,
+        .steps, .done, .tuple_steps, .tuple_done, .branch_alias_done, .branch_tuples_done => header_join,
     };
     return .{ .body = body, .done_arm = done_arm, .exit = exit, .merge = merge, .ret_layout = store.getLocal(exit_value).layout_idx };
 }
@@ -1413,6 +1574,66 @@ test "known tag jump keeps an inline exit arm in place when the exit reads the f
     const edge = fixture.doneEdge();
     try testing.expectEqual(fixture.merge, edge.target);
     try testing.expect(edge.writes_params);
+}
+
+// The default arm binds a local the shared join's body reads to `$done`, so
+// the exit observes the flag and the edge must keep writing it.
+test "known tag jump keeps the edge when a shared join in the exit reads an alias of the flag one arm defines" {
+    var fixture = try flagLoop(.branch_alias_done, .tag, .bool_not);
+    defer fixture.deinit();
+    try fixture.run();
+    const edge = fixture.doneEdge();
+    try testing.expectEqual(fixture.merge, edge.target);
+    try testing.expect(edge.writes_params);
+}
+
+// The two arms build tuples holding `$done` in different fields, and the
+// shared join's body reads the field that holds it on the default arm's path,
+// so the exit observes the flag and the edge must keep writing it.
+test "known tag jump keeps the edge when a shared join in the exit reads the flag's field of a tuple only one arm puts it in" {
+    var fixture = try flagLoop(.branch_tuples_done, .tag, .bool_not);
+    defer fixture.deinit();
+    try fixture.run();
+    const edge = fixture.doneEdge();
+    try testing.expectEqual(fixture.merge, edge.target);
+    try testing.expect(edge.writes_params);
+}
+
+test "known tag jump joins differences of structs nested far deeper than the call stack could hold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const depth = 100_000;
+    // Each level is a pair whose first field holds the next level. At the
+    // bottom, `old` differs only in the first field and `new` only in the
+    // second, so the join widens every level.
+    var old_bottom = try allocator.alloc(?Difference, 2);
+    old_bottom[0] = .whole;
+    old_bottom[1] = null;
+    var new_bottom = try allocator.alloc(?Difference, 2);
+    new_bottom[0] = null;
+    new_bottom[1] = .whole;
+    var old: Difference = .{ .fields = old_bottom };
+    var new: Difference = .{ .fields = new_bottom };
+    for (0..depth) |_| {
+        const old_level = try allocator.alloc(?Difference, 2);
+        old_level[0] = old;
+        old_level[1] = null;
+        old = .{ .fields = old_level };
+        const new_level = try allocator.alloc(?Difference, 2);
+        new_level[0] = new;
+        new_level[1] = null;
+        new = .{ .fields = new_level };
+    }
+
+    var joined = (try joinDifference(allocator, old, new)).?;
+    try testing.expectEqual(@as(?Difference, null), try joinDifference(allocator, joined, new));
+    for (0..depth) |_| {
+        try testing.expectEqual(@as(?Difference, null), joined.fields[1]);
+        joined = joined.fields[0].?;
+    }
+    try testing.expectEqual(Difference.whole, joined.fields[0].?);
+    try testing.expectEqual(Difference.whole, joined.fields[1].?);
 }
 
 /// `t = Tag; a = t; match a { Tag => r0, _ => r1 }` as a switch on `a`'s
