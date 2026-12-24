@@ -9635,14 +9635,9 @@ pub const Builder = struct {
     /// `edge` supplies its literal arguments (`.literal` where checking
     /// recorded none).
     pub fn aliasUseInstance(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        return try self.aliasStepUseInstance(self.callableEvalAliasStep(alias.module, alias.template), alias.target, subst, evidence, call_fn, edge);
-    }
-
-    /// `aliasUseInstance` for the alias chain whose first step is `first`,
-    /// reaching procedure `target`.
-    fn aliasStepUseInstance(self: *Builder, first: AliasStep, target: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+        const first = self.callableEvalAliasStep(alias.module, alias.template);
         const bound = try self.aliasScopeBound(first, subst, call_fn);
-        const alias: Declaration.AliasUse = .{
+        const use: Declaration.AliasUse = .{
             .first = first,
             .evidence = evidence,
             .literals = try self.aliasLiteralArgs(first, edge),
@@ -9650,12 +9645,12 @@ pub const Builder = struct {
             .call_fn = call_fn,
         };
         return try self.aliasChainInstance(.{
-            .callee = target,
+            .callee = alias.target,
             .first = first,
             .bound = bound,
-            .dicts = try self.aliasUseDictionaries(target, bound, alias),
-            .literals = alias.literals,
-            .literal_source = alias.literal_source,
+            .dicts = try self.aliasUseDictionaries(alias.target, bound, use),
+            .literals = use.literals,
+            .literal_source = use.literal_source,
             .call_fn = call_fn,
         });
     }
