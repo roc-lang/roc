@@ -1778,6 +1778,9 @@ pub const Interpreter = struct {
                 const elem_layout = self.layout_store.runtimeRepresentationLayoutIdx(layout_val.getIdx());
                 const elem_size = self.helper.sizeOf(elem_layout);
                 if (elem_size == 0) return;
+                // A string is the only scalar with a shape to check, so visiting
+                // the elements of a list of bytes or numbers could find nothing.
+                if (elem_layout != .str and self.layout_store.getLayout(elem_layout).tag == .scalar) return;
 
                 for (0..list.len()) |i| {
                     var next_len = path_len;
