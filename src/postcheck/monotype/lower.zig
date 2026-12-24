@@ -31690,6 +31690,10 @@ const BodyContext = struct {
         nominal: checked.CheckedNominalType,
         args: []NodeId,
         lookup: Builder.NominalDeclLookup = undefined,
+        /// The declaration's own padding types. Its formals are what this task
+        /// binds, so the lookup's, which can be another instance's, are not
+        /// the ones to instantiate.
+        padding_tys: []const checked.CheckedTypeId = &.{},
         padding_nodes: []NodeId = &.{},
         pending: []u32 = &.{},
         /// The view and instantiation context the declaring module replaced.
@@ -31710,8 +31714,9 @@ const BodyContext = struct {
             if (fields.len == 0) return .{ .ret = .{ .declared_order = &.{} } };
             // Only an explicit unnamed field opts into declared-order layout.
             // Source field order stays in the checked declaration otherwise.
-            if (task.lookup.padding_field_tys.len == 0) return .{ .ret = .{ .declared_order = &.{} } };
-            const padding_tys = task.lookup.padding_field_tys;
+            task.padding_tys = task.lookup.declaration.paddingFieldTypes(task.lookup.view.types);
+            const padding_tys = task.padding_tys;
+            if (padding_tys.len == 0) return .{ .ret = .{ .declared_order = &.{} } };
             const module_bytes = task.lookup.view.key.bytes;
             const declaration_id: u32 = @backingInt(task.lookup.declaration.id);
             task.padding_nodes = try self.graph.arena().alloc(NodeId, padding_tys.len);
@@ -31736,7 +31741,7 @@ const BodyContext = struct {
         }
         try self.graph.unify(task.padding_nodes[task.pending[frame.index]], input.?.get(.node));
         frame.index += 1;
-        if (frame.index < task.pending.len) return instNodeStep(task.lookup.padding_field_tys[task.pending[frame.index]]);
+        if (frame.index < task.pending.len) return instNodeStep(task.padding_tys[task.pending[frame.index]]);
         self.leaveDeclBackingScopes(task);
         return .{ .ret = .{ .declared_order = try self.instDeclaredOrderEntries(task, task.padding_nodes) } };
     }

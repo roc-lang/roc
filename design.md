@@ -7696,7 +7696,11 @@ scheme of its own, or that seals an uncommitted record tail (Sealed Result
 Rows), has its signature walked once more at publication for its closed row
 nodes, in the order Boxy gives them scheme positions
 (`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
-other template's signature is walked for them. Boxy reads the list, and an
+other template's signature is walked for them. A generalized local scope
+that holds one has its closed row nodes published by the same walk
+(`DispatchRefScope.closed_row_nodes`); an uncommitted record tail of its
+scheme is one of its variables, so a record ending in one is an open row
+there. Boxy reads the list, and an
 importing unit reads the imported artifact's list, so both derive a worker's
 hidden inputs from the same checked data, and the Boxy interface digest
 hashes the list's length beside the scheme's variable count. A scheme alias
@@ -17088,7 +17092,8 @@ its checked signature alone, which importing and defining units read alike,
 and no analysis of a body decides them. Checking publishes each template's
 closed row nodes in the order they take positions
 (`CheckedProcedureTemplate.closed_row_nodes`), and Boxy reads that list
-rather than searching the signature. A closed row node stores its values
+rather than searching the signature; a generalized local scope's are published
+the same way (`DispatchRefScope.closed_row_nodes`). A closed row node stores its values
 exactly as the plain record or tag union does: its scheme position holds the
 checked record or tag union itself, which the worker's scope converts to its
 closed type marked with the position (`Store.tailNode`, a distinct type only
@@ -17117,7 +17122,31 @@ shares, so they stay immediates. The body's own types keep an open node's
 written fields and row variable, whose descriptor stays an input for types
 the body writes over the row variable alone. The nodes' scheme positions are
 hidden inputs after the worker's variables, the closed ones first; lambdas
-and generalized local functions of the worker share them. A worker whose only
+and generalized local functions of the worker share them. A generalized local
+function's own signature has row nodes in the same way: each record or tag
+union in it whose row ends in one of the scheme's own variables, and each of
+its closed row nodes that is not already its creator's, takes a position
+after the scheme's variables (`Program.declaredScheme`,
+`DeclaredScheme.scope`). Every use fills them with the whole types at their
+positions of the use's function type (`Builder.instantiateLocal`): a call, a
+use as a value, an alias, and an edge handing a requirement on. A lambda
+instantiated where it is constructed fills them from the checked type of the
+instance the construction stores
+(`StaticDispatchPlanTable.siteInstanceType`), since its own substitution
+gives each variable a type but no row node its nominal. Its body binds the
+scheme's variables to the construction's types, except each variable a row
+node's type mentions: the body reads that record or tag union through its
+descriptor, where a nominal's declared field order and inspect override are.
+
+A method requirement whose signature names a row node is a requirement at the
+whole value too. Wherever a use reads a requirement's types (to build,
+adapt, or resolve its dictionary, or to determine a variable from the method
+it selects), each row node in them takes the whole type the use gives it
+(`Program.typeAtUse`), never the plain record its variables alone spell: the
+dictionary of `l.name()` at a nominal `Tag` is `Tag -> Str`, whose value has
+`Tag`'s declared field order. An erased entry of a worker, and an adapter
+between two function types of its scope, describe the values they move by the
+same row nodes. A worker whose only
 hidden inputs are closed row nodes takes a type table like any other: a root
 reaches it through its root wrapper, which supplies the plain values' static
 descriptors.
@@ -20023,15 +20052,15 @@ A worker's hidden inputs are, in order:
 They are the first words of its type table, which a worker with any hidden
 input takes as one hidden argument after its explicit checked parameters
 ("Type Tables"). A generalized local function (a dispatch scope with its own
-`scheme_vars` and `evidence_params`) is a worker with its own hidden inputs in
-the same way. A nested lambda that is not generalized has no scheme of its own: the
+`scheme_vars`, `closed_row_nodes` and `evidence_params`) is a worker with its
+own hidden inputs in the same way. A nested lambda that is not generalized has no scheme of its own: the
 descriptors and dictionaries its body mentions belong to the enclosing worker,
 and it reads them through the enclosing worker's table, which its own table
 refers to (see Type Tables and Function Values).
 
 Checking can give a local function a dispatch scope that quantifies nothing
-and takes no hidden argument: no variable, dictionary, or literal argument
-(`LocalScheme.isEmpty`), such as `g = |s| Str.concat(r.to_str(), s)` inside a
+and takes no hidden argument: no variable, row node, dictionary, or literal
+argument (`LocalScheme.isEmpty`), such as `g = |s| Str.concat(r.to_str(), s)` inside a
 generalized local. Its procedure is called and stored like a monomorphic one,
 but the scope stays a link of the evidence and literal chains, whose depths
 count every checked scope: its worker carries an empty entry in
@@ -21395,7 +21424,7 @@ construction edge, `Gen.{ step: || ... }`) is instantiated exactly once, where
 it is constructed (Value Bindings Generalize By Expression), so its worker is
 lowered at that instantiation: its signature, captures and body bind its own
 scheme variables to the types the construction's checked substitution gives
-them, in its creator's scope (`Worker.own_bound`, `Builder.constructionTypes`).
+them, in its creator's scope (`Worker.own_bound`, `Builder.constructionInstance`).
 A lambda's scope binds everything its creator's scope binds, so the lambdas
 nested in such a lambda see the same types. A variable the construction fixes
 to a closed type is therefore closed in the body, which builds a tag of an

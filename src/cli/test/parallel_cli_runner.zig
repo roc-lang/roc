@@ -411,6 +411,29 @@ const padded_nominals_share_a_row_stdout =
     \\
 ;
 
+const padded_record_function_values_stdout =
+    \\2 2 2 2 2 2 2
+    \\2 5
+    \\2 0 1 <secret> 0 1 <secret> 0 3 { id: 3 }
+    \\[2, 1]
+    \\("a name too long to be stored inline", <named a name too long to be stored inline 7>, [<named a name too long to be stored inline 7>, <named a name too long to be stored inline0 7>])
+    \\("plain", { name: "plain", z: 1 }, [{ name: "plain", z: 1 }, { name: "plain0", z: 1 }])
+    \\
+;
+
+const local_scheme_row_nodes_stdout =
+    \\<color> Red <id> { id: 3 }
+    \\1pad2 3pad43pad4 1pad2 3pad4 1pad2 3pad43pad4
+    \\(False, True) (True, False)
+    \\<pad 2> { w: 7, z: "z" }
+    \\(4, <pad 4>, 12) (7, { w: 7, z: "z" }, 21)
+    \\(2, "{ x: 1 }", "<pad 2>") (7, "{ z: \"z\" }", "{ w: 7, z: \"z\" }")
+    \\((4, "<pad 2>", "<pad 2>"), (6, "<pad 4>", "<pad 2>"), 2)
+    \\((14, "{ w: 7, z: \"z\" }", "{ w: 7, z: \"z\" }"), (9, "<pad 2>", "{ w: 7, z: \"z\" }"), 7)
+    \\(2, "<pad 2>") 2 <pad 2> 4 <pad 4> 5 { w: 5, z: "z" }
+    \\
+;
+
 const boxy_padded_records_stdout =
     \\2 a string that is too long to be stored inline 9 13 c
     \\[1, 2, 5, 8] 2 a string that is too long to be stored inline
@@ -2098,6 +2121,22 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal whose padding depends on its type parameter (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padding_type_parameter.roc", .stdout_exact = "3 7 4 5 long enough to be stored outside the record 2\n4 8 4 8 1 1\na stored string too long to be inline 4\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal whose padding depends on its type parameter (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padding_type_parameter.roc", .stdout_exact = "3 7 4 5 long enough to be stored outside the record 2\n4 8 4 8 1 1\na stored string too long to be inline 4\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal whose padding depends on its type parameter (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padding_type_parameter.roc", .stdout_exact = "3 7 4 5 long enough to be stored outside the record 2\n4 8 4 8 1 1\na stored string too long to be inline 4\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a function value reads each record at the layout its use gives it (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/padded_record_function_values.roc", .stdout_exact = padded_record_function_values_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (interpreter, --specialize=no)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (dev, --specialize=no)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (size, --specialize=no)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (speed, --specialize=no)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (dev, --specialize=yes)", .backend = .dev, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a local function's uses give its records whole types (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/local_scheme_row_nodes.roc", .stdout_exact = local_scheme_row_nodes_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (interpreter, --specialize=yes)", .backend = .interpreter, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (size, --specialize=yes)", .backend = .size, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a padded nominal keeps its declared order (speed, --specialize=yes)", .backend = .speed, .timeout_ms = 300_000, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_padded_records/main.roc", .stdout_exact = boxy_padded_records_stdout } } },

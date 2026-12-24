@@ -14632,10 +14632,16 @@ pub const DispatchRefScope = struct {
     /// use copies and may lift (design.md "Uncommitted Tag Tails"), as the
     /// scheme's publication walk found.
     holds_uncommitted_tag_tail: bool = false,
+    /// The closed row nodes of the scope's signature, as a template's
+    /// (`CheckedProcedureTemplate.closed_row_nodes`): each tag union with a
+    /// tag whose row ends in an uncommitted tag tail. An uncommitted record
+    /// tail of the scope's scheme is one of its quantified variables, so a
+    /// record ending in one is an open row.
+    closed_row_nodes: artifact_serialize.Span = .{},
 };
 
 comptime {
-    std.debug.assert(@sizeOf(DispatchRefScope) == 44);
+    std.debug.assert(@sizeOf(DispatchRefScope) == 52);
 }
 
 /// Stable identity of a generalized-local dispatch scope within a checked
@@ -20442,7 +20448,8 @@ pub const CheckedProcedureTemplateTable = struct {
     demand_pool: collections.SafeList(SchemeVarDemand) = .{},
     /// Flat pool backing each template's `sealed_slots` span.
     sealed_slots_pool: collections.SafeList(u32) = .{},
-    /// Flat pool backing each template's `closed_row_nodes` span.
+    /// Flat pool backing each template's and each generalized local scope's
+    /// `closed_row_nodes` span.
     closed_row_nodes_pool: collections.SafeList(CheckedTypeId) = .{},
 
     pub const Serialized = extern struct {
@@ -20768,6 +20775,13 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.closed_row_nodes_pool.items()[template.closed_row_nodes.start .. template.closed_row_nodes.start + template.closed_row_nodes.len];
     }
 
+    /// The closed row nodes of a generalized local scope's signature, in the
+    /// order Boxy gives them scheme positions
+    /// (`DispatchRefScope.closed_row_nodes`).
+    pub fn scopeClosedRowNodes(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const CheckedTypeId {
+        return self.closed_row_nodes_pool.items()[scope.closed_row_nodes.start .. scope.closed_row_nodes.start + scope.closed_row_nodes.len];
+    }
+
     /// A template's evidence parameters, in canonical order.
     pub fn templateEvidenceParams(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate) []const static_dispatch.EvidenceParamRecord {
         return self.evidence_params_pool.items()[template.evidence_params.start .. template.evidence_params.start + template.evidence_params.len];
@@ -20777,6 +20791,12 @@ pub const CheckedProcedureTemplateTable = struct {
     /// slot order.
     pub fn scopeSchemeVars(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const CheckedTypeId {
         return self.scheme_vars_pool.items()[scope.scheme_vars.start .. scope.scheme_vars.start + scope.scheme_vars.len];
+    }
+
+    /// The evidence parameters of a generalized-local scope, in canonical
+    /// order.
+    pub fn scopeEvidenceParams(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const static_dispatch.EvidenceParamRecord {
+        return self.evidence_params_pool.items()[scope.evidence_params.start .. scope.evidence_params.start + scope.evidence_params.len];
     }
 
     /// The template's literal requirements (design.md "Literal Arguments").
@@ -26356,6 +26376,7 @@ pub const PlatformPairing = struct {
         scheme_vars: SerializedSlice(CheckedTypeId),
         scope_roots: SerializedSlice(DispatchRefScope),
         scheme_evidence: SerializedSlice(static_dispatch.EvidenceParamRecord),
+        closed_row_nodes: SerializedSlice(CheckedTypeId),
         site_types: SerializedSlice(CheckedTypeId),
         pairing_types: PairingTypeColumn.Serialized,
         canonical_names: canonical.CanonicalNameStore.Serialized,
@@ -26430,6 +26451,7 @@ pub const PlatformPairing = struct {
                 "scheme_vars",
                 "scope_roots",
                 "scheme_evidence",
+                "closed_row_nodes",
                 "site_types",
             },
         };
@@ -26452,6 +26474,7 @@ pub const PlatformPairing = struct {
             try self.scheme_vars.serialize(if (paired) artifact.checked_procedure_templates.scheme_vars_pool.items() else &.{}, gpa, writer);
             try self.scope_roots.serialize(if (paired) artifact.checked_procedure_templates.dispatch_scopes.items() else &.{}, gpa, writer);
             try self.scheme_evidence.serialize(if (paired) artifact.checked_procedure_templates.evidence_params_pool.items() else &.{}, gpa, writer);
+            try self.closed_row_nodes.serialize(if (paired) artifact.checked_procedure_templates.closed_row_nodes_pool.items() else &.{}, gpa, writer);
             try self.site_types.serialize(if (paired) artifact.static_dispatch_plans.site_substitutions.items() else &.{}, gpa, writer);
             try self.pairing_types.serialize(&artifact.pairing_types, gpa, writer);
             try self.canonical_names.serialize(&artifact.canonical_names, gpa, writer);
@@ -26519,6 +26542,7 @@ pub const PlatformPairing = struct {
                 result.checked_procedure_templates.scheme_vars_pool = .fromBorrowedSlice(self.scheme_vars.deserialize(address));
                 result.checked_procedure_templates.dispatch_scopes = .fromBorrowedSlice(self.scope_roots.deserialize(address));
                 result.checked_procedure_templates.evidence_params_pool = .fromBorrowedSlice(self.scheme_evidence.deserialize(address));
+                result.checked_procedure_templates.closed_row_nodes_pool = .fromBorrowedSlice(self.closed_row_nodes.deserialize(address));
                 result.static_dispatch_plans.site_substitutions = .fromBorrowedSlice(self.site_types.deserialize(address));
             }
             result.body_analyses = analyses;
@@ -26620,7 +26644,7 @@ pub fn pairCheckedPlatform(
     // same root in the worker scheme, its obligations, and its uses.
     if (result.pairing_types.images.items().len != 0) {
         const templates = &result.checked_procedure_templates;
-        inline for (.{ "scheme_vars_pool", "dispatch_scopes", "evidence_params_pool" }) |column| {
+        inline for (.{ "scheme_vars_pool", "dispatch_scopes", "evidence_params_pool", "closed_row_nodes_pool" }) |column| {
             @field(templates, column) = try copyPairingColumns(@TypeOf(@field(templates, column)), @field(platform.checked_procedure_templates, column), session);
         }
         for (templates.scheme_vars_pool.items()) |*variable| {
@@ -26630,6 +26654,7 @@ pub fn pairCheckedPlatform(
             if (checkedTypePayloadIsIdentity(result.checked_types.payload(image))) variable.* = image;
         }
         for (templates.dispatch_scopes.items()) |*scope| scope.scheme_root = result.pairing_types.image(scope.scheme_root);
+        for (templates.closed_row_nodes_pool.items()) |*node| node.* = result.pairing_types.image(node.*);
         for (templates.evidence_params_pool.items()) |*param| {
             param.dispatcher_ty = result.pairing_types.image(param.dispatcher_ty);
             param.callable_ty = result.pairing_types.image(param.callable_ty);
@@ -29570,10 +29595,11 @@ fn publishSealedSlots(allocator: Allocator, checked_types: *const CheckedTypeSto
     templates.sealed_slots_pool = .fromOwnedSlice(try slots.toOwnedSlice(allocator));
 }
 
-/// Give every procedure template the closed row nodes of its signature
-/// (`CheckedProcedureTemplate.closed_row_nodes`). Only a template whose
-/// scheme holds an uncommitted tag tail, or has a sealed uncommitted record
-/// tail (`sealed_slots`), or that has no scheme of its own
+/// Give every procedure template and every generalized local scope the closed
+/// row nodes of its signature (`CheckedProcedureTemplate.closed_row_nodes`,
+/// `DispatchRefScope.closed_row_nodes`). Only a scheme that holds an
+/// uncommitted tag tail, a template that has a sealed uncommitted record tail
+/// (`sealed_slots`), or a template that has no scheme of its own
 /// (`TemplateTagTail.no_scheme`) can have one, so only those signatures are
 /// walked.
 fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedTypeStoreView, templates: *CheckedProcedureTemplateTable) Allocator.Error!void {
@@ -29592,6 +29618,13 @@ fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedType
             try walk.append(template.checked_fn_root, templates.templateEvidenceParams(template), scheme_vars, sealed_slots, &nodes);
         }
         template.closed_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
+    }
+    for (templates.dispatch_scopes.items()) |*scope| {
+        const start: u32 = @intCast(nodes.items.len);
+        if (scope.holds_uncommitted_tag_tail) {
+            try walk.append(scope.scheme_root, templates.scopeEvidenceParams(scope), templates.scopeSchemeVars(scope), &.{}, &nodes);
+        }
+        scope.closed_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
     }
     templates.closed_row_nodes_pool.deinit(allocator);
     templates.closed_row_nodes_pool = .fromOwnedSlice(try nodes.toOwnedSlice(allocator));
