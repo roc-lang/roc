@@ -21762,6 +21762,10 @@ allocation and free operations.
   its first position in the scope. A lambda whose scope adds no variable shares
   its creator's environment. Conversions are remembered per checked type and
   environment, so a nest of lambdas converts each type once.
+  A type that reaches no identity variable converts the same in every
+  environment, and an undetermined field kind counts as an identity variable,
+  so such a type is remembered once for the whole program, including for the
+  generated codecs whose conversions commit undetermined kinds.
 - Lowering is iterative under the Stack Safety rules: explicit frames and work
   stacks, no recursion over source structure.
 - The lowerer emits no conversions between representations of one type, no
