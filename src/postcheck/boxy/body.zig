@@ -5908,16 +5908,11 @@ pub const Builder = struct {
         var nodes: std.ArrayList(checked.CheckedTypeId) = .empty;
         var wholes: std.ArrayList(TypeId) = .empty;
         for (frame.checked_nodes) |node| {
-            for (frame.scope.row_nodes, captured) |row_node, whole| {
-                if (row_node.index != node.index) continue;
-                if (whole.get()) |ty| {
-                    try nodes.append(arena, node.ty);
-                    try wholes.append(arena, ty);
-                }
-                break;
-            }
+            const ty = captured[node.node].get() orelse continue;
+            try nodes.append(arena, node.ty);
+            try wholes.append(arena, ty);
         }
-        return .{ .module = module, .vars = nodes.items, .bound = wholes.items };
+        return try self.program.indexedEnv(module, nodes.items, wholes.items);
     }
 
     /// `frameRows` of the scheme of alias `alias_step` at a use of type

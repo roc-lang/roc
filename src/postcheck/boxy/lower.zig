@@ -624,6 +624,58 @@ pub const RowNode = struct {
     ty: TypeId,
 };
 
+/// The most entries a lookup scans in order: a longer list is indexed.
+const scan_limit = 8;
+
+/// Finds the row nodes of a list by their types.
+const RowNodeIndex = struct {
+    row_nodes: []const RowNode,
+    /// The first position of each type, and after each position the next one
+    /// with its type, or the list's length; empty for a list short enough to
+    /// scan.
+    heads: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
+    next: []u32 = &.{},
+
+    fn init(allocator: Allocator, row_nodes: []const RowNode) Allocator.Error!RowNodeIndex {
+        var self: RowNodeIndex = .{ .row_nodes = row_nodes };
+        if (row_nodes.len <= scan_limit) return self;
+        errdefer self.deinit(allocator);
+        self.next = try allocator.alloc(u32, row_nodes.len);
+        var position = row_nodes.len;
+        while (position > 0) {
+            position -= 1;
+            const head = try self.heads.getOrPut(allocator, row_nodes[position].ty);
+            self.next[position] = if (head.found_existing) head.value_ptr.* else @intCast(row_nodes.len);
+            head.value_ptr.* = @intCast(position);
+        }
+        return self;
+    }
+
+    fn deinit(self: *RowNodeIndex, allocator: Allocator) void {
+        self.heads.deinit(allocator);
+        allocator.free(self.next);
+    }
+
+    /// The first position of the row node type `ty`.
+    fn first(self: *const RowNodeIndex, ty: TypeId) ?usize {
+        if (self.row_nodes.len > scan_limit) return self.heads.get(ty) orelse return null;
+        return self.scan(ty, 0);
+    }
+
+    /// The next position after `position` with its type.
+    fn after(self: *const RowNodeIndex, position: usize) ?usize {
+        if (self.row_nodes.len > scan_limit) return if (self.next[position] == self.row_nodes.len) null else self.next[position];
+        return self.scan(self.row_nodes[position].ty, position + 1);
+    }
+
+    fn scan(self: *const RowNodeIndex, ty: TypeId, from: usize) ?usize {
+        for (self.row_nodes[from..], from..) |node, position| {
+            if (node.ty == ty) return position;
+        }
+        return null;
+    }
+};
+
 /// What an erased-callable allocation a worker receives for reuse holds:
 /// a dynamic capture record with its capacity, which a dynamic packing
 /// repacks, or the closed capture layout `static`, which a packing of that
@@ -952,9 +1004,10 @@ pub const SchemeSource = union(enum) {
     scope: checked.DispatchScopeId,
 };
 
-/// A checked record or tag union that is a row node of a scheme, and the
-/// node's scheme position (`RowNode.index`).
-pub const CheckedRowNode = struct { ty: checked.CheckedTypeId, index: u32 };
+/// A checked record or tag union that is a row node of a scheme: the node's
+/// place in the list of the scheme's row nodes, and its scheme position
+/// (`RowNode.index`).
+pub const CheckedRowNode = struct { ty: checked.CheckedTypeId, node: u32, index: u32 };
 
 /// A checked scheme as a literal chain's frame instantiates it: its scope,
 /// declared in no other, and the checked types that are its row nodes.
@@ -2544,9 +2597,7 @@ pub const Program = struct {
         for (named_row_nodes) |node| {
             if (std.mem.findScalar(checked.CheckedTypeId, creator_vars, node) == null) try scope_vars.append(self.allocator, node);
         }
-        const generic = try self.genericBound(scope_vars.items.len);
-        defer self.allocator.free(generic);
-        const env: types.Env = .{ .module = module_index, .vars = scope_vars.items, .bound = generic };
+        const env = try self.genericEnv(module_index, try self.arena.allocator().dupe(checked.CheckedTypeId, scope_vars.items));
         const roots = try self.allocator.alloc(TypeId, 1 + 2 * params.len);
         defer self.allocator.free(roots);
         roots[0] = try self.converter().convert(module_index, root, env);
@@ -2608,7 +2659,7 @@ pub const Program = struct {
     /// Append to `out` each checked record and tag union of the scheme
     /// `parts` that is one of `row_nodes`, the row nodes of the scope the
     /// environment `env` names, whose variables are all generic.
-    fn appendCheckedRowNodes(self: *Program, parts: SchemeParts, env: types.Env, row_nodes: []const RowNode, out: *std.ArrayList(CheckedRowNode)) Allocator.Error!void {
+    fn appendCheckedRowNodes(self: *Program, parts: SchemeParts, env: types.Env, row_nodes: *const RowNodeIndex, out: *std.ArrayList(CheckedRowNode)) Allocator.Error!void {
         var walk: checked.NamedRowNodeWalk = .{ .allocator = self.allocator, .types = self.module(env.module).types().* };
         defer walk.deinit();
         var found: std.ArrayList(checked.CheckedTypeId) = .empty;
@@ -2617,11 +2668,8 @@ pub const Program = struct {
         for (walk.open.items) |row| try found.append(self.allocator, row.ty);
         for (found.items) |ty| {
             const converted = try self.converter().convert(env.module, ty, env);
-            for (row_nodes) |node| {
-                if (node.ty != converted) continue;
-                try out.append(self.arena.allocator(), .{ .ty = ty, .index = node.index });
-                break;
-            }
+            const node = row_nodes.first(converted) orelse continue;
+            try out.append(self.arena.allocator(), .{ .ty = ty, .node = @intCast(node), .index = row_nodes.row_nodes[node].index });
         }
     }
 
@@ -2639,9 +2687,9 @@ pub const Program = struct {
         const scope = try self.rowScope(module_index, &.{}, vars.items, parts.named_row_nodes, parts.root, parts.params);
         var nodes: std.ArrayList(CheckedRowNode) = .empty;
         if (scope.row_nodes.len != 0) {
-            const generic = try self.genericBound(scope.vars.len);
-            defer self.allocator.free(generic);
-            try self.appendCheckedRowNodes(parts, .{ .module = module_index, .vars = scope.vars, .bound = generic }, scope.row_nodes, &nodes);
+            var row_nodes = try RowNodeIndex.init(self.allocator, scope.row_nodes);
+            defer row_nodes.deinit(self.allocator);
+            try self.appendCheckedRowNodes(parts, try self.genericEnv(module_index, scope.vars), &row_nodes, &nodes);
         }
         const frame = try self.arena.allocator().create(FrameScheme);
         frame.* = .{ .scope = scope, .checked_nodes = nodes.items };
@@ -2656,9 +2704,9 @@ pub const Program = struct {
         const target = self.worker(id).*;
         if (target.generic_row_nodes.len == 0) return &.{};
         if (self.worker_row_nodes.get(id)) |known| return known;
-        const generic = try self.genericBound(target.scheme_vars.len);
-        defer self.allocator.free(generic);
-        const env: types.Env = .{ .module = target.module, .vars = target.scheme_vars, .bound = generic };
+        const env = try self.genericEnv(target.module, target.scheme_vars);
+        var row_nodes = try RowNodeIndex.init(self.allocator, target.generic_row_nodes);
+        defer row_nodes.deinit(self.allocator);
         var nodes: std.ArrayList(CheckedRowNode) = .empty;
         const owners = try self.scopeOwners(self.allocator, id);
         defer self.allocator.free(owners);
@@ -2668,7 +2716,7 @@ pub const Program = struct {
                 .lambda => |key| .{ .scope = (try self.localScope(key.module, key.expr)) orelse continue },
                 .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => continue,
             };
-            try self.appendCheckedRowNodes(self.schemeParts(target.module, source), env, target.generic_row_nodes, &nodes);
+            try self.appendCheckedRowNodes(self.schemeParts(target.module, source), env, &row_nodes, &nodes);
         }
         try self.worker_row_nodes.put(self.allocator, id, nodes.items);
         return nodes.items;
@@ -2689,7 +2737,26 @@ pub const Program = struct {
             variable.* = node.ty;
             ty.* = bound[node.index];
         }
-        return .{ .module = target.module, .vars = vars, .bound = types_at };
+        return try self.indexedEnv(target.module, vars, types_at);
+    }
+
+    /// The environment of `module_index` binding `vars` to `bound`, both in
+    /// the program's arena, with the variables indexed where they are too many
+    /// to scan. The store remembers an indexed environment's conversions by
+    /// its address, which the arena keeps (`types.Store.SchemeKey`).
+    pub fn indexedEnv(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, bound: []const TypeId) Allocator.Error!types.Env {
+        const arena = self.arena.allocator();
+        const positions: ?*types.VarPositions = if (vars.len <= scan_limit) null else try arena.create(types.VarPositions);
+        if (positions) |index| index.* = try types.VarPositions.init(arena, vars);
+        return .{ .module = module_index, .vars = vars, .bound = bound, .positions = positions };
+    }
+
+    /// The environment of `module_index` binding each of `vars`, in the
+    /// program's arena, to its own position.
+    fn genericEnv(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId) Allocator.Error!types.Env {
+        const bound = try self.arena.allocator().alloc(TypeId, vars.len);
+        for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+        return try self.indexedEnv(module_index, vars, bound);
     }
 
     /// The result type of the function type `fn_ty`.
@@ -3030,8 +3097,9 @@ pub const Program = struct {
         defer for (mentioned) |*positions| positions.deinit(self.allocator);
         var open: std.ArrayList(u32) = .empty;
         defer open.deinit(self.allocator);
+        for (row_nodes, kept) |node, *keep| keep.* = try self.plainValue(node.ty, bound) != bound[node.index];
+        if (std.mem.findScalar(bool, kept, true) == null) return &.{};
         for (row_nodes, kept, mentioned) |node, *keep, *positions| {
-            keep.* = try self.plainValue(node.ty, bound) != bound[node.index];
             try self.appendTypeVariables(self.allocator, node.ty, .positions, positions);
             try positions.add(self.allocator, node.index);
             if (keep.*) try open.appendSlice(self.allocator, positions.list.items);
@@ -3540,11 +3608,15 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
         try pending.appendSlice(allocator, roots);
+        var by_type = try RowNodeIndex.init(allocator, row_nodes);
+        defer by_type.deinit(allocator);
         while (pending.pop()) |pair| {
-            if (captured) |out| for (row_nodes, out) |node, *slot| {
-                if (node.ty != pair[0] or slot.* != .none) continue;
-                slot.* = .some(pair[1]);
-            };
+            if (captured) |out| {
+                var position = by_type.first(pair[0]);
+                while (position) |at| : (position = by_type.after(at)) {
+                    if (out[at] == .none) out[at] = .some(pair[1]);
+                }
+            }
             const formal = store.get(pair[0]);
             if (formal == .variable) {
                 if (agreements) |out| if (bound[formal.variable].get()) |first| {
@@ -3923,16 +3995,15 @@ pub const Program = struct {
         const stack = &scratch.stack;
         const ids = &scratch.ids;
         const gpa = self.allocator;
+        var by_type = try RowNodeIndex.init(gpa, row_nodes);
+        defer by_type.deinit(gpa);
         try stack.append(gpa, .{ .ty = root, .expanded = false });
         while (stack.pop()) |frame| {
             if (done.contains(frame.ty)) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
-                const row_node = for (row_nodes) |candidate| {
-                    if (candidate.ty == frame.ty) break candidate;
-                } else null;
-                if (row_node) |whole| {
-                    try done.put(gpa, frame.ty, try self.store.variable(whole.index));
+                if (by_type.first(frame.ty)) |position| {
+                    try done.put(gpa, frame.ty, try self.store.variable(row_nodes[position].index));
                     continue;
                 }
                 try stack.append(gpa, .{ .ty = frame.ty, .expanded = true });

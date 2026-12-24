@@ -7254,7 +7254,7 @@ pub const CheckedTypeStore = struct {
         // variable reaches a later instantiation under another root, as a
         // literal requirement of a nested local function forwarded through
         // its enclosing generalized local does.
-        if (substitution.boundActual(self, source)) |actual| return .{ .done = actual };
+        if (try substitution.boundActual(self, source)) |actual| return .{ .done = actual };
         if (substitution.images.get(source)) |existing| return .{ .done = existing };
         if (substitution.independent) |reaches| if (!reaches.contains(source)) return .{ .done = source };
 
@@ -7458,7 +7458,7 @@ fn cloneCheckedTypeBuildPayload(
             // introduced by substituting its extension can repeat a head
             // label. Keep the shared suffix intact and omit the outer copy.
             const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
-            const suffix = if (substitution.boundActual(store, tag_union.ext)) |actual|
+            const suffix = if (try substitution.boundActual(store, tag_union.ext)) |actual|
                 if (store.payloadTag(actual) == .tag_union) actual else null
             else
                 substitution.added_suffixes.get(ext);
@@ -9617,6 +9617,9 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
+    /// The actual of each formal by the formal's identity origin, once a
+    /// lookup has asked for one.
+    bound: ?collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = null,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
@@ -9647,15 +9650,23 @@ pub const CheckedTypeSubstitution = struct {
         while (indexes.next()) |labels| labels.deinit(allocator);
         self.suffix_indexes.deinit(allocator);
         self.added_suffixes.deinit(allocator);
+        if (self.bound) |*bound| bound.deinit(allocator);
         self.images.deinit();
     }
 
-    fn boundActual(self: *const CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) ?CheckedTypeId {
-        const origin = store.identityOrigin(source);
-        for (self.formals, self.actuals) |formal, actual| {
-            if (source == formal or origin == store.identityOrigin(formal)) return actual;
+    /// The actual of the formal `source` stands for: the first with its
+    /// identity origin.
+    fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        if (self.bound == null) {
+            var bound: collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty;
+            errdefer bound.deinit(self.images.allocator);
+            for (self.formals, self.actuals) |formal, actual| {
+                const entry = try bound.getOrPut(self.images.allocator, store.identityOrigin(formal));
+                if (!entry.found_existing) entry.value_ptr.* = actual;
+            }
+            self.bound = bound;
         }
-        return null;
+        return self.bound.?.get(store.identityOrigin(source));
     }
 
     fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
@@ -9702,14 +9713,14 @@ const SubstitutionReach = struct {
     /// Whether `root` reaches a formal of `substitution`, over the child
     /// positions a substituting clone rewrites. Every type `root` reaches is
     /// decided with it, so an answer never changes.
-    fn reachesFormal(self: *SubstitutionReach, store: *const CheckedTypeStore, substitution: *const CheckedTypeSubstitution, root: CheckedTypeId) Allocator.Error!bool {
+    fn reachesFormal(self: *SubstitutionReach, store: *const CheckedTypeStore, substitution: *CheckedTypeSubstitution, root: CheckedTypeId) Allocator.Error!bool {
         if (self.known.get(root)) |answer| return answer;
         self.edges.clearRetainingCapacity();
         try self.pending.append(self.allocator, root);
         while (self.pending.pop()) |ty| {
             const entry = try self.known.getOrPut(self.allocator, ty);
             if (entry.found_existing) continue;
-            entry.value_ptr.* = substitution.boundActual(store, ty) != null;
+            entry.value_ptr.* = try substitution.boundActual(store, ty) != null;
             if (entry.value_ptr.* or !try store.rootContainsIdentityVariables(ty)) continue;
             self.children.clearRetainingCapacity();
             try store.appendSubstitutionChildren(self.allocator, ty, &self.children);
@@ -30069,6 +30080,9 @@ pub const NamedRowNodeWalk = struct {
     allocator: Allocator,
     types: CheckedTypeStoreView,
     sealed_tails: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
+    /// The scheme's variables that are not sealed, and how many of `open` end
+    /// in each.
+    own_tails: collections.DenseMapUnmanaged(CheckedTypeId, u32) = .empty,
     pending: std.ArrayList(CheckedTypeId) = .empty,
     seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty,
     /// The signature's records and tag unions whose rows end in one of the
@@ -30081,6 +30095,7 @@ pub const NamedRowNodeWalk = struct {
     pub fn deinit(self: *NamedRowNodeWalk) void {
         self.open.deinit(self.allocator);
         self.sealed_tails.deinit(self.allocator);
+        self.own_tails.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.seen.deinit(self.allocator);
     }
@@ -30102,11 +30117,14 @@ pub const NamedRowNodeWalk = struct {
         out: *std.ArrayList(CheckedTypeId),
     ) Allocator.Error!void {
         self.sealed_tails.clearRetainingCapacity();
+        self.own_tails.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
         self.open.clearRetainingCapacity();
+        for (scheme_vars) |variable| try self.own_tails.put(self.allocator, variable, 0);
         for (sealed_slots) |slot| {
             const variable = scheme_vars[slot];
+            _ = self.own_tails.remove(variable);
             switch (self.types.payload(variable)) {
                 .flex => |flex| if (flex.row_tail == .uncommitted_record) try self.sealed_tails.put(self.allocator, variable, {}),
                 .pending, .err, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => {},
@@ -30143,7 +30161,8 @@ pub const NamedRowNodeWalk = struct {
                     }
                     if (self.sealed_tails.contains(current)) {
                         try out.append(self.allocator, ty);
-                    } else if (endsInOwnVariable(current, scheme_vars, sealed_slots)) {
+                    } else if (self.own_tails.getPtr(current)) |count| {
+                        count.* += 1;
                         try self.open.append(self.allocator, .{ .ty = ty, .tail = current });
                     }
                 },
@@ -30167,7 +30186,8 @@ pub const NamedRowNodeWalk = struct {
                     if (tag_count != 0) {
                         if (self.types.uncommittedTagTail(current)) {
                             try out.append(self.allocator, ty);
-                        } else if (endsInOwnVariable(current, scheme_vars, sealed_slots)) {
+                        } else if (self.own_tails.getPtr(current)) |count| {
+                            count.* += 1;
                             try self.open.append(self.allocator, .{ .ty = ty, .tail = current });
                         }
                     }
@@ -30184,18 +30204,12 @@ pub const NamedRowNodeWalk = struct {
             std.mem.reverse(CheckedTypeId, self.pending.items[start..]);
         }
         for (self.open.items, 0..) |row, position| {
+            if (self.own_tails.get(row.tail).? == 1) continue;
             const repeated = for (self.open.items, 0..) |other, other_position| {
                 if (position != other_position and row.tail == other.tail and self.sameLabels(row.ty, other.ty)) break true;
             } else false;
             if (repeated) try out.append(self.allocator, row.ty);
         }
-    }
-
-    /// Whether `tail` is one of `scheme_vars` that is not sealed.
-    fn endsInOwnVariable(tail: CheckedTypeId, scheme_vars: []const CheckedTypeId, sealed_slots: []const u32) bool {
-        for (sealed_slots) |slot| if (scheme_vars[slot] == tail) return false;
-        for (scheme_vars) |variable| if (variable == tail) return true;
-        return false;
     }
 
     /// Whether two records, or two tag unions, name the same fields or tags.
