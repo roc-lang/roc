@@ -371,6 +371,8 @@ pub const Store = struct {
     /// Classes the capture in progress shows as undetermined variables
     /// instead of their solved content (`snapshotVarForErrorWithFlexViews`).
     flex_views: ?*const FlexViews = null,
+    /// Whether the latest capture read a class a defaulting decision chose.
+    met_default_decided: bool = false,
     test_capture_steps: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     test_format_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
@@ -566,6 +568,7 @@ pub const Store = struct {
         const values_base = self.pending_values.top();
         self.effects.reset();
         self.captured_nodes.clearRetainingCapacity();
+        self.met_default_decided = false;
         const capture_mark = self.mark();
         errdefer self.truncateToMark(capture_mark);
         self.setFormatContext(type_writer);
@@ -662,6 +665,7 @@ pub const Store = struct {
             try self.pending_values.append(idx);
             return true;
         }
+        if (resolved.desc.flags.default_decided) self.met_default_decided = true;
 
         // If we've already reached this variable on the current path, then
         // return it as a recursive type. Try to extract the name from the

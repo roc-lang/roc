@@ -4697,7 +4697,9 @@ pub const Store = struct {
     /// descriptor, which already holds the type both sides agreed on, and `b`
     /// stays the checked representative as in every merge. Relating a frozen
     /// class to an error leaves the two classes apart: the error side is
-    /// already poisoned, and the frozen side must not change.
+    /// already poisoned, and the frozen side must not change. A class a default
+    /// chose also stays apart, holding the frozen type as content of its own
+    /// (`takeFrozenContent`).
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -4711,15 +4713,29 @@ pub const Store = struct {
         if (merged_is_err) return;
         const frozen = if (b_word.flags().frozen) b else a;
         const other = if (b_word.flags().frozen) a else b;
+        const other_word = if (b_word.flags().frozen) a_word else b_word;
         if (std.debug.runtime_safety) {
             const frozen_word = if (b_word.flags().frozen) b_word else a_word;
-            const other_word = if (b_word.flags().frozen) a_word else b_word;
             if (other_word.flags().static_dispatch_rejected and !frozen_word.flags().static_dispatch_rejected) {
                 base.invariant("a rejected dispatch callable was related to a frozen type class", .{});
             }
         }
+        if (other_word.flags().default_decided) return self.takeFrozenContent(family, frozen, other);
         try self.linkStorageRoots(family, a, b, frozen.desc_idx, b.meta.checked_var);
         try self.freeDesc(family, other.desc_idx, other.storage_var);
+    }
+
+    /// Give `decided`, a class a default chose, the type `frozen` holds
+    /// without joining it. A frozen class is shared by uses whose types the
+    /// program determined, so a class holding both could say neither that a
+    /// default chose it nor that none did (design.md "Diagnostics About
+    /// Defaulted Types"). Both classes are settled to one type, so relating
+    /// either one later gives what relating their merged class would.
+    fn takeFrozenContent(self: *Self, comptime family: WriteFamily, frozen: StorageRoot, decided: StorageRoot) Allocator.Error!void {
+        var row = self.descs.getRow(frozen.desc_idx);
+        row.word.setFlag(.frozen, false);
+        row.word.setFlag(.default_decided, true);
+        try self.setDescRow(family, decided.desc_idx, row);
     }
 
     /// Poison a failed unification at its two queried occurrences.
@@ -6161,6 +6177,40 @@ test "a merge with a frozen class keeps its descriptor and the second operand's 
     try store.union_(later, class.use, .{ .content = .{ .flex = Flex.init() }, .rank = @fromBackingInt(3) });
     try expectFrozenEmptyRecord(&store, later);
     try std.testing.expectEqual(class.use, store.resolveVar(class.anchor).var_);
+}
+
+test "a default-decided class takes a frozen class's type and stays apart" {
+    // In either operand order, a class a default chose ends up holding the
+    // frozen type with its own flag, and no other use of the frozen class
+    // reads as default-decided.
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |decided_first| {
+        var store = try Store.init(gpa);
+        defer store.deinit();
+
+        const class = try frozenClassWithUse(&store);
+        const decided = try store.fresh();
+        const occurrence = try store.freshRedirect(decided);
+        try store.markVarDefaultDecided(decided);
+        const merged = store.resolveVar(class.use).desc;
+        if (decided_first) {
+            try store.union_(decided, class.use, merged);
+        } else {
+            try store.union_(class.use, decided, merged);
+        }
+
+        try expectFrozenEmptyRecord(&store, class.anchor);
+        try expectFrozenEmptyRecord(&store, class.use);
+        try std.testing.expect(!store.varDefaultDecided(class.use));
+
+        const resolved = store.resolveVar(occurrence);
+        try std.testing.expectEqual(decided, resolved.var_);
+        try std.testing.expectEqual(Content{ .structure = .empty_record }, resolved.desc.content);
+        try std.testing.expect(resolved.desc.flags.default_decided);
+        try std.testing.expect(!resolved.desc.flags.frozen);
+        try std.testing.expect(!store.frozen_anchors.contains(storageDescIdx(&store, decided)));
+        try store.thawFrozenClasses();
+    }
 }
 
 /// The descriptor index `var_`'s storage root names.

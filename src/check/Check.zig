@@ -1774,8 +1774,8 @@ retired_literal_dispatch_plans: std.ArrayListUnmanaged(LiteralDispatchPlan) = .e
 /// variables its signatures reach. Only a class the default chose (a
 /// gathered literal or a materialized receiver, `DefaultDecision.chosen`)
 /// carries the `default_decided` descriptor flag, which is what the dispatch
-/// paths consult; this list is read only when a diagnostic about a
-/// default-decided class needs its pre-default type (`snapshotPreDefaultType`).
+/// paths consult; this list is read only when a diagnostic shows a
+/// default-decided class's pre-default type (`preDefaultViews`).
 default_decided_records: std.ArrayListUnmanaged(DefaultDecidedRecord) = .empty,
 /// Records (by recorded var) whose undetermined-type diagnostic was already
 /// reported: a defaulted type is reported once, however many of its
@@ -10411,8 +10411,8 @@ test "settled walk finds a cycle through structure and none through a method req
     }
 }
 
-test "a default-decided class merged into a frozen class renders its pre-default type" {
-    // A recorded variable can merge into a frozen class a replay shares. The
+test "a class a default reached renders its pre-default type inside a frozen class" {
+    // A variable a default's method signatures reach can merge into a frozen class a replay shares. The
     // diagnostic's view of its pre-default type is of that whole class, and
     // rendering it leaves the frozen class as it was.
     const TestEnv = @import("test/TestEnv.zig");
@@ -10421,7 +10421,7 @@ test "a default-decided class merged into a frozen class renders its pre-default
     const checker = &test_env.checker;
     const store = checker.types;
     const defaulted = try store.fresh();
-    try checker.recordDefaultDecidedVar(defaulted, .chosen);
+    try checker.recordDefaultDecidedVar(defaulted, .reached);
     try store.setVarContent(defaulted, .{ .structure = .empty_record });
 
     const ground = try store.freshFromContent(.{ .structure = .empty_record });
@@ -50697,7 +50697,7 @@ fn emitBoundaryWarningAfterCommit(
     // main defaulted them (silently)—so flagging it is just noise.
     if (pending.kind != .numeral) return;
     if (!pending.leaks_into_signature) return;
-    const default_snapshot = try self.snapshotVarForError(snapshot_var);
+    const default_snapshot = try self.snapshotVarNamingDefaults(snapshot_var);
     _ = try self.problems.appendProblem(.{ .literal_defaulted = .{
         .literal_var = literal_root,
         .kind = pending.kind,
@@ -53761,6 +53761,37 @@ fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
 /// solved type is written.
 fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     std.debug.assert(self.probe_depth == 0);
+    var views = try self.preDefaultViews(stating_record, .every_recorded);
+    defer views.deinit(self.gpa);
+    self.type_writer.omit_literal_conversion_constraints = true;
+    defer self.type_writer.omit_literal_conversion_constraints = false;
+    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// The undetermined variables that stand for default-decided classes in one
+/// snapshot, by root.
+const PreDefaultViews = struct {
+    by_root: SnapshotStore.FlexViews = .empty,
+    /// Owns the constraints `by_root` names.
+    groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty,
+
+    fn deinit(self: *PreDefaultViews, gpa: Allocator) void {
+        for (self.groups.values()) |*group| group.constraints.deinit(gpa);
+        self.groups.deinit(gpa);
+        self.by_root.deinit(gpa);
+    }
+};
+
+/// Which classes `preDefaultViews` covers: every class holding a recorded
+/// variable, or only the numbers whose type is the default itself.
+const PreDefaultClasses = enum { every_recorded, default_numbers };
+
+/// The pre-default content of each class in `classes`, from the records of
+/// the variables it holds.
+fn preDefaultViews(self: *Self, stating_record: ?usize, classes: PreDefaultClasses) Allocator.Error!PreDefaultViews {
+    var views: PreDefaultViews = .{};
+    errdefer views.deinit(self.gpa);
+    const groups = &views.groups;
 
     // A class can hold several recorded variables (a footprint variable that
     // a later round gathered again, or two recorded classes the default
@@ -53772,14 +53803,13 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         self.types.resolveVar(self.default_decided_records.items[idx].var_).var_
     else
         null;
-    var groups: std.AutoArrayHashMapUnmanaged(Var, PreDefaultGroup) = .empty;
-    defer {
-        for (groups.values()) |*group| group.constraints.deinit(self.gpa);
-        groups.deinit(self.gpa);
-    }
     for (self.default_decided_records.items, 0..) |record, record_idx| {
         const resolved = self.types.resolveVar(record.var_);
         if (resolved.desc.content == .flex) continue;
+        switch (classes) {
+            .every_recorded => {},
+            .default_numbers => if (!self.isDefaultNumber(resolved.desc)) continue,
+        }
         if (stating_root == resolved.var_ and stating_record.? != record_idx) continue;
         const entry = try groups.getOrPut(self.gpa, resolved.var_);
         const record_name: ?Ident.Idx = if (record.name.isNone()) null else record.name;
@@ -53793,20 +53823,23 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
         }
     }
 
-    var views: SnapshotStore.FlexViews = .empty;
-    defer views.deinit(self.gpa);
-    try views.ensureTotalCapacity(self.gpa, groups.count());
+    try views.by_root.ensureTotalCapacity(self.gpa, groups.count());
     var groups_iter = groups.iterator();
     while (groups_iter.next()) |entry| {
-        views.putAssumeCapacity(entry.key_ptr.*, .{
+        views.by_root.putAssumeCapacity(entry.key_ptr.*, .{
             .name = entry.value_ptr.name,
             .constraints = entry.value_ptr.constraints.items,
         });
     }
+    return views;
+}
 
-    self.type_writer.omit_literal_conversion_constraints = true;
-    defer self.type_writer.omit_literal_conversion_constraints = false;
-    return try self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views);
+/// Whether `desc` is a class a defaulting decision chose whose type is the
+/// default number type.
+fn isDefaultNumber(self: *const Self, desc: types_mod.Descriptor) bool {
+    if (!desc.flags.default_decided) return false;
+    if (desc.content != .structure or desc.content.structure != .nominal_type) return false;
+    return self.builtinNumKindFromNominalType(desc.content.structure.nominal_type) == .dec;
 }
 
 /// Snapshot `var_` for a report made once the module's types are settled,
@@ -58990,8 +59023,26 @@ fn linkAllDeferredCallablesHook(ctx: *anyopaque) Allocator.Error!void {
 }
 
 /// Snapshot a type for an error report once every deferred requirement
-/// callable it can reach is linked.
+/// callable it can reach is linked. A number whose type only a default chose
+/// shows as the program wrote it, with its literal conversion among its
+/// requirements (design.md "Diagnostics About Defaulted Types"). Only a type
+/// that holds such a class reads the default-decided records.
 fn snapshotVarForError(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
+    const before = self.snapshots.mark();
+    const solved = try self.snapshotVarNamingDefaults(var_);
+    if (!self.snapshots.met_default_decided) return solved;
+    var views = try self.preDefaultViews(null, .default_numbers);
+    defer views.deinit(self.gpa);
+    if (views.by_root.count() == 0) return solved;
+    self.snapshots.truncateToMark(before);
+    return self.snapshots.snapshotVarForErrorWithFlexViews(self.types, &self.type_writer, var_, &views.by_root);
+}
+
+/// Snapshot a type as it was solved, for a report whose subject is the
+/// default type itself: the warning that a literal was defaulted, and a
+/// literal the type does not fit. Every other report uses
+/// `snapshotVarForError`.
+fn snapshotVarNamingDefaults(self: *Self, var_: Var) Allocator.Error!snapshot_mod.SnapshotContentIdx {
     try self.linkAllDeferredUses();
     return self.snapshots.snapshotVarForError(self.types, &self.type_writer, var_);
 }
@@ -61405,10 +61456,7 @@ inline fn processDeferredDispatchEntryRelations(
             const region = self.deferredEntryRegion(deferred_constraint);
 
             // Whether a default chose this receiver's type, read once for the
-            // entry: a requirement of the entry that the default satisfies
-            // can merge the receiver's class into one shared with other uses
-            // of the same type, which carries no such flag, and the entry's
-            // remaining requirements are still requirements of the default.
+            // entry: satisfying one of its requirements never changes it.
             const receiver_default_decided = self.probe_depth == 0 and
                 self.types.varDefaultDecided(deferred_constraint.var_);
 
@@ -64655,7 +64703,7 @@ fn appendInvalidBuiltinNumeralProblem(
     dispatcher_var: Var,
     num_literal: types_mod.NumeralInfo,
 ) Allocator.Error!void {
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,
@@ -64705,7 +64753,7 @@ fn reportUnmaterializableNumeralLiteral(
         return true;
     }
 
-    const expected_snapshot = try self.snapshotVarForError(dispatcher_var);
+    const expected_snapshot = try self.snapshotVarNamingDefaults(dispatcher_var);
     _ = try self.problems.appendProblem(.{ .invalid_numeric_literal = .{
         .literal_var = dispatcher_var,
         .expected_type = expected_snapshot,

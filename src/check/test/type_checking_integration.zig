@@ -15969,7 +15969,11 @@ test "methods on open rows - a plain record without the method is rejected at th
         \\
         \\The value's type, which does not have a method named `foo`, is:
         \\
-        \\    { id: Dec }
+        \\    { id: b }
+        \\      where [
+        \\        b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]),
+        \\        b.plus : b, b -> b,
+        \\      ]
         \\
         \\This use needs that because of this code in the definition it uses:
         \\```roc
@@ -15995,7 +15999,11 @@ test "methods on open rows - a function field is rejected at the call" {
         \\
         \\The type is:
         \\
-        \\    { f: b -> b, id: Dec }
+        \\    { f: b -> b, id: d }
+        \\      where [
+        \\        d.from_numeral : Numeral -> Try(d, [InvalidNumeral(Str)]),
+        \\        d.plus : d, d -> d,
+        \\      ]
         \\
         \\This record does not support equality because these fields have types that don't support **is_eq**:
         \\

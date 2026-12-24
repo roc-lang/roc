@@ -27,7 +27,7 @@ NON EXHAUSTIVE DESTRUCTURE - for_loop_refutable_literal_pattern.md:2:9:2:10
 			(reflow "The value being destructured has type:")
 			(line-break)
 			(text "        ")
-			(annotated type "Dec")
+			(annotated type "item\n  where [\n    item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]),\n    item.is_eq : item, item -> Bool,\n  ]")
 			(line-break)
 			(line-break)
 			(reflow "Missing patterns:")

@@ -1,0 +1,107 @@
+//! Which types an error report names when a number literal was defaulted inside
+//! the type it shows. See design.md "Diagnostics About Defaulted Types".
+const std = @import("std");
+const TestEnv = @import("TestEnv.zig");
+
+/// Check `source`, whose one problem must be titled `title`, and require its
+/// report to hold `shown`.
+fn expectReportShows(source: []const u8, title: []const u8, shown: []const u8) TestEnv.TestEnvError!void {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+
+    const rendered = try env.allocOneTypeProblemMsg(title);
+    defer env.gpa.free(rendered);
+
+    errdefer std.debug.print("unexpected report:\n{s}\n", .{rendered});
+    try std.testing.expect(std.mem.find(u8, rendered, shown) != null);
+}
+
+test "a defaulted number inside a record shows its literal conversion" {
+    try expectReportShows(
+        \\x = { z: 2 }.foo()
+    , "Missing Method",
+        \\    { z: a } where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+    );
+}
+
+test "arithmetic on a defaulted number is among its requirements" {
+    try expectReportShows(
+        \\x = { z: 2 + 3 }.foo()
+    , "Missing Method",
+        \\    { z: a }
+        \\      where [
+        \\        a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)]),
+        \\        a.plus : a, a -> a,
+        \\      ]
+    );
+}
+
+test "a Dec the program wrote is named beside a defaulted number" {
+    try expectReportShows(
+        \\x = { id: 1.5.Dec, z: 2 }.foo()
+    , "Missing Method",
+        \\    { id: Dec, z: a }
+        \\      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+    );
+}
+
+test "a Dec the program determined is named when a defaulted number makes the same dispatch" {
+    // Each function dispatches `plus` with the same shape, so the later
+    // dispatches replay the first one's instance. `u1`, `u2` and `u3` are Dec
+    // because `d` is, and only `o` and `p` are defaulted.
+    try expectReportShows(
+        \\g1 = |l, r| l.plus(r)
+        \\
+        \\g2 = |l, r| { a: l.plus(r) }
+        \\
+        \\g3 = |l, r| [l.plus(r)]
+        \\
+        \\g4 = |l, r| (l.plus(r), 1.U8)
+        \\
+        \\x = {
+        \\    d : Dec
+        \\    d = 1.5
+        \\    u1 = 7
+        \\    v1 = g1(d, u1)
+        \\    u2 = 7
+        \\    v2 = g2(d, u2)
+        \\    u3 = 7
+        \\    v3 = g3(d, u3)
+        \\    o = 4
+        \\    p = 5
+        \\    i = g4(o, p)
+        \\    { u1: u1, u2: u2, u3: u3, v1: v1, v2: v2, v3: v3, o: o, p: p, i: i }.foo()
+        \\}
+    , "Missing Method", "u1: Dec, u2: Dec, u3: Dec, v1: Dec, v2: { a: Dec }, v3: List(Dec) }");
+}
+
+test "a defaulted string inside a record is named" {
+    try expectReportShows(
+        \\x = { s: "a", z: 2 }.foo()
+    , "Missing Method",
+        \\    { s: Str, z: a }
+        \\      where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]
+    );
+}
+
+test "a method result is named when the method was selected on a default" {
+    try expectReportShows(
+        \\x = { s: 2.abs() }.foo()
+    , "Missing Method",
+        \\    { s: Dec }
+    );
+}
+
+test "a loop pattern report does not name the default type of the list's items" {
+    try expectReportShows(
+        \\x = {
+        \\    for 1 in [1, 2] {}
+        \\}
+    , "Non Exhaustive Destructure", "item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)])");
+}
+
+test "a number literal that does not fit its default type names that type" {
+    try expectReportShows(
+        \\x = 99999999999999999999999999999999999999999999999999
+    , "Invalid Number", "Dec");
+}
