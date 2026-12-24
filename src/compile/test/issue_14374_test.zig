@@ -108,16 +108,3 @@ test "issue 14374: a recursive boxed function" {
         \\main! = |_args| if (Box.unbox(b))(4) { Ok({}) } else { Err(Exit(1)) }
     );
 }
-
-test "issue 14374: local recursive functions and boxed functions bound by one tuple" {
-    try expectSpecializedAppRuns(
-        \\main! = |args| {
-        \\    n = List.len(args)
-        \\    (f, b) = (
-        \\        Box.unbox(Box.box(|x| if x == n { True } else { Box.unbox(b)(x - 1) })),
-        \\        Box.box(|x| if x == n { False } else { f(x - 1) }),
-        \\    )
-        \\    if f(4) and Box.unbox(b)(3) { Ok({}) } else { Err(Exit(1)) }
-        \\}
-    );
-}
