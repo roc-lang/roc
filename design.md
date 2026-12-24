@@ -9779,13 +9779,20 @@ target is an unpromoted local procedure, or derives a dispatch that selects
 one, needs that procedure's declaration context, so post-solve root pruning
 never keeps a root containing one. The same holds for a structural comparison
 or hash whose component dispatch selects one, and for a lookup whose
-instantiated scheme requirement resolves to one. A method's local procedure is
+instantiated scheme requirement resolves to one. A use that shares type
+variables with what it reaches needs its enclosing function's context in the
+same way when that function quantifies one of them with a requirement: the call
+`f([], Bool.False)` in the body of an unannotated `f` whose first parameter is
+compared runs at the element type and with the evidence `f` was called with,
+so no root contains it. A method's local procedure is
 the binding's own lambda or closure, or the local function its chain of local
 bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
 selects. Only a module that declares a method in a function body can select a
-local procedure, so elsewhere a dispatch records nothing. In such a module, a
+local procedure, so elsewhere a dispatch records nothing. A lookup that shares
+type variables with its binding records a proof of its own, unavailable when
+the enclosing function's requirements reach it. In a module with such a method, a
 receiver already of nominal type whose method binding is a local procedure
 records the promotion dependency a lookup of that procedure's binding would.
 Every other dispatch, including a lookup's instantiated scheme requirement,

@@ -5940,7 +5940,7 @@ pub const Builder = struct {
         edge: checked.LiteralEdge,
     };
 
-    fn localScopeSite(self: *const Builder, expr: ExprId) LocalScopeSite {
+    fn localScopeSite(self: *Builder, expr: ExprId) LocalScopeSite {
         return .{
             .subst = self.siteSubstitution(expr),
             .evidence = self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{},

@@ -4035,6 +4035,7 @@ const OuterVars = struct { start: u32, len: u32 };
 
 /// A lookup of a binding that shares type variables with it.
 const SharedTypeUse = struct {
+    expr: CIR.Expr.Idx,
     binding: CIR.Pattern.Idx,
     shared: SharedVariables,
     /// The candidates whose right-hand sides enclose the lookup.
@@ -4078,6 +4079,10 @@ const HoistPromotionDependency = struct {
         /// The constraint callable of a dispatch, available unless it or a
         /// dispatch derived from it selected an unpromoted local procedure.
         dispatch: Var,
+        /// A lookup that shares type variables with the binding it names
+        /// (`shared_type_uses`), available unless one of them is quantified
+        /// by a function around the lookup that receives requirements on it.
+        shared_use: CIR.Expr.Idx,
         both: struct { left: HoistPromotionDependencyId, right: HoistPromotionDependencyId },
     },
     available: bool = false,
@@ -5684,7 +5689,9 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
     try self.appendLocalProcedureDispatchRefs(&dispatch_refs);
 
     try self.finalizeLocalTypeContexts();
-    try self.markCandidatesSharingVariables(dispatch_refs.items);
+    var shared_variables: SharedVariableSearch = .{ .checker = self };
+    defer shared_variables.deinit();
+    try self.markCandidatesSharingVariables(&shared_variables, dispatch_refs.items);
 
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
@@ -5729,7 +5736,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         try self.promoted_local_procedures.append(self.gpa, .{ .pattern = entry.key_ptr.*, .expr = entry.value_ptr.expr });
     }
 
-    try self.finalizeContextualDispatches();
+    try self.finalizeContextualDispatches(&shared_variables);
 }
 
 /// The candidates enclosing a dispatch: those enclosing the outermost site of
@@ -5820,9 +5827,7 @@ fn finalizeLocalTypeContexts(self: *Self) Allocator.Error!void {
 /// A function that code outside the enclosing one can reach has no such
 /// instance there, so it stays independent, and the variable it holds is one
 /// no use of it determines.
-fn markCandidatesSharingVariables(self: *Self, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
-    var search: SharedVariableSearch = .{ .checker = self };
-    defer search.deinit();
+fn markCandidatesSharingVariables(self: *Self, search: *SharedVariableSearch, dispatch_refs: []const LocalProcedureOuterRef) Allocator.Error!void {
     for (self.shared_type_uses.items) |use| {
         try search.addUse(use.candidates, use.binding, use.shared);
     }
@@ -5842,12 +5847,21 @@ const SharedVariableSearch = struct {
     /// walks without being cleared between them.
     visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
     walks: u32 = 0,
-    /// The quantified variables of the use being judged.
+    /// The quantified variables of each judged `SharedVariables`, as ranges.
     quantified: std.ArrayList(Var) = .empty,
-    judged: std.AutoHashMapUnmanaged(JudgedUse, void) = .empty,
+    judged: std.AutoHashMapUnmanaged(SharedVariables, Quantified) = .empty,
+    judged_uses: std.AutoHashMapUnmanaged(JudgedUse, void) = .empty,
     /// The candidates found, by the function whose instance holds the
     /// variable each lacks.
     dependents: std.AutoArrayHashMapUnmanaged(Owner, std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, void)) = .empty,
+
+    const Quantified = struct {
+        start: u32,
+        len: u32,
+        /// Whether one of the variables carries a requirement, for which the
+        /// function quantifying it receives evidence.
+        required: bool,
+    };
 
     /// Uses of one binding from one place share the same variables.
     const JudgedUse = struct { frames_start: u32, frames_len: u32, binding: CIR.Pattern.Idx, shared: SharedVariables };
@@ -5865,6 +5879,7 @@ const SharedVariableSearch = struct {
         search.visited_by.deinit(gpa);
         search.quantified.deinit(gpa);
         search.judged.deinit(gpa);
+        search.judged_uses.deinit(gpa);
         for (search.dependents.values()) |*candidates| candidates.deinit(gpa);
         search.dependents.deinit(gpa);
     }
@@ -5875,20 +5890,9 @@ const SharedVariableSearch = struct {
         const gpa = checker.gpa;
         const depth = checker.local_pattern_candidate_depths.get(binding) orelse 0;
         if (depth >= site.len) return;
-        const judged = try search.judged.getOrPut(gpa, .{ .frames_start = site.start, .frames_len = site.len, .binding = binding, .shared = shared });
-        if (judged.found_existing) return;
-
-        search.quantified.clearRetainingCapacity();
-        search.beginWalk();
-        switch (shared) {
-            .inferring => |type_var| if (checker.holeSharedVars(type_var)) |holes| {
-                for (holes) |hole| try search.collectQuantified(hole);
-            } else try search.collectQuantified(type_var),
-            .outer => |range| for (checker.local_function_outer_vars.items[range.start..][0..range.len]) |variable| {
-                try search.collectQuantified(variable);
-            },
-        }
-        if (search.quantified.items.len == 0) return;
+        if ((try search.judged_uses.getOrPut(gpa, .{ .frames_start = site.start, .frames_len = site.len, .binding = binding, .shared = shared })).found_existing) return;
+        const quantified = try search.quantifiedOf(shared);
+        if (quantified.len == 0) return;
 
         const frames = checker.candidate_frame_patterns.items[site.start..][0..site.len];
         const owner: Owner = if (frames[depth] == binding)
@@ -5900,11 +5904,39 @@ const SharedVariableSearch = struct {
         for (frames[depth..]) |candidate| {
             // A binding's own type reaches every variable a use of it shares.
             if (candidate == binding) continue;
-            if (try search.reachesQuantified(ModuleEnv.varFrom(candidate))) continue;
+            if (try search.reachesQuantified(ModuleEnv.varFrom(candidate), quantified)) continue;
             const found = try search.dependents.getOrPut(gpa, owner);
             if (!found.found_existing) found.value_ptr.* = .empty;
             try found.value_ptr.put(gpa, candidate, {});
         }
+    }
+
+    /// The variables of `shared` that checking ended up quantifying.
+    fn quantifiedOf(search: *SharedVariableSearch, shared: SharedVariables) Allocator.Error!Quantified {
+        const checker = search.checker;
+        if (search.judged.get(shared)) |known| return known;
+        const start: u32 = @intCast(search.quantified.items.len);
+        search.beginWalk();
+        switch (shared) {
+            .inferring => |type_var| if (checker.holeSharedVars(type_var)) |holes| {
+                for (holes) |hole| try search.collectQuantified(hole);
+            } else try search.collectQuantified(type_var),
+            .outer => |range| for (checker.local_function_outer_vars.items[range.start..][0..range.len]) |variable| {
+                try search.collectQuantified(variable);
+            },
+        }
+        const found = search.quantified.items[start..];
+        const required = for (found) |variable| {
+            const requirements = switch (checker.types.resolveVar(variable).desc.content) {
+                .flex => |flex| flex.constraints,
+                .rigid => |rigid| rigid.constraints,
+                .alias, .structure, .field_presence, .err => unreachable, // `collectQuantified` adds only identity variables
+            };
+            if (requirements.len() != 0) break true;
+        } else false;
+        const quantified: Quantified = .{ .start = start, .len = @intCast(found.len), .required = required };
+        try search.judged.put(checker.gpa, shared, quantified);
+        return quantified;
     }
 
     fn beginWalk(search: *SharedVariableSearch) void {
@@ -5936,7 +5968,7 @@ const SharedVariableSearch = struct {
 
     /// Whether a type's scheme quantifies every variable in `quantified`: each
     /// is part of the type, or of a requirement on one of its variables.
-    fn reachesQuantified(search: *SharedVariableSearch, root: Var) Allocator.Error!bool {
+    fn reachesQuantified(search: *SharedVariableSearch, root: Var, quantified: Quantified) Allocator.Error!bool {
         const checker = search.checker;
         search.beginWalk();
         try search.stack.append(checker.gpa, root);
@@ -5946,7 +5978,7 @@ const SharedVariableSearch = struct {
             try checker.appendRequirementCallables(resolved.desc.content, &search.stack);
             try checker.appendTypeChildren(resolved.desc.content, &search.stack);
         }
-        for (search.quantified.items) |variable| {
+        for (search.quantified.items[quantified.start..][0..quantified.len]) |variable| {
             if (search.visited_by.get(variable) != search.walks) return false;
         }
         return true;
@@ -7102,8 +7134,11 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
 /// context when it selected an unpromoted local procedure, which only that
 /// procedure's declaration context can call, or when its relation is a
 /// requirement published on a binding's scheme, whose evidence is a parameter
-/// that each use of the binding supplies.
-fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
+/// that each use of the binding supplies. A use that shares type variables
+/// with the binding it reaches needs that context too when the function
+/// around it quantifies one that carries a requirement: the use runs at that
+/// function's instance, with the evidence that instance receives.
+fn finalizeContextualDispatches(self: *Self, shared_variables: *SharedVariableSearch) Allocator.Error!void {
     self.contextual_dispatch_fn_vars.clearRetainingCapacity();
     self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
@@ -7113,6 +7148,12 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
+    }
+    for (self.shared_type_uses.items) |use| {
+        if ((try shared_variables.quantifiedOf(use.shared)).required) try self.contextual_dispatch_exprs.put(self.gpa, use.expr, {});
+    }
+    for (self.shared_dispatch_uses.items) |use| {
+        if ((try shared_variables.quantifiedOf(use.shared)).required) try self.markContextualDispatch(use.constraint_fn_var);
     }
     // A lookup that instantiated a scheme requirement supplies its evidence,
     // so evaluating the lookup evaluates the dispatch.
@@ -8028,20 +8069,17 @@ fn enclosingCandidates(self: *Self) Allocator.Error!CandidateFrames {
 
 /// Record a lookup of a binding whose type is still being inferred. `type_var`
 /// is the type the lookup shares, or the predeclared scheme it instantiates.
-fn noteUseOfBindingBeingInferred(self: *Self, binding: CIR.Pattern.Idx, type_var: Var) Allocator.Error!void {
-    try self.noteSharedTypeUse(binding, .{ .inferring = type_var });
+fn noteUseOfBindingBeingInferred(self: *Self, expr: CIR.Expr.Idx, binding: CIR.Pattern.Idx, type_var: Var) Allocator.Error!void {
+    try self.noteSharedTypeUse(expr, binding, .{ .inferring = type_var });
 }
 
-/// Record a lookup of a checked local function from another candidate in its
-/// scope: an instance of its scheme shares the variables its type has from an
-/// enclosing function.
-fn noteUseOfCheckedLocalFunction(self: *Self, binding: CIR.Pattern.Idx) Allocator.Error!void {
+/// Record a lookup of a checked local function: an instance of its scheme
+/// shares the variables its type has from an enclosing function.
+fn noteUseOfCheckedLocalFunction(self: *Self, expr: CIR.Expr.Idx, binding: CIR.Pattern.Idx) Allocator.Error!void {
     if (!self.local_procedure_candidates.contains(binding)) return;
-    const depth = self.local_pattern_candidate_depths.get(binding) orelse 0;
-    if (depth >= self.local_procedure_candidate_stack.items.len) return;
     const outer = try self.localFunctionOuterVars(binding);
     if (outer.len == 0) return;
-    try self.noteSharedTypeUse(binding, .{ .outer = outer });
+    try self.noteSharedTypeUse(expr, binding, .{ .outer = outer });
 }
 
 /// The variables a checked local function's type, requirements included, has
@@ -8072,9 +8110,13 @@ fn localFunctionOuterVars(self: *Self, binding: CIR.Pattern.Idx) Allocator.Error
     return found;
 }
 
-fn noteSharedTypeUse(self: *Self, binding: CIR.Pattern.Idx, shared: SharedVariables) Allocator.Error!void {
-    if (self.local_procedure_candidate_stack.items.len == 0) return;
-    try self.shared_type_uses.append(self.gpa, .{ .binding = binding, .shared = shared, .candidates = try self.enclosingCandidates() });
+fn noteSharedTypeUse(self: *Self, expr: CIR.Expr.Idx, binding: CIR.Pattern.Idx, shared: SharedVariables) Allocator.Error!void {
+    try self.shared_type_uses.append(self.gpa, .{ .expr = expr, .binding = binding, .shared = shared, .candidates = try self.enclosingCandidates() });
+    if (self.hoist_frames.items.len == 0) return;
+    if (!self.hoist_frames.items[self.hoist_frames.items.len - 1].eligible()) return;
+    const id: HoistPromotionDependencyId = @fromBackingInt(@intCast(self.hoist_promotion_dependencies.items.len));
+    try self.hoist_promotion_dependencies.append(self.gpa, .{ .proof = .{ .shared_use = expr } });
+    try self.addHoistPromotionDependency(id);
 }
 
 /// Whether the boundary that generalizes a top-level definition is still to
@@ -8176,6 +8218,7 @@ fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
         dependency.available = switch (dependency.proof) {
             .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
             .dispatch => |fn_var| !self.contextual_dispatch_fn_vars.contains(fn_var),
+            .shared_use => |expr| !self.contextual_dispatch_exprs.contains(expr),
             .both => |both| blk: {
                 std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
                 break :blk self.hoist_promotion_dependencies.items[@backingInt(both.left)].available and
@@ -37169,7 +37212,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 const mb_predeclared_scheme = self.predeclaredSchemeVar(processing_def.def_idx);
                 if (mb_predeclared_scheme) |scheme_var| {
                     if (self.holeSharedVars(scheme_var) != null and self.topLevelDefIsBeingInferred(processing_def)) {
-                        try self.noteUseOfBindingBeingInferred(lookup.pattern_idx, scheme_var);
+                        try self.noteUseOfBindingBeingInferred(expr_idx, lookup.pattern_idx, scheme_var);
                     }
                 }
 
@@ -37212,7 +37255,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                             // (`rejectUncheckedStrictValueCycles`,
                             // `finalizeTopLevelDemandDependencies`).
                             _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = processing_def.def_name } });
-                            try self.noteUseOfBindingBeingInferred(lookup.pattern_idx, pat_var);
+                            try self.noteUseOfBindingBeingInferred(expr_idx, lookup.pattern_idx, pat_var);
                             try self.recordSharedSchemeUse(
                                 @backingInt(expr_idx),
                                 .shared_value_use,
@@ -37280,7 +37323,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                         // whole merged group out of generalization instead of
                         // generalizing with the suspended group's boundary.
                         _ = try self.unifyInContext(expr_var, ModuleEnv.varFrom(referenced_def.expr), env, .{ .recursive_def = .{ .def_name = processing_def.def_name } });
-                        try self.noteUseOfBindingBeingInferred(lookup.pattern_idx, ModuleEnv.varFrom(referenced_def.expr));
+                        try self.noteUseOfBindingBeingInferred(expr_idx, lookup.pattern_idx, ModuleEnv.varFrom(referenced_def.expr));
                         try self.recordSharedSchemeUse(
                             @backingInt(expr_idx),
                             .shared_value_use,
@@ -37422,7 +37465,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 std.debug.assert(self.types.resolveVar(pat_var).desc.rank != .generalized);
 
                 _ = try self.unifyInContext(expr_var, pat_var, env, .{ .recursive_def = .{ .def_name = local_def_name } });
-                try self.noteUseOfBindingBeingInferred(lookup.pattern_idx, pat_var);
+                try self.noteUseOfBindingBeingInferred(expr_idx, lookup.pattern_idx, pat_var);
                 try self.recordSharedSchemeUse(
                     @backingInt(expr_idx),
                     .shared_value_use,
@@ -37444,7 +37487,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
             }
 
             if (try self.instantiatePendingDestruct(pat_var, frame, env)) break :blk;
-            try self.noteUseOfCheckedLocalFunction(lookup.pattern_idx);
+            try self.noteUseOfCheckedLocalFunction(expr_idx, lookup.pattern_idx);
             const resolved_pat = self.types.resolveVar(pat_var);
             if (resolved_pat.desc.rank == Rank.generalized or self.isBindingSchemeVar(pat_var)) {
                 const instantiated = try self.instantiateBindingVar(pat_var, env, .use_last_var, .{ .value_use = expr_idx });
@@ -37478,7 +37521,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                         ModuleEnv.varFrom(processing_def.def_idx),
                     );
                     if (self.defInOnStackGroup(processing_def.def_idx)) {
-                        try self.noteUseOfBindingBeingInferred(lookup.pattern_idx, pat_var);
+                        try self.noteUseOfBindingBeingInferred(expr_idx, lookup.pattern_idx, pat_var);
                         try self.recordRecursiveReference(
                             @backingInt(expr_idx),
                             ModuleEnv.varFrom(processing_def.def_idx),

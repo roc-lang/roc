@@ -175,3 +175,36 @@ test "local function values: one whose own type names every variable it shares" 
         \\main! = |_args| if (f("a", Bool.True), f(2.U8, Bool.True), k("q")) == (["a", "a"], [2, 2], ["q"]) { Ok({}) } else { Err(Exit(1)) }
     );
 }
+
+test "local function values: one that depends on the function around it through another" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, b| {
+        \\    g = |y| f(y, Bool.False)
+        \\    h = |{}| List.len(g([]))
+        \\    if x == x and b { [Str.inspect(x), Str.inspect(h({}))] } else { [Str.inspect(x)] }
+        \\}
+        \\
+        \\main! = |_args| if (f([1.U8], Bool.True), f(["a"], Bool.True)) == (["[1]", "1"], ["[\"a\"]", "1"]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
+
+test "local function values: a constant call of the generic function around it runs at that function's types" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, b| {
+        \\    r = if f([], Bool.False) == 7.U8 { f([], Bool.False) } else { 2 }
+        \\    if x == x and b { r + 1 } else { 7 }
+        \\}
+        \\
+        \\Foo := [Foo].{
+        \\    go = |_, x, b| {
+        \\        r = if foo({}).go([], Bool.False) == 7.U8 { foo({}).go([], Bool.False) } else { 2 }
+        \\        if x == x and b { r + 1 } else { 7 }
+        \\    }
+        \\}
+        \\
+        \\foo : {} -> Foo
+        \\foo = |_| Foo.Foo
+        \\
+        \\main! = |_args| if (f([1.U8], Bool.True), f(["a"], Bool.True), Foo.Foo.go([1.U8], Bool.True), Foo.Foo.go(["a"], Bool.True)) == (8, 8, 8, 8) { Ok({}) } else { Err(Exit(1)) }
+    );
+}

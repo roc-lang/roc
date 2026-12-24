@@ -581,3 +581,18 @@ test "local associated values: a method that calls the generic function around i
         \\}
     );
 }
+
+test "local associated values: methods depend on the generic function around them through each other" {
+    try harness.expectAppSucceedsUnderEveryStrategy(
+        \\f = |x, b| {
+        \\    T := [T].{
+        \\        g = |_, y| f(y, Bool.False)
+        \\        h = |t| List.len(t.g([]))
+        \\        i = |t| t.h() + 1
+        \\    }
+        \\    if x == x and b { [Str.inspect(x), Str.inspect(T.T.i())] } else { [Str.inspect(x)] }
+        \\}
+        \\
+        \\main! = |_args| if (f([1.U8], Bool.True), f(["a"], Bool.True)) == (["[1]", "2"], ["[\"a\"]", "2"]) { Ok({}) } else { Err(Exit(1)) }
+    );
+}
