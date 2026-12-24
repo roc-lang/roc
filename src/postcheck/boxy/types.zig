@@ -1569,9 +1569,8 @@ pub const Converter = struct {
         ty: checked.CheckedTypeId,
         /// The checked payload of `ty`, read once by `leaf`.
         payload: checked.CheckedTypePayload,
-        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it; null
-        /// when the converter seals undetermined kinds and memoizes nothing.
-        identity_variables: ?bool,
+        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it.
+        identity_variables: bool,
         /// The children converted so far, in `results`.
         results_start: usize,
         /// Children still to convert, in `pending`.
@@ -1637,9 +1636,11 @@ pub const Converter = struct {
             reaches.shrinkRetainingCapacity(frame.results_start);
             pending.shrinkRetainingCapacity(frame.pending_start);
             // A type with no identity variables converts the same under
-            // every environment that names no named row node it reaches.
+            // every environment that names no named row node it reaches. An
+            // undetermined field kind is an identity variable, so such a type
+            // also converts the same whether or not undetermined kinds seal.
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
-            if (frame.identity_variables == false and (!built_reaches or try self.namesNoRow(env, &shared))) {
+            if (!frame.identity_variables and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
             } else if (schemeKey(frame.module, frame.ty, env)) |key| {
                 if (!self.seal_undetermined_kinds) try self.store.scheme_memo.put(allocator, key, memo);
@@ -1719,7 +1720,7 @@ pub const Converter = struct {
     /// identity variable (`Frame.identity_variables`).
     const Leaf = union(enum) {
         done: TypeId,
-        composite: struct { payload: checked.CheckedTypePayload, identity_variables: ?bool },
+        composite: struct { payload: checked.CheckedTypePayload, identity_variables: bool },
     };
 
     /// The node for `ty` when it needs no children converted first.
@@ -1741,8 +1742,8 @@ pub const Converter = struct {
         }
         if (self.platformIdentity(module, ty)) |solved| return .{ .done = solved };
         const view = self.modules.get(module);
-        const identity_variables: ?bool = if (self.seal_undetermined_kinds) null else try rootHasIdentityVariables(view, ty);
-        if (identity_variables == false) {
+        const identity_variables = try rootHasIdentityVariables(view, ty);
+        if (!identity_variables) {
             if (self.store.closed_memo.get(.{ .module = module, .ty = ty })) |memo| {
                 if (!memo.reaches_row_node or try self.namesNoRow(env, shared)) {
                     reaches.* = memo.reaches_row_node;
@@ -2835,6 +2836,40 @@ test "Boxy literal substitution composes deep chains without native recursion" {
         env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty, empty);
     }
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
+}
+
+test "Boxy conversion shares a closed type whether or not undetermined kinds seal" {
+    const a = std.testing.allocator;
+    var checked_store = try errorTestStore(a);
+    defer checked_store.deinit(a);
+    // Each tuple holds the one below it twice, so walking every path to a
+    // leaf would take 2^64 steps.
+    const depth = 64;
+    var tuples: [depth]checked.CheckedTypeId = undefined;
+    var below = try checked_store.appendSyntheticPayloadRoot(a, .empty_record);
+    for (&tuples) |*tuple| {
+        tuple.* = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ below, below }) });
+        below = tuple.*;
+    }
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
+    var modules = Modules{ .allocator = a };
+    defer modules.deinit();
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+    var store = Store.init(a);
+    defer store.deinit();
+    const env: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
+    const sealing: Converter = .{ .store = &store, .modules = &modules, .seal_undetermined_kinds = true };
+    // Checked on a small type first, so a conversion that remembers nothing
+    // fails here instead of walking the whole graph.
+    const small = try sealing.convert(module, tuples[1], env);
+    const memo = store.closed_memo.get(.{ .module = module, .ty = tuples[1] }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(small, memo.ty);
+
+    const whole = try sealing.convert(module, tuples[depth - 1], env);
+    const converter: Converter = .{ .store = &store, .modules = &modules };
+    try std.testing.expectEqual(whole, try converter.convert(module, tuples[depth - 1], env));
 }
 
 test "Boxy error reachability separates modules and preserves proofs across append-only publication" {
