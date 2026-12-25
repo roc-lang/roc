@@ -19682,6 +19682,82 @@ test "RC outcome restitution retains a live value once for a call that takes it 
     try testing.expectEqual(@as(usize, 1), f.countRc(first_argument, .incref) + f.countRc(second_argument, .incref) + f.countRc(list, .incref));
 }
 
+test "RC outcome restitution keeps a list that a borrow from two lists reads on success" {
+    // `either = if cond { list } else { other }` borrows from both lists.
+    // When the success arm of `match f(list)` reads `either`, the list is
+    // still read after the call whichever of its lenders it is, so the callee
+    // gets a retained unit and the borrow never observes its mutation.
+    for ([_]bool{ false, true }) |list_lends_first| for ([_]bool{ false, true }) |through_alias| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const try_list = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_str });
+
+        const param = try f.local(f.list_str);
+        const choose_success = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const callee_result = try f.local(try_list);
+        const success_ret = try f.ret(callee_result);
+        const success_tag = try f.assignTag(callee_result, 1, changed, success_ret);
+        const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = changed,
+            .op = .list_reverse,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{param}),
+            .next = success_tag,
+        } }, .test_fixture);
+        const failure_ret = try f.ret(callee_result);
+        const failure_tag = try f.assignTag(callee_result, 0, null, failure_ret);
+        const callee_body = try f.switchStmt(choose_success, mutate, failure_tag, null);
+        const callee = try f.addProc(&.{ param, choose_success }, callee_body, try_list);
+
+        const list = try f.local(f.list_str);
+        const other = try f.local(f.list_str);
+        const either = try f.local(f.list_str);
+        const argument = if (through_alias) try f.local(f.list_str) else list;
+        const cond = try f.local(.i64);
+        const caller_choose = try f.local(.i64);
+        const call_result = try f.local(try_list);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+        const caller_ret = try f.ret(output);
+        const success_done = try f.assignI64(output, 1, caller_ret);
+        const success = try f.assignLowLevel(try f.local(.i64), &.{either}, .{}, success_done);
+        const failure_done = try f.assignI64(output, 0, caller_ret);
+        const failure = try f.assignLowLevel(try f.local(.i64), &.{list}, .{}, failure_done);
+        const refine = try f.switchStmt(discriminant, success, failure, null);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee,
+            .args = try f.span(&.{ argument, caller_choose }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const body = if (through_alias) try f.assignRefLocal(argument, list, call) else call;
+        const join_id = f.freshJoinPointId();
+        const first_lender = if (list_lends_first) list else other;
+        const second_lender = if (list_lends_first) other else list;
+        const jump_first = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_first = try f.setLocal(either, first_lender, .initialize_join_param, jump_first);
+        const jump_second = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_second = try f.setLocal(either, second_lender, .initialize_join_param, jump_second);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{either}),
+            .body = body,
+            .remainder = try f.switchStmt(cond, init_first, init_second, null),
+        } }, .test_fixture);
+        const make_second = try f.assignList(second_lender, &.{}, join);
+        const make_first = try f.assignList(first_lender, &.{}, make_second);
+        const caller = try f.addProc(&.{ cond, caller_choose }, make_first, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+        try f.expectRc(either, 0, 0, 0);
+        try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, 1), f.countRc(list, .incref) + if (through_alias) f.countRc(argument, .incref) else 0);
+    };
+}
+
 test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {
     // `match f(list) { Skip => list, _ => ... }`, where `_` covers one outcome
     // that hands the list back and one that consumed it. The arm cannot tell
