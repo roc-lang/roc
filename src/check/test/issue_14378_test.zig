@@ -38,3 +38,16 @@ test "issue 14378: a derived encoder calling a field's encoder_for computed in t
         \\}
     );
 }
+
+test "issue 14378: a derived parser calling a format method computed in the enclosing function body is reported" {
+    try expectLocalValueMethod(
+        \\parse = |v| {
+        \\    Fmt := [Fmt].{
+        \\        parse_str = { f: |_, state| Ok({ value: "x", rest: state }) }.f
+        \\    }
+        \\    Shape : Str
+        \\    dec = Shape.parser_for(Fmt.Fmt)
+        \\    dec(v)
+        \\}
+    );
+}

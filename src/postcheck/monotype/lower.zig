@@ -19940,6 +19940,8 @@ const InstantiatedGeneratedCodecCall = struct {
         structural: static_dispatch.GeneratedCodecDerivationId,
         /// The evidence the selecting site supplied for a forwarded call.
         forwarded: SpecEvidence,
+        /// Checking rejected the call.
+        checked_error,
     },
     debug_consumed: if (@import("builtin").mode == .debug) bool else void = if (@import("builtin").mode == .debug) false else {},
 };
@@ -20246,6 +20248,30 @@ const FrozenNestedCodecTransition = struct {
     }
 };
 
+/// Why a dispatch cannot run: its dispatcher is a value no edge can supply, or
+/// checking rejected it.
+const DispatchCrashReason = enum { unreachable_value, checked_error };
+
+/// What a prepared generated-codec call runs. A call that cannot run crashes
+/// where the codec reaches it, so the rest of the codec still runs (design.md
+/// "Structural Serialization Methods").
+const PreparedCodecTarget = union(enum) {
+    method: struct {
+        lookup: MethodLookup,
+        callee: DraftFnSlot,
+    },
+    crash: DispatchCrashReason,
+
+    fn eql(left: PreparedCodecTarget, right: PreparedCodecTarget) bool {
+        return switch (left) {
+            .method => |method| right == .method and
+                methodLookupIdentityEql(method.lookup, right.method.lookup) and
+                std.meta.eql(method.callee, right.method.callee),
+            .crash => |reason| right == .crash and reason == right.crash,
+        };
+    }
+};
+
 /// One exact codec request prepared while the specialization graph still
 /// accepts relations. The callable node owns every checked/private component;
 /// ordinary procedure targets use the same deferred specialization slot as
@@ -20267,9 +20293,8 @@ const DraftPreparedCodecCall = struct {
     checked_subject_ty: checked.OptionalId(checked.CheckedTypeId) = .none,
     dict_key_route: static_dispatch.DictKeyRoute = .none,
     shape_node: NodeId,
-    lookup: MethodLookup,
     callable_node: NodeId,
-    callee: DraftFnSlot,
+    target: PreparedCodecTarget,
 };
 
 const FrozenPreparedCodecCall = struct {
@@ -20285,9 +20310,8 @@ const FrozenPreparedCodecCall = struct {
     checked_subject_digest: ?names.TypeDigest,
     dict_key_route: static_dispatch.DictKeyRoute,
     shape_ty: Type.TypeId,
-    lookup: MethodLookup,
     callable_ty: Type.TypeId,
-    callee: DraftFnSlot,
+    target: PreparedCodecTarget,
 };
 
 const FormatCodecRoleAddress = struct {
@@ -20425,10 +20449,9 @@ const FrozenPreparedCodecCalls = struct {
                             break :blk try checkedTypesAliasTransparentEql(call.contract_module_view, allocator, prev_sub, call_sub);
                         } else call.checked_subject_ty == .none;
                         if (previous.method_role != call.method_role and !same_subject) continue;
-                        const same_target = methodLookupIdentityEql(previous.lookup, call.lookup) and
+                        const same_target = previous.target.eql(call.target) and
                             try type_store.typeEql(name_store, previous.callable_ty, call.callable_ty) and
-                            previous.dict_key_route == call.dict_key_route and
-                            std.meta.eql(previous.callee, call.callee);
+                            previous.dict_key_route == call.dict_key_route;
                         if (!same_target) Common.invariant("one checker codec cursor format role prepared multiple call targets");
                         break;
                     }
@@ -46438,7 +46461,6 @@ const BodyContext = struct {
                 selected.tag_text;
 
         const prepared = try self.frozenFormatCodecCall(.parser, method_name, cursor);
-        const parse_lookup = prepared.lookup;
         const parse_mono_ty = prepared.callable_ty;
         const parse_fn = functionShape(self.typeStore(), parse_mono_ty, "parser target method was not a function");
         const parse_arg_tys = self.typeStore().span(parse_fn.args);
@@ -46448,14 +46470,7 @@ const BodyContext = struct {
             self.assertSameType(GuardedList.at(parse_arg_tys, 1), state_ty, "parser target state type differed from input state type");
 
             const parse_args = [_]DraftExprId{ encoding_expr, state_expr };
-            const result = try self.addExpr(.{
-                .ty = parse_fn.ret,
-                .data = .{ .call_proc = .{
-                    .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                    .args = try self.addExprSpan(&parse_args),
-                    .captures = try self.methodTargetCaptureSpan(parse_lookup),
-                } },
-            });
+            const result = try self.preparedCodecCallExpr(prepared.target, &parse_args, parse_fn.ret, .{});
             return self.checkedParserResult(result, parse_fn.ret, ret_ty);
         }
         if (parse_arg_tys.len != 3) Common.invariant("parser target tag-union method had an unexpected arity");
@@ -46477,14 +46492,7 @@ const BodyContext = struct {
                 Common.invariant("generated tag-union spec had no backing type");
             break :blk try self.lowerParseTagUnionSpecValue(shape_ty, cursor, spec_ty, spec_backing_ty, encoding_ty, state_ty, plan);
         };
-        const result = try self.addExpr(.{
-            .ty = callable_fn.ret,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, final_spec_expr, state_expr }),
-                .captures = try self.methodTargetCaptureSpan(parse_lookup),
-            } },
-        });
+        const result = try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, final_spec_expr, state_expr }, callable_fn.ret, .{});
         return self.checkedParserResult(result, callable_fn.ret, ret_ty);
     }
 
@@ -46550,7 +46558,6 @@ const BodyContext = struct {
         };
 
         const prepared = try self.frozenFormatCodecCall(.parser, "parse_record_field", cursor);
-        const parse_lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const parse_fn = functionShape(self.typeStore(), callable_mono_ty, "parse_record_field target method was not a function");
         const parse_arg_tys = self.typeStore().span(parse_fn.args);
@@ -46693,18 +46700,11 @@ const BodyContext = struct {
         }
         if (retained_index != parser_retained.len) Common.invariant("record parser retained local count differed");
 
-        const step_expr = try self.addExpr(.{
-            .ty = step_try_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{
-                    encoding_expr,
-                    try self.localExpr(fields_local, fields_ty),
-                    try self.localExpr(cursor_local, state_ty),
-                }),
-                .captures = try self.methodTargetCaptureSpan(parse_lookup),
-            } },
-        });
+        const step_expr = try self.preparedCodecCallExpr(prepared.target, &.{
+            encoding_expr,
+            try self.localExpr(fields_local, fields_ty),
+            try self.localExpr(cursor_local, state_ty),
+        }, step_try_ty, .{});
 
         const event_local = try self.addLocal(self.builder.symbols.fresh(), event_ty);
         const event_body = try self.lowerParseRecordEvent(
@@ -47602,7 +47602,6 @@ const BodyContext = struct {
         const ret_info = self.tryInfo(ret_ty);
         const skip_try_ty = try self.tryTypeLike(ret_ty, state_ty, ret_info.err_ty);
         const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, "skip_record_field", contract_cursor);
-        const lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const skip_fn = functionShape(self.typeStore(), callable_mono_ty, "skip_record_field target method was not a function");
         const arg_tys = self.typeStore().span(skip_fn.args);
@@ -47610,14 +47609,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(arg_tys, 0), encoding_ty, "skip_record_field encoding type differed from record encoding type");
         self.assertSameType(GuardedList.at(arg_tys, 1), state_ty, "skip_record_field state type differed from record state type");
 
-        const skip_expr = try self.addExpr(.{
-            .ty = skip_fn.ret,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, try self.localExpr(rest_local, state_ty) }),
-                .captures = try self.methodTargetCaptureSpan(lookup),
-            } },
-        });
+        const skip_expr = try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, try self.localExpr(rest_local, state_ty) }, skip_fn.ret, .{});
         const skipped_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
         const ok_body = try self.jumpToGeneratedJoin(
             entry_end_join,
@@ -49250,7 +49242,6 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         const ret_info = self.tryInfo(ret_ty);
         const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, "parse_null", cursor);
-        const parse_null_lookup = prepared.lookup;
         const parse_null_mono_ty = prepared.callable_ty;
         const parse_null_fn = functionShape(self.typeStore(), parse_null_mono_ty, "parse_null target method was not a function");
         const parse_null_arg_tys = self.typeStore().span(parse_null_fn.args);
@@ -49259,14 +49250,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(parse_null_arg_tys, 1), state_ty, "parse_null state type differed from input state type");
         const null_try_ty = parse_null_fn.ret;
 
-        const parse_null_expr = try self.addExpr(.{
-            .ty = null_try_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, state_expr }),
-                .captures = try self.methodTargetCaptureSpan(parse_null_lookup),
-            } },
-        });
+        const parse_null_expr = try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, state_expr }, null_try_ty, .{});
 
         const null_try_info = self.tryInfo(null_try_ty);
         const null_rest_local = try self.addLocal(self.builder.symbols.fresh(), state_ty);
@@ -49359,14 +49343,7 @@ const BodyContext = struct {
         }
         if (!found_value) Common.invariant("custom parser result was missing value field");
 
-        const parser_expr = try self.addExpr(.{
-            .ty = runtime_fn_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{encoding_expr}),
-                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
-            } },
-        });
+        const parser_expr = try self.preparedCodecCallExpr(prepared.target, &.{encoding_expr}, runtime_fn_ty, .{});
         const source_result = try self.addExpr(.{
             .ty = source_ret_ty,
             .data = .{ .call_value = .{
@@ -50107,7 +50084,6 @@ const BodyContext = struct {
         const field_text = self.nameStore().recordFieldLabelText(field.name);
         const field_expr = try self.stringExpr(field_text, str_ty);
         const prepared = try self.frozenFormatCodecCallSubjectFree(kind, "rename_field", contract_cursor);
-        const lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const rename_fn = functionShape(self.typeStore(), callable_mono_ty, "rename_field target method was not a function");
         const arg_tys = self.typeStore().span(rename_fn.args);
@@ -50115,14 +50091,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(arg_tys, 0), encoding_ty, "rename_field encoding argument differed from parser encoding type");
         self.assertSameType(GuardedList.at(arg_tys, 1), str_ty, "rename_field name argument differed from Str");
         self.assertSameType(rename_fn.ret, str_ty, "rename_field return type differed from Str");
-        return try self.addExpr(.{
-            .ty = str_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, field_expr }),
-                .captures = try self.methodTargetCaptureSpan(lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, field_expr }, str_ty, .{});
     }
 
     fn recordFieldNameMatch(
@@ -58024,7 +57993,6 @@ const BodyContext = struct {
         arg_expr: DraftExprId,
     ) Allocator.Error!DraftExprId {
         const prepared = try self.frozenFormatCodecCall(kind, method, owner_cursor);
-        const lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const method_fn = functionShape(self.typeStore(), callable_mono_ty, label ++ " target method was not a function");
         const arg_tys = self.typeStore().span(method_fn.args);
@@ -58032,14 +58000,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(arg_tys, 0), arg_ty, label ++ " argument type differed from " ++ arg_description);
         self.assertSameType(method_fn.ret, ret_ty, label ++ " return type differed from " ++ ret_description);
 
-        return try self.addExpr(.{
-            .ty = ret_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{arg_expr}),
-                .captures = try self.methodTargetCaptureSpan(lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, &.{arg_expr}, ret_ty, .{});
     }
 
     fn lowerSetFromList(
@@ -58083,7 +58044,6 @@ const BodyContext = struct {
         value_expr: DraftExprId,
     ) Allocator.Error!DraftExprId {
         const prepared = try self.frozenFormatCodecCall(.parser, "insert", dict_cursor);
-        const lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const insert_fn = functionShape(self.typeStore(), callable_mono_ty, "Dict.insert target method was not a function");
         const arg_tys = self.typeStore().span(insert_fn.args);
@@ -58093,14 +58053,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(arg_tys, 2), value_ty, "Dict.insert value argument type differed from value type");
         self.assertSameType(insert_fn.ret, dict_ty, "Dict.insert return type differed from Dict type");
 
-        return try self.addExpr(.{
-            .ty = dict_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ dict_expr, key_expr, value_expr }),
-                .captures = try self.methodTargetCaptureSpan(lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, &.{ dict_expr, key_expr, value_expr }, dict_ty, .{});
     }
 
     fn lowerDictToList(
@@ -59521,18 +59474,7 @@ const BodyContext = struct {
                     .structural, .from_scheme, .unreachable_value, .checked_error => entry,
                 };
             },
-            .structural => |evidence| blk: {
-                const structural = try self.checkedStructuralSpecEvidence(site_view, evidence);
-                // A codec whose forwarded evidence cannot run is that
-                // evidence: the dispatch selecting it crashes before it would
-                // build the codec.
-                for (structural.forwarded) |forwarded| switch (forwarded) {
-                    .checked_error => break :blk .checked_error,
-                    .unreachable_value => break :blk .unreachable_value,
-                    .target, .structural, .from_callable, .from_scheme => {},
-                };
-                break :blk .{ .structural = structural };
-            },
+            .structural => |evidence| .{ .structural = try self.checkedStructuralSpecEvidence(site_view, evidence) },
             .unreachable_value => .unreachable_value,
             .checked_error => .checked_error,
             .from_callable, .from_scheme => Common.invariant("symbolic checked evidence escaped a nested procedure construction recipe"),
@@ -61023,8 +60965,6 @@ const BodyContext = struct {
         );
     }
 
-    const DispatchCrashReason = enum { unreachable_value, checked_error };
-
     /// The crash a dispatch that cannot run lowers to. A rejected dispatch is
     /// checked-error code; an unreachable one is an ordinary crash.
     fn dispatchCrashData(self: *BodyContext, reason: DispatchCrashReason) Allocator.Error!BodyExprData {
@@ -61688,34 +61628,6 @@ const BodyContext = struct {
             evidence_source,
             .inherit,
         );
-    }
-
-    fn methodTargetCalleeAtNodeForCodec(
-        self: *BodyContext,
-        raw_lookup: MethodLookup,
-        request_fn_node: NodeId,
-        evidence_source: TargetEvidenceSource,
-        codec_contract_anchor: CheckedCodecContractAnchor,
-    ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(
-            raw_lookup,
-            request_fn_node,
-            evidence_source,
-            .{ .anchored = codec_contract_anchor },
-        );
-    }
-
-    /// Format methods with ordinary values and callable arguments need no
-    /// enclosing codec contract. Generated writer arguments retain their own
-    /// prepared calls; the method's checked callable and evidence fully
-    /// determine its specialization.
-    fn methodTargetCalleeAtNodeForFormat(
-        self: *BodyContext,
-        lookup: MethodLookup,
-        request_fn_node: NodeId,
-        evidence_source: TargetEvidenceSource,
-    ) Allocator.Error!DraftFnSlot {
-        return try self.methodTargetCalleeAtNodeInner(lookup, request_fn_node, evidence_source, .independent);
     }
 
     fn methodTargetCalleeAtNodeInner(
@@ -64054,8 +63966,7 @@ const BodyContext = struct {
     const EncodeContainerKind = enum { tag, record, tuple, list, dict };
 
     const EncodeContainerMethod = struct {
-        lookup: MethodLookup,
-        callee: DraftFnSlot,
+        target: PreparedCodecTarget,
         callable_ty: Type.TypeId,
         state_ty: Type.TypeId,
         result_ty: Type.TypeId,
@@ -64132,8 +64043,7 @@ const BodyContext = struct {
         self.assertSameType(value_writer_fn.ret, result_ty, "container encoder value writer result type differed from the encoder result type");
 
         return .{
-            .lookup = prepared.lookup,
-            .callee = prepared.callee,
+            .target = prepared.target,
             .callable_ty = callable_ty,
             .state_ty = state_ty,
             .result_ty = result_ty,
@@ -64149,14 +64059,7 @@ const BodyContext = struct {
         method: EncodeContainerMethod,
         args: []const DraftExprId,
     ) Allocator.Error!DraftExprId {
-        return try self.addExpr(.{
-            .ty = method.result_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(method.callee),
-                .args = try self.addExprSpan(args),
-                .captures = try self.methodTargetCaptureSpan(method.lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(method.target, args, method.result_ty, .{});
     }
 
     /// A lambda a generated parser or encoder body builds and hands to a
@@ -64257,14 +64160,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(encode_arg_tys, 0), encoding_ty, "custom encoder_for encoding type differed from input encoding type");
         self.assertSameType(encode_fn.ret, runtime_fn_ty, "custom encoder_for runtime function type differed from expected type");
 
-        const encoder_expr = try self.addExpr(.{
-            .ty = runtime_fn_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{encoding_expr}),
-                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
-            } },
-        });
+        const encoder_expr = try self.preparedCodecCallExpr(prepared.target, &.{encoding_expr}, runtime_fn_ty, .{});
         return try self.addExpr(.{
             .ty = ret_ty,
             .data = .{ .call_value = .{
@@ -64272,6 +64168,38 @@ const BodyContext = struct {
                 .args = try self.addExprSpan(&[_]DraftExprId{ value_expr, state_expr }),
             } },
         });
+    }
+
+    /// The call a generated codec body makes to a prepared target. A call that
+    /// cannot run evaluates its arguments and then crashes, like every other
+    /// dispatch that cannot run.
+    fn preparedCodecCallExpr(
+        self: *BodyContext,
+        target: PreparedCodecTarget,
+        args: []const DraftExprId,
+        ret_ty: Type.TypeId,
+        options: struct { is_cold: bool = false },
+    ) Allocator.Error!DraftExprId {
+        switch (target) {
+            .method => |method| return try self.addExpr(.{
+                .ty = ret_ty,
+                .data = .{ .call_proc = .{
+                    .callee = try self.draftProcCalleeForSlot(method.callee),
+                    .args = try self.addExprSpan(args),
+                    .captures = try self.methodTargetCaptureSpan(method.lookup),
+                    .is_cold = options.is_cold,
+                } },
+            }),
+            .crash => |reason| {
+                const statements = try self.allocator.alloc(DraftStmtId, args.len);
+                defer self.allocator.free(statements);
+                for (args, statements) |arg, *statement| statement.* = try self.addStmt(.{ .expr = arg });
+                return try self.addExpr(.{ .ty = ret_ty, .data = .{ .block = .{
+                    .statements = try self.addStmtSpan(statements),
+                    .final_expr = try self.addExpr(.{ .ty = ret_ty, .data = try self.dispatchCrashData(reason) }),
+                } } });
+            },
+        }
     }
 
     fn lowerEncodePreparedFormatCall(
@@ -64291,14 +64219,7 @@ const BodyContext = struct {
             self.assertSameType(actual, expected, "encoder_for target method argument type differed from expected type");
         }
         self.assertSameType(encode_fn.ret, ret_ty, "encoder_for target method return type differed from expected type");
-        return try self.addExpr(.{
-            .ty = ret_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(arg_exprs),
-                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, arg_exprs, ret_ty, .{});
     }
 
     fn lowerEncodeFormatMethod(
@@ -64334,14 +64255,7 @@ const BodyContext = struct {
             self.assertSameType(actual, expected, "parser_for target method argument type differed from expected type");
         }
         self.assertSameType(self.tryInfo(parse_fn.ret).ok_ty, self.tryInfo(ret_ty).ok_ty, "parser_for target method success type differed from expected type");
-        return try self.addExpr(.{
-            .ty = parse_fn.ret,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(arg_exprs),
-                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, arg_exprs, parse_fn.ret, .{});
     }
 
     fn lowerParseFormatMethod(
@@ -65352,9 +65266,8 @@ const BodyContext = struct {
                 .checked_subject_digest = subject_digest,
                 .dict_key_route = prepared.dict_key_route,
                 .shape_ty = try sealer.sealNode(prepared.shape_node),
-                .lookup = prepared.lookup,
                 .callable_ty = try sealer.sealNode(prepared.callable_node),
-                .callee = prepared.callee,
+                .target = prepared.target,
             });
         }
         var out_transitions = std.ArrayList(FrozenNestedCodecTransition).empty;
@@ -65683,7 +65596,7 @@ const BodyContext = struct {
                     .structural => |nested| .{ .structural = nested },
                     .forwarded => |ref| .{ .forwarded = forwarded.at(ref) },
                     .pending => Common.invariant("unlinked generated codec call reached Monotype"),
-                    .checked_error => Common.invariant("rejected generated codec call reached Monotype"),
+                    .checked_error => .checked_error,
                 },
             });
         }
@@ -65902,7 +65815,7 @@ const BodyContext = struct {
 
     fn activeCodecContractContainsLocalTarget(self: *const BodyContext) bool {
         for (self.activeCodecCalls()) |call| switch (call.resolution) {
-            .structural => {},
+            .structural, .checked_error => {},
             .forwarded => |evidence| if (specEvidenceSelectsLocalProc(evidence)) return true,
             .callable => |node_id| switch (call.view.static_dispatch_plans.evidenceNode(node_id).target.kind) {
                 .local_proc => return true,
@@ -66131,7 +66044,7 @@ const BodyContext = struct {
         for (self.activeCodecCallsMut()) |*call| {
             switch (call.resolution) {
                 .forwarded => {},
-                .callable, .structural => continue,
+                .callable, .structural, .checked_error => continue,
             }
             const call_subject = call.checked.subject_ty.get() orelse continue;
             if (!std.mem.eql(u8, call.view.names.methodNameText(call.checked.method), method_name)) continue;
@@ -66146,24 +66059,43 @@ const BodyContext = struct {
         return found;
     }
 
+    /// The checked target of a generated codec call, before its callee is
+    /// requested.
+    const CheckedCodecCallTarget = union(enum) {
+        method: struct {
+            lookup: MethodLookup,
+            evidence_source: TargetEvidenceSource,
+        },
+        crash: DispatchCrashReason,
+    };
+
     const RequiredCodecTarget = struct {
-        lookup: MethodLookup,
+        target: CheckedCodecCallTarget,
         method_name: []const u8,
         method_role: u32,
         subject_bearing: bool,
         checked_subject_ty: checked.OptionalId(checked.CheckedTypeId),
         dict_key_route: static_dispatch.DictKeyRoute,
         callable_node: NodeId,
-        evidence_source: TargetEvidenceSource,
         anchor: CheckedCodecContractAnchor,
     };
 
-    fn generatedCodecTargetEvidenceSource(call: InstantiatedGeneratedCodecCall) TargetEvidenceSource {
-        const node_id = switch (call.resolution) {
-            .callable => |id| id,
+    fn checkedCodecCallTarget(self: *BodyContext, call: InstantiatedGeneratedCodecCall) Allocator.Error!CheckedCodecCallTarget {
+        return switch (call.resolution) {
+            .callable => |node_id| .{ .method = .{
+                .lookup = try self.generatedCodecCallLookup(call, node_id),
+                .evidence_source = generatedCodecTargetEvidenceSource(call, node_id),
+            } },
+            .checked_error => .{ .crash = .checked_error },
             .structural => Common.invariant("structural generated codec call had no callable evidence target"),
             .forwarded => Common.invariant("forwarded generated codec call had no checked evidence target"),
         };
+    }
+
+    fn generatedCodecTargetEvidenceSource(
+        call: InstantiatedGeneratedCodecCall,
+        node_id: static_dispatch.EvidenceNodeId,
+    ) TargetEvidenceSource {
         const plans = call.view.static_dispatch_plans;
         const node = plans.evidenceNode(node_id);
         return switch (node.nested) {
@@ -66187,23 +66119,17 @@ const BodyContext = struct {
     }
 
     fn requiredCodecTargetForCall(self: *BodyContext, call: InstantiatedGeneratedCodecCall) Allocator.Error!RequiredCodecTarget {
-        const lookup = switch (call.resolution) {
-            .callable => try self.generatedCodecCallLookup(call),
-            .structural => Common.invariant("generated codec format call resolved to a structural derivation"),
-            .forwarded => Common.invariant("generated codec format call was forwarded"),
-        };
         return .{
             // The instantiated callable is carried by `callable_node`.
             // Keeping it out of the lookup identity lets frozen emission
             // match the same target without re-instantiating checked types.
-            .lookup = lookup,
+            .target = try self.checkedCodecCallTarget(call),
             .method_name = call.view.names.methodNameText(call.checked.method),
             .method_role = call.checked.method_role,
             .subject_bearing = call.subject_node != null,
             .checked_subject_ty = call.checked.subject_ty,
             .dict_key_route = call.checked.dict_key_route,
             .callable_node = call.callable_node,
-            .evidence_source = generatedCodecTargetEvidenceSource(call),
             .anchor = blk: {
                 const active = self.active_codec_contract orelse
                     Common.invariant("generated codec call had no active checker contract");
@@ -66228,12 +66154,8 @@ const BodyContext = struct {
     fn generatedCodecCallLookup(
         self: *BodyContext,
         call: InstantiatedGeneratedCodecCall,
+        node_id: static_dispatch.EvidenceNodeId,
     ) Allocator.Error!MethodLookup {
-        const node_id = switch (call.resolution) {
-            .callable => |node_id| node_id,
-            .structural => Common.invariant("structural generated codec call had no callable evidence target"),
-            .forwarded => Common.invariant("forwarded generated codec call had no checked evidence target"),
-        };
         const node = call.view.static_dispatch_plans.evidenceNode(node_id);
         const previous_view = self.view;
         const previous_source_file_id = self.source_file_id;
@@ -66275,6 +66197,7 @@ const BodyContext = struct {
             .structural => |nested| nested,
             .callable => Common.invariant("callable generated codec target reached nested structural activation"),
             .forwarded => Common.invariant("forwarded generated codec target reached nested structural activation"),
+            .checked_error => Common.invariant("rejected generated codec call reached nested structural activation"),
         };
         const parent = self.active_codec_contract orelse
             Common.invariant("nested codec activation had no parent contract");
@@ -66307,11 +66230,6 @@ const BodyContext = struct {
         boundary_callable_node: NodeId,
         checked_call: InstantiatedGeneratedCodecCall,
     ) Allocator.Error!bool {
-        const lookup = switch (checked_call.resolution) {
-            .callable => try self.generatedCodecCallLookup(checked_call),
-            .structural => Common.invariant("structural generated codec call reached callable preparation"),
-            .forwarded => Common.invariant("forwarded generated codec call reached checked callable preparation"),
-        };
         const active = self.active_codec_contract orelse
             Common.invariant("custom codec call had no active checker contract");
         if (!moduleBytesEqual(active.view.key.bytes, checked_call.view.key.bytes)) {
@@ -66330,17 +66248,16 @@ const BodyContext = struct {
 
         const target_node = checked_call.callable_node;
         try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
-        const callee = try self.methodTargetCalleeAtNodeForCodec(
-            lookup,
+        const target = try self.prepareCheckedCodecCallTarget(
+            try self.checkedCodecCallTarget(checked_call),
             target_node,
-            generatedCodecTargetEvidenceSource(checked_call),
-            .{
+            .{ .anchored = .{
                 .view = active.view,
                 .derivation = active.derivation,
                 .call_index = checked_call.call_index,
                 .kind = active.kind,
                 .forwarded = active.forwarded,
-            },
+            } },
         );
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
@@ -66354,9 +66271,8 @@ const BodyContext = struct {
             .contract_derivation = cursor.contract_derivation,
             .checked_subject_ty = .of(cursor.checked_ty),
             .shape_node = shape_node,
-            .lookup = lookup,
             .callable_node = target_node,
-            .callee = try self.preparedCallee(callee),
+            .target = target,
         });
         return true;
     }
@@ -66437,10 +66353,33 @@ const BodyContext = struct {
         }
     }
 
+    /// The callee a generated codec call of `target` runs at the request
+    /// `request_node`.
+    fn prepareCheckedCodecCallTarget(
+        self: *BodyContext,
+        target: CheckedCodecCallTarget,
+        request_node: NodeId,
+        codec_contract_selection: CodecContractSelection,
+    ) Allocator.Error!PreparedCodecTarget {
+        return switch (target) {
+            .method => |method| .{ .method = .{
+                .lookup = method.lookup,
+                .callee = try self.preparedCallee(try self.methodTargetCalleeAtNodeInner(
+                    method.lookup,
+                    request_node,
+                    method.evidence_source,
+                    codec_contract_selection,
+                )),
+            } },
+            .crash => |reason| .{ .crash = reason },
+        };
+    }
+
     /// Prepare a forwarded call whose site supplied a method target: the
     /// target's specialization, under the nested evidence the site resolved
     /// for it, is the custom codec of `shape_node`, exactly as a dispatch on
-    /// the type variable in the definition would call it.
+    /// the type variable in the definition would call it. A site that supplied
+    /// evidence that cannot run supplied a crash.
     fn prepareForwardedCodecCall(
         self: *BodyContext,
         boundary_expr: DraftExprId,
@@ -66449,7 +66388,7 @@ const BodyContext = struct {
         cursor: CheckedCodecCursor,
         boundary_callable_node: NodeId,
         checked_call: InstantiatedGeneratedCodecCall,
-        target: *const SpecEvidenceTarget,
+        supplied: union(enum) { target: *const SpecEvidenceTarget, crash: DispatchCrashReason },
     ) Allocator.Error!bool {
         const active = self.active_codec_contract orelse
             Common.invariant("forwarded codec call had no active checker contract");
@@ -66463,24 +66402,24 @@ const BodyContext = struct {
             active.derivation,
             checked_call.checked.method_role,
         )) return false;
-        const lookup = try self.methodLookupForEvidencePurpose(.{
-            .view = target.view,
-            .target = target.target,
-            .instantiation = target.instantiation,
-            .substitution = if (target.substitution) |substitution| .{ .carried = substitution } else null,
-            .local_proc_context = target.local_proc_context,
-        }, .body_lowering);
         const target_node = checked_call.callable_node;
         try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
-        const callee = try self.methodTargetCalleeAtNodeInner(
-            lookup,
-            target_node,
-            switch (target.nested) {
-                .resolved => |resolved| .{ .materialized_contract = resolved },
-                .synthesize => .derive,
-            },
-            .independent,
-        );
+        const target = try self.prepareCheckedCodecCallTarget(switch (supplied) {
+            .target => |selected| .{ .method = .{
+                .lookup = try self.methodLookupForEvidencePurpose(.{
+                    .view = selected.view,
+                    .target = selected.target,
+                    .instantiation = selected.instantiation,
+                    .substitution = if (selected.substitution) |substitution| .{ .carried = substitution } else null,
+                    .local_proc_context = selected.local_proc_context,
+                }, .body_lowering),
+                .evidence_source = switch (selected.nested) {
+                    .resolved => |resolved| .{ .materialized_contract = resolved },
+                    .synthesize => .derive,
+                },
+            } },
+            .crash => |reason| .{ .crash = reason },
+        }, target_node, .independent);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
@@ -66493,23 +66432,39 @@ const BodyContext = struct {
             .contract_derivation = cursor.contract_derivation,
             .checked_subject_ty = .of(cursor.checked_ty),
             .shape_node = shape_node,
-            .lookup = lookup,
             .callable_node = target_node,
-            .callee = try self.preparedCallee(callee),
+            .target = target,
         });
         return true;
     }
 
     /// Resolve the callee for the required codec target `exact` and record
-    /// the prepared call for `boundary_expr`.
+    /// the prepared call for `boundary_expr`. Format methods with ordinary
+    /// values and callable arguments need no enclosing codec contract:
+    /// generated writer arguments retain their own prepared calls, and the
+    /// method's checked callable and evidence fully determine its
+    /// specialization.
     fn appendPreparedRequiredCodecCall(
         self: *BodyContext,
         boundary_expr: DraftExprId,
         kind: CodecKind,
         shape_node: NodeId,
-        exact: anytype,
+        exact: RequiredCodecTarget,
     ) Allocator.Error!void {
-        const callee = try self.methodTargetCalleeAtNodeForFormat(exact.lookup, exact.callable_node, exact.evidence_source);
+        try self.appendPreparedCodecCallAtRequest(boundary_expr, kind, shape_node, exact, exact.callable_node, .independent);
+    }
+
+    /// Record the prepared call of `exact` at the request `request_node`.
+    fn appendPreparedCodecCallAtRequest(
+        self: *BodyContext,
+        boundary_expr: DraftExprId,
+        kind: CodecKind,
+        shape_node: NodeId,
+        exact: RequiredCodecTarget,
+        request_node: NodeId,
+        codec_contract_selection: CodecContractSelection,
+    ) Allocator.Error!void {
+        const target = try self.prepareCheckedCodecCallTarget(exact.target, request_node, codec_contract_selection);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
@@ -66522,9 +66477,8 @@ const BodyContext = struct {
             .checked_subject_ty = exact.checked_subject_ty,
             .dict_key_route = exact.dict_key_route,
             .shape_node = shape_node,
-            .lookup = exact.lookup,
-            .callable_node = exact.callable_node,
-            .callee = try self.preparedCallee(callee),
+            .callable_node = request_node,
+            .target = target,
         });
     }
 
@@ -66803,7 +66757,6 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         const encoding_node, const state_node, const outer_result = try self.parserBoundaryNodes(boundary_callable_node);
         const exact = try self.requiredGeneratedCodecTarget("parse_record_field", subject_cursor);
-        const lookup = exact.lookup;
         if (self.preparedRequiredCodecCallExists(boundary_expr, .parser, exact)) return false;
 
         const target_node = exact.callable_node;
@@ -66849,23 +66802,7 @@ const BodyContext = struct {
             &.{ encoding_node, fields_node, state_node },
             result_node,
         );
-        const callee = try self.methodTargetCalleeAtNodeForFormat(lookup, request_node, exact.evidence_source);
-        try self.draft.prepared_codec_calls.append(self.allocator, .{
-            .boundary_expr = boundary_expr,
-            .kind = .parser,
-            .method_name = exact.method_name,
-            .method_role = exact.method_role,
-            .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
-            .checked_subject_ty = exact.checked_subject_ty,
-            .dict_key_route = exact.dict_key_route,
-            .shape_node = shape_node,
-            .lookup = lookup,
-            .callable_node = request_node,
-            .callee = try self.preparedCallee(callee),
-        });
+        try self.appendPreparedCodecCallAtRequest(boundary_expr, .parser, shape_node, exact, request_node, .independent);
         return true;
     }
 
@@ -66902,7 +66839,6 @@ const BodyContext = struct {
         const encoding_node, const state_node, const outer_result = try self.parserBoundaryNodes(boundary_callable_node);
 
         const exact = try self.requiredGeneratedCodecTarget("parse_tag_union", subject_cursor);
-        const lookup = exact.lookup;
         if (self.preparedRequiredCodecCallExists(boundary_expr, .parser, exact)) return false;
 
         const target_node = exact.callable_node;
@@ -66932,23 +66868,7 @@ const BodyContext = struct {
             &.{ encoding_node, private_spec, state_node },
             target.ret,
         );
-        const callee = try self.methodTargetCalleeAtNodeForCodec(lookup, request_node, exact.evidence_source, exact.anchor);
-        try self.draft.prepared_codec_calls.append(self.allocator, .{
-            .boundary_expr = boundary_expr,
-            .kind = .parser,
-            .method_name = exact.method_name,
-            .method_role = exact.method_role,
-            .subject_bearing = exact.subject_bearing,
-            .contract_module_view = exact.anchor.view,
-            .contract_view = exact.anchor.view.key.bytes,
-            .contract_derivation = exact.anchor.derivation,
-            .checked_subject_ty = exact.checked_subject_ty,
-            .dict_key_route = exact.dict_key_route,
-            .shape_node = shape_node,
-            .lookup = lookup,
-            .callable_node = request_node,
-            .callee = try self.preparedCallee(callee),
-        });
+        try self.appendPreparedCodecCallAtRequest(boundary_expr, .parser, shape_node, exact, request_node, .{ .anchored = exact.anchor });
         return true;
     }
 
@@ -67580,7 +67500,7 @@ const BodyContext = struct {
 
         if ((try self.generatedCodecBoundaryCall(kind, cursor))) |codec_call| {
             switch (codec_call.resolution) {
-                .callable => return try self.prepareCustomCodecCall(
+                .callable, .checked_error => return try self.prepareCustomCodecCall(
                     boundary_expr,
                     kind,
                     shape_node,
@@ -67613,7 +67533,7 @@ const BodyContext = struct {
                         cursor,
                         boundary_callable_node,
                         codec_call,
-                        target,
+                        .{ .target = target },
                     ),
                     .structural => |structural| {
                         const previous_contract = self.active_codec_contract;
@@ -67632,10 +67552,15 @@ const BodyContext = struct {
                             codec_call.callable_node,
                         );
                     },
-                    // Selection turns a structural codec whose forwarded
-                    // evidence cannot run into that evidence, so the codec
-                    // is never lowered (`checkedStructuralSpecEvidence`).
-                    .unreachable_value, .checked_error => Common.invariant("a forwarded generated codec call reached lowering with evidence that cannot run"),
+                    inline .unreachable_value, .checked_error => |_, reason| return try self.prepareForwardedCodecCall(
+                        boundary_expr,
+                        kind,
+                        shape_node,
+                        cursor,
+                        boundary_callable_node,
+                        codec_call,
+                        .{ .crash = @field(DispatchCrashReason, @tagName(reason)) },
+                    ),
                     .from_callable, .from_scheme => Common.invariant("symbolic evidence reached a forwarded generated codec call"),
                 },
             }
@@ -68039,15 +67964,7 @@ const BodyContext = struct {
         const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, "missing_field", contract_cursor);
         const method = functionShape(self.typeStore(), prepared.callable_ty, "missing_field target was not a function");
         self.assertSameType(method.ret, err_ty, "missing_field returned a different format error");
-        return try self.addExpr(.{
-            .ty = err_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&.{ encoding_expr, field_name_expr }),
-                .captures = try self.methodTargetCaptureSpan(prepared.lookup),
-                .is_cold = true,
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, field_name_expr }, err_ty, .{ .is_cold = true });
     }
 
     fn invalidValueError(
@@ -68060,7 +67977,6 @@ const BodyContext = struct {
         err_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
         const prepared = try self.frozenFormatCodecCallSubjectFree(.parser, "invalid_value", contract_cursor);
-        const lookup = prepared.lookup;
         const callable_mono_ty = prepared.callable_ty;
         const invalid_fn = functionShape(self.typeStore(), callable_mono_ty, "invalid_value target method was not a function");
         const arg_tys = self.typeStore().span(invalid_fn.args);
@@ -68069,15 +67985,7 @@ const BodyContext = struct {
         self.assertSameType(GuardedList.at(arg_tys, 1), state_ty, "invalid_value state type differed from parser state type");
         self.assertSameType(invalid_fn.ret, err_ty, "invalid_value return type differed from parse error type");
 
-        return try self.addExpr(.{
-            .ty = err_ty,
-            .data = .{ .call_proc = .{
-                .callee = try self.draftProcCalleeForSlot(prepared.callee),
-                .args = try self.addExprSpan(&[_]DraftExprId{ encoding_expr, state_expr }),
-                .captures = try self.methodTargetCaptureSpan(lookup),
-                .is_cold = true,
-            } },
-        });
+        return try self.preparedCodecCallExpr(prepared.target, &.{ encoding_expr, state_expr }, err_ty, .{ .is_cold = true });
     }
 
     fn stepDirectStructural(self: *BodyContext, task: *DirectStructuralTask, input: ?LowerResult) Allocator.Error!LowerStep {
@@ -75471,9 +75379,8 @@ test "frozen codec format index resolves equivalent TypeIds only for agreeing ro
         .checked_subject_digest = first_digest,
         .dict_key_route = .none,
         .shape_ty = first_shape,
-        .lookup = lookup,
         .callable_ty = first_str,
-        .callee = callee,
+        .target = .{ .method = .{ .lookup = lookup, .callee = callee } },
     };
     calls[1] = calls[0];
     calls[1].method_role = 1;

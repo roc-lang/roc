@@ -16394,8 +16394,9 @@ const EvidencePass = struct {
                     call.resolution = .checked_error;
                     continue;
                 }) {
-                    // The declaration this codec contract names was rejected;
-                    // its diagnostic is reported and nothing lowers it.
+                    // The declaration this codec contract names was rejected
+                    // and its diagnostic is reported. The codec crashes where
+                    // it reaches this call.
                     .rejected => {
                         call.resolution = .checked_error;
                         continue;

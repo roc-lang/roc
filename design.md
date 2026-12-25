@@ -11631,9 +11631,8 @@ instantiated Monotype type (such as `(Str, k)`, `(Dict(Str, U8), Dict(k, U8))`,
 or `(Wrap(Str), Wrap(k))` with `k = Str`) keep their own checked cursors and
 run their own checked calls. Such an instantiation is never shared through the
 boundary-class cache, since it holds one site's evidence. A forwarded leaf
-whose evidence is a checked error or an unreachable value makes the whole
-structural evidence that error, so the dispatch that selects it crashes before
-it would build the codec. Boxy's generated codec family expands each forwarded
+whose evidence is a checked error or an unreachable value is a call that
+cannot run (below). Boxy's generated codec family expands each forwarded
 subject and `.callable` `.constraint` dispatcher through aliases and open rows to
 its variable leaves (`forwardedSubjects`), treats those subjects as type
 variables of the family, captures one dictionary per forwarded call after its
@@ -11651,6 +11650,20 @@ stores the runtime worker's recipe, whose captures include the forwarded
 dictionaries the constructor captured, and `.lss` stores the generated runtime
 with the evidence of the procedure that built it, which Monotype restores it
 against.
+
+Every call a derived codec makes, of a format method or of a component's own
+`parser_for` or `encoder_for`, is a dispatch, and the rules of every other
+dispatch hold for it. Checking reports a missing method, a method whose type
+does not fit, and an associated binding that is a value of a function body
+(Methods Never Capture). A call checking rejected, by any route including a
+method rejected after the codec was derived, has the resolution `checked_error`,
+and a forwarded call takes the resolution its site's evidence gives it. The
+codec holding such a call is still built and still runs: the call evaluates its
+arguments and then crashes, exactly where the codec reaches it, so encoding an
+empty list whose item encoder was rejected returns the encoding of an empty
+list. Monotype prepares the call at its contract type with a crash in place of a
+callee (`PreparedCodecTarget`); Boxy emits the crash from the call's
+resolution.
 
 A `ParseTagUnionSpec` describes exactly one union. A payload that is itself a
 tag union is parsed with that union's own spec, never with the enclosing
