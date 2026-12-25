@@ -125,7 +125,7 @@ match_time = |
 		3.14 | 6.28 => 314
 		(1, 2, 3) => 123
 		(1, 2 | 5, 3) => 123
-		{ foo: 1, bar: 2, ..rest } => 12->add(34)
+		{ foo: 1, bar: 2, ..rest } => 12 |> add(34)
 		{ # After pattern record open
 			foo # After pattern record field name
 				: # Before pattern record field value
@@ -231,7 +231,7 @@ UNUSED VARIABLE - syntax_grab_bag.md:108:23:108:27
 NOT IMPLEMENTED - syntax_grab_bag.md:111:4:111:9
 UNUSED VARIABLE - syntax_grab_bag.md:115:6:115:10
 NOT IMPLEMENTED - syntax_grab_bag.md:120:7:120:12
-NAME NOT IN SCOPE - syntax_grab_bag.md:121:37:121:40
+NAME NOT IN SCOPE - syntax_grab_bag.md:121:39:121:42
 UNUSED VARIABLE - syntax_grab_bag.md:121:21:121:27
 UNUSED VARIABLE - syntax_grab_bag.md:127:4:128:9
 NOT IMPLEMENTED - syntax_grab_bag.md:130:18:130:23
@@ -269,9 +269,9 @@ DOES NOT EXIST - syntax_grab_bag.md:190:2:190:14
 DOES NOT EXIST - syntax_grab_bag.md:191:2:191:14
 TYPE MISMATCH - syntax_grab_bag.md:70:5:70:8
 TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
-TYPE MISMATCH - syntax_grab_bag.md:99:3:99:8
+TYPE MISMATCH - syntax_grab_bag.md:101:3:101:8
+TYPE MISMATCH - syntax_grab_bag.md:101:11:101:16
 TYPE MISMATCH - syntax_grab_bag.md:84:2:84:2
-TYPE MISMATCH - syntax_grab_bag.md:150:3:150:6
 TOO FEW ARGS - syntax_grab_bag.md:155:2:157:3
 TYPE MISMATCH - syntax_grab_bag.md:167:3:167:3
 DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
@@ -495,7 +495,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
-		(region (start 121 37) (end 121 40))
+		(region (start 121 39) (end 121 42))
 		(headline
 			(reflow "Nothing is named ")
 			(annotated symbol-unqualified "add")
@@ -504,7 +504,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(reflow "Is it misspelled, or is there an import missing?")
 			(line-break)
 			(line-break)
-			(source-region (file "syntax_grab_bag.md") (start 121 37) (end 121 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(source-region (file "syntax_grab_bag.md") (start 121 39) (end 121 42) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -518,7 +518,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "_rest")
 			(reflow ".")
 			(line-break)
-			(source-region (file "syntax_grab_bag.md") (start 121 21) (end 121 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(source-region (file "syntax_grab_bag.md") (start 121 21) (end 121 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)"))))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -1028,11 +1028,37 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 99 3) (end 99 8))
+		(region (start 101 3) (end 101 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
+			(source-region (file "syntax_grab_bag.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
+			(line-break)
+			(reflow "Other code expects this to have the type:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
+	(report
+		(severity runtime_error)
+		(title "Type Mismatch")
+		(region (start 101 11) (end 101 16))
+		(headline
+			(reflow "This string literal is being used where a non-string type is needed."))
+		(document
+			(source-region (file "syntax_grab_bag.md") (start 101 11) (end 101 16) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
@@ -1067,7 +1093,7 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(reflow "does not match the previous ones."))
 		(document
 			(source-underlines
-				(display (file "syntax_grab_bag.md") (start 84 2) (end 138 3) (annotation dim) (line-text "\tmatch a {\n\t\tBlue | Green | Red => {\n\t\t\tx = 12\n\t\t\tx\n\t\t}\n\t\tBlue # After pattern in alt\n\t\t| # Before pattern in alt\n\t\t\tGreen\n\t\t| Red # After alt pattern\n\t\t\t=> {\n\t\t\t\tx = 12\n\t\t\t\tx\n\t\t\t}\n\t\tlower # After pattern comment\n\t\t\t=> 1\n\t\t\"foo\" => # After arrow comment\n\t\t\t100\n\t\t\"foo\" | \"bar\" => 200\n\t\t[1, 2, 3, .. as rest] # After pattern comment\n\t\t\t=> # After arrow comment\n\t\t\t\t123 # After branch comment\n\n\t\t# Just a random comment\n\n\t\t[1, 2 | 5, 3, .. as rest] => 123\n\t\t[\n\t\t\t1,\n\t\t\t2 | 5,\n\t\t\t3,\n\t\t\t.. # After DoubleDot\n\t\t\t\tas # Before alias\n\t\t\t\t\trest, # After last pattern in list\n\t\t] => 123\n\t\t3.14 => 314\n\t\t3.14 | 6.28 => 314\n\t\t(1, 2, 3) => 123\n\t\t(1, 2 | 5, 3) => 123\n\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)\n\t\t{ # After pattern record open\n\t\t\tfoo # After pattern record field name\n\t\t\t\t: # Before pattern record field value\n\t\t\t\t\t1, # After pattern record field\n\t\t\tbar: 2,\n\t\t\t.. # After spread operator\n\t\t\t\trest, # After last field\n\t\t} => 12\n\t\t{ foo: 1, bar: 2 | 7 } => 12\n\t\t{\n\t\t\tfoo: 1,\n\t\t\tbar: 2 | 7, # After last record field\n\t\t} => 12\n\t\tOk(123) => 123\n\t\tOk(Some(dude)) => dude\n\t\tTwoArgs(\"hello\", Some(\"world\")) => 1000\n\t}"))
+				(display (file "syntax_grab_bag.md") (start 84 2) (end 138 3) (annotation dim) (line-text "\tmatch a {\n\t\tBlue | Green | Red => {\n\t\t\tx = 12\n\t\t\tx\n\t\t}\n\t\tBlue # After pattern in alt\n\t\t| # Before pattern in alt\n\t\t\tGreen\n\t\t| Red # After alt pattern\n\t\t\t=> {\n\t\t\t\tx = 12\n\t\t\t\tx\n\t\t\t}\n\t\tlower # After pattern comment\n\t\t\t=> 1\n\t\t\"foo\" => # After arrow comment\n\t\t\t100\n\t\t\"foo\" | \"bar\" => 200\n\t\t[1, 2, 3, .. as rest] # After pattern comment\n\t\t\t=> # After arrow comment\n\t\t\t\t123 # After branch comment\n\n\t\t# Just a random comment\n\n\t\t[1, 2 | 5, 3, .. as rest] => 123\n\t\t[\n\t\t\t1,\n\t\t\t2 | 5,\n\t\t\t3,\n\t\t\t.. # After DoubleDot\n\t\t\t\tas # Before alias\n\t\t\t\t\trest, # After last pattern in list\n\t\t] => 123\n\t\t3.14 => 314\n\t\t3.14 | 6.28 => 314\n\t\t(1, 2, 3) => 123\n\t\t(1, 2 | 5, 3) => 123\n\t\t{ foo: 1, bar: 2, ..rest } => 12 |> add(34)\n\t\t{ # After pattern record open\n\t\t\tfoo # After pattern record field name\n\t\t\t\t: # Before pattern record field value\n\t\t\t\t\t1, # After pattern record field\n\t\t\tbar: 2,\n\t\t\t.. # After spread operator\n\t\t\t\trest, # After last field\n\t\t} => 12\n\t\t{ foo: 1, bar: 2 | 7 } => 12\n\t\t{\n\t\t\tfoo: 1,\n\t\t\tbar: 2 | 7, # After last record field\n\t\t} => 12\n\t\tOk(123) => 123\n\t\tOk(Some(dude)) => dude\n\t\tTwoArgs(\"hello\", Some(\"world\")) => 1000\n\t}"))
 				(underline (start 102 3) (end 102 24) (annotation error)))
 			(line-break)
 			(reflow "This")
@@ -1105,44 +1131,6 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(line-break)
 			(line-break)
 			(reflow "These can never match! Either the pattern or expression has a problem.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 150 3) (end 150 6))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "does not match the function's return type."))
-		(document
-			(source-region (file "syntax_grab_bag.md") (start 150 3) (end 150 6) (annotation error) (line-text "\t\ttag # Comment after return statement"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "[Blue]")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the function's return type is:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Try({}, _d)")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated emphasis "Hint:")
-			(reflow " ")
-			(reflow "All")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "statements and the final expression in a function must have the same type.")))
 	(report
 		(severity runtime_error)
 		(title "Too Few Args")
@@ -1345,7 +1333,7 @@ Float,OpFatArrow,Int,
 Float,OpBar,Float,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,Comma,Int,CloseRound,OpFatArrow,Int,
 OpenRound,Int,Comma,Int,OpBar,Int,Comma,Int,CloseRound,OpFatArrow,Int,
-OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpArrow,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
+OpenCurly,LowerIdent,OpColon,Int,Comma,LowerIdent,OpColon,Int,Comma,DoubleDot,LowerIdent,CloseCurly,OpFatArrow,Int,OpPizza,LowerIdent,NoSpaceOpenRound,Int,CloseRound,
 OpenCurly,
 LowerIdent,
 OpColon,
@@ -2358,132 +2346,22 @@ expect {
 			(ty-apply (name "Maybe") (local)
 				(ty-rigid-var-lookup (ty-rigid-var (name "a"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect # Comment after expect keyword
-	blah == 1")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1685)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0")))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "foo"))
-								(e-num (value "1")))
-							(s-let
-								(p-assign (ident "blah"))
-								(e-num (value "1")))
-							(e-block
-								(s-let
-									(p-assign (ident "#expect_value_2"))
-									(e-method-eq (negated "false")
-										(lhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_0"))
-													(e-lookup-local
-														(p-assign (ident "blah"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_1"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_0")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_0")))))
-										(rhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_1"))
-													(e-lookup-local
-														(p-assign (ident "foo"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_2"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_1")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_1")))))))
-								(s-reassign
-									(p-var-assign (ident "#expect_slot_3"))
-									(e-nominal-external
-										(builtin)
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "#expect_value_2")))))))
-								(e-lookup-local
-									(p-assign (ident "#expect_value_2")))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	foo = 1 # This should work too
-	blah = 1
-	blah == foo
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1712)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1715)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1719)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))))))))))
+			(s-let
+				(p-assign (ident "foo"))
+				(e-num (value "1")))
+			(s-let
+				(p-assign (ident "blah"))
+				(e-num (value "1")))
+			(e-method-eq (negated "false")
+				(lhs
+					(e-lookup-local
+						(p-assign (ident "blah"))))
+				(rhs
+					(e-lookup-local
+						(p-assign (ident "foo"))))))))
 ~~~
 # TYPES
 ~~~clojure

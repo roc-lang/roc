@@ -138,6 +138,7 @@ const BuiltinUnit = struct {
             // Compile-time evaluation and fast dev links read the unit's
             // image alone, so the entry they file holds no pieces.
             .want_pieces = false,
+            .want_image = true,
         };
     }
 };

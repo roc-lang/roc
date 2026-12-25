@@ -745,6 +745,18 @@ pub const Builder = struct {
     /// appends from here on is the body's one chunk (`finishProc`).
     body_mark: LirStore.BodyMark,
     frame_locals: std.ArrayList(LocalId) = .empty,
+    /// The first statement of the after-frame chain: what the entry chain
+    /// runs once the dynamic frame region is placed. It reads a dynamic
+    /// capture record (`emitCaptureRead`) and builds the closures made of
+    /// its captures (`emitIntoAfterFrame`).
+    after_frame_start: ?CFStmtId = null,
+    /// The after-frame chain's end, while it has a start.
+    after_frame_hole: CFStmtId = undefined,
+    /// The locals the after-frame chain defines, which every statement of
+    /// the body can read but the entry chain cannot.
+    after_frame_locals: collections.DenseMapUnmanaged(LocalId, void) = .empty,
+    /// Whether capture reads go to the after-frame chain.
+    captures_after_frame: bool = false,
     binders: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// Where this worker's scope inputs are (`Tables.InputLayout`), once its
     /// table is taken (`beginTable`): the descriptors of its scope's
@@ -796,6 +808,9 @@ pub const Builder = struct {
     constant_slots: collections.DenseMapUnmanaged(LocalId, LIR.StaticDataId) = .empty,
     /// The recipes of the hidden words this body reads (`tables.zig`).
     recipes: Tables.Recipes,
+    /// The dictionary built for each requirement resolved from its types
+    /// (`dictionaryFromType`), and for each requirement its methods have.
+    requirement_dictionaries: std.AutoHashMapUnmanaged(RequirementKey, Word) = .empty,
     /// The local each recipe was materialized into (`materialize`).
     recipe_locals: collections.DenseMapUnmanaged(Tables.RecipeId, LocalId) = .empty,
     /// The local holding each static word other than a descriptor of a
@@ -1107,6 +1122,7 @@ pub const Builder = struct {
 
     pub fn deinit(self: *Builder) void {
         self.frame_locals.deinit(self.allocator);
+        self.after_frame_locals.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
@@ -1117,6 +1133,7 @@ pub const Builder = struct {
         self.constant_slots.deinit(self.allocator);
         self.static_parts.deinit(self.allocator);
         self.recipes.deinit();
+        self.requirement_dictionaries.deinit(self.allocator);
         self.recipe_locals.deinit(self.allocator);
         self.static_word_locals.deinit(self.allocator);
         self.desc_recipes.deinit(self.allocator);
@@ -1860,14 +1877,20 @@ pub const Builder = struct {
     /// The discriminant of the tag `name` under the tag union `ty`'s
     /// descriptor (through nominal wrappers), as an index operand.
     pub fn tagIndex(self: *Builder, ty: TypeId, name: types.NameId) Allocator.Error!LIR.DynIndex {
-        // Only the row extension can change label order. Open payload types
-        // affect storage, not the discriminant; expose its value in LIR.
-        const structural = try self.structuralType(try self.program.rowNodesAsVariables(self.worker_id, ty));
-        const represented = self.program.store.get(structural);
-        if (represented == .tag_union and represented.tag_union.ext == null) {
+        if (try self.rowClosedUnion(ty)) |structural| {
             return .{ .immediate = try self.program.static_descs.variantPosition(structural, name) };
         }
         return try self.tagIndexIn(try self.descWord(ty), name);
+    }
+
+    /// The tag union `ty` (through nominal wrappers) when its row is closed
+    /// in this worker, so every discriminant is a constant: only the row
+    /// extension can change label order, and open payload types affect
+    /// storage, not the discriminant.
+    pub fn rowClosedUnion(self: *Builder, ty: TypeId) Allocator.Error!?TypeId {
+        const structural = try self.structuralType(try self.program.rowNodesAsVariables(self.worker_id, ty));
+        const represented = self.program.store.get(structural);
+        return if (represented == .tag_union and represented.tag_union.ext == null) structural else null;
     }
 
     /// The discriminant of the tag `name` under the tag union the
@@ -2168,7 +2191,7 @@ pub const Builder = struct {
                     const literal_count = self.program.worker(procedure.target).literal_params;
                     const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
                     for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
-                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfTree(.{ .requirement = requirement }, .checked_error);
+                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfGraph(.{ .requirement = requirement }, .checked_error);
                     for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
                     try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
@@ -2707,8 +2730,15 @@ pub const Builder = struct {
         const has_dynamic_frame = self.hasDynamicFrame();
         // Entry chain, then the dynamic frame region, then the body.
         if (has_dynamic_frame) {
-            try self.emitEntry(.{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } });
-        }
+            const frame_alloc: LIR.CFStmt = .{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } };
+            if (self.after_frame_start) |start| {
+                // The frame region continues into the after-frame chain.
+                var linked = frame_alloc;
+                setNext(&linked, start);
+                try self.fill(self.entry_hole, linked, .scaffold);
+                self.entry_hole = self.after_frame_hole;
+            } else try self.emitEntry(frame_alloc);
+        } else if (self.after_frame_start != null) invariant("a dynamic capture record has no frame region");
         if (carried) {
             for (args, proc_args, changed) |param, proc_arg, is_changed| {
                 if (!is_changed) continue;
@@ -3182,29 +3212,44 @@ pub const Builder = struct {
         return record;
     }
 
-    /// The captures of a dynamic capture record: its `word_count` words
-    /// after its own descriptor and capacity, then its values.
+    /// Read a dynamic capture record at `capture_ptr`: its own descriptor
+    /// and capacity, then `word_count` descriptor and dictionary words
+    /// (which the captured values' descriptors compose from), then the
+    /// captured values. Returns the values, then the words.
     pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error![]LocalId {
+        // The leading words own nothing and determine every descriptor, so
+        // the entry chain reads them as a closed record of words.
+        const leading = capture_record_leading_words + word_count;
+        const prefix_fields = try self.allocator.alloc(layout.StructField, leading);
+        defer self.allocator.free(prefix_fields);
+        for (prefix_fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .layout = .opaque_ptr };
+        const prefix = try self.closedLocal(try self.program.result.layouts.putStructFields(prefix_fields));
+        try self.emitEntry(try self.captureLoadStmt(prefix, capture_ptr));
         const record_desc = try self.closedLocal(.opaque_ptr);
-        try self.emitCaptureLoad(record_desc, capture_ptr);
-        // The record's bytes are in the allocation the reuse argument
-        // holds, so reads of them count as uses of it: a packing that
-        // reuses the allocation while a read is still to come retains it,
-        // and the runtime then packs afresh.
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .view } });
-        try self.emitEntry(.{ .dyn = .{ .target = record, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
+        try self.emitEntry(.{ .assign_ref = .{ .target = record_desc, .op = LIR.RefOp.field(prefix, 0), .next = undefined } });
         const values = try self.allocator.alloc(LocalId, worker.capture_types.len + word_count);
         for (0..word_count) |index| {
             const word = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .dyn = .{ .target = word, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + index) } } }), .next = undefined } });
+            try self.emitEntry(.{ .assign_ref = .{ .target = word, .op = LIR.RefOp.field(prefix, @intCast(capture_record_leading_words + index)), .next = undefined } });
             values[worker.capture_types.len + index] = word;
         }
         // The captured values' types are read from the table, so it is read
-        // before them.
+        // before them, and before the record's ownership shape names their
+        // descriptors.
         if (word_count != 0) try self.beginTable(values[worker.capture_types.len]);
+        if (worker.capture_types.len == 0) return values;
+        // The whole record is loaded as a closed one is, into frame storage
+        // once the frame region exists: ARC borrows it from the allocation
+        // the reuse argument holds, or takes it, so that the captures of a
+        // closure handed over unshared reach the body unshared and its field
+        // reads move them out.
+        const record_product = try self.productShapeFields(leading, worker.capture_types, &.{}, &.{});
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame }, .product = record_product });
+        self.captures_after_frame = true;
+        try self.emitCaptureRead(try self.captureLoadStmt(record, capture_ptr));
         for (worker.capture_types, 0..) |ty, index| {
-            const local = try self.localOf(ty, .view);
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + word_count + index) } } }), .next = undefined } });
+            const local = try self.localOf(ty, .frame);
+            try self.emitCaptureRead(.{ .assign_ref = .{ .target = local, .op = LIR.RefOp.field(record, @intCast(leading + index)), .next = undefined } });
             values[index] = local;
         }
         return values;
@@ -3246,14 +3291,58 @@ pub const Builder = struct {
     /// ARC reads the captures out of it as `Box.unbox` reads a payload out of
     /// its box.
     pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!void {
+        try self.emitEntry(try self.captureLoadStmt(target, capture_ptr));
+    }
+
+    fn captureLoadStmt(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!LIR.CFStmt {
         const owner = self.reuse_arg orelse invariant("an erased worker read its captures before its reuse argument");
-        try self.emitEntry(.{ .assign_low_level = .{
+        return .{ .assign_low_level = .{
             .target = target,
             .op = .erased_capture_load,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
             .args = try self.store.addLocalSpan(&.{ capture_ptr, owner }),
             .next = undefined,
-        } });
+        } };
+    }
+
+    /// Emit a statement reading the worker's captures: into the entry
+    /// chain, or, for a dynamic capture record (`dynamicCaptures`), after
+    /// the dynamic frame region that holds the record is placed.
+    fn emitCaptureRead(self: *Builder, stmt: LIR.CFStmt) Allocator.Error!void {
+        if (!self.captures_after_frame) return self.emitEntry(stmt);
+        if (definedLocal(stmt)) |target| try self.after_frame_locals.put(self.allocator, target, {});
+        const hole = try self.afterFrameHole();
+        const next = try self.newHole();
+        var linked = stmt;
+        setNext(&linked, next);
+        try self.fill(hole, linked, .scaffold);
+        self.after_frame_hole = next;
+    }
+
+    /// The after-frame chain's end, starting the chain if it has none.
+    fn afterFrameHole(self: *Builder) Allocator.Error!CFStmtId {
+        if (self.after_frame_start == null) {
+            const start = try self.newHole();
+            self.after_frame_start = start;
+            self.after_frame_hole = start;
+        }
+        return self.after_frame_hole;
+    }
+
+    /// Run `emit` as `emitIntoEntry` does, with its own statements going to
+    /// the after-frame chain instead, for a value made of after-frame locals.
+    /// What it places in the entry chain still goes there.
+    fn emitIntoAfterFrame(self: *Builder, comptime emit: anytype, args: anytype) Allocator.Error!LocalId {
+        if (self.emitting_entry) invariant("the entry chain read a local the after-frame chain defines");
+        const saved_hole = self.hole;
+        const saved_last = self.last_stmt;
+        self.hole = try self.afterFrameHole();
+        const result = try @call(.auto, emit, .{self} ++ args);
+        self.after_frame_hole = self.hole orelse invariant("an after-frame emission diverged");
+        self.hole = saved_hole;
+        self.last_stmt = saved_last;
+        try self.after_frame_locals.put(self.allocator, result, {});
+        return result;
     }
 
     /// Begin an erased-ABI worker whose captures are `field_layouts`: entry
@@ -6073,7 +6162,7 @@ pub const Builder = struct {
                 if (self.bodies().index().destructuredAliasDecl(binding.binder)) |decl| return try self.lowerDestructuredAliasUse(expr_id, binding.binder, decl);
                 return try self.pushValue(self.binders.get(binding.binder) orelse invariant("a local lookup named a binder this body never bound"));
             },
-            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, try self.constReadType(expr_id)),
+            .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, false, try self.constReadType(expr_id)),
             // A local binding compile-time evaluation hoisted is read as the
             // constant it stored; the root computing that constant reads
             // the binding its own body bound.
@@ -6081,7 +6170,7 @@ pub const Builder = struct {
                 if (self.own_root) |own| if (self.hoistedRootOfConstRef(selected.const_use.const_ref) == own) {
                     return try self.pushValue(self.binders.get(selected.local.binder) orelse invariant("a hoisted root's own binding was read before its body bound it"));
                 };
-                return try self.restoreConstUse(expr_id, selected.const_use, try self.constReadType(expr_id));
+                return try self.restoreConstUse(expr_id, selected.const_use, false, try self.constReadType(expr_id));
             },
             .local_proc => |local| {
                 if (local.is_alias) {
@@ -6092,7 +6181,7 @@ pub const Builder = struct {
             },
             .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| return try self.procedureValue(expr_id, use, null, at orelse try self.exprType(expr_id)),
             .platform_required_proc => |required| return try self.procedureValue(expr_id, required.procedure, required, at orelse try self.exprType(expr_id)),
-            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, try self.constReadType(expr_id)),
+            .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, true, try self.constReadType(expr_id)),
             .platform_required_checked_error => return try self.crashValue("runtime error", at orelse try self.exprType(expr_id)),
             .platform_required_declaration => invariant("a platform requirement reached lowering unpaired with its app binding"),
         }
@@ -6993,7 +7082,7 @@ pub const Builder = struct {
     }
 
     /// The value the recursive value slot `slot` (of type `slot_ty`) holds,
-    /// read in the entry chain.
+    /// read with the worker's captures (`emitCaptureRead`).
     fn readRecursiveSlot(self: *Builder, slot: LocalId, slot_ty: TypeId) Allocator.Error!LocalId {
         const tuple_ty = switch (self.program.store.get(slot_ty)) {
             .box => |payload| payload,
@@ -7004,9 +7093,9 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a recursive value's slot does not hold a tuple"),
         })[0];
         const payload = try self.localOf(tuple_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
+        try self.emitCaptureRead(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
         const value = try self.localOf(value_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
+        try self.emitCaptureRead(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         return value;
     }
 
@@ -7094,22 +7183,34 @@ pub const Builder = struct {
         // A procedure whose calls pass its table captures none.
         const inputs = closure.inputs;
         // A value built from entry locals only is built once, in the entry
-        // chain, for every reference; one reading a value the body computes
-        // is built where it is referenced.
-        const at_entry = for (closure.values) |value| {
-            if (!self.entry_locals.contains(value)) break false;
-        } else true;
+        // chain, for every reference, and one that also reads after-frame
+        // locals once, in the after-frame chain; one reading a value the
+        // body computes is built where it is referenced.
+        var placement: enum { entry, after_frame, reference } = .entry;
+        for (closure.values) |value| {
+            if (self.entry_locals.contains(value)) continue;
+            if (self.after_frame_locals.contains(value)) {
+                placement = .after_frame;
+                continue;
+            }
+            placement = .reference;
+            break;
+        }
         const all_closed = try self.allClosed(closure.capture_types);
-        if (!at_entry) {
-            return if (all_closed)
+        const value = switch (placement) {
+            .reference => return if (all_closed)
                 try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
             else
-                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
-        }
-        const value = if (all_closed)
-            try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
-        else
-            try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
+                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs),
+            .entry => if (all_closed)
+                try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
+            else
+                try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs }),
+            .after_frame => if (all_closed)
+                try self.emitIntoAfterFrame(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
+            else
+                try self.emitIntoAfterFrame(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs }),
+        };
         if (declaration == null) try self.binders.put(self.allocator, local.binder, value);
         return value;
     }
@@ -7509,7 +7610,13 @@ pub const Builder = struct {
         };
     }
 
-    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, ty: TypeId) Allocator.Error!void {
+    /// Read the constant `use` names at use `expr_id`. A platform's use of
+    /// the app binding that satisfies a requirement (`required`) has no
+    /// checked edge of its own: checking pairs the two after the platform's
+    /// use, so the read's literal arguments derive from its instantiation,
+    /// as those of a platform's use of an app procedure do
+    /// (`requiredInstanceAt`).
+    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, required: bool, ty: TypeId) Allocator.Error!void {
         const owner = self.program.moduleByKey(use.const_ref.artifact);
         self.program.assertConstReadable(owner, use.const_ref);
         const template = owner.view.const_templates.get(use.const_ref);
@@ -7528,11 +7635,18 @@ pub const Builder = struct {
             // evaluation of the platform could produce.
             .eval_template => |eval| {
                 const wrapper = try self.program.templateRefWorker(eval.entry_template);
-                if (self.constantInstanceRequirement(wrapper) != null) return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
+                // A required value never generalizes (design.md
+                // "Platform-Required Values"), so it is never a polymorphic
+                // constant's instance.
+                if (self.constantInstanceRequirement(wrapper) != null) {
+                    if (required) invariant("a platform-required value is a polymorphic constant");
+                    return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
+                }
                 if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
+                const edge: checked.LiteralEdge = if (required) .literal else .{ .use = expr_id };
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, edge);
                 defer self.allocator.free(instance.hidden);
                 try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
@@ -8349,7 +8463,7 @@ pub const Builder = struct {
         defer self.allocator.free(related);
         // Without a recorded instantiation, a variable the function type
         // doesn't mention is one the target's own requirements fix.
-        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(callee, related);
+        if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirementsDefaulting(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
@@ -8663,14 +8777,22 @@ pub const Builder = struct {
         });
     }
 
+    /// A requirement, and the module whose structural and crashing methods
+    /// its dictionary names.
+    const RequirementKey = struct { module: types.ModuleIndex, requirement: lower.DictRequirement };
+
     /// The dictionary of `root`, resolved from its dispatcher's type
     /// (`Program.resolveRequirement`), with each method target's own
-    /// requirements resolved the same way (`Program.dictionaryTree`).
+    /// requirements resolved the same way (`Program.dictionaryGraph`). A
+    /// body builds one per requirement: every recursive use of a method in
+    /// its checked evidence asks for one, and methods that call one another
+    /// have such a use on each path through them.
     pub fn dictionaryFromType(self: *Builder, root: lower.DictRequirement) Allocator.Error!Word {
-        return try self.dictionaryOfTree(.{ .requirement = root }, .invariant);
+        if (self.requirement_dictionaries.get(.{ .module = self.module, .requirement = root })) |built| return built;
+        return try self.dictionaryOfGraph(.{ .requirement = root }, .invariant);
     }
 
-    /// What a dictionary tree holds for a requirement on a scope variable
+    /// What a dictionary graph holds for a requirement on a scope variable
     /// that this body's scopes hold no dictionary for. A body's own dispatch
     /// never names one, since checking requires the dictionary in scope. A
     /// nominal's override does where the body composes the nominal's
@@ -8680,30 +8802,33 @@ pub const Builder = struct {
     /// checked error.
     const MissingScopeDictionary = enum { invariant, checked_error };
 
-    /// The dictionary of the requirement tree `root`: a target's dictionary
+    /// The dictionary of the requirement graph `root`: a target's dictionary
     /// is its entry capturing the descriptors of the types its scheme takes,
     /// its children's dictionaries, and literal thunks derived from those
-    /// types, each adapted to the callable its requirement names. A target a
-    /// back edge returns to is reserved before its children are built, so
-    /// the dictionaries of a requirement that reaches itself capture one
-    /// another (`materializeCallable`). Children follow their parents in the
-    /// tree, so building it from the last node builds every child first.
-    fn dictionaryOfTree(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
-        const tree = try self.program.dictionaryTree(root);
-        const words = try self.allocator.alloc(?Word, tree.len);
+    /// types, each adapted to the callable its requirement names. Entries are
+    /// built in completion order, so a target's children are built before it,
+    /// and every requirement that shares a target takes the one dictionary
+    /// built for it. A target its own requirements lead back to is reserved
+    /// before its children are built, so the dictionaries of a requirement
+    /// that reaches itself capture one another (`materializeCallable`).
+    fn dictionaryOfGraph(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
+        const graph = try self.program.dictionaryGraph(root);
+        const nodes = graph.nodes;
+        // Each entry's dictionary, at the callable its requirement names.
+        const words = try self.allocator.alloc(?Word, nodes.len);
         defer self.allocator.free(words);
         @memset(words, null);
-        // The reserved recipe of each target a back edge returns to.
-        const heads = try self.allocator.alloc(collections.OptionalId(Tables.RecipeId), tree.len);
-        defer self.allocator.free(heads);
-        for (tree, heads) |node, *head| head.* = switch (node.kind) {
-            .target => |target| if (target.recursive) .some(try self.recipes.reserve()) else .none,
-            .resolved, .back_edge => .none,
+        // Each target's dictionary at the target's own callable: the reserved
+        // recipe of one its requirements lead back to, and otherwise the
+        // dictionary built for it, null until it is.
+        const targets = try self.allocator.alloc(?Word, nodes.len);
+        defer self.allocator.free(targets);
+        for (nodes, targets) |node, *target_word| target_word.* = switch (node.kind) {
+            .target => |target| if (target.recursive) .{ .recipe = try self.recipes.reserve() } else null,
+            .resolved, .shared => null,
         };
-        var index = tree.len;
-        while (index > 0) {
-            index -= 1;
-            const node = tree[index];
+        for (graph.completion_order) |index| {
+            const node = nodes[index];
             words[index] = switch (node.kind) {
                 .resolved => |resolution| switch (resolution) {
                     .structural => |structural| try self.composeDictionary(try self.program.structuralWorker(self.module, structural.method), &.{try self.descWord(structural.over)}),
@@ -8715,7 +8840,7 @@ pub const Builder = struct {
                     .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
                     .target, .callable_eval => invariant("a dictionary's target requirement is not a resolved node"),
                 },
-                .back_edge => |head| try self.adaptTargetDictionary(.{ .recipe = heads[head].get().? }, tree[head].kind.target, node.requirement.?.callable),
+                .shared => |head| try self.adaptTargetDictionary(targets[head].?, nodes[head].kind.target, node.requirement.?.callable),
                 .target => |target| blk: {
                     const worker = self.program.worker(target.target).*;
                     const bound = target.instance.bound;
@@ -8724,13 +8849,24 @@ pub const Builder = struct {
                     for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
                     try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
                     const entry = try self.program.targetEntry(target);
-                    const dictionary: Word = if (heads[index].get()) |head| head: {
-                        try self.recipes.set(head, try self.dictionaryRecipe(entry, hidden));
-                        break :head .{ .recipe = head };
-                    } else try self.composeDictionary(entry, hidden);
+                    if (targets[index]) |reserved| {
+                        try self.recipes.set(reserved.recipe, try self.dictionaryRecipe(entry, hidden));
+                    } else {
+                        targets[index] = try self.composeDictionary(entry, hidden);
+                    }
+                    const dictionary = targets[index].?;
                     break :blk if (node.requirement) |requirement| try self.adaptTargetDictionary(dictionary, target, requirement.callable) else dictionary;
                 },
             };
+        }
+        // A graph that crashes where a scope holds no dictionary is not what
+        // `dictionaryFromType` gives its requirements.
+        if (missing == .invariant) {
+            for (nodes, words) |node, word| {
+                if (node.kind != .target) continue;
+                const requirement = node.requirement orelse continue;
+                try self.requirement_dictionaries.put(self.allocator, .{ .module = self.module, .requirement = requirement }, word.?);
+            }
         }
         return words[0].?;
     }
@@ -11396,12 +11532,6 @@ pub const Builder = struct {
                 .record_destructure => {
                     const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
-                    const record = switch (self.program.store.get(ty)) {
-                        .record => |record| record,
-                        .empty_record => if (destruct_ids.len == 0) continue else invariant("a record pattern names a field of the empty record"),
-                        .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
-                    };
-                    const fields = self.program.store.fieldSpan(record.fields);
                     // The rest is read first: a copy of it reads the record
                     // whole, so the named fields' reads stay their last.
                     for (destruct_ids) |destruct_id| {
@@ -11417,6 +11547,20 @@ pub const Builder = struct {
                         try self.emitRecordRest(rest_value, item.value, item.ty, rest_ty);
                         try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
                     }
+                    const record = switch (self.program.store.get(ty)) {
+                        .record => |record| record,
+                        // The empty record has no field to name: a rest,
+                        // bound above, is the only destruct it can have.
+                        .empty_record => {
+                            for (destruct_ids) |destruct_id| switch (self.bodies().recordDestruct(destruct_id).kind) {
+                                .required, .sub_pattern => invariant("a record pattern names a field of the empty record"),
+                                .rest => {},
+                            };
+                            continue;
+                        },
+                        .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
+                    };
+                    const fields = self.program.store.fieldSpan(record.fields);
                     for (destruct_ids) |destruct_id| {
                         const destruct = self.bodies().recordDestruct(destruct_id);
                         const name = try self.program.store.internName(self.view.nameStore().recordFieldLabelText(destruct.label));
@@ -11847,10 +11991,13 @@ pub const Builder = struct {
                 if (try self.declareDirectLocalProc(decl.expr)) return;
                 // A recursive value's binders get slots before its value is
                 // built, which the callables in the value capture, and the
-                // slots are filled once the value is bound.
+                // slots are filled once the value is bound. A value that
+                // diverges binds nothing, so its slots are never filled.
                 if (self.bodies().declIsRecursive(stmt_id)) {
                     try self.allocRecursiveSlots(decl.pattern);
-                    try self.push(.{ .fill_recursive_slots = decl.pattern });
+                    if (!try self.bodies().exprDiverges(decl.expr, self.inlineExpectMode())) {
+                        try self.push(.{ .fill_recursive_slots = decl.pattern });
+                    }
                 }
                 // A scheme alias with a generalized scheme binds nothing:
                 // each use lowers its right-hand side at the use's

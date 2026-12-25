@@ -130,6 +130,10 @@ const Fill = struct {
     uncommitted_tag_tail: bool,
     requires_tag_row: bool,
     requires_record_row: bool,
+    /// The tags a non-exhaustive declaration does not list yet are missing
+    /// from a row in every module (design.md "Non-Exhaustive Nominal Tag
+    /// Unions").
+    unlisted_tags_tail: bool,
 };
 
 const IdentityResult = enum { flex, rigid };
@@ -393,6 +397,7 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
         .uncommitted_tag_tail = resolved.desc.flags.uncommitted_tag_tail,
         .requires_tag_row = resolved.desc.flags.requires_tag_row,
         .requires_record_row = resolved.desc.flags.requires_record_row,
+        .unlisted_tags_tail = ctx.source_store.isUnlistedTagsTail(source_var),
     };
 
     // NOTE: a copied var whose content is a flex carrying a literal-conversion
@@ -566,6 +571,7 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
             .requires_record_row = fill.requires_record_row,
         },
     });
+    if (fill.unlisted_tags_tail) try ctx.dest_store.markUnlistedTagsTail(fill.placeholder);
     try ctx.scratch.values.append(ctx.allocator, fill.placeholder);
 }
 
@@ -1038,18 +1044,18 @@ fn ensureNominalDeclCopied(
 }
 
 /// Ensure the destination store has a declaration-table entry for the nominal
-/// declaration at `statement` in the source module env, keyed under the source
-/// module's own identity rebased into the destination env. No-op when the
-/// source store has no entry for that statement (e.g. an alias declaration) or
-/// when the destination already has one.
+/// declaration at each of `statements` in the source module env, keyed under
+/// the source module's own identity rebased into the destination env. A
+/// statement the source store has no entry for (e.g. an alias declaration), or
+/// the destination already has one for, copies nothing.
 ///
 /// Newly created destination vars are recorded in `var_mapping`; the caller
 /// owns follow-up bookkeeping for them (regions, worklists), exactly as with
 /// `copyVar`.
-pub fn ensureNominalDeclForStatement(
+pub fn ensureNominalDeclsForStatements(
     source_store: *const TypesStore,
     dest_store: *TypesStore,
-    statement: u32,
+    statements: []const u32,
     var_mapping: *VarMapping,
     source_env: *const ModuleEnv,
     dest_env: *ModuleEnv,
@@ -1067,13 +1073,15 @@ pub fn ensureNominalDeclForStatement(
     defer ctx.deinit();
 
     const source_origin = source_env.selfModuleIdentity();
-    const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse return;
-    const translated_origin = try ctx.copyOriginModule(source_origin);
-    if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) return;
+    for (statements) |statement| {
+        const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse continue;
+        const translated_origin = try ctx.copyOriginModule(source_origin);
+        if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) continue;
 
-    const frames_base = ctx.scratch.frames.items.len;
-    try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
-    try drive(&ctx, frames_base);
+        const frames_base = ctx.scratch.frames.items.len;
+        try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
+        try drive(&ctx, frames_base);
+    }
 }
 
 /// Reserve one declaration-table entry (formals + backing template) in the

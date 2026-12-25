@@ -268,6 +268,79 @@ test "trmc per-proc and serial TCE preserve metadata and no-op procs" {
     }
 }
 
+test "TCE loop carries only the parameters some tail call changes" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+    const kept = try store.addLocal(.{ .layout_idx = .u64 });
+    const counter = try store.addLocal(.{ .layout_idx = .u64 });
+    const kept_alias = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_counter = try store.addLocal(.{ .layout_idx = .u64 });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const proc_id = try store.addProcSpec(.{
+        .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
+        .name = store.freshSyntheticSymbol(),
+        .args = try store.addLocalSpan(&.{ kept, counter }),
+        .frame_locals = try store.addLocalSpan(&.{ kept, counter, kept_alias, next_counter, result }),
+        .ret_layout = .u64,
+    }, .none);
+    var builder = core.TailCallBuilder.init(allocator, proc_id);
+    defer builder.deinit();
+    store.tail_call_builder = &builder;
+    // f(kept, counter) = { kept_alias = kept; next_counter = 1; f(kept_alias, next_counter) }
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = proc_id,
+        .args = try store.addLocalSpan(&.{ kept_alias, next_counter }),
+        .next = ret,
+    } }, .test_fixture);
+    const one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = next_counter,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = call,
+    } }, .test_fixture);
+    const alias = try store.addCFStmt(.{ .assign_ref = .{
+        .target = kept_alias,
+        .op = .local(kept),
+        .next = one,
+    } }, .test_fixture);
+    store.getProcSpecPtr(proc_id).body = .some(alias);
+    const sites = try builder.finish(&store);
+    store.getProcSpecPtr(proc_id).tail_calls = .of(sites);
+    store.tail_call_builder = null;
+    try prepareLayouts(&store, &layouts);
+    try run(&store, &layouts);
+
+    const proc = store.getProcSpec(proc_id);
+    try std.testing.expectEqual(LIR.TailTransform.tce, proc.tail_transform);
+    const join = store.getCFStmtImmediate(proc.body.get().?).join;
+    const params = store.getLocalSpan(join.params);
+    try std.testing.expectEqual(@as(usize, 1), params.len);
+    try std.testing.expectEqual(counter, GuardedList.at(params, 0));
+    // The loop-back writes the counter and nothing else.
+    var cursor = alias;
+    var writes: usize = 0;
+    while (true) {
+        const stmt = store.getCFStmtImmediate(cursor).*;
+        if (stmt == .set_local) {
+            try std.testing.expectEqual(counter, stmt.set_local.target);
+            writes += 1;
+            cursor = stmt.set_local.next;
+        } else if (stmt == .jump) {
+            try std.testing.expectEqual(join.id, stmt.jump.target);
+            break;
+        } else if (stmt == .assign_ref) {
+            cursor = stmt.assign_ref.next;
+        } else if (stmt == .assign_literal) {
+            cursor = stmt.assign_literal.next;
+        } else return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 1), writes);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Detection
 // ═══════════════════════════════════════════════════════════════════════════
@@ -969,6 +1042,9 @@ const Transform = struct {
     ready_moves: *std.ArrayList(usize),
     hole: LocalId = undefined,
     head: LocalId = undefined,
+    /// Per loop parameter, whether every tail site passes it back unchanged
+    /// (`carriedLoopParams`); empty when the loop carries every parameter.
+    invariant_params: []bool = &.{},
 
     fn init(gpa: Allocator, store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, detection: *const Detection, loop: JoinPointId) Transform {
         return .{
@@ -988,6 +1064,7 @@ const Transform = struct {
 
     fn deinit(self: *Transform) void {
         self.move_targets.clearRetainingCapacity();
+        self.gpa.free(self.invariant_params);
     }
 
     fn copyArgs(self: *Transform, span: LIR.LocalSpan) ResourceError!void {
@@ -1048,9 +1125,78 @@ const Transform = struct {
         try self.copyArgs(self.loopParams());
         try self.initLoopMoves(null);
 
+        const carried = try self.carriedLoopParams();
         try self.rewriteTailSites();
-        try self.installTceLoop();
+        try self.installTceLoop(carried);
     }
+
+    /// The loop parameters some tail site passes a different value. A
+    /// parameter every tail site passes back unchanged keeps its value for
+    /// the whole loop, so it stays the plain local it is rather than a join
+    /// parameter, which would carry an ownership unit of its own into every
+    /// iteration and so could not stay borrowed.
+    fn carriedLoopParams(self: *Transform) ResourceError!LIR.LocalSpan {
+        // A local bound exactly once to another by `ref.local` is that
+        // local's value, so a tail site may pass a parameter back through
+        // such an alias.
+        var alias_sources = std.AutoHashMapUnmanaged(u32, OptionalLocal).empty;
+        defer alias_sources.deinit(self.gpa);
+        var walk = try body_clone.ReachableStmts.initWithAllocator(self.store, self.store.getProcSpecImmediate(self.proc_id).body.get().?, self.gpa);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = self.store.getCFStmt(stmt_id);
+            var defs = DefCollector{ .gpa = self.gpa, .sources = &alias_sources, .source = if (stmt == .assign_ref and stmt.assign_ref.op.kind == .local) stmt.assign_ref.op.source else null };
+            body_clone.forEachStmtDef(self.store, stmt, &defs, DefCollector.note);
+            if (defs.failure) |err| return err;
+        }
+        var carried = std.ArrayList(LocalId).empty;
+        defer carried.deinit(self.gpa);
+        self.invariant_params = try self.gpa.alloc(bool, self.old_args.len);
+        @memset(self.invariant_params, true);
+        for (self.old_args, 0..) |param, position| {
+            // A parameter the body binds again does not keep its value.
+            if (alias_sources.contains(@backingInt(param))) {
+                self.invariant_params[position] = false;
+                try carried.append(self.gpa, param);
+                continue;
+            }
+            var site: ?CFStmtId = if (self.store.getProcSpecImmediate(self.proc_id).tail_calls.get()) |sites| sites.head else null;
+            const changed = while (site) |id| {
+                const call = self.store.getCFStmtImmediate(id).assign_call;
+                site = call.tail_call.next();
+                var arg = GuardedList.at(self.store.getLocalSpan(call.args), position);
+                var steps: usize = 0;
+                while (arg != param and steps <= alias_sources.count()) : (steps += 1) {
+                    arg = (alias_sources.get(@backingInt(arg)) orelse break).get() orelse break;
+                }
+                if (arg != param) break true;
+            } else false;
+            if (changed) {
+                self.invariant_params[position] = false;
+                try carried.append(self.gpa, param);
+            }
+        }
+        return self.store.addLocalSpan(carried.items);
+    }
+
+    const OptionalLocal = collections.OptionalId(LocalId);
+
+    /// Records each defined local's `ref.local` source, or none for a local
+    /// with another definition.
+    const DefCollector = struct {
+        gpa: Allocator,
+        sources: *std.AutoHashMapUnmanaged(u32, OptionalLocal),
+        source: ?LocalId,
+        failure: ?Allocator.Error = null,
+
+        fn note(self: *DefCollector, local: LocalId) void {
+            const slot = self.sources.getOrPut(self.gpa, @backingInt(local)) catch |err| {
+                self.failure = err;
+                return;
+            };
+            slot.value_ptr.* = if (slot.found_existing or self.source == null) .none else .of(self.source.?);
+        }
+    };
 
     fn isSiteTerminal(self: *const Transform, stmt_id: CFStmtId) bool {
         for (self.detection.scratch.candidates.items) |candidate| {
@@ -1179,7 +1325,12 @@ const Transform = struct {
             move.readers = 0;
             move.pending = false;
         }
-        for (moves[0..args.len], 0..) |*move, index| move.source = GuardedList.at(args, index);
+        // A parameter the loop does not carry keeps its value: its site
+        // argument is the same value under another name.
+        for (moves[0..args.len], 0..) |*move, index| {
+            if (index < self.invariant_params.len and self.invariant_params[index]) continue;
+            move.source = GuardedList.at(args, index);
+        }
         if (extra) |write| {
             const move = &moves[args.len];
             std.debug.assert(move.target == write.target);
@@ -1334,12 +1485,12 @@ const Transform = struct {
     /// Plain TCE does not need a wrapper argument frame. The proc's existing
     /// argument locals are already the initial loop-carried values, so enter
     /// the join directly and only rewrite recursive sites to rebind params.
-    fn installTceLoop(self: *Transform) ResourceError!void {
+    fn installTceLoop(self: *Transform, params: LIR.LocalSpan) ResourceError!void {
         const proc = self.store.getProcSpecImmediate(self.proc_id);
         const loop_start = self.loopEntry() orelse proc.body.get().?;
         const origin = trmcOrigin(self.store.stmtOrigin(loop_start));
         const entry_jump = try self.store.addCFStmt(.{ .jump = .{ .target = self.join_id } }, origin);
-        try self.installJoin(self.loopParams(), entry_jump, origin);
+        try self.installJoin(params, entry_jump, origin);
 
         const proc_ptr = self.store.getProcSpecPtr(self.proc_id);
         proc_ptr.frame_locals = try self.rebuildFrameLocals();

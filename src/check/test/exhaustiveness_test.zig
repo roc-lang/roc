@@ -1815,7 +1815,8 @@ test "exhaustive - a wildcard covering an inferred tail keeps it open" {
 //
 // A nominal declaration whose tag list ends with `..` may gain tags later, so
 // every match on it needs a default branch, a destructure of it is refutable,
-// and its default branch is never redundant. The type itself is unchanged.
+// and its default branch is never redundant. Where its values may go is pinned
+// in non_exhaustive_nominal_rows_test.zig.
 
 test "non-exhaustive nominal - a match listing every declared tag still needs a default branch" {
     const source =
@@ -2235,5 +2236,33 @@ test "non-exhaustive nominal - a default branch on a constructed value is not re
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
+    try test_env.assertNoErrors();
+}
+
+test "a pattern naming some tags of a declared union matches a value of it" {
+    const source =
+        \\Test := [].{
+        \\    Mode : [Always, Off, Auto]
+        \\
+        \\    from_list : List(Mode) -> Str
+        \\    from_list = |list|
+        \\        match list.first() {
+        \\            Ok(Always) => "always"
+        \\            Ok(_) => "other"
+        \\            Err(_) => "none"
+        \\        }
+        \\
+        \\    from_pairs : List((Mode, U64)) -> Str
+        \\    from_pairs = |list|
+        \\        match list.first() {
+        \\            Ok((Always, 404)) => "always"
+        \\            Ok((Off, _)) => "off"
+        \\            Ok(_) => "other"
+        \\            Err(_) => "none"
+        \\        }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
     try test_env.assertNoErrors();
 }
