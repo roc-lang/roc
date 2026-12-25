@@ -55,10 +55,10 @@ fn expectRejected(source: []const u8) TestEnv.TestEnvError!void {
 const Syntax = struct {
     /// The method the syntax calls.
     method: []const u8,
-    /// The method's type, with `->` where a pure method's arrow goes.
+    /// The method's parameter and result types.
     params: []const u8,
     ret: []const u8,
-    /// The method's implementation, as a lambda whose parameters are `args`.
+    /// The method's implementation, as a lambda's parameters and result.
     args: []const u8,
     body: []const u8,
     /// Other methods of the type that the syntax needs.
