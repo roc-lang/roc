@@ -828,9 +828,13 @@ A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
 another program. Code generation declares the scope of every symbol it refers
 to when it interns it (`SymbolTable.Scope`): `shared` for procedures, refcount
-helpers, builtins, host and hosted functions, and content-named data; `program` for slot values. Symbols
-only object emission names declare no scope, and reading the scope of a
-relocation target no reference declared is an invariant violation. Relocations lifted from generated code retain this explicit scope.
+helpers, host and hosted functions, and content-named data; `support` for
+builtins and Boxy runtime entry points, whose names mean the same everywhere
+too and whose code is known to start with a landing pad where that matters
+("Branch Target Identification"); `program` for slot values. Symbols only
+object emission names declare no scope, and reading the scope of a relocation
+target no reference declared is an invariant violation. Relocations lifted
+from generated code retain this explicit scope.
 
 A `ProcIdentity` names the same code in every program only because everything
 that decides a procedure's code is digested into it: its checked source, its
