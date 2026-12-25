@@ -82,7 +82,7 @@ pub const Preservation = enum {
     /// The renamed binding and another one of the new name are confused: a use
     /// of either is now a use of the other.
     captured,
-    /// Some other binding, diagnostic or error is different.
+    /// Some other binding is different, or there is a new diagnostic or error.
     changed,
 };
 
@@ -239,18 +239,22 @@ pub const Index = struct {
             if (!std.meta.eql(edit_.mapRegion(old_binding), new_binding)) return .changed;
         }
         // Canonicalization reports duplicate declarations and shadowing even
-        // when no read was captured. Existing diagnostics remain permissible.
-        if (!self.sameDiagnostics(candidate, edit_)) return .changed;
+        // when no read was captured. Existing diagnostics remain permissible,
+        // and may go away: renaming a binding is how a shadowing one is fixed.
+        if (self.addsDiagnostics(candidate, edit_)) return .changed;
         // Checking also records erroneous source nodes independently of
         // canonicalization diagnostics. An edit must not introduce a rejected
         // dispatch or a type error while leaving the lexical reads unchanged.
         const old_errors = self.env.erroneous_nodes.items();
-        const new_errors = candidate.env.erroneous_nodes.items();
-        if (old_errors.len != new_errors.len) return .changed;
-        for (old_errors, new_errors) |before, after| {
-            const before_region = self.env.store.getRegionAt(@fromBackingInt(before.node_idx));
+        var next: usize = 0;
+        for (candidate.env.erroneous_nodes.items()) |after| {
             const after_region = candidate.env.store.getRegionAt(@fromBackingInt(after.node_idx));
-            if (!std.meta.eql(edit_.mapRegion(before_region), after_region)) return .changed;
+            while (true) : (next += 1) {
+                if (next == old_errors.len) return .changed;
+                const before_region = self.env.store.getRegionAt(@fromBackingInt(old_errors[next].node_idx));
+                if (std.meta.eql(edit_.mapRegion(before_region), after_region)) break;
+            }
+            next += 1;
         }
         return .preserved;
     }
@@ -271,17 +275,20 @@ pub const Index = struct {
         return true;
     }
 
-    /// Whether both documents have the same canonicalization diagnostics. The
-    /// warning that a name's `$` does not match how it is declared is about the
-    /// spelling the author chose, so gaining or losing it changes nothing.
-    fn sameDiagnostics(self: *const Index, candidate: *const Index, edit_: *const Edit) bool {
+    /// Whether `candidate` has a canonicalization diagnostic this document does
+    /// not. Both list theirs in the same order. The warning that a name's `$`
+    /// does not match how it is declared is about the spelling the author
+    /// chose, so gaining it changes nothing.
+    fn addsDiagnostics(self: *const Index, candidate: *const Index, edit_: *const Edit) bool {
         var old: DiagnosticSites = .{ .env = self.env };
         var new: DiagnosticSites = .{ .env = candidate.env };
-        while (old.next()) |before| {
-            const after = new.next() orelse return false;
-            if (before.tag != after.tag or !std.meta.eql(edit_.mapRegion(before.region), after.region)) return false;
+        while (new.next()) |after| {
+            while (true) {
+                const before = old.next() orelse return true;
+                if (before.tag == after.tag and std.meta.eql(edit_.mapRegion(before.region), after.region)) break;
+            }
         }
-        return new.next() == null;
+        return false;
     }
 
     const DiagnosticSites = struct {
@@ -303,19 +310,20 @@ pub const Index = struct {
         }
     };
 
-    /// Whether the edited document has exactly the errors the original had.
-    /// Checking finds some errors, such as a missing method, that no source
-    /// node records.
-    pub fn sameErrors(self: *const Index, candidate: *const Index, edit_: *const Edit, before: []const ErrorSite, after: []const ErrorSite) Allocator.Error!bool {
-        if (before.len != after.len) return false;
+    /// Whether the edited document has an error the original did not. Checking
+    /// finds some errors, such as a missing method, that no source node records.
+    pub fn addsErrors(self: *const Index, candidate: *const Index, edit_: *const Edit, before: []const ErrorSite, after: []const ErrorSite) Allocator.Error!bool {
         const old = try sortedErrors(self.allocator, self.env.common.source, before, edit_);
         defer self.allocator.free(old);
         const new = try sortedErrors(self.allocator, candidate.env.common.source, after, null);
         defer self.allocator.free(new);
-        for (old, new) |a, b| {
-            if (LocatedError.order(a, b) != .eq) return false;
+        var next: usize = 0;
+        for (new) |err| {
+            while (next < old.len and LocatedError.order(old[next], err) == .lt) next += 1;
+            if (next == old.len or LocatedError.order(old[next], err) != .eq) return true;
+            next += 1;
         }
-        return true;
+        return false;
     }
 
     const LocatedError = struct {

@@ -16,6 +16,7 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "rename safety: accepts a harmless rename in a document with errors", .run = harmlessWithErrors },
     .{ .name = "rename safety: refuses a new error in a document with errors", .run = newErrorBesideExistingError },
     .{ .name = "rename safety: accepts gaining and losing a dollar prefix", .run = dollarPrefix },
+    .{ .name = "rename safety: accepts a rename that ends a shadowing conflict", .run = endsShadowing },
     .{ .name = "rename safety: refuses a top-level name that captures an imported one", .run = topLevelCapturesImport },
 };
 
@@ -107,6 +108,26 @@ fn dollarPrefix() integration_spec.SpecError!void {
     ;
     try expectRename(.accepted, source, "value|", "value", "$value");
     try expectRename(.accepted, source, "$total = value", "$total", "total");
+}
+
+fn endsShadowing() integration_spec.SpecError!void {
+    const source =
+        \\first : U64 -> U64
+        \\first = |count| match count {
+        \\    next => next + 1
+        \\}
+        \\
+        \\next : U64
+        \\next = 1
+        \\
+        \\main! = |_| {
+        \\    echo!((first(1) + next).to_str())
+        \\    Ok({})
+        \\}
+        \\
+    ;
+    try expectRename(.accepted, source, "next =>", "next", "following");
+    try expectRename(.accepted, source, "next :", "next", "following");
 }
 
 fn topLevelCapturesImport() integration_spec.SpecError!void {

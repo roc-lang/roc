@@ -3143,7 +3143,7 @@ pub const SyntaxChecker = struct {
 
         const errors = try self.documentErrors(&session);
         defer self.allocator.free(errors);
-        return if (try symbols.sameErrors(after, &edit, original.handle.document_errors, errors)) .preserved else .changed;
+        return if (try symbols.addsErrors(after, &edit, original.handle.document_errors, errors)) .changed else .preserved;
     }
 
     fn resolveSourceMethod(env: *ModuleEnv, receiver: CIR.Expr.Idx, method: base.Ident.Idx) source_symbols.MethodTarget {

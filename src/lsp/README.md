@@ -148,9 +148,9 @@ or serialized caches.
 
 Before offering any edits, rename checks the edited document with the compiler and compares it
 with the original: every name must still refer to the same binding, including names that were
-not edited, and the errors must be the same ones in the same places. Merely checking that the
-edit compiles would miss capture. An error or warning the document already has does not stop
-a rename. The speculative document never replaces the open document or its diagnostics.
+not edited, and there must be no new error or declaration conflict. Merely checking that the
+edit compiles would miss capture. A problem the document already has does not stop a rename,
+which may also fix it: renaming a binding that shadows another one is allowed. The speculative document never replaces the open document or its diagnostics.
 
 Generic method uses that cannot be attributed to one definition, and implicit uses with no
 editable name token, prevent renaming that associated name. Inspection finds a type's
