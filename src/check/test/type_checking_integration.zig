@@ -11210,8 +11210,8 @@ test "check type - polarity - derived encoder closes an implicitly open Missing 
 
 test "check type - polarity - derivation closes a local alias marker used directly" {
     // A block-local alias declaration stores a polarity marker as the ext of
-    // its `[Missing]`. `Shape.parser_for` consumes the declaration var
-    // without instantiation, so nothing else ever resolves that marker; the
+    // its `[Missing]`. `Shape.parser_for` dispatches on an instance sharing
+    // that marker, so nothing else ever resolves it; the
     // derivation closes it (RedirectRule.derivation_marker_ext_closure), and
     // the field is the `Try(_, [Missing])` optional field it was written as.
     const source =

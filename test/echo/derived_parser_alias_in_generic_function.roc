@@ -1,6 +1,6 @@
-# Each parser is derived for an anonymous shape inside a function whose parser
-# state is generic, and `match` is the only use of the parser's result, so the
-# result is a `Try` only through the derived method's own signature.
+# Each parser is derived through a type alias inside a function whose parser
+# state is generic or whose type variable the alias names. The parser's result
+# is a `Try` holding the alias's type through the derived method's signature.
 State := [Tag(Str), FieldValue(Str), Extra, Done]
 
 Fmt := [Default].{
@@ -57,10 +57,35 @@ matched_then_called = |state| {
 	"${text} ${Str.inspect(r.is_ok())}"
 }
 
+stored = |state| {
+	Name : Str
+	Rec : { foo : Str }
+	parse_name = Name.parser_for(Fmt.Default)
+	parse_rec = Rec.parser_for(Fmt.Default)
+	match (parse_name(state), parse_rec(state)) {
+		(Ok(p), Ok(r)) => Ok({ first: p.value, items: [r.value], second: r.value.foo })
+		(Err(e), _) => Err(e)
+		(_, Err(e)) => Err(e)
+	}
+}
+
+# The alias names the function's own type variable, which each call decides.
+with_type_variable : a, State -> Try({ foo : a }, [Missing]) where [a.parser_for : Fmt -> (State -> Try({ value : a, rest : State }, [Missing]))]
+with_type_variable = |_, state| {
+	Rec : { foo : a }
+	parse_rec = Rec.parser_for(Fmt.Default)
+	match parse_rec(state) {
+		Ok(p) => Ok(p.value)
+		Err(e) => Err(e)
+	}
+}
+
 main! = |_args| {
 	echo!("${record(State.FieldValue("v"))}\n")
 	echo!("${record(State.Tag("v"))}\n")
 	echo!("${empty_record(State.Done)}\n")
 	echo!("${matched_then_called(State.FieldValue("v"))}\n")
+	echo!("${Str.inspect(stored(State.FieldValue("v")))}\n")
+	echo!("${Str.inspect(with_type_variable("x", State.FieldValue("v")))}\n")
 	Ok({})
 }

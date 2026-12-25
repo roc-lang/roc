@@ -11519,7 +11519,11 @@ a requirement whose runtime function is not the derived method's (`r.encoder_for
 : Str -> {}`, or `p.parser_for : {} -> p`) leaves both solved types as they
 are, is reported as a missing method on the receiver (as an undetermined type
 when a default decided the receiver), and retires the dispatch that owns it,
-so no erroneous type reaches lowering. A call on a type name such as
+so no erroneous type reaches lowering. A call through a type alias dispatches on
+an instance of the alias at the call's own rank, in which the alias's parameters
+stay rigid and the enclosing body's type variables stay themselves, so relating
+the signature reaches the values the call produces and never the declaration.
+A call on a type name such as
 `List.parser_for(format)` names the receiver with fresh type arguments, so the
 parser's `value` or the encoder's value argument is what determines them.
 Derivation needs every part of the receiver: a receiver that is still
@@ -15236,8 +15240,9 @@ uses have contributed their tags (see Derived Parser Tag-Row Closure).
 Derived map retains exact-row closure before selecting its payload, which an
 open payload row would defeat by reading as a type variable.
 A polarity MARKER that reaches a derivation directly closes the same way (`RedirectRule.derivation_marker_ext_closure`): a block-local alias
-such as `Shape : { kind : [A, B] }` used as `Shape.parser_for(...)` consumes
-the declaration var without instantiation, so nothing else ever resolves its
+such as `Shape : { kind : [A, B] }` used as `Shape.parser_for(...)` dispatches
+on an instance that shares the declaration's markers
+(`PolarityVarBehavior.share`), so nothing else ever resolves its
 marker, and the derivation decides its "flex or `[]`, per use" as `[]`. That
 rewrites the declaration itself, so a later use of the same alias sees the
 closed row. Rigid extensions are never closed: a polymorphic open row may
@@ -19422,7 +19427,7 @@ site to any family below must classify it here.
   `closeTagRowsForDerivation` (below). A polarity marker rigid in tag-ext
   position stands for exactly "flex or `[]`, per use site"; a marker
   reaching a derivation through a directly-used local alias declaration
-  meets no instantiation that would resolve it, and the derivation
+  is shared by the instance the dispatch makes, and the derivation
   determines the row exactly, so the marker redirects to the empty tag
   union—the same outcome instantiation's `.close` behavior produces.
 - `redirectEmptiedRowPart` (`RedirectRule.row_union_normalization`)—policy:

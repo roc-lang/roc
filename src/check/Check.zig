@@ -14556,7 +14556,7 @@ fn polarizedMarkerChoices(
 ) void {
     switch (key.polarity_behavior) {
         .resolve_by_polarity, .preserve_one_sided, .defer_open => {},
-        .close, .preserve => return,
+        .close, .preserve, .share => return,
     }
     if (self.polarized_marker_choices.get(key)) |known| memo.known = switch (known) {
         .rejected => .rejected,
@@ -40785,7 +40785,7 @@ fn resumeTypeMethodCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck
 
     try self.noteTypeDeclReferenceForLocalProcedures(method_call.type_dispatch_stmt);
     if (!did_err) {
-        const dispatcher_var = static_dispatch.typeDispatchOwnerVar(self.cir, method_call.type_dispatch_stmt);
+        const dispatcher_var = try self.typeMethodCallDispatcher(method_call.type_dispatch_stmt, env);
         const constraint_fn_var = try self.mkTypeMethodCallConstraint(
             dispatcher_var,
             arg_vars,
@@ -45462,6 +45462,21 @@ fn mkReceiverDispatchConstraint(
     try self.recordAmbiguityCandidate(receiver_var, .creation, constraintIntroExpr(constraint), .value);
     try self.linkPendingReceiverDispatch(receiver_var, constraint_fn_var);
     return constraint_fn_var;
+}
+
+/// The dispatcher of a call through the type name `stmt` declares. An alias of
+/// a type variable names that variable. A type alias is a template, which this
+/// use instantiates as an annotation naming the alias would, except that the
+/// copy keeps the alias's parameters rigid and shares its deferred tag rows: a
+/// derivation closes the declaration's own rows (design.md "Polarity"). The
+/// copy is otherwise the declaration's type exactly, so the declaration stands
+/// for the dispatcher in the checked call.
+fn typeMethodCallDispatcher(self: *Self, stmt: CIR.Statement.Idx, env: *Env) Allocator.Error!Var {
+    const owner_var = static_dispatch.typeDispatchOwnerVar(self.cir, stmt);
+    if (self.cir.store.statementKind(stmt) != .s_alias_decl) return owner_var;
+    var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_rigid);
+    instantiate_ctx.polarity_var_behavior = .share;
+    return self.instantiateOrphanCopy(owner_var, &instantiate_ctx, env, .{ .explicit = self.getRegionAt(owner_var) });
 }
 
 fn mkTypeMethodCallConstraint(

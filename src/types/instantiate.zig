@@ -1091,6 +1091,10 @@ pub const Instantiator = struct {
         /// coercion's reach (design.md "Closed Result Rows At Template
         /// Boundaries").
         defer_open,
+        /// Keep each polarity var itself, so the copy and its source share one
+        /// decision: a dispatch through a type alias, whose derivation closes
+        /// the alias declaration's own rows (design.md "Polarity").
+        share,
     };
 
     /// A closed tag row's extension that a copy replaced with `fresh`
@@ -1372,7 +1376,7 @@ pub const Instantiator = struct {
                     const first = switch (self.polarity_var_behavior) {
                         .preserve_one_sided => item.polarity == .pos,
                         .resolve_by_polarity, .defer_open => item.polarity == .pos and (self.polarity_var_behavior != .defer_open or item.reach != .nested),
-                        .close, .preserve => unreachable, // instantiateVarHelp calls collectMarkerChoices only for the per-occurrence behaviors
+                        .close, .preserve, .share => unreachable, // instantiateVarHelp calls collectMarkerChoices only for the per-occurrence behaviors
                     };
                     if (first) entry.value_ptr.first = true else entry.value_ptr.second = true;
                 } else {
@@ -1448,7 +1452,7 @@ pub const Instantiator = struct {
             try choices.put(allocator, entry.key_ptr.*, switch (self.polarity_var_behavior) {
                 .preserve_one_sided => !(seen.first and seen.second),
                 .resolve_by_polarity, .defer_open => seen.first and !seen.second,
-                .close, .preserve => unreachable, // instantiateVarHelp calls collectMarkerChoices only for the per-occurrence behaviors
+                .close, .preserve, .share => unreachable, // instantiateVarHelp calls collectMarkerChoices only for the per-occurrence behaviors
             });
         }
         // Checked only in safe builds: in an unchecked build the assertion
@@ -1561,7 +1565,7 @@ pub const Instantiator = struct {
                     return rejected;
                 }
             },
-            .close, .preserve => {},
+            .close, .preserve, .share => {},
         }
         const machine = self.scratch();
         const frames_base = machine.frames.items.len;
@@ -1691,6 +1695,11 @@ pub const Instantiator = struct {
                 // caller's rigid policy.
                 if (self.polarity_var_ident) |polarity_ident| {
                     if (rigid.name.eql(polarity_ident)) {
+                        if (self.polarity_var_behavior == .share) {
+                            self.shared_any = true;
+                            try machine.value_stack.append(self.store.gpa, resolved_var);
+                            return true;
+                        }
                         // Only the behaviors that decide per occurrence read a
                         // choice; `instantiateVarHelp` made one, via
                         // `collectMarkerChoices`, for every marker the copy
@@ -1698,6 +1707,7 @@ pub const Instantiator = struct {
                         // independently of position.
                         const chosen = switch (self.polarity_var_behavior) {
                             .close, .preserve => false,
+                            .share => unreachable, // returned above
                             .resolve_by_polarity, .preserve_one_sided, .defer_open => self.marker_choices.?.get(resolved_var) orelse
                                 base.invariant("compiler invariant violated: polarity marker reached by instantiation has no marker choice", .{}),
                         };
@@ -1705,6 +1715,7 @@ pub const Instantiator = struct {
                         const marker_content: Content = switch (self.polarity_var_behavior) {
                             .close => .{ .structure = .empty_tag_union },
                             .preserve => .{ .rigid = Rigid.init(rigid.name) },
+                            .share => unreachable, // returned above
                             .preserve_one_sided => if (chosen)
                                 .{ .rigid = Rigid.init(rigid.name) }
                             else
