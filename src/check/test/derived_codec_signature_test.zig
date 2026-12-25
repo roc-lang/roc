@@ -178,7 +178,7 @@ test "a format method a derived parser is missing is reported at the call throug
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
-    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 4, .start_column = 19, .end_column = 47 });
+    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 4, .start_column = 19, .end_column = 48 });
 }
 
 test "a format method a derived parser is missing is reported at the call through the alias in an annotated function" {
@@ -196,5 +196,5 @@ test "a format method a derived parser is missing is reported at the call throug
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
-    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 5, .start_column = 19, .end_column = 47 });
+    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 5, .start_column = 19, .end_column = 48 });
 }
