@@ -4255,10 +4255,14 @@ pub const Program = struct {
             const program = self.program;
             const instance = self.instances.items[id];
             const scheme = instance.scheme;
+            if (scheme.params.len == 0) return;
             const related = instance.related;
             const partial = try self.allocator().alloc(TypeId, related.len);
             for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(index)));
             const env: types.Env = .{ .module = scheme.module, .vars = scheme.vars, .bound = partial };
+            const own = try self.allocator().alloc(TypeId, related.len);
+            for (own, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
+            const own_env: types.Env = .{ .module = scheme.module, .vars = scheme.vars, .bound = own };
             var changed = false;
             for (scheme.params) |param| {
                 const dispatcher = try program.converter().convert(scheme.module, param.dispatcher_ty, env);
@@ -4290,9 +4294,7 @@ pub const Program = struct {
                 const method_bound = try self.allocator().alloc(TypeId, method_related.len);
                 for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(related.len + index)));
                 const method_ty = try program.substitute(self.allocator(), method_formal, method_bound);
-                const own = try self.allocator().alloc(TypeId, related.len);
-                for (own, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
-                const back = try program.relateVariablesPartial(self.allocator(), &.{.{ try program.converter().convert(scheme.module, param.callable_ty, .{ .module = scheme.module, .vars = scheme.vars, .bound = own }), method_ty }}, related.len);
+                const back = try program.relateVariablesPartial(self.allocator(), &.{.{ try program.converter().convert(scheme.module, param.callable_ty, own_env), method_ty }}, related.len);
                 for (related, back) |*slot, determined| {
                     if (slot.* != .none) continue;
                     const ty = determined.get() orelse continue;
