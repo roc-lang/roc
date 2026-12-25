@@ -4,8 +4,8 @@
 //! to it must not retain `s.bytes`. The list handed to `List.set` therefore
 //! stays unique and is updated in place. This holds regardless of how large
 //! `advance`'s body is: the trailing `+ 0` must not change whether the list is
-//! retained before `List.set`. It holds in every optimized build, whether or
-//! not it specializes.
+//! retained before `List.set`. It holds in every build, whether or not it
+//! optimizes or specializes.
 const std = @import("std");
 const collections = @import("collections");
 const layout = @import("layout");
@@ -89,31 +89,29 @@ fn expectListSetListNotRetained(
 
 /// The optimized builds: `--opt=speed` and `--opt=size --specialize=yes`
 /// compile specialized code, and `--opt=size` and `--opt=speed
-/// --specialize=no` unspecialized code.
-const optimized_modes = [_]harness.LirLoweringOptions{
+/// --specialize=no` unspecialized code. In `--opt=dev`, which is unspecialized
+/// too, every procedure takes its arguments owned.
+const modes = [_]harness.LirLoweringOptions{
     .{ .inline_mode = .wrappers },
     .{ .inline_mode = .wrappers, .optimized_lir = true },
     .{ .specialization_strategy = .boxy, .optimized_lir = true },
+    .{ .specialization_strategy = .boxy, .owned_proc_signatures = true },
 };
 
-/// `--opt=dev`: unspecialized code whose every procedure takes its arguments
-/// owned, whatever its body does with them.
-const dev_mode: harness.LirLoweringOptions = .{ .specialization_strategy = .boxy, .owned_proc_signatures = true };
-
-fn expectInPlaceWhenOptimized(roc_source: []const u8) harness.LowerToLirHarnessError!void {
-    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListNotRetained);
+fn expectInPlace(roc_source: []const u8) harness.LowerToLirHarnessError!void {
+    for (modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListNotRetained);
 }
 
-fn expectRetainedWhenOptimized(roc_source: []const u8) harness.LowerToLirHarnessError!void {
-    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListRetained);
+fn expectRetained(roc_source: []const u8) harness.LowerToLirHarnessError!void {
+    for (modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListRetained);
 }
 
 test "issue 13702: a helper reading only tick does not retain the list before List.set" {
-    try expectInPlaceWhenOptimized(source("x |> pad |> pad |> pad |> pad |> pad"));
+    try expectInPlace(source("x |> pad |> pad |> pad |> pad |> pad"));
 }
 
 test "issue 13702: a trailing + 0 in the helper does not retain the list before List.set" {
-    try expectInPlaceWhenOptimized(source("(x |> pad |> pad |> pad |> pad |> pad) + 0"));
+    try expectInPlace(source("(x |> pad |> pad |> pad |> pad |> pad) + 0"));
 }
 
 /// The recursive shape from the issue: each step sets one byte of the
@@ -198,21 +196,21 @@ fn expectListSetListRetained(
 }
 
 test "issue 13702: a recursive step lending its old state to a tick-only helper does not retain the list" {
-    try expectInPlaceWhenOptimized(recursive_source);
+    try expectInPlace(recursive_source);
 }
 
 test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
-    try expectInPlaceWhenOptimized(returned_record_source);
+    try expectInPlace(returned_record_source);
 }
 
 test "issue 13702: a helper that reads the list keeps the retain before List.set" {
-    try expectRetainedWhenOptimized(
+    try expectRetained(
         source("(x |> pad |> pad |> pad |> pad |> pad) + s.bytes.len() + 0"),
     );
 }
 
 test "issue 13702: a helper that lends the record to one reading the list keeps the retain" {
-    try expectRetainedWhenOptimized(
+    try expectRetained(
         comptime source("(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0") ++
             \\
             \\count = |s| (s.bytes.len() |> pad |> pad |> pad |> pad |> pad) + 0
@@ -222,7 +220,7 @@ test "issue 13702: a helper that lends the record to one reading the list keeps 
 }
 
 test "issue 13702: a helper passing the record on to one reading only tick does not retain the list" {
-    try expectInPlaceWhenOptimized(comptime source("(x |> pad |> pad |> pad |> pad |> pad) + ticks(s) + 0") ++
+    try expectInPlace(comptime source("(x |> pad |> pad |> pad |> pad |> pad) + ticks(s) + 0") ++
         \\
         \\ticks = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
         \\
@@ -230,7 +228,7 @@ test "issue 13702: a helper passing the record on to one reading only tick does 
 }
 
 test "issue 13702: a helper over any item type reading only tick does not retain the list" {
-    try expectInPlaceWhenOptimized(
+    try expectInPlace(
         \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
         \\
         \\advance : { items : List(item), tick : U64 } -> U64
@@ -248,7 +246,7 @@ test "issue 13702: a helper over any item type reading only tick does not retain
 }
 
 test "issue 13702: a step over any record with the fields does not retain the list" {
-    try expectInPlaceWhenOptimized(
+    try expectInPlace(
         \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
         \\
         \\advance = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
@@ -296,7 +294,7 @@ fn consumingHelperSource(comptime helper: []const u8, comptime use: []const u8) 
 }
 
 test "issue 13702: a helper consuming one field does not retain the list in another" {
-    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+    try expectInPlace(comptime consumingHelperSource(
         \\rename = |s, n| s.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
     ,
         \\bytes = s.bytes.set(1, 3)?
@@ -306,7 +304,7 @@ test "issue 13702: a helper consuming one field does not retain the list in anot
 }
 
 test "issue 13702: a helper consuming a field of any record does not retain the list in the rest" {
-    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+    try expectInPlace(comptime consumingHelperSource(
         \\rename : { name : Str, .. }, U64 -> Str
         \\rename = |s, n| s.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
     ,
@@ -317,7 +315,7 @@ test "issue 13702: a helper consuming a field of any record does not retain the 
 }
 
 test "issue 13702: a caller and its helper each update a list of one record in place" {
-    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+    try expectInPlace(comptime consumingHelperSource(
         \\mark = |s, n| {
         \\    x = (n |> pad |> pad |> pad |> pad |> pad) + 0
         \\    match s.inner.marks.set(x, 1) {
@@ -333,7 +331,7 @@ test "issue 13702: a caller and its helper each update a list of one record in p
 }
 
 test "issue 13702: a list updated after the helper consumed another field is not retained" {
-    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+    try expectInPlace(comptime consumingHelperSource(
         \\rename = |s, n| s.inner.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
     ,
         \\name = rename(s, n)
@@ -345,7 +343,7 @@ test "issue 13702: a list updated after the helper consumed another field is not
 
 test "issue 13702: releasing a record a consuming helper read part of" {
     // The helper takes `name`; the caller releases everything else.
-    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(comptime consumingHelperSource(
+    for (modes) |mode| try harness.expectLirInspectionWithOptions(comptime consumingHelperSource(
         \\rename = |s, n| s.inner.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
     ,
         \\echo!(rename(s, n))
@@ -356,8 +354,4 @@ test "issue 13702: releasing a record a consuming helper read part of" {
     ), mode, struct {
         fn inspect(_: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {}
     }.inspect);
-}
-
-test "issue 13702: a dev build passes the record owned, which retains the list" {
-    try harness.expectLirInspectionWithOptions(recursive_source, dev_mode, expectListSetListRetained);
 }

@@ -63,6 +63,8 @@ const builtin = @import("builtin");
 const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
+const arc_dismantle = @import("arc_dismantle.zig");
+const arc_read_slots = @import("arc_read_slots.zig");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
 const DeterministicAllocator = @import("base").DeterministicAllocator;
@@ -6113,6 +6115,10 @@ pub const Uniqueness = struct {
     /// Bit set => some statement consumes the local's value (moves its
     /// unit, or would retain to do so).
     consumed: std.bit_set.DynamicBitSetUnmanaged,
+    /// Bit set => some statement can keep a reference to a value read out of
+    /// the local's fields or payload, so that value can gain a holder while
+    /// the local's own unit stays put.
+    shares_parts: std.bit_set.DynamicBitSetUnmanaged,
     /// Per local whose every definition is a pure same-value alias or a
     /// read-only view of one source, the local it aliases. A runtime uniqueness
     /// check that only reads such a local reads the count of that source's
@@ -6127,6 +6133,13 @@ pub const Uniqueness = struct {
         allocator.free(self.conds);
         self.field_conds.deinit(allocator);
         self.consumed.deinit(allocator);
+        self.shares_parts.deinit(allocator);
+    }
+
+    /// Whether the body only reads a borrowed parameter: it adds no holder
+    /// to the parameter or to anything read out of it.
+    fn onlyReads(self: *const Uniqueness, param: u32) bool {
+        return !self.destroyed.isSet(param) and !self.consumed.isSet(param) and !self.shares_parts.isSet(param);
     }
 
     /// Resolves the condition mask under which a runtime uniqueness check
@@ -6157,6 +6170,7 @@ pub const Uniqueness = struct {
                 .conds = try allocator.dupe(arc_sig.ParamMask, self.field_conds.conds),
             },
             .consumed = try self.consumed.clone(allocator),
+            .shares_parts = try self.shares_parts.clone(allocator),
             .read_source = try allocator.dupe(OptionalU32, self.read_source),
         };
     }
@@ -6295,7 +6309,42 @@ const EdgeRows = struct {
 const ConsumeAt = struct {
     index: u32,
     stmt: u32,
+    /// The fields of a product argument whose units the use moves: those a
+    /// callee reads of a parameter it owns. The caller keeps the others.
+    fields: u64 = all_fields,
 };
+
+const all_fields = std.math.maxInt(u64);
+
+/// The fields of `call`'s argument at `position` that its callee may read
+/// (design.md "Borrowed Read Slots"); every field when the callee's signature
+/// says no less.
+fn argumentFieldReads(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    sigs: arc_sig.SigTable,
+    call: *const arc_read_slots.DirectCall,
+    position: usize,
+) u64 {
+    const param_reads = sigs.paramReadSlots(call.proc, position) orelse return all_fields;
+    const slots = arc_read_slots.ParamSlots.of(store, layouts, call, position) orelse return all_fields;
+    const slot_reads = slots.read(store, param_reads) orelse return all_fields;
+    const fields = arc_dismantle.ProductFields.of(store, layouts, GuardedList.at(store.getLocalSpan(call.args), position)) orelse return all_fields;
+    var mask: u64 = 0;
+    for (0..fields.len()) |at| {
+        const field = fields.at(@intCast(at));
+        if (field.is_padding or field.index >= 64) continue;
+        const first = fields.slotBaseAt(@intCast(at));
+        const count = if (fields.shape != null)
+            fields.slotBaseAt(@intCast(at + 1)) - first
+        else
+            layouts.ownershipSlotCount(field.layout);
+        for (first..first + count) |slot| {
+            if ((slot_reads >> @intCast(slot)) & 1 != 0) mask |= @as(u64, 1) << @intCast(field.index);
+        }
+    }
+    return mask;
+}
 
 /// One transfer edge (alias definition or join-parameter initialization),
 /// checked against one member `source` of the edge's source place. When that
@@ -7474,7 +7523,7 @@ const UniquenessComponentTask = struct {
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
                 if (sig.paramMode(position) != .borrowed) continue;
                 const dense = self.domain.indexOf(GuardedList.at(params, position)) orelse continue;
-                if (uniqueness.destroyed.isSet(dense) or uniqueness.consumed.isSet(dense)) continue;
+                if (!uniqueness.onlyReads(dense)) continue;
                 read_only |= arc_sig.paramBit(position).?;
             }
             sig.read_only_params = read_only;
@@ -7893,7 +7942,7 @@ fn settleUniquenessOracle(
                     if (sig.paramMode(position) != .borrowed) continue;
                     const raw = @backingInt(GuardedList.at(params, position));
                     if (raw >= rc_local.len or !rc_local[raw]) continue;
-                    if (uniqueness.destroyed.isSet(raw) or uniqueness.consumed.isSet(raw)) continue;
+                    if (!uniqueness.onlyReads(raw)) continue;
                     read_only |= arc_sig.paramBit(position).?;
                 }
                 if (read_only != sig.read_only_params) {
@@ -8113,6 +8162,9 @@ fn computeUniquenessDetailed(
     // counts are known.
     var call_field_defs = std.ArrayList(SeedMask).empty;
     defer call_field_defs.deinit(allocator);
+    // The fields of borrowed arguments that a callee may retain.
+    var lent_fields = std.ArrayList(SeedMask).empty;
+    defer lent_fields.deinit(allocator);
     // Join statements declaring each local as a parameter; a result cell
     // may be the parameter of several nested joins.
     const join_decl_counts = try allocator.alloc(u32, local_count);
@@ -8434,14 +8486,25 @@ fn computeUniquenessDetailed(
                     if (callee_sig.paramMode(position) == .owned) {
                         // The callee receives the argument's single unit;
                         // passing it is one consuming use, exactly like a
-                        // consumed low-level argument.
-                        try marks.consumeAt(allocator, &consumes, arg, @intCast(stmt_index));
+                        // consumed low-level argument. It moves only the
+                        // fields the callee reads.
+                        if (marks.indexOf(arg)) |index| try consumes.append(allocator, .{
+                            .index = index,
+                            .stmt = @intCast(stmt_index),
+                            .fields = argumentFieldReads(store, layouts, sigs, &store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt_index))).assign_call, position),
+                        });
                     } else if ((callee_sig.read_only_params & (arc_sig.paramBit(position) orelse 0)) == 0) {
                         // A borrowed-position argument stays with the
                         // caller while the callee uses it; unless the
                         // callee only reads the position, it may retain a
-                        // holder that outlives the call.
-                        marks.destroy(&destroyed, arg);
+                        // holder that outlives the call. A field it never
+                        // reads gains none.
+                        const fields = argumentFieldReads(store, layouts, sigs, &store.getCFStmtImmediate(@fromBackingInt(@intCast(stmt_index))).assign_call, position);
+                        if (fields == all_fields) {
+                            marks.destroy(&destroyed, arg);
+                        } else if (marks.indexOf(arg)) |index| {
+                            try lent_fields.append(allocator, .{ .local = index, .mask = 0, .vetoed = fields });
+                        }
                     }
                 }
             },
@@ -8854,6 +8917,15 @@ fn computeUniquenessDetailed(
         }
         destroyed.set(root);
     }
+    for (lent_fields.items) |lent| {
+        var root = lent.local;
+        var steps: usize = 0;
+        while (view_source[root].get()) |source| : (steps += 1) {
+            root = source;
+            if (steps > local_count) solveInvariant("ARC uniqueness view chain contained a cycle");
+        }
+        if (field_fed.isSet(root)) try seed_masks.append(allocator, .{ .local = root, .mask = 0, .vetoed = lent.vetoed });
+    }
 
     // born_unique: every definition is a birth or a settled pure alias, and
     // no foreign definition. unique: born unique with no holder-adding
@@ -8993,11 +9065,62 @@ fn computeUniquenessDetailed(
             if (live) try live_calls.append(allocator, edge);
         }
     }
+    var consumed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    errdefer consumed.deinit(allocator);
+    for (consumes.items) |consume| consumed.set(consume.index);
+
+    // Whether a value read out of another, or a value read out of that one,
+    // can gain a holder: the read's binding holds a unit, or something
+    // consumes, retains or lends it. The fact climbs from each read value to
+    // the value it was read from.
+    var shares_parts = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    errdefer shares_parts.deinit(allocator);
+    const Sharing = struct {
+        borrows: ?BorrowFacts,
+        takes: TakeSource,
+        index_to_local: []const u32,
+        retained: *const std.bit_set.DynamicBitSetUnmanaged,
+        consumed: *const std.bit_set.DynamicBitSetUnmanaged,
+        destroyed: *const std.bit_set.DynamicBitSetUnmanaged,
+        shares_parts: *const std.bit_set.DynamicBitSetUnmanaged,
+
+        fn gainsHolder(self: @This(), local: u32) bool {
+            const binding_holds = if (self.borrows) |facts| !facts.borrowed.isSet(self.index_to_local[local]) else switch (self.takes) {
+                .stamped => self.retained.isSet(local),
+                .none, .set => true,
+            };
+            return binding_holds or self.consumed.isSet(local) or self.destroyed.isSet(local) or self.shares_parts.isSet(local);
+        }
+    };
+    const sharing = Sharing{
+        .borrows = borrows,
+        .takes = takes,
+        .index_to_local = index_to_local,
+        .retained = &retained,
+        .consumed = &consumed,
+        .destroyed = &destroyed,
+        .shares_parts = &shares_parts,
+    };
+    var sharing_changed = field_reads.items.len != 0 or mask_aliases.items.len != 0;
+    while (sharing_changed) {
+        sharing_changed = false;
+        for (field_reads.items) |read| {
+            if (read.take or shares_parts.isSet(read.container) or !sharing.gainsHolder(read.target)) continue;
+            shares_parts.set(read.container);
+            sharing_changed = true;
+        }
+        for (mask_aliases.items) |alias| {
+            if (shares_parts.isSet(alias.source) or !sharing.gainsHolder(alias.target)) continue;
+            shares_parts.set(alias.source);
+            sharing_changed = true;
+        }
+    }
+
     // A take inherits the field's uniqueness unless a copy of the
     // container or of the field, holding its own unit, can reach it: a
-    // consuming use of the container (which retains every field the
-    // container keeps using), or another read of the same field that was
-    // retained.
+    // consuming use of the container that moves the field (which retains it
+    // for the container's later uses), or another read of the same field
+    // whose value can gain a holder.
     var eligible_reads = std.ArrayList(FieldReadEdge).empty;
     defer eligible_reads.deinit(allocator);
     if (field_reads.items.len != 0) {
@@ -9024,23 +9147,27 @@ fn computeUniquenessDetailed(
             if (!any_take) continue;
             const container: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[container_index]));
             // Marks: the container's takes. A consume of the container
-            // from which a take follows kills the container's takes.
+            // from which a take follows kills the container's takes of the
+            // fields it moves.
             sources.clearRetainingCapacity();
             for (reads) |read_index| if (field_reads.items[read_index].moves()) try sources.append(allocator, field_reads.items[read_index].stmt);
             try order.markAmong(container, sources.items);
-            var container_killed = false;
+            var moved_fields: u64 = 0;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
-                if (order.after(consumes.items[consume_index].stmt, container)) {
-                    container_killed = true;
-                    break;
+                const consume = consumes.items[consume_index];
+                if (consume.fields & ~moved_fields != 0 and order.after(consume.stmt, container)) moved_fields |= consume.fields;
+            }
+            if (moved_fields != 0) {
+                for (reads) |read_index| {
+                    const read = field_reads.items[read_index];
+                    if (!read.moves()) continue;
+                    if (read.field >= 64 or (moved_fields >> @intCast(read.field)) & 1 != 0) killed.set(read_index);
                 }
+                if (moved_fields == all_fields) continue;
             }
-            if (container_killed) {
-                for (reads) |read_index| if (field_reads.items[read_index].moves()) killed.set(read_index);
-                continue;
-            }
-            // Per field: a retained read of the field from which a take of
-            // that field follows kills the field's takes.
+            // Per field: a read of the field whose value can gain a holder,
+            // and from which a take of that field follows, kills the field's
+            // takes.
             for (reads) |take_index| {
                 const take = field_reads.items[take_index];
                 if (!take.moves() or killed.isSet(take_index)) continue;
@@ -9054,11 +9181,7 @@ fn computeUniquenessDetailed(
                 for (reads) |other_index| {
                     const other = field_reads.items[other_index];
                     if (other.take or other.field != take.field) continue;
-                    const holds_unit = if (borrows) |facts| !facts.borrowed.isSet(index_to_local[other.target]) else switch (takes) {
-                        .stamped => retained.isSet(other.target),
-                        .none, .set => true,
-                    };
-                    if (holds_unit and order.after(other.stmt, container)) {
+                    if (sharing.gainsHolder(other.target) and order.after(other.stmt, container)) {
                         field_killed = true;
                         break;
                     }
@@ -9121,10 +9244,6 @@ fn computeUniquenessDetailed(
     );
     for (field_masks, dead_masks) |*mask, dead| mask.* &= ~dead;
 
-    var consumed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
-    errdefer consumed.deinit(allocator);
-    for (consumes.items) |consume| consumed.set(consume.index);
-
     // unique: born under no condition, with no holder-adding occurrence.
     var unique = try born.clone(allocator);
     errdefer unique.deinit(allocator);
@@ -9164,6 +9283,7 @@ fn computeUniquenessDetailed(
         .conds = conds,
         .field_conds = field_conds,
         .consumed = consumed,
+        .shares_parts = shares_parts,
     };
     return result;
 }
@@ -9305,6 +9425,7 @@ const UniquenessTest = struct {
             try testing.expectEqual(expected.unique.isSet(index), actual.unique.isSet(index));
             try testing.expectEqual(expected.destroyed.isSet(index), actual.destroyed.isSet(index));
             try testing.expectEqual(expected.consumed.isSet(index), actual.consumed.isSet(index));
+            try testing.expectEqual(expected.shares_parts.isSet(index), actual.shares_parts.isSet(index));
             for (0..64) |field| try testing.expectEqual(expected.field_conds.get(@intCast(index), @intCast(field)), actual.field_conds.get(@intCast(index), @intCast(field)));
         }
     }

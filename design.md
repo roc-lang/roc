@@ -12913,12 +12913,15 @@ destination, and `local.dyn == null and local.product == .none`):
    read that takes it out of its dying container (`List.set`), which would
    make the shared binding owned and retained at the read;
 3. struct-field and tag discriminant/payload beta-reduction. A refcounted
-   field is forwarded out of a struct only when every field of the struct is
-   SSA, so every field read leaves the struct (a read into a local written
-   more than once becomes a copy of the field's local). Forwarding one
-   refcounted field while another field read keeps the struct alive would
-   give the value two owners, and ARC would retain it before a consuming
-   update; kept on the struct, the reads let ARC take each field out of it;
+   field is forwarded out of a struct only when the struct then dies: every
+   field of it is SSA, so every field read can leave it (a read into a local
+   written more than once becomes a copy of the field's local), and nothing
+   reads it whole. One walk in reverse topological order decides the latter
+   for every struct, looking through copies and through structs and tags that
+   die themselves. Forwarding a refcounted field out of a struct that stays,
+   such as one also passed to a call, would give the value two owners, and
+   ARC would retain it before a consuming update; kept on the struct, the
+   reads let ARC take each field out of it;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
    `set_local(.initialize_join_param)` to `assign_ref(.local)`), uniform
@@ -33685,9 +33688,17 @@ row: a callee's result born unique as a whole may still hold fields that
 other values share. A definition that states nothing about the fields (a
 field take, an op's result, a nominal or reinterpreting alias) vetoes every
 field. A borrowed argument position the callee only reads
-(`read_only_params`: no consuming use, no holder-adding occurrence) adds no
-holder to the caller's argument; every other borrowed position is treated
-as a holder that may outlive the call.
+(`read_only_params`: no consuming use and no holder-adding occurrence, of the
+parameter or of anything read out of it) adds no holder to the caller's
+argument; every other borrowed position is treated as a holder that may
+outlive the call. A field read out of a value gains a holder without the
+value's own unit moving: a helper that returns or stores `p.items` of a
+parameter it borrows leaves the caller's `items` shared, just as a second read
+of the field in the same procedure does when something consumes, retains or
+lends what it read. Such a read rules out the uniqueness of a take of that
+field that can follow it. A call whose callee reads only some of an argument's
+slots (Borrowed Read Slots) affects only the fields those slots belong to,
+whether it borrows the argument or moves the slots it reads.
 
 Uses of a local are ordered along control flow rather than counted. A
 consuming use (an owned argument, a store into an aggregate, an alias

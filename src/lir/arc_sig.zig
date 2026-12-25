@@ -106,11 +106,11 @@ pub const RetConditionSpan = extern struct {
     }
 };
 
-/// The ownership slots one borrowed struct parameter's body may read: bit
-/// `i` names ownership slot `i` of the parameter's layout
-/// (`layout.Store.ownershipSlotBase`). A caller may pass such a position a
-/// container whose stored units in the other slots it has already given
-/// away (design.md "Borrowed Read Slots").
+/// The ownership slots one product parameter's body may read: bit `i` names
+/// ownership slot `i` of the parameter. A caller may pass a borrowed position
+/// a container whose stored units in the other slots it has already given
+/// away, and transfers no unit of them to an owned one (design.md "Borrowed
+/// Read Slots").
 pub const ParamReadSlots = struct {
     position: u32,
     slots: u64,

@@ -27,9 +27,9 @@
 //!   never deduplicates `box_unbox`, `assign_list`, or any `LowLevel` op that
 //!   is `.partial`, `.mutatesMemory()`, or `.observesRefcount()`. Copy
 //!   propagation, aggregate beta-reduction, and DCE apply to all layouts, but
-//!   a refcounted field is beta-reduced out of a struct only when every field
-//!   of that struct is SSA: then every field read leaves the struct, and the
-//!   struct never holds a value its forwarded read also owns.
+//!   a refcounted field is beta-reduced out of a struct only when the struct
+//!   then dies (`collectSurvivingAggregates`), so the struct never holds a
+//!   value its forwarded read also owns.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
 //!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
@@ -205,19 +205,6 @@ const StmtUndo = struct {
     prev: ?CFStmtId,
 };
 
-/// A dominating `assign_struct` and whether every one of its fields is an SSA
-/// local, which decides whether its refcounted fields may be forwarded (see
-/// `forwardableField`).
-const KnownStruct = struct {
-    stmt: CFStmtId,
-    all_fields_ssa: bool,
-};
-
-const KnownStructUndo = struct {
-    key: LocalId,
-    prev: ?KnownStruct,
-};
-
 const DfsFrame = struct {
     node: u32,
     exit: bool,
@@ -285,17 +272,25 @@ const Scratch = struct {
     pinned_local: collections.DenseMap(LocalId, void),
     opaque_read: collections.DenseMap(LocalId, void),
     meta_seen: collections.DenseMap(LocalId, void),
+    /// Whether some reachable `assign_struct` builds a refcounted struct.
+    builds_refcounted_struct: bool = false,
+    /// SSA aggregates that stay after every projection of them has been
+    /// forwarded (`collectSurvivingAggregates`).
+    surviving: collections.DenseMap(LocalId, void),
+    /// SSA aggregates holding, at some depth, an aggregate read out of them
+    /// that survives.
+    holds_surviving: collections.DenseMap(LocalId, void),
 
     // Scoped dominator-tree DFS state + undo trails.
     alias_map: collections.DenseMap(LocalId, LocalId),
     const_u64: collections.DenseMap(LocalId, u64),
-    known_struct: collections.DenseMap(LocalId, KnownStruct),
+    known_struct: collections.DenseMap(LocalId, CFStmtId),
     known_tag: collections.DenseMap(LocalId, CFStmtId),
     gvn_map: std.HashMapUnmanaged(ExprKey, LocalId, ExprKeyContext, std.hash_map.default_max_load_percentage) = .empty,
     key_args: std.ArrayList(LocalId) = .empty,
     alias_trail: std.ArrayList(AliasUndo) = .empty,
     const_trail: std.ArrayList(ConstUndo) = .empty,
-    struct_trail: std.ArrayList(KnownStructUndo) = .empty,
+    struct_trail: std.ArrayList(StmtUndo) = .empty,
     tag_trail: std.ArrayList(StmtUndo) = .empty,
     gvn_trail: std.ArrayList(ExprKey) = .empty,
     dfs_stack: std.ArrayList(DfsFrame) = .empty,
@@ -331,9 +326,11 @@ const Scratch = struct {
             .pinned_local = collections.DenseMap(LocalId, void).init(allocator),
             .opaque_read = collections.DenseMap(LocalId, void).init(allocator),
             .meta_seen = collections.DenseMap(LocalId, void).init(allocator),
+            .surviving = collections.DenseMap(LocalId, void).init(allocator),
+            .holds_surviving = collections.DenseMap(LocalId, void).init(allocator),
             .alias_map = collections.DenseMap(LocalId, LocalId).init(allocator),
             .const_u64 = collections.DenseMap(LocalId, u64).init(allocator),
-            .known_struct = collections.DenseMap(LocalId, KnownStruct).init(allocator),
+            .known_struct = collections.DenseMap(LocalId, CFStmtId).init(allocator),
             .known_tag = collections.DenseMap(LocalId, CFStmtId).init(allocator),
             .redirects = collections.DenseMap(CFStmtId, CFStmtId).init(allocator),
             .jump_counts = collections.DenseMap(JoinPointId, u32).init(allocator),
@@ -379,6 +376,8 @@ const Scratch = struct {
         self.pinned_local.deinit();
         self.opaque_read.deinit();
         self.meta_seen.deinit();
+        self.surviving.deinit();
+        self.holds_surviving.deinit();
         self.alias_map.deinit();
         self.const_u64.deinit();
         self.known_struct.deinit();
@@ -439,6 +438,9 @@ const Scratch = struct {
         self.pinned_local.clearRetainingCapacity();
         self.opaque_read.clearRetainingCapacity();
         self.meta_seen.clearRetainingCapacity();
+        self.builds_refcounted_struct = false;
+        self.surviving.clearRetainingCapacity();
+        self.holds_surviving.clearRetainingCapacity();
         self.alias_map.clearRetainingCapacity();
         self.const_u64.clearRetainingCapacity();
         self.known_struct.clearRetainingCapacity();
@@ -489,7 +491,8 @@ fn runProc(
 
         // Phase 1: Reachable DAG + exact dominator tree + exact local facts.
         try buildGraphAndDomTree(s, store, body);
-        try collectLocalFacts(s, store, proc_id);
+        try collectLocalFacts(s, store, layouts, proc_id);
+        try collectSurvivingAggregates(s, store, layouts);
 
         // Phase 2: Iterative dominator-tree pre-order scoped GVN / copy-prop /
         // beta-reduction / constant & branch-dominance switch folding.
@@ -640,7 +643,7 @@ fn buildGraphAndDomTree(s: *Scratch, store: *const LirStore, body: CFStmtId) All
     }
 }
 
-fn collectLocalFacts(s: *Scratch, store: *const LirStore, proc_id: LirProcSpecId) Allocator.Error!void {
+fn collectLocalFacts(s: *Scratch, store: *const LirStore, layouts: *const layout_mod.Store, proc_id: LirProcSpecId) Allocator.Error!void {
     const proc = store.getProcSpecImmediate(proc_id);
     const proc_args = store.getLocalSpan(proc.args);
     for (0..GuardedList.borrowLen(proc_args)) |i| {
@@ -688,6 +691,9 @@ fn collectLocalFacts(s: *Scratch, store: *const LirStore, proc_id: LirProcSpecId
                     try pinSpan(s, store, extra.maybe_uninitialized_conditions);
                 }
             },
+            .assign_struct => |a| {
+                if (isRefcountedAggregate(store, layouts, a.target)) s.builds_refcounted_struct = true;
+            },
             .store_struct => |st| {
                 try s.mutated_dest.put(st.dest, {});
                 try s.pinned_local.put(st.dest, {});
@@ -719,7 +725,6 @@ fn collectLocalFacts(s: *Scratch, store: *const LirStore, proc_id: LirProcSpecId
             .assign_call,
             .assign_low_level,
             .assign_list,
-            .assign_struct,
             .assign_tag,
             .set_local,
             .debug,
@@ -736,6 +741,98 @@ fn collectLocalFacts(s: *Scratch, store: *const LirStore, proc_id: LirProcSpecId
             => {},
         }
     }
+}
+
+fn isRefcountedAggregate(store: *const LirStore, layouts: *const layout_mod.Store, local: LocalId) bool {
+    const local_layout = layouts.getLayout(store.getLocal(local).layout_idx);
+    return switch (local_layout.tag) {
+        .struct_, .tag_union => layouts.layoutContainsRefcounted(local_layout),
+        else => false,
+    };
+}
+
+/// Find the refcounted aggregates that stay after every projection of them has
+/// been forwarded, so that `forwardableField` never gives a refcounted value a
+/// second owner.
+///
+/// An aggregate survives when something reads it other than by projecting it,
+/// or when it is a struct with a field no projection can be replaced with. A
+/// read by a copy, struct or tag counts only when that copy, struct or tag
+/// survives itself, or when what it holds is read out again and survives.
+/// Every use of an SSA local comes after its definition in the structural DAG,
+/// so one walk in reverse topological order sees all of a local's uses first.
+fn collectSurvivingAggregates(s: *Scratch, store: *const LirStore, layouts: *const layout_mod.Store) Allocator.Error!void {
+    if (!s.builds_refcounted_struct) return;
+    var ctx = SurvivingCtx{ .s = s, .store = store, .layouts = layouts };
+    var i = s.topo.items.len;
+    while (i > 0) {
+        i -= 1;
+        const stmt = store.getCFStmt(s.idx_to_id.items[s.topo.items[i]]);
+        switch (stmt) {
+            .assign_ref => |a| {
+                const source = a.op.source;
+                switch (a.op.kind) {
+                    .local => {
+                        const copies = a.extra == .none and isSsa(s, store, a.target) and
+                            store.getLocal(a.target).layout_idx == store.getLocal(source).layout_idx;
+                        if (!copies or s.surviving.contains(a.target)) {
+                            noteSurviving(&ctx, source);
+                        } else if (s.holds_surviving.contains(a.target)) {
+                            try s.holds_surviving.put(source, {});
+                        }
+                    },
+                    .field, .tag_payload, .tag_payload_struct => {
+                        if (isRefcountedAggregate(store, layouts, a.target) and
+                            (!isSsa(s, store, a.target) or outlivesProjections(s, a.target)))
+                        {
+                            try s.holds_surviving.put(source, {});
+                        }
+                    },
+                    .discriminant => {},
+                    .list_reinterpret, .nominal => noteSurviving(&ctx, source),
+                }
+            },
+            .assign_struct => |a| {
+                const fields = store.getLocalSpan(a.fields);
+                const len = GuardedList.borrowLen(fields);
+                for (0..len) |fi| {
+                    if (!isSsa(s, store, GuardedList.at(fields, fi))) {
+                        noteSurviving(&ctx, a.target);
+                        break;
+                    }
+                }
+                if (!isSsa(s, store, a.target) or outlivesProjections(s, a.target)) {
+                    for (0..len) |fi| noteSurviving(&ctx, GuardedList.at(fields, fi));
+                }
+            },
+            .assign_tag => |a| {
+                if (a.payload) |payload| {
+                    if (!isSsa(s, store, a.target) or outlivesProjections(s, a.target)) noteSurviving(&ctx, payload);
+                }
+            },
+            else => BodyClone.forEachStmtRead(store, stmt, &ctx, noteSurviving),
+        }
+        if (ctx.failure) |err| return err;
+    }
+}
+
+/// Whether an SSA aggregate, or an aggregate read out of it, survives.
+fn outlivesProjections(s: *const Scratch, local: LocalId) bool {
+    return s.surviving.contains(local) or s.holds_surviving.contains(local);
+}
+
+const SurvivingCtx = struct {
+    s: *Scratch,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    failure: ?Allocator.Error = null,
+};
+
+fn noteSurviving(ctx: *SurvivingCtx, local: LocalId) void {
+    if (ctx.failure != null or !isRefcountedAggregate(ctx.store, ctx.layouts, local)) return;
+    ctx.s.surviving.put(local, {}) catch |err| {
+        ctx.failure = err;
+    };
 }
 
 fn isSsa(s: *const Scratch, store: *const LirStore, local: LocalId) bool {
@@ -806,7 +903,7 @@ fn runScopedDomPass(
             },
             .assign_struct => |a| {
                 if (isSsa(s, store, a.target)) {
-                    try pushKnownStruct(s, store, a, stmt_id);
+                    try pushKnownStruct(s, a.target, stmt_id);
                     const target_layout = store.getLocal(a.target).layout_idx;
                     if (!layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) {
                         try internStruct(s, store, a, target_layout, stats);
@@ -1073,8 +1170,7 @@ fn processAssignRef(
 
 /// A field read whose target is a plain local written more than once cannot
 /// become an alias, but it can read the field's SSA local instead of the
-/// struct, so that every field read of a struct whose fields are all SSA
-/// leaves it.
+/// struct, so that a struct nothing else reads dies.
 fn rewriteFieldReadIntoWrittenLocal(
     s: *const Scratch,
     store: *LirStore,
@@ -1094,29 +1190,30 @@ fn rewriteFieldReadIntoWrittenLocal(
     stats.beta_reductions += 1;
 }
 
-/// The SSA local that a read of field `index` of the known struct can be
-/// replaced with, or null when the read must stay.
+/// The SSA local that a read of field `index` of the struct built by
+/// `struct_stmt` can be replaced with, or null when the read must stay.
 ///
-/// A refcounted field is forwarded only when every field of the struct is an
-/// SSA local, so every projection of the struct is forwarded and the struct
-/// dies. Forwarding one refcounted field while another projection keeps the
-/// struct alive would make the struct and the forwarded local two owners of
-/// one value: ARC would retain it before a consuming use (turning an in-place
-/// update into a copy) and release the struct's field afterward. Kept on the
-/// struct, the projections let ARC take the field out of it.
+/// A refcounted field is forwarded only out of a struct that dies once its
+/// projections are forwarded. Forwarding one while the struct survives (passed
+/// on whole, or kept by another projection) would make the struct and the
+/// forwarded local two owners of one value: ARC would retain it before a
+/// consuming use (turning an in-place update into a copy) and release the
+/// struct's field afterward. Kept on the struct, the projections let ARC take
+/// the field out of it.
 fn forwardableField(
     s: *const Scratch,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
-    known: KnownStruct,
+    struct_stmt: CFStmtId,
     index: u32,
     target_layout: layout_mod.Idx,
 ) ?LocalId {
-    const fields = store.getLocalSpan(store.getCFStmt(known.stmt).assign_struct.fields);
+    const built = store.getCFStmt(struct_stmt).assign_struct;
+    const fields = store.getLocalSpan(built.fields);
     if (index >= GuardedList.borrowLen(fields)) return null;
     const field_local = resolveAlias(&s.alias_map, GuardedList.at(fields, index));
     if (!isSsa(s, store, field_local) or store.getLocal(field_local).layout_idx != target_layout) return null;
-    if (!known.all_fields_ssa and layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) return null;
+    if (s.surviving.contains(built.target) and layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) return null;
     return field_local;
 }
 
@@ -1332,24 +1429,10 @@ fn pushConst(s: *Scratch, key: LocalId, val: u64) Allocator.Error!void {
     try s.const_u64.put(key, val);
 }
 
-fn pushKnownStruct(
-    s: *Scratch,
-    store: *const LirStore,
-    a: @FieldType(LIR.CFStmt, "assign_struct"),
-    stmt_id: CFStmtId,
-) Allocator.Error!void {
-    const fields = store.getLocalSpan(a.fields);
-    var all_fields_ssa = true;
-    for (0..GuardedList.borrowLen(fields)) |i| {
-        if (!isSsa(s, store, resolveAlias(&s.alias_map, GuardedList.at(fields, i)))) {
-            all_fields_ssa = false;
-            break;
-        }
-    }
-    const key = a.target;
+fn pushKnownStruct(s: *Scratch, key: LocalId, stmt_id: CFStmtId) Allocator.Error!void {
     const prev = s.known_struct.get(key);
     try s.struct_trail.append(s.allocator, .{ .key = key, .prev = prev });
-    try s.known_struct.put(key, .{ .stmt = stmt_id, .all_fields_ssa = all_fields_ssa });
+    try s.known_struct.put(key, stmt_id);
 }
 
 fn pushKnownTag(s: *Scratch, key: LocalId, stmt_id: CFStmtId) Allocator.Error!void {
@@ -3065,6 +3148,80 @@ test "ScopedGvn keeps refcounted field reads on a struct that another field read
     try testing.expectEqual(extra_read, GuardedList.at(fields, 1));
 
     _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+}
+
+/// Builds `s = { names, count }; w = <s, held by a copy, tag or struct>; x =
+/// s.names; <use of w>; ret { x, n }` and reports whether the read of
+/// `s.names` still reads `s`.
+fn keepsNamesReadBeside(holder: enum { whole, copied, read_back, dead_tag }) (Allocator.Error || error{TestUnexpectedResult})!bool {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    const list_u64 = try layouts.insertList(.u64);
+    const pair_layout = try layouts.putCaptureStruct(&.{ list_u64, .u64 });
+    const outer_layout = try layouts.putCaptureStruct(&.{ pair_layout, .u64 });
+    const tag_layout = try layouts.putTagUnion(&.{ pair_layout, .zst });
+    const names = try store.addLocal(.{ .layout_idx = list_u64 });
+    const count = try store.addLocal(.{ .layout_idx = .u64 });
+    const s = try store.addLocal(.{ .layout_idx = pair_layout });
+    const holder_local = try store.addLocal(.{ .layout_idx = switch (holder) {
+        .whole, .copied => pair_layout,
+        .read_back => outer_layout,
+        .dead_tag => tag_layout,
+    } });
+    const passed = try store.addLocal(.{ .layout_idx = pair_layout });
+    const x = try store.addLocal(.{ .layout_idx = list_u64 });
+    const n = try store.addLocal(.{ .layout_idx = .u64 });
+    const out = try store.addLocal(.{ .layout_idx = pair_layout });
+
+    const helper_param = try store.addLocal(.{ .layout_idx = pair_layout });
+    const helper_count = try store.addLocal(.{ .layout_idx = .u64 });
+    const helper_ret = try store.addCFStmt(.{ .ret = .{ .value = helper_count } }, .test_fixture);
+    const helper_read = try store.addCFStmt(.{ .assign_ref = .{ .target = helper_count, .op = LIR.RefOp.field(helper_param, 1), .next = helper_ret } }, .test_fixture);
+    const helper = try addProc(&store, &.{helper_param}, &.{ helper_param, helper_count }, &.{}, helper_read, .u64);
+
+    const ret_out = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+    const mk_out = try store.addCFStmt(.{ .assign_struct = .{ .target = out, .fields = try store.addLocalSpan(&.{ x, n }), .next = ret_out } }, .test_fixture);
+    const argument = switch (holder) {
+        .whole => s,
+        .copied => holder_local,
+        .read_back => passed,
+        .dead_tag => null,
+    };
+    const use = if (argument) |arg|
+        try store.addCFStmt(.{ .assign_call = .{ .target = n, .proc = helper, .args = try store.addLocalSpan(&.{arg}), .next = mk_out } }, .test_fixture)
+    else
+        try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = LIR.RefOp.field(s, 1), .next = mk_out } }, .test_fixture);
+    const read_names = try store.addCFStmt(.{ .assign_ref = .{ .target = x, .op = LIR.RefOp.field(s, 0), .next = use } }, .test_fixture);
+    const hold = switch (holder) {
+        .whole => read_names,
+        .copied => try store.addCFStmt(.{ .assign_ref = .{ .target = holder_local, .op = LIR.RefOp.local(s), .next = read_names } }, .test_fixture),
+        .read_back => blk: {
+            const read_pair = try store.addCFStmt(.{ .assign_ref = .{ .target = passed, .op = LIR.RefOp.field(holder_local, 0), .next = read_names } }, .test_fixture);
+            break :blk try store.addCFStmt(.{ .assign_struct = .{ .target = holder_local, .fields = try store.addLocalSpan(&.{ s, count }), .next = read_pair } }, .test_fixture);
+        },
+        .dead_tag => try store.addCFStmt(.{ .assign_tag = .{ .target = holder_local, .variant_index = 0, .discriminant = 0, .payload = s, .next = read_names } }, .test_fixture),
+    };
+    const mk_s = try store.addCFStmt(.{ .assign_struct = .{ .target = s, .fields = try store.addLocalSpan(&.{ names, count }), .next = hold } }, .test_fixture);
+    const proc_id = try addProc(&store, &.{ names, count }, &.{ names, count, s, holder_local, passed, x, n, out }, &.{}, mk_s, pair_layout);
+
+    _ = try run(testing.allocator, &store, &layouts, null);
+    const first = GuardedList.at(store.getLocalSpan(store.getCFStmt(mk_out).assign_struct.fields), 0);
+    try testing.expect(first == x or first == names);
+    _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
+    return first == x;
+}
+
+test "ScopedGvn keeps refcounted field reads on a struct that is also passed whole" {
+    try testing.expect(try keepsNamesReadBeside(.whole));
+    try testing.expect(try keepsNamesReadBeside(.copied));
+    try testing.expect(try keepsNamesReadBeside(.read_back));
+}
+
+test "ScopedGvn forwards refcounted fields out of a struct only a dead tag holds" {
+    try testing.expect(!try keepsNamesReadBeside(.dead_tag));
 }
 
 test "ScopedGvn turns a field read into a local written twice into a copy of the field's local" {

@@ -9703,7 +9703,13 @@ test "RC cross-unit field-take convention owns conditional partial consumers" {
         // paths, including the untouched residual field and early return.
         var diag: arc_certify.Diagnostic = .{};
         const sigs: [2]arc_sig.RcSig = @splat(.{ .borrowed_params = @intCast(borrowed) });
-        try arc_certify.certifyStore(testing.allocator, &f.store, &f.layouts, .{ .sigs = &sigs }, &.{}, &diag);
+        // Both read only the pair's first field, the helper by forwarding it.
+        const table = arc_sig.SigTable{
+            .sigs = &sigs,
+            .read_slots = &.{.{ .position = 0, .slots = 0b01 }},
+            .read_slot_spans = &@as([2]arc_sig.ReadSlotSpan, @splat(.{ .start = 0, .len = 1 })),
+        };
+        try arc_certify.certifyStore(testing.allocator, &f.store, &f.layouts, table, &.{}, &diag);
     }
 }
 
@@ -12759,6 +12765,47 @@ test "RC field take runs before a call forwarding to an owned position that neve
 
 test "RC field take waits for a call forwarding to an owned position that takes the field" {
     try testing.expectEqual(@as(usize, 1), try retainsBeforeOwningForward(0));
+}
+
+/// Builds `caller() { pair = make(); n = helper(pair); grown = append(pair.0, 5);
+/// {grown, n} }`, where `helper(p) = p.field` returns a list of the pair it is
+/// lent, and returns the uniqueness claims of the append.
+fn appendClaimsAfterHelperKeeps(field: u32) Allocator.Error!u64 {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const made_left = try f.local(f.list_i64);
+    const made_right = try f.local(f.list_i64);
+    const made = try f.local(f.pair_list);
+    const make_pair = try f.assignStruct(made, &.{ made_left, made_right }, try f.ret(made));
+    const make = try f.addProc(&.{}, try f.assignList(made_left, &.{}, try f.assignList(made_right, &.{}, make_pair)), f.pair_list);
+
+    const helper_param = try f.local(f.pair_list);
+    const helper_kept = try f.local(f.list_i64);
+    const helper = try f.addProc(&.{helper_param}, try f.assignRefField(helper_kept, helper_param, field, try f.ret(helper_kept)), f.list_i64);
+
+    const pair = try f.local(f.pair_list);
+    const kept = try f.local(f.list_i64);
+    const list = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const grown = try f.local(f.list_i64);
+    const result = try f.local(f.pair_list);
+    const build = try f.assignStruct(result, &.{ grown, kept }, try f.ret(result));
+    const append = try f.assignLowLevel(grown, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build);
+    const read = try f.assignRefField(list, pair, 0, try f.assignI64(elem, 5, append));
+    const call_helper = try f.store.addCFStmt(.{ .assign_call = .{ .target = kept, .proc = helper, .args = try f.span(&.{pair}), .next = read } }, .test_fixture);
+    const call_make = try f.store.addCFStmt(.{ .assign_call = .{ .target = pair, .proc = make, .args = .empty(), .next = call_helper } }, .test_fixture);
+    _ = try f.addProc(&.{}, call_make, f.pair_list);
+    try f.run();
+    return f.uniqueArgsFor(grown);
+}
+
+test "RC a field a helper kept from its lent record is checked before it is updated" {
+    try testing.expectEqual(@as(u64, 0), try appendClaimsAfterHelperKeeps(0));
+}
+
+test "RC a field beside the one a helper kept from its lent record is updated without a check" {
+    try testing.expectEqual(@as(u64, 1), try appendClaimsAfterHelperKeeps(1));
 }
 
 test "RC field updated after a call that owns only another field of its container is never retained" {
@@ -21367,7 +21414,10 @@ test "RC specialization: a whole move that gives its callee the only unit of a f
     try f.expectRc(pair, 0, 0, 0);
 }
 
-test "RC specialization: a record lent beside a borrow of its other field still feeds its callee's take" {
+/// Lends field 1 of a pair to `leaf(p, l)` beside the pair itself, where
+/// `leaf` consumes `p.0` and reads `p.1` only if `reads_lent`. Returns how
+/// many retains the caller pays, all of them of field 1.
+fn retainsLendingFieldBesidePair(reads_lent: bool) (Allocator.Error || error{ MissingProcBody, TestExpectedEqual, TestUnexpectedResult })!usize {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -21384,7 +21434,12 @@ test "RC specialization: a record lent beside a borrow of its other field still 
     const leaf_append = try f.assignLowLevel(leaf_appended, &.{ leaf_field, leaf_elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), leaf_one);
     const leaf_elem_assign = try f.assignI64(leaf_elem, 5, leaf_append);
     const leaf_read = try f.assignRefField(leaf_field, leaf_param, 0, leaf_elem_assign);
-    const leaf_body = try f.readFirstElement(leaf_list, leaf_read);
+    const leaf_second = try f.local(f.list_i64);
+    const leaf_reads = if (reads_lent)
+        try f.assignRefField(leaf_second, leaf_param, 1, try f.readFirstElement(leaf_second, leaf_read))
+    else
+        leaf_read;
+    const leaf_body = try f.readFirstElement(leaf_list, leaf_reads);
     const leaf = try f.addProc(&.{ leaf_param, leaf_list }, leaf_body, .i64);
 
     // s = pair.1; leaf(pair, s) lends field 1 beside the pair. The caller
@@ -21411,13 +21466,23 @@ test "RC specialization: a record lent beside a borrow of its other field still 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 
-    // The caller moves the pair into the owned variant and raises only field
-    // 1. The debug ownership certifier run by `insert` verifies that field 1
-    // outlives the borrow and that every field is released exactly once.
+    // The caller moves the pair into the owned variant. The debug ownership
+    // certifier run by `insert` verifies that field 1 outlives the borrow and
+    // that every field is released exactly once.
     try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
     try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
     const emitted = f.store.getProcSpecImmediate(caller).body.get() orelse return error.MissingProcBody;
+    if (f.countIncrefs() == 0) return 0;
     try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, emitted));
+    return f.countIncrefs();
+}
+
+test "RC specialization: a record lent beside a borrow of its other field still feeds its callee's take" {
+    try testing.expectEqual(@as(usize, 1), try retainsLendingFieldBesidePair(true));
+}
+
+test "RC specialization: a field lent beside its record is never retained for a callee that does not read it there" {
+    try testing.expectEqual(@as(usize, 0), try retainsLendingFieldBesidePair(false));
 }
 
 test "RC specialization: owned-only field takes from different parameters into one join parameter" {
