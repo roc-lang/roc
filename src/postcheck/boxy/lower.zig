@@ -5956,6 +5956,9 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     if (input.timing) |timing| step_started = timing.lap(step_started, .export_needs);
     if (base.dev_diagnostics.isSet(.perf_map)) try recordPerfNames(program);
 
+    // Each module's defaulted fields, read the first time one of its default
+    // workers is named.
+    var defaulted_fields = std.AutoHashMapUnmanaged(ModuleIndex, std.AutoHashMapUnmanaged(can.CIR.Expr.Idx, can.default_omissions.DefaultedField)).empty;
     for (program.workers.items) |worker| {
         // A template's worker carries its procedure's source name.
         const name: []const u8 = switch (worker.key) {
@@ -5964,18 +5967,35 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             },
             .template => |key| blk: {
                 const view = program.module(key.module);
-                const template = view.view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
                 const names = view.nameStore();
-                const export_name = names.procBase(template.proc_base).export_name.get() orelse break :blk switch (key.binding) {
+                const source_name = view.view.checked_procedure_templates.sourceName(names, key.template) orelse break :blk switch (key.binding) {
                     .generic => "boxy.template",
                     .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "boxy.template{s}", .{item.nameSuffix()}),
                 };
                 break :blk switch (key.binding) {
-                    .generic => names.exportNameText(export_name),
-                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(export_name), item.nameSuffix() }),
+                    .generic => names.exportNameText(source_name),
+                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(source_name), item.nameSuffix() }),
                 };
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
+            // A lambda's worker carries its nested procedure site's source name.
+            .lambda => |key| blk: {
+                const site_index = (try program.nestedProcSite(key.module, key.expr)) orelse
+                    invariant("a lambda or closure has no nested procedure site");
+                const view = program.module(key.module);
+                const site = view.view.nested_proc_sites.sites.items()[site_index];
+                break :blk view.nameStore().exportNameText(site.source_name.get() orelse invariant("a checked nested procedure site had no source name"));
+            },
+            // A default's worker is named for the field whose default it
+            // evaluates: `<type>.<field>.default`.
+            .default => |key| blk: {
+                const env = program.module(key.module).bodies().env;
+                const entry = try defaulted_fields.getOrPut(program.arena.allocator(), key.module);
+                if (!entry.found_existing) entry.value_ptr.* = try can.default_omissions.defaultedFields(program.arena.allocator(), env);
+                const field = entry.value_ptr.get(@fromBackingInt(@backingInt(key.expr))) orelse
+                    invariant("a default worker's expression belonged to no nominal declaration's field");
+                break :blk try std.fmt.allocPrint(program.arena.allocator(), "{s}.{s}.default", .{ env.common.idents.getText(field.type_name), env.common.idents.getText(field.field_name) });
+            },
+            inline .adapter, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
         };
         try program.result.store.setProcDebugName(worker.proc, name);
     }
