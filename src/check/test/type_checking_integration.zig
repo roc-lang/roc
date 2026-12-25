@@ -16125,6 +16125,100 @@ test "methods on open rows - a call inside a function body is decided at that ca
     );
 }
 
+const nested_component_decls =
+    \\W(a) := [V(U64)].{
+    \\    is_eq : W(List(U8)), W(List(U8)) -> Bool
+    \\    is_eq = |_, _| True
+    \\}
+    \\
+    \\same = |l, r| l == r
+    \\
+    \\
+;
+
+/// Comparing `operand`, which holds `w`, uses `W`'s `is_eq`, so `check`
+/// returns a `W(List(U8))`.
+fn expectNestedComparisonFixesParameter(comptime operand: []const u8) anyerror!void {
+    try checkTypesModuleDefs(nested_component_decls ++
+        \\check = |_| {
+        \\    w = W.V(1)
+        \\    _ = 
+    ++ operand ++
+        \\
+        \\    w
+        \\}
+    , &.{.{ .def = "check", .expected = "_arg -> W(List(U8))" }});
+}
+
+test "issue 14379 - comparing a tag in a tag uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("same(R(Ok(w)), R(Ok(W.V(2))))");
+}
+
+test "issue 14379 - comparing a tag in two tags uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("same(P(R(Ok(w))), P(R(Ok(W.V(2)))))");
+}
+
+test "issue 14379 - comparing a record in a tag uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("same(Ok({ a: w }), Ok({ a: W.V(2) }))");
+}
+
+test "issue 14379 - comparing a tag in a record in a tag uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("same(R({ a: Ok(w) }), R({ a: Ok(W.V(2)) }))");
+}
+
+test "issue 14379 - comparing a tag in a list in a tag uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("same(R([Ok(w)]), R([Ok(W.V(2))]))");
+}
+
+test "issue 14379 - comparing an operator on a tag in a tag uses the payload's is_eq" {
+    try expectNestedComparisonFixesParameter("R(Ok(w)) == R(Ok(W.V(2)))");
+}
+
+test "issue 14379 - an expect comparing a custom literal in a tag uses the literal's is_eq" {
+    var test_env = try TestEnv.init("Test",
+        \\Sig(a) := [Const(Str)].{
+        \\    from_quote : Str -> Try(Sig(a), [BadQuotedBytes(Str)])
+        \\    from_quote = |raw| Ok(Const(raw))
+        \\
+        \\    is_eq : Sig(List(U8)), Sig(List(U8)) -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    id : Sig(a) -> Sig(a)
+        \\    id = |sig| sig
+        \\}
+        \\
+        \\same = |l, r| l == r
+        \\
+        \\expect same(Ok(Sig.id("x")), Ok(Sig.id("y")))
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+/// `W(U64)` has no `is_eq`: `W`'s takes a `W(List(U8))`.
+fn expectNestedComparisonRejected(comptime use: []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test", nested_component_decls ++
+        \\w : W(U64)
+        \\w = W.V(1)
+        \\
+        \\
+    ++ use);
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Type Mismatch");
+}
+
+test "issue 14379 - a function comparing a tag in a tag whose payload's is_eq does not accept it is rejected" {
+    try expectNestedComparisonRejected("check = |_| same(R(Ok(w)), R(Ok(w)))");
+}
+
+test "issue 14379 - an expect comparing a tag in a tag whose payload's is_eq does not accept it is rejected" {
+    try expectNestedComparisonRejected("expect same(R(Ok(w)), R(Ok(w)))");
+}
+
+test "issue 14379 - a top-level value comparing a tag in a tag whose payload's is_eq does not accept it is rejected" {
+    try expectNestedComparisonRejected("y = same(R(Ok(w)), R(Ok(w)))");
+}
+
 test "methods on open rows - an annotated row variable carries only its where clause" {
     try checkTypesModule(
         \\anno_foo : { id : U64, ..r }, { id : U64, ..r } -> Bool

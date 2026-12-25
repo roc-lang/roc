@@ -1736,9 +1736,9 @@ open_numeral_literals: std.ArrayListUnmanaged(OpenNumeralLiteral) = .empty,
 /// interpolation inside the reusable definition.
 instantiated_interpolation_owners: std.ArrayListUnmanaged(InstantiatedInterpolationOwner) = .empty,
 /// Every flex row variable holding requirements for the record or tag union
-/// it ends (design.md "Methods On Open Rows"). When the module finishes, each
-/// that no scheme quantified closes, which decides its requirements against
-/// the plain type; it is read only then, against the settled solved state.
+/// it ends (design.md "Methods On Open Rows"), appended each time a
+/// requirement is held. A definition's boundary, and the module's end, decide
+/// against the plain type those that no use can answer.
 open_row_holders: std.ArrayListUnmanaged(Var) = .empty,
 /// While a missing method on an annotated row variable is reported, the
 /// record or tag union it was called on (`annotatedOpenRowOf`).
@@ -17949,15 +17949,11 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.closeWeakValueImplicitOpenExts(&env);
     try self.closeTopLevelValueRows(&env);
     try self.commitUncommittedTails(&env);
-    try self.decideOpenRowsAtModuleEnd(&env);
+    // A comparison these decide can fix a literal's type parameter, so they
+    // are checked before the parameters nothing fixes are grounded.
+    try self.decideOpenRowsAtModuleEnd(&env, .module);
     try self.groundUnquantifiedLiteralParameters(&env);
-    if (try self.anyDeferredDispatchReceiverResolved(&env)) {
-        try self.checkStaticDispatchConstraints(&env, true);
-        try self.checkAllConstraints(&env);
-        // Defaults enqueue their attached relations. Drain the use/codec work
-        // those relations create, without rescanning every stored scheme.
-        try self.finalizeGeneratedCodecConstraintsToQuiescence(&env, .instantiated);
-    }
+    try self.checkRelationsAtModuleEnd(&env, .module);
     try self.freezeBoundaryCodecDerivations(&env);
     try self.reportPolymorphicTopLevelValues();
 
@@ -24671,11 +24667,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.closeWeakValueImplicitOpenExts(&env);
     try self.closeTopLevelValueRows(&env);
     try self.commitUncommittedTails(&env);
-    try self.decideOpenRowsAtModuleEnd(&env);
-    if (try self.anyDeferredDispatchReceiverResolved(&env)) {
-        try self.checkStaticDispatchConstraints(&env, true);
-        try self.checkAllConstraints(&env);
-    }
+    try self.decideOpenRowsAtModuleEnd(&env, .repl_expr);
 
     try self.finalizeExpectEffectSlots();
     // Expression checking suppresses root selection, but constant-condition
@@ -53522,6 +53514,11 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
 /// selection can contribute new requirements under this boundary's active
 /// owner, so each drain is followed by capture. A codec transfers out of the
 /// final queue once, and only rank-undecided candidates remain on return.
+///
+/// Deciding a comparison states the comparisons of its components, which an
+/// open row or a plain record inside the compared value holds in turn, so the
+/// boundary repeats until it decides nothing more. Each repetition follows a
+/// codec, an open row or a requirement that was settled for good.
 fn quiesceSchemeRequirementsAtBoundary(
     self: *Self,
     roots: []const BoundaryRoot,
@@ -53543,10 +53540,10 @@ fn quiesceSchemeRequirementsAtBoundary(
             try self.checkAllConstraints(env);
         }
         try self.decidePlainMethodsAtBoundary(env);
-        try self.decideUnreachedOpenRowsAtBoundary(roots, env);
-        try self.checkGroundedSchemeRequirementsAtBoundary(env);
+        const decided_rows = try self.decideUnreachedOpenRowsAtBoundary(roots, env);
+        const checked_requirements = try self.checkGroundedSchemeRequirementsAtBoundary(env);
         try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
-        if (boundary_codecs.items.len == 0) break;
+        if (boundary_codecs.items.len == 0 and !decided_rows and !checked_requirements) break;
     }
     self.assertSchemeRequirementBoundaryDecided(roots, env);
 }
@@ -53597,12 +53594,14 @@ fn validateBoundaryCodec(self: *Self, codec: FinalCodecDispatchConstraint, env: 
 fn checkGroundedSchemeRequirementsAtBoundary(
     self: *Self,
     env: *Env,
-) Allocator.Error!void {
-    while (true) {
-        if (!try self.drainGroundedPendingSchemeRequirementDispatchers(env)) return;
+) Allocator.Error!bool {
+    var checked = false;
+    while (try self.drainGroundedPendingSchemeRequirementDispatchers(env)) {
+        checked = true;
         try self.checkStaticDispatchConstraints(env, false);
         try self.checkAllConstraints(env);
     }
+    return checked;
 }
 
 /// One drain of the compact pending index: every explicit scheme requirement
@@ -64136,20 +64135,39 @@ fn rowHoldsRequirement(self: *Self, row: Var, fn_var: Var) bool {
 /// Decide the requirements every open row no scheme quantified still holds,
 /// once the module has solved: nothing can widen it any more, so its value
 /// is the plain record or tag union its fields or tags make (design.md
-/// "Methods On Open Rows").
-fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env) Allocator.Error!void {
-    for (self.open_row_holders.items) |holder| {
-        const resolved = self.types.resolveVar(holder);
-        if (resolved.desc.rank == .generalized) continue;
-        _ = try self.decideOpenRowAsPlain(resolved.var_, env);
+/// "Methods On Open Rows"). Checking a decided requirement can hold another
+/// on a row inside the value, which appends that row to the list.
+fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allocator.Error!void {
+    var next: usize = 0;
+    while (true) {
+        try self.checkRelationsAtModuleEnd(env, scope);
+        if (next == self.open_row_holders.items.len) return;
+        while (next < self.open_row_holders.items.len) : (next += 1) {
+            const resolved = self.types.resolveVar(self.open_row_holders.items[next]);
+            if (resolved.desc.rank == .generalized) continue;
+            _ = try self.decideOpenRowAsPlain(resolved.var_, env);
+        }
     }
+}
+
+/// Whether a module or a lone REPL expression finished solving.
+const ModuleEndScope = enum { module, repl_expr };
+
+/// Check the relations the module's closing defaults queued, and the use and
+/// codec work those create, without rescanning every stored scheme.
+fn checkRelationsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allocator.Error!void {
+    if (!try self.anyDeferredDispatchReceiverResolved(env)) return;
+    try self.checkStaticDispatchConstraints(env, true);
+    try self.checkAllConstraints(env);
+    if (scope == .module) try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
 }
 
 /// A row no binding reaches is still supplied by the enclosing scope if it
 /// escaped through a capture. Only the current pool's adjusted, owned rows
-/// can be bounded here (design.md "Methods On Open Rows").
-fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
-    if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return;
+/// can be bounded here (design.md "Methods On Open Rows"). Returns whether it
+/// decided any.
+fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!bool {
+    if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return false;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
     const rank = env.rank();
     var reached = self.reach_marks.acquire();
@@ -64173,7 +64191,7 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
         if (!reached.contains(resolved.var_)) try candidates.put(resolved.var_, {});
     }
     self.open_row_holders.shrinkRetainingCapacity(write);
-    if (candidates.count() == 0) return;
+    if (candidates.count() == 0) return false;
 
     // Numeric ranks alone do not identify a pool. Another definition can
     // be suspended at the same rank; decide only members of this boundary.
@@ -64188,6 +64206,7 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
         try self.checkStaticDispatchConstraints(env, false);
         try self.checkAllConstraints(env);
     }
+    return decided;
 }
 
 /// Decide the requirements the flex row `row` holds against the plain record

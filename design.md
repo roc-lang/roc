@@ -17133,6 +17133,14 @@ supply a type for is decided against the plain type too: at a definition's
 generalization boundary, a row the boundary owns after rank adjustment and
 that none of its bindings reach (`is_red(Fn(|x| x + 1))` inside `check`), and
 when the module finishes, an open row no scheme quantified (in an `expect`).
+Deciding a comparison this way states the comparisons of its components, and a
+component that is itself such a row, or a record its definition built, is
+decided in the same place in turn, until none is left: in
+`same(R(Ok(w)), R(Ok(w)))`, deciding the `[R(..)]` row states a comparison on
+the `[Ok(..)]` row, whose decision calls the `is_eq` of `w`'s type. All of these
+are checked before the boundary generalizes, and, when the module finishes,
+before the literal type parameters nothing fixes are grounded, since a
+component's method can be the only thing that fixes a type parameter.
 A local `on = |p| field(p) == On` does not decide the result of a captured
 `field`: that row escapes through `field`, and the enclosing function may
 still match it against `Unset`. A row that is decided is bounded rather than
@@ -19513,8 +19521,11 @@ Other solved-graph mutations:
   requirements no use can answer has them removed from its class
   (`Store.setVarContent`) and queued on the value they are about, and the row
   is bounded (`Store.markBoundedRowExt`), so they are decided against the plain
-  type. Tests pin the plain decision (a function payload reported at the call
-  inside a function body) and the refusal to make the value nominal.
+  type. Both places repeat until no such row is left, since deciding one states
+  its components' requirements. Tests pin the plain decision (a function payload
+  reported at the call inside a function body, and a payload's own `is_eq`
+  under two rows, accepted and rejected) and the refusal to make the value
+  nominal.
 - `commitComparedRowTail` / `Store.markComparedPlain`—policy: Methods On Open
   Rows (above). Comparing or hashing a record or tag union that ends in an
   uncommitted tail, at its definition's boundary, commits the tail by
