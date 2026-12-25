@@ -1129,6 +1129,27 @@ pub fn assertTypeErrorMsgs(self: *TestEnv, expected: []const []const u8) TestEnv
     }
 }
 
+/// Assert that checking produced exactly as many problems (errors AND
+/// warnings) as `expected` lists, and that each one's rendered report contains
+/// the text listed for it, in order.
+pub fn assertTypeErrorsContain(self: *TestEnv, expected: []const []const u8) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try testing.expectEqual(expected.len, self.checker.problems.problems.items.len);
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+    for (expected, self.checker.problems.problems.items) |expected_text, problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        if (std.mem.find(u8, report_buf.items, expected_text) == null) {
+            try testing.expectEqualStrings(expected_text, report_buf.items);
+        }
+    }
+}
+
 /// Assert that checking produced exactly the expected problems (errors AND
 /// warnings), in order, each building a report with the expected title.
 pub fn assertTypeErrorTitles(self: *TestEnv, expected: []const []const u8) TestEnvError!void {
