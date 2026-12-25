@@ -11886,7 +11886,7 @@ cursor** `(contract_view, contract_derivation, checked_ty)`:
   `(target_view, target_derivation, target_derivation.shape_ty)`.
 - Phase A walks `CheckedCodecCursor` in lockstep with the specialization graph
   for preparation, `ParserPrecomputedPlan`, `SerializationPlanInputs`, and
-  `codecFieldTypeIsSupported`, keying every `seen_types` set and cycle stack by
+  `assertCodecTypeIsSupported`, keying every `seen_types` set and cycle stack by
   checked cursor modulo transparent aliases rather than by sealed `TypeId`. An
   active contract recursion stack keyed by derivation and forwarded evidence
   identity terminates nested structural activation on cycles.
@@ -11981,9 +11981,9 @@ distinct cursor-specialized helpers separate. For a self-recursive nominal such
 as `Tree(k)` (or mutually recursive nominals), a recursive occurrence inside the
 backing encounters its `.nested_transition` to `(target_view, target_derivation,
 target_derivation.shape_ty)`—the exact cursor of the helper already reserved on
-entry—and emits a call to that reserved helper definition. Structural support
-checks (`codec_support_path`) and precomputed-plan walks likewise key visited
-sets and paths by checked cursor modulo transparent aliases, terminating on
+entry—and emits a call to that reserved helper definition. The debug-only
+structural support check (`assertCodecTypeIsSupported`) and precomputed-plan
+walks likewise key visited sets by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
 independent. A parser's optional field slot and the value it holds are at one
 checked cursor, so these walks unwrap the slot before they record the cursor.
