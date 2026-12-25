@@ -125,8 +125,10 @@ pub const TestCase = struct {
     /// stage whose native call depth grows with source nesting or sequence
     /// length fails deterministically instead of only past some large depth.
     stack_bytes: ?usize = null,
-    /// Memory stress cases run one at a time, after ordinary parallel cases.
-    serial: bool = false,
+    /// Whether the case needs far more memory than an ordinary one. Memory
+    /// stress cases have a larger budget (see `testMemoryBudget`) and run
+    /// after the ordinary cases, as many at once as that budget allows.
+    memory_stress: bool = false,
     /// Index in the filtered list reconstructed by re-executed workers.
     worker_index: usize = 0,
     /// How post-check lowering specializes the program.
@@ -2108,10 +2110,12 @@ const timeout_result: TestResult = .{
     .backends = undefined,
 };
 
-/// The most any one process of a test may hold resident. The corpus's largest
-/// tests peak at about half of it, so a test that reaches it is a compiler
-/// memory regression.
-const test_memory_budget: u64 = 1 * harness.host_memory.gib;
+/// The most any one process of a test may hold resident. Ordinary tests peak
+/// near 200 MiB and memory stress tests near 650 MiB, so a test that reaches
+/// its budget is a compiler memory regression.
+fn testMemoryBudget(tc: TestCase) u64 {
+    return if (tc.memory_stress) 1024 * harness.host_memory.mib else 512 * harness.host_memory.mib;
+}
 
 fn memoryFailureResult(gpa: std.mem.Allocator, failure: harness.MemoryFailure) TestResult {
     var result = default_result;
@@ -2134,7 +2138,7 @@ const Pool = harness.ProcessPool(TestCase, TestResult, .{
     .getName = getTestName,
     .getWorkerIndex = getWorkerIndex,
     .memory_budget = .{
-        .process_bytes = test_memory_budget,
+        .processBytes = &testMemoryBudget,
         // The process that compiled the test waits for the backend process it
         // forked, so both hold memory at once.
         .processes_per_test = 2,
@@ -2685,15 +2689,15 @@ pub fn main(init: std.process.Init) RunnerError!void {
     // Keep worker indices stable across both pools and re-executed workers.
     const ordered = try gpa.alloc(TestCase, filtered_buf.items.len);
     defer gpa.free(ordered);
-    var parallel_count: usize = 0;
+    var ordinary_count: usize = 0;
     for (filtered_buf.items) |tc| {
-        if (tc.serial) continue;
-        ordered[parallel_count] = tc;
-        parallel_count += 1;
+        if (tc.memory_stress) continue;
+        ordered[ordinary_count] = tc;
+        ordinary_count += 1;
     }
-    var next = parallel_count;
+    var next = ordinary_count;
     for (filtered_buf.items) |tc| {
-        if (!tc.serial) continue;
+        if (!tc.memory_stress) continue;
         ordered[next] = tc;
         next += 1;
     }
@@ -2706,7 +2710,9 @@ pub fn main(init: std.process.Init) RunnerError!void {
         return;
     }
 
-    const max_children: usize = Pool.workerCount(cli.max_threads, parallel_count);
+    const ordinary_workers = Pool.workerCount(cli.max_threads, tests[0..ordinary_count]);
+    const stress_workers = Pool.workerCount(cli.max_threads, tests[ordinary_count..]);
+    const max_children = @max(ordinary_workers, stress_workers);
     llvm_eval_slot_count = max_children;
 
     // Worker modes: on Windows the harness pool spawned this process with
@@ -2789,14 +2795,14 @@ pub fn main(init: std.process.Init) RunnerError!void {
         &.{ "--threads", try std.fmt.allocPrint(args_arena.allocator(), "{d}", .{max_children}) },
     });
 
-    Pool.runWithSpans(io, tests[0..parallel_count], results[0..parallel_count], spans[0..parallel_count], max_children, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
-    const serial_start = wall_timer.read();
-    Pool.runWithSpans(io, tests[parallel_count..], results[parallel_count..], spans[parallel_count..], 1, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
-    for (spans[parallel_count..]) |*maybe_span| {
+    Pool.runWithSpans(io, tests[0..ordinary_count], results[0..ordinary_count], spans[0..ordinary_count], ordinary_workers, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
+    const stress_start = wall_timer.read();
+    Pool.runWithSpans(io, tests[ordinary_count..], results[ordinary_count..], spans[ordinary_count..], stress_workers, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
+    for (spans[ordinary_count..]) |*maybe_span| {
         if (maybe_span.*) |*span| {
-            span.test_index += parallel_count;
-            span.start_ns += serial_start;
-            span.end_ns += serial_start;
+            span.test_index += ordinary_count;
+            span.start_ns += stress_start;
+            span.end_ns += stress_start;
         }
     }
 

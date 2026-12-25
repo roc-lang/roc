@@ -159,7 +159,7 @@ pub const tests = memoryStressCases(cases ++ boxyVariants(&cases) ++ boxy_cases)
 
 fn memoryStressCases(comptime input: anytype) @TypeOf(input) {
     var out = input;
-    for (&out) |*case| case.serial = true;
+    for (&out) |*case| case.memory_stress = true;
     return out;
 }
 

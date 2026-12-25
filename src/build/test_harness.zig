@@ -1026,10 +1026,10 @@ pub fn printLargestN(
 
 // Process pool (comptime-generic)
 
-/// Memory left for everything on the host other than a pool's tests: the
-/// operating system, the CI runner's own agent, and the programs that started
-/// the pool.
-const host_memory_reserve: u64 = 2 * host_memory.gib;
+/// Memory a pool leaves available for the growth of everything on the host
+/// other than its tests: the operating system, the CI runner's own agent, and
+/// the programs that started the pool.
+const host_memory_reserve: u64 = 1 * host_memory.gib;
 
 /// How often a pool with a memory budget reads its children's memory use.
 const memory_check_interval_ms = 250;
@@ -1125,8 +1125,8 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// test that goes over it by name. Without a budget, only the CPU
         /// count limits how many tests run at once.
         memory_budget: ?struct {
-            /// The most any one process of a test may hold resident.
-            process_bytes: u64,
+            /// The most any one process of the given test may hold resident.
+            processBytes: *const fn (Spec) u64,
             /// How many processes of one test can hold that much at once.
             processes_per_test: usize = 1,
             /// The result of a test that failed over memory. Text it owns
@@ -1158,6 +1158,8 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             timed_out: bool,
             /// The largest resident size read while the test ran.
             seen_rss_bytes: u64,
+            /// The most any one process of the test may hold resident.
+            budget_bytes: u64,
             /// Whether the pool killed the test for going over its budget.
             over_budget: bool,
         };
@@ -1171,16 +1173,19 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 default_timeout_ms;
         }
 
-        /// How many tests to run at once: `requested` when the command line
-        /// names a number, otherwise one per CPU, or fewer when that many
-        /// tests at their memory budget would not fit in the host's memory.
-        pub fn workerCount(requested: ?usize, test_count: usize) usize {
+        /// How many of `specs` to run at once: `requested` when the command
+        /// line names a number, otherwise one per CPU, or fewer when that many
+        /// tests at the largest of their memory budgets would not fit in the
+        /// host's memory.
+        pub fn workerCount(requested: ?usize, specs: []const Spec) usize {
             if (requested) |count| return @max(1, count);
             const cpu_count = std.Thread.getCpuCount() catch 1;
-            const by_cpu = @max(1, @min(cpu_count, test_count));
+            const by_cpu = @max(1, @min(cpu_count, specs.len));
             const budget = cfg.memory_budget orelse return by_cpu;
             const memory = host_memory.host() orelse return by_cpu;
-            const test_bytes = budget.process_bytes * budget.processes_per_test;
+            var process_bytes: u64 = 1;
+            for (specs) |spec| process_bytes = @max(process_bytes, budget.processBytes(spec));
+            const test_bytes = process_bytes * budget.processes_per_test;
             const count = host_memory.workersThatFit(memory.available_bytes, host_memory_reserve, test_bytes, by_cpu);
             if (count < by_cpu) {
                 std.debug.print("{d} MiB of RAM available: running {d} tests at once instead of {d}, at up to {d} MiB each\n", .{
@@ -1304,6 +1309,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .buf = .empty,
                 .timed_out = false,
                 .seen_rss_bytes = 0,
+                .budget_bytes = if (cfg.memory_budget) |budget| budget.processBytes(specs[test_idx]) else std.math.maxInt(u64),
                 .over_budget = false,
             };
             return true;
@@ -1344,12 +1350,12 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// whether or not `killOverBudget` read it at its peak.
         fn memoryFailureResult(gpa: Allocator, slot: *const ChildSlot, term_signal: u8, peak_rss_bytes: u64) ?Result {
             const budget = cfg.memory_budget orelse return null;
-            const over_budget = slot.over_budget or peak_rss_bytes > budget.process_bytes;
+            const over_budget = slot.over_budget or peak_rss_bytes > slot.budget_bytes;
             if (!over_budget and term_signal != @backingInt(posix.SIG.KILL)) return null;
             return budget.memoryFailureResult(gpa, .{
                 .reason = if (over_budget) .over_budget else .killed_by_host,
                 .peak_rss_bytes = peak_rss_bytes,
-                .budget_bytes = budget.process_bytes,
+                .budget_bytes = slot.budget_bytes,
             });
         }
 
@@ -1360,11 +1366,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// Kills a test with a process over the pool's budget now, before its
         /// growth can exhaust the host's memory.
         fn killOverBudget(slot: *ChildSlot) void {
-            const budget = cfg.memory_budget orelse return;
+            if (cfg.memory_budget == null) return;
             if (slot.over_budget or slot.timed_out) return;
             const largest = host_memory.largestInTree(slot.pid) orelse return;
             slot.seen_rss_bytes = @max(slot.seen_rss_bytes, largest.resident_bytes);
-            if (largest.resident_bytes <= budget.process_bytes) return;
+            if (largest.resident_bytes <= slot.budget_bytes) return;
             slot.over_budget = true;
             // The process that grew may be a descendant in a session of its
             // own, which killing the test's process does not reach.
@@ -2132,6 +2138,10 @@ const MemoryTestPool = struct {
         return @tagName(behavior);
     }
 
+    fn processBytes(_: Behavior) u64 {
+        return budget_bytes;
+    }
+
     fn memoryFailureResult(_: Allocator, failure: MemoryFailure) Result {
         return .{ .memory = failure };
     }
@@ -2145,7 +2155,7 @@ const MemoryTestPool = struct {
         .timeout_result = .timed_out,
         .stabilizeResult = &stabilize,
         .getName = &getName,
-        .memory_budget = .{ .process_bytes = budget_bytes, .memoryFailureResult = &memoryFailureResult },
+        .memory_budget = .{ .processBytes = &processBytes, .memoryFailureResult = &memoryFailureResult },
     });
 
     fn run(behavior: Behavior) struct { Result, PoolSpan } {

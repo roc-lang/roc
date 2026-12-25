@@ -69,6 +69,11 @@ const Case = struct {
     /// The exact rendering every execution must produce, when the case
     /// states one.
     expected: ?[]const u8 = null,
+    /// Whether the case needs a memory stress case's budget (see
+    /// `caseMemoryBudget`).
+    memory_stress: bool = false,
+    /// Index in the run list, which re-executed workers rebuild.
+    worker_index: usize = 0,
 };
 
 const CaseStatus = enum {
@@ -542,10 +547,12 @@ fn stabilizeCaseResult(gpa: std.mem.Allocator, result: CaseResult) CaseResult {
     };
 }
 
-/// The most any one process of a case may hold resident. The corpus's largest
-/// cases peak at about half of it, so a case that reaches it is a compiler
-/// memory regression.
-const case_memory_budget: u64 = 1 * test_harness.host_memory.gib;
+/// The most any one process of a case may hold resident. Ordinary cases peak
+/// near 200 MiB and memory stress cases near 650 MiB, so a case that reaches
+/// its budget is a compiler memory regression.
+fn caseMemoryBudget(case: Case) u64 {
+    return if (case.memory_stress) 1024 * test_harness.host_memory.mib else 512 * test_harness.host_memory.mib;
+}
 
 fn memoryFailureResult(gpa: std.mem.Allocator, failure: test_harness.MemoryFailure) CaseResult {
     return .{
@@ -558,6 +565,10 @@ fn getCaseName(case: Case) []const u8 {
     return case.name;
 }
 
+fn getCaseWorkerIndex(case: Case) usize {
+    return case.worker_index;
+}
+
 const Pool = test_harness.ProcessPool(Case, CaseResult, .{
     .runTest = &runCaseForPool,
     .serialize = &serializeCaseResult,
@@ -567,9 +578,10 @@ const Pool = test_harness.ProcessPool(Case, CaseResult, .{
     .timeout_result = .{ .status = .child_failed, .timed_out = true },
     .stabilizeResult = &stabilizeCaseResult,
     .getName = &getCaseName,
+    .getWorkerIndex = &getCaseWorkerIndex,
     .use_process_groups = true,
     .memory_budget = .{
-        .process_bytes = case_memory_budget,
+        .processBytes = &caseMemoryBudget,
         .memoryFailureResult = &memoryFailureResult,
     },
     // A failing case can end its process; on Windows each case gets its own
@@ -621,6 +633,7 @@ fn collectCases(gpa: std.mem.Allocator, arena: std.mem.Allocator, cases: *std.Ar
             .skip_interpreter = tc.skip.interpreter,
             .skip_dev = tc.skip.dev,
             .expected = expected,
+            .memory_stress = tc.memory_stress,
         });
     }
     for (host_effects_tests.tests) |tc| {
@@ -690,6 +703,18 @@ pub fn main(init: std.process.Init) RunnerError!void {
         }
         try run_list.append(gpa, case);
     }
+    // Ordinary cases first, then memory stress cases, each group running as
+    // many at once as its own memory budget allows.
+    std.mem.sort(Case, run_list.items, {}, struct {
+        fn lessThan(_: void, a: Case, b: Case) bool {
+            return !a.memory_stress and b.memory_stress;
+        }
+    }.lessThan);
+    var ordinary_count: usize = 0;
+    for (run_list.items, 0..) |*case, index| {
+        case.worker_index = index;
+        ordinary_count += @intFromBool(!case.memory_stress);
+    }
 
     // Worker modes: the Windows pool spawned this process to execute specific
     // cases. The worker argv template preserves every selection flag, so the
@@ -716,8 +741,12 @@ pub fn main(init: std.process.Init) RunnerError!void {
         const spans = try gpa.alloc(?test_harness.PoolSpan, run_list.items.len);
         defer gpa.free(spans);
         @memset(spans, null);
-        const job_limit = Pool.workerCount(cli.max_threads, run_list.items.len);
-        Pool.runWithSpans(io, run_list.items, results, spans, job_limit, timeout_ms, gpa, worker_argv_template, cli.child_debug);
+        for ([_][2]usize{ .{ 0, ordinary_count }, .{ ordinary_count, run_list.items.len } }) |group| {
+            const start, const end = group;
+            if (start == end) continue;
+            const job_limit = Pool.workerCount(cli.max_threads, run_list.items[start..end]);
+            Pool.runWithSpans(io, run_list.items[start..end], results[start..end], spans[start..end], job_limit, timeout_ms, gpa, worker_argv_template, cli.child_debug);
+        }
 
         for (run_list.items, results) |case, result| try report.record(case, result);
         try test_harness.printLargestN(Case, run_list.items, spans, 10, gpa, getCaseName);
