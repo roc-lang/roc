@@ -177,8 +177,7 @@ pub fn received(signal: posix.SIG) bool {
 
 /// End Roc by a signal, so that its parent sees it ended that way.
 pub fn endBySignal(signal: posix.SIG) noreturn {
-    // No process is ended by a signal there, so there is none to repeat.
-    if (comptime is_windows) unreachable;
+    if (comptime is_windows) unreachable; // no process is ended by a signal there, so there is none to repeat
     posix.sigaction(signal, &.{
         .handler = .{ .handler = posix.SIG.DFL },
         .mask = posix.sigemptyset(),
@@ -321,11 +320,12 @@ fn recipientOf(signal: posix.SIG, info: *const posix.siginfo_t) Recipient {
         return if (can_be_typed and inForeground()) .process_group else .only_roc;
     }
     // Elsewhere, the kernel itself is the sender of what a terminal sends.
-    const from_kernel = switch (builtin.os.tag) {
-        .freebsd => info.pid == 0,
-        .netbsd => info.info.code > 0,
-        else => info.code > 0,
-    };
+    const from_kernel = if (comptime builtin.os.tag == .freebsd)
+        info.pid == 0
+    else if (comptime builtin.os.tag == .netbsd)
+        info.info.code > 0
+    else
+        info.code > 0;
     return if (from_kernel) .process_group else .only_roc;
 }
 
@@ -388,15 +388,16 @@ fn waitUntilExited(id: std.process.Child.Id) void {
         };
         // From each system's `sys/wait.h`: the standard library declares only
         // some of these.
-        const p_pid: c_int, const w_exited: c_int, const w_nowait: c_int = switch (builtin.os.tag) {
-            .freebsd => .{ 0, posix.W.EXITED, posix.W.NOWAIT },
-            .openbsd => .{ 2, 0x04, 0x10 },
-            .netbsd => .{ 1, 0x20, 0x10000 },
-            else => if (builtin.os.tag.isDarwin())
-                .{ 1, 0x04, 0x20 }
-            else
-                @compileError("waiting for a child process is not implemented for this OS"),
-        };
+        const p_pid: c_int, const w_exited: c_int, const w_nowait: c_int = if (comptime builtin.os.tag.isDarwin())
+            .{ 1, 0x04, 0x20 }
+        else if (comptime builtin.os.tag == .freebsd)
+            .{ 0, posix.W.EXITED, posix.W.NOWAIT }
+        else if (comptime builtin.os.tag == .openbsd)
+            .{ 2, 0x04, 0x10 }
+        else if (comptime builtin.os.tag == .netbsd)
+            .{ 1, 0x20, 0x10000 }
+        else
+            @compileError("waiting for a child process is not implemented for this OS");
         var info: posix.siginfo_t = undefined;
         while (posix.errno(libc.waitid(p_pid, @intCast(id), &info, w_exited | w_nowait)) == .INTR) {}
     }
