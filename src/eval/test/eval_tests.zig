@@ -6890,7 +6890,7 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "[0, 1, 2, 3]" },
     },
     .{
-        .name = "Iter.custom crashes when the source outlives its Ok len_if_known",
+        .name = "inspect: Iter.custom undercounted Ok hint collects every item",
         .source =
         \\{
         \\    adv : U64 -> Try((U64, U64), [NoMore])
@@ -6898,7 +6898,22 @@ const core_tests = [_]TestCase{
         \\    List.from_iter(Iter.custom(0, Ok(2), adv))
         \\}
         ,
-        .expected = .{ .crash = {} },
+        .expected = .{ .inspect_str = "[0, 1, 2, 3]" },
+    },
+    .{
+        .name = "inspect: Iter.custom undercounted Ok hint yields every item to a loop",
+        .source =
+        \\{
+        \\    adv : U64 -> Try((U64, U64), [NoMore])
+        \\    adv = |n| if n < 4 Try.Ok((n, n + 1)) else Try.Err(NoMore)
+        \\    var $out = []
+        \\    for item in Iter.custom(0, Ok(2), adv) {
+        \\        $out = $out.append(item)
+        \\    }
+        \\    $out
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[0, 1, 2, 3]" },
     },
     .{
         .name = "inspect: Iter.step_by yields first then every nth",

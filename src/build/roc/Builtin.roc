@@ -3343,7 +3343,9 @@ Builtin :: [].{
 		# The general unfold. `advance` maps a seed to either the next item paired with the
 		# next seed, or `NoMore`. `custom` owns rebuilding the rest from the new seed, so the
 		# seed type stays hidden inside the step closure and never appears in `Iter(item)`.
-		# `Ok(n)` is a promise: yielding more than n items crashes. Fewer is allowed.
+		# `Ok(n)` is an estimate of how many items the source yields. Consumers use
+		# it to reserve memory and stay correct when the source yields more or
+		# fewer: one that yields more reports `Err(Unknown)` from then on.
 		custom : state, Try(U64, [Unknown]), (state -> Try((item, state), [NoMore])) -> Iter(item)
 		custom = |seed, known_len, advance|
 			iter_from_step(
@@ -3355,12 +3357,12 @@ Builtin :: [].{
 								item,
 								rest: Iter.custom(
 									next_seed,
-									# A source that outlives its `Ok` count crashes on this
-									# subtraction, before the extra item reaches the unchecked
-									# append in `List.from_iter`. No extra branch here: ranges
-									# are built on `custom`, and loops rely on this step
-									# optimizing away completely.
+									# A source that outlives its `Ok` count degrades to
+									# `Err(Unknown)` instead of underflowing the countdown.
+									# Nothing here can crash, so a loop that never reads the
+									# count carries none.
 									match known_len {
+										Ok(0) => Err(Unknown)
 										Ok(l) => Ok(l - 1)
 										Err(Unknown) => Err(Unknown)
 									},
@@ -3864,7 +3866,7 @@ Builtin :: [].{
 		## Build a lazy, effectful stream from a seed; the effectful counterpart of [Iter.custom].
 		## Each pull runs `advance!` exactly once: `Ok((item, next_state))` yields `item` and
 		## continues from `next_state`, while `Err(NoMore)` ends the stream. Building the
-		## stream runs no effects. `Ok(n)` promises exactly n items; sources whose length
+		## stream runs no effects. `Ok(n)` estimates the number of items; sources whose length
 		## is only discovered by reading (files, stdin, sockets) use `Err(Unknown)`. A source that
 		## yields more items than its `Ok` count reports `Err(Unknown)` from then on.
 		##
@@ -4061,10 +4063,9 @@ Builtin :: [].{
 		## into a [List] (pre-sized from `len_if_known` when known).
 		collect! : Stream(item) => List(item)
 		collect! = |source| {
-			# `Ok(n)` promises n items (count-changing combinators report
+			# `Ok(n)` is an estimate (count-changing combinators report
 			# `Err(Unknown)`), so reserve up front and use the unchecked append while
-			# the reservation lasts. `Stream.custom` hints come from the caller and
-			# may undercount, so past `cap` use the reserving append instead: the
+			# the reservation lasts. Past `cap` use the reserving append instead: the
 			# unchecked append would write past the list's capacity.
 			length = Stream.len_if_known(source)
 			cap = match length {
@@ -4217,18 +4218,23 @@ Builtin :: [].{
 		## that [Iter.collect] dispatches to.
 		from_iter : Iter(item) -> List(item)
 		from_iter = |iterator| {
-			# `Ok(n)` guarantees the iterator yields exactly n items: every
-			# combinator that can change the count (e.g. keep_if) reports `Err(Unknown)`.
-			# So when the length is known we reserve the whole allocation up front
-			# and write each item with the unchecked append; when it is unknown we
-			# start empty and grow with the reserving append instead.
-			length = iterator.len_if_known
-			cap = match length {
+			# `Ok(n)` is an estimate (count-changing combinators such as keep_if
+			# report `Err(Unknown)`), so it sizes the reservation and nothing
+			# else. Items go in with the unchecked append while the reservation
+			# has room and with the reserving append after that, which is every
+			# item when the length is unknown. `$appended` is the list's length,
+			# counted apart from the list so that it advances by one on every
+			# item whichever append ran: for a source that keeps to its estimate
+			# the room test is then a comparison between two plain counters.
+			# The count wraps instead of checking for overflow because a list
+			# cannot hold 2^64 items.
+			cap = match iterator.len_if_known {
 				Ok(n) => n
 				Err(Unknown) => 0
 			}
 
 			var $list = List.with_capacity(cap)
+			var $appended = 0.U64
 			var $rest = iterator
 
 			while Bool.True {
@@ -4240,10 +4246,12 @@ Builtin :: [].{
 						$rest = rest
 					}
 					One({ item, rest }) => {
-						$list = match length {
-							Ok(_) => list_append_unsafe($list, item)
-							Err(Unknown) => List.append($list, item)
+						$list = if $appended < cap {
+							list_append_unsafe($list, item)
+						} else {
+							List.append($list, item)
 						}
+						$appended = $appended.plus_wrap(1)
 						$rest = rest
 					}
 				}
