@@ -9654,6 +9654,14 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
 }
 
+test "a dependency diagrams the same expects whatever the build demands" {
+    const user = ModuleState.init("Main", "app.Main", "/app/Main.roc", .user);
+    const dependency = ModuleState.init("Counter", "counter.Counter", "/packages/Counter.roc", .dependency);
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.every, (ExpectDiagramDemand{ .every = {} }).ofModule(&user));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .every = {} }).ofModule(&dependency));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .effectful = {} }).ofModule(&dependency));
+}
+
 test "the platform is observed once, before the app is checked, whether checked or cached" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
