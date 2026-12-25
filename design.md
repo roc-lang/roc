@@ -17756,15 +17756,31 @@ have seven states and 42 requirements, and 1,956 paths through them. An edge
 whose counterpart was rejected, or whose types are only equal to another's up
 to renaming, selects its own target. When the two differ only where a variable
 is still unsolved, another relation may solve it and make them the same, so the
-edge is held back (`holdDispatchSelection`) until the boundary of the definition
-or inner lambda it belongs to: a call's own arguments are checked after its
-method is selected, and anything later in the body can solve a type too. There,
-held edges are released one at a time, the longest held first, each once the
-queue has nothing else to process and every unchecked method the definition
-dispatches to has been checked. A released edge that still differs selects its
-own target. The boundary releases every held edge before it defaults a literal
-or generalizes, so holding one changes only the order in which targets are
-selected.
+edge may be held back (`holdDispatchSelection`) instead of selecting a target it
+could share.
+
+Holding an edge must not hide a type from the code checked next, because the
+order in which types become known can decide whether that code is accepted (Call
+Arguments Relate In Order, above). So an edge stays held only while selecting
+its target could teach the checker nothing: while its derivation has a selected
+edge of the same binding whose state is still the held one's with the variables
+renamed one for one, and wherever two paired variables have a requirement of the
+same name, those requirements have the same structure
+(`heldDispatchSelectionInforms`). That edge went through the same method and the
+same requirements beneath it and learned nothing about its own types, and the
+held one would do the same. Every drain ends by releasing the held edges that no
+longer meet this, one at a time, and processes each before looking for another,
+so a drain leaves the types solved exactly as far as it would without holding.
+A call drains between its arguments and before its result relates to anything
+whenever an edge is held.
+
+The edges that still qualify wait until the boundary of the definition or inner
+lambda they belong to, since a call's later arguments and anything later in the
+body can solve a type too. There they are all released one at a time, the
+longest held first, each once the queue has nothing else to process and every
+unchecked method the definition dispatches to has been checked. A released edge
+that still differs selects its own target. The boundary releases every held edge
+before it defaults a literal or generalizes.
 
 An edge that closes this way has the other edge's own evidence, under the same
 substitution, unless that evidence leads back to it. Only the finished
