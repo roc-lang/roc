@@ -258,6 +258,9 @@ const CheckTypeCheckerPatternsStep = struct {
         // printing two visually identical types. This is presentation logic,
         // not a type-checking or identifier comparison.
         .{ .file = "report.zig", .start = 615, .end = 615 },
+        // frozen_graph.zig merges allocations of a stored image whose bytes
+        // are equal. The bytes are a value's binary contents, not text.
+        .{ .file = "frozen_graph.zig", .start = 690, .end = 694 },
     };
 
     fn isInExcludedRange(file_path: []const u8, line_number: usize) bool {
