@@ -5877,9 +5877,7 @@ pub const DeferredConstraintCheck = struct {
         none,
         unchanged_target,
         flex,
-        /// The watch generation (`types.Store.watchedClassGeneration`) of the
-        /// types `waiting_on_plain_decision` was read from.
-        plain_decision: u64,
+        plain_decision: PlainWait,
     } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
@@ -5894,6 +5892,19 @@ pub const DeferredConstraintCheck = struct {
     region: base.Region = base.Region.zero(),
 
     pub const SafeList = MkSafeList(@This());
+
+    /// What a wait for a plain decision was read under.
+    pub const PlainWait = struct {
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types it was read from.
+        generation: u64,
+        /// How many watched tails had been quantified
+        /// (`types.Store.watchedTailsQuantified`).
+        tails_quantified: u64,
+        /// The checker's bound on the ranks of undecided tails
+        /// (`Check.plainDecisionBound`). The wait holds under any higher one.
+        bound: u32,
+    };
 };
 
 const MismatchHandling = union(enum) {
