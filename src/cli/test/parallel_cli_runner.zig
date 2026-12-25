@@ -9470,6 +9470,54 @@ const hot_reload_platform_host_source =
     \\
 ;
 
+/// Host C shared by the hot reload hosts: waits until `roc --watch` has reported
+/// a rebuild it did not publish. The next edit cancels a rebuild that is still
+/// running, so a host that edits again before the report appears would lose it.
+const hot_reload_wait_for_report_c_source =
+    \\static int wait_for_report(const char *stderr_path, const char *text, int expected) {
+    \\    static char contents[1 << 20];
+    \\    int found = 0;
+    \\    for (int i = 0; i < 600; i += 1) {
+    \\        FILE *file = fopen(stderr_path, "rb");
+    \\        if (file == NULL) {
+    \\            perror("fopen stderr");
+    \\            return 1;
+    \\        }
+    \\        size_t length = fread(contents, 1, sizeof(contents) - 1, file);
+    \\        fclose(file);
+    \\        contents[length] = '\0';
+    \\        found = 0;
+    \\        for (const char *at = contents; (at = strstr(at, text)) != NULL; at += strlen(text)) found += 1;
+    \\        if (found >= expected) return 0;
+    \\        usleep(100000);
+    \\    }
+    \\    fprintf(stderr, "timed out waiting for %d of \"%s\", found %d\n", expected, text, found);
+    \\    return 1;
+    \\}
+    \\
+    \\
+;
+
+/// Runs `roc --watch` with its stderr in `stderr_path`, where the host can read
+/// it, and returns it as the result's stderr.
+fn runHotReloadWatch(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    argv: []const []const u8,
+    stderr_path: []const u8,
+    timeout_ms: u64,
+) CliRunnerError!std.process.RunResult {
+    const shell_argv = try std.mem.concat(allocator, []const u8, &.{
+        &.{ "sh", "-c", "exec 2>>\"$0\"; exec \"$@\"", stderr_path },
+        argv,
+    });
+    defer allocator.free(shell_argv);
+    var result = try runRawInEnv(io, allocator, env, shell_argv, project_root_path, null, timeout_ms);
+    result.stderr = try std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(64 * 1024 * 1024));
+    return result;
+}
+
 const hot_reload_host_c_source =
     \\#include <errno.h>
     \\#include <pthread.h>
@@ -9477,6 +9525,7 @@ const hot_reload_host_c_source =
     \\#include <stdint.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
+    \\#include <string.h>
     \\#include <sys/stat.h>
     \\#include <unistd.h>
     \\
@@ -9767,9 +9816,10 @@ const hot_reload_host_c_source =
     \\    return 1;
     \\}
     \\
+++ "\n" ++ hot_reload_wait_for_report_c_source ++
     \\int main(int argc, char **argv) {
-    \\    if (argc < 6) {
-    \\        fprintf(stderr, "expected app, data, Extra, platform, and slow file paths\n");
+    \\    if (argc < 7) {
+    \\        fprintf(stderr, "expected app, data, Extra, platform, slow file, and stderr paths\n");
     \\        return 1;
     \\    }
     \\
@@ -9778,6 +9828,7 @@ const hot_reload_host_c_source =
     \\    const char *extra_path = argv[3];
     \\    const char *platform_path = argv[4];
     \\    const char *slow_path = argv[5];
+    \\    const char *stderr_path = argv[6];
     \\    app_path_for_host_effects = app_path;
     \\
     \\    if (wait_for_value("initial", 1)) return 1;
@@ -9792,7 +9843,7 @@ const hot_reload_host_c_source =
     \\    if (wait_for_value("source-edit", 3)) return 1;
     \\
     \\    if (write_app(app_path, app_invalid)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "type mismatch", 1)) return 1;
     \\    uint64_t after_invalid = roc_main(0);
     \\    printf("failed-rebuild:%llu\n", (unsigned long long)after_invalid);
     \\    fflush(stdout);
@@ -9991,6 +10042,8 @@ fn customHotReloadDevShim(
         return customInfraFailure(allocator, timer, "failed to allocate platform Host module path: {}", .{err});
     const slow_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "slow.txt" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate slow file-import path: {}", .{err});
+    const stderr_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "stderr.txt" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err});
     const host_c_path = std.fs.path.join(allocator, &.{ platform_dir, "host.c" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate host C path: {}", .{err});
     const host_o_path = std.fs.path.join(allocator, &.{ target_dir, "host.o" }) catch |err|
@@ -10072,12 +10125,12 @@ fn customHotReloadDevShim(
 
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc --watch started");
-    const lss_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--no-cache", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path };
-    const boxy_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--specialize=no", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path };
-    const result = runRawInEnv(io, allocator, env, switch (mode) {
+    const lss_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--no-cache", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path, stderr_path };
+    const boxy_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--specialize=no", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path, stderr_path };
+    const result = runHotReloadWatch(io, allocator, env, switch (mode) {
         .lss_no_cache => &lss_argv,
         .boxy_cache => &boxy_argv,
-    }, project_root_path, null, child_timeout_ms) catch |err|
+    }, stderr_path, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "roc --watch spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, .{
@@ -10230,6 +10283,7 @@ const hot_reload_model_host_c_source =
     \\#include <stdint.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
+    \\#include <string.h>
     \\#include <unistd.h>
     \\
     \\extern unsigned char *roc_init_model(uint64_t);
@@ -10356,26 +10410,28 @@ const hot_reload_model_host_c_source =
     \\    return 1;
     \\}
     \\
+++ "\n" ++ hot_reload_wait_for_report_c_source ++
     \\int main(int argc, char **argv) {
-    \\    if (argc < 2) {
-    \\        fprintf(stderr, "expected app path\n");
+    \\    if (argc < 3) {
+    \\        fprintf(stderr, "expected app and stderr paths\n");
     \\        return 1;
     \\    }
     \\
     \\    const char *app_path = argv[1];
+    \\    const char *stderr_path = argv[2];
     \\    if (wait_for_model_value("model-initial", 12)) return 1;
     \\    if (write_app(app_path, app_updated)) return 1;
     \\    if (wait_for_model_value("model-reload", 30)) return 1;
     \\
     \\    if (write_app(app_path, app_incompatible_same_layout)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "changed the platform host interface", 1)) return 1;
     \\    uint64_t after_same_layout = run_model_pipeline(10, 2);
     \\    printf("model-same-layout-rejected:%llu\n", (unsigned long long)after_same_layout);
     \\    fflush(stdout);
     \\    if (after_same_layout != 30) return 1;
     \\
     \\    if (write_app(app_path, app_incompatible_larger)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "changed the platform host interface", 2)) return 1;
     \\    uint64_t after_larger = run_model_pipeline(10, 2);
     \\    printf("model-larger-rejected:%llu\n", (unsigned long long)after_larger);
     \\    fflush(stdout);
@@ -10405,6 +10461,8 @@ fn customHotReloadModelBoundary(
         return customInfraFailure(allocator, timer, "failed to allocate model platform target dir: {}", .{err});
     const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "model_app.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate model app path: {}", .{err});
+    const stderr_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "stderr.txt" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate model stderr path: {}", .{err});
     const platform_path = std.fs.path.join(allocator, &.{ platform_dir, "main.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate model platform path: {}", .{err});
     const host_c_path = std.fs.path.join(allocator, &.{ platform_dir, "host.c" }) catch |err|
@@ -10456,7 +10514,7 @@ fn customHotReloadModelBoundary(
 
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before model roc --watch started");
-    const result = runRawInEnv(io, allocator, env, &.{
+    const result = runHotReloadWatch(io, allocator, env, &.{
         roc_binary_path,
         "--watch",
         "--opt=dev",
@@ -10464,7 +10522,8 @@ fn customHotReloadModelBoundary(
         target_arg,
         app_path,
         app_path,
-    }, project_root_path, null, child_timeout_ms) catch |err|
+        stderr_path,
+    }, stderr_path, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "model roc --watch spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, .{

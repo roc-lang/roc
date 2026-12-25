@@ -48,6 +48,8 @@ fn patternContains(env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx, target: 
         .num_literal,
         .small_dec_literal,
         .dec_literal,
+        .frac_f32_literal,
+        .frac_f64_literal,
         .num_from_numeral_literal,
         .str_literal,
         .runtime_error,
