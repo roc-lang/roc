@@ -5332,7 +5332,7 @@ fn evalInterpreterProgramRoots(
                 };
                 defer interpreter.dropValue(eval_result.value, root.ret_layout);
                 const stored = try storeRootValue(&writer, root, compile_time_root, eval_result.value);
-                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value);
+                if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), eval_result.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                 succeeded = true;
                 break :blk stored;
             }
@@ -5343,7 +5343,7 @@ fn evalInterpreterProgramRoots(
                 .value => |value| {
                     defer interpreter.dropValue(value.value, root.ret_layout);
                     const stored = try storeRootValue(&writer, root, compile_time_root, value.value);
-                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value);
+                    if (options.publish_shared_slots) try program.publishRoot(lowered, root.owner, .{ .checked = root_id }, root.shape(), value.value, storedAtRootLayout(module, root, &lowered.lir_result, stored));
                     succeeded = true;
                     break :blk stored;
                 },
@@ -5615,7 +5615,7 @@ const EmbeddedReport = enum {
 fn reportEmbeddedFailure(
     maybe_problem_store: ?*check.problem.Store,
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root_source: RootSource,
     owners: *const ModuleOwners,
     lir_result: *const lir.Program.Result,
     failed_at: FailedAt,
@@ -5652,7 +5652,7 @@ fn reportEmbeddedFailure(
         // failure, so the report stays with that result, which a later
         // compilation restores without converting the literal again.
         if (!artifactMatches(loweredModuleOfKey(lir_result, failed_at.meaning.?.literal_rejection.module), module.key)) {
-            return try reportForeignLiteralRejection(maybe_problem_store, module, root_region, owners, site, message);
+            return try reportForeignLiteralRejection(maybe_problem_store, module, root_source.body, owners, site, message);
         }
         if (!owners.report_sites) return .reported_elsewhere;
         try reportLiteralRejection(owners, site, message);
@@ -5662,7 +5662,7 @@ fn reportEmbeddedFailure(
     // The literal root's failure is decided again by every compilation that
     // makes the root, not by this module alone.
     store.unreproducible_reports = true;
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, embedded.region, embedded.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, embedded.region, embedded.loc);
     if (embedded.kind) |kind| {
         if (literalRejectionReported(store, kind, site.region)) return .reported;
         const message_idx = try store.putExtraString(embedded.message);
@@ -5676,7 +5676,8 @@ fn reportEmbeddedFailure(
         const message_idx = try store.putExtraString(embedded.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5707,7 +5708,7 @@ fn reportForeignLiteralRejection(
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    const failure_site: ComptimeFailureSite = .{ .region = root_region, .foreign = .{
+    const failure_site: ComptimeFailureSite = .{ .region = root_region, .root = .single(root_region), .foreign = .{
         .module_name = if (bare_name_collides) literal_env.qualifiedModuleName() else literal_env.module_name,
         .qualified = bare_name_collides,
         .line = info.start_line_idx + 1,
@@ -5797,7 +5798,7 @@ fn evalInterpreterLiteralRoot(
             };
         };
         defer interpreter.dropValue(result.value, plan.ret_layout);
-        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value);
+        if (options.publish_shared_slots) try program.publishRoot(lowered, plan.site.owner, producer, plan.shape(), result.value, null);
         break :evaluated null;
     };
     // A failure that read a member of its group not yet evaluated
@@ -5867,7 +5868,7 @@ fn evalDevLiteralRoot(
         .crashed => {},
     };
     const failed = failure orelse {
-        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr });
+        if (options.publish_shared_slots) try native.publishRoot(lowered, plan.site.owner, producer, plan.shape(), .{ .ptr = ret_buf.ptr }, null);
         if (options.publish_shared_slots) try native.publishFailure(lowered, plan.site.owner, producer, null);
         return true;
     };
@@ -5915,11 +5916,12 @@ fn reportLiteralRootFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, failure.region, failure.loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), failure.region, failure.loc);
         const message_idx = try store.putExtraString(failure.message);
         _ = try store.appendProblem(.{ .comptime_crash = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -5937,11 +5939,12 @@ fn reportLiteralRootExpectFailure(
     while (targets.nextTarget()) |owner| {
         const store = owner.problem_store orelse continue;
         const literal_region = literalSourceRegion(owner.module, plan.site.node);
-        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, literal_region, region, loc);
+        const site = comptimeFailureSiteFromLoc(owner.module, &lowered.lir_result.store, .single(literal_region), region, loc);
         const message_idx = try store.putExtraString(message);
         _ = try store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(store, site),
         } });
     }
@@ -6434,8 +6437,8 @@ const InterpreterProgram = struct {
         self.interpreter.setStaticData(slots.addresses);
     }
 
-    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
+    fn publishRoot(self: *InterpreterProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slotEnvironment().publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .resolve = resolveFunction });
         try self.slotEnvironment().publishFailure(lowered, module, producer, null, .{ .resolve = resolveFunction });
         self.refreshCallableMetadata();
     }
@@ -6680,6 +6683,9 @@ const StaticSlotEnvironment = struct {
         producer: lir.LIR.ComptimeProducer,
         plan: LirProgram.RootShape,
         value: @import("value.zig").Value,
+        /// The image the value was stored as, when it is at the root's
+        /// layout (`storedAtRootLayout`).
+        stored: ?check.ConstStore.ConstImageView,
         callables: NativeRootExport.CallableResolver,
         functions: backend.StaticDataImageFunctionResolver,
     ) FinalizeError!void {
@@ -6695,15 +6701,24 @@ const StaticSlotEnvironment = struct {
             // pointer slot, while the root's own procedure returns the union
             // unboxed. Both describe the same value, and the freezer emits the
             // payload as its own node with a relocation into the slot.
+            //
+            // A value stored as an image at the root's layout is the image's
+            // block, which a slot of that layout reads as it is.
             const destination_layout = entry.layout_idx;
             const exports = if (root.role.value.plan == plan.plan)
-                try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
+                if (stored != null and destination_layout == plan.ret_layout)
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, destination_layout, stored.?)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, destination_layout)
             else converted: {
                 // This slot's checked use requires a different representation.
                 // Convert the completed data by its explicit pair of plans;
                 // no Roc instructions rerun its construction at the read.
                 if (entry.representation_of == null) finalizationInvariant("a root's alternate representation has no canonical source");
-                const source = try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
+                const source = if (stored) |image|
+                    try NativeRootExport.slotFromImage(self.allocator, &lowered.lir_result, slot, plan.ret_layout, image)
+                else
+                    try NativeRootExport.freezeRootIntoSlot(self.allocator, &lowered.lir_result, slot, plan, value, callables, plan.ret_layout);
                 defer static_data_exports.deinitStaticData(self.allocator, source);
                 var source_entry = entry;
                 source_entry.layout_idx = plan.ret_layout;
@@ -7148,8 +7163,8 @@ const DevProgram = struct {
         return base_address + (self.codegen.compiledProcSymbol(proc) orelse return null).code_start;
     }
 
-    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value) FinalizeError!void {
-        try self.slots.publishRoot(lowered, module, producer, shape, value, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
+    fn publishRoot(self: *DevProgram, lowered: *lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, shape: LirProgram.RootShape, value: @import("value.zig").Value, stored: ?check.ConstStore.ConstImageView) FinalizeError!void {
+        try self.slots.publishRoot(lowered, module, producer, shape, value, stored, .{ .context = self, .resolve = resolveCallable }, .{ .context = self, .resolve = resolveFrozenFunction });
     }
     fn publishFailure(self: *DevProgram, lowered: *const lir.CheckedPipeline.LoweredProgram, module: lir.LIR.LoweringModuleId, producer: lir.LIR.ComptimeProducer, failure: ?SlotFailure) FinalizeError!void {
         try self.slots.publishFailure(lowered, module, producer, failure, .{ .context = self, .resolve = resolveFrozenFunction });
@@ -7506,7 +7521,7 @@ fn evalDevProgramRoots(
         // A function value has no slot form: a reader of this root runs
         // again once its value is stored (`ModuleEvaluation.startFunctions`).
         const publishes = options.publish_shared_slots and (failure_message != null or (try writer.planFunctionStrategy(job.root.plan)) != .boxy);
-        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr });
+        if (publishes and failure_message == null) try native.publishRoot(lowered, job.root.owner, .{ .checked = job.root_id }, job.root.shape(), .{ .ptr = job.ret_buf.ptr }, storedAtRootLayout(module, job.root, &lowered.lir_result, payload));
         if (options.publish_shared_slots and failure_message != null) {
             const failed_at = native.failedAt(job.host.failure);
             try native.slots.publishFailureOrigin(job.root.owner, .{ .checked = job.root_id }, .{ .loc = failed_at.loc, .region = failed_at.region }, &lowered.lir_result);
@@ -7689,6 +7704,37 @@ fn rootBodySourceRegion(
     };
 }
 
+/// The source a compile-time root evaluates, in its module.
+const RootSource = struct {
+    /// The root's `rootBodySourceRegion`, where a failure without a place in
+    /// this module's source is reported.
+    body: base.Region,
+    /// The expression the root evaluates. For a hoisted pattern root this is
+    /// the expression its pattern matches, which lies outside `body`.
+    evaluated: base.Region,
+
+    fn of(module: *const checked.CheckedModuleArtifact, root: checked.CompileTimeRoot) RootSource {
+        const body = rootBodySourceRegion(module, root);
+        const hoisted_body = root.hoisted_body orelse return .single(body);
+        return switch (hoisted_body) {
+            .expr, .valueless_binding, .pattern_error => .single(body),
+            .pattern_extraction, .pattern_validation => .{
+                .body = body,
+                .evaluated = module.moduleEnvConst().store.getExprRegion(root.rootExpr()),
+            },
+        };
+    }
+
+    /// A root whose whole source is `region`.
+    fn single(region: base.Region) RootSource {
+        return .{ .body = region, .evaluated = region };
+    }
+
+    fn contains(self: RootSource, region: base.Region) bool {
+        return regionWithin(region, self.body) or regionWithin(region, self.evaluated);
+    }
+};
+
 /// The source region of a literal's CIR node: an expression, or a custom
 /// literal pattern.
 fn literalSourceRegion(module: *const checked.CheckedModuleArtifact, node: u32) base.Region {
@@ -7754,7 +7800,8 @@ fn devCrashedRootPayload(
     had_problem: *bool,
 ) FinalizeError!checked.CompileTimeRootPayload {
     const lir_store = &lir_result.store;
-    switch (try reportEmbeddedFailure(problem_store, module, devRootSourceRegion(module, root), owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported => {
             had_problem.* = true;
             return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -7770,16 +7817,11 @@ fn devCrashedRootPayload(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(
-        module,
-        lir_store,
-        devRootSourceRegion(module, root),
-        failed_at.region,
-        failed_at.loc,
-    );
+    const site = comptimeFailureSiteFromLoc(module, lir_store, root_source, failed_at.region, failed_at.loc);
     _ = try store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(store, site),
     } });
     had_problem.* = true;
@@ -7798,7 +7840,7 @@ fn reportDevHostEvents(
 ) FinalizeError!bool {
     var had_problem = false;
     if (!reportsObservations(root)) return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (events) |event| {
         switch (event) {
             .dbg => |msg| try reportDebugMessage(allocator, options, module.key.digest(), root, msg),
@@ -7808,13 +7850,14 @@ fn reportDevHostEvents(
                 const site = comptimeFailureSiteFromLoc(
                     module,
                     lir_store,
-                    root_region,
+                    root_source,
                     failed_at.region,
                     failed_at.loc,
                 );
                 _ = try store.appendProblem(.{ .comptime_expect_failed = .{
                     .message = message_idx,
-                    .region = site.region,
+                    .region = site.definitionRegion(),
+                    .failure_region = site.failureRegion(),
                     .origin = try comptimeFailureOrigin(store, site),
                 } });
                 had_problem = true;
@@ -7894,7 +7937,7 @@ fn reportLiteralRejection(
         const store = owner.problem_store orelse continue;
         const region = literalSourceRegion(owner.module, site.node);
         if (literalRejectionReported(store, site.kind, region)) continue;
-        const failure_site = comptimeFailureSiteFrom(owner.module, region, null, null, null);
+        const failure_site = comptimeFailureSiteFrom(owner.module, .single(region), null, null, null);
         const message_idx = try store.putExtraString(message);
         switch (site.kind) {
             .numeral => _ = try store.appendProblem(.{ .comptime_invalid_numeral = .{
@@ -7978,19 +8021,20 @@ fn reportCompileTimeExpectFailures(
     if (failures.len == 0) return false;
     if (!reportsObservations(root)) return false;
     const problem_store = maybe_problem_store orelse return false;
-    const root_region = rootBodySourceRegion(module, root);
+    const root_source = RootSource.of(module, root);
     for (failures) |failure| {
         const message_idx = try problem_store.putExtraString(failure.message);
         const site = comptimeFailureSiteFromLoc(
             module,
             lir_store,
-            root_region,
+            root_source,
             failure.region,
             failure.loc,
         );
         _ = try problem_store.appendProblem(.{ .comptime_expect_failed = .{
             .message = message_idx,
-            .region = site.region,
+            .region = site.definitionRegion(),
+            .failure_region = site.failureRegion(),
             .origin = try comptimeFailureOrigin(problem_store, site),
         } });
     }
@@ -8218,8 +8262,8 @@ fn reportCompileTimeCrash(
     lir_result: *const lir.Program.Result,
     message: []const u8,
 ) FinalizeError!checked.CompileTimeRootPayload {
-    const root_region = rootBodySourceRegion(module, root);
-    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_region, owners, lir_result, failed_at, message)) {
+    const root_source = RootSource.of(module, root);
+    switch (try reportEmbeddedFailure(maybe_problem_store, module, root_source, owners, lir_result, failed_at, message)) {
         .reported, .reported_elsewhere => return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning)),
         .none => {},
     }
@@ -8228,10 +8272,11 @@ fn reportCompileTimeCrash(
         finalizationInvariant("compile-time root crashed without a checking problem store");
     };
     const message_idx = try problem_store.putExtraString(message);
-    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_region, failed_at.region, failed_at.loc);
+    const site = comptimeFailureSiteFromLoc(module, &lir_result.store, root_source, failed_at.region, failed_at.loc);
     _ = try problem_store.appendProblem(.{ .comptime_crash = .{
         .message = message_idx,
-        .region = site.region,
+        .region = site.definitionRegion(),
+        .failure_region = site.failureRegion(),
         .origin = try comptimeFailureOrigin(problem_store, site),
     } });
     return try failedRootPayload(module, root, message, RootFailure.of(failed_at.meaning));
@@ -8320,6 +8365,9 @@ const ComptimeFailureSite = struct {
     /// A region in the finalized module's source: the failed statement when
     /// it belongs to this module, otherwise the consuming compile-time root.
     region: base.Region,
+    /// The source of the consuming compile-time root: the definition whose
+    /// evaluation failed.
+    root: RootSource,
     /// The failed statement's declaring module when it is not the finalized
     /// module (source inlined across modules, e.g. a `??` field default
     /// materialized per specialization).
@@ -8331,6 +8379,22 @@ const ComptimeFailureSite = struct {
         line: u32,
         column: u32,
     },
+
+    /// The region a crash or failed expect report leads with: the failed
+    /// statement when it lies inside the definition's source, otherwise the
+    /// definition.
+    fn definitionRegion(self: ComptimeFailureSite) base.Region {
+        return if (self.failureRegion() == null) self.region else self.root.evaluated;
+    }
+
+    /// The failed statement's region when it is in this module but outside
+    /// the definition's source (in a helper function the definition called),
+    /// which the report shows after the definition.
+    fn failureRegion(self: ComptimeFailureSite) ?base.Region {
+        if (self.foreign != null) return null;
+        if (self.root.contains(self.region)) return null;
+        return self.region;
+    }
 };
 
 /// Resolve a compile-time failure's report site from the failed LIR
@@ -8357,20 +8421,20 @@ fn fileIsModule(file: base.SourceFileEntry, module: *const checked.CheckedModule
 
 fn comptimeFailureSiteFrom(
     module: *const checked.CheckedModuleArtifact,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
     failed_file: ?base.SourceFileEntry,
 ) ComptimeFailureSite {
-    const loc = failed_loc orelse return .{ .region = root_region, .foreign = null };
-    const file = failed_file orelse return .{ .region = root_region, .foreign = null };
+    const loc = failed_loc orelse return .{ .region = root.body, .root = root, .foreign = null };
+    const file = failed_file orelse return .{ .region = root.body, .root = root, .foreign = null };
     const env = module.moduleEnvConst();
-    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root_region, .foreign = null };
+    if (fileIsModule(file, module)) return .{ .region = failed_region orelse root.body, .root = root, .foreign = null };
     const bare_name_collides = if (env.common.idents.lookup(base.Ident.for_text(file.name))) |display_ident|
         display_ident.eql(env.display_module_name_idx)
     else
         false;
-    return .{ .region = root_region, .foreign = .{
+    return .{ .region = root.body, .root = root, .foreign = .{
         .module_name = if (bare_name_collides) file.qualified_name else file.name,
         .qualified = bare_name_collides,
         .line = loc.line,
@@ -8383,7 +8447,7 @@ fn comptimeFailureSiteFrom(
 fn comptimeFailureSiteFromLoc(
     module: *const checked.CheckedModuleArtifact,
     lir_store: *const lir.LirStore,
-    root_region: base.Region,
+    root: RootSource,
     failed_region: ?base.Region,
     failed_loc: ?base.SourceLoc,
 ) ComptimeFailureSite {
@@ -8395,7 +8459,7 @@ fn comptimeFailureSiteFromLoc(
         } else null)
     else
         null;
-    return comptimeFailureSiteFrom(module, root_region, failed_region, failed_loc, failed_file);
+    return comptimeFailureSiteFrom(module, root, failed_region, failed_loc, failed_file);
 }
 
 fn comptimeFailureOrigin(
@@ -8445,6 +8509,11 @@ fn appendUniqueImport(
 
 fn sameModuleIdentity(a: *const checked.ImportedModuleView, b: *const checked.ImportedModuleView) bool {
     return std.meta.eql(a.module_identity.stable_hash, b.module_identity.stable_hash);
+}
+
+/// Whether `inner` lies entirely inside `outer`.
+fn regionWithin(inner: base.Region, outer: base.Region) bool {
+    return outer.start.offset <= inner.start.offset and inner.end.offset <= outer.end.offset;
 }
 
 fn regionsEqual(a: base.Region, b: base.Region) bool {
@@ -8504,6 +8573,26 @@ fn storeRootValue(
     if (compile_time_root.kind == .hoisted_validation) return .discarded;
     if (compile_time_root.validateOnly()) return .discarded;
     return writer.storeRoot(root, value);
+}
+
+/// The image `payload` stores root `root`'s value as, when the image is the
+/// value at the root's layout in `program`: a value that is data alone, stored
+/// at the shape it was evaluated at (`ConstRootPlan.stored`), by an
+/// evaluation at the 64-bit width images are written at.
+fn storedAtRootLayout(
+    module: *const checked.CheckedModuleArtifact,
+    root: LirProgram.ConstRootPlan,
+    program: *const LirProgram.Result,
+    payload: checked.CompileTimeRootPayload,
+) ?check.ConstStore.ConstImageView {
+    if (root.stored != null or program.layouts.targetUsize() != .u64) return null;
+    const node = switch (payload) {
+        .const_node => |node| node,
+        // A function, an expectation, or a value not stored has no image.
+        .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => return null,
+    };
+    const image = module.const_store.imageOf(node) orelse return null;
+    return module.const_store.image(image);
 }
 
 /// Record a root's final payload and stored type and mark it done.
@@ -9251,7 +9340,7 @@ fn testInterpreterSlot(failure_message: ?[]const u8) (FinalizeError || Interpret
         try owner.publishRoot(&lowered, module_id, .{ .checked = root_id }, .{
             .ret_layout = .str,
             .plan = value_plan,
-        }, value.value);
+        }, value.value, null);
         owner.interpreter.dropValue(value.value, .str);
         const dependent = try owner.interpreter.eval(.{ .proc_id = consumer_proc, .ret_layout = .str });
         defer owner.interpreter.dropValue(dependent.value, .str);

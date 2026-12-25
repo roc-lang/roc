@@ -1086,6 +1086,10 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
+    /// the value gives the container it was read from, through any chain of
+    /// supply reads, one more unit of the slots it reaches.
+    payload_supply: bool = false,
     /// A tag union view whose residual shell names its one slot. It copies
     /// only its container's inline representation, and of that only the
     /// discriminant is readable: no payload is read through it.
@@ -2903,6 +2907,50 @@ const Certifier = struct {
             claimed = true;
         }
         return claimed;
+    }
+
+    /// Credits the incref of a supply read's result to the container the
+    /// supply chain was read from (`LIR.TakeKind.supply`). The incref is a
+    /// real unit of exactly the slots the read reaches, so the container
+    /// holds one more unit of those slots: an undismantled container gains a
+    /// further unit with every other slot claimed, and a dismantling one gets
+    /// those slots back into the unit its claims describe. A whole-move site
+    /// raises the fields its container keeps this way, so the receiver takes
+    /// the container's original unit and the container keeps a unit missing
+    /// exactly the fields it gives up, which is the state an incref of the
+    /// whole container followed by a residual release of those fields
+    /// reaches.
+    fn supplyContainerUnit(self: *Certifier, state: *State, value: ValueId, count: u32) CertifyError!void {
+        const origin = self.values.items[value].origin;
+        if (count != 1) return self.fail("supply incref of local {d} raised {d} units", .{ @backingInt(origin), count });
+        var range: SlotRange = .{ .first = 0, .count = self.layouts.ownershipSlotCount(self.store.getLocal(origin).layout_idx) };
+        var container = value;
+        while (self.values.items[container].payload_supply) {
+            const info = self.values.items[container];
+            if (info.payload_projection.kind != .field) return self.fail("supply read local {d} is not a field read", .{@backingInt(info.origin)});
+            const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[info.payload_source].origin) orelse
+                return self.fail("supply read local {d} reads a container with no ownership shape", .{@backingInt(info.origin)});
+            range.first += fields.slotBase(info.payload_projection.first);
+            container = info.payload_source;
+        }
+        const container_origin = self.values.items[container].origin;
+        const required = try self.requiredClaims(container) orelse
+            return self.fail("supply incref of local {d} reached local {d}, which has no fields to claim", .{ @backingInt(origin), @backingInt(container_origin) });
+        const supplied = try self.claimsInRange(required, range);
+        if (supplied.isEmpty()) return self.fail("supply incref of local {d} reached no refcounted slot", .{@backingInt(origin)});
+        if (state.conditionalConditionOf(container) != null) {
+            return self.fail("supply incref of local {d} reached conditional local {d}", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+        const existing = state.claimsOf(container);
+        if (existing.isEmpty()) {
+            try state.addBalance(container, 1);
+            try state.setClaims(container, try required.withoutAll(self.state_arena.allocator(), supplied));
+            return;
+        }
+        if (state.repeatClaimsOf(container) != null or !existing.containsAll(supplied)) {
+            return self.fail("supply incref of local {d} refilled slots local {d}'s dismantling unit still holds", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+        try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
     }
 
     /// Settles a claim set that spent one whole unit of `container` while it
@@ -6101,8 +6149,12 @@ const Certifier = struct {
     /// value they reach, and every value still holding a unit or claims (so
     /// an uncarried one is still found).
     fn mergeFrameRecord(self: *Certifier, frame: *const State, region: u32, record_state: *const State) Allocator.Error!State {
-        // Frames are stored forked, so a copy shares their tree.
+        // Frames are stored forked, so a copy shares their tree. The copy
+        // takes one record's facts about its values, which other records of
+        // the same walk may not share, so it is no fork of the frame and
+        // what it proves live must not be cached under the frame's id.
         var merged = frame.*;
+        merged.mayEndLives();
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         var bound = record_state.local_value.iterator();
@@ -6571,7 +6623,11 @@ const Certifier = struct {
                     }
                     try self.checkDynamicRcHelper(rc.value, rc.rc);
                     const value = try self.requireLive(&state, rc.value);
-                    try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    if (value != no_value and self.values.items[value].payload_supply) {
+                        try self.supplyContainerUnit(&state, value, rc.count);
+                    } else {
+                        try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    }
                     cursor = rc.next;
                 },
                 .decref => |rc| {
@@ -7033,7 +7089,7 @@ const Certifier = struct {
             }
         }
         if (!self.isRc(target)) return;
-        if (source_value != no_value and take_kind == .none) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
+        if (source_value != no_value and take_kind != .take) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
         const value = if (source_value == no_value)
             try self.bindBorrowedFromImplicitLive(state, target)
         else
@@ -7042,6 +7098,7 @@ const Certifier = struct {
         info.payload_source = source_value;
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
+        info.payload_supply = take_kind == .supply;
     }
 
     /// A default edge proves a variant when the explicit arms name every
@@ -11485,6 +11542,93 @@ test "certify rejects a dismantled record moved whole without a retained surplus
 
     try testing.expectError(error.Certification, f.certify());
     try testing.expect(std.mem.find(u8, f.diag.message(), "partially dismantled") != null);
+}
+
+fn supplyFieldStmt(f: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, field_idx: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .field(source, field_idx),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{
+            .take_kind = .supply,
+        }),
+        .next = next,
+    } }, .test_fixture);
+}
+
+const KeptFieldShape = enum {
+    /// The container raises its kept field, moves its original unit into
+    /// the holder, reads the kept field again, and releases its residual.
+    sound,
+    /// The container also releases the field it gave up.
+    releases_given_up,
+    /// The kept field is supplied twice.
+    supplied_twice,
+    /// The kept field is retained through an ordinary read.
+    unstamped,
+};
+
+/// `holder = { pair }` while `pair.0` is read afterwards: a whole-move site
+/// that keeps field 0 and gives field 1 up (design.md "Field Takes From
+/// Dying Aggregates").
+fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const kept = try f.local(.str);
+    const again = try f.local(.str);
+    const residual = try f.local(.str);
+    const given_up = try f.local(.str);
+    const holder = try f.local(holder_layout);
+
+    var body = try f.ret(holder);
+    if (shape == .releases_given_up) {
+        body = try f.decrefStmt(given_up, .str, body);
+        body = try takeFieldStmt(&f, given_up, pair, 1, body);
+    }
+    body = try f.decrefStmt(residual, .str, body);
+    body = try takeFieldStmt(&f, residual, pair, 0, body);
+    body = try fieldReadStmt(&f, again, pair, 0, body);
+    body = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = holder,
+        .fields = try f.store.addLocalSpan(&.{pair}),
+        .next = body,
+    } }, .test_fixture);
+    body = try f.increfStmt(kept, .str, body);
+    body = if (shape == .unstamped) try fieldReadStmt(&f, kept, pair, 0, body) else try supplyFieldStmt(&f, kept, pair, 0, body);
+    if (shape == .supplied_twice) {
+        const kept_again = try f.local(.str);
+        body = try f.increfStmt(kept_again, .str, body);
+        body = try supplyFieldStmt(&f, kept_again, pair, 0, body);
+    }
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    switch (shape) {
+        .sound => try f.certify(),
+        .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
+        .supplied_twice => {
+            try testing.expectError(error.Certification, f.certify());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
+        },
+    }
+}
+
+test "certify a whole-move site that raises only the field its container keeps" {
+    try keptFieldSite(.sound);
+}
+
+test "certify rejects a whole-move site whose container also releases the field it gave up" {
+    try keptFieldSite(.releases_given_up);
+}
+
+test "certify rejects a field supplied twice to one dismantling unit" {
+    try keptFieldSite(.supplied_twice);
+}
+
+test "certify rejects a kept field raised through an ordinary read" {
+    try keptFieldSite(.unstamped);
 }
 
 test "certify complete projections spend exactly the retained units" {
