@@ -32104,24 +32104,18 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
         // A dispatcher's requirements are a method-keyed set. Keep the
         // first source occurrence as its stable evidence position, and
         // share its callable type with every repeated source constraint.
-        // Two requirements of one method whose callables cannot be one type
-        // leave the dispatcher with no possible type, so it is erroneous
-        // once declared, which makes the annotation that owns it erroneous
-        // (design.md "Every Rejection Is Explicit Recovery").
-        var requirements_conflict = false;
         const static_dispatch_constraints_start = self.types.static_dispatch_constraints.len();
         for (scratch_constraints_start..scratch_constraints_end) |scratch_index| {
             const scratch_constraint = self.scratch_static_dispatch_constraints.items.items[scratch_index];
             const representative = constraint_representatives.getOrPutAssumeCapacity(scratch_constraint.constraint.fn_name);
             if (representative.found_existing) {
                 const representative_constraint = self.scratch_static_dispatch_constraints.items.items[representative.value_ptr.*];
-                const relation = try self.runUnify(representative_constraint.constraint.fn_var, scratch_constraint.constraint.fn_var, env, &.{
+                _ = try self.runUnify(representative_constraint.constraint.fn_var, scratch_constraint.constraint.fn_var, env, &.{
                     .method_requirements = .{
                         .method_name = scratch_constraint.constraint.fn_name,
                         .receiver = anno_var,
                     },
                 });
-                if (!relation.isEstablished()) requirements_conflict = true;
                 continue;
             }
 
@@ -32135,7 +32129,6 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
             .name = rigid.name,
             .constraints = static_dispatch_constraints_range,
         } }, env);
-        if (requirements_conflict) try self.markErroneous(anno_var);
         state.phase = .complete;
         state.completing = state.scratch_start;
     }
