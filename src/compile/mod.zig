@@ -169,6 +169,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13009_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_hash_order_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
+    std.testing.refAllDecls(@import("test/spec_constr_call_pattern_copies_test.zig"));
+    std.testing.refAllDecls(@import("test/size_build_recursive_group_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13793_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13010_test.zig"));
@@ -362,6 +364,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_11908_test.zig"));
     std.testing.refAllDecls(@import("test/packed_tag_lists_test.zig"));
     std.testing.refAllDecls(@import("test/polymorphic_constant_instances_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13837_test.zig"));
     std.testing.refAllDecls(@import("test/optimized_literal_roots_test.zig"));
     std.testing.refAllDecls(@import("test/demand_driven_ctfe_test.zig"));
     std.testing.refAllDecls(@import("test/value_form_roots_test.zig"));
@@ -429,6 +432,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13758_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13800_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13822_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14025_test.zig"));
     std.testing.refAllDecls(@import("test/literal_pattern_equality_rejected_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13839_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13795_test.zig"));
