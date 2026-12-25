@@ -2933,7 +2933,7 @@ pub const ReportBuilder = struct {
         const types_store = &self.module_env.types;
         const failed_fn = types_store.resolveVar(data.fn_var).var_;
         for (self.module_env.for_loop_dispatch_plans.items()) |plan| {
-            if (types_store.resolveVar(@fromBackingInt(@intCast(plan.iter_fn_var))).var_ != failed_fn) continue;
+            if (!types_store.callableHasRoot(@fromBackingInt(@intCast(plan.iter_fn_var)), failed_fn)) continue;
             const nominal = types_store.resolveVar(data.dispatcher_var).desc.content.unwrapNominalType() orelse return false;
             return nominal.ident.ident_idx.eql(self.module_env.idents.builtin_stream);
         }
@@ -7122,11 +7122,25 @@ pub const ReportBuilder = struct {
             return report;
         }
 
-        try D.renderSlice(&.{
-            D.bytes("The"),
-            D.bytes("crash").withAnnotation(.keyword),
-            D.bytes("happened with this message:"),
-        }, self, &report);
+        if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // crashed, so show the crash after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
+        } else {
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened with this message:"),
+            }, self, &report);
+        }
         try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(owned_message);
 
@@ -7135,13 +7149,19 @@ pub const ReportBuilder = struct {
 
     /// Build a report for compile-time expect failure
     fn buildComptimeExpectFailedReport(self: *Self, data: ComptimeExpectFailed) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Expect Failed", "This expect failed during compile-time evaluation.", .runtime_error, .source);
+        // The headline names what the first snippet shows.
+        const headline = if (data.origin != null or data.failure_region != null)
+            "This definition failed an expect during compile-time evaluation."
+        else
+            "This expect failed during compile-time evaluation.";
+        var report = try Report.init(self.gpa, "Compile Time Expect Failed", headline, .runtime_error, .source);
         errdefer report.deinit();
         const owned_message = try report.addOwnedString(
             self.problems.getExtraString(data.message),
         );
 
-        // Add source region highlighting - shows the expect expression with syntax highlighting
+        // The expect itself, or the definition whose evaluation failed it when
+        // the expect is outside that definition's source.
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreaks(2);
         if (data.origin) |origin| {
@@ -7158,6 +7178,18 @@ pub const ReportBuilder = struct {
                 origin_docs[1],
                 D.bytes("with this message:"),
             }, self, &report);
+        } else if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // failed the expect, so show the expect after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("expect").withAnnotation(.keyword),
+                D.bytes("failed here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
         } else {
             try D.renderSlice(&.{
                 D.bytes("The"),

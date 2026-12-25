@@ -310,7 +310,7 @@ NO CHANGE
 								(p-assign (ident "state")))))))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 449)
+					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 448)
 						(receiver
 							(e-dispatch-call (method "rem_by") (constraint-fn-var 447)
 								(receiver
@@ -322,7 +322,7 @@ NO CHANGE
 					(e-record
 						(fields
 							(field (name "state")
-								(e-dispatch-call (method "plus") (constraint-fn-var 452)
+								(e-dispatch-call (method "plus") (constraint-fn-var 449)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "state"))))
@@ -342,7 +342,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 455)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 456)
 							(receiver
 								(e-field-access
 									(receiver
@@ -358,7 +358,7 @@ NO CHANGE
 				(if-else
 					(e-tag (name "Ok")
 						(args
-							(e-dispatch-call (method "u8") (constraint-fn-var 458)
+							(e-dispatch-call (method "u8") (constraint-fn-var 459)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "seed"))))
@@ -385,7 +385,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 455)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 461)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "state"))))
@@ -400,7 +400,7 @@ NO CHANGE
 							(e-record
 								(fields
 									(field (name "state")
-										(e-dispatch-call (method "plus") (constraint-fn-var 452)
+										(e-dispatch-call (method "plus") (constraint-fn-var 450)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "state"))))
@@ -443,7 +443,7 @@ NO CHANGE
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_gt") (constraint-fn-var 455)
+								(e-dispatch-call (method "is_gt") (constraint-fn-var 456)
 									(receiver
 										(e-call (constraint-fn-var 501)
 											(e-lookup-external
@@ -593,7 +593,7 @@ NO CHANGE
 												(builtin)
 												(e-tag (name "Err")
 													(args
-														(e-call (constraint-fn-var 533)
+														(e-call (constraint-fn-var 532)
 															(e-lambda
 																(args
 																	(p-underscore))
@@ -608,7 +608,7 @@ NO CHANGE
 								(patterns
 									(p-assign (ident "#var_update_0"))
 									(p-var-assign (ident "$seed"))))
-							(e-dispatch-call (method "u8") (constraint-fn-var 536)
+							(e-dispatch-call (method "u8") (constraint-fn-var 534)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$seed"))))
@@ -643,7 +643,7 @@ NO CHANGE
 											(patterns
 												(p-assign (ident "#var_update_1"))
 												(p-var-assign (ident "$seed"))))
-										(e-dispatch-call (method "u8") (constraint-fn-var 541)
+										(e-dispatch-call (method "u8") (constraint-fn-var 540)
 											(receiver
 												(e-lookup-local
 													(p-var-assign (ident "$seed"))))
