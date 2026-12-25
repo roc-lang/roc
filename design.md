@@ -9781,7 +9781,15 @@ instantiating a method of the declaration for a dispatch on an application,
 a source dispatch or a generated codec's call of a format method alike
 (`receiverContext`): the method's scheme names the context variables as the
 enclosing functions' own, and its instance reads them as the receiver's
-context arguments. A method of a type an imported module declares in a
+context arguments. A context variable the enclosing function gives
+requirements (`a` under `where [a.to_str : a -> Str]`) is one the method takes
+evidence for, so a method's instance copies it with those requirements, as it
+copies every other variable its scheme quantifies, and the copy unifies with
+the receiver's argument (`relateConstrainedContext`). Each instance then has
+a relation of its own for the requirement: publication names that relation's
+callable, in the declaring module and in an importer alike, and a type without
+the method rejects it along with the enclosing function's use. A method of a
+type an imported module declares in a
 function body is copied with the importing module's copy of the
 declaration's context formals in place of the context variables
 (`importedOwnerContextSubstitutions`), so its instance reads them as the
@@ -11654,7 +11662,8 @@ under its own contract and with its own renamed field names, and stores them
 in the spec; `ParseTagUnionSpec.parse` calls them.
 
 The evidence schema of a binding includes its explicitly captured codec
-requirements as well as constraints attached to variables in its callable.
+requirements, except the validation-only ones, as well as constraints attached
+to variables in its callable.
 Call-edge evidence analysis enumerates that complete schema once per owning
 scheme, in the scheme owner's slot, and reads it for aliases and use sites. A
 captured codec requirement names its exact
@@ -17038,7 +17047,15 @@ definition's boundary makes as a use would (`Check.copyRelationToEnclosingScope`
 its own quantified variables fresh, the enclosing scope's shared. The enclosing
 scheme then validates it at each of its own uses, so a function whose dead
 local parser captures its argument is rejected at a `Str` call exactly as it
-would be if the local were called.
+would be if the local were called. That copy is validation-only
+(`ModuleEnv.BindingSchemeCodecRequirement.validation_only`), and so is every
+copy an instantiation of the enclosing scheme makes of it. The definition's
+body reads its own scheme's requirement, and each use of the definition hands
+that on through its own copy, so no edge of the enclosing body dispatches the
+boundary's copy or hands it on. It is therefore no evidence parameter: the
+evidence schema leaves it out, no call passes a dictionary for it, and no
+caller builds its codec. `test/cli/DeadLocalCodecRequirement.roc` runs a
+capturing local that is called and ones that are not.
 
 A relation whose state is known at the boundary is unaffected: it is validated
 there, before generalization, so its constraints enter the definition's type

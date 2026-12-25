@@ -268,6 +268,7 @@ const Publication = struct {
             try self.value(constraint.origin);
             try self.value(requirement.requires_instantiation);
             try self.value(requirement.is_synthetic);
+            try self.value(requirement.validation_only);
         }
     }
 

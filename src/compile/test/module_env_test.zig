@@ -92,10 +92,10 @@ test "ModuleEnv.Serialized roundtrip" {
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(7)));
     try original.recordBindingScheme(@fromBackingInt(@intCast(42)));
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false);
-    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(7)), @fromBackingInt(@intCast(91)), @fromBackingInt(@intCast(56)), 78, true, true, true);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(13)), 35, false, false, false);
+    try original.recordBindingSchemeCodecRequirement(@fromBackingInt(@intCast(42)), @fromBackingInt(@intCast(90)), @fromBackingInt(@intCast(12)), 34, false, false, false);
     original.top_level_value_defs = .{ .span = .{ .start = 17, .len = 2 } };
     original.value_binding_defs = .{ .span = .{ .start = 23, .len = 4 } };
     _ = try original.provided_low_level_defs.append(gpa, .{

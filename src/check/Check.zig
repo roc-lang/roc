@@ -2776,6 +2776,10 @@ const SchemeDispatchRequirement = struct {
     /// Finalization validates a private instance of this scheme-only relation,
     /// whose derivation serves a procedure that runs as a root with no caller.
     validates_final_instance: bool = false,
+    /// Each use validates this relation at its own types, but nothing in the
+    /// scheme's body reads its evidence (`copyRelationToEnclosingScope`), so
+    /// it is no evidence parameter of the scheme.
+    validation_only: bool = false,
     /// The expression in this scheme whose use created the pending copy.
     /// Creation requirements already have exact constraint provenance; copied
     /// requirements need this separate use-site provenance because their
@@ -2799,6 +2803,9 @@ const InstantiatedSchemeDispatchRequirement = struct {
     scheme_value: ?Var,
     constraint: StaticDispatchConstraint,
     deferred_generated_codec: bool,
+    /// `SchemeDispatchRequirement.validation_only` of the copied requirement,
+    /// which holds of its copy: the scheme takes no evidence for it.
+    validation_only: bool,
     structural_origin: StructuralSchemeRequirementOrigin,
 };
 
@@ -2810,6 +2817,8 @@ const SchemeRequirementCandidate = struct {
     failure_expr: collections.OptionalId(CIR.Expr.Idx),
     structural_origin: StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    /// See `SchemeDispatchRequirement.validation_only`.
+    validation_only: bool,
     /// The neighbouring candidates of the same owner, in arena order.
     prev_of_owner: collections.OptionalU32,
     next_of_owner: collections.OptionalU32,
@@ -3384,6 +3393,7 @@ fn recordSchemeRequirementCandidate(
     provenance: SchemeRequirementCandidate.Provenance,
     structural_origin: ?StructuralSchemeRequirementOrigin,
     deferred_generated_codec: bool,
+    validation_only: bool,
 ) Allocator.Error!void {
     const source: SchemeRequirementCandidate.Source = provenance;
     try self.recordDispatchRelationOwner(constraint.fn_var);
@@ -3416,6 +3426,7 @@ fn recordSchemeRequirementCandidate(
         }),
         .source = source,
         .deferred_generated_codec = deferred_generated_codec,
+        .validation_only = validation_only,
         .prev_of_owner = prev_of_owner,
         .next_of_owner = .none,
     });
@@ -3557,6 +3568,7 @@ fn copySchemeDispatchRequirement(
         .scheme_value = requirement.constraint.openRowValue(),
         .constraint = constraint,
         .deferred_generated_codec = requirement.deferred_generated_codec,
+        .validation_only = requirement.validation_only,
         .structural_origin = self.substitutedStructuralOrigin(requirement.structural_origin, instantiator.var_map),
     };
 }
@@ -3564,12 +3576,14 @@ fn copySchemeDispatchRequirement(
 /// Append the (scheme var -> fresh var) evidence substitutions contributed by
 /// copied explicit requirements to `scratch_evidence_pairs`: the receiver
 /// pair when the copy detached from the scheme receiver, and always the
-/// callable pair keyed by the scheme-side fn var.
+/// callable pair keyed by the scheme-side fn var. A validation-only
+/// requirement takes no evidence and contributes none.
 fn appendSchemeRequirementEvidencePairs(
     self: *Self,
     requirements: []const InstantiatedSchemeDispatchRequirement,
 ) std.mem.Allocator.Error!void {
     for (requirements) |requirement| {
+        if (requirement.validation_only) continue;
         const scheme_receiver = self.types.resolveVar(requirement.scheme_receiver_var).var_;
         const fresh_receiver = self.types.resolveVar(requirement.receiver_var).var_;
         if (scheme_receiver != fresh_receiver) {
@@ -3655,6 +3669,7 @@ fn registerInstantiatedSchemeRequirement(
         .{ .scheme_copy = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr },
         requirement.structural_origin,
         requirement.deferred_generated_codec,
+        requirement.validation_only,
     );
 }
 
@@ -3682,7 +3697,7 @@ fn registerInstantiatedAttachedDispatch(
     // settle through the open-literal worklist (callers register the receiver
     // there), so the candidate index filters them.
     for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
         if (instantiation_expr != null) {
             if (constraint.origin.literalKind() == null) {
                 try self.noteHoistDispatchDependency(receiver_var, constraint.fn_name, constraint.fn_var);
@@ -5224,6 +5239,7 @@ fn initAssumePrepared(
             .constraint = constraint,
             .deferred_generated_codec = true,
             .pristine_codec_is_scheme_only = serialized_requirement.requires_instantiation != 0,
+            .validation_only = serialized_requirement.validation_only != 0,
             .failure_expr = .none,
             .structural_origin = .{
                 .receiver_var = receiver_var,
@@ -6757,6 +6773,7 @@ fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
         try self.markContextualDispatch(instantiation.constraint_fn_var);
     }
     for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        if (requirement.validation_only != 0) continue;
         try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     // A lookup that instantiated a scheme requirement supplies its evidence,
@@ -15180,11 +15197,23 @@ fn instantiateVarHelpFromScheme(
     for (instantiator.shared_subtrees) |subtree| {
         try instantiator.var_map.put(self.types.resolveVar(subtree.source).var_, subtree.copy);
     }
-    for (self.codec_instance_copies) |copy| {
-        try instantiator.var_map.put(self.types.resolveVar(copy.source).var_, copy.copy);
+    copies: for (self.codec_instance_copies) |copy| {
+        const source = self.types.resolveVar(copy.source).var_;
+        for (self.method_receiver_context) |sub| {
+            if (self.types.resolveVar(sub.source).var_ == source and self.instantiatesContextVariable(sub)) continue :copies;
+        }
+        try instantiator.var_map.put(source, copy.copy);
     }
+    // A context variable with requirements is copied with them instead, and
+    // its copy joins the receiver's argument once the instance is registered
+    // (`relateConstrainedContext`).
+    var constrained_context = false;
     for (self.method_receiver_context) |sub| {
-        try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
+        if (self.instantiatesContextVariable(sub)) {
+            constrained_context = true;
+        } else {
+            try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
+        }
     }
     // An instance of a body-local type declaration's template shares the
     // declaration's context variables, which the template lists themselves
@@ -15369,8 +15398,56 @@ fn instantiateVarHelpFromScheme(
     // Assert that we have regions for every type variable
     self.debugAssertArraysInSync();
 
+    if (constrained_context) try self.relateConstrainedContext(instantiator.var_map, env);
+
     // Return the instantiated var
     return instantiated_var;
+}
+
+/// Whether an instance of a method of a body-local type copies the context
+/// variable `sub` names rather than reading the receiver's argument in its
+/// place. A variable the enclosing function's `where` clause or body gives
+/// requirements is one of the method's evidence parameters, so the instance
+/// has a relation of its own for each, as it does for every other variable
+/// the method's scheme quantifies (design.md "Body-Local Type Context").
+/// Inside the enclosing body the variable is its own argument and is shared.
+/// So is a private codec instance's own copy of the variable
+/// (`codec_instance_copies`), which carries its requirements.
+fn instantiatesContextVariable(self: *const Self, sub: Instantiator.SharedSubtree) bool {
+    const source = self.types.resolveVar(sub.source);
+    if (source.desc.rank != .generalized) return false;
+    if (self.types.resolveVar(sub.copy).var_ == source.var_) return false;
+    const constraints = contentConstraintRange(source.desc.content) orelse return false;
+    if (constraints.len() == 0) return false;
+    for (self.codec_instance_copies) |copy| {
+        if (self.types.resolveVar(copy.source).var_ != source.var_) continue;
+        if (self.types.resolveVar(copy.copy).var_ == self.types.resolveVar(sub.copy).var_) return false;
+    }
+    return true;
+}
+
+/// Relate each context variable the instance `var_map` describes copied
+/// (`instantiatesContextVariable`) to the receiver's argument for it.
+fn relateConstrainedContext(self: *Self, var_map: *const collections.EpochMap(Var, Var), env: *Env) Allocator.Error!void {
+    const context = self.method_receiver_context;
+    // Unification can instantiate, which reuses the map.
+    var inline_pairs: [4]Instantiator.SharedSubtree = undefined;
+    const pairs = if (context.len <= inline_pairs.len)
+        inline_pairs[0..context.len]
+    else
+        try self.gpa.alloc(Instantiator.SharedSubtree, context.len);
+    defer if (context.len > inline_pairs.len) self.gpa.free(pairs);
+    var len: usize = 0;
+    for (context) |sub| {
+        if (!self.instantiatesContextVariable(sub)) continue;
+        // A method whose scheme does not reach the variable copied nothing.
+        const copy = var_map.get(self.types.resolveVar(sub.source).var_) orelse continue;
+        pairs[len] = .{ .source = copy, .copy = sub.copy };
+        len += 1;
+    }
+    self.method_receiver_context = &.{};
+    defer self.method_receiver_context = context;
+    for (pairs[0..len]) |pair| _ = try self.unify(pair.source, pair.copy, env);
 }
 
 /// Name the callable of every requirement copy whose callable an
@@ -15649,7 +15726,11 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
 }
 
 fn schemeHasEvidenceParams(self: *Self, root: Var) std.mem.Allocator.Error!bool {
-    if (self.schemeHasExplicitRequirements(root)) return true;
+    if (self.typeSchemeIndexForRoot(root)) |scheme_idx| {
+        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            if (!requirement.validation_only) return true;
+        }
+    }
     const params = &self.scratch_evidence_probe_params;
     params.clearRetainingCapacity();
     try dispatch_evidence.enumerateEvidenceParams(self.gpa, self.types, root, &self.scratch_evidence_probe, params);
@@ -44938,7 +45019,7 @@ fn mkBinopConstraint(
     );
 
     _ = try self.unify(constrained_var, lhs_var, env);
-    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(lhs_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(lhs_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -45038,7 +45119,7 @@ fn mkUnaryOp(
     );
 
     _ = try self.unify(constrained_var, arg_var, env);
-    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(arg_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(arg_var, .creation, constraintIntroExpr(constraint), .value);
 }
 
@@ -45468,7 +45549,7 @@ fn mkReceiverDispatchConstraint(
     );
 
     _ = try self.unify(constrained_var, receiver_var, env);
-    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(receiver_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(receiver_var, .creation, constraintIntroExpr(constraint), .value);
     try self.linkPendingReceiverDispatch(receiver_var, constraint_fn_var);
     return constraint_fn_var;
@@ -45508,7 +45589,7 @@ fn mkTypeMethodCallConstraint(
     );
 
     _ = try self.unify(constrained_var, dispatcher_var, env);
-    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(dispatcher_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(dispatcher_var, .creation, constraintIntroExpr(constraint), .value);
     return constraint_fn_var;
 }
@@ -45846,6 +45927,7 @@ fn copyImportedBindingSchemeCodecRequirements(
             .constraint = constraint,
             .deferred_generated_codec = true,
             .pristine_codec_is_scheme_only = true,
+            .validation_only = source_requirement.validation_only != 0,
             .failure_expr = .none,
             .structural_origin = .{
                 .receiver_var = receiver_var,
@@ -51472,6 +51554,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 retained.deferred_generated_codec = retained.deferred_generated_codec or requirement.deferred_generated_codec;
                 retained.pristine_codec_is_scheme_only = retained.pristine_codec_is_scheme_only or requirement.pristine_codec_is_scheme_only;
                 retained.validates_final_instance = retained.validates_final_instance or requirement.validates_final_instance;
+                retained.validation_only = retained.validation_only and requirement.validation_only;
                 continue;
             }
         } else {
@@ -52499,6 +52582,7 @@ fn publishBindingSchemeCodecRequirement(
                 .constraint_index = constraint_index,
                 .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
                 .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+                .validation_only = @intFromBool(requirement.validation_only),
             });
             continue;
         }
@@ -52509,6 +52593,7 @@ fn publishBindingSchemeCodecRequirement(
             constraint_index,
             requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance,
             self.synthetic_binding_schemes.contains(indexed_var),
+            requirement.validation_only,
         );
     }
 }
@@ -52531,6 +52616,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
             requirement.constraint_index,
             requirement.requires_instantiation != 0,
             requirement.is_synthetic != 0,
+            requirement.validation_only != 0,
         );
     }
 
@@ -52617,6 +52703,7 @@ fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot) All
                 .{ .scheme_copy = requirement.failure_expr.get() },
                 requirement.structural_origin,
                 requirement.deferred_generated_codec,
+                requirement.validation_only,
             );
         }
         self.removeTypeSchemeAt(scheme_idx);
@@ -52658,7 +52745,10 @@ fn activateSchemeDeferredCodecConstraints(
 /// scope receives one copy of the relation, made as a use's would be: its
 /// variables quantified here are fresh, the enclosing scope's stay shared. A
 /// definition nothing uses has no other way to reach the enclosing scheme,
-/// whose uses validate the copy at their own types.
+/// whose uses validate the copy at their own types. No edge of the enclosing
+/// body hands the copy on or dispatches it, so it is validation-only: the
+/// definition's body reads its own scheme's requirement, which each use of
+/// the definition supplies.
 fn copyRelationToEnclosingScope(
     self: *Self,
     requirement: SchemeDispatchRequirement,
@@ -52674,8 +52764,9 @@ fn copyRelationToEnclosingScope(
     self.var_map.clearRetainingCapacity();
     var instantiator = self.baseInstantiator(@fromBackingInt(@backingInt(rank) - 1), .fresh_flex);
     instantiator.polarity_var_behavior = .close;
-    const copy = (try self.copySchemeDispatchRequirement(requirement, &instantiator, false)) orelse
+    var copy = (try self.copySchemeDispatchRequirement(requirement, &instantiator, false)) orelse
         unreachable; // skip_shared_receiver_copies is false, so every requirement is copied
+    copy.validation_only = true;
     const region = self.getRegionAt(requirement.receiver_var);
     const context: InstantiatedVarContext = .{
         .records_scheme_use = false,
@@ -53029,6 +53120,7 @@ fn captureSchemeDispatchRequirements(
                     const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.items[requirement_idx];
                     existing.deferred_generated_codec = existing.deferred_generated_codec or scheme_codec;
                     existing.pristine_codec_is_scheme_only = existing.pristine_codec_is_scheme_only or unresolved_codec;
+                    existing.validation_only = existing.validation_only and candidate.validation_only;
                     continue;
                 }
                 break :blk existing_scheme_idx;
@@ -53038,6 +53130,7 @@ fn captureSchemeDispatchRequirements(
                 .constraint = candidate.constraint,
                 .deferred_generated_codec = scheme_codec,
                 .pristine_codec_is_scheme_only = unresolved_codec,
+                .validation_only = candidate.validation_only,
                 .failure_expr = candidate.failure_expr,
                 .structural_origin = candidate.structural_origin,
             });
@@ -63413,7 +63506,7 @@ fn mkDerivedComponentConstraint(
         region,
     );
     _ = try self.runUnifyWithDispatchOwner(constrained_var, component_var, env, &.{}, owner);
-    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false);
+    try self.recordSchemeRequirementCandidate(component_var, constraint, .creation, null, false, false);
     try self.recordAmbiguityCandidate(component_var, .creation, constraintIntroExpr(constraint), position);
     return constraint_fn_var;
 }
@@ -64163,7 +64256,7 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
         const range = try self.types.appendStaticDispatchConstraints(&.{held});
         const holder = try self.freshFromContent(.{ .flex = Flex{ .name = null, .constraints = range } }, env, self.getRegionAt(row));
         _ = try self.runUnifyWithDispatchOwner(holder, row, env, &.{}, .{ .recorded = entry.owner_group_index });
-        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false);
+        try self.recordSchemeRequirementCandidate(row, held, .creation, null, false, false);
     }
     try self.open_row_holders.append(self.gpa, row);
 }

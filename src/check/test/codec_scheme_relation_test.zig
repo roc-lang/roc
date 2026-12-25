@@ -3,6 +3,9 @@
 //! instance, so the definition's scheme is exactly what its uses instantiated,
 //! and every use owns its own state and error row (design.md "Parked Codec
 //! Relations Validate A Private Instance").
+const std = @import("std");
+const can = @import("can");
+const ModuleEnv = can.ModuleEnv;
 const TestEnv = @import("TestEnv.zig");
 
 const prelude =
@@ -185,4 +188,38 @@ test "a local nothing calls accepts the enclosing variable at the format's state
     );
     defer env.deinit();
     try env.assertNoErrors();
+}
+
+test "an enclosing scheme takes evidence only for the relation a use hands on" {
+    var env = try TestEnv.init("Test", prelude ++
+        \\unused_local = |state| {
+        \\    _local = |_| U64.parser_for(Format.Default)(state)
+        \\    1
+        \\}
+        \\
+        \\used_local = |state| {
+        \\    local = |_| U64.parser_for(Format.Default)(state)
+        \\    local({})
+        \\}
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+
+    const module_env = env.module_env;
+    const defs = module_env.store.sliceDefs(module_env.all_defs);
+    const Expected = struct { name: []const u8, evidence: usize };
+    for ([_]Expected{ .{ .name = "unused_local", .evidence = 0 }, .{ .name = "used_local", .evidence = 1 } }) |expected| {
+        const pattern = for (defs) |def_idx| {
+            const pattern = module_env.store.getDef(def_idx).pattern;
+            const ident = module_env.store.getPattern(pattern).assign.ident;
+            if (std.mem.eql(u8, module_env.getIdent(ident), expected.name)) break pattern;
+        } else return error.TestUnexpectedResult;
+        var evidence: usize = 0;
+        var validation_only: usize = 0;
+        for (module_env.bindingSchemeCodecRequirementsForNode(ModuleEnv.nodeIdxFrom(pattern))) |requirement| {
+            if (requirement.validation_only != 0) validation_only += 1 else evidence += 1;
+        }
+        try std.testing.expectEqual(1, validation_only);
+        try std.testing.expectEqual(expected.evidence, evidence);
+    }
 }
