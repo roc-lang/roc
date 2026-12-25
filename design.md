@@ -3865,12 +3865,12 @@ allocating list literals, erased or dynamic calls, or diagnostic calls, and
 every procedure it calls is always-inline and emits no calls itself. A builtin
 that is pinned inline at every call (`BuiltinFn.inlinePin`) and whose common
 path neither calls nor loops is not a call to a leaf: the uniqueness probes,
-`list_replace_unsafe`, `list_set` of an element without refcounts, and
-`list_swap` of an element narrow enough to move in one step. It counts as the
+`list_replace_unsafe`, `list_set` of an item without refcounts, and
+`list_swap` of an item narrow enough to move in one step. It counts as the
 statements its inlined body adds. Its only call copies a shared list, off the
 common path, and LLVM's cost model charges that call at full price, so left
-to LLVM a helper that writes a few elements would stay out of line in the
-loop that calls it. `list_set` of a refcounted element releases the element it
+to LLVM a helper that writes a few items would stay out of line in the loop
+that calls it. `list_set` of a refcounted item releases the item it
 overwrites, which is a call on every write. To a wrapper a pinned builtin is
 still the one operation wrapped. A leaf is
 loop-free only when neither it nor any always-inline callee contains a loop;
