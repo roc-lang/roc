@@ -8724,7 +8724,7 @@ pub const MonoLlvmCodeGen = struct {
     /// from the larger at the operand's own width, which yields every bit of
     /// the difference even when it exceeds the operand type's signed range.
     fn emitNumericAbsDiff(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
-        const wip = self.wip orelse return error.CompilationFailed;
+        const builder, const wip = try self.builderAndWip();
         const operand_layout = self.localLayout(GuardedList.at(args, 0));
         const lhs = try self.loadLocalScalar(GuardedList.at(args, 0), operand_layout);
         const rhs = try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1)));
@@ -8738,6 +8738,14 @@ pub const MonoLlvmCodeGen = struct {
             const rhs_minus_lhs = wip.bin(.sub, rhs, lhs, "") catch return error.OutOfMemory;
             break :blk wip.select(.normal, lhs_ge_rhs, lhs_minus_rhs, rhs_minus_lhs, "") catch return error.OutOfMemory;
         };
+
+        if (operand_layout == .dec) {
+            // The difference is never negative, so a negative Dec result is a
+            // difference greater than Dec.highest.
+            const zero = builder.zeroInitValue(result.typeOfWip(wip)) catch return error.OutOfMemory;
+            const is_negative = wip.icmp(.slt, result, zero, "") catch return error.OutOfMemory;
+            try self.emitCrashIf(is_negative, CheckedArithmetic.decAbsDiffOverflowMessage());
+        }
 
         try self.storeLocalScalar(target, self.localLayout(target), result);
     }

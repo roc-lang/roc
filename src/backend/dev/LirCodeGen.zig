@@ -11955,6 +11955,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // Free temporaries
             self.freeGenerals(.{ a_parts.low, a_parts.high, b_parts.low, b_parts.high, bma_lo, bma_hi, flag_reg });
 
+            // The difference is never negative, so a Dec result with its sign
+            // bit set is a difference greater than Dec.highest.
+            if (input_layout == .dec) {
+                try self.emitCmpImm(widths.wide64_width, diff_hi, 0);
+                try self.emitCrashOnCond(condCode(.less), CheckedArithmetic.decAbsDiffOverflowMessage());
+            }
+
             // Store result to stack
             const stack_offset = self.codegen.allocStackSlot(16);
             try self.codegen.emitStoreStack(widths.wide64_width, stack_offset, diff_lo);

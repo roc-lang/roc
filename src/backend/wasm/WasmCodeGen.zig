@@ -4203,6 +4203,16 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
                 try self.emitI128Sub(rhs_local, lhs_local);
                 self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                if (operand_layout == .dec) {
+                    // The difference is never negative, so a Dec result with its
+                    // sign bit set is a difference greater than Dec.highest.
+                    const result_local = try self.emitSetNewLocal(.i32);
+                    try self.emitLoadAt(result_local, .i64, 8);
+                    try self.emitI64Const(0);
+                    self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+                    try self.emitCrashIfStackBool(CheckedArithmetic.decAbsDiffOverflowMessage());
+                    try self.emitLocalGet(result_local);
+                }
             },
             .num_bitwise_and => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_and),
             .num_bitwise_or => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_or),
