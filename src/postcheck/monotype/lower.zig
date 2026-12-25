@@ -43261,7 +43261,7 @@ const BodyContext = struct {
                     self.view,
                     stored.node,
                     stored_ty,
-                    entry.const_ref,
+                    .{ .constant = entry.const_ref },
                     entry.checked_type,
                 );
                 try self.draft.recordRestoredRootRead(restored, self.view.key, stored.root);
@@ -43298,7 +43298,7 @@ const BodyContext = struct {
                     self.view,
                     stored.node,
                     stored_node,
-                    entry.const_ref,
+                    .{ .constant = entry.const_ref },
                     entry.checked_type,
                 );
                 try self.draft.recordRestoredRootRead(restored, self.view.key, stored.root);
