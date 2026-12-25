@@ -61125,10 +61125,7 @@ fn closeOnDischargedObligation(
         switch (self.compareDispatchOutlines(&entry.outline, &outline)) {
             .may_be_same => {},
             .may_become_same => if (found == .unsolved) continue,
-            .different => {
-                if (std.debug.runtime_safety) std.debug.assert(try self.matchDispatchStates(self.dispatch_target_instantiations.items[entry.edge], dispatcher_var, constraint.fn_var) == .different); // TEMPORARY
-                continue;
-            },
+            .different => continue,
         }
         const edge = self.dispatch_target_instantiations.items[entry.edge];
         // An edge selected while the binding was still being checked can hold
