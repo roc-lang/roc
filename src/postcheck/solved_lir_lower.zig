@@ -5969,6 +5969,7 @@ const Lowerer = struct {
                     .stored => |stored| .{ check.CheckedModule.constModuleId(stored.const_locator), stored.node orelse Common.invariant("a stored list's static data request named no stored node") },
                     .stored_root => |root| .{ root.module, root.node },
                     .stored_image => |image| .{ image.module, image.node },
+                    .stored_capture => Common.invariant("a pointed capture's static data request had no initializer"),
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
                 const plan = try self.constPlanOfType(ty);
