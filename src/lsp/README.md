@@ -114,9 +114,7 @@ before it is kept: an inferred type can be wider than the one the author would w
 
 `textDocument/references` reports every place a symbol is written in the requested document.
 Occurrences come from the CIR, so a reference resolves to the binding it actually names rather
-than to matching text, and a same-named binding in another scope is not reported. Unlike rename
-it only reports, so it is not limited to plain bindings—a destructured field can have its uses
-listed even though renaming one is refused.
+than to matching text, and a same-named binding in another scope is not reported.
 
 `includeDeclaration` controls whether the binding site and the name on its type annotation are
 included; both count as the declaration. A client that omits the field gets everything.
@@ -140,6 +138,16 @@ is respected. Type errors do not stop it: checking replaces rejected code with r
 and every query here reads through those replacements to the code as written, so occurrences
 inside rejected code are renamed, listed, and highlighted like any other.
 
+`source_symbols.zig` decides what counts as an occurrence, for rename, references and
+highlights alike:
+- A shorthand record field names both a field and a variable, in an expression and in a
+  pattern. The field keeps its name: renaming `age` to `years` turns `{ age }` into
+  `{ age: years }`.
+- The alternatives of a `match` branch bind one variable between them, so `y` in
+  `(0, y) | (y, 0) => y` is one binding written three times.
+- The names a module's header exposes or provides are uses of its definitions.
+- The default value of a record field is an expression like any other.
+
 Associated functions keep their canonical qualified identity, but rename uses their
 written member name. A lazy, LSP-owned source index joins the parser's exact name tokens
 to checked bindings, so renaming `Validate.run` edits only `run` and includes both its
@@ -156,8 +164,8 @@ renaming that associated name.
 It refuses rather than producing a partial rewrite, because editing every occurrence but one
 silently breaks the program. It refuses when:
 - the document could not be built, so there is no CIR to read occurrences from
-- the position names something other than a plain local binding—a type, a tag, a record
-  field, or a destructuring pattern
+- the position names something other than a local binding—a type, a tag, or a record field
+- the platform requires the name, as it does an app's `main!`
 - the new name is not a single Roc identifier
 - the new name would change what the name *means*: case separates types from values, and the
   `!`, `_` and `$` markers carry meaning, so `foo` cannot be renamed to `foo!`

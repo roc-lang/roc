@@ -2977,18 +2977,31 @@ pub const SyntaxChecker = struct {
         declaration_not_isolated,
         /// Generic or implicit dispatch has no unambiguous editable name.
         ambiguous_method,
+        /// The app's platform finds this definition by its name.
+        required_by_platform,
         /// The edited document could not preserve the original binding graph.
         changes_resolution,
     };
 
     /// The edits a rename produces, all within the requested document.
     pub const RenameResult = struct {
+        /// The occurrences to replace.
         regions: []LspRange,
-        /// The name being replaced, owned by this result.
+        /// What replaces each of `regions`, in the same order. Every element
+        /// is `new_name` or `shorthand_field`.
+        new_texts: []const []const u8,
+        new_name: []u8,
+        /// What a shorthand record field becomes: the field keeps its name and
+        /// is given the renamed binding, as in `{ age: years }`.
+        shorthand_field: []u8,
+        /// The name being replaced.
         old_name: []u8,
 
         pub fn deinit(self: RenameResult, allocator: std.mem.Allocator) void {
             allocator.free(self.regions);
+            allocator.free(self.new_texts);
+            allocator.free(self.new_name);
+            allocator.free(self.shorthand_field);
             allocator.free(self.old_name);
         }
     };
@@ -3044,7 +3057,7 @@ pub const SyntaxChecker = struct {
         const symbols = try build.handle.sourceSymbols(module_env, resolveSourceMethod);
         const occurrence = symbols.at(target_offset) orelse return null;
         const binding = symbols.bindings.get(occurrence.pattern) orelse return null;
-        if (!symbols.complete(occurrence.pattern)) return null;
+        if (!symbols.complete(occurrence.pattern) or symbols.required_by_platform.contains(occurrence.pattern)) return null;
         return PrepareRenameResult{
             .range = cir_queries.regionToRange(module_env, occurrence.region) orelse return null,
             .placeholder = try self.allocator.dupe(u8, binding.name),
@@ -3086,6 +3099,7 @@ pub const SyntaxChecker = struct {
             return RenameOutcome{ .rejected = .not_a_local_binding };
         const binding = symbols.bindings.get(occurrence.pattern) orelse
             return RenameOutcome{ .rejected = .declaration_not_isolated };
+        if (symbols.required_by_platform.contains(occurrence.pattern)) return RenameOutcome{ .rejected = .required_by_platform };
         if (!symbols.complete(occurrence.pattern)) return RenameOutcome{ .rejected = .ambiguous_method };
         const old_name = binding.name;
         if (try rename_rules.checkNewName(self.allocator, old_name, new_name)) |rejection| {
@@ -3106,13 +3120,45 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        const regions = try symbols.ranges(occurrence.pattern, true);
-        errdefer self.allocator.free(regions);
+        return RenameOutcome{ .edits = try self.renameEdits(symbols, occurrence.pattern, old_name, new_name) };
+    }
 
-        return RenameOutcome{ .edits = .{
-            .regions = regions,
-            .old_name = try self.allocator.dupe(u8, old_name),
-        } };
+    fn renameEdits(
+        self: *SyntaxChecker,
+        symbols: *const source_symbols.Index,
+        pattern: CIR.Pattern.Idx,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) Allocator.Error!RenameResult {
+        const old_text = try self.allocator.dupe(u8, old_name);
+        errdefer self.allocator.free(old_text);
+        const new_text = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(new_text);
+        const shorthand_field = try source_symbols.shorthandFieldText(self.allocator, old_name, new_name);
+        errdefer self.allocator.free(shorthand_field);
+
+        var regions: std.ArrayList(LspRange) = .empty;
+        errdefer regions.deinit(self.allocator);
+        var new_texts: std.ArrayList([]const u8) = .empty;
+        errdefer new_texts.deinit(self.allocator);
+        const line_offsets = try pos.LineOffsets.init(self.allocator, symbols.env.common.source);
+        defer line_offsets.deinit();
+        for (symbols.occurrences.items) |item| {
+            if (item.pattern != pattern) continue;
+            const range = cir_queries.regionToRangeIn(&line_offsets, item.region) orelse continue;
+            try regions.append(self.allocator, range);
+            try new_texts.append(self.allocator, if (item.shorthand) shorthand_field else new_text);
+        }
+
+        const owned_regions = try regions.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_regions);
+        return .{
+            .regions = owned_regions,
+            .new_texts = try new_texts.toOwnedSlice(self.allocator),
+            .new_name = new_text,
+            .shorthand_field = shorthand_field,
+            .old_name = old_text,
+        };
     }
 
     /// Checking the edit uses the compiler's real associated-name resolution,

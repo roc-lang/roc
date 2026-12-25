@@ -2315,8 +2315,8 @@ const written_name_forms = [_]struct { name: []const u8, before: []const u8, aft
         \\    old : U8
         \\    old = 10
         \\
-        \\    prices : {} -> { old : U8 }
-        \\    prices = |{}| { old }
+        \\    prices : {} -> { old : U8, tax : U8 }
+        \\    prices = |{}| { old, tax: 1 }
         \\}
         \\
         ,
@@ -2325,8 +2325,8 @@ const written_name_forms = [_]struct { name: []const u8, before: []const u8, aft
         \\    new_one : U8
         \\    new_one = 10
         \\
-        \\    prices : {} -> { old : U8 }
-        \\    prices = |{}| { old: new_one }
+        \\    prices : {} -> { old : U8, tax : U8 }
+        \\    prices = |{}| { old: new_one, tax: 1 }
         \\}
         \\
         ,
