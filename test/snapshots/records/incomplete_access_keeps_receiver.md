@@ -222,7 +222,7 @@ NO CHANGE
 		(e-runtime-error (tag "expr_syntax_error")
 			(e-field-access
 				(receiver
-					(e-call (constraint-fn-var 254)
+					(e-call (constraint-fn-var 252)
 						(e-lookup-local
 							(p-assign (ident "make")))
 						(e-num (value "1"))))

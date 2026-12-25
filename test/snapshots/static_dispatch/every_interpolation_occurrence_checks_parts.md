@@ -178,7 +178,7 @@ main = build(1.U64, "not a number")
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "good"))))
-						(e-interpolation (constraint-fn-var 278) (dispatcher-var 40)
+						(e-interpolation (constraint-fn-var 276) (dispatcher-var 40)
 							(first
 								(e-literal (string "")))
 							(parts
@@ -190,7 +190,7 @@ main = build(1.U64, "not a number")
 							(p-assign (ident "#interp_1"))
 							(e-lookup-local
 								(p-assign (ident "bad"))))
-						(e-interpolation (constraint-fn-var 299) (dispatcher-var 48)
+						(e-interpolation (constraint-fn-var 297) (dispatcher-var 48)
 							(first
 								(e-literal (string "")))
 							(parts
@@ -199,7 +199,7 @@ main = build(1.U64, "not a number")
 								(e-literal (string "")))))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 320)
+		(e-call (constraint-fn-var 318)
 			(e-lookup-local
 				(p-assign (ident "build")))
 			(e-typed-int (value "1") (type "U64"))

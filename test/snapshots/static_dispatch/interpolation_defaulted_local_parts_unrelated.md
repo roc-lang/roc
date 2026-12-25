@@ -172,7 +172,7 @@ NO CHANGE
 										(p-assign (ident "n"))))))
 						(s-let
 							(p-assign (ident "#interp_1"))
-							(e-dispatch-call (method "to_str") (constraint-fn-var 263)
+							(e-dispatch-call (method "to_str") (constraint-fn-var 261)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "n"))))
@@ -198,10 +198,10 @@ NO CHANGE
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 302)
+					(e-call (constraint-fn-var 300)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
-						(e-call (constraint-fn-var 301)
+						(e-call (constraint-fn-var 299)
 							(e-lookup-local
 								(p-assign (ident "f")))
 							(e-num (value "1")))))

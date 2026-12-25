@@ -376,7 +376,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "_handle"))
 				(p-applied-tag))
-			(e-dispatch-call (method "len") (constraint-fn-var 345)
+			(e-dispatch-call (method "len") (constraint-fn-var 343)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "rows"))))

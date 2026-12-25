@@ -57,7 +57,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "x"))
-		(e-call (constraint-fn-var 217)
+		(e-call (constraint-fn-var 215)
 			(e-runtime-error (tag "erroneous_value_expr")))))
 ~~~
 # TYPES

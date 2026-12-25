@@ -114,9 +114,9 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "k")))
-			(e-dispatch-call (method "insert") (constraint-fn-var 233)
+			(e-dispatch-call (method "insert") (constraint-fn-var 231)
 				(receiver
-					(e-call (constraint-fn-var 231)
+					(e-call (constraint-fn-var 229)
 						(e-lookup-external
 							(builtin))))
 				(args
