@@ -27,6 +27,8 @@ A line that starts with `:` is a command to the REPL itself instead of Roc code.
 | `:t name`   | Shows the type of a name that's in scope.     |
 | `:q`        | Leaves the REPL. `:quit` and `:exit` do too.  |
 
+> Note that `:t` isn't available when the session's [root module](#root-modules) is an application, a package or a platform.
+
 ## Root Modules
 
 `roc repl` takes an optional path to a `.roc` file, which becomes the session's _root module_:
