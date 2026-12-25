@@ -146,8 +146,7 @@ pub fn bindOwners(env: *ModuleEnv, current: *const Scope) Allocator.Error!void {
     }
     var owners = try current.copyOwners(env.gpa);
     errdefer owners.deinit(env.gpa);
-    env.module_identities.deinit(env.gpa);
-    env.module_identities = identities;
+    env.rebindModuleIdentities(identities);
     env.checking_dependency.owners.deinit(env.gpa);
     env.checking_dependency.owners = owners;
 }

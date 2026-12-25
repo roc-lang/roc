@@ -6292,6 +6292,14 @@ pub fn setContentIdentity(self: *Self, hash: base.ModuleIdentity.Hash) std.mem.A
     self.self_module_identity = .some(identity);
 }
 
+/// Replace the identity table with one whose entries name the same modules at
+/// the same indices, by their current hashes.
+pub fn rebindModuleIdentities(self: *Self, identities: base.SerialStringInterner) void {
+    self.module_identities.deinit(self.gpa);
+    self.module_identities = identities;
+    if (self.self_module_identity.get()) |own| self.content_identity = self.moduleIdentityHash(own).*;
+}
+
 /// Compute and record this module's deep content identity from its resolved
 /// direct imports: H(module name, source digest, import identity hashes).
 /// Idempotent. Every imported env must already be finalized—imports are

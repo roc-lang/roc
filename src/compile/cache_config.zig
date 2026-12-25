@@ -464,7 +464,7 @@ pub const Constants = struct {
     /// gives a plain tag row it becomes, and a rank is 13 bits.
     /// 222: each module records which of its top-level expects record their
     /// intermediate values.
-    /// 223: each module carries the types its importers read.
+    /// 223: each module carries the types and names its importers read.
     pub const CACHE_VERSION = 223;
 };
 

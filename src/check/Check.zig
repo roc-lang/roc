@@ -18085,7 +18085,8 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
 /// Publish the interface before any body that cannot decide it is checked.
 ///
 /// An annotated definition whose type has no variables is its declared scheme.
-/// Every other definition is checked here (`closeInterfaceGroups`): a body can add relations to its scheme's variables that each use must satisfy
+/// Every other definition is checked here (`closeInterfaceGroups`): a body can
+/// add relations to its scheme's variables that each use must satisfy
 /// (`BindingSchemeCodecRequirement`), and decides which `where` methods a use
 /// needs (`markWhereClauseBodyRequired`).
 fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
