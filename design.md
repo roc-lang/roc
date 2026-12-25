@@ -29366,6 +29366,13 @@ for good on the first round that misses it rather than oscillating.
 Accumulated slack inside a query is clamped far outside any genuine bound;
 past that magnitude the ordering constraints contradict one another, which
 the clamp preserves without letting the arithmetic overflow.
+The fixpoint that bounds a query's sums stops as soon as its bounds prove
+the facts contradict one another: a root's floor above its ceiling, or a
+negative cycle of facts, found by following each bound back to the bound
+that last set it through a fact. No execution reaches such a path, so the
+bounds reached there are as sound as any; relaxing on would only creep them
+toward the clamp until the pass cap, at a cost that multiplies with every
+query on the dead arm.
 
 A loop parameter that a back edge carries back as the very value its body
 was seeded with is unchanged around the loop, so the meet keeps the entry
@@ -30279,7 +30286,11 @@ generates constraints per statement:
   operation's `may_runtime_uniqueness_check_args` and its `consume_args` (a
   count query only reads a count, so a borrow held across it adds no holder),
   or an owned argument at a position of
-  a direct callee whose signature's `checked_params` names it. A procedure's
+  a direct callee whose signature's `checked_params` names it. An operation
+  solved through its borrowed-result variant (`list_sublist`, which
+  `List.drop_last` and its relatives become) checks its list only as the
+  consuming form, so its list is a checked consume exactly when its result is
+  demanded; the masks are solved again after every round of demands. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the
