@@ -17,7 +17,21 @@ test "a derived marker's component needs what the component's own method require
     );
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Missing Method");
+    // The component's method calls `to_str` twice, and each call is a mistake
+    // of its own.
+    try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
+}
+
+test "a derived marker's component reports what comparing the component directly reports" {
+    var test_env = try TestEnv.init("Test",
+        \\Foo(a) := [L(a)].{
+        \\    is_eq = |Foo.L(x), Foo.L(y)| x.to_str() == y.to_str()
+        \\}
+        \\main = Foo.L({ x: 1.U8 }) == Foo.L({ x: 1.U8 })
+    );
+    defer test_env.deinit();
+
+    try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
 }
 
 test "a derived marker's component compares through the payload's method" {
