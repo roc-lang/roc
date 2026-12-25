@@ -1834,7 +1834,11 @@ const OutcomeBitAccum = struct {
 /// Whether RC statements may lie between a call and the switch that refines
 /// its outcome. Insertion and field dismantling read the program before ARC
 /// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines.
+/// anywhere on the way and changes nothing about which switch refines. The
+/// release of a partly taken container is such bookkeeping: it reads the
+/// remaining fields to release each, and for a tag union it first dispatches
+/// on the union's own discriminant, with arms that rejoin at the dispatch's
+/// continuation.
 pub const RefinementRcStatements = enum { absent, skipped };
 
 /// The switch that refines a direct call's outcome, when the result-control
@@ -1875,11 +1879,19 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) return null;
-                    discriminant = assign.target;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) {
+                        discriminant = assign.target;
+                    } else if (rc_statements == .absent or std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) {
+                        return null;
+                    }
                     cursor = assign.next;
                 },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field => {
+                    if (rc_statements == .absent or discriminant != null) return null;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.target) != null) return null;
+                    cursor = assign.next;
+                },
+                .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant
@@ -1923,7 +1935,11 @@ pub fn findOutcomeRefinement(
                 cursor = join.remainder;
             },
             .switch_stmt => |switch_stmt| {
-                const refined = discriminant orelse return null;
+                const refined = discriminant orelse {
+                    if (rc_statements == .absent) return null;
+                    cursor = switch_stmt.continuation orelse return null;
+                    continue;
+                };
                 return if (switch_stmt.cond == refined) cursor else null;
             },
             inline .incref, .decref, .decref_if_initialized, .free => |rc| switch (rc_statements) {

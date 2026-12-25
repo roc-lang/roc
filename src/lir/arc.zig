@@ -22921,10 +22921,11 @@ test "RC field take restores the exact aggregate field on checked failure withou
 
 test "RC field take from a record that dies at a checked call restores nothing into the record" {
     // The call takes one field of a record and borrows the other, and nothing
-    // reads the record afterwards, so the record ends at the call. The taken
-    // field is an ordinary dying argument: only another argument that a
-    // failure hands back may select the outcome variant.
-    for ([_]bool{ false, true }) |other_restored| {
+    // reads the record afterwards, so the record ends at the call, whether it
+    // stands alone or is a tag union's payload. The taken field is an ordinary
+    // dying argument: only another argument that a failure hands back may
+    // select the outcome variant.
+    for ([_]bool{ false, true, false, true }, [_]bool{ false, false, true, true }) |other_restored, in_union| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
 
@@ -22969,6 +22970,12 @@ test "RC field take from a record that dies at a checked call restores nothing i
         const pair = try f.local(f.pair_list);
         const first_projection = try f.local(f.list_i64);
         const second_projection = try f.local(f.list_i64);
+        const tagged = try f.local(try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.pair_list,
+        }));
+        const payload = try f.local(f.pair_list);
+        const container = if (in_union) payload else pair;
         const caller_choose = try f.local(.i64);
         const call_result = try f.local(outcome_layout);
         const discriminant = try f.local(.u8);
@@ -22986,9 +22993,17 @@ test "RC field take from a record that dies at a checked call restores nothing i
             .next = read_discriminant,
         } }, .test_fixture);
         const choose = try f.assignI64(caller_choose, 1, call);
-        const second_read = try f.assignRefField(second_projection, pair, 1, choose);
-        const first_read = try f.assignRefField(first_projection, pair, 0, second_read);
-        const make_pair = try f.assignStruct(pair, &.{ first, second }, first_read);
+        const second_read = try f.assignRefField(second_projection, container, 1, choose);
+        const first_read = try f.assignRefField(first_projection, container, 0, second_read);
+        const open_payload = if (in_union) blk: {
+            const read_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+                .target = payload,
+                .op = .tagPayloadStruct(tagged, 1, 1),
+                .next = first_read,
+            } }, .test_fixture);
+            break :blk try f.assignTag(tagged, 1, pair, read_payload);
+        } else first_read;
+        const make_pair = try f.assignStruct(pair, &.{ first, second }, open_payload);
         const make_other = try f.assignList(other, &.{}, make_pair);
         const make_second = try f.assignList(second, &.{}, make_other);
         const caller_body = try f.assignList(first, &.{}, make_second);
