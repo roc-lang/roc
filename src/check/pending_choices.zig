@@ -116,6 +116,10 @@ const Choice = struct {
         /// The receiver of such a requirement, or any other class that a
         /// choice outside its signature decides.
         copied_receiver: u32,
+        /// A requirement that waits in a scope's queue to be related there, and
+        /// its receiver.
+        waiting: WaitingIdx,
+        waiting_receiver: WaitingIdx,
         /// A generated-codec relation parked for the module's final pass.
         parked,
         /// No choice of a method: the type of a parameter of the lambda with
@@ -133,6 +137,10 @@ pub const Pinned = enum {
     /// An argument of a lambda of the definition.
     lambda_param,
 };
+
+/// A requirement that waits in the queue of the scope `env`.
+const Waiting = struct { env: u32, receiver: Var, open: bool = true };
+pub const WaitingIdx = enum(u32) { _ };
 
 const NodeIdx = enum(u32) { _ };
 const ChoiceIdx = enum(u32) { _ };
@@ -203,6 +211,10 @@ copied_taken: usize = 0,
 parked_taken: usize = 0,
 literals_taken: Taken = .{},
 lambdas_taken: Taken = .{},
+waiting: std.ArrayListUnmanaged(Waiting) = .empty,
+/// The scope whose queue the question is about, and the last one named.
+env: u32 = 0,
+last_env: u32 = 0,
 /// The choices whose signatures may be deferred copies nothing has linked yet.
 unlinked: std.ArrayListUnmanaged(ChoiceIdx) = .empty,
 /// Classes a choice still has to be recorded on, with their parts.
@@ -237,6 +249,7 @@ pub fn deinit(self: *PendingChoices, gpa: Allocator) void {
     self.choices.deinit(gpa);
     self.reaches.deinit(gpa);
     self.members.deinit(gpa);
+    self.waiting.deinit(gpa);
     self.unlinked.deinit(gpa);
     self.steps.deinit(gpa);
     self.joins.deinit(gpa);
@@ -665,7 +678,7 @@ fn reissueReaching(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocato
             self.choiceAt(new).literal = old.literal;
             switch (old.source) {
                 .constraint => |constraint| self.nodeAt(self.liveNode(constraint.receiver)).own.items[constraint.position] = new,
-                .copied, .copied_receiver, .parked, .lambda_param => {},
+                .copied, .copied_receiver, .waiting, .waiting_receiver, .parked, .lambda_param => {},
             }
         }
     }
@@ -696,7 +709,7 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
         reach.directly = true;
         switch (self.choiceAt(choice).source) {
             .lambda_param => |lambda| self.nodeAt(idx).params_end = @max(self.nodeAt(idx).params_end, lambda + 1),
-            .constraint, .copied, .copied_receiver, .parked => {},
+            .constraint, .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
         }
     } else {
         const index: u32 = @intCast(self.reaches.items.len);
@@ -712,7 +725,7 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
                 node.params.count += 1;
                 node.params_end = @max(node.params_end, lambda + 1);
             },
-            .constraint, .copied, .copied_receiver, .parked => {
+            .constraint, .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {
                 if (node.reached_by.last.get()) |last| {
                     self.reaches.items[last].next = .some(index);
                 } else node.reached_by.first = .some(index);
@@ -732,17 +745,55 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
     }
 }
 
+inline fn waitingAt(self: *PendingChoices, idx: WaitingIdx) *Waiting {
+    return &self.waiting.items[@backingInt(idx)];
+}
+
+/// Take in the requirements at the start of the queue of `env` that stay in
+/// place while they wait, and make it the scope the question is about.
+fn takeWaiting(self: *PendingChoices, gpa: Allocator, store: *Store, env: anytype) Allocator.Error!void {
+    if (env.asked_id == 0) {
+        self.last_env += 1;
+        env.asked_id = self.last_env;
+    }
+    if (self.env != env.asked_id) {
+        self.env = env.asked_id;
+        self.forgetAnswers();
+    }
+    if (env.asked.items.len > env.asked_len) {
+        for (env.asked.items[env.asked_len..]) |waiting| {
+            self.work();
+            self.waitingAt(waiting).open = false;
+        }
+        env.asked.shrinkRetainingCapacity(env.asked_len);
+        self.forgetAnswers();
+    }
+    for (env.deferred_static_dispatch_constraints.items()[env.asked_len..@max(env.asked_len, env.parked_len)]) |entry| {
+        self.work();
+        const waiting: WaitingIdx = @fromBackingInt(@intCast(self.waiting.items.len));
+        try self.waiting.append(gpa, .{ .env = env.asked_id, .receiver = entry.var_ });
+        try env.asked.append(gpa, waiting);
+        env.asked_len += 1;
+        _ = try self.addChoice(gpa, entry.var_, .{ .waiting_receiver = waiting });
+        for (store.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+            _ = try self.addChoice(gpa, constraint.fn_var, .{ .waiting = waiting });
+        }
+    }
+    try self.recordReaches(gpa, store);
+}
+
 /// Prepare to ask which variables the open choices of `scope` decide, in the
-/// scope of `deferred`, the requirements waiting to be related there. With
+/// scope of `env`, whose queued requirements wait to be related there. With
 /// `links`, a choice whose signature is a deferred copy is linked first.
 /// `values` are types whose own constrained variables count as receivers with
 /// open choices, for the scope `any`.
-pub fn ask(self: *PendingChoices, checker: anytype, scope: Scope, deferred: anytype, values: []const Var, links: bool) Allocator.Error!void {
+pub fn ask(self: *PendingChoices, checker: anytype, scope: Scope, env: anytype, values: []const Var, links: bool) Allocator.Error!void {
     std.debug.assert(checker.probe_depth == 0);
     const gpa = checker.gpa;
     const store: *Store = checker.types;
     try self.update(checker);
     if (links) while (try self.linkSignatures(checker)) try self.update(checker);
+    try self.takeWaiting(gpa, store, env);
 
     self.scope = scope;
     self.question += 1;
@@ -751,7 +802,7 @@ pub fn ask(self: *PendingChoices, checker: anytype, scope: Scope, deferred: anyt
     if (scope == .any or self.question_has_types) self.beginRound(scope);
     self.question_has_types = false;
     self.parts.clearRetainingCapacity();
-    for (deferred) |waiting| {
+    for (env.deferred_static_dispatch_constraints.items()[env.asked_len..]) |waiting| {
         self.work();
         switch (scope) {
             .any => try self.parts.append(gpa, waiting.var_),
@@ -818,7 +869,7 @@ fn linkSignatures(self: *PendingChoices, checker: anytype) Allocator.Error!bool 
             .constraint => |constraint| Scope.includes(.any, self.rankOf(checker.types, self.liveNode(constraint.receiver))),
             .copied, .copied_receiver => |index| !checker.instantiation_dispatchers.items[index].deferred_enqueued,
             .parked => true,
-            .lambda_param => unreachable, // `linkSignatures` is given only choices of methods
+            .waiting, .waiting_receiver, .lambda_param => unreachable, // `unlinked` holds only choices of methods no queue has
         };
         if (open and try checker.linkCallableUse(choice.fn_var)) linked_any = true;
     }
@@ -874,6 +925,9 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
             .copied, .copied_receiver => |copied| if (checker.instantiation_dispatchers.items[copied].deferred_enqueued) {
                 choice.retired = true;
             },
+            .waiting, .waiting_receiver => |waiting| if (!self.waitingAt(waiting).open) {
+                choice.retired = true;
+            },
         }
         if (choice.retired) {
             self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
@@ -897,6 +951,14 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
                     if (constraintsOf(receiver.content) != null and self.scope.includes(receiver.rank)) break :search true;
                 },
             },
+            .waiting => |waiting| if (self.waitingAt(waiting).env == self.env) switch (self.scope) {
+                .any => break :search true,
+                .enclosing => {
+                    const receiver = store.resolveVar(self.waitingAt(waiting).receiver).desc;
+                    if (constraintsOf(receiver.content) != null and self.scope.includes(receiver.rank)) break :search true;
+                },
+            },
+            .waiting_receiver => |waiting| if (self.scope == .any and self.waitingAt(waiting).env == self.env) break :search true,
             .copied_receiver, .parked => if (self.scope == .any) break :search true,
             .lambda_param => unreachable, // lambda parameters are in `Node.params`
         }
@@ -1005,7 +1067,7 @@ pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allo
             .constraint => |constraint| if (reach.directly) {
                 entering = self.liveNode(constraint.receiver);
             },
-            .copied, .copied_receiver, .parked => {},
+            .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
             .lambda_param => unreachable, // lambda parameters are in `Node.params`
         }
     };

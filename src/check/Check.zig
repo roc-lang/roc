@@ -1467,6 +1467,10 @@ use_owner_changes: u64 = 0,
 /// One past the highest callable variable that a parked deferred entry has
 /// and no use owns. A callable below it that gains an owner may be parked.
 parked_unowned_end: u32 = 0,
+/// Every callable an entry was parked with, and how many of them have settled
+/// since they were.
+parked_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
+parked_settled_changes: u64 = 0,
 /// Scheme roots none of whose monomorphic structural nodes reaches a
 /// generalized variable; instantiating them needs no reachability walk.
 reach_free_schemes: collections.DenseMap(Var, void),
@@ -2376,6 +2380,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_instance_by_fn_var = .keyed,
     .use_owner_changes = .keyed,
     .parked_unowned_end = .keyed,
+    .parked_fn_vars = .keyed,
+    .parked_settled_changes = .keyed,
     .own_dispatch_exprs = .keyed,
     .callee_use_calls = .keyed,
     .loop_dispatch_iterables = .keyed,
@@ -9329,12 +9335,18 @@ const Env = struct {
     parked_len: usize = 0,
     parked_generation: u64 = 0,
     parked_use_changes: u64 = 0,
-    parked_settled_count: usize = 0,
+    parked_settled_changes: u64 = 0,
     /// How many leading parked entries have a flexible receiver, and what the
     /// rest were parked under (`DeferredConstraintCheck.PlainWait`).
     parked_flex_len: usize = 0,
     parked_plain_bound: u32 = 0,
     parked_tails_quantified: u64 = 0,
+    /// What `pending_choices` calls this env, or 0, and what it calls each
+    /// leading parked entry it has taken in, of which the first `asked_len`
+    /// are still in place.
+    asked_id: u32 = 0,
+    asked: std.ArrayListUnmanaged(PendingChoices.WaitingIdx) = .empty,
+    asked_len: usize = 0,
     /// Clean-prefix positions by the triggers that may change their entries:
     /// `clean_index` holds the first link of each trigger's chain through
     /// `clean_links`, so forgetting the prefix clears two flat tables rather
@@ -9389,6 +9401,7 @@ const Env = struct {
         self.deferred_static_dispatch_constraints.deinit(gpa);
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
+        self.asked.deinit(gpa);
     }
 
     /// Forget the clean prefix.
@@ -9407,6 +9420,7 @@ const Env = struct {
     fn truncateParked(self: *Env, len: usize) void {
         self.parked_len = @min(self.parked_len, len);
         self.parked_flex_len = @min(self.parked_flex_len, len);
+        self.asked_len = @min(self.asked_len, len);
     }
 
     /// Resets internal state of env and set rank to generalized
@@ -43820,8 +43834,7 @@ fn askPendingChoices(self: *Self, scope: PendingChoices.Scope, values: []const V
     // Until a use's deferred callable is linked, the signature of its choice
     // is a placeholder that mentions nothing (design.md "Deferred requirement
     // callables"). A site's own check links every open choice's.
-    const deferred = env.deferred_static_dispatch_constraints.items();
-    try self.pending_choices.ask(self, scope, deferred, values, scope == .any);
+    try self.pending_choices.ask(self, scope, env, values, scope == .any);
     if (builtin.mode == .debug) try self.debugWalkPendingChoices(scope, values, env);
 }
 
@@ -61782,12 +61795,20 @@ fn recordSettledDeferredDispatchRelation(
         }
         try self.settleStaticDispatchFn(constraint.fn_var);
         try self.waiting_trigger_log.append(self.gpa, WaitingTrigger.fnVar(constraint.fn_var));
-        const failure_expr = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, constraint.fn_var);
-        if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.recordedFailureExpr(deferred, constraint);
+        try self.recordSettledFailureExpr(constraint.fn_var, self.recordedFailureExpr(deferred, constraint));
     }
     // A later child can inspect this scheme before the queue finishes.
     // Retire only the exact relations this validation step just consumed.
     try self.retireResolvedTypeSchemeRequirements();
+}
+
+/// Record the failure expression the relation with callable `fn_var` settled
+/// under, unless it settled before.
+fn recordSettledFailureExpr(self: *Self, fn_var: Var, failure_expr: StaticDispatchConstraint.Provenance.OptExprIdx) Allocator.Error!void {
+    const entry = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, fn_var);
+    if (entry.found_existing) return;
+    entry.value_ptr.* = failure_expr;
+    if (self.parked_fn_vars.contains(fn_var)) self.parked_settled_changes += 1;
 }
 
 /// Move one structurally known generated codec obligation out of the hot
@@ -62192,7 +62213,7 @@ test "issue 13308: a retained flex dispatch wakes for its own receiver or callab
     checker.use_instances.items[use_idx + 1].state = .settled;
     try checker.extendParkedPrefix(&env);
     try std.testing.expectEqual(1, checker.unchangedParkedPrefix(&env));
-    try checker.settled_static_dispatch_failure_exprs.put(checker.gpa, fn_var, .none);
+    try checker.recordSettledFailureExpr(fn_var, .none);
     try checker.checkStaticDispatchConstraintsFrom(&env, false, 0);
     try std.testing.expectEqual(0, env.deferred_static_dispatch_constraints.items().len);
 }
@@ -62277,7 +62298,7 @@ test "a method call on an undecided tag union waits until what it waits for chan
 fn unchangedParkedPrefix(self: *const Self, env: *const Env) usize {
     if (env.parked_generation != self.types.watchedClassGeneration() or
         env.parked_use_changes != self.use_owner_changes or
-        env.parked_settled_count != self.settled_static_dispatch_failure_exprs.count()) return 0;
+        env.parked_settled_changes != self.parked_settled_changes) return 0;
     const plain_wait = self.types.watchedTailsQuantified() == env.parked_tails_quantified and
         self.plainDecisionBound() >= env.parked_plain_bound;
     return if (plain_wait) env.parked_len else env.parked_flex_len;
@@ -62296,7 +62317,7 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
     env.truncateParked(self.unchangedParkedPrefix(env));
     env.parked_generation = self.types.watchedClassGeneration();
     env.parked_use_changes = self.use_owner_changes;
-    env.parked_settled_count = self.settled_static_dispatch_failure_exprs.count();
+    env.parked_settled_changes = self.parked_settled_changes;
     env.parked_plain_bound = self.plainDecisionBound();
     env.parked_tails_quantified = self.types.watchedTailsQuantified();
     for (env.deferred_static_dispatch_constraints.items()[env.parked_len..]) |entry| {
@@ -62315,8 +62336,9 @@ fn extendParkedPrefix(self: *Self, env: *Env) Allocator.Error!void {
                 self.parked_unowned_end = @max(self.parked_unowned_end, @backingInt(constraint.fn_var) + 1);
             },
         }
+        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| try self.parked_fn_vars.put(self.gpa, constraint.fn_var, {});
         if (waits_on_flex) {
-            try self.types.watchClass(receiver.desc_idx);
+            try self.types.watchClass(receiver.desc_idx, .variable);
             if (env.parked_flex_len == env.parked_len) env.parked_flex_len += 1;
         }
         env.parked_len += 1;
@@ -65203,12 +65225,12 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
 /// annotation answers it (`annotatedOpenRowOf`), and the types leading from the
 /// receiver to the undecided tail the walk found.
 fn watchPlainDecision(self: *Self, var_: Var) Allocator.Error!DeferredConstraintCheck.PlainWait {
-    try self.types.watchClass(self.types.resolveVar(var_).desc_idx);
-    if (self.rowFinalExt(var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx);
+    try self.types.watchClass(self.types.resolveVar(var_).desc_idx, .itself);
+    if (self.rowFinalExt(var_)) |ext| try self.types.watchClass(self.types.resolveVar(ext).desc_idx, .itself);
     const visited = self.plain_wait_visited.items;
     var next: collections.OptionalU32 = .some(@intCast(visited.len - 1));
     while (next.get()) |index| {
-        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx);
+        try self.types.watchClass(self.types.resolveVar(visited[index].var_).desc_idx, .itself);
         next = visited[index].from;
     }
     return .{

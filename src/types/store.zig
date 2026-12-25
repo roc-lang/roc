@@ -177,9 +177,14 @@ inline fn openUncommittedTail(word: Desc.Word) bool {
 /// row tail, or relinking one of its slots advances the generation for every
 /// consumer; a rank or any other flag write does not. A boundary quantifying a
 /// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
-/// no read of a class's kind.
+/// no read of a class's kind. Two type variables that join are one type
+/// variable, so a class watched only for being one (`WatchedFor.variable`)
+/// advances nothing when it joins another: the joined class is watched instead.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
+    /// The watched classes that some consumer watches for more than being a
+    /// type variable.
+    watched_itself: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
     generation: u64 = 0,
     tails_quantified: u64 = 0,
@@ -188,6 +193,7 @@ const ClassWatch = struct {
 
     fn deinit(self: *ClassWatch, gpa: Allocator) void {
         self.watched.deinit(gpa);
+        self.watched_itself.deinit(gpa);
         self.watched_list.deinit(gpa);
     }
 
@@ -213,19 +219,43 @@ const ClassWatch = struct {
         self.stale = true;
     }
 
-    fn watch(self: *ClassWatch, gpa: Allocator, desc: DescStore.Idx) Allocator.Error!void {
+    fn watch(self: *ClassWatch, gpa: Allocator, desc: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
         if (self.stale) {
-            for (self.watched_list.items) |idx| self.watched.unset(idx);
+            for (self.watched_list.items) |idx| {
+                self.watched.unset(idx);
+                self.watched_itself.unset(idx);
+            }
             self.watched_list.clearRetainingCapacity();
             self.stale = false;
         }
         const index = @backingInt(desc);
-        if (index >= self.watched.bit_length) try self.watched.resize(gpa, @max(index + 1, self.watched.bit_length * 2), false);
+        if (index >= self.watched.bit_length) {
+            const bit_length = @max(index + 1, self.watched.bit_length * 2);
+            try self.watched_itself.resize(gpa, bit_length, false);
+            try self.watched.resize(gpa, bit_length, false);
+        }
         if (!self.watched.isSet(index)) {
             try self.watched_list.append(gpa, index);
             self.watched.set(index);
         }
+        if (watched_for == .itself) self.watched_itself.set(index);
     }
+
+    /// The variables of `desc` are about to belong to another class: stop
+    /// watching it when a consumer watches it only for being a type variable.
+    fn release(self: *ClassWatch, desc: DescStore.Idx) bool {
+        if (!self.isWatched(desc) or self.watched_itself.isSet(@backingInt(desc))) return false;
+        self.watched.unset(@backingInt(desc));
+        return true;
+    }
+};
+
+/// Why a consumer watches a class (`Store.watchClass`).
+pub const WatchedFor = enum {
+    /// Its variables are type variables, whatever other ones join them.
+    variable,
+    /// Its variables see this class.
+    itself,
 };
 
 /// What happened to a tracked class (`Store.trackClass`).
@@ -2276,8 +2306,8 @@ pub const Store = struct {
     /// rollback invalidates every such read made under the previous
     /// generation. A read that also needs an uncommitted tail to be
     /// unquantified compares `watchedTailsQuantified` too.
-    pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
-        try self.class_watch.watch(self.gpa, class);
+    pub fn watchClass(self: *Self, class: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
+        try self.class_watch.watch(self.gpa, class, watched_for);
     }
 
     /// The generation under which reads of the watched classes are still valid.
@@ -2453,6 +2483,7 @@ pub const Store = struct {
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
+        if (index < self.class_watch.watched_itself.bit_length) self.class_watch.watched_itself.unset(index);
         for (&self.class_logs) |*log| {
             if (!log.isTracked(desc_idx)) continue;
             // `freeDesc` reserved the event's room.
@@ -5258,6 +5289,16 @@ pub const Store = struct {
         const settled_merge = self.settled_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
         const function_free_merge = self.function_free_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
 
+        // A type variable that joins another is still one.
+        var joined_watch = false;
+        if (a_word.kind == .flex and b_word.kind == .flex and merged_row.word.kind == .flex and
+            !openUncommittedTail(a_word) and !openUncommittedTail(b_word) and !openUncommittedTail(merged_row.word))
+        {
+            for ([_]DescStore.Idx{ a_data.desc_idx, b_data.desc_idx }) |joining| {
+                if (self.class_watch.release(joining)) joined_watch = true;
+            }
+        }
+
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
         try self.setDescRow(family, b_data.desc_idx, merged_row);
@@ -5267,6 +5308,7 @@ pub const Store = struct {
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
+        if (joined_watch) try self.class_watch.watch(self.gpa, b_data.desc_idx, .variable);
     }
 
     /// The content a merge states for the merged class, decoded or as a class
@@ -6817,6 +6859,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
         try store.thawFrozenClasses();
         try store.markSettled(&.{value});
         try store.class_watch.watched.resize(gpa, 8, false);
+        try store.class_watch.watched_itself.resize(gpa, 8, false);
         try store.class_watch.watched_list.ensureTotalCapacity(gpa, 8);
         inline for (.{ "detach_members_scratch", "undo_log", "free_descs", "pending_free_descs" }) |field| {
             try @field(store, field).ensureTotalCapacity(gpa, 8);
