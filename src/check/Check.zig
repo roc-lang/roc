@@ -17658,16 +17658,6 @@ fn printSpeculationStats(self: *const Self) void {
     }
 }
 
-/// `checkFile` for a test that drives solver machinery on the checked module
-/// or builds solver state in it: the type store stays open, and a test that
-/// then reads the module as checked output seals it first.
-pub fn checkFileLeavingStoreOpen(self: *Self) std.mem.Allocator.Error!void {
-    if (comptime !builtin.is_test) @compileError("checkFileLeavingStoreOpen is test scaffolding");
-    _ = try self.checkInterface();
-    try self.checkBodies(false);
-    try self.finishChecking();
-}
-
 /// What one module's check holds between `checkInterface`, `checkBodies` and
 /// `finishChecking`.
 const FileCheck = struct {
