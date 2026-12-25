@@ -200,9 +200,7 @@ pub const RetiredCheckedArtifact = struct {
 };
 
 /// Thread-safe allocator for worker-thread allocations and shared coordinator
-/// buffers (channels, per-package maps) in multi-threaded mode. base.defaultGpa
-/// resolves per target to a thread-safe, non-page_allocator choice: libc's
-/// malloc, smp_allocator on musl, or wasm_allocator on freestanding (no threads).
+/// buffers (channels, per-package maps) in multi-threaded mode.
 const thread_safe_allocator: Allocator = base.defaultGpa();
 
 const StageTimer = if (threads_available) std.Io.Timestamp else void;

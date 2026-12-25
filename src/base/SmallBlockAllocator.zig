@@ -34,7 +34,8 @@
 //! - The page heap keeps freed slices resident up to `default_max_free_resident_bytes`,
 //!   so a block reused soon costs no page faults. A block freed while the
 //!   resident free total is at that bound is released to the operating system
-//!   with `MADV_DONTNEED` or, on Windows, by decommitting the pages. The
+//!   with `MADV_DONTNEED`; on macOS, where that call leaves pages resident, by
+//!   mapping fresh pages over them; or, on Windows, by decommitting them. The
 //!   addresses stay reserved; Windows commits a cold block before reuse.
 //!
 //! Requests above 32 KiB, and requests aligned beyond a page, are mapped
@@ -468,6 +469,13 @@ fn mapSegment() ?[*]u8 {
 fn releasePages(ptr: [*]u8, len: usize) bool {
     if (builtin.os.tag == .windows) return WindowsPages.decommit(ptr, len);
     const aligned: [*]align(std.heap.page_size_min) u8 = @alignCast(ptr);
+    if (comptime builtin.os.tag.isDarwin()) {
+        // Darwin's `MADV_DONTNEED` leaves the pages resident. Mapping fresh
+        // pages over them releases them, and the kernel swaps the mapping in
+        // one step, so the addresses are never free for another mapping.
+        _ = std.posix.mmap(aligned, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true }, -1, 0) catch return false;
+        return true;
+    }
     std.posix.madvise(aligned, len, std.posix.MADV.DONTNEED) catch return false;
     return true;
 }
@@ -981,6 +989,20 @@ test "freed blocks past the resident bound are released" {
         @memset(b.*, 9);
     }
     for (blocks) |b| a.free(b);
+}
+
+test "released pages go back to the operating system" {
+    const segment = mapSegment() orelse return error.OutOfMemory;
+    defer PageAllocator.unmap(@alignCast(segment[0..segment_size]));
+    const slice = segment[0..slice_size];
+    @memset(slice, 9);
+    try testing.expect(releasePages(slice.ptr, slice.len));
+    if (builtin.os.tag == .windows) try testing.expect(WindowsPages.commitPages(slice.ptr, slice.len));
+    // A page the kernel took back reads as zero; one it left resident still
+    // holds what was written.
+    try testing.expect(std.mem.allEqual(u8, slice, 0));
+    @memset(slice, 7);
+    try testing.expect(std.mem.allEqual(u8, slice, 7));
 }
 
 test "slots freed on other threads are reused by any thread" {
