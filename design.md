@@ -37193,7 +37193,16 @@ input after the Roc objects: the default platform's own objects use it, and
 the dev backend's builtins object bundles no compiler-rt on the BSDs. Default
 platforms that link a C runtime (macOS, Windows) resolve those routines from
 it and have no carrier. Each routine occupies its own section and the carrier
-has no debug info, so a link keeps only the routines it references.
+has no debug info, so a link keeps only the routines it references. It is built
+with builtin recognition off (`no_builtin`), or LLVM would compile the copy loop
+that implements `memcpy` into a call to `memcpy`.
+
+Those three runtimes also share one heap, `src/default_platform/page_heap.zig`.
+All of its memory comes from page mappings, never from the program break: the
+kernel does not promise that the break can grow, and under QEMU user emulation
+it cannot. Every block is a power-of-two slot that returns to a free list, so a
+size whose slot does not fit in the address space is out of memory rather than
+an overflowed page count.
 
 An object the compiler loads into its own process has no link at all: an
 optimized `roc test`, REPL evaluation or glue run compiles through LLVM and

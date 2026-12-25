@@ -85,16 +85,6 @@ pub fn map(len: usize) ?[*]u8 {
     };
 }
 
-/// Release a region previously returned by `map`, with the same `len`.
-pub fn unmap(ptr: [*]u8, len: usize) void {
-    switch (os) {
-        .linux => _ = std.os.linux.munmap(ptr, len),
-        .freebsd, .netbsd => _ = bsdSyscall2(bsd_munmap_syscall, @intFromPtr(ptr), len),
-        .macos, .libc => _ = libc.munmap(ptr, len),
-        .windows => _ = win32.VirtualFree(ptr, 0, win32.MEM_RELEASE),
-    }
-}
-
 fn linuxMap(len: usize) ?[*]u8 {
     const linux = std.os.linux;
     const addr = linux.mmap(
@@ -130,7 +120,6 @@ fn libcMap(len: usize) ?[*]u8 {
 
 const libc = struct {
     extern fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) *anyopaque;
-    extern fn munmap(addr: *anyopaque, len: usize) c_int;
 };
 
 fn windowsMap(len: usize) ?[*]u8 {
@@ -143,11 +132,10 @@ fn windowsMap(len: usize) ?[*]u8 {
     return @ptrCast(addr);
 }
 
-// std.os.windows.VirtualAlloc / VirtualFree were removed in Zig 0.16.
+// Zig 0.17 has no std.os.windows.VirtualAlloc.
 const win32 = struct {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
-    const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 0x04;
 
     extern "kernel32" fn VirtualAlloc(
@@ -156,22 +144,11 @@ const win32 = struct {
         flAllocationType: u32,
         flProtect: u32,
     ) callconv(.winapi) ?*anyopaque;
-
-    extern "kernel32" fn VirtualFree(
-        lpAddress: *anyopaque,
-        dwSize: usize,
-        dwFreeType: u32,
-    ) callconv(.winapi) i32;
 };
 
 const bsd_mmap_syscall: usize = switch (os) {
     .freebsd => 477,
     .netbsd => 197,
-    .linux, .macos, .windows, .libc => 0,
-};
-
-const bsd_munmap_syscall: usize = switch (os) {
-    .freebsd, .netbsd => 73,
     .linux, .macos, .windows, .libc => 0,
 };
 
@@ -224,19 +201,6 @@ comptime {
 // FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
 // `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
 // always clobbers. An argument register the kernel changes is also an output.
-fn bsdSyscall2(number: usize, arg1: usize, arg2: usize) usize {
-    return asm volatile (
-        \\syscall
-        \\jnc 1f
-        \\negq %%rax
-        \\1:
-        : [ret] "={rax}" (-> usize),
-        : [number] "{rax}" (number),
-          [arg1] "{rdi}" (arg1),
-          [arg2] "{rsi}" (arg2),
-        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
-}
-
 fn bsdSyscall6(
     number: usize,
     arg1: usize,

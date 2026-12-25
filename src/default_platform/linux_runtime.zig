@@ -8,20 +8,15 @@ const builtin = @import("builtin");
 const default_platform_options = @import("default_platform_options");
 const linux = std.os.linux;
 
-/// The runtime is single-threaded and links no libc, so nothing else in the
-/// process moves the program break.
-const heap: std.mem.Allocator = .{ .ptr = undefined, .vtable = &std.heap.BrkAllocator.vtable };
-
 const memory_fault = @import("memory_fault");
 const RocStr = @import("roc_str_view").RocStr;
 const roc_args = @import("roc_args");
 const RocList = @import("roc_str_view").RocList;
 const shim_symbols = @import("shim_symbols");
 const static_pie = @import("static_pie");
+const page_heap = @import("page_heap.zig");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
-const normalizedAlignment = runtime_shared.normalizedAlignment;
-const alignForward = runtime_shared.alignForward;
 
 pub const panic = std.debug.no_panic;
 
@@ -29,10 +24,6 @@ const stdout_fd: i32 = 1;
 const stderr_fd: i32 = 2;
 const ansi_function_name = "\x1b[94m";
 const ansi_reset = "\x1b[0m";
-/// Every Roc allocation is preceded by three words: the distance back to the
-/// start of the heap block, the heap block's length, and its log2 alignment.
-const allocation_header_words = 3;
-const allocation_header_size = allocation_header_words * @sizeOf(usize);
 const alt_signal_stack_size: usize = 64 * 1024;
 const max_backtrace_frames = 64;
 
@@ -261,46 +252,15 @@ fn outOfMemory() noreturn {
 }
 
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
-    const byte_alignment = normalizedAlignment(alignment);
-    const prefix = alignForward(allocation_header_size, byte_alignment);
-    // A length whose header prefix overflows `usize` cannot be allocated.
-    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
-    // Allocator alignment is a base-2 exponent. Compute it directly so x86
-    // baseline builds use BSR, without LLVM's REP-prefixed BSF encoding.
-    std.debug.assert(std.math.isPowerOfTwo(byte_alignment));
-    const raw_alignment: std.mem.Alignment = @fromBackingInt(@intCast(std.math.log2_int(usize, byte_alignment)));
-    const raw = heap.rawAlloc(raw_len, raw_alignment, @returnAddress()) orelse outOfMemory();
-    const user = raw + prefix;
-    storeAllocationHeader(user, prefix, raw_len, raw_alignment);
-    return @ptrCast(user);
+    return @ptrCast(page_heap.alloc(length, alignment) orelse outOfMemory());
 }
 
 fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
-    const old_user: [*]u8 = @ptrCast(ptr);
-    const prefix = allocationHeaderValue(old_user, 0);
-    const old_raw_len = allocationHeaderValue(old_user, 1);
-    const raw_alignment: std.mem.Alignment = @fromBackingInt(@intCast(allocationHeaderValue(old_user, 2)));
-    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
-    const old_raw = (old_user - prefix)[0..old_raw_len];
-    if (heap.rawResize(old_raw, raw_alignment, new_raw_len, @returnAddress())) {
-        allocationHeaderPtr(old_user, 1).* = new_raw_len;
-        return ptr;
-    }
-
-    const new_ptr = rocAlloc(new_length, alignment);
-    const new_user: [*]u8 = @ptrCast(new_ptr);
-    const copy_len = @min(old_raw_len - prefix, new_length);
-    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
-    rocDealloc(ptr, alignment);
-    return new_ptr;
+    return @ptrCast(page_heap.realloc(@ptrCast(ptr), new_length, alignment) orelse outOfMemory());
 }
 
 fn rocDealloc(ptr: *anyopaque, _: usize) callconv(.c) void {
-    const user: [*]u8 = @ptrCast(ptr);
-    const prefix = allocationHeaderValue(user, 0);
-    const raw_len = allocationHeaderValue(user, 1);
-    const raw_alignment: std.mem.Alignment = @fromBackingInt(@intCast(allocationHeaderValue(user, 2)));
-    heap.rawFree((user - prefix)[0..raw_len], raw_alignment, @returnAddress());
+    page_heap.free(@ptrCast(ptr));
 }
 
 fn installSignalHandlers() void {
@@ -608,21 +568,6 @@ fn lookupBacktraceEntry(ip: usize) ?BacktraceEntry {
         }
     }
     return best;
-}
-
-fn storeAllocationHeader(user: [*]u8, prefix: usize, raw_len: usize, raw_alignment: std.mem.Alignment) void {
-    allocationHeaderPtr(user, 0).* = prefix;
-    allocationHeaderPtr(user, 1).* = raw_len;
-    allocationHeaderPtr(user, 2).* = @backingInt(raw_alignment);
-}
-
-fn allocationHeaderValue(user: [*]u8, index: usize) usize {
-    return allocationHeaderPtr(user, index).*;
-}
-
-fn allocationHeaderPtr(user: [*]u8, index: usize) *usize {
-    const byte_offset = (allocation_header_words - index) * @sizeOf(usize);
-    return @ptrCast(@alignCast(user - byte_offset));
 }
 
 fn writeLiteral(fd: i32, comptime text: []const u8) void {
