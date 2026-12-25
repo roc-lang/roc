@@ -95,6 +95,16 @@ pub const ModuleRole = enum(u8) {
     builtin,
 };
 
+/// Which top-level `expect`s of a module canonicalization rewrites to record
+/// their intermediate values (design.md "Expect Failure Diagrams").
+pub const ExpectDiagrams = enum(u8) {
+    /// Each `expect!`. Running one again would repeat its effects, so it
+    /// records its values the only time it runs.
+    effectful,
+    /// Every top-level `expect`.
+    every,
+};
+
 /// Well-known identifiers that are interned once and reused throughout compilation.
 /// These are needed for type checking, operator desugaring, and layout generation.
 /// This is an extern struct so it can be embedded in serialized ModuleEnv.
@@ -1209,6 +1219,8 @@ types: TypeStore,
 module_kind: ModuleKind,
 /// The compiler role of this module, known before header canonicalization.
 module_role: ModuleRole,
+/// Which top-level `expect`s record their intermediate values.
+expect_diagrams: ExpectDiagrams,
 /// All the definitions in the module (populated by canonicalization)
 all_defs: CIR.Def.Span,
 /// Module-global value definitions: top-level values, associated items, and
@@ -1465,6 +1477,9 @@ pub const HostedEntry = struct {
         resolved,
         missing_module,
         missing_value,
+        /// The target's module has no source file, which the import that names
+        /// the module reports.
+        source_not_found,
     };
 
     /// The type module name (e.g., "Stdout"); null for unqualified functions
@@ -1728,6 +1743,7 @@ pub const DeferredImportRef = extern struct {
 pub fn initCIRFields(self: *Self, module_name: []const u8) Allocator.Error!void {
     self.module_kind = .module; // Placeholder - set to actual kind during header canonicalization
     self.module_role = .user;
+    self.expect_diagrams = .effectful;
     self.all_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.global_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
@@ -1782,6 +1798,7 @@ pub fn initWithSourceDigest(
         .types = try TypeStore.initFromSourceLen(gpa, source_len),
         .module_kind = .module, // Placeholder - set to actual kind during header canonicalization
         .module_role = .user,
+        .expect_diagrams = .effectful,
         .all_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .global_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
@@ -2222,9 +2239,8 @@ pub fn replaceExprWithRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: 
 }
 
 /// Settles a deferred import reference expression that resolves to nothing
-/// as a runtime error and records the diagnostic.
-pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: CIR.Diagnostic) std.mem.Allocator.Error!void {
-    const diag_idx = try self.addDiagnostic(reason);
+/// as a runtime error whose recovery reason is `diag_idx`.
+pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, diag_idx: CIR.Diagnostic.Idx) void {
     self.store.settleDeferredExprAsRuntimeError(expr_idx, diag_idx);
     self.debugAssertArraysInSync();
 }
@@ -2633,7 +2649,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             try report.document.addLineBreak();
             switch (data.declared) {
-                .alias, .where_alias => try report.document.addReflowingText("Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."),
+                .alias, .where_alias, .nominal_backing => try report.document.addReflowingText("Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."),
                 .nominal, .@"opaque" => try report.document.addReflowingText("A bare underscore in a type annotation means \"I don't care about this type\", so it does not declare a type parameter. If this parameter is intentionally phantom, give it an underscore-prefixed name like `_a` instead."),
             }
 
@@ -4506,6 +4522,7 @@ pub const Serialized = extern struct {
     types: TypeStore.Serialized,
     module_kind: ModuleKind.Serialized,
     module_role: ModuleRole,
+    expect_diagrams: ExpectDiagrams,
     all_defs: CIR.Def.Span,
     global_value_defs: CIR.Def.Span,
     top_level_value_defs: CIR.Def.Span,
@@ -4625,6 +4642,7 @@ pub const Serialized = extern struct {
         // Copy simple values directly
         self.module_kind = ModuleKind.Serialized.encode(env.module_kind);
         self.module_role = env.module_role;
+        self.expect_diagrams = env.expect_diagrams;
         self.all_defs = env.all_defs;
         self.global_value_defs = env.global_value_defs;
         self.top_level_value_defs = env.top_level_value_defs;
@@ -4771,6 +4789,7 @@ pub const Serialized = extern struct {
             .types = self.types.deserializeInto(base_addr, gpa, access),
             .module_kind = self.module_kind.decode(),
             .module_role = self.module_role,
+            .expect_diagrams = self.expect_diagrams,
             .all_defs = self.all_defs,
             .global_value_defs = self.global_value_defs,
             .top_level_value_defs = self.top_level_value_defs,
@@ -5722,6 +5741,14 @@ pub fn addDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Erro
     std.debug.assert(@backingInt(expr_idx) != 0);
     self.debugAssertArraysInSync();
     return expr_idx;
+}
+
+/// Creates a diagnostic that is a node's recovery reason without being one of
+/// the module's reported diagnostics.
+pub fn addUnreportedDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Error!CIR.Diagnostic.Idx {
+    const diag_idx = try self.store.addDiagnosticUnregistered(reason);
+    self.debugAssertArraysInSync();
+    return diag_idx;
 }
 
 /// Add a new malformed node to the node store.

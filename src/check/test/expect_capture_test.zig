@@ -14,7 +14,7 @@ const config =
 ;
 
 test "a captured record literal is checked against the nominal record its position expects" {
-    var env = try TestEnv.init("Test", config ++
+    var env = try TestEnv.initDiagrammed("Test", config ++
         \\expect describe({ name: label }) == "a"
     );
     defer env.deinit();
@@ -22,7 +22,7 @@ test "a captured record literal is checked against the nominal record its positi
 }
 
 test "a captured record literal its position rejects is reported as the literal's own mismatch" {
-    var env = try TestEnv.init("Test", config ++
+    var env = try TestEnv.initDiagrammed("Test", config ++
         \\expect describe({ name: label, extra: label }) == "a"
     );
     defer env.deinit();
@@ -30,7 +30,7 @@ test "a captured record literal its position rejects is reported as the literal'
 }
 
 test "a diagrammed expect whose body is not a Bool is reported as the expect's requirement" {
-    var env = try TestEnv.init("Test",
+    var env = try TestEnv.initDiagrammed("Test",
         \\n : U8
         \\n = 3
         \\
@@ -41,7 +41,7 @@ test "a diagrammed expect whose body is not a Bool is reported as the expect's r
 }
 
 test "a captured operand of the wrong type is reported once, where it is written" {
-    var env = try TestEnv.init("Test",
+    var env = try TestEnv.initDiagrammed("Test",
         \\n : U8
         \\n = 3
         \\
@@ -52,7 +52,7 @@ test "a captured operand of the wrong type is reported once, where it is written
 }
 
 test "a captured number literal operation takes the type of what it is compared to" {
-    var env = try TestEnv.init("Test",
+    var env = try TestEnv.initDiagrammed("Test",
         \\n : U8
         \\n = 3
         \\
@@ -65,7 +65,7 @@ test "a captured number literal operation takes the type of what it is compared 
 }
 
 test "an equality its operands' type does not support is reported in a diagrammed expect" {
-    var env = try TestEnv.init("Test",
+    var env = try TestEnv.initDiagrammed("Test",
         \\x = Ok("hello")
         \\y = Validate(|n| n > 0)
         \\result = if True { x } else { y }
