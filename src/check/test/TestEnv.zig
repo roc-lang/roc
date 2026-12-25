@@ -43,6 +43,8 @@ owns_builtin_module: bool,
 /// Heap-allocated source buffer owned by this TestEnv (if any)
 owned_source: ?[]u8 = null,
 published_owns_module_env: bool = false,
+/// Whether the module published its interface before its bodies were checked.
+published_early: bool,
 /// Every module env reachable through this module's imports (not including
 /// this module itself). A module that imports this one hands these to the
 /// checker as owner modules, the way the build hands a module every checked
@@ -57,11 +59,16 @@ const TestEnv = @This();
 /// solver machinery on the checked module or builds solver state in it.
 const StoreAfterCheck = enum { sealed, open };
 
-fn runChecker(checker: *Check, comptime store_after_check: StoreAfterCheck) Allocator.Error!void {
+/// Check a module whose imports are completely checked. Returns whether it
+/// published its interface before its bodies were checked.
+fn runChecker(checker: *Check, comptime store_after_check: StoreAfterCheck) Allocator.Error!bool {
+    const published_early = try checker.checkInterface();
+    try checker.checkBodies(false);
     switch (store_after_check) {
-        .sealed => try checker.checkFile(),
-        .open => try checker.checkFileLeavingStoreOpen(),
+        .sealed => try checker.finishFile(),
+        .open => try checker.finishChecking(),
     }
+    return published_early;
 }
 
 /// Initialize where the provided source is an entire file
@@ -78,6 +85,59 @@ pub fn initWithImport(module_name: []const u8, source: []const u8, other_module_
 pub fn initWithImportOpen(module_name: []const u8, source: []const u8, other_module_name: []const u8, other_test_env: *const TestEnv) Allocator.Error!TestEnv {
     return initWithImportLeaving(module_name, source, other_module_name, other_test_env, .open);
 }
+
+/// Modules emptied of everything their own checking may still change, leaving
+/// each one's identity and what it published, so an importer that reads
+/// anything else fails instead of finding it.
+const HiddenModules = struct {
+    gpa: std.mem.Allocator,
+    envs: []const *const ModuleEnv,
+    others: []ModuleEnv,
+
+    fn hide(gpa: std.mem.Allocator, envs: []const *const ModuleEnv) Allocator.Error!HiddenModules {
+        const others = try gpa.alloc(ModuleEnv, envs.len);
+        errdefer gpa.free(others);
+        var made: usize = 0;
+        errdefer for (others[0..made]) |*other| other.deinit();
+        for (others) |*other| {
+            other.* = try ModuleEnv.init(gpa, "");
+            made += 1;
+        }
+        const hidden = HiddenModules{ .gpa = gpa, .envs = envs, .others = others };
+        hidden.swap();
+        return hidden;
+    }
+
+    fn restore(self: *HiddenModules) void {
+        self.swap();
+        for (self.others) |*other| other.deinit();
+        self.gpa.free(self.others);
+    }
+
+    /// Exchange each module with the one held for it. A module listed twice is
+    /// exchanged once.
+    fn swap(self: *const HiddenModules) void {
+        for (self.envs, 0..) |env, index| {
+            const listed_before = for (self.envs[0..index]) |earlier| {
+                if (earlier == env) break true;
+            } else false;
+            if (env.module_role == .builtin or listed_before) continue;
+            const module = @constCast(env);
+            std.mem.swap(ModuleEnv, module, &self.others[index]);
+            // Exchanged back, so these stay with the module.
+            inline for (.{
+                "module_name",
+                "module_kind",
+                "module_role",
+                "self_module_identity",
+                "content_identity",
+                "checking_dependency",
+            }) |field| {
+                std.mem.swap(@FieldType(ModuleEnv, field), &@field(module, field), &@field(self.others[index], field));
+            }
+        }
+    }
+};
 
 fn initWithImportLeaving(
     module_name: []const u8,
@@ -214,6 +274,10 @@ fn initWithImportLeaving(
     // Settle this module's deferred references into its imports before any
     // checking reads them.
     try can_mod.resolveDeferredFileImports(module_env, .skip);
+    // This and checking read an imported module only through what it published,
+    // so everything else is out of reach until its bodies' facts are needed.
+    var hidden: ?HiddenModules = try HiddenModules.hide(gpa, transitive_envs);
+    defer if (hidden) |*modules| modules.restore();
     try can_mod.resolveDeferredImports(module_env, .{
         .imports = .{ .resolved_store = imported_envs.items },
         .reachable_envs = transitive_envs,
@@ -232,7 +296,14 @@ fn initWithImportLeaving(
     checker.fixupTypeWriter();
     errdefer checker.deinit();
 
-    try runChecker(&checker, store_after_check);
+    const published_early = try checker.checkInterface();
+    try checker.checkBodies(false);
+    hidden.?.restore();
+    hidden = null;
+    switch (store_after_check) {
+        .sealed => try checker.finishFile(),
+        .open => try checker.finishChecking(),
+    }
     _ = try checker.problems.flushAllPendingStaticExhaustiveness();
 
     var type_writer = try module_env.initTypeWriter();
@@ -248,6 +319,7 @@ fn initWithImportLeaving(
         .module_envs = module_envs,
         .builtin_module = other_test_env.builtin_module,
         .owns_builtin_module = false, // Borrowed from other_test_env
+        .published_early = published_early,
         .transitive_envs = transitive_envs,
     };
 }
@@ -412,7 +484,7 @@ fn initConfiguredWithDeepestRank(
     errdefer checker.deinit();
     checker.env_pool.deepest_rank = deepest_rank;
 
-    try runChecker(&checker, store_after_check);
+    const published_early = try runChecker(&checker, store_after_check);
     _ = try checker.problems.flushAllPendingStaticExhaustiveness();
 
     var type_writer = try module_env.initTypeWriter();
@@ -428,6 +500,7 @@ fn initConfiguredWithDeepestRank(
         .module_envs = module_envs,
         .builtin_module = builtin_module,
         .owns_builtin_module = true, // We own this module
+        .published_early = published_early,
     };
 }
 

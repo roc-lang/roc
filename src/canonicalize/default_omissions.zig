@@ -23,6 +23,7 @@
 //! the construction spells the type. Checking alone decides everything else
 //! about such a construction, including the defaults it materializes.
 
+const std = @import("std");
 const base = @import("base");
 const CIR = @import("CIR.zig");
 const ModuleEnv = @import("ModuleEnv.zig");
@@ -33,6 +34,35 @@ pub const OmittedDefault = struct {
     field_name: base.Ident.Idx,
     default_expr: CIR.Expr.Idx,
 };
+
+/// The nominal type, named relative to its module, and the field that a
+/// defaulted field's expression is the default of.
+pub const DefaultedField = struct {
+    type_name: base.Ident.Idx,
+    field_name: base.Ident.Idx,
+};
+
+/// Every defaulted field `env`'s nominal declarations declare, by its default
+/// expression.
+pub fn defaultedFields(
+    allocator: std.mem.Allocator,
+    env: *const ModuleEnv,
+) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(CIR.Expr.Idx, DefaultedField) {
+    var fields = std.AutoHashMapUnmanaged(CIR.Expr.Idx, DefaultedField).empty;
+    errdefer fields.deinit(allocator);
+    for ([_]CIR.Statement.Span{ env.type_decls, env.forward_type_decls }) |span| {
+        for (env.store.sliceStatements(span)) |statement| {
+            const record_fields = backingRecordFields(env, statement) orelse continue;
+            const header = env.store.getTypeHeader(env.store.getStatement(statement).s_nominal_decl.header);
+            for (env.store.sliceAnnoRecordFields(record_fields)) |field_id| {
+                const field = env.store.getAnnoRecordField(field_id);
+                const expr = field.default_value orelse continue;
+                try fields.put(allocator, expr, .{ .type_name = header.relative_name, .field_name = field.name });
+            }
+        }
+    }
+    return fields;
+}
 
 /// Resolve a nominal declaration's backing record annotation fields,
 /// unwrapping (possibly nested) parentheses—`Foo := ({ ... })` declares

@@ -23,6 +23,10 @@ pub const resolveDeferredImports = ImportResolution.resolveDeferredImports;
 pub const default_omissions = @import("default_omissions.zig");
 /// Dependency graph and SCC (Strongly Connected Components) analysis
 pub const DependencyGraph = @import("DependencyGraph.zig");
+/// The types a module's importers read while checking.
+pub const ModuleInterface = @import("ModuleInterface.zig");
+/// One module as another module's import resolution and checking read it.
+pub const ModuleView = @import("ModuleView.zig");
 /// Hosted function compiler - replaces annotation-only with hosted lambdas
 pub const HostedCompiler = @import("HostedCompiler.zig");
 /// Builtin.roc low-level operation transform
@@ -103,6 +107,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("Can.zig"));
     std.testing.refAllDecls(@import("CIR.zig"));
     std.testing.refAllDecls(@import("DependencyGraph.zig"));
+    std.testing.refAllDecls(@import("ModuleInterface.zig"));
+    std.testing.refAllDecls(@import("ModuleView.zig"));
     std.testing.refAllDecls(@import("ImportResolution.zig"));
     std.testing.refAllDecls(@import("Diagnostic.zig"));
     std.testing.refAllDecls(@import("Expression.zig"));
