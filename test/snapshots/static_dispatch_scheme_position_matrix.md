@@ -43,7 +43,6 @@ UNBOUND WHERE RECEIVER - static_dispatch_scheme_position_matrix.md:24:32:24:50
 UNBOUND WHERE RECEIVER - static_dispatch_scheme_position_matrix.md:24:52:24:69
 POLYMORPHIC VALUE - static_dispatch_scheme_position_matrix.md:22:1:22:13
 MISSING METHOD - static_dispatch_scheme_position_matrix.md:22:16:22:19
-MISSING METHOD - static_dispatch_scheme_position_matrix.md:28:9:28:19
 # PROBLEMS
 ~~~clojure
 (reports
@@ -131,28 +130,6 @@ MISSING METHOD - static_dispatch_scheme_position_matrix.md:28:9:28:19
 			(reflow "method."))
 		(document
 			(source-region (file "static_dispatch_scheme_position_matrix.md") (start 22 16) (end 22 19) (annotation error) (line-text "unpinned_ret = gen({})"))
-			(line-break)
-			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one.")))
-	(report
-		(severity runtime_error)
-		(title "Missing Method")
-		(region (start 28 9) (end 28 19))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "show")
-			(reflow " ")
-			(reflow "call is on")
-			(reflow " ")
-			(reflow "a value whose type never resolved to a concrete type,")
-			(reflow " ")
-			(reflow "so it has no")
-			(reflow " ")
-			(annotated code "show")
-			(reflow " ")
-			(reflow "method."))
-		(document
-			(source-region (file "static_dispatch_scheme_position_matrix.md") (start 28 9) (end 28 19) (annotation error) (line-text "    v = A.parse(s)"))
 			(line-break)
 			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one."))))
 ~~~
@@ -364,7 +341,7 @@ roundtrip = parse_show("hi")
 		(e-lambda
 			(args
 				(p-assign (ident "x")))
-			(e-dispatch-call (method "to_i128") (constraint-fn-var 348)
+			(e-dispatch-call (method "to_i128") (constraint-fn-var 317)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -380,7 +357,7 @@ roundtrip = parse_show("hi")
 						(ty-lookup (name "I128") (builtin)))))))
 	(d-let
 		(p-assign (ident "ok_arg"))
-		(e-call (constraint-fn-var 357)
+		(e-call (constraint-fn-var 326)
 			(e-lookup-local
 				(p-assign (ident "via_arg")))
 			(e-typed-int (value "5") (type "U8"))))
@@ -404,7 +381,7 @@ roundtrip = parse_show("hi")
 												(p-assign (ident "x")))
 											(rest-at (index 1)))))
 								(value
-									(e-dispatch-call (method "to_i128") (constraint-fn-var 365)
+									(e-dispatch-call (method "to_i128") (constraint-fn-var 328)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "x"))))
@@ -428,7 +405,7 @@ roundtrip = parse_show("hi")
 						(ty-lookup (name "I128") (builtin)))))))
 	(d-let
 		(p-assign (ident "ok_data"))
-		(e-call (constraint-fn-var 373)
+		(e-call (constraint-fn-var 335)
 			(e-lookup-local
 				(p-assign (ident "via_data")))
 			(e-list
@@ -442,7 +419,7 @@ roundtrip = parse_show("hi")
 			(e-block
 				(s-type-var-alias (alias "A") (type-var "a")
 					(ty-rigid-var (name "a")))
-				(e-type-dispatch-call (method "gen") (type-dispatch-stmt 67) (constraint-fn-var 384)
+				(e-type-dispatch-call (method "gen") (type-dispatch-stmt 67) (constraint-fn-var 339)
 					(args
 						(e-empty_record)))))
 		(annotation
@@ -456,7 +433,7 @@ roundtrip = parse_show("hi")
 						(ty-rigid-var-lookup (ty-rigid-var (name "a"))))))))
 	(d-let
 		(p-assign (ident "unpinned_ret"))
-		(e-call (constraint-fn-var 392)
+		(e-call (constraint-fn-var 347)
 			(e-runtime-error (tag "erroneous_value_expr"))
 			(e-empty_record)))
 	(d-let
