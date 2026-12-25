@@ -17685,6 +17685,28 @@ state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
 repeat.
+
+A derivation, everything selected beneath one root edge, discharges each state
+once. An edge also closes on an edge of its derivation that is not its
+ancestor when that edge selected the same binding for the same receiver and
+callable over the very same variables (`closeOnDischargedObligation`): the two
+state one obligation, and the other edge's requirements are already on the
+worklist or settled. So the edges a derivation selects grow with its distinct
+states and the requirements of each, never with the number of paths that reach
+a state. Seven unannotated methods that each call the other six on one value
+have seven states and 42 requirements, and 1,956 paths through them.
+When the target can require itself again, the closed edge states its evidence
+as the same callable recipe an ancestor repeat uses, and it closes only when
+the target's evidence parameters are determined by its callable. When it
+cannot, no evidence can lead back to the edge, so the edge records the other
+edge's own substitution and shares its evidence. An edge equal to another only
+up to renaming selects its own target, because each may still resolve
+differently, and so does an edge whose counterpart was rejected. Every edge is
+judged by the repeated-state and growth rules on its own lineage before it
+closes. The states beneath a shared edge are judged on the lineage that
+selected it. Those rules exist to stop derivations that never end, and a
+derivation that would never end still has a lineage along which they stop it.
+
 Rejection reports the cycle and poisons only the failing use: it never writes
 the receiver's solved class, which a concrete receiver shares with every
 definition that mentions its type.
@@ -19827,6 +19849,15 @@ Other solved-graph mutations:
   only up to renaming, hidden requirements, and growing states do not qualify,
   and a closed state whose variables finish neither concrete nor quantified is
   rejected.
+- `closeOnDischargedObligation`—policy: Pending Dispatch Requirements In
+  Type Schemes (above). An edge whose receiver and callable are, over the very
+  same variables, those of an edge its derivation already selected for the
+  same exact binding reuses that edge's method instance through ordinary
+  unification, whether or not it is an ancestor. Its evidence is the finite
+  recursive recipe when the target can require itself again and the shared
+  edge's own substitution otherwise. States equal only up to renaming,
+  rejected edges, and a self-requiring target whose evidence its callable does
+  not determine do not qualify, and select their own target.
 - structural-origin retirement (`retiredRequirementCallableUnified`,
   `unifyEquivalentGeneralizedCallables` committed probe)—policy: Pending
   Dispatch Requirements In Type Schemes (above). A copied requirement whose
