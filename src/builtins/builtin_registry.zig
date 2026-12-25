@@ -271,12 +271,10 @@ pub const BuiltinFn = enum {
         every_build,
     };
 
-    /// The builds that inline this builtin at every call. LLVM's cost model
-    /// alone would leave a pinned builtin out of line once its caller grows,
-    /// which is exactly where a hot loop needs it inlined. A pinned builtin
-    /// does not recurse, and leaves whatever is large out of line.
-    pub fn inlinePin(self: BuiltinFn) InlinePin {
-        return switch (self) {
+    /// The `InlinePin` of every builtin, indexed by the builtin.
+    const inline_pins = blk: {
+        var result: [@typeInfo(BuiltinFn).@"enum".field_names.len]InlinePin = @splat(.none);
+        for ([_]BuiltinFn{
             .list_append_unsafe,
             .list_append_range_within_unsafe,
             .list_slack_unique,
@@ -288,14 +286,19 @@ pub const BuiltinFn = enum {
             // generated renderings join their pieces with, is only the call
             // to that half, so a copy of it would replace a call with a call.
             .str_concat,
-            => .every_build,
-            // A uniqueness check and the write. Copying a shared list is a
-            // call to a never-inlined function.
-            .list_set,
-            .list_swap,
-            => .speed_build,
-            else => .none,
-        };
+        }) |builtin| result[@backingInt(builtin)] = .every_build;
+        // A uniqueness check and the write. Copying a shared list is a call
+        // to a never-inlined function.
+        for ([_]BuiltinFn{ .list_set, .list_swap }) |builtin| result[@backingInt(builtin)] = .speed_build;
+        break :blk result;
+    };
+
+    /// The builds that inline this builtin at every call. LLVM's cost model
+    /// alone would leave a pinned builtin out of line once its caller grows,
+    /// which is exactly where a hot loop needs it inlined. A pinned builtin
+    /// does not recurse, and leaves whatever is large out of line.
+    pub fn inlinePin(self: BuiltinFn) InlinePin {
+        return inline_pins[@backingInt(self)];
     }
 
     /// The linker symbol this builtin is exported and resolved under.
