@@ -1369,6 +1369,9 @@ test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (buil
 test_reachable_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// The requirements `deduplicateGeneralizedDispatchRequirements` compared.
 test_deduplication_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// The requirements, templates and copies a boundary relating a receiver's
+/// same-name requirements looked at.
+test_same_method_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending requirement copies draining them has looked at.
 test_pending_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending literals settling them has looked at.
@@ -1867,6 +1870,8 @@ rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Scratch for the ambiguity judgment: the interfaces of the scheme roots one
 /// judgment event covers (`askAmbiguityPins`).
 ambiguity_interfaces: std.ArrayListUnmanaged(Var) = .empty,
+/// What the event has found of the requirement lists it judged.
+ambiguity_facts: std.AutoHashMapUnmanaged(AmbiguityFacts.Key, AmbiguityFacts) = .empty,
 /// Debug-only: what each kind of `PendingChoices.Pinned` pins in the event,
 /// found by walking every type it names, to check the index against.
 debug_pinned_vars: if (builtin.mode == .debug) std.EnumArray(PendingChoices.Pinned, collections.DenseMapUnmanaged(Var, void)) else void = if (builtin.mode == .debug) .initFill(.empty) else {},
@@ -2342,6 +2347,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .test_ambiguity_candidate_visits = .scratch,
     .test_reachable_visits = .scratch,
     .test_deduplication_visits = .scratch,
+    .test_same_method_visits = .scratch,
     .test_pending_requirement_visits = .scratch,
     .test_pending_literal_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
@@ -2514,6 +2520,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_tuple_accesses = .boundary,
     .rejected_tuple_accesses = .settled,
     .ambiguity_interfaces = .scratch,
+    .ambiguity_facts = .scratch,
     .debug_pinned_vars = .scratch,
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
@@ -20823,6 +20830,7 @@ pub fn lambdaParamPatterns(self: *const Self, params: CIR.Pattern.Span) []const 
 /// adds.
 fn beginAmbiguityJudgment(self: *Self) void {
     self.ambiguity_interfaces.clearRetainingCapacity();
+    self.ambiguity_facts.clearRetainingCapacity();
     self.scheme_relation_reachability.clearRetainingCapacity();
     self.scheme_relation_reachable_vars.clearRetainingCapacity();
 }
@@ -22091,6 +22099,40 @@ fn shrinkAmbiguityCandidatesTo(self: *Self, new_len: usize) void {
 
 /// The constraint an ambiguity judgment selects for one candidate receiver,
 /// plus the facts about it the verdict's report needs.
+/// What the requirements of a receiver say of every candidate for it. One
+/// receiver can have a candidate for each use of it, so an event finds this
+/// once for each requirement list (`ambiguityFacts`).
+const AmbiguityFacts = struct {
+    selection: ?AmbiguitySelection,
+    default_target: ?literal_defaulting.DefaultTarget,
+    only_where_clause_contracts: bool,
+
+    const Key = struct { start: u32, count: u32, source: AmbiguityCandidate.Source };
+};
+
+fn ambiguityFacts(
+    self: *Self,
+    constraints_range: StaticDispatchConstraint.SafeList.Range,
+    source: AmbiguityCandidate.Source,
+) Allocator.Error!AmbiguityFacts {
+    const key: AmbiguityFacts.Key = .{ .start = @backingInt(constraints_range.start), .count = constraints_range.len(), .source = source };
+    if (self.ambiguity_facts.get(key)) |facts| return facts;
+    const constraints = self.types.sliceStaticDispatchConstraints(constraints_range);
+    if (builtin.is_test) self.test_ambiguity_candidate_visits += constraints.len;
+    const selection = try self.selectAmbiguityConstraint(constraints, source);
+    const facts: AmbiguityFacts = .{
+        .selection = selection,
+        .default_target = self.specializationDefaultTargetForConstraints(constraints),
+        .only_where_clause_contracts = if (selection) |selected|
+            selected.only_where_clause_contracts
+        else for (constraints) |constraint| {
+            if (constraint.origin != .where_clause) break false;
+        } else true,
+    };
+    try self.ambiguity_facts.put(self.gpa, key, facts);
+    return facts;
+}
+
 const AmbiguitySelection = struct {
     constraint: StaticDispatchConstraint,
     is_instantiated_where_clause: bool,
@@ -22265,24 +22307,11 @@ fn judgeAmbiguityCandidate(
     // each use of the template answers at its own types.
     if (self.isFinalCodecInstanceCopy(resolved_var)) return;
 
-    const constraints = self.types.sliceStaticDispatchConstraints(constraints_range);
-    const selection = try self.selectAmbiguityConstraint(
-        constraints,
-        candidate.source,
-    );
-    const default_target = self.specializationDefaultTargetForConstraints(constraints);
+    const facts = try self.ambiguityFacts(constraints_range, candidate.source);
+    const selection = facts.selection;
+    const default_target = facts.default_target;
+    const only_where_clause_contracts = facts.only_where_clause_contracts;
     if (selection == null and default_target == null) return;
-
-    var only_where_clause_contracts = true;
-    for (constraints) |constraint| {
-        if (constraint.origin != .where_clause) {
-            only_where_clause_contracts = false;
-            break;
-        }
-    }
-    if (selection) |selected| {
-        only_where_clause_contracts = selected.only_where_clause_contracts;
-    }
 
     // A generalized constrained function value can outlive this judgment even
     // when a temporary scheme copy is absent from the current outer root. A
@@ -52349,6 +52378,42 @@ const SameMethodCopy = struct {
     requirement: SameMethodRequirement,
     /// The attached creation relation the copy descends from.
     origin_fn_var: Var,
+    /// The next copy on the same receiver.
+    next: collections.OptionalU32 = .none,
+};
+
+/// The detached requirements at a boundary, by the receiver class each had
+/// when they were collected.
+const SameMethodCopies = struct {
+    items: std.ArrayListUnmanaged(SameMethodCopy) = .empty,
+    by_receiver: collections.DenseMapUnmanaged(Var, Chain) = .empty,
+
+    const Chain = struct { first: u32, last: u32 };
+
+    fn deinit(self: *SameMethodCopies, gpa: Allocator) void {
+        self.items.deinit(gpa);
+        self.by_receiver.deinit(gpa);
+    }
+
+    fn clearRetainingCapacity(self: *SameMethodCopies) void {
+        self.items.clearRetainingCapacity();
+        self.by_receiver.clearRetainingCapacity();
+    }
+
+    fn append(self: *SameMethodCopies, gpa: Allocator, receiver_root: Var, copy: SameMethodCopy) Allocator.Error!void {
+        const index: u32 = @intCast(self.items.items.len);
+        try self.items.append(gpa, copy);
+        const chain = try self.by_receiver.getOrPut(gpa, receiver_root);
+        if (chain.found_existing) {
+            self.items.items[chain.value_ptr.last].next = .some(index);
+            chain.value_ptr.last = index;
+        } else chain.value_ptr.* = .{ .first = index, .last = index };
+    }
+
+    /// The first copy on the receiver class of `receiver_root`.
+    fn first(self: *const SameMethodCopies, receiver_root: Var) collections.OptionalU32 {
+        return if (self.by_receiver.get(receiver_root)) |chain| .some(chain.first) else .none;
+    }
 };
 
 /// A template replaced on its receiver, or a copy of it that an enclosing
@@ -52389,7 +52454,7 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
     const rank = env.rank();
     var snapshot: std.ArrayListUnmanaged(SameMethodRequirement) = .empty;
     defer snapshot.deinit(self.gpa);
-    var copies: std.ArrayListUnmanaged(SameMethodCopy) = .empty;
+    var copies: SameMethodCopies = .{};
     defer copies.deinit(self.gpa);
     var retained_by_name = std.AutoHashMap(Ident.Idx, SameMethodRequirement).init(self.gpa);
     defer retained_by_name.deinit();
@@ -52411,7 +52476,11 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 .flex => |flex| flex,
                 .rigid, .alias, .structure, .field_presence, .err => continue,
             };
-            if (flex.constraints.len() <= 1 and copies.items.len == 0) continue;
+            if (builtin.is_test) self.test_same_method_visits += 1;
+            // A relation in this pass can have joined two receivers' classes;
+            // the next pass finds the copies of the joined one.
+            const first_copy = copies.first(resolved.var_);
+            if (flex.constraints.len() <= 1 and first_copy == .none) continue;
             if (self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
             if ((try visited.getOrPut(resolved.var_)).found_existing) continue;
 
@@ -52425,10 +52494,13 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 if (self.types.resolveVar(constraint.fn_var).desc.rank == .generalized) continue;
                 try snapshot.append(self.gpa, .{ .constraint = constraint, .use_expr = null });
             }
-            for (copies.items) |copy| {
-                if (!self.types.variableHasRoot(copy.receiver_var, resolved.var_)) continue;
+            var next_copy = first_copy;
+            while (next_copy.get()) |copy_index| {
+                const copy = &copies.items.items[copy_index];
+                next_copy = copy.next;
                 try snapshot.append(self.gpa, copy.requirement);
             }
+            if (builtin.is_test) self.test_same_method_visits += snapshot.items.len;
             if (snapshot.items.len <= 1) continue;
             retained_by_name.clearRetainingCapacity();
             for (snapshot.items) |requirement| {
@@ -52472,68 +52544,95 @@ fn replaceNestedTemplatesAtBoundary(
     self: *Self,
     roots: []const BoundaryRoot,
     env: *Env,
-    copies: *std.ArrayListUnmanaged(SameMethodCopy),
+    copies: *SameMethodCopies,
 ) Allocator.Error!void {
     const rank = env.rank();
     try self.collectSameMethodCopies(roots, rank, copies);
-    if (copies.items.len == 0) return;
-    var interface_vars = self.reach_marks.acquire();
-    defer self.reach_marks.release(&interface_vars);
-    var interface_collected = false;
+    if (copies.items.items.len == 0) return;
+
+    // Replacing a requirement changes which ones a receiver lists and relates
+    // no types, so every class is the same throughout.
+    var live_copies: LiveCopies = .{};
+    defer live_copies.deinit(self.gpa);
+    for (copies.items.items, 0..) |copy, copy_index| {
+        if (builtin.is_test) self.test_same_method_visits += 1;
+        const receiver_root = self.types.resolveVar(copy.receiver_var).var_;
+        const template_root = self.types.resolveVar(copy.origin_fn_var).var_;
+        const first = try live_copies.first.getOrPut(self.gpa, .{ .receiver = receiver_root, .template = template_root });
+        if (!first.found_existing) first.value_ptr.* = @intCast(copy_index);
+        try live_copies.members.put(self.gpa, .{
+            .receiver = receiver_root,
+            .template = template_root,
+            .copy = self.types.resolveVar(copy.requirement.constraint.fn_var).var_,
+        }, {});
+    }
+    var escaping: ?collections.DenseMap(Var, void) = null;
+    defer if (escaping) |*templates| templates.deinit();
     var rewritten: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
     defer rewritten.deinit(self.gpa);
-    var visited = std.AutoHashMap(Var, void).init(self.gpa);
-    defer visited.deinit();
+    var held = collections.DenseMap(Var, void).init(self.gpa);
+    defer held.deinit();
 
-    for (copies.items) |first_copy| {
-        const resolved = self.types.resolveVar(first_copy.receiver_var);
+    for (copies.items.items, 0..) |receiver_copy, receiver_copy_index| {
+        const resolved = self.types.resolveVar(receiver_copy.receiver_var);
+        if (copies.by_receiver.get(resolved.var_).?.first != receiver_copy_index) continue;
         const flex = switch (resolved.desc.content) {
             .flex => |flex| flex,
             .rigid, .alias, .structure, .field_presence, .err => continue,
         };
-        if ((try visited.getOrPut(resolved.var_)).found_existing) continue;
         const attached = self.types.sliceStaticDispatchConstraints(flex.constraints);
 
         rewritten.clearRetainingCapacity();
+        // The callables the receiver lists, before and after.
+        held.clearRetainingCapacity();
+        for (attached) |constraint| try held.put(self.types.resolveVar(constraint.fn_var).var_, {});
         var replaced = false;
         for (attached) |constraint| {
+            if (builtin.is_test) self.test_same_method_visits += 1;
             const template_root = self.types.resolveVar(constraint.fn_var);
-            if (template_root.desc.rank != .generalized) {
-                try rewritten.append(self.gpa, constraint);
-                continue;
-            }
-            const copy = for (copies.items) |candidate| {
-                if (!self.types.variableHasRoot(candidate.receiver_var, resolved.var_)) continue;
-                if (self.types.callableHasRoot(candidate.origin_fn_var, template_root.var_)) break candidate;
-            } else {
+            const copy_index = (if (template_root.desc.rank == .generalized)
+                live_copies.first.get(.{ .receiver = resolved.var_, .template = template_root.var_ })
+            else
+                null) orelse {
                 try rewritten.append(self.gpa, constraint);
                 continue;
             };
-            if (!interface_collected) {
-                for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
-                interface_collected = true;
-            }
-            if (self.nestedTemplateEscapes(template_root.var_, &interface_vars)) {
+            const live = copies.items.items[copy_index].requirement.constraint;
+            if (escaping == null) escaping = try self.nestedTemplatesThatEscape(roots, rank);
+            if (escaping.?.contains(template_root.var_)) {
                 try rewritten.append(self.gpa, constraint);
                 continue;
             }
             replaced = true;
-            const live = copy.requirement.constraint;
             try self.replaced_templates.append(self.gpa, .{ .template_fn_var = constraint.fn_var, .live_fn_var = live.fn_var });
-            try self.appendTemplatesBetween(template_root.var_, resolved.var_, copies.items, live.fn_var);
-            const live_root = self.types.resolveVar(live.fn_var).var_;
-            const already = for (rewritten.items) |kept| {
-                if (self.types.callableHasRoot(kept.fn_var, live_root)) break true;
-            } else for (attached) |other| {
-                if (self.types.callableHasRoot(other.fn_var, live_root)) break true;
-            } else false;
-            if (!already) try rewritten.append(self.gpa, live);
+            try self.appendTemplatesBetween(template_root.var_, resolved.var_, &live_copies, live.fn_var);
+            const live_entry = try held.getOrPut(self.types.resolveVar(live.fn_var).var_);
+            if (!live_entry.found_existing) try rewritten.append(self.gpa, live);
         }
         if (!replaced) continue;
         const range = try self.types.appendStaticDispatchConstraints(rewritten.items);
         try self.types.setVarContent(resolved.var_, .{ .flex = flex.withConstraints(range) });
     }
 }
+
+/// The live copies at a boundary by class: the first one of each template on
+/// each receiver, and every one.
+const LiveCopies = struct {
+    first: std.AutoHashMapUnmanaged(struct { receiver: Var, template: Var }, u32) = .empty,
+    members: std.AutoHashMapUnmanaged(struct { receiver: Var, template: Var, copy: Var }, void) = .empty,
+    /// The first of `Check.nested_template_links` that descends from each
+    /// template, and the next one after each link; read once they are needed.
+    links: collections.DenseMapUnmanaged(Var, u32) = .empty,
+    next_link: std.ArrayListUnmanaged(collections.OptionalU32) = .empty,
+    links_read: bool = false,
+
+    fn deinit(self: *LiveCopies, gpa: Allocator) void {
+        self.first.deinit(gpa);
+        self.members.deinit(gpa);
+        self.links.deinit(gpa);
+        self.next_link.deinit(gpa);
+    }
+};
 
 /// Record, for identification with `live_fn_var`, every nested scheme's
 /// requirement that lies between the creation template `template_root` and
@@ -52545,55 +52644,82 @@ fn appendTemplatesBetween(
     self: *Self,
     template_root: Var,
     receiver_root: Var,
-    copies: []const SameMethodCopy,
+    live_copies: *LiveCopies,
     live_fn_var: Var,
 ) Allocator.Error!void {
-    if (self.nested_template_links.items.len == 0) return;
-    const first = self.replaced_templates.items.len;
+    const all_links = self.nested_template_links.items;
+    if (all_links.len == 0) return;
+    if (!live_copies.links_read) {
+        live_copies.links_read = true;
+        try live_copies.next_link.resize(self.gpa, all_links.len);
+        var index = all_links.len;
+        while (index > 0) {
+            index -= 1;
+            if (builtin.is_test) self.test_same_method_visits += 1;
+            const entry = try live_copies.links.getOrPut(self.gpa, self.types.resolveVar(all_links[index].origin_fn_var).var_);
+            live_copies.next_link.items[index] = if (entry.found_existing) .some(entry.value_ptr.*) else .none;
+            entry.value_ptr.* = @intCast(index);
+        }
+    }
+    const first_link = live_copies.links.get(template_root) orelse return;
+    var between = collections.DenseMap(Var, void).init(self.gpa);
+    defer between.deinit();
     var grew = true;
     while (grew) {
         grew = false;
-        for (self.nested_template_links.items) |link| {
-            if (!self.types.callableHasRoot(link.origin_fn_var, template_root)) continue;
-            const between = self.types.resolveVar(link.template_fn_var).var_;
-            const recorded = for (self.replaced_templates.items[first..]) |entry| {
-                if (self.types.callableHasRoot(entry.template_fn_var, between)) break true;
-            } else false;
-            if (recorded) continue;
+        var next: collections.OptionalU32 = .some(first_link);
+        while (next.get()) |index| {
+            if (builtin.is_test) self.test_same_method_visits += 1;
+            next = live_copies.next_link.items[index];
+            const link = all_links[index];
+            const link_template_root = self.types.resolveVar(link.template_fn_var).var_;
+            if (between.contains(link_template_root)) continue;
             const copy_root = self.types.resolveVar(link.copy_fn_var).var_;
-            const copy_is_live = for (copies) |copy| {
-                if (!self.types.variableHasRoot(copy.receiver_var, receiver_root)) continue;
-                if (!self.types.callableHasRoot(copy.origin_fn_var, template_root)) continue;
-                if (self.types.callableHasRoot(copy.requirement.constraint.fn_var, copy_root)) break true;
-            } else for (self.replaced_templates.items[first..]) |entry| {
-                if (self.types.callableHasRoot(entry.template_fn_var, copy_root)) break true;
-            } else false;
-            if (!copy_is_live) continue;
+            if (!between.contains(copy_root) and
+                !live_copies.members.contains(.{ .receiver = receiver_root, .template = template_root, .copy = copy_root })) continue;
             try self.replaced_templates.append(self.gpa, .{ .template_fn_var = link.template_fn_var, .live_fn_var = live_fn_var });
+            try between.put(link_template_root, {});
             grew = true;
         }
     }
 }
 
-/// Whether a definition that holds the creation template `template_root`, or
-/// a copy of it, as a requirement of its own scheme has a type reachable
-/// through the closing boundary's interface. A scheme dropped when its
-/// definition left scope is no longer in the index, and escaped nothing.
-fn nestedTemplateEscapes(
-    self: *Self,
-    template_root: Var,
-    interface_vars: *const collections.EpochBitSet(Var, .unlisted),
-) bool {
-    for (self.type_schemes.items) |scheme| {
-        if (!interface_vars.contains(self.types.resolveVar(scheme.root_var).var_)) continue;
-        for (scheme.dispatch_requirements.items) |requirement| {
-            const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
-            if (fn_var.isRootedAt(template_root)) return true;
-            if (fn_var.desc.rank != .generalized) continue;
-            if (self.types.callableHasRoot(requirement.structural_origin.constraint_fn_var, template_root)) return true;
+/// The creation templates that a nested definition holds, or holds a copy of,
+/// as a requirement of its own scheme when that definition has a type reachable
+/// through the closing boundary's interface. Only a definition inside the
+/// boundary can hold one, and the scheme of one that left scope is no longer
+/// in the index and escaped nothing.
+fn nestedTemplatesThatEscape(self: *Self, roots: []const BoundaryRoot, rank: Rank) Allocator.Error!collections.DenseMap(Var, void) {
+    var templates = collections.DenseMap(Var, void).init(self.gpa);
+    errdefer templates.deinit();
+    var interface_vars = self.reach_marks.acquire();
+    defer self.reach_marks.release(&interface_vars);
+    for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
+    for (roots) |root| {
+        for ([_]Var{ root.owner, root.interface }) |root_var| {
+            if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| try self.appendHeldTemplates(scheme_idx, &templates);
         }
     }
-    return false;
+    const first_nested = @min(@as(usize, @backingInt(rank)) + 1, self.nested_schemes.items.len);
+    for (self.nested_schemes.items[first_nested..]) |schemes| {
+        for (schemes.items) |nested| {
+            if (builtin.is_test) self.test_same_method_visits += 1;
+            const scheme_idx = self.typeSchemeIndexForRoot(nested.root_var) orelse continue;
+            if (!interface_vars.contains(self.types.resolveVar(self.type_schemes.items[scheme_idx].root_var).var_)) continue;
+            try self.appendHeldTemplates(scheme_idx, &templates);
+        }
+    }
+    return templates;
+}
+
+/// Add the callable of each requirement of a scheme, and the creation template
+/// of each quantified one.
+fn appendHeldTemplates(self: *Self, scheme_idx: usize, templates: *collections.DenseMap(Var, void)) Allocator.Error!void {
+    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+        const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
+        try templates.put(fn_var.var_, {});
+        if (fn_var.desc.rank == .generalized) try templates.put(self.types.resolveVar(requirement.structural_origin.constraint_fn_var).var_, {});
+    }
 }
 
 /// Identify each replaced template with the live requirement that replaced it,
@@ -52619,44 +52745,72 @@ fn identifyReplacedTemplates(self: *Self, env: *Env) Allocator.Error!void {
 
     // The uses that copied a replaced template, found before identification
     // makes a template's root the enclosing definition's own requirement,
-    // which that definition's uses copy too.
-    var template_roots = collections.DenseMap(Var, void).init(self.gpa);
-    defer template_roots.deinit();
+    // which that definition's uses copy too. Each is linked from the first
+    // template it copied.
+    const NestedUse = struct { record: u32, next: collections.OptionalU32 };
+    var first_use_by_template = collections.DenseMap(Var, collections.OptionalU32).init(self.gpa);
+    defer first_use_by_template.deinit();
     for (self.replaced_templates.items) |replaced| {
-        try template_roots.put(self.types.resolveVar(replaced.template_fn_var).var_, {});
+        try first_use_by_template.put(self.types.resolveVar(replaced.template_fn_var).var_, .none);
     }
-    var nested_uses: std.ArrayListUnmanaged(u32) = .empty;
+    var nested_uses: std.ArrayListUnmanaged(NestedUse) = .empty;
     defer nested_uses.deinit(self.gpa);
     const records = self.cir.scheme_uses.items();
     const pairs = self.cir.scheme_use_pairs.items();
     for (records, 0..) |record, record_index| {
         for (pairs[record.pairs_start..][0..record.pairs_len]) |pair| {
-            if (!template_roots.contains(self.types.resolveVar(@fromBackingInt(pair.old_var)).var_)) continue;
-            try nested_uses.append(self.gpa, @intCast(record_index));
+            const first_use = first_use_by_template.getPtr(self.types.resolveVar(@fromBackingInt(pair.old_var)).var_) orelse continue;
+            const use_index: u32 = @intCast(nested_uses.items.len);
+            try nested_uses.append(self.gpa, .{ .record = @intCast(record_index), .next = first_use.* });
+            first_use.* = .some(use_index);
             break;
         }
     }
+    const uses_of = try self.gpa.alloc(collections.OptionalU32, self.replaced_templates.items.len);
+    defer self.gpa.free(uses_of);
+    for (self.replaced_templates.items, uses_of) |replaced, *first_use| {
+        first_use.* = first_use_by_template.get(self.types.resolveVar(replaced.template_fn_var).var_).?;
+    }
 
-    for (self.replaced_templates.items) |replaced| {
+    // Many templates can share one live requirement. Each one's uses are
+    // related before the next is identified, so the variables they all share
+    // never list more than one template's requirements beside their own.
+    for (self.replaced_templates.items, uses_of) |replaced, first_use| {
         if (self.types.sameCallable(replaced.template_fn_var, replaced.live_fn_var)) continue;
-        if (try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env)) continue;
-        std.debug.assert(self.problems.problems.items.len != 0);
-        try self.markStaticDispatchFnRejected(replaced.template_fn_var);
+        if (!try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env)) {
+            std.debug.assert(self.problems.problems.items.len != 0);
+            try self.markStaticDispatchFnRejected(replaced.template_fn_var);
+            continue;
+        }
+        var next = first_use;
+        while (next.get()) |use_index| {
+            const use = nested_uses.items[use_index];
+            next = use.next;
+            const record = records[use.record];
+            _ = try self.relateIdentifiedUse(pairs[record.pairs_start..][0..record.pairs_len], env);
+        }
     }
 
     var related_any = true;
     while (related_any) {
         related_any = false;
-        for (nested_uses.items) |record_index| {
-            const record = records[record_index];
-            const use_pairs = pairs[record.pairs_start..][0..record.pairs_len];
-            for (use_pairs) |variable_pair| {
-                const variable = self.types.resolveVar(@fromBackingInt(variable_pair.old_var));
-                if (!self.types.classHasRoot(@fromBackingInt(variable_pair.fresh_var), variable.var_)) continue;
-                if (try self.relateIdentifiedVariableRequirements(variable.var_, use_pairs, env)) related_any = true;
-            }
+        for (nested_uses.items) |use| {
+            const record = records[use.record];
+            if (try self.relateIdentifiedUse(pairs[record.pairs_start..][0..record.pairs_len], env)) related_any = true;
         }
     }
+}
+
+/// Relate the requirements of each variable of a nested definition that is
+/// identified with the one the use recorded by `use_pairs` gave it.
+fn relateIdentifiedUse(self: *Self, use_pairs: []const ModuleEnv.SchemeUsePair, env: *Env) Allocator.Error!bool {
+    var related_any = false;
+    for (use_pairs) |variable_pair| {
+        const variable = self.types.resolveVar(@fromBackingInt(variable_pair.old_var));
+        if (!self.types.classHasRoot(@fromBackingInt(variable_pair.fresh_var), variable.var_)) continue;
+        if (try self.relateIdentifiedVariableRequirements(variable.var_, use_pairs, env)) related_any = true;
+    }
+    return related_any;
 }
 
 /// `variable` is a nested definition's variable identified with the one a use
@@ -52726,7 +52880,7 @@ fn collectSameMethodCopies(
     self: *Self,
     roots: []const BoundaryRoot,
     rank: Rank,
-    out: *std.ArrayListUnmanaged(SameMethodCopy),
+    out: *SameMethodCopies,
 ) Allocator.Error!void {
     out.clearRetainingCapacity();
     for (roots) |root| {
@@ -52741,7 +52895,7 @@ fn appendSameMethodCopy(
     self: *Self,
     requirement: SchemeDispatchRequirement,
     rank: Rank,
-    out: *std.ArrayListUnmanaged(SameMethodCopy),
+    out: *SameMethodCopies,
 ) Allocator.Error!void {
     const constraint = requirement.constraint;
     if (requirement.deferred_generated_codec) return;
@@ -52750,7 +52904,7 @@ fn appendSameMethodCopy(
     if (self.settled_static_dispatch_constraint_fns.contains(constraint.fn_var)) return;
     const receiver = self.types.resolveVar(requirement.receiver_var);
     if (receiver.desc.content != .flex or receiver.desc.rank != rank) return;
-    try out.append(self.gpa, .{
+    try out.append(self.gpa, receiver.var_, .{
         .receiver_var = requirement.receiver_var,
         .requirement = .{ .constraint = constraint, .use_expr = requirement.failure_expr.get() },
         .origin_fn_var = requirement.structural_origin.constraint_fn_var,
