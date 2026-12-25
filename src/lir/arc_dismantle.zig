@@ -3844,10 +3844,16 @@ fn paramPlaceUsedAfterCall(
     var sig = solution.sigOf(proc);
     sig.borrowed_params &= ~(arc_sig.paramBit(root_position) orelse dismantleInvariant("ARC dismantle parameter benefit beyond the tracked positions"));
     scratch.place_carriers.clearRetainingCapacity();
+    // The units ARC's owned-variant overrides make recursive tail arguments
+    // move (`installOwnedBindingOverrides`).
     for (solution.tailCallsOf(proc)) |*tail_call| {
-        for (0..arc_sig.tracked_param_count) |carried| {
-            const carrier = tail_call.carrier(carried) orelse continue;
-            if (!tail_call.argumentOutlivesScc(carried, sig)) try scratch.place_carriers.append(gpa, carrier);
+        const tail_args = store.getLocalSpan(store.getCFStmtImmediate(tail_call.stmt).assign_call.args);
+        for (0..@min(GuardedList.borrowLen(tail_args), arc_sig.tracked_param_count)) |carried| {
+            const argument = GuardedList.at(tail_args, carried);
+            if (!solution.isBorrowed(argument)) continue;
+            if (tail_call.argumentOutlivesScc(carried, sig)) continue;
+            if (result.projectionUnitOf(argument) != null) continue;
+            try scratch.place_carriers.append(gpa, solution.unitLocalOf(argument));
         }
     }
     scratch.place_leaders.clearRetainingCapacity();
