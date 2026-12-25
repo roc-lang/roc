@@ -350,8 +350,9 @@ const ContentDigester = struct {
     /// `def_idx` is a definition of whichever artifact registered it, and its
     /// `callable_ty` is its own declared type in the target module's store, so
     /// neither is written. A procedure is named by its owning artifact's refs,
-    /// a local procedure by its lexical site in the artifact declaring it, and a structural target by its kind, which with
-    /// the edge's dispatcher fixes its implementation.
+    /// a local procedure by its lexical site in the artifact declaring it, and
+    /// a structural target by its kind, which with the edge's dispatcher fixes
+    /// its implementation.
     fn writeTarget(self: *ContentDigester, target: dispatch.MethodTarget) void {
         self.writeU8(@backingInt(std.meta.activeTag(target.kind)));
         switch (target.kind) {
