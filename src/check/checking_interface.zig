@@ -168,6 +168,9 @@ const Publication = struct {
     /// The interface under construction.
     projected: can.ModuleInterface,
     copied: collections.EpochMap(Var, Var),
+    /// Checking a module's bodies merges equal types into one class, and an
+    /// interface can be published before that.
+    finished: copy_import.FinishedTypes,
     seen_nodes: collections.DenseMap(CIR.Node.Idx, void),
     seen_annos: collections.DenseMap(CIR.TypeAnno.Idx, void),
     slots: collections.DenseMap(CIR.Node.Idx, u32),
@@ -187,6 +190,7 @@ const Publication = struct {
             .scope = scope,
             .projected = projected,
             .copied = collections.EpochMap(Var, Var).init(env.gpa),
+            .finished = copy_import.FinishedTypes.init(env.gpa),
             .seen_nodes = collections.DenseMap(CIR.Node.Idx, void).init(env.gpa),
             .seen_annos = collections.DenseMap(CIR.TypeAnno.Idx, void).init(env.gpa),
             .slots = collections.DenseMap(CIR.Node.Idx, u32).init(env.gpa),
@@ -200,6 +204,7 @@ const Publication = struct {
     fn deinit(self: *Publication) void {
         self.projected.deinit(self.env.gpa);
         self.copied.deinit();
+        self.finished.deinit();
         self.seen_nodes.deinit();
         self.seen_annos.deinit();
         self.slots.deinit();
@@ -368,6 +373,7 @@ const Publication = struct {
             source,
             &self.copied,
             null,
+            &self.finished,
             .of(self.env),
             .ofInterface(&self.projected, self.env.gpa),
             self.env.gpa,
@@ -686,6 +692,7 @@ const Publication = struct {
                 &self.projected.types,
                 &.{@backingInt(owner.owner)},
                 &self.copied,
+                &self.finished,
                 .of(env),
                 .ofInterface(&self.projected, env.gpa),
                 env.gpa,

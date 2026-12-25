@@ -6662,6 +6662,17 @@ reports is held until the second part reaches that group. Checking a module
 gives the same result, and the same reports in the same order, as checking its
 groups in dependency order.
 
+Checking a module's bodies merges equal types into one class: every definition
+that mentions a module's `State` record ends up holding the same one. An
+interface published early is written before that, so writing an interface shares
+equal finished types itself (`copy_import.FinishedTypes`), and an importer copies
+and relates each of them once. A finished type reaches no variable, no error, no
+undecided effect and no row a use can still decide. Only a type with parts is
+shared: a record, tag union, tuple, applied nominal type, or an alias of one. The
+end of a row, a function, and a type that is just a name each keep a class per
+position, because a relation can mark or reject such a class on behalf of that
+position alone.
+
 The coordinator starts a module once every import has published its interface. If
 an import is not complete when the module's second part ends, the module waits as
 a `ModuleCheck` and its third part is a task of its own. A build with a cache
