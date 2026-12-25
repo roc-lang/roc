@@ -17319,7 +17319,9 @@ Builtin :: [].{
 			## ```
 			rem_by : Dec, Dec -> Dec
 
-			## Return the absolute difference between two [Dec] values.
+			## Return the absolute difference between two [Dec] values. Crashes if the
+			## difference is greater than [Dec.highest], as in
+			## `Dec.abs_diff(Dec.lowest, 0)`.
 			## ```roc
 			## expect Dec.abs_diff(2.5, 5.0) == 2.5
 			##

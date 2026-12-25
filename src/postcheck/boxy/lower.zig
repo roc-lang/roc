@@ -4717,7 +4717,7 @@ pub const Program = struct {
         const payload = compile_time_root.payloadFor(.boxy);
         if (argument.site.kind == .constant_instance and payload == .const_node)
             return try self.rootRestoreWorker(module_index, root, ty);
-        if (payload == .pending and !argument.validate_only and self.evaluatesRoot(module_index, root))
+        if ((payload == .pending or payload == .unevaluated) and !argument.validate_only and self.evaluatesRoot(module_index, root))
             return try self.rootSlotThunkWorker(module_index, root, ty);
         const wrapper = self.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
             invariant("a literal argument root has no entry wrapper");
@@ -4881,10 +4881,15 @@ pub const Program = struct {
     /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
     /// no checked edge names: a frame deriving its literal arguments from
     /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so any of them serves. A sealed root is one of
-    /// them: its type's variables no use fixes take their one sealed type
-    /// here, as they do in the reading frame (design.md "Literal
-    /// Arguments").
+    /// type holds one value, so the read takes the first whose value this
+    /// program has, stored or evaluated by this program. A root of a module
+    /// whose evaluation comes after this program's (an app's root, read by
+    /// the platform's evaluation) has neither, and is taken only where every
+    /// root is such a one: code this program lowers can read an instance it
+    /// does not evaluate, which the constant's wrapper computes where it is
+    /// reached (`rootThunkEntry`). A sealed root is one of them: its type's
+    /// variables no use fixes take their one sealed type here, as they do in
+    /// the reading frame (design.md "Literal Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
         if (self.constant_instances == null) {
@@ -4896,12 +4901,23 @@ pub const Program = struct {
                     if (argument.site.kind != .constant_instance) continue;
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
-                    if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .root = root.id };
+                    if (!entry.found_existing or (!self.hasRootValue(entry.value_ptr.*) and self.hasRootValue(.{ .module = view.index, .root = root.id })))
+                        entry.value_ptr.* = .{ .module = view.index, .root = root.id };
                 }
             }
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether this program has the value of compile-time root `key`: the
+    /// root stores it, or this program evaluates the root.
+    fn hasRootValue(self: *const Program, key: RootSlotKey) bool {
+        return switch (self.module(key.module).view.compile_time_roots.root(key.root).payloadFor(.boxy)) {
+            .const_node => true,
+            .pending, .unevaluated => self.evaluatesRoot(key.module, key.root),
+            .fn_value, .discarded, .expect, .runtime => false,
+        };
     }
 
     /// Whether this program evaluates compile-time root `root` of module
