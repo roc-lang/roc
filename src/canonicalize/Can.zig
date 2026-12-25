@@ -74,6 +74,8 @@ pub const ModuleInitContext = struct {
     compiler_version: ?[]const u8 = null,
     /// How this module's compile-time roots are established. See `Validation`.
     validation: Validation = .checking,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: ModuleEnv.ExpectDiagrams = .effectful,
     /// Whether this file is the build's entry module: the file the compiler was
     /// pointed at, rather than a module discovered inside some package.
     ///
@@ -1070,6 +1072,7 @@ fn initInternal(
 ) std.mem.Allocator.Error!Self {
     // Use env.gpa for all allocations since internal methods use self.env.gpa
     const gpa = env.gpa;
+    if (maybe_context) |context| env.expect_diagrams = context.expect_diagrams;
 
     // Create the canonicalizer with scopes
     var result = Self{
@@ -2799,17 +2802,10 @@ fn registerTypeDecl(
     // A nested type binds its plain name in the enclosing block's scope.
     // References from elsewhere qualify it, and resolve through its type path.
     if (parent_name != null) {
-        // The unqualified name shadows an auto-imported builtin type wherever
-        // it is visible. Its bindings carry no diagnostics, so the declaration
-        // reports that once, here.
-        if (!is_redeclaration and self.lookupBuiltinAutoImportedType(type_header.name) != null) {
-            try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
-                .name = type_header.name,
-                .region = region,
-            } });
-        }
+        const block_scope_idx = self.currentScopeIdx();
+        if (!is_redeclaration) try self.reportShadowedType(block_scope_idx, type_header.name, region);
         try self.introduceAssociatedTypeAliasInScope(
-            self.scopes.items.len - 1,
+            block_scope_idx,
             type_header.name,
             type_decl_stmt_idx,
         );
@@ -3020,14 +3016,22 @@ fn pushTypeRedeclarationForBinding(
     }
 }
 
+/// What a type declaration's plain name shadows.
+const ShadowedType = union(enum) {
+    /// A type the compiler auto-imports.
+    builtin,
+    /// A declaration or import written in this module, and where.
+    source: Region,
+};
+
 fn pushTypeShadowingWarning(
     self: *Self,
     name_ident: Ident.Idx,
     region: Region,
-    shadowed: Scope.TypeBinding,
+    shadowed: ShadowedType,
 ) std.mem.Allocator.Error!void {
     switch (shadowed) {
-        .external_nominal => |external| if (self.externalTypeBindingIsCompilerBuiltin(external)) {
+        .builtin => {
             // A type named after a reserved module name is already covered by
             // the module's `module_name_reserved` error.
             if (name_ident.eql(self.env.display_module_name_idx) and self.moduleNameIsReserved()) return;
@@ -3035,42 +3039,99 @@ fn pushTypeShadowingWarning(
                 .name = name_ident,
                 .region = region,
             } });
-        } else {
-            try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
-                .name = name_ident,
-                .region = region,
-                .original_region = external.origin_region,
-            } });
         },
-        .local_nominal, .local_alias, .local_where_alias, .associated_nominal => try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
+        .source => |original_region| try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
             .name = name_ident,
             .region = region,
-            .original_region = self.typeBindingOriginalRegion(shadowed),
+            .original_region = original_region,
         } }),
     }
 }
 
+/// Report the type that a declaration binding `name` in scope `scope_idx`
+/// shadows, if there is one. A declaration reports this once, when it is
+/// registered.
+fn reportShadowedType(
+    self: *Self,
+    scope_idx: usize,
+    name: Ident.Idx,
+    region: Region,
+) std.mem.Allocator.Error!void {
+    const shadowed = self.shadowedType(scope_idx, name) orelse return;
+    try self.pushTypeShadowingWarning(name, region, shadowed);
+}
+
+/// The nearest type outside scope `scope_idx` that `name` means there. A
+/// declaration of an enclosing whole-scope block or of the module counts
+/// whether or not canonicalization has reached it, so what a name shadows does
+/// not depend on which of two declarations is written first.
+fn shadowedType(self: *Self, scope_idx: usize, name: Ident.Idx) ?ShadowedType {
+    if (scope_idx == 0) return null;
+
+    const decl_index = &self.parse_ir.decl_index;
+    const enclosing_decl = blk: {
+        var maybe_entry_idx = self.active_decl_types.get(name);
+        while (maybe_entry_idx) |entry_idx| {
+            const entry = self.active_decl_type_entries.items[entry_idx];
+            if (entry.binding.canonical_scope < scope_idx) break :blk entry;
+            maybe_entry_idx = entry.previous;
+        }
+        break :blk null;
+    };
+
+    var outer_idx = scope_idx;
+    while (outer_idx > 0) {
+        outer_idx -= 1;
+        if (enclosing_decl) |entry| {
+            if (entry.binding.canonical_scope == outer_idx) {
+                return .{ .source = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
+            }
+        }
+        const location = self.typeBindingLocationInScope(outer_idx, name) orelse continue;
+        switch (location.binding.*) {
+            .external_nominal => |external| if (!self.externalTypeBindingIsCompilerBuiltin(external)) {
+                return .{ .source = external.origin_region };
+            },
+            // At the top level, this binding is the plain name of a type
+            // nested in the module's main type. That type is declared inside
+            // the main type's block, so a declaration outside that block does
+            // not shadow it, and inside the block it is an enclosing
+            // declaration or the declaration being reported.
+            .associated_nominal => |stmt| if (outer_idx > 0) {
+                return .{ .source = self.env.store.getStatementRegion(stmt) };
+            },
+            .local_nominal, .local_alias, .local_where_alias => |stmt| {
+                return .{ .source = self.env.store.getStatementRegion(stmt) };
+            },
+        }
+    }
+
+    // An import binds its name when it is canonicalized, yet names the import
+    // throughout the module.
+    if (self.active_decl_import_aliases.get(name)) |entry_idx| {
+        const entry = self.active_decl_import_alias_entries.items[entry_idx];
+        return .{ .source = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
+    }
+
+    return if (self.lookupBuiltinAutoImportedType(name) != null) .builtin else null;
+}
+
 fn handleTypeBindingDecision(
     self: *Self,
+    scope_idx: usize,
     name_ident: Ident.Idx,
     region: Region,
     decision: Scope.TypeBindingDecision,
-    report_parent_shadowing: bool,
 ) std.mem.Allocator.Error!void {
     switch (decision) {
-        .inserted,
         .idempotent_current,
         .narrowed_import_alias,
         => {},
-        .inserted_shadowing_parent => |shadowed| {
-            if (report_parent_shadowing) {
-                try self.pushTypeShadowingWarning(name_ident, region, shadowed);
-            }
-        },
+        .inserted => try self.reportShadowedType(scope_idx, name_ident, region),
         .replaced_current_external => |external| {
             const existing = Scope.TypeBinding{ .external_nominal = external };
             if (self.externalTypeBindingIsCompilerBuiltin(external)) {
-                try self.pushTypeShadowingWarning(name_ident, region, existing);
+                try self.pushTypeShadowingWarning(name_ident, region, .builtin);
             } else {
                 try self.pushTypeRedeclarationForBinding(existing, name_ident, region);
             }
@@ -3248,7 +3309,7 @@ fn putTypeBindingInScope(
         name_ident,
         localTypeBindingInputForKind(kind, stmt_idx),
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision);
 }
 
 /// The statement of the parser declaration `decl_idx`, preparing a placeholder
@@ -4377,11 +4438,16 @@ const ExprFinishExpectCaptureWork = struct {
 };
 
 /// Begin capturing the intermediate values of the top-level `expect` whose
-/// body is `body`. Called after `enterExpect`, whose `exitExpect` restores
-/// the capture state this replaces. The caller ends it with
-/// `finishExpectCaptureRoot`, `recordExpectCaptures` and
+/// body is `body`, or return null when this module does not diagram an expect
+/// of its kind (`ModuleEnv.expect_diagrams`). Called after `enterExpect`,
+/// whose `exitExpect` restores the capture state this replaces. The caller
+/// ends it with `finishExpectCaptureRoot`, `recordExpectCaptures` and
 /// `destroyExpectCapture`.
-fn beginExpectCapture(self: *Self, body: AST.Expr.Idx) std.mem.Allocator.Error!*ExpectCapture {
+fn beginExpectCapture(self: *Self, kind: AST.ExpectKind, body: AST.Expr.Idx) std.mem.Allocator.Error!?*ExpectCapture {
+    switch (self.env.expect_diagrams) {
+        .effectful => if (kind == .pure) return null,
+        .every => {},
+    }
     const capture = try self.env.gpa.create(ExpectCapture);
     errdefer self.env.gpa.destroy(capture);
     capture.* = .{
@@ -4929,7 +4995,7 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
 fn canonicalizeAssociatedExpectNow(self: *Self, work: AssociatedExpectWork) std.mem.Allocator.Error!void {
     const saved_expect = self.enterExpect(if (work.owner_is_module_visible) .top_level else .@"inline");
     defer self.exitExpect(saved_expect);
-    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.body) else null;
+    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.kind, work.expect.body) else null;
     defer if (capture) |owned| self.destroyExpectCapture(owned);
 
     const body = try self.canonicalizeExpr(work.expect.body);
@@ -5002,8 +5068,10 @@ fn canonicalizeAssociatedItems(
                 const nested_type_decl_idx = nested_registration.stmt_idx;
 
                 // A type nested in a block-local type is itself a local type
-                // declaration, listed in `all_statements` like its owner.
-                if (block_context != null and !nested_registration.is_redeclaration) {
+                // declaration, listed in `all_statements` like its owner. A
+                // redeclaration is listed too: it is checked like any other
+                // declaration, and its own members name it.
+                if (block_context != null) {
                     try self.scratch_local_type_decls.append(self.env.gpa, nested_type_decl_idx);
                 }
 
@@ -5598,12 +5666,12 @@ pub fn canonicalizeFile(
 
                 const saved_expect = self.enterExpect(.top_level);
                 defer self.exitExpect(saved_expect);
-                const capture = try self.beginExpectCapture(e.body);
-                defer self.destroyExpectCapture(capture);
+                const capture = try self.beginExpectCapture(e.kind, e.body);
+                defer if (capture) |owned| self.destroyExpectCapture(owned);
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
-                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx, region);
+                const expect_body = if (capture) |active| try self.finishExpectCaptureRoot(active, can_expect.idx, region) else can_expect.idx;
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
@@ -5611,7 +5679,7 @@ pub fn canonicalizeFile(
                     .kind = topLevelExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
-                try self.recordExpectCaptures(capture, expect_stmt_idx);
+                if (capture) |active| try self.recordExpectCaptures(active, expect_stmt_idx);
                 try self.env.store.addScratchStatement(expect_stmt_idx);
             },
             .@"for" => |for_stmt| {
@@ -5729,11 +5797,15 @@ pub fn canonicalizeFile(
                                 self.destructuredLiteralShapesMatch(decl.pattern, decl.body) and
                                 try self.destructuredLiteralPatternBindsName(decl.pattern, name_ident);
 
-                            if (names_match) {
+                            if (names_match and skipped_malformed) {
+                                // The malformed statements in between mean the annotation had
+                                // parse errors, so it is not attached (to avoid confusing type
+                                // mismatch errors). The next iteration canonicalizes the decl
+                                // outside this annotation's type variable scope: a def the
+                                // annotation does not annotate must not see its type variables.
+                            } else if (names_match) {
                                 i = next_i;
-                                // If we skipped malformed statements, the annotation had parse errors;
-                                // don't attach it (to avoid confusing type mismatch errors).
-                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, if (skipped_malformed) null else TypeAnnoIdent{
+                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, TypeAnnoIdent{
                                     .name = name_ident,
                                     .anno_idx = type_anno_idx,
                                     .where = where_clauses,
@@ -7380,7 +7452,7 @@ fn processRequiresEntries(self: *Self, requires_entries: AST.RequiresEntry.Span)
                 alias.alias_name,
                 Scope.TypeBindingInput{ .local_alias = alias.alias_stmt_idx },
             );
-            try self.handleTypeBindingDecision(alias.alias_name, alias_region, alias_decision, true);
+            try self.handleTypeBindingDecision(0, alias.alias_name, alias_region, alias_decision);
         }
 
         // Store the required type in the module env
@@ -13850,7 +13922,7 @@ fn runExprKernel(
                 .expect_body => |expect_work| {
                     const saved_expect = self.enterExpect(if (expect_work.owner_is_module_visible) .top_level else .@"inline");
                     errdefer self.exitExpect(saved_expect);
-                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.body) else null;
+                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.kind, expect_work.expect.body) else null;
                     errdefer if (capture) |owned| self.destroyExpectCapture(owned);
                     try stacks.push(.finish_associated_expect, frame_allocator, .{
                         .work = expect_work,
@@ -19361,12 +19433,18 @@ fn canonicalizePatternInGroup(
                     });
                 },
                 .tuple => |e| {
-                    try stacks.push(.tuple_next, frame_allocator, .{
-                        .patterns = e.patterns,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
-                        .scratch_top = self.env.store.scratchPatternTop(),
-                        .next = 0,
-                    });
+                    const items = self.parse_ir.store.patternSlice(e.patterns);
+                    if (items.len == 1) {
+                        // A single pattern in parentheses is just that pattern.
+                        try stacks.push(.parse, frame_allocator, items[0]);
+                    } else {
+                        try stacks.push(.tuple_next, frame_allocator, .{
+                            .patterns = e.patterns,
+                            .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                            .scratch_top = self.env.store.scratchPatternTop(),
+                            .next = 0,
+                        });
+                    }
                 },
                 .list => |e| {
                     try stacks.push(.list_next, frame_allocator, .{
@@ -20120,6 +20198,12 @@ const TypeAnnoCtx = struct {
         return self.type == .type_decl_anno and self.found_underscore;
     }
 
+    /// The kind of declaration whose body this annotation is, for diagnostics
+    /// about the body. Only meaningful for `.type_decl_anno`.
+    pub fn declaredBodyKind(self: TypeAnnoCtx) CIR.DeclaredTypeKind {
+        return if (self.nominal_backing_anno != null) .nominal_backing else .alias;
+    }
+
     /// Returns true if new type variables can be introduced in this context
     pub fn canIntroduceTypeVar(self: TypeAnnoCtx, is_ignored: bool) bool {
         return switch (self.type) {
@@ -20449,7 +20533,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore_ty_var.region);
                     if (type_anno_ctx.type == .type_decl_anno) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
                         } });
                     }
@@ -20487,13 +20571,16 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .underscore => |underscore| {
                     type_anno_ctx.found_underscore = true;
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore.region);
-                    if (type_anno_ctx.type == .type_decl_anno) {
-                        try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                    last = switch (type_anno_ctx.type) {
+                        // A declaration's body may mention only its formals, so
+                        // an inferred `_` there is an error type rather than a
+                        // fresh variable no formal binds.
+                        .type_decl_anno => try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .underscore_in_type_declaration = .{
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
-                        } });
-                    }
-                    last = try self.env.addTypeAnno(.{ .underscore = {} }, region);
+                        } }),
+                        .for_clause_anno, .local_anno => try self.env.addTypeAnno(.{ .underscore = {} }, region),
+                    };
                 },
                 .tuple => |tuple| {
                     const region = self.parse_ir.tokenizedRegionToRegion(tuple.region);
@@ -20636,7 +20723,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const ty = base_anno.?;
                     if (type_anno_ctx.isTypeDeclAndHasUnderscore()) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = self.env.store.getTypeAnnoRegion(state.base_anno_idx),
                         } });
                     }
@@ -22471,14 +22558,15 @@ pub fn introduceType(
         => base.invariant("introduceType requires a type declaration statement", .{}),
     };
 
+    const scope_idx = self.currentScopeIdx();
     const decision = try Scope.introduceTypeBinding(
         self.env.gpa,
         self.scopes.items,
-        self.scopes.items.len - 1,
+        scope_idx,
         name_ident,
         input,
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision);
 }
 
 /// Look up a type declaration already present in canonical scopes.
@@ -22911,7 +22999,6 @@ fn setExternalTypeBinding(
 
     const add_import_mapping = switch (decision) {
         .inserted,
-        .inserted_shadowing_parent,
         .idempotent_current,
         .narrowed_import_alias,
         => true,
@@ -22922,11 +23009,11 @@ fn setExternalTypeBinding(
     };
 
     if (!add_import_mapping) {
-        try self.handleTypeBindingDecision(local_ident, origin_region, decision, true);
+        try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision);
         return;
     }
 
-    try self.handleTypeBindingDecision(local_ident, origin_region, decision, true);
+    try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision);
 
     // Add to import mapping: qualified_name -> local_name
     // This allows error messages to display the user's preferred name for the type

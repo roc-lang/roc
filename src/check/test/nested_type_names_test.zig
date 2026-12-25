@@ -15,6 +15,13 @@ fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
     try test_env.assertNoErrors();
 }
 
+/// Checks a program whose only reports are that these types shadow outer ones.
+fn expectOnlyShadowed(source: []const u8, expected: []const TestEnv.ShadowedTypeLines) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertOnlyTypesShadowed(expected);
+}
+
 /// Checks a program whose only report is one canonicalization diagnostic.
 fn expectOnlyDiagnostic(source: []const u8, expected: std.meta.Tag(CIR.Diagnostic)) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", source);
@@ -28,7 +35,7 @@ fn expectOnlyDiagnostic(source: []const u8, expected: std.meta.Tag(CIR.Diagnosti
 }
 
 test "a nested type's plain name means that type in its block when the outer type is declared first" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [Bar]
@@ -39,11 +46,11 @@ test "a nested type's plain name means that type in its block when the outer typ
         \\
         \\    I := [Foo]
         \\}
-    );
+    , &.{.{ .name = "I", .line = 9, .original_line = 3 }});
 }
 
 test "a nested type's plain name means that type in its block when the outer type is declared last" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\B := [].{
@@ -54,11 +61,11 @@ test "a nested type's plain name means that type in its block when the outer typ
         \\}
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 7, .original_line = 10 }});
 }
 
 test "a nested type's plain name means that type in its block when the outer type is referenced ahead" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\x : I
@@ -72,11 +79,11 @@ test "a nested type's plain name means that type in its block when the outer typ
         \\}
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 10, .original_line = 13 }});
 }
 
 test "a sibling's definition names a nested type declared after it" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [Bar]
@@ -88,11 +95,11 @@ test "a sibling's definition names a nested type declared after it" {
         \\
         \\y : B.K
         \\y = B.K.W(B.I.Foo)
-    );
+    , &.{.{ .name = "I", .line = 7, .original_line = 3 }});
 }
 
 test "a nested type's associated value is reached by its plain name ahead of its declaration" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [].{
@@ -109,11 +116,11 @@ test "a nested type's associated value is reached by its plain name ahead of its
         \\        v = "s"
         \\    }
         \\}
-    );
+    , &.{.{ .name = "I", .line = 12, .original_line = 3 }});
 }
 
 test "a qualified name starts from the nested type ahead of its declaration" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [].{
@@ -128,7 +135,7 @@ test "a qualified name starts from the nested type ahead of its declaration" {
         \\        J := [Foo]
         \\    }
         \\}
-    );
+    , &.{.{ .name = "I", .line = 11, .original_line = 3 }});
     try expectNoErrors(
         \\Test := [A]
         \\
@@ -144,7 +151,7 @@ test "a qualified name starts from the nested type ahead of its declaration" {
 }
 
 test "a nested alias can re-export the outer type of the same name" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [Bar]
@@ -155,11 +162,11 @@ test "a nested alias can re-export the outer type of the same name" {
         \\
         \\y : B.I
         \\y = I.Bar
-    );
+    , &.{.{ .name = "I", .line = 6, .original_line = 3 }});
 }
 
 test "a type's definition is outside its block, so its nested type does not hide an outer type there" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\I := [Bar]
@@ -170,8 +177,8 @@ test "a type's definition is outside its block, so its nested type does not hide
         \\
         \\t : T
         \\t = T.W(I.Bar)
-    );
-    try expectNoErrors(
+    , &.{.{ .name = "I", .line = 6, .original_line = 3 }});
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\T := [W(I)].{
@@ -182,7 +189,7 @@ test "a type's definition is outside its block, so its nested type does not hide
         \\t = T.W(I.Bar)
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 4, .original_line = 10 }});
 }
 
 test "a type nested in another block can name its own nested type in its definition" {
@@ -209,7 +216,7 @@ test "naming a nested type in its owner's definition does not make its plain nam
         \\    m = T.I.Foo
         \\}
     , .undeclared_type);
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\B := [].{
@@ -222,7 +229,7 @@ test "naming a nested type in its owner's definition does not make its plain nam
         \\}
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 5, .original_line = 12 }});
 }
 
 test "a qualified reference does not make a deeply nested type's plain name visible" {
@@ -242,7 +249,7 @@ test "a qualified reference does not make a deeply nested type's plain name visi
 }
 
 test "a top-level type and the main type's nested type of the same name are separate in every order" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\x : Test.I
         \\x = Test.I.Foo
         \\
@@ -254,8 +261,8 @@ test "a top-level type and the main type's nested type of the same name are sepa
         \\Test := [A].{
         \\    I := [Foo]
         \\}
-    );
-    try expectNoErrors(
+    , &.{.{ .name = "I", .line = 10, .original_line = 4 }});
+    try expectOnlyShadowed(
         \\I := [Bar]
         \\
         \\Test := [A].{
@@ -267,8 +274,8 @@ test "a top-level type and the main type's nested type of the same name are sepa
         \\
         \\y : I
         \\y = I.Bar
-    );
-    try expectNoErrors(
+    , &.{.{ .name = "I", .line = 4, .original_line = 1 }});
+    try expectOnlyShadowed(
         \\Test := [A].{
         \\    I := [Foo]
         \\}
@@ -280,11 +287,11 @@ test "a top-level type and the main type's nested type of the same name are sepa
         \\y = I.Bar
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 2, .original_line = 11 }});
 }
 
 test "a qualified name does not match the tail of a longer type path" {
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\T := [].{
@@ -299,7 +306,7 @@ test "a qualified name does not match the tail of a longer type path" {
         \\
         \\y : B.I
         \\y = B.I.Bar
-    );
+    , &.{.{ .name = "B", .line = 4, .original_line = 9 }});
 }
 
 test "a function-local type's nested type is reached by its qualified name" {
@@ -315,7 +322,7 @@ test "a function-local type's nested type is reached by its qualified name" {
         \\    y = T.I.Foo
         \\    is_foo : T.I -> Bool
         \\    is_foo = |i| match i {
-        \\        T.I.Foo => Bool.True
+        \\        T.I.Foo => True
         \\    }
         \\    is_foo(y)
         \\}
@@ -339,12 +346,12 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    y = T.I.Foo
         \\    is_foo : T.I -> Bool
         \\    is_foo = |i| match i {
-        \\        T.I.Foo => Bool.True
+        \\        T.I.Foo => True
         \\    }
         \\    is_foo(y)
         \\}
     , .type_shadowed_warning);
-    try expectNoErrors(
+    try expectOnlyShadowed(
         \\Test := [A]
         \\
         \\x : I
@@ -359,13 +366,13 @@ test "a function-local type's nested type is separate from a module-level type's
         \\    y = T.I.Foo
         \\    is_foo : T.I -> Bool
         \\    is_foo = |i| match i {
-        \\        T.I.Foo => Bool.True
+        \\        T.I.Foo => True
         \\    }
         \\    is_foo(y)
         \\}
         \\
         \\I := [Bar]
-    );
+    , &.{.{ .name = "I", .line = 9, .original_line = 20 }});
 }
 
 test "redeclaring a nested type is an error whether or not it is referenced ahead" {

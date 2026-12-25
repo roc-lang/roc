@@ -2,7 +2,8 @@
 //!
 //! A type nested in an associated block (`B.I`) and a top-level type with the
 //! same bare name (`I`) are separate declarations, including when an earlier
-//! annotation refers to the top-level one before its declaration.
+//! annotation refers to the top-level one before its declaration. The nested
+//! type's name shadows the top-level one, which is each program's only report.
 
 const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
@@ -27,7 +28,7 @@ test "issue 14080: a nested nominal keeps its own backing type when a same-named
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    try test_env.assertOnlyTypesShadowed(&.{.{ .name = "I", .line = 7, .original_line = 13 }});
 }
 
 test "issue 14080: a nested nominal and a forward-referenced top-level nominal are separate statements" {
@@ -44,7 +45,7 @@ test "issue 14080: a nested nominal and a forward-referenced top-level nominal a
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    try test_env.assertOnlyTypesShadowed(&.{.{ .name = "U", .line = 4, .original_line = 6 }});
 
     // `B`, `B.U` and `U` each have exactly one statement of their own.
     const env = test_env.module_env;
@@ -82,7 +83,7 @@ test "issue 14080: a nested nominal and a forward-referenced top-level nominal c
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    try test_env.assertOnlyTypesShadowed(&.{.{ .name = "I", .line = 7, .original_line = 12 }});
 }
 
 test "issue 14080: a nested alias can share its name with a forward-referenced top-level nominal" {
@@ -100,5 +101,5 @@ test "issue 14080: a nested alias can share its name with a forward-referenced t
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertNoErrors();
+    try test_env.assertOnlyTypesShadowed(&.{.{ .name = "I", .line = 7, .original_line = 10 }});
 }

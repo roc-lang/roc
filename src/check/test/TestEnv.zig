@@ -277,13 +277,19 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful);
 }
 
 /// `init` with every compilation allocation made through `gpa`, so a test
 /// can count the allocations checking a file performs.
 pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest);
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful);
+}
+
+/// `init` with every top-level `expect` recording its intermediate values
+/// (design.md "Expect Failure Diagrams").
+pub fn initDiagrammed(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every);
 }
 
 fn initConfigured(
@@ -293,7 +299,7 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful);
 }
 
 fn initConfiguredWithDeepestRank(
@@ -304,6 +310,7 @@ fn initConfiguredWithDeepestRank(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
 ) TestEnvError!TestEnv {
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
@@ -345,6 +352,7 @@ fn initConfiguredWithDeepestRank(
             .builtin_module_env = builtin_module.env,
             .builtin_indices = builtin_indices,
         },
+        .expect_diagrams = expect_diagrams,
         .is_entry_module = true,
     });
     errdefer can.deinit();
@@ -886,6 +894,41 @@ pub fn assertOneTypeWarning(self: *TestEnv, expected: []const u8) TestEnvError!v
     try self.assertOnlyTypeWarnings(&.{expected});
 }
 
+/// A type declaration and the type its name shadows, by 1-based source lines.
+pub const ShadowedTypeLines = struct {
+    name: []const u8,
+    line: u32,
+    original_line: u32,
+};
+
+/// Assert that the only reports are type shadowing warnings, and exactly the
+/// expected ones in the order they are reported.
+pub fn assertOnlyTypesShadowed(self: *TestEnv, expected: []const ShadowedTypeLines) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try self.assertNoTypeProblems();
+
+    const diagnostics = try self.module_env.getDiagnostics();
+    defer self.gpa.free(diagnostics);
+
+    var found: usize = 0;
+    for (diagnostics) |diagnostic| {
+        if (diagnostic == .type_shadowed_warning and found < expected.len) {
+            const warning = diagnostic.type_shadowed_warning;
+            const actual = ShadowedTypeLines{
+                .name = self.module_env.getIdent(warning.name),
+                .line = self.module_env.calcRegionInfo(warning.region).start_line_idx + 1,
+                .original_line = self.module_env.calcRegionInfo(warning.original_region).start_line_idx + 1,
+            };
+            try testing.expectEqualDeep(expected[found], actual);
+            found += 1;
+            continue;
+        }
+        std.debug.print("unexpected diagnostic: {s}\n", .{@tagName(diagnostic)});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(expected.len, found);
+}
+
 /// A 1-based source span: line plus inclusive start column and exclusive end
 /// column, all on that one line.
 pub const SourceSpan = struct {
@@ -1101,6 +1144,27 @@ pub fn assertTypeErrorMsgs(self: *TestEnv, expected: []const []const u8) TestEnv
         try renderReportToMarkdownBuffer(&report_buf, &report);
 
         try testing.expectEqualStrings(expected_msg, report_buf.items);
+    }
+}
+
+/// Assert that checking produced exactly as many problems (errors AND
+/// warnings) as `expected` lists, and that each one's rendered report contains
+/// the text listed for it, in order.
+pub fn assertTypeErrorsContain(self: *TestEnv, expected: []const []const u8) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try testing.expectEqual(expected.len, self.checker.problems.problems.items.len);
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+    for (expected, self.checker.problems.problems.items) |expected_text, problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        if (std.mem.find(u8, report_buf.items, expected_text) == null) {
+            try testing.expectEqualStrings(expected_text, report_buf.items);
+        }
     }
 }
 

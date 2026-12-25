@@ -343,7 +343,7 @@ test "type binding introduction handles same-scope local conflicts" {
     try expectTypeBinding(&scopes[0], type_ident, Scope.TypeBinding{ .local_nominal = first_stmt });
 }
 
-test "type binding introduction reports parent shadowing without changing parent" {
+test "type binding introduction leaves a parent scope binding unchanged" {
     const gpa = std.testing.allocator;
 
     var ctx = try ScopeTestContext.init(gpa);
@@ -378,7 +378,7 @@ test "type binding introduction reports parent shadowing without changing parent
         Scope.TypeBindingInput{ .local_alias = child_stmt },
     );
     try std.testing.expectEqual(
-        Scope.TypeBindingDecision{ .inserted_shadowing_parent = Scope.TypeBinding{ .local_nominal = parent_stmt } },
+        Scope.TypeBindingDecision.inserted,
         child_decision,
     );
     try expectTypeBinding(&scopes[0], type_ident, Scope.TypeBinding{ .local_nominal = parent_stmt });
