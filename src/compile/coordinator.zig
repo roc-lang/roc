@@ -1472,10 +1472,10 @@ pub const BoxyObjectLowering = struct {
 /// this compilation built or restored without restoring them again.
 const BoxyObjects = struct {
     coordinator: *Coordinator,
-    function_cache: @import("boxy_function_units.zig").Cache,
-    function_plans: std.AutoHashMapUnmanaged([32]u8, *@import("boxy_function_units.zig").Plan) = .empty,
     lowering: BoxyObjectLowering,
-    manager: *CacheManager,
+    /// The cache the units are restored from and filed in; null under
+    /// `--no-cache`, where they serve only this compilation.
+    manager: ?*CacheManager,
     digests: boxy_interface.Digests,
     interfaces: *eval.CompileTimeFinalization.ExportInterfaces,
     owned_interfaces: ?eval.CompileTimeFinalization.ExportInterfaces,
@@ -1546,14 +1546,13 @@ const BoxyObjects = struct {
         restored: bool = false,
     };
 
-    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: *CacheManager) Error!BoxyObjects {
+    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: ?*CacheManager) Error!BoxyObjects {
         // The module objects are built during compile-time evaluation, so
         // their lowering, code generation, and cache writes count toward it.
         var unit_lowering = lowering;
         unit_lowering.config.timing = &coordinator.ctfe_timing.lowering;
         var self: BoxyObjects = .{
             .coordinator = coordinator,
-            .function_cache = .{ .allocator = coordinator.gpa, .io = coordinator.roc_ctx.std_io },
             .lowering = unit_lowering,
             .manager = manager,
             .digests = .{ .gpa = coordinator.gpa, .io = coordinator.roc_ctx.std_io, .names = .{}, .embedded = lowering.embedded },
@@ -1573,10 +1572,6 @@ const BoxyObjects = struct {
 
     fn deinit(self: *BoxyObjects) void {
         const gpa = self.coordinator.gpa;
-        self.function_cache.deinit();
-        var function_plans = self.function_plans.valueIterator();
-        while (function_plans.next()) |plan| plan.*.deinit(gpa);
-        self.function_plans.deinit(gpa);
         // A session that still has tasks out is torn down with the
         // coordinator, whose workers have stopped.
         if (self.session.outstanding == 0) self.session.end();
@@ -1616,7 +1611,6 @@ const BoxyObjects = struct {
             .context = self,
             .ready = objectsReady,
             .objects = objectSet,
-            .functions = functionObjects,
             .completed = moduleCompleted,
             .submit = submitProgram,
             .takeCompletion = takeProgramCompletion,
@@ -1685,37 +1679,6 @@ const BoxyObjects = struct {
         };
         try self.object_sets.put(self.coordinator.gpa, module.key.bytes, result);
         return result;
-    }
-
-    /// Snapshot units before worker preparation. The program's emitted imports
-    /// subsequently select which snapshots actually become compiler-only units.
-    fn functionObjects(context: *anyopaque, module: *const Artifact) Error!?eval.CompileTimeFinalization.FunctionObjectSource {
-        if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) {
-            Coordinator.coordinatorInvariant("a host that interprets compile-time evaluation planned Boxy function units", .{});
-        }
-        const self: *BoxyObjects = @ptrCast(@alignCast(context));
-        if (self.function_plans.get(module.key.bytes)) |plan| return plan.source();
-        const objects = (try objectSet(context, module)) orelse return null;
-        const gpa = self.coordinator.gpa;
-        const arena = self.arena.allocator();
-        const Plan = @import("boxy_function_units.zig").Plan;
-        const plan = try arena.create(Plan);
-        const units = try arena.alloc(boxy_unit.Unit, objects.objects.len);
-        var prepared: usize = 0;
-        errdefer for (units[0..prepared]) |unit| gpa.free(unit.views);
-        for (objects.objects, units) |object, *unit| {
-            const artifact = self.coordinator.checkedArtifactByKey(.{ .bytes = object.module }) orelse unreachable; // objectSet collected these units from the loaded checked import closure
-            unit.* = (try self.prepare(artifact)).unit;
-            prepared += 1;
-            const ordinary = self.records.get(object.module).?;
-            unit.key = boxy_object_cache.functionUnitKey(ordinary.key);
-            unit.config.boxy_stored_functions = true;
-            unit.config.boxy_function_unit = unit.key.bytes;
-            unit.want_pieces = false;
-        }
-        plan.* = .{ .cache = &self.function_cache, .units = units, .objects = objects.objects, .views = objects.views };
-        try self.function_plans.put(gpa, module.key.bytes, plan);
-        return plan.source();
     }
 
     /// `module`'s roots are complete: its object can be built, and its
@@ -1868,6 +1831,7 @@ const BoxyObjects = struct {
             .cache_manager = self.manager,
             .key = undefined,
             .want_pieces = want_pieces,
+            .want_image = eval.CompileTimeFinalization.boxy_object_code == .image,
             .embedded = self.lowering.embedded,
         } };
     }
@@ -1930,7 +1894,7 @@ const BoxyObjects = struct {
         const code: @FieldType(Object, "code") = switch (eval.CompileTimeFinalization.boxy_object_code) {
             .image => image: {
                 const image = built.image orelse Coordinator.coordinatorInvariant("a compile-time evaluation unit was built without its image", .{});
-                break :image .{ .image = .{ .bytes = image.bytes, .code_locations = image.code_locations } };
+                break :image .{ .image = .{ .bytes = image.bytes, .code_locations = image.code_locations, .function_metadata = image.function_metadata } };
             },
             .pieces => .{ .pieces = built.pieces orelse Coordinator.coordinatorInvariant("a compile-time evaluation unit was built without its pieces", .{}) },
         };
@@ -2107,11 +2071,6 @@ const BoxyObjects = struct {
         self.records.clearRetainingCapacity();
         self.closures_known.clearRetainingCapacity();
         self.object_sets.clearRetainingCapacity();
-        var plans = self.function_plans.valueIterator();
-        while (plans.next()) |plan| plan.*.deinit(gpa);
-        self.function_plans.clearRetainingCapacity();
-        self.function_cache.deinit();
-        self.function_cache = .{ .allocator = gpa, .io = self.coordinator.roc_ctx.std_io };
         self.interfaces.clear();
     }
 
@@ -2318,6 +2277,36 @@ const BoxyObjects = struct {
     }
 };
 
+/// The modules a build diagrams every top-level `expect` of (design.md "Expect
+/// Failure Diagrams"). Every other module diagrams its `expect!`s.
+pub const ExpectDiagramDemand = union(enum) {
+    effectful,
+    every,
+    /// These modules, which the caller keeps for the build. The build starts
+    /// from them: it compiles them and what they import, and no module that
+    /// only imports them.
+    modules: *const Modules,
+
+    /// Modules by path.
+    pub const Modules = std.StringArrayHashMapUnmanaged(Module);
+
+    /// A module an earlier build of the same root compiled.
+    pub const Module = struct {
+        /// The package it belongs to, as the build names it.
+        package: []const u8,
+        /// Its name in that package.
+        name: []const u8,
+    };
+
+    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+        return switch (self) {
+            .effectful => .effectful,
+            .every => .every,
+            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+        };
+    }
+};
+
 /// What a build does once the platform's root module is checked. The module
 /// is lent for the call, which the coordinator's thread makes.
 pub const PlatformCheckedObserver = struct {
@@ -2484,6 +2473,8 @@ pub const Coordinator = struct {
     enable_hosted_transform: bool,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool,
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -3825,6 +3816,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -5418,6 +5410,7 @@ pub const Coordinator = struct {
         module_name: []const u8,
         module_role: ModuleEnv.ModuleRole,
         validation: can.Can.Validation,
+        expect_diagrams: ModuleEnv.ExpectDiagrams,
         is_entry_module: bool,
     ) [32]u8 {
         return cache_key_mod.canonicalizedModuleCacheKey(.{
@@ -5426,6 +5419,7 @@ pub const Coordinator = struct {
             .is_entry_module = is_entry_module,
             .module_role = module_role,
             .validation = validation,
+            .expect_diagrams = expect_diagrams,
             .compiler_version = self.compiler_version,
             .entry_version_hash = canonicalized_module_entry_version_hash,
         }).bytes;
@@ -7204,14 +7198,16 @@ pub const Coordinator = struct {
     }
 
     /// The compilation's Boxy unit scheduler: with `--specialize=no`, a
-    /// cache to file the objects in, and a host that runs native code.
+    /// host that runs native code, and a reader for the objects beyond the
+    /// evaluation they are built for: a cache to file them in, or this
+    /// compilation's own link.
     fn boxyObjects(self: *Coordinator) CoordinatorError!?*BoxyObjects {
         if (self.boxy_objects) |*objects| return objects;
         if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return null;
         if (self.specialization_strategy != .boxy) return null;
         const lowering = self.boxy_object_lowering orelse return null;
-        const manager = self.cache_manager orelse return null;
-        if (!manager.config.enabled) return null;
+        const manager = if (self.cacheEnabled()) self.cache_manager else null;
+        if (manager == null and !lowering.links) return null;
         self.boxy_objects = try BoxyObjects.init(self, lowering, manager);
         self.boxy_objects.?.bindOwnedInterfaces();
         const box: *SessionBox = @ptrCast(@alignCast(self.boxy_objects.?.session.handle));
@@ -7654,6 +7650,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -8084,6 +8081,7 @@ pub const Coordinator = struct {
             // and the module's role.
             if (!std.mem.eql(u8, &serialized.source_digest, &source_read.digest.bytes)) coordinatorInvariant("a canonicalized cache entry records another source digest than its key hashed", .{});
             if (serialized.module_role != task.module_role) coordinatorInvariant("a canonicalized cache entry records another module role than its key hashed", .{});
+            if (serialized.expect_diagrams != task.expect_diagrams) coordinatorInvariant("a canonicalized cache entry diagrams other expects than its key hashed", .{});
         }
 
         const env = try module_alloc.create(ModuleEnv);
@@ -8220,7 +8218,8 @@ pub const Coordinator = struct {
         const src = source_read.source;
 
         // The stable key names this module's source, basename, entry-module
-        // flag, role, validation mode and compiler compatibility. A declared
+        // flag, role, validation mode, diagrammed expects and compiler
+        // compatibility. A declared
         // source version pin carries its separate human-version validation
         // stamp in the entry. A hit checks that stamp, then skips parsing and
         // canonicalization entirely.
@@ -8229,6 +8228,7 @@ pub const Coordinator = struct {
             task.module_name,
             task.module_role,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
         );
         const cached_load = self.tryLoadCanonicalizedModule(task, task_allocs, canonicalized_key, source_read) catch |err| {
@@ -8475,6 +8475,7 @@ pub const Coordinator = struct {
             self.builtin_modules.builtin_module.env,
             self.builtin_modules.builtin_indices,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
             self.source_pin_version,
         );
@@ -13072,6 +13073,7 @@ test "Coordinator task queue" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13121,6 +13123,7 @@ test "Coordinator isComplete logic" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13169,6 +13172,7 @@ test "Coordinator isComplete with multi_threaded max_threads=0 (inline execution
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13213,6 +13217,7 @@ test "Coordinator shutdown does not drain buffered tasks" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -13268,6 +13273,7 @@ test "Coordinator shutdown stops spawned workers promptly" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -15276,6 +15282,73 @@ fn runCheckOnly(
     return result;
 }
 
+/// Compile the `writeCheckOnlyFixture` app at `path` without a cache, for a
+/// link that reads the compilation's units when `links`, and return the
+/// app's value and whether `Helper`'s object was kept for the link.
+fn runWithoutCache(allocator: Allocator, mode: Mode, max_threads: usize, path: []const u8, links: bool) CheckOnlyError!struct { answer: ?i64, scheduled: bool, helper_kept: bool } {
+    const core = CoreCtx.os(allocator, allocator, std.testing.io);
+    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, null, core, .boxy);
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+    coord.boxy_object_lowering = .{
+        .target = roc_target.RocTarget.detectNative(),
+        .config = .{
+            .specialization_strategy = .boxy,
+            .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
+            .owned_proc_signatures = true,
+        },
+        .opt = "dev",
+        .inline_expects = false,
+        .links = links,
+    };
+    var arena = base.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    try coord.start();
+    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = path });
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.executable_artifacts);
+    try std.testing.expect(!coord.hasUserErrors());
+    var answer: ?i64 = null;
+    var helper_kept = false;
+    var modules = coord.checked_artifact_index.valueIterator();
+    while (modules.next()) |location| {
+        const artifact = location.module().checkedArtifact().?;
+        try std.testing.expect(!artifact.hasUnevaluatedRequests(.boxy));
+        const name = artifact.moduleEnvConst().module_name;
+        if (std.mem.eql(u8, name, "Helper")) if (coord.boxy_objects) |*objects| if (objects.records.get(artifact.key.bytes)) |known| {
+            helper_kept = known.object != null and !known.restored;
+        };
+        if (!std.mem.eql(u8, name, "app")) continue;
+        for (artifact.compile_time_roots.roots.items()) |root| {
+            if (root.payload != .const_node) continue;
+            if (testStoredI64(artifact, root.payload.const_node)) |value| answer = value;
+        }
+    }
+    return .{ .answer = answer, .scheduled = coord.boxy_objects != null, .helper_kept = helper_kept };
+}
+
+test "without a cache, a compilation builds module objects exactly when its link reads them" {
+    if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeCheckOnlyFixture(&tmp);
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "app.roc", allocator);
+    defer allocator.free(path);
+    for ([_]struct { Mode, usize }{ .{ .single_threaded, 1 }, .{ .multi_threaded, 4 } }) |threads| {
+        const mode, const max_threads = threads;
+        const linking = try runWithoutCache(allocator, mode, max_threads, path, true);
+        try std.testing.expectEqual(@as(?i64, 129), linking.answer);
+        try std.testing.expect(linking.scheduled);
+        try std.testing.expect(linking.helper_kept);
+        // Nothing but the evaluation would read the objects, so it runs as
+        // the whole program.
+        const checking = try runWithoutCache(allocator, mode, max_threads, path, false);
+        try std.testing.expectEqual(@as(?i64, 129), checking.answer);
+        try std.testing.expect(!checking.scheduled);
+    }
+}
+
 /// The `I64` a test's stored constant `node` of `artifact` holds, or null
 /// when it holds another value.
 fn testStoredI64(artifact: *const CheckedModuleArtifact, node: CheckedArtifact.ConstNodeId) ?i64 {
@@ -15776,8 +15849,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             break :unit .{
                 .restored = true,
                 .pieces = pieces,
-                .image = .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .owner = .owned },
-                .function_metadata = entry.function_metadata,
+                .image = .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .function_metadata = entry.function_metadata, .owner = .owned },
                 .exports = entry.exports,
                 .exports_digest = entry.exports_digest,
                 .hosted_symbols = entry.hosted_symbols,

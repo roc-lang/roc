@@ -5114,6 +5114,23 @@ fn nominalConstructionLayer(types: *const Type.Store, ty: Type.TypeId) ?NominalC
     }
 }
 
+/// The builtin primitive a literal at `ty` converts to directly, or null when
+/// its target is custom. A nominal type converts through its own methods
+/// whatever its backing is, so only transparent aliases are looked through.
+fn literalTargetPrimitive(types: *const Type.Store, ty: Type.TypeId) ?Type.Primitive {
+    var current = ty;
+    while (true) {
+        switch (types.get(current)) {
+            .primitive => |primitive| return primitive,
+            .named => |named| {
+                if (named.kind != .alias) return null;
+                current = (named.backing.get() orelse Common.invariant("transparent alias type had no explicit backing")).ty;
+            },
+            .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return null,
+        }
+    }
+}
+
 // Name import helpers. Each copies one checked name from `view`'s name store
 // into the destination store a scope interns into: `Builder.activeNameStore()`
 // or `BodyContext.nameStoreMut()`.
@@ -57626,10 +57643,8 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        const primitive = switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |p| p,
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
-        };
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
         const data = (try self.numeralBits(self.view.bodies.numeralLiteral(node), primitive)) orelse blk: {
             // A value that does not fit its concrete integer or Dec target (a
             // literal forced to an unrepresentable type after monomorphization;
@@ -57651,21 +57666,18 @@ const BodyContext = struct {
         node: u32,
         target_ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
-        switch (shapeContent(self.typeStore(), target_ty)) {
-            .primitive => |primitive| {
-                if (primitive != .str) {
-                    // Checking reports this literal-conversion mismatch. Keep
-                    // error-path lowering total, matching raw strings and
-                    // unrepresentable numerals, so diagnostics can complete.
-                    return try self.addExpr(.{
-                        .ty = target_ty,
-                        .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
-                    });
-                }
-                return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
-            },
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty)),
+        const primitive = literalTargetPrimitive(self.typeStore(), target_ty) orelse
+            return try self.lowerSpecializedLiteralConversion(expr_id, try self.graph.importMono(target_ty));
+        if (primitive != .str) {
+            // Checking reports this literal-conversion mismatch. Keep
+            // error-path lowering total, matching raw strings and
+            // unrepresentable numerals, so diagnostics can complete.
+            return try self.addExpr(.{
+                .ty = target_ty,
+                .data = .{ .crash = try self.addStringLiteral("invalid string literal") },
+            });
         }
+        return try self.lowerQuoteValue(expr_id.rawNode() orelse Common.invariant("a quote literal had no CIR node"), self.view.bodies.quoteText(node), target_ty);
     }
 
     /// A numeric literal's scalar constant at a builtin numeric primitive—
@@ -72933,8 +72945,8 @@ const BodyContext = struct {
                 }
                 return null;
             },
-            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, ty),
-            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, ty),
+            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, try target.cell.toGraphNode(self.graph)),
+            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, try target.cell.toGraphNode(self.graph)),
             .str_interpolation => |str| try self.lowerStrPattern(str, ty),
             .underscore => .wildcard,
         };
@@ -73677,14 +73689,8 @@ const BodyContext = struct {
                 for (items, item_nodes) |item, item_node| try self.appendPatNodeChild(pat_run, item, item_node, in_match);
                 return null;
             },
-            .numeral_literal => blk: {
-                const ty = try self.activeTypeFromNode(node);
-                break :blk try self.lowerNumeralLiteralPattern(pattern_id, ty);
-            },
-            .str_literal => |str| blk: {
-                const ty = try self.activeTypeFromNode(node);
-                break :blk try self.lowerStringLiteralPattern(pattern_id, str, ty);
-            },
+            .numeral_literal => try self.lowerNumeralLiteralPattern(pattern_id, node),
+            .str_literal => |str| try self.lowerStringLiteralPattern(pattern_id, str, node),
             .str_interpolation => |str| try self.lowerStrPattern(str, try self.activeTypeFromNode(node)),
             .underscore => .wildcard,
         };
@@ -73920,58 +73926,80 @@ const BodyContext = struct {
         };
     }
 
-    /// Specialize a checker-retained generalized numeral pattern at its
-    /// concrete Monotype. Builtin numeric primitives consume the parser-owned
-    /// exact digits directly; only a genuinely custom target executes the
-    /// checker-selected conversion and equality guard.
-    fn lowerNumeralLiteralPattern(
-        self: *BodyContext,
-        pattern_id: CIR.Pattern.Idx,
-        ty: Type.TypeId,
-    ) Allocator.Error!BodyPatData {
-        return switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => try self.numeralPatBits(self.view.bodies.numeralLiteral(@backingInt(pattern_id)), ty),
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => if (self.view.bodies.literalPatternIsCustom(pattern_id))
-                try self.bindLiteralGuardPattern(pattern_id, ty)
-            else
-                Common.invariant("custom numeral pattern had no checked conversion"),
+    /// The builtin primitive a literal pattern compares at, or null when its
+    /// target is custom. The pattern is the leaf that resolves its checked
+    /// variable, exactly as a literal expression is: an unpinned target takes
+    /// the checked literal default here, where its runtime comparison is
+    /// demanded. A custom target's own arguments may still be open, so only
+    /// the target's outermost layer is inspected.
+    fn literalPatternPrimitive(self: *BodyContext, node: NodeId) Allocator.Error!?Type.Primitive {
+        const target = try self.constructorRepresentationNode(node);
+        if ((try self.graph.content(target)) == .unresolved) try self.graph.materializeLiteralDefault(target);
+        return switch (try self.graph.content(target)) {
+            .primitive => |primitive| primitive,
+            .named, .record, .tuple, .tag_union, .empty_tag_union, .empty_record, .list, .box, .func, .erased, .zst, .hole => null,
+            .unresolved => Common.invariant("literal default materialization left its node unresolved"),
+            .redirect, .leaf => Common.invariant("literal pattern type node was not a class root"),
         };
     }
 
-    /// Specialize a checker-retained generalized quote pattern at its concrete
-    /// Monotype. Primitive Str uses the literal directly; another primitive
-    /// can never match, and a custom target uses the checked conversion guard.
+    /// Specialize a checker-retained generalized numeral pattern at its graph
+    /// node. Builtin numeric primitives consume the parser-owned exact digits
+    /// directly; only a genuinely custom target executes the checker-selected
+    /// conversion and equality guard. A value the primitive cannot represent
+    /// lowers to a never-matching branch instead of an expression crash node
+    /// (checking reports it; the arm falls through, since e.g. an I8 can
+    /// never equal 300).
+    fn lowerNumeralLiteralPattern(
+        self: *BodyContext,
+        pattern_id: CIR.Pattern.Idx,
+        node: NodeId,
+    ) Allocator.Error!BodyPatData {
+        const primitive = (try self.literalPatternPrimitive(node)) orelse
+            return try self.bindLiteralGuardPattern(pattern_id, node);
+        const literal = self.view.bodies.numeralLiteral(@backingInt(pattern_id));
+        const bits = (try self.numeralScalarBits(literal, primitive)) orelse
+            return try self.bindNeverMatchPattern(node);
+        return switch (bits) {
+            .int => |value| .{ .int_lit = value },
+            .f32 => |value| .{ .frac_f32_lit = value },
+            .f64 => |value| .{ .frac_f64_lit = value },
+            .dec => |value| .{ .dec_lit = value },
+        };
+    }
+
+    /// Specialize a checker-retained generalized quote pattern at its graph
+    /// node. Primitive Str uses the literal directly; another primitive can
+    /// never match, and a custom target uses the checked conversion guard.
     fn lowerStringLiteralPattern(
         self: *BodyContext,
         pattern_id: CIR.Pattern.Idx,
         str: anytype,
-        ty: Type.TypeId,
+        node: NodeId,
     ) Allocator.Error!BodyPatData {
-        return switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => |primitive| if (primitive == .str)
-                .{ .str_lit = try self.lowerStringLiteral(str) }
-            else
-                try self.bindNeverMatchPattern(ty),
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => if (self.view.bodies.literalPatternIsCustom(pattern_id))
-                try self.bindLiteralGuardPattern(pattern_id, ty)
-            else
-                Common.invariant("custom string pattern had no checked conversion"),
-        };
+        const primitive = (try self.literalPatternPrimitive(node)) orelse
+            return try self.bindLiteralGuardPattern(pattern_id, node);
+        if (primitive != .str) return try self.bindNeverMatchPattern(node);
+        return .{ .str_lit = try self.lowerStringLiteral(str) };
     }
 
-    /// Lower a literal pattern on a non-builtin number type to a fresh bind,
-    /// recording an equality condition for the enclosing match branch.
+    /// Lower a literal pattern on a custom type to a fresh bind at the
+    /// matched value's graph node, recording an equality condition for the
+    /// enclosing match branch.
     fn bindLiteralGuardPattern(
         self: *BodyContext,
         pattern_id: CIR.Pattern.Idx,
-        ty: Type.TypeId,
+        node: NodeId,
     ) Allocator.Error!BodyPatData {
+        if (!self.view.bodies.literalPatternIsCustom(pattern_id)) {
+            Common.invariant("custom literal pattern had no checked conversion");
+        }
         // The pattern itself is the binder its equality test reads the
         // matched value through.
         const binder = pattern_id;
         const condition = ExprSite.literalGuard(pattern_id);
         const local = if (self.currentOwnerPatternBinderLocal(binder)) |existing| existing else blk: {
-            const new_local = try self.addLocalWithBinder(self.builder.symbols.fresh(), ty, binder);
+            const new_local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), DraftTypeCell.fromGraphNode(node), binder);
             try self.bindLocalName(new_local, binder);
             try self.binders.put(binder, new_local);
             break :blk new_local;
@@ -73984,8 +74012,8 @@ const BodyContext = struct {
     /// to a fresh bind guarded by a constant-false condition: the branch
     /// falls through to the next one, exactly as if the scrutinee had been
     /// compared against the unrepresentable value.
-    fn bindNeverMatchPattern(self: *BodyContext, ty: Type.TypeId) Allocator.Error!BodyPatData {
-        const local = try self.addLocal(self.builder.symbols.fresh(), ty);
+    fn bindNeverMatchPattern(self: *BodyContext, node: NodeId) Allocator.Error!BodyPatData {
+        const local = try self.addLocalWithBinderCell(self.builder.symbols.fresh(), DraftTypeCell.fromGraphNode(node), null);
         try self.pattern_literal_guards.append(self.allocator, .never);
         return .{ .bind = local };
     }
@@ -74056,25 +74084,6 @@ const BodyContext = struct {
         }
         self.pattern_literal_guards.clearRetainingCapacity();
         return cond;
-    }
-
-    /// The pattern flavor of `numeralScalarBits`: an unrepresentable value
-    /// lowers to a never-matching branch instead of an expression crash node
-    /// (checking reports it; the arm falls through, since e.g. an I8 can
-    /// never equal 300).
-    fn numeralPatBits(self: *BodyContext, literal: can.ModuleEnv.NumeralLiteral, ty: Type.TypeId) Allocator.Error!BodyPatData {
-        const primitive = switch (shapeContent(self.typeStore(), ty)) {
-            .primitive => |p| p,
-            .named, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("numeric literal pattern at a non-primitive Monotype type without a conversion"),
-        };
-        const bits = (try self.numeralScalarBits(literal, primitive)) orelse
-            return try self.bindNeverMatchPattern(ty);
-        return switch (bits) {
-            .int => |value| .{ .int_lit = value },
-            .f32 => |value| .{ .frac_f32_lit = value },
-            .f64 => |value| .{ .frac_f64_lit = value },
-            .dec => |value| .{ .dec_lit = value },
-        };
     }
 };
 
