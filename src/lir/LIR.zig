@@ -1034,6 +1034,19 @@ pub const RcAtomicity = enum(u1) {
     single_thread,
 };
 
+/// Where the join parameter an `initialize_join_param` write defines gets its
+/// ownership unit.
+pub const JoinParamUnit = enum(u8) {
+    /// The value's own unit moves into the parameter. A value read out of a
+    /// container leaves that container.
+    moved,
+    /// The retain ARC emits after the write supplies it. The value keeps its
+    /// own unit, and a container it was read out of stays whole.
+    retained,
+    /// The parameter has none: it borrows the value.
+    borrowed,
+};
+
 /// Why a `set_local` writes its target.
 pub const SetLocalWriteMode = enum {
     replace_existing,
@@ -1657,7 +1670,16 @@ pub const DynOp = union(enum) {
     /// the callable is built in its storage with the frame marker as its
     /// reference count, and its capture record stays with `capture`, which
     /// releases it where the callable dies. Such a closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    ///
+    /// With `heap_if_refcounted`, the placement is decided at run time from
+    /// the capture record's descriptor: the callable is built in `frame`
+    /// when the record holds no reference-counted data, and as a fresh
+    /// allocation otherwise, which takes over the record's references. Every
+    /// retain, release and transfer ARC placed for the callable stays, so a
+    /// heap callable is handled exactly as one built without `frame`; on a
+    /// frame callable they find the frame marker and do nothing. Such a
+    /// closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, heap_if_refcounted: bool = false },
     /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
     /// owned `erased_callable` local, is an empty erased callable in storage
     /// of the statement's own, which the backend reserves in the frame with
@@ -1799,10 +1821,8 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
-        /// Set by ARC on an `initialize_join_param` write into a borrowed
-        /// join parameter: the parameter borrows the value and the write
-        /// transfers no unit.
-        borrowed: bool = false,
+        /// Set by ARC on an `initialize_join_param` write.
+        param_unit: JoinParamUnit = .moved,
         next: CFStmtId,
     },
     debug: struct {
@@ -2183,10 +2203,23 @@ pub const LirProcSpec = struct {
     /// object-cache entry carries them, and a body-less `external` proc gets
     /// them back, so callers of a cached proc compile as they would against
     /// its body.
-    rc_read_only_params: u64 = 0,
+    rc_read_only_params: u16 = 0,
+    /// The owned parameter positions whose unit may reach a runtime
+    /// uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
+    /// caller holding a borrow of such an argument across the call detaches
+    /// the borrow so the argument arrives unshared; an object-cache entry
+    /// carries the mask so callers of a cached proc detach as they would
+    /// against its body.
+    rc_checked_params: u16 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
+    /// The refcounted ownership slots of borrowed struct parameters that the
+    /// body never reads, which a caller may have given away before the call
+    /// (design.md "Borrowed Read Slots"): for each such position, the
+    /// position, the slot count, then the slots. Positions this procedure's
+    /// `rc_borrowed_params` names owned ignore their group.
+    rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument
     /// Restitution", emission units), as one discriminant word and one
