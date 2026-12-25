@@ -139,6 +139,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/repros_test.zig"));
     std.testing.refAllDecls(@import("test/typed_cir_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10338_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13778_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10690_test.zig"));
     std.testing.refAllDecls(@import("test/try_ordinary_nominal_test.zig"));
     std.testing.refAllDecls(@import("test/where_method_row_extension_test.zig"));
@@ -266,6 +267,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13104_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13105_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13113_test.zig"));
+    std.testing.refAllDecls(@import("test/interface_publishing_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13197_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13363_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13477_test.zig"));

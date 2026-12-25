@@ -3791,14 +3791,15 @@ pub const Program = struct {
         invariant("no module of the program declares Builtin.Hasher, which every program imports");
     }
 
-    /// The type a nominal method override is called at: `is_eq` compares
-    /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
-    /// and `to_inspect` renders one as a Str.
-    /// Whether a descriptor of `ty` holds a local-procedure override
-    /// (`NominalOverride.local`), reached through its structure and its
-    /// nominals' backings: only a body the override's declaring body
-    /// encloses can compose such a descriptor, so no static descriptor
-    /// describes `ty`.
+    /// Whether only a body can compose a descriptor of `root`, so no static
+    /// descriptor describes it. That holds when its structure, its
+    /// nominals' arguments or their backings reach a nominal type whose
+    /// override is a local procedure (`NominalOverride.local`), which only a
+    /// body the override's declaring body encloses can build, or a
+    /// procedure whose scheme takes a type without one committed layout: the
+    /// override's dictionary captures that type's descriptor, which the
+    /// body's inputs give. A phantom argument leaves its nominal's layout
+    /// committed but not the scheme of an override over it.
     pub fn composedInBody(self: *Program, root: TypeId) Allocator.Error!bool {
         if (self.composed_in_body.get(root)) |memo| return memo;
         var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
@@ -3827,7 +3828,14 @@ pub const Program = struct {
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .nominal => |nominal| {
                     for (try self.nominalOverrides(ty)) |maybe| {
-                        if (maybe) |override| if (override == .local) break :walk true;
+                        const override = maybe orelse continue;
+                        switch (override) {
+                            .local => break :walk true,
+                            .procedure => |procedure| for (procedure.bound) |bound| {
+                                if (!try self.converter().representationClosed(bound)) break :walk true;
+                                try pending.append(self.allocator, bound);
+                            },
+                        }
                     }
                     try pending.appendSlice(self.allocator, store.nominalArgs(nominal));
                     if (nominal.has_backing) try pending.append(self.allocator, try self.converter().backing(ty));
@@ -3838,6 +3846,9 @@ pub const Program = struct {
         return found;
     }
 
+    /// The type a nominal method override is called at: `is_eq` compares
+    /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
+    /// and `to_inspect` renders one as a Str.
     fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
         return switch (method_index) {
             0 => try self.store.intern(.{ .function = .{ .args = &.{ nominal_ty, nominal_ty }, .ret = try self.store.primitive(.bool), .effectful = false } }),
