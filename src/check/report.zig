@@ -1575,7 +1575,7 @@ pub const ReportBuilder = struct {
                 D.bytes(keyword).withAnnotation(.inline_code),
                 D.bytes("does not match the previous"),
                 D.bytes(switch (compared_with) {
-                    .expected_type => unreachable,
+                    .expected_type => unreachable, // the branch above returns for .expected_type
                     .previous_branches => if (branch_index_0 > 1) "branches" else "branch",
                     .previous_fitting_branch => "branch that fits the expected type",
                     .previous_fitting_branches => "branches that fit the expected type",
@@ -1586,7 +1586,7 @@ pub const ReportBuilder = struct {
             types.actual_snapshot,
             &.{
                 D.bytes(switch (compared_with) {
-                    .expected_type => unreachable,
+                    .expected_type => unreachable, // the branch above returns for .expected_type
                     .previous_branches => if (branch_index_0 > 1) "But the previous branches result" else "But the previous branch results",
                     .previous_fitting_branch => "But that branch results",
                     .previous_fitting_branches => "But those branches result",

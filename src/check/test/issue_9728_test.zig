@@ -12,7 +12,7 @@ const TestEnv = @import("./TestEnv.zig");
 /// Every branch in `source` has the type `actual`, while the annotation says
 /// `expected`. Each branch gets a report that shows both types, and since the
 /// branches all agree with each other, no report blames an earlier branch.
-fn expectBranchesReportedAgainstAnnotation(source: []const u8, branch_count: usize, actual: []const u8, expected: []const u8) !void {
+fn expectBranchesReportedAgainstAnnotation(source: []const u8, branch_count: usize, actual: []const u8, expected: []const u8) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
@@ -51,7 +51,7 @@ test "issue 9728: match branches that agree with each other are reported against
 
 /// The checker reports exactly `expected`, in order. Each entry is everything
 /// a report says apart from its title and source excerpt.
-fn expectBranchReports(source: []const u8, expected: []const struct { headline: []const u8, details: []const u8 }) !void {
+fn expectBranchReports(source: []const u8, expected: []const struct { headline: []const u8, details: []const u8 }) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
