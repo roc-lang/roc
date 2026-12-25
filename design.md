@@ -38923,6 +38923,9 @@ SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
 when it is sent to Roc's process ID alone. The app does not receive such a
 signal by itself, so Roc passes it on. Roc does not pass on a signal the
 terminal sent to the whole process group, because the app already has it.
+macOS does not say whether the terminal or another process sent a signal, so
+there Roc takes SIGINT and SIGQUIT to come from the terminal whenever Roc is in
+its terminal's foreground process group, and passes on everything else.
 SIGKILL cannot be handled, so it ends only Roc.
 
 ## Signals And Child Processes

@@ -300,20 +300,41 @@ fn unclaimSignals() void {
 const Recipient = enum { only_roc, process_group };
 
 extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+extern "c" fn getpgrp() std.c.pid_t;
+extern "c" fn tcgetpgrp(fd: c_int) std.c.pid_t;
 
-/// The kernel itself sends these signals only on behalf of a terminal, to its
-/// whole foreground process group. That includes the children. But when the
-/// terminal goes away, SIGHUP goes to the leader of its session alone, and to
-/// the process group only once the leader has ended.
+/// Who a signal that Roc received was sent to.
+///
+/// A terminal sends the signals typed on it to its whole foreground process
+/// group, which includes the children. But when the terminal goes away, SIGHUP
+/// goes to the leader of its session alone, and to the process group only once
+/// the leader has ended.
 fn recipientOf(signal: posix.SIG, info: *const posix.siginfo_t) Recipient {
-    const from_kernel = if (comptime builtin.os.tag.isDarwin() or builtin.os.tag == .freebsd)
-        info.pid == 0
-    else if (comptime builtin.os.tag == .netbsd)
-        info.info.code > 0
-    else
-        info.code > 0;
-    if (!from_kernel) return .only_roc;
-    return if (signal == .HUP and getsid(0) == std.c.getpid()) .only_roc else .process_group;
+    if (signal == .HUP and getsid(0) == std.c.getpid()) return .only_roc;
+    if (comptime builtin.os.tag.isDarwin()) {
+        // Darwin reports a typed signal as sent by the program that displays
+        // the terminal, exactly as if that program had called `kill`. So these
+        // two count as typed whenever they could have been. One that another
+        // process sends to Roc alone, while Roc is in the foreground of a
+        // terminal, is therefore not passed on.
+        const can_be_typed = signal == .INT or signal == .QUIT;
+        return if (can_be_typed and inForeground()) .process_group else .only_roc;
+    }
+    // Elsewhere, the kernel itself is the sender of what a terminal sends.
+    const from_kernel = switch (builtin.os.tag) {
+        .freebsd => info.pid == 0,
+        .netbsd => info.info.code > 0,
+        else => info.code > 0,
+    };
+    return if (from_kernel) .process_group else .only_roc;
+}
+
+/// Whether Roc is in the foreground process group of its terminal, if any.
+fn inForeground() bool {
+    const terminal = std.c.open("/dev/tty", .{ .ACCMODE = .RDONLY, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true });
+    if (terminal == -1) return false;
+    defer _ = std.c.close(terminal);
+    return tcgetpgrp(terminal) == getpgrp();
 }
 
 fn handleSignal(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
@@ -485,13 +506,13 @@ const Terminal = struct {
         });
     }
 
-    /// Runs in a forked process: take over the terminal, say so on it, and
-    /// exit with who the first signal was sent to.
-    fn waitForSignal(path: [*:0]const u8) noreturn {
+    /// Runs in a forked process: start a session, optionally take over the
+    /// terminal, say so on it, and exit with who the first signal was sent to.
+    fn waitForSignal(path: [*:0]const u8, take_over: bool) noreturn {
         if (std.c.setsid() == -1) std.c._exit(1);
-        const fd = std.c.open(path, .{ .ACCMODE = .RDWR });
+        const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .NOCTTY = true });
         if (fd == -1) std.c._exit(2);
-        if (std.c.ioctl(fd, take_controlling_terminal, @as(c_int, 0)) == -1) std.c._exit(3);
+        if (take_over and std.c.ioctl(fd, take_controlling_terminal, @as(c_int, 0)) == -1) std.c._exit(3);
         for ([_]posix.SIG{ .INT, .HUP }) |signal| posix.sigaction(signal, &.{
             .handler = .{ .sigaction = &reportRecipient },
             .mask = posix.sigemptyset(),
@@ -507,8 +528,8 @@ const Terminal = struct {
 test "a signal is passed on only when the terminal did not send it to the children too" {
     if (comptime is_windows) return error.SkipZigTest;
 
-    const Source = enum { typed_interrupt, sent_interrupt, closed_terminal };
-    for ([_]Source{ .typed_interrupt, .sent_interrupt, .closed_terminal }) |source| {
+    const Source = enum { typed_interrupt, sent_interrupt, sent_interrupt_without_terminal, closed_terminal };
+    for (std.enums.values(Source)) |source| {
         const master = Terminal.posix_openpt(@bitCast(posix.O{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }));
         try std.testing.expect(master != -1);
         var master_open = true;
@@ -523,14 +544,14 @@ test "a signal is passed on only when the terminal did not send it to the childr
         try std.testing.expect(pid != -1);
         if (pid == 0) {
             _ = std.c.close(master);
-            Terminal.waitForSignal(path);
+            Terminal.waitForSignal(path, source != .sent_interrupt_without_terminal);
         }
 
         var ready: [1]u8 = undefined;
         try std.testing.expectEqual(1, std.c.read(master, &ready, 1));
         switch (source) {
             .typed_interrupt => try std.testing.expectEqual(1, std.c.write(master, "\x03", 1)),
-            .sent_interrupt => try posix.kill(pid, .INT),
+            .sent_interrupt, .sent_interrupt_without_terminal => try posix.kill(pid, .INT),
             .closed_terminal => {
                 _ = std.c.close(master);
                 master_open = false;
@@ -541,7 +562,9 @@ test "a signal is passed on only when the terminal did not send it to the childr
         try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
         const expected: u8 = switch (source) {
             .typed_interrupt => Terminal.exit_process_group,
-            .sent_interrupt, .closed_terminal => Terminal.exit_only_roc,
+            // Darwin does not tell this one from a typed interrupt.
+            .sent_interrupt => if (comptime builtin.os.tag.isDarwin()) Terminal.exit_process_group else Terminal.exit_only_roc,
+            .sent_interrupt_without_terminal, .closed_terminal => Terminal.exit_only_roc,
         };
         try std.testing.expect(posix.W.IFEXITED(@bitCast(status)));
         try std.testing.expectEqual(expected, posix.W.EXITSTATUS(@bitCast(status)));
