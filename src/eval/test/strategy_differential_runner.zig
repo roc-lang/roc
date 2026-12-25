@@ -542,6 +542,18 @@ fn stabilizeCaseResult(gpa: std.mem.Allocator, result: CaseResult) CaseResult {
     };
 }
 
+/// The most any one process of a case may hold resident. The corpus's largest
+/// cases peak at about half of it, so a case that reaches it is a compiler
+/// memory regression.
+const case_memory_budget: u64 = 1 * test_harness.host_memory.gib;
+
+fn memoryFailureResult(gpa: std.mem.Allocator, failure: test_harness.MemoryFailure) CaseResult {
+    return .{
+        .status = .child_failed,
+        .detail = std.fmt.allocPrint(gpa, "{f}", .{failure}) catch null,
+    };
+}
+
 fn getCaseName(case: Case) []const u8 {
     return case.name;
 }
@@ -556,6 +568,10 @@ const Pool = test_harness.ProcessPool(Case, CaseResult, .{
     .stabilizeResult = &stabilizeCaseResult,
     .getName = &getCaseName,
     .use_process_groups = true,
+    .memory_budget = .{
+        .process_bytes = case_memory_budget,
+        .memoryFailureResult = &memoryFailureResult,
+    },
     // A failing case can end its process; on Windows each case gets its own
     // process so that ends only that case.
     .windows_persistent_workers = false,
@@ -697,11 +713,14 @@ pub fn main(init: std.process.Init) RunnerError!void {
         @memset(results, .{ .status = .child_failed });
 
         const worker_argv_template = try test_harness.buildWorkerArgvTemplate(io, args_arena.allocator(), init.minimal.args);
-        const cpu_count = std.Thread.getCpuCount() catch 4;
-        const job_limit = @max(cli.max_threads orelse @min(cpu_count, run_list.items.len), 1);
-        Pool.runWithSpans(io, run_list.items, results, null, job_limit, timeout_ms, gpa, worker_argv_template, cli.child_debug);
+        const spans = try gpa.alloc(?test_harness.PoolSpan, run_list.items.len);
+        defer gpa.free(spans);
+        @memset(spans, null);
+        const job_limit = Pool.workerCount(cli.max_threads, run_list.items.len);
+        Pool.runWithSpans(io, run_list.items, results, spans, job_limit, timeout_ms, gpa, worker_argv_template, cli.child_debug);
 
         for (run_list.items, results) |case, result| try report.record(case, result);
+        try test_harness.printLargestN(Case, run_list.items, spans, 10, gpa, getCaseName);
     }
 
     const totals = report.totals;
@@ -769,7 +788,8 @@ fn printHelp() void {
             "expect-failure transcript.\n\n" ++
             "Options:\n" ++
             "  --filter <substr>   only run cases whose name/source matches (repeatable)\n" ++
-            "  --threads <N>       max concurrent case processes (default: min(cpu_count, cases))\n" ++
+            "  --threads <N>       max concurrent case processes (default: one per CPU, fewer when\n" ++
+            "                      their memory budgets would not fit in available RAM)\n" ++
             "  --timeout <ms>      per-case watchdog budget (default: 480000)\n" ++
             "  --verbose           per-case logging\n" ++
             "  harness-only        only the harness's own corpus\n" ++

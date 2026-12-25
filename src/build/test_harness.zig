@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const collections = @import("collections");
 pub const windows_job = @import("windows_job.zig");
+pub const host_memory = @import("host_memory.zig");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 
@@ -214,6 +215,29 @@ fn waitpidPosix(pid: posix.pid_t, flags: c_int) WaitResult {
     var status: c_int = 0;
     const result = std.c.waitpid(pid, &status, flags);
     return .{ .pid = result, .status = @bitCast(status) };
+}
+
+const ReapResult = struct {
+    status: u32,
+    /// Peak resident size of the largest process among the reaped child and
+    /// the descendants it reaped.
+    peak_rss_bytes: u64,
+};
+
+/// Waits for `pid` to exit and states how much memory it used.
+const reap = if (has_fork) reapPosix else {};
+
+fn reapPosix(pid: posix.pid_t) ReapResult {
+    var status: c_int = 0;
+    var usage = std.mem.zeroes(posix.rusage);
+    while (true) switch (posix.errno(std.c.wait4(pid, &status, 0, &usage))) {
+        .INTR => continue,
+        else => break,
+    };
+    return .{
+        .status = @bitCast(status),
+        .peak_rss_bytes = host_memory.peakResidentBytes(usage.maxrss),
+    };
 }
 
 /// posixRead: read from fd, returns bytes read or error.
@@ -519,6 +543,7 @@ pub const StatsEvent = struct {
     start_ns: u64,
     end_ns: u64,
     worker_index: ?usize = null,
+    peak_rss_bytes: ?u64 = null,
     data: []const StatsData = &.{},
 
     /// Returns the non-negative event duration in nanoseconds.
@@ -540,6 +565,9 @@ pub const PoolSpan = struct {
     worker_index: usize,
     start_ns: u64,
     end_ns: u64,
+    /// Peak resident size of the test's largest process, on hosts whose
+    /// children the pool forks.
+    peak_rss_bytes: ?u64 = null,
 
     pub fn durationNs(self: PoolSpan) u64 {
         return self.end_ns -| self.start_ns;
@@ -662,6 +690,9 @@ pub fn writeRunnerStatsJson(
         try appendNumberField(&out, allocator, "duration_ns", event.durationNs());
         if (event.worker_index) |worker_index| {
             try appendNumberField(&out, allocator, "worker_index", @intCast(worker_index));
+        }
+        if (event.peak_rss_bytes) |peak_rss_bytes| {
+            try appendNumberField(&out, allocator, "peak_rss_bytes", peak_rss_bytes);
         }
         if (event.data.len > 0) {
             try out.appendSlice(allocator, ",\n      \"data\": {");
@@ -962,7 +993,78 @@ test "worker template strips stats and worker flags" {
     try std.testing.expect(!workerTemplateArgConsumesValue("--filter"));
 }
 
+/// Print the N tests whose processes peaked at the most memory. Caller
+/// provides a getName callback to extract the display name from the spec.
+pub fn printLargestN(
+    comptime Spec: type,
+    specs: []const Spec,
+    spans: []const ?PoolSpan,
+    n: usize,
+    gpa: Allocator,
+    comptime getName: fn (Spec) []const u8,
+) Allocator.Error!void {
+    const Entry = struct {
+        name: []const u8,
+        peak_rss_bytes: u64,
+
+        fn largerThan(_: void, a: @This(), b: @This()) bool {
+            return a.peak_rss_bytes > b.peak_rss_bytes;
+        }
+    };
+    var entries: std.ArrayListUnmanaged(Entry) = .empty;
+    defer entries.deinit(gpa);
+    for (specs, spans) |spec, maybe_span| {
+        const span = maybe_span orelse continue;
+        const peak_rss_bytes = span.peak_rss_bytes orelse continue;
+        try entries.append(gpa, .{ .name = getName(spec), .peak_rss_bytes = peak_rss_bytes });
+    }
+    if (entries.items.len == 0) return;
+    std.mem.sort(Entry, entries.items, {}, Entry.largerThan);
+
+    std.debug.print("\n  Largest test processes (peak resident memory):\n", .{});
+    for (entries.items[0..@min(n, entries.items.len)], 1..) |entry, position| {
+        std.debug.print("    {d}. {s}  ({d} MiB)\n", .{ position, entry.name, entry.peak_rss_bytes / host_memory.mib });
+    }
+}
+
 // Process pool (comptime-generic)
+
+/// Memory left for everything on the host other than a pool's tests: the
+/// operating system, the CI runner's own agent, and the programs that started
+/// the pool.
+const host_memory_reserve: u64 = 2 * host_memory.gib;
+
+/// How often a pool with a memory budget reads its children's memory use.
+const memory_check_interval_ms = 250;
+
+/// Why a pool failed a test over memory, and the numbers behind it.
+pub const MemoryFailure = struct {
+    reason: enum {
+        /// One of the test's processes went over the pool's budget.
+        over_budget,
+        /// Something other than the pool killed the test outright, which is
+        /// what the kernel does to a process when the host runs out of memory.
+        killed_by_host,
+    },
+    peak_rss_bytes: u64,
+    budget_bytes: u64,
+
+    /// Writes the failure as one line of report text.
+    pub fn format(self: MemoryFailure, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const peak_mib = self.peak_rss_bytes / host_memory.mib;
+        const budget_mib = self.budget_bytes / host_memory.mib;
+        switch (self.reason) {
+            .over_budget => try writer.print(
+                "over the memory budget: its largest process peaked at {d} MiB resident, and the budget is {d} MiB",
+                .{ peak_mib, budget_mib },
+            ),
+            .killed_by_host => try writer.print(
+                "killed by SIGKILL from outside the test pool, as when the host runs out of memory; its largest process peaked at {d} MiB resident (budget {d} MiB)",
+                .{ peak_mib, budget_mib },
+            ),
+        }
+    }
+};
 
 /// Configuration for the process pool. The runner provides type-specific
 /// callbacks for test execution, serialization, and deserialization.
@@ -1021,6 +1123,19 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// for runners whose tests need a fresh runner process per spec, so
         /// each logical test has one process boundary and one result frame.
         windows_persistent_workers: bool = true,
+        /// How much memory each test may use. The pool runs only as many tests
+        /// at once as fit in the host's memory at this budget, and fails a
+        /// test that goes over it by name. Without a budget, only the CPU
+        /// count limits how many tests run at once.
+        memory_budget: ?struct {
+            /// The most any one process of a test may hold resident.
+            process_bytes: u64,
+            /// How many processes of one test can hold that much at once.
+            processes_per_test: usize = 1,
+            /// The result of a test that failed over memory. Text it owns
+            /// comes from the allocator, like `deserialize`'s.
+            memoryFailureResult: *const fn (Allocator, MemoryFailure) Result,
+        } = null,
         /// Called from the parent thread right before launching each test.
         /// Use for "RUN <name>" logging—keeps it coherent across N workers.
         onTestStarted: ?*const fn (Spec) void = null,
@@ -1044,6 +1159,10 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             timeout_ms: u64,
             buf: std.ArrayListUnmanaged(u8),
             timed_out: bool,
+            /// The largest resident size read while the test ran.
+            seen_rss_bytes: u64,
+            /// Whether the pool killed the test for going over its budget.
+            over_budget: bool,
         };
 
         var global_slots: ?[]?ChildSlot = null;
@@ -1053,6 +1172,28 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 getTimeoutMs(spec, default_timeout_ms)
             else
                 default_timeout_ms;
+        }
+
+        /// How many tests to run at once: `requested` when the command line
+        /// names a number, otherwise one per CPU, or fewer when that many
+        /// tests at their memory budget would not fit in the host's memory.
+        pub fn workerCount(requested: ?usize, test_count: usize) usize {
+            if (requested) |count| return @max(1, count);
+            const cpu_count = std.Thread.getCpuCount() catch 1;
+            const by_cpu = @max(1, @min(cpu_count, test_count));
+            const budget = cfg.memory_budget orelse return by_cpu;
+            const memory = host_memory.host() orelse return by_cpu;
+            const test_bytes = budget.process_bytes * budget.processes_per_test;
+            const count = host_memory.workersThatFit(memory.available_bytes, host_memory_reserve, test_bytes, by_cpu);
+            if (count < by_cpu) {
+                std.debug.print("{d} MiB of RAM available: running {d} tests at once instead of {d}, at up to {d} MiB each\n", .{
+                    memory.available_bytes / host_memory.mib,
+                    count,
+                    by_cpu,
+                    test_bytes / host_memory.mib,
+                });
+            }
+            return count;
         }
 
         fn recordSpan(
@@ -1075,13 +1216,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         fn sigintHandler(_: posix.SIG) callconv(.c) void {
             const slots = global_slots orelse return;
             for (slots) |slot_opt| {
-                if (slot_opt) |slot| {
-                    if (cfg.use_process_groups) {
-                        posixKill(-slot.pid, posix.SIG.KILL) catch {};
-                    } else {
-                        posixKill(slot.pid, posix.SIG.KILL) catch {};
-                    }
-                }
+                if (slot_opt) |slot| killTest(&slot);
             }
             const default_action = posix.Sigaction{
                 .handler = .{ .handler = posix.SIG.DFL },
@@ -1129,6 +1264,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 if (cfg.use_process_groups) {
                     _ = std.c.setsid();
                 }
+                host_memory.volunteerForOomKill();
 
                 if (child_debug.child_log_dir) |dir| redirectChildStderr(dir, test_idx);
                 if (child_debug.freeze_on_crash) installFreezeOnCrash();
@@ -1170,6 +1306,8 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .timeout_ms = test_timeout_ms,
                 .buf = .empty,
                 .timed_out = false,
+                .seen_rss_bytes = 0,
+                .over_budget = false,
             };
             return true;
         }
@@ -1181,11 +1319,14 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             drainPipe(s.pipe_fd, &s.buf);
             closeFd(s.pipe_fd);
 
-            const wait_result = waitpid(s.pid, 0);
-            const term_signal: u8 = @truncate(wait_result.status & 0x7f);
+            const reaped = reap(s.pid);
+            const term_signal: u8 = @truncate(reaped.status & 0x7f);
+            const peak_rss_bytes = @max(reaped.peak_rss_bytes, s.seen_rss_bytes);
 
             if (s.timed_out) {
                 results[s.test_index] = cfg.timeout_result;
+            } else if (memoryFailureResult(gpa, &s, term_signal, peak_rss_bytes)) |result| {
+                results[s.test_index] = result;
             } else if (term_signal != 0) {
                 results[s.test_index] = cfg.default_result;
             } else {
@@ -1194,7 +1335,44 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             }
 
             recordSpan(spans, s.test_index, s.worker_index, s.start_ns, monotonicNs() -| pool_start_ns);
+            if (spans) |target_spans| {
+                if (target_spans[s.test_index]) |*span| span.peak_rss_bytes = peak_rss_bytes;
+            }
             s.buf.deinit(std.heap.smp_allocator);
+        }
+
+        /// The result of a finished test that failed over memory, or null when
+        /// its memory use was within the pool's budget. The kernel states every process's
+        /// peak when it exits, so a test that goes over the budget fails
+        /// whether or not `killOverBudget` read it at its peak.
+        fn memoryFailureResult(gpa: Allocator, slot: *const ChildSlot, term_signal: u8, peak_rss_bytes: u64) ?Result {
+            const budget = cfg.memory_budget orelse return null;
+            const over_budget = slot.over_budget or peak_rss_bytes > budget.process_bytes;
+            if (!over_budget and term_signal != @backingInt(posix.SIG.KILL)) return null;
+            return budget.memoryFailureResult(gpa, .{
+                .reason = if (over_budget) .over_budget else .killed_by_host,
+                .peak_rss_bytes = peak_rss_bytes,
+                .budget_bytes = budget.process_bytes,
+            });
+        }
+
+        fn killTest(slot: *const ChildSlot) void {
+            posixKill(if (cfg.use_process_groups) -slot.pid else slot.pid, posix.SIG.KILL) catch {};
+        }
+
+        /// Kills a test with a process over the pool's budget now, before its
+        /// growth can exhaust the host's memory.
+        fn killOverBudget(slot: *ChildSlot) void {
+            const budget = cfg.memory_budget orelse return;
+            if (slot.over_budget or slot.timed_out) return;
+            const largest = host_memory.largestInTree(slot.pid) orelse return;
+            slot.seen_rss_bytes = @max(slot.seen_rss_bytes, largest.resident_bytes);
+            if (largest.resident_bytes <= budget.process_bytes) return;
+            slot.over_budget = true;
+            // The process that grew may be a descendant in a session of its
+            // own, which killing the test's process does not reach.
+            posixKill(largest.pid, posix.SIG.KILL) catch {};
+            killTest(slot);
         }
 
         fn drainPipe(fd: posix.fd_t, buf: *std.ArrayListUnmanaged(u8)) void {
@@ -1276,6 +1454,8 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             var completed: usize = 0;
             var progress_timer = Timer.start() catch unreachable; // Timer.start always succeeds; monotonicNs rejects unsupported clocks at compile time
             var last_progress_ns: u64 = 0;
+            const poll_timeout_ms: c_int = if (cfg.memory_budget != null) memory_check_interval_ms else 500;
+            var last_memory_check_ms = milliTimestamp();
 
             // Fill initial slots
             for (slots, 0..) |*slot, worker_index| {
@@ -1303,7 +1483,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 }
                 if (n_poll == 0) break;
 
-                _ = posixPoll(poll_fds[0..n_poll], 500) catch 0;
+                _ = posixPoll(poll_fds[0..n_poll], poll_timeout_ms) catch 0;
 
                 for (poll_fds[0..n_poll], 0..) |pfd, pi| {
                     const slot_idx = poll_map[pi];
@@ -1330,8 +1510,15 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                     }
                 }
 
-                // Check timeouts
                 const now = milliTimestamp();
+                if (cfg.memory_budget != null and now - last_memory_check_ms >= memory_check_interval_ms) {
+                    last_memory_check_ms = now;
+                    for (slots) |*slot_opt| {
+                        if (slot_opt.*) |*slot| killOverBudget(slot);
+                    }
+                }
+
+                // Check timeouts
                 for (slots) |*slot_opt| {
                     if (slot_opt.*) |*slot| {
                         if (slot.timeout_ms == 0) continue;
@@ -1341,11 +1528,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                             slot.timed_out = true;
                             const test_name = cfg.getName(specs[slot.test_index]);
                             std.debug.print("\n  HANG  {s}  ({d}ms)—killing\n", .{ test_name, elapsed });
-                            if (cfg.use_process_groups) {
-                                posixKill(-slot.pid, posix.SIG.KILL) catch {};
-                            } else {
-                                posixKill(slot.pid, posix.SIG.KILL) catch {};
-                            }
+                            killTest(slot);
                         }
                     }
                 }
@@ -1882,6 +2065,139 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             };
         }
     };
+}
+
+/// A pool whose tests hold memory in the ways a runaway compiler can.
+const MemoryTestPool = struct {
+    const budget_bytes = 128 * host_memory.mib;
+    const held_bytes = 384 * host_memory.mib;
+
+    const Behavior = enum {
+        within_budget,
+        /// Goes over the budget and exits at once with a passing result.
+        spike,
+        /// Goes over the budget and never finishes.
+        runaway,
+        /// Forks a process into a session of its own, which never finishes.
+        runaway_descendant,
+        killed_from_outside,
+    };
+
+    const Result = union(enum) {
+        passed,
+        crashed,
+        timed_out,
+        memory: MemoryFailure,
+    };
+
+    fn hold() void {
+        const held = std.heap.page_allocator.alloc(u8, held_bytes) catch std.c._exit(1);
+        @memset(held, 1);
+        std.mem.doNotOptimizeAway(held.ptr);
+    }
+
+    fn holdForever() noreturn {
+        hold();
+        while (true) _ = std.c.poll(&.{}, 0, 1000);
+    }
+
+    fn runTest(_: std.Io, _: Allocator, behavior: Behavior, _: u64) Result {
+        switch (behavior) {
+            .within_budget => {},
+            .spike => hold(),
+            .runaway => holdForever(),
+            .runaway_descendant => {
+                const pid = fork() catch std.c._exit(1);
+                if (pid == 0) {
+                    _ = std.c.setsid();
+                    holdForever();
+                }
+                _ = waitpid(pid, 0);
+            },
+            .killed_from_outside => _ = std.c.raise(posix.SIG.KILL),
+        }
+        return .passed;
+    }
+
+    fn serialize(fd: posix.fd_t, _: Result) void {
+        writeAll(fd, "P");
+    }
+
+    fn deserialize(buf: []const u8, _: Allocator) ?Result {
+        return if (std.mem.eql(u8, buf, "P")) .passed else null;
+    }
+
+    fn stabilize(_: Allocator, result: Result) Result {
+        return result;
+    }
+
+    fn getName(behavior: Behavior) []const u8 {
+        return @tagName(behavior);
+    }
+
+    fn memoryFailureResult(_: Allocator, failure: MemoryFailure) Result {
+        return .{ .memory = failure };
+    }
+
+    const Pool = ProcessPool(Behavior, Result, .{
+        .runTest = &runTest,
+        .serialize = &serialize,
+        .serializeStreamed = &serialize,
+        .deserialize = &deserialize,
+        .default_result = .crashed,
+        .timeout_result = .timed_out,
+        .stabilizeResult = &stabilize,
+        .getName = &getName,
+        .memory_budget = .{ .process_bytes = budget_bytes, .memoryFailureResult = &memoryFailureResult },
+    });
+
+    fn run(behavior: Behavior) struct { Result, PoolSpan } {
+        var results = [_]Result{.crashed};
+        var spans = [_]?PoolSpan{null};
+        Pool.runWithSpans(std.testing.io, &.{behavior}, &results, &spans, 1, 60_000, std.testing.allocator, null, .{});
+        return .{ results[0], spans[0].? };
+    }
+};
+
+test "a process pool passes a test within its memory budget and records its peak" {
+    if (!has_fork) return error.SkipZigTest;
+    const result, const span = MemoryTestPool.run(.within_budget);
+    try std.testing.expectEqual(MemoryTestPool.Result.passed, result);
+    try std.testing.expect(span.peak_rss_bytes.? > 0);
+    try std.testing.expect(span.peak_rss_bytes.? <= MemoryTestPool.budget_bytes);
+}
+
+test "a process pool fails a test that went over its memory budget, with the peak" {
+    if (!has_fork) return error.SkipZigTest;
+    inline for (.{ .spike, .runaway }) |behavior| {
+        const result, const span = MemoryTestPool.run(behavior);
+        try std.testing.expectEqual(.over_budget, result.memory.reason);
+        try std.testing.expect(result.memory.peak_rss_bytes > MemoryTestPool.budget_bytes);
+        try std.testing.expectEqual(result.memory.peak_rss_bytes, span.peak_rss_bytes.?);
+    }
+}
+
+test "a process pool stops a test's descendant that goes over the memory budget" {
+    // Only Linux states a process's children (see `host_memory.largestInTree`).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const result, _ = MemoryTestPool.run(.runaway_descendant);
+    try std.testing.expectEqual(.over_budget, result.memory.reason);
+}
+
+test "a process pool names a kill it did not send as a memory failure of the host" {
+    if (!has_fork) return error.SkipZigTest;
+    const result, _ = MemoryTestPool.run(.killed_from_outside);
+    try std.testing.expectEqual(.killed_by_host, result.memory.reason);
+}
+
+test "a memory failure states the peak and the budget" {
+    const text = try std.fmt.allocPrint(std.testing.allocator, "{f}", .{MemoryFailure{
+        .reason = .over_budget,
+        .peak_rss_bytes = 1500 * host_memory.mib,
+        .budget_bytes = 1024 * host_memory.mib,
+    }});
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("over the memory budget: its largest process peaked at 1500 MiB resident, and the budget is 1024 MiB", text);
 }
 
 /// Send the forked child's stderr to `<dir>/child_<index>.log`.

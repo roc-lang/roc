@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const target = @import("roc_target");
 const modules = @import("modules.zig");
+const host_memory = @import("host_memory.zig");
 const zig_test_suites = @import("zig_test_suites.zig");
 
 const out_dir = "zig-out/minici";
@@ -1117,6 +1118,16 @@ const CommandResult = struct {
     own_configuration: bool = false,
     stats_path: ?[]const u8 = null,
     heartbeat_printed: bool = false,
+    /// The host's memory while the command ran, where the host states it.
+    memory: ?PhaseMemory = null,
+};
+
+/// The host's memory around one command.
+const PhaseMemory = struct {
+    start: host_memory.Host,
+    /// The least RAM available at any reading while the command ran.
+    lowest_available_bytes: u64,
+    end: host_memory.Host,
 };
 
 const Progress = struct {
@@ -1639,6 +1650,13 @@ fn printSummary(
     std.debug.print("{s}", .{out.items});
 }
 
+/// A phase that leaves less than this share of the host's RAM available is
+/// reported while it runs: a host that runs out of memory can take MiniCI down
+/// with it, and then only what was already printed says why.
+const low_memory_percent = 10;
+
+/// Watches a running command: reports that it is still running, and tracks how
+/// much of the host's memory is left.
 const Heartbeat = struct {
     io: std.Io,
     argv: []const []const u8,
@@ -1647,29 +1665,79 @@ const Heartbeat = struct {
     progress: Progress,
     done: std.atomic.Value(bool),
     printed: std.atomic.Value(bool),
+    lowest_available_bytes: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+
+    /// Records the host's memory now.
+    fn readMemory(self: *@This()) ?host_memory.Host {
+        const memory = host_memory.host() orelse return null;
+        _ = self.lowest_available_bytes.fetchMin(memory.available_bytes, .acq_rel);
+        return memory;
+    }
+
+    fn printLinePrefix(self: *@This()) void {
+        const already_printed = self.printed.swap(true, .acq_rel);
+        if (!already_printed) std.debug.print("\n", .{});
+        printProgressPrefix(self.progress);
+    }
 
     fn run(self: *@This()) void {
-        if (self.interval_ms == 0) return;
-
         var next_ms = self.interval_ms;
+        var reported_low_memory = false;
         while (!self.done.load(.acquire)) {
             std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(500), .awake) catch {};
             if (self.done.load(.acquire)) return;
 
+            const memory = self.readMemory();
             const elapsed_ms = durationSince(self.io, self.started) / std.time.ns_per_ms;
-            if (elapsed_ms < next_ms) continue;
+            if (memory) |now| {
+                const low = now.available_bytes < now.total_bytes / 100 * low_memory_percent;
+                if (low and !reported_low_memory) {
+                    reported_low_memory = true;
+                    self.printLinePrefix();
+                    std.debug.print("host memory is low while running `{s}`: {f}\n", .{ commandStepName(self.argv), fmtMemory(now) });
+                }
+            }
+            if (self.interval_ms == 0 or elapsed_ms < next_ms) continue;
 
-            const already_printed = self.printed.swap(true, .acq_rel);
-            if (!already_printed) std.debug.print("\n", .{});
-            printProgressPrefix(self.progress);
-            std.debug.print("still running `{s}` after {d:.1}s\n", .{
+            self.printLinePrefix();
+            std.debug.print("still running `{s}` after {d:.1}s", .{
                 commandStepName(self.argv),
                 seconds(elapsed_ms * std.time.ns_per_ms),
             });
+            if (memory) |now| std.debug.print(" ({f})", .{fmtMemory(now)});
+            std.debug.print("\n", .{});
             next_ms += self.interval_ms;
         }
     }
 };
+
+const MemoryText = struct {
+    memory: host_memory.Host,
+
+    /// Writes the reading as the tail of a progress line.
+    pub fn format(self: MemoryText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{d} of {d} MiB RAM available", .{
+            self.memory.available_bytes / host_memory.mib,
+            self.memory.total_bytes / host_memory.mib,
+        });
+        if (self.memory.free_swap_bytes) |free_swap| try writer.print(", {d} MiB swap free", .{free_swap / host_memory.mib});
+    }
+};
+
+fn fmtMemory(memory: host_memory.Host) MemoryText {
+    return .{ .memory = memory };
+}
+
+/// Prints how a finished command left the host's memory, on the line that
+/// states its result.
+fn printPhaseMemory(result: CommandResult) void {
+    const memory = result.memory orelse return;
+    std.debug.print(" (RAM available: {d} MiB before, {d} MiB at the lowest, {d} MiB after)", .{
+        memory.start.available_bytes / host_memory.mib,
+        memory.lowest_available_bytes / host_memory.mib,
+        memory.end.available_bytes / host_memory.mib,
+    });
+}
 
 fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| {
@@ -1728,10 +1796,8 @@ fn runCommand(
         .done = std.atomic.Value(bool).init(false),
         .printed = std.atomic.Value(bool).init(false),
     };
-    const heartbeat_thread = if (heartbeat.interval_ms == 0)
-        null
-    else
-        std.Thread.spawn(.{}, Heartbeat.run, .{&heartbeat}) catch null;
+    const memory_at_start = heartbeat.readMemory();
+    const heartbeat_thread = std.Thread.spawn(.{}, Heartbeat.run, .{&heartbeat}) catch null;
     defer {
         heartbeat.done.store(true, .release);
         if (heartbeat_thread) |thread| thread.join();
@@ -1777,6 +1843,15 @@ fn runCommand(
         .command = argv,
         .compile_work = try readCompileWork(allocator, log.items),
         .heartbeat_printed = heartbeat.printed.load(.acquire),
+        .memory = memory: {
+            const start = memory_at_start orelse break :memory null;
+            const end = heartbeat.readMemory() orelse break :memory null;
+            break :memory .{
+                .start = start,
+                .lowest_available_bytes = heartbeat.lowest_available_bytes.load(.acquire),
+                .end = end,
+            };
+        },
     };
 }
 
@@ -1986,6 +2061,17 @@ fn appendResultJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, resul
     try appendCompileWorkJson(out, allocator, result.compile_work);
     try out.appendSlice(allocator, ",\n    \"cache_reuse_failure\": ");
     try appendCacheReuseFailureJson(out, allocator, result.cache_reuse_failure);
+    try out.appendSlice(allocator, ",\n    \"memory\": ");
+    if (result.memory) |memory| {
+        try out.print(allocator, "{{\"total_bytes\": {d}, \"available_before_bytes\": {d}, \"lowest_available_bytes\": {d}, \"available_after_bytes\": {d}}}", .{
+            memory.start.total_bytes,
+            memory.start.available_bytes,
+            memory.lowest_available_bytes,
+            memory.end.available_bytes,
+        });
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
     try out.appendSlice(allocator, "\n  }");
 }
 
@@ -2370,40 +2456,6 @@ fn onlineCpuCount() ?usize {
     return std.posix.CPU_COUNT(set);
 }
 
-/// Parses Linux's estimate of RAM that can be allocated without swapping.
-fn parseAvailableRamBytes(meminfo: []const u8) ?u64 {
-    var lines = std.mem.splitScalar(u8, meminfo, '\n');
-    while (lines.next()) |line| {
-        const prefix = "MemAvailable:";
-        if (!std.mem.startsWith(u8, line, prefix)) continue;
-        var fields = std.mem.tokenizeAny(u8, line[prefix.len..], " \t");
-        const kib = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
-        const unit = fields.next() orelse return null;
-        if (!std.mem.eql(u8, unit, "kB")) return null;
-        return std.math.mul(u64, kib, 1024) catch null;
-    }
-    return null;
-}
-
-/// Linux's current estimate of RAM available without swapping.
-fn availableRamBytes() ?u64 {
-    if (builtin.os.tag != .linux) return null;
-    const linux = std.os.linux;
-    const open_rc = linux.openat(linux.AT.FDCWD, "/proc/meminfo", .{}, 0);
-    if (linux.errno(open_rc) != .SUCCESS) return null;
-    const fd: i32 = @intCast(open_rc);
-    defer _ = linux.close(fd);
-    var meminfo: [64 * 1024]u8 = undefined;
-    var len: usize = 0;
-    while (len < meminfo.len) {
-        const read_rc = linux.read(fd, meminfo[len..].ptr, meminfo.len - len);
-        if (linux.errno(read_rc) != .SUCCESS) return null;
-        if (read_rc == 0) break;
-        len += read_rc;
-    }
-    return parseAvailableRamBytes(meminfo[0..len]);
-}
-
 /// How many concurrent heavy Roc/LLVM compilations fit in currently available
 /// RAM. A large compiler root has been observed at 6.8 GiB RSS, so reserve OS
 /// headroom and budget 6.5 GiB per slot. Never returns fewer than 1.
@@ -2440,7 +2492,7 @@ fn memoryAwareBuildJobs(_: std.Io, _: std.mem.Allocator, env: *const std.process
     if (online <= 1) return null;
 
     const override = envCpuOverride(env);
-    const available_ram = availableRamBytes();
+    const available_ram: ?u64 = if (host_memory.host()) |memory| memory.available_bytes else null;
     const budget = if (override) |n|
         @min(n, online)
     else blk: {
@@ -2819,7 +2871,9 @@ pub fn main(init: std.process.Init) !void {
     // summary still has to be readable.
     build_result.cache_reuse_failure = try cacheReuseFailure(allocator, build_result, .unrestricted);
     if (build_result.heartbeat_printed) printBuildStart(build_progress);
-    std.debug.print("{s} in {d:.3}s\n", .{ buildStatusText(build_result), seconds(build_result.duration_ns) });
+    std.debug.print("{s} in {d:.3}s", .{ buildStatusText(build_result), seconds(build_result.duration_ns) });
+    printPhaseMemory(build_result);
+    std.debug.print("\n", .{});
     try printCompileWorkReport(allocator, build_result, .counts, &.{});
 
     var results = std.ArrayList(CommandResult).empty;
@@ -2863,7 +2917,9 @@ pub fn main(init: std.process.Init) !void {
         result.cache_reuse_failure = try cacheReuseFailure(allocator, result, compile_expectation);
         try results.append(allocator, result);
         if (result.heartbeat_printed) printRunStart(progress, job.name);
-        std.debug.print("{s} in {d:.3}s\n", .{ runStatusText(result), seconds(result.duration_ns) });
+        std.debug.print("{s} in {d:.3}s", .{ runStatusText(result), seconds(result.duration_ns) });
+        printPhaseMemory(result);
+        std.debug.print("\n", .{});
         try printCompileWorkReport(allocator, result, if (result.own_configuration) .counts else .steps, job.expected_compiles);
 
         if (!isSuccessful(result)) {
@@ -2958,18 +3014,6 @@ test "writeProgressPrefix aligns current phase to total width" {
         try writeProgressPrefix(&writer, case[0]);
         try std.testing.expectEqualStrings(case[1], writer.buffered());
     }
-}
-
-test "parseAvailableRamBytes reads Linux MemAvailable" {
-    const meminfo =
-        \\MemTotal:       32768000 kB
-        \\MemFree:         102400 kB
-        \\MemAvailable:  16384000 kB
-        \\Buffers:         204800 kB
-    ;
-    try std.testing.expectEqual(@as(?u64, 16_384_000 * 1024), parseAvailableRamBytes(meminfo));
-    try std.testing.expect(parseAvailableRamBytes("MemTotal: 1024 kB\n") == null);
-    try std.testing.expect(parseAvailableRamBytes("MemAvailable: unknown kB\n") == null);
 }
 
 test "cpuBudgetForAvailableRam preserves safe parallelism" {

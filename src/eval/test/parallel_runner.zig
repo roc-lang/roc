@@ -261,7 +261,7 @@ var verbose_logging: bool = false;
 
 /// Set from `main` to the selected process-pool size before any worker runs.
 /// POSIX child workers inherit this value through fork; Windows worker
-/// processes recompute it from the same CLI args before entering worker mode.
+/// processes read it from the `--threads` the parent passes them.
 var llvm_eval_slot_count: usize = 1;
 
 /// Set from CLI parsing. LLVM eval is opt-in because it dominates eval test
@@ -2108,6 +2108,17 @@ const timeout_result: TestResult = .{
     .backends = undefined,
 };
 
+/// The most any one process of a test may hold resident. The corpus's largest
+/// tests peak at about half of it, so a test that reaches it is a compiler
+/// memory regression.
+const test_memory_budget: u64 = 1 * harness.host_memory.gib;
+
+fn memoryFailureResult(gpa: std.mem.Allocator, failure: harness.MemoryFailure) TestResult {
+    var result = default_result;
+    result.message = std.fmt.allocPrint(gpa, "{f}", .{failure}) catch null;
+    return result;
+}
+
 fn getWorkerIndex(tc: TestCase) usize {
     return tc.worker_index;
 }
@@ -2122,6 +2133,13 @@ const Pool = harness.ProcessPool(TestCase, TestResult, .{
     .stabilizeResult = &stabilizeResult,
     .getName = getTestName,
     .getWorkerIndex = getWorkerIndex,
+    .memory_budget = .{
+        .process_bytes = test_memory_budget,
+        // The process that compiled the test waits for the backend process it
+        // forked, so both hold memory at once.
+        .processes_per_test = 2,
+        .memoryFailureResult = &memoryFailureResult,
+    },
     // Backend children enforce the real backend timeout. The outer worker gets
     // enough extra time for the LLVM-only budget plus a short cleanup/reporting
     // window, so it can serialize the backend row that timed out instead of
@@ -2167,7 +2185,8 @@ fn printHelp() void {
         \\  -h, --help            Show this help message and exit.
         \\  --filter <PATTERN>    Run only tests whose name or source contains PATTERN.
         \\  --test-filter        Alias for --filter; accepts a value or =value.
-        \\  --threads <N>         Max concurrent child processes (default: number of CPU cores).
+        \\  --threads <N>         Max concurrent tests (default: one per CPU core, fewer when
+        \\                        their memory budgets would not fit in available RAM).
         \\  --verbose             Print PASS and SKIP results (default: only FAIL/CRASH).
         \\  --timeout <MS>        Hang timeout in ms for parse/interp/dev/wasm.
         \\                        Default: 240000.
@@ -2434,6 +2453,7 @@ fn appendCaseStatsEvent(
         .start_ns = start_ns,
         .end_ns = end_ns,
         .worker_index = worker_index,
+        .peak_rss_bytes = if (maybe_span) |span| span.peak_rss_bytes else null,
         .data = data,
     }) catch {};
 }
@@ -2611,11 +2631,6 @@ fn effectiveHangTimeoutMs(cli: harness.StandardArgs) u64 {
     return DEFAULT_EVAL_TIMEOUT_MS;
 }
 
-fn effectiveMaxChildren(cli: harness.StandardArgs, cpu_count: usize, test_count: usize) usize {
-    const requested = cli.max_threads orelse @min(cpu_count, test_count);
-    return @max(1, requested);
-}
-
 /// Entry point for the parallel eval test runner.
 pub fn main(init: std.process.Init) RunnerError!void {
     const io = init.io;
@@ -2691,8 +2706,7 @@ pub fn main(init: std.process.Init) RunnerError!void {
         return;
     }
 
-    const cpu_count = std.Thread.getCpuCount() catch 1;
-    const max_children: usize = effectiveMaxChildren(cli, cpu_count, @max(parallel_count, 1));
+    const max_children: usize = Pool.workerCount(cli.max_threads, parallel_count);
     llvm_eval_slot_count = max_children;
 
     // Worker modes: on Windows the harness pool spawned this process with
@@ -2770,7 +2784,10 @@ pub fn main(init: std.process.Init) RunnerError!void {
     // Build a worker_argv_template so Windows can spawn `Child` workers that
     // re-invoke this binary with `--worker <idx>`. On POSIX the template is
     // unused (fork path doesn't re-exec) but we build it uniformly.
-    const worker_argv_template = try harness.buildWorkerArgvTemplate(io, args_arena.allocator(), init.minimal.args);
+    const worker_argv_template = try std.mem.concat(args_arena.allocator(), []const u8, &.{
+        try harness.buildWorkerArgvTemplate(io, args_arena.allocator(), init.minimal.args),
+        &.{ "--threads", try std.fmt.allocPrint(args_arena.allocator(), "{d}", .{max_children}) },
+    });
 
     Pool.runWithSpans(io, tests[0..parallel_count], results[0..parallel_count], spans[0..parallel_count], max_children, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
     const serial_start = wall_timer.read();
@@ -2852,6 +2869,8 @@ pub fn main(init: std.process.Init) RunnerError!void {
     if (tests.len > 0) {
         printPerformanceSummary(gpa, tests, results) catch {};
     }
+
+    try harness.printLargestN(TestCase, tests, spans, 10, gpa, getTestName);
 
     if (cli.stats_json_path) |path| {
         try writeStatsJson(gpa, io, path, tests, results, spans);
