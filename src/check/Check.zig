@@ -12668,11 +12668,21 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
     }
     if (!any_rejected) return;
 
+    // Uses are reported in source order.
+    var rejected_uses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty;
+    defer rejected_uses.deinit(self.gpa);
+    for (rejected, 0..) |is_rejected, record_index| {
+        if (is_rejected) try rejected_uses.append(self.gpa, self.schemeUseExpr(@intCast(record_index)));
+    }
+    std.mem.sort(CIR.Expr.Idx, rejected_uses.items, &self.cir.store, struct {
+        fn lessThan(store: *const CIR.NodeStore, a: CIR.Expr.Idx, b: CIR.Expr.Idx) bool {
+            return store.getExprRegion(a).start.offset < store.getExprRegion(b).start.offset;
+        }
+    }.lessThan);
+
     var reported_regions: std.ArrayListUnmanaged(Region) = .empty;
     defer reported_regions.deinit(self.gpa);
-    for (rejected, 0..) |is_rejected, record_index| {
-        if (!is_rejected) continue;
-        const expr_idx = self.schemeUseExpr(@intCast(record_index));
+    for (rejected_uses.items) |expr_idx| {
         const region = self.cir.store.getExprRegion(expr_idx);
         const already_reported = for (reported_regions.items) |reported| {
             if (reported.start.offset == region.start.offset and reported.end.offset == region.end.offset) break true;
@@ -17665,13 +17675,78 @@ const FileCheck = struct {
     scope: checking_dependencies.Scope,
     /// What the interface left for the end, once it is published.
     published: ?checking_interface.Published = null,
+    /// What checking a group for the interface reported.
+    early_reports: EarlyReports = .{},
 
     fn deinit(self: *FileCheck, check: *Self) void {
         check.env_pool.release(self.env);
         self.scope.deinit();
         if (self.published) |*published| published.deinit(check.gpa);
+        self.early_reports.deinit(check.gpa);
     }
 };
+
+/// The reports of the groups checked for the interface. Each group's are held
+/// here until `checkBodies` reaches it, so a module reports in dependency
+/// order whichever groups its interface needed.
+const EarlyReports = struct {
+    problems: std.ArrayListUnmanaged(problem.Problem) = .empty,
+    problem_owners: std.ArrayListUnmanaged(problem.RelationOwner) = .empty,
+    exhaustiveness: std.ArrayListUnmanaged(ProblemStore.PendingStaticExhaustiveness) = .empty,
+    /// The groups that reported anything, in dependency order.
+    groups: std.ArrayListUnmanaged(Group) = .empty,
+    /// How many of `groups` `checkBodies` has reported.
+    reported: usize = 0,
+
+    const Group = struct {
+        index: u32,
+        problems_end: usize,
+        exhaustiveness_end: usize,
+    };
+
+    fn deinit(self: *EarlyReports, gpa: Allocator) void {
+        self.problems.deinit(gpa);
+        self.problem_owners.deinit(gpa);
+        self.exhaustiveness.deinit(gpa);
+        self.groups.deinit(gpa);
+    }
+};
+
+/// Move what checking group `group_index` reported, everything past the given
+/// counts, into the held reports.
+fn holdEarlyReports(self: *Self, group_index: u32, problems_start: usize, exhaustiveness_start: usize) std.mem.Allocator.Error!void {
+    try self.claimRecordedProblems();
+    const pending = &self.problems.pending_static_exhaustiveness;
+    if (self.problems.len() == problems_start and pending.items.len == exhaustiveness_start) return;
+    const held = &self.file_check.?.early_reports;
+    try held.problems.appendSlice(self.gpa, self.problems.problems.items[problems_start..]);
+    try held.problem_owners.appendSlice(self.gpa, self.problem_owners.items[problems_start..]);
+    try held.exhaustiveness.appendSlice(self.gpa, pending.items[exhaustiveness_start..]);
+    try held.groups.append(self.gpa, .{
+        .index = group_index,
+        .problems_end = held.problems.items.len,
+        .exhaustiveness_end = held.exhaustiveness.items.len,
+    });
+    self.truncateProblems(problems_start);
+    pending.shrinkRetainingCapacity(exhaustiveness_start);
+}
+
+/// Report what checking group `group_index` for the interface found.
+fn reportHeldGroup(self: *Self, group_index: u32) std.mem.Allocator.Error!void {
+    const held = &self.file_check.?.early_reports;
+    if (held.reported == held.groups.items.len) return;
+    const group = held.groups.items[held.reported];
+    if (group.index != group_index) return;
+    const problems_start, const exhaustiveness_start = if (held.reported == 0) .{ 0, 0 } else start: {
+        const previous = held.groups.items[held.reported - 1];
+        break :start .{ previous.problems_end, previous.exhaustiveness_end };
+    };
+    held.reported += 1;
+    try self.claimRecordedProblems();
+    try self.problems.problems.appendSlice(self.gpa, held.problems.items[problems_start..group.problems_end]);
+    try self.problem_owners.appendSlice(self.gpa, held.problem_owners.items[problems_start..group.problems_end]);
+    try self.problems.pending_static_exhaustiveness.appendSlice(self.gpa, held.exhaustiveness.items[exhaustiveness_start..group.exhaustiveness_end]);
+}
 
 /// Check everything the module's importers read, and publish it (design.md
 /// "Publishing An Interface Early"). Returns whether it was published: a
@@ -17898,8 +17973,10 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
     var group_index: u32 = 0;
     while (group_index < group_count) : (group_index += 1) {
         try self.ensureGroupChecked(group_index, env);
+        try self.reportHeldGroup(group_index);
         std.debug.assert(env.rank() == .outermost);
     }
+    std.debug.assert(self.file_check.?.early_reports.reported == self.file_check.?.early_reports.groups.items.len);
     try self.releaseRetainedAnnotations();
 
     // Finally, type-check top-level statements (like expect)
@@ -18109,13 +18186,16 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     // Groups are numbered in dependency order.
     var groups = needed.iterator(.{});
     while (groups.next()) |group_index| {
+        const problems_start = self.problems.len();
+        const exhaustiveness_start = self.problems.pending_static_exhaustiveness.items.len;
         try self.ensureGroupChecked(@intCast(group_index), env);
+        try self.holdEarlyReports(@intCast(group_index), problems_start, exhaustiveness_start);
         std.debug.assert(env.rank() == .outermost);
     }
-    // A rejected definition can still be marked erroneous for its importers.
-    if (self.problems.len() != 0) return false;
-
     const file = &self.file_check.?;
+    // A rejected definition can still be marked erroneous for its importers.
+    if (self.problems.len() != 0 or file.early_reports.problems.items.len != 0) return false;
+
     file.published = try checking_interface.publish(self.cir, &file.scope, .{
         .context = self,
         .typeOf = declaredTypeOf,

@@ -43,6 +43,8 @@ owns_builtin_module: bool,
 /// Heap-allocated source buffer owned by this TestEnv (if any)
 owned_source: ?[]u8 = null,
 published_owns_module_env: bool = false,
+/// Whether the module published its interface before its bodies were checked.
+published_early: bool,
 /// Every module env reachable through this module's imports (not including
 /// this module itself). A module that imports this one hands these to the
 /// checker as owner modules, the way the build hands a module every checked
@@ -57,11 +59,16 @@ const TestEnv = @This();
 /// solver machinery on the checked module or builds solver state in it.
 const StoreAfterCheck = enum { sealed, open };
 
-fn runChecker(checker: *Check, comptime store_after_check: StoreAfterCheck) Allocator.Error!void {
+/// Check a module whose imports are completely checked. Returns whether it
+/// published its interface before its bodies were checked.
+fn runChecker(checker: *Check, comptime store_after_check: StoreAfterCheck) Allocator.Error!bool {
+    const published_early = try checker.checkInterface();
+    try checker.checkBodies(false);
     switch (store_after_check) {
-        .sealed => try checker.checkFile(),
-        .open => try checker.checkFileLeavingStoreOpen(),
+        .sealed => try checker.finishFile(),
+        .open => try checker.finishChecking(),
     }
+    return published_early;
 }
 
 /// Initialize where the provided source is an entire file
@@ -289,7 +296,7 @@ fn initWithImportLeaving(
     checker.fixupTypeWriter();
     errdefer checker.deinit();
 
-    _ = try checker.checkInterface();
+    const published_early = try checker.checkInterface();
     try checker.checkBodies(false);
     hidden.?.restore();
     hidden = null;
@@ -312,6 +319,7 @@ fn initWithImportLeaving(
         .module_envs = module_envs,
         .builtin_module = other_test_env.builtin_module,
         .owns_builtin_module = false, // Borrowed from other_test_env
+        .published_early = published_early,
         .transitive_envs = transitive_envs,
     };
 }
@@ -476,7 +484,7 @@ fn initConfiguredWithDeepestRank(
     errdefer checker.deinit();
     checker.env_pool.deepest_rank = deepest_rank;
 
-    try runChecker(&checker, store_after_check);
+    const published_early = try runChecker(&checker, store_after_check);
     _ = try checker.problems.flushAllPendingStaticExhaustiveness();
 
     var type_writer = try module_env.initTypeWriter();
@@ -492,6 +500,7 @@ fn initConfiguredWithDeepestRank(
         .module_envs = module_envs,
         .builtin_module = builtin_module,
         .owns_builtin_module = true, // We own this module
+        .published_early = published_early,
     };
 }
 

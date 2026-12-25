@@ -1,0 +1,95 @@
+//! Which modules publish their interface before their bodies are checked
+//! (design.md "Publishing An Interface Early"), and that checking the groups
+//! an interface needs first changes neither results nor report order.
+
+const std = @import("std");
+const problem = @import("../problem.zig");
+const TestEnv = @import("./TestEnv.zig");
+
+const testing = std.testing;
+
+fn expectPublishedEarly(expected: bool, module_name: []const u8, source: []const u8) !void {
+    var test_env = try TestEnv.init(module_name, source);
+    defer test_env.deinit();
+    try testing.expectEqual(expected, test_env.published_early);
+}
+
+/// The source line each type problem starts on, in report order.
+fn expectMismatchLines(expected: []const u32, source: []const u8) !void {
+    var test_env = try TestEnv.init("A", source);
+    defer test_env.deinit();
+    var lines: std.ArrayList(u32) = .empty;
+    defer lines.deinit(testing.allocator);
+    for (test_env.checker.problems.problems.items) |item| {
+        const region = switch (item) {
+            .type_mismatch => |mismatch| mismatch.actual_region,
+            .polymorphic_recursion => |recursion| recursion.region,
+            else => return error.TestUnexpectedResult,
+        };
+        const before = source[0..region.start.offset];
+        try lines.append(testing.allocator, @intCast(1 + std.mem.countScalar(u8, before, '\n')));
+    }
+    try testing.expectEqualSlices(u32, expected, lines.items);
+}
+
+test "a module whose definitions are declared publishes before its bodies are checked" {
+    try expectPublishedEarly(true, "A",
+        \\A := [A].{
+        \\    count : A -> U64
+        \\    count = |_| helper(1)
+        \\
+        \\    keep : a -> a
+        \\    keep = |x| x
+        \\}
+        \\
+        \\helper = |n| n + 1.U64
+    );
+}
+
+test "a rejected body the interface does not need leaves the module published early" {
+    try expectPublishedEarly(true, "A",
+        \\A := [A].{
+        \\    count : A -> U64
+        \\    count = |_| "not a number"
+        \\}
+    );
+}
+
+test "a rejected body the interface needs is published when checking ends" {
+    try expectPublishedEarly(false, "A",
+        \\A := [A].{
+        \\    count : a -> U64
+        \\    count = |_| "not a number"
+        \\}
+    );
+}
+
+test "groups checked for the interface report in dependency order" {
+    try expectMismatchLines(&.{ 3, 6, 9, 12 },
+        \\A := [A].{
+        \\    plain : U64
+        \\    plain = "one"
+        \\
+        \\    generic : a -> U64
+        \\    generic = |_| "two"
+        \\
+        \\    also_plain : Str
+        \\    also_plain = 5.U64
+        \\
+        \\    also_generic : a -> U64
+        \\    also_generic = |_| "four"
+        \\}
+    );
+}
+
+test "polymorphic recursion reports in source order" {
+    try expectMismatchLines(&.{ 2, 6 },
+        \\depth : U64, a -> U64
+        \\depth = |n, x| if n == 0 0 else 1 + depth(n - 1, [x])
+        \\
+        \\A := [A].{
+        \\    size : U64, a -> U64
+        \\    size = |n, x| if n == 0 0 else 1 + A.size(n - 1, [x])
+        \\}
+    );
+}

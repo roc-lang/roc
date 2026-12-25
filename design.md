@@ -6657,8 +6657,10 @@ without a declared type. A definition that is neither declared nor generalized h
 one type which all its uses refine, so what a use finds depends on the uses
 checked before it. The first part therefore also checks every earlier group that
 reaches such a definition (`Check.closeInterfaceGroups`), which keeps the
-relative order of all groups that can affect one another. Checking a module
-gives the same result as checking its groups in dependency order.
+relative order of all groups that can affect one another. What an early group
+reports is held until the second part reaches that group. Checking a module
+gives the same result, and the same reports in the same order, as checking its
+groups in dependency order.
 
 The coordinator starts a module once every import has published its interface. If
 an import is not complete when the module's second part ends, the module waits as

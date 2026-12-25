@@ -735,6 +735,43 @@ const Publication = struct {
         }
         try self.bytes("annotations");
         try self.writeAnnotations();
+        try self.reachedDeclarations();
+    }
+
+    /// Publish every declaration of this module that a published type names
+    /// and nothing else published: a type declared inside a body can be the
+    /// format a published scheme's codec relation is for, or an alias kept in
+    /// an inferred type.
+    fn reachedDeclarations(self: *Publication) Allocator.Error!void {
+        try self.bytes("reached declarations");
+        const store = &self.projected.types;
+        // Publishing a declaration can add types that name others.
+        var next_var: usize = 0;
+        var next_decl: u32 = 0;
+        while (true) {
+            if (next_var < store.len()) {
+                const content = store.resolveVar(@fromBackingInt(@intCast(next_var))).desc.content;
+                next_var += 1;
+                switch (content) {
+                    .alias => |alias| try self.reachedDeclaration(alias.origin_module, alias.source_decl.toOptional()),
+                    .structure => |flat| if (flat == .nominal_type) {
+                        try self.reachedDeclaration(flat.nominal_type.origin_module, flat.nominal_type.sourceDeclOptional());
+                    },
+                    .flex, .rigid, .field_presence, .err => {},
+                }
+            } else if (next_decl < store.nominalDeclCount()) {
+                const decl = store.getNominalDecl(@fromBackingInt(next_decl));
+                next_decl += 1;
+                try self.reachedDeclaration(decl.origin_module, decl.source.sourceDecl().toOptional());
+            } else return;
+        }
+    }
+
+    fn reachedDeclaration(self: *Publication, origin: base.ModuleIdentity.Idx, source_decl: ?u32) Allocator.Error!void {
+        const statement: CIR.Statement.Idx = @fromBackingInt(source_decl orelse return);
+        if (!base.ModuleIdentity.eql(self.projected.identityHash(origin), self.env.contentIdentityHash().?)) return;
+        if (self.seen_nodes.contains(ModuleEnv.nodeIdxFrom(statement))) return;
+        try self.declaration(statement);
     }
 
     fn finish(self: *Publication) Allocator.Error![32]u8 {
