@@ -6423,6 +6423,7 @@ const Certifier = struct {
             switch (stmt.*) {
                 .assign_ref => |assign| {
                     try self.validateResidualShellFields(&state, assign);
+                    try self.rejectHoleRead(assign.target, body_clone.refOpSource(assign.op));
                     switch (assign.op.kind) {
                         .local => {
                             if (assign.target != assign.op.source) {
@@ -7163,10 +7164,40 @@ const Certifier = struct {
     ) Allocator.Error!bool {
         const direct = callee orelse return false;
         if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
+        std.debug.assert(!self.paramHoldsHole(direct, index));
         if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
         const slots = self.directReadSlots(direct, index, arg) orelse return false;
         const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.layouts, self.store.getLocal(arg).layout_idx);
         return slots & refcounted == 0;
+    }
+
+    /// Whether a direct callee's parameter `index` holds a demand hole. The
+    /// callee reads only the bytes it is passed there, never an allocation
+    /// they name (`rejectHoleRead` checks its body), so the argument needs to
+    /// be bound but not live (design.md "Specialization By Demand").
+    fn paramHoldsHole(self: *const Certifier, callee: LIR.LirProcSpecId, index: usize) bool {
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(callee).args);
+        if (index >= GuardedList.borrowLen(params)) return false;
+        return self.layouts.layoutHoldsHole(self.store.getLocal(GuardedList.at(params, index)).layout_idx);
+    }
+
+    /// The value of an argument whose bytes the callee reads and whose
+    /// allocations it never does.
+    fn requireBoundBytes(self: *Certifier, state: *const State, local: LIR.LocalId) CertifyError!ValueId {
+        if (!self.isRc(local)) return no_value;
+        const value = state.valueOf(local);
+        if (value == no_value) return self.fail("use of unbound demand hole argument {d}", .{@backingInt(local)});
+        return value;
+    }
+
+    /// The allocations a value holding a demand hole names may already be
+    /// released, so no counted value may be read out of one.
+    fn rejectHoleRead(self: *Certifier, target: LIR.LocalId, source: LIR.LocalId) CertifyError!void {
+        if (!self.isRc(target) or !self.layouts.layoutHoldsHole(self.store.getLocal(source).layout_idx)) return;
+        self.diag.context_local = source;
+        self.diag.context_proc = self.current_proc;
+        self.diag.context_stmt = self.current_stmt;
+        return self.fail("refcounted local {d} was read out of local {d}, which holds a demand hole", .{ @backingInt(target), @backingInt(source) });
     }
 
     /// The read-slot row of a direct callee's borrowed position `index`, in
@@ -7747,6 +7778,10 @@ const Certifier = struct {
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
             const arg = GuardedList.at(arg_locals, index);
+            if (callee) |direct| if (self.paramHoldsHole(direct, index)) {
+                arg_values_buffer[index] = try self.requireBoundBytes(state, arg);
+                continue;
+            };
             arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(callee, callee_sig, index, arg))
                 try self.requireAggregateRepresentation(state, arg)
             else
@@ -8354,7 +8389,7 @@ const CertifyTest = struct {
         defer self.allocator.free(rc_local);
         for (0..self.store.localCount()) |index| {
             const lir_local = self.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
-            rc_local[index] = self.layouts.layoutContainsRefcounted(self.layouts.getLayout(lir_local.layout_idx));
+            rc_local[index] = self.layouts.layoutIsCounted(lir_local.layout_idx);
         }
         return certifyUniqueArgs(self.allocator, &self.store, &self.layouts, rc_local, arc_sig.SigTable.all_owned, &self.diag);
     }
@@ -13711,6 +13746,26 @@ test "certify dynamic erased call retains the explicit ownership source across a
     } }, .test_fixture);
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
+}
+
+test "certify rejects a refcounted read out of a value holding a demand hole" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const param = try f.local(shaped);
+    const name = try f.local(.str);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, try f.ret(count));
+    _ = try f.addProc(&.{param}, try fieldReadStmt(&f, name, param, 1, one), .i64);
+
+    const sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "which holds a demand hole") != null);
 }
 
 /// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;

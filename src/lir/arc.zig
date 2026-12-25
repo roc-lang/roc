@@ -1135,9 +1135,9 @@ const FusedWave = struct {
     pub fn commitItem(_: *FusedWave, _: usize) Error!void {}
 };
 
-/// A demand-shaped procedure never consumes a value holding a hole: its
-/// body demands nothing of the hole's type, so its signature borrows every
-/// such parameter (design.md "Specialization By Demand").
+/// A value holding a demand hole is plain bytes to a demand-shaped body, so
+/// its caller keeps the units behind every such argument and the signature
+/// borrows the parameter (design.md "Specialization By Demand").
 fn requireHoleParamsBorrowed(store: *const LirStore, layouts: *const layout_mod.Store, args: LIR.LocalSpan, sig: arc_sig.RcSig) void {
     const params = store.getLocalSpan(args);
     for (0..params.len) |index| {
@@ -3490,7 +3490,9 @@ const Inserter = struct {
                 if (assign.target != assign.value and step.retain_set_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
                 if (assign.mode == .initialize_join_param and assign.target != assign.value) {
                     var write = assign;
-                    write.param_unit = if (step.retain_set_target) .retained else if (self.isBindingBorrowed(assign.target)) .borrowed else .moved;
+                    // A demand hole parameter takes only a counted value's bytes.
+                    const takes_bytes = self.localContainsRefcounted(assign.value) and !self.localContainsRefcounted(assign.target);
+                    write.param_unit = if (step.retain_set_target) .retained else if (takes_bytes or self.isBindingBorrowed(assign.target)) .borrowed else .moved;
                     write.next = next;
                     break :blk try self.store.addCFStmt(.{ .set_local = write }, origin);
                 }
@@ -5997,12 +5999,12 @@ const Inserter = struct {
         // it already holds: releasing the old binding would free the value
         // being written.
         if (target == value or self.unitOf(value) == target) return .{ .retain_target = false, .release_old_target = false };
-        // A borrowed join parameter carries no unit, so rebinding it
-        // transfers none: one holding a demand hole
-        // (`arc_solve.joinParamCarriesUnit`), or one the solve borrowed from
-        // the anchors of every value written into it.
+        // An uncounted target takes only the value's bytes, so the value keeps
+        // its unit. One holding a demand hole is written from counted values.
+        if (self.localContainsRefcounted(value) and !self.localContainsRefcounted(target)) return .{ .retain_target = false, .release_old_target = false };
+        // A join parameter the solve borrowed from the anchors of every value
+        // written into it carries no unit, so rebinding it transfers none.
         if (self.isBindingBorrowed(target)) return .{ .retain_target = false, .release_old_target = false };
-        std.debug.assert(!self.layouts.layoutHoldsHole(self.store.getLocal(target).layout_idx));
         const move_value = try self.canMoveAliasBindValue(owned, value, target, next);
         const release_old_target = try self.takeRebindTarget(owned, target);
         if (move_value) _ = try self.takeUnit(owned, value);
@@ -24190,55 +24192,101 @@ test "RC pinned signature borrows a record parameter holding a demand hole" {
     try f.expectRc(param, 0, 0, 0);
 }
 
-test "RC loop parameter carrying a field that holds a demand hole owns no unit" {
+test "RC loop parameter holding a demand hole takes a fresh list's bytes" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
     const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
     const list_hole = try f.layouts.insertList(hole);
-    const shaped = try f.layouts.putStructFields(&.{
-        .{ .index = 0, .layout = list_hole },
-        .{ .index = 1, .layout = .u64 },
-    });
 
-    // A tail loop over a demand-shaped procedure that swaps its two record
-    // parameters and never reads their lists. The loop carries each list as a
-    // join parameter of its own.
-    const left = try f.local(shaped);
-    const right = try f.local(shaped);
+    // A tail loop over a demand-shaped procedure that rebinds its list
+    // parameter to a list it builds. The loop releases the list it built,
+    // whose length the next iteration can still read.
+    const items = try f.local(list_hole);
     const again = try f.local(.i64);
-    const answer = try f.local(.u64);
-    const left_items = try f.local(list_hole);
-    const right_items = try f.local(list_hole);
-    const carried_left = try f.local(list_hole);
-    const carried_right = try f.local(list_hole);
-    const saved = try f.local(list_hole);
+    const len = try f.local(.u64);
+    const fresh = try f.local(f.list_str);
     const loop = f.freshJoinPointId();
 
     const back_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
-    const write_right = try f.setLocal(carried_right, saved, .initialize_join_param, back_jump);
-    const write_left = try f.setLocal(carried_left, carried_right, .initialize_join_param, write_right);
-    const save_left = try f.assignRefLocal(saved, carried_left, write_left);
-    const loop_body = try f.switchStmt(again, save_left, try f.ret(answer), null);
-
-    const entry_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
-    const enter_right = try f.setLocal(carried_right, right_items, .initialize_join_param, entry_jump);
-    const read_right = try f.assignRefField(right_items, right, 0, enter_right);
-    const enter_left = try f.setLocal(carried_left, left_items, .initialize_join_param, read_right);
-    const read_left = try f.assignRefField(left_items, left, 0, enter_left);
+    const rebind = try f.setLocal(items, fresh, .initialize_join_param, back_jump);
+    const build = try f.assignList(fresh, &.{}, rebind);
+    const read_len = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.none()),
+        .args = try f.span(&.{items}),
+        .next = try f.ret(len),
+    } }, .test_fixture);
+    const loop_body = try f.switchStmt(again, build, read_len, null);
     const body = try f.store.addCFStmt(.{ .join = .{
         .id = loop,
-        .params = try f.span(&.{ carried_left, carried_right }),
+        .params = try f.span(&.{items}),
         .body = loop_body,
-        .remainder = read_left,
+        .remainder = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture),
     } }, .test_fixture);
-    _ = try f.addProc(&.{ left, right, again, answer }, body, .u64);
+    _ = try f.addProc(&.{ items, again }, body, .u64);
 
     try f.run();
 
-    for ([_]LIR.LocalId{ left, right, left_items, right_items, carried_left, carried_right, saved }) |local| {
-        try f.expectRc(local, 0, 0, 0);
-    }
+    try f.expectRc(items, 0, 0, 0);
+    try f.expectRc(fresh, 0, 1, 0);
+}
+
+test "RC mutual tail call releases an argument its callee holds a demand hole for" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const hole = try f.layouts.insertLayout(layout_mod.Layout.hole());
+    const shaped = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = try f.layouts.insertList(hole) },
+        .{ .index = 1, .layout = .str },
+    });
+    const concrete = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_str },
+        .{ .index = 1, .layout = .str },
+    });
+
+    // `build` hands a record it built to `ignore` in tail position, and
+    // `ignore`, which reads nothing of it, tail calls `build`. No frame is
+    // left to release the record after either call.
+    const param = try f.local(shaped);
+    const ignore_result = try f.local(.u64);
+    const ignore = try f.addProcPendingBody(&.{param}, .u64);
+
+    const items = try f.local(f.list_str);
+    const name = try f.local(.str);
+    const record = try f.local(concrete);
+    const build_result = try f.local(.u64);
+    const call_ignore = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = build_result,
+        .proc = ignore,
+        .args = try f.span(&.{record}),
+        .next = try f.ret(build_result),
+    } }, .test_fixture);
+    const make_record = try f.assignStruct(record, &.{ items, name }, call_ignore);
+    const make_name = try f.assignFreshStr(name, make_record);
+    const build = try f.addProc(&.{}, try f.assignList(items, &.{}, make_name), .u64);
+
+    const call_build = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = ignore_result,
+        .proc = build,
+        .args = .empty(),
+        .next = try f.ret(ignore_result),
+    } }, .test_fixture);
+    f.store.getProcSpecPtr(ignore).body = .some(call_build);
+
+    try f.run();
+
+    const sig: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(ignore).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.borrowed, sig.paramMode(0));
+    try f.expectRc(param, 0, 0, 0);
+    try f.expectRc(record, 0, 1, 0);
+    const call = f.walkToDirectCall(f.store.getProcSpecImmediate(build).body.get().?);
+    try testing.expectEqual(ignore, call.proc);
+    try testing.expectEqual(LIR.FrameCall.forward, call.frame_call);
 }
 
 test "ARC ownership iteration skips absent resources and preserves release order" {

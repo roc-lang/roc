@@ -1653,6 +1653,9 @@ pub const Interpreter = struct {
         // make every assignment O(structure size).
         if (path_len >= max_debug_value_depth) return;
         if (visited.items.len >= max_debug_value_visits) return;
+        // The caller may already have released what a value holding a demand
+        // hole names (design.md "Specialization By Demand").
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return;
 
         const layout_val = self.layout_store.getLayout(layout_idx);
         switch (layout_val.tag) {
@@ -4778,7 +4781,9 @@ pub const Interpreter = struct {
         val: Value,
         layout_idx: layout_mod.Idx,
     ) ?rc_conformance.Allocation {
-        if (self.layout_store.layoutHoldsHole(layout_idx)) return self.conformanceHoleHeaderAllocation(val, layout_idx);
+        // The caller may already have released what a value holding a demand
+        // hole names (design.md "Specialization By Demand").
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return null;
         return switch (self.conformanceRcPlan(layout_idx)) {
             .str_decref => blk: {
                 const rs = valueToRocStr(val);
@@ -4809,52 +4814,6 @@ pub const Interpreter = struct {
         return self.layout_store.rcHelperPlan(.{ .op = .decref, .layout_idx = layout_idx });
     }
 
-    /// The allocation a value holding a demand hole owns directly, if it is a
-    /// list or box. No code reads its items (design.md "Specialization By
-    /// Demand"), so it has no refcount plan and the observer cannot name
-    /// anything behind the header. A struct owns no allocation of its own.
-    fn conformanceHoleHeaderAllocation(
-        self: *LirInterpreter,
-        val: Value,
-        layout_idx: layout_mod.Idx,
-    ) ?rc_conformance.Allocation {
-        return switch (self.layout_store.getLayout(layout_idx).tag) {
-            .list => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
-            .box => rc_conformance.allocationAt(val.read(?[*]u8)),
-            .struct_ => null,
-            .hole, .scalar, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .tag_union, .ptr, .dynamic => self.invariantFailed(
-                "LIR/interpreter invariant violated: a value holding a demand hole had layout {d} ({s}), not a list, box, or struct",
-                .{ @backingInt(layout_idx), @tagName(self.layout_store.getLayout(layout_idx).tag) },
-            ),
-        };
-    }
-
-    /// Collect the allocations of a value holding a demand hole: the header
-    /// allocation of each list or box in it that holds one, and everything
-    /// reachable from its other struct fields.
-    fn conformanceCollectHoleAllocations(
-        self: *LirInterpreter,
-        val: Value,
-        layout_idx: layout_mod.Idx,
-        sink: *rc_conformance.AllocationSet,
-    ) void {
-        const value_layout = self.layout_store.getLayout(layout_idx);
-        if (value_layout.tag != .struct_) {
-            if (self.conformanceHoleHeaderAllocation(val, layout_idx)) |found| sink.add(found.rc_addr);
-            return;
-        }
-        // Inline struct nesting is bounded by the type: a cycle passes
-        // through a list or box, where the walk stops.
-        const struct_idx = value_layout.getStruct().idx;
-        const field_count = self.layout_store.getStructData(struct_idx).fields.count;
-        for (0..field_count) |position| {
-            const index: u32 = @intCast(position);
-            if (self.layout_store.getStructFieldIsPadding(struct_idx, index)) continue;
-            const field_val = Value{ .ptr = val.ptr + self.layout_store.getStructFieldOffset(struct_idx, index) };
-            self.conformanceCollectAllocations(field_val, self.layout_store.getStructFieldLayout(struct_idx, index), sink);
-        }
-    }
-
     /// Collect every refcounted allocation reachable from a value.
     fn conformanceCollectAllocations(
         self: *LirInterpreter,
@@ -4862,10 +4821,7 @@ pub const Interpreter = struct {
         layout_idx: layout_mod.Idx,
         sink: *rc_conformance.AllocationSet,
     ) void {
-        if (self.layout_store.layoutHoldsHole(layout_idx)) {
-            self.conformanceCollectHoleAllocations(val, layout_idx, sink);
-            return;
-        }
+        if (self.layout_store.layoutHoldsHole(layout_idx)) return;
         self.conformanceCollectPlan(self.conformanceRcPlan(layout_idx), val, sink, 0);
     }
 

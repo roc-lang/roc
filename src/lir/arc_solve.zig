@@ -160,6 +160,11 @@ pub const TailCallLifetime = struct {
     /// Each argument's anchoring parameter position, absent when the
     /// argument has no anchor.
     anchor_params: [arc_sig.tracked_param_count]collections.OptionalU8 = @splat(.none),
+    /// The callee positions that hold a demand hole. The callee reads only
+    /// the bytes it is passed there, never an allocation they name, so the
+    /// caller may release the argument before its frame is replaced
+    /// (design.md "Specialization By Demand").
+    bytes_only_params: arc_sig.ParamMask = 0,
 
     comptime {
         std.debug.assert(arc_sig.tracked_param_count < std.math.maxInt(u8));
@@ -170,11 +175,17 @@ pub const TailCallLifetime = struct {
         return if (self.anchor_params[position].get()) |anchor| anchor else null;
     }
 
+    /// Whether the callee may borrow the argument across the frame
+    /// replacement: it reads no allocation the argument names, or a borrowed
+    /// parameter of the caller keeps them live.
     pub fn argumentOutlivesScc(
         self: *const TailCallLifetime,
         position: usize,
         caller_sig: arc_sig.RcSig,
     ) bool {
+        if (arc_sig.paramBit(position)) |bit| {
+            if ((self.bytes_only_params & bit) != 0) return true;
+        }
         const anchor = self.anchorParam(position) orelse return false;
         return caller_sig.paramMode(anchor) == .borrowed;
     }
@@ -844,7 +855,7 @@ pub fn computeLocalContainsRefcounted(
     for (0..local_count) |index| {
         const local_id: LIR.LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
         const local = store.getLocal(local_id);
-        contains[index] = layouts.layoutContainsRefcounted(layouts.getLayout(local.layout_idx));
+        contains[index] = layouts.layoutIsCounted(local.layout_idx);
     }
 
     return contains;
@@ -876,7 +887,7 @@ fn computeLocalCarriesRefcounted(
     for (carries, 0..) |*carried, index| {
         const held = layouts.getLayout(store.getLocal(@fromBackingInt(@intCast(index))).layout_idx);
         const pointee = if (held.tag == .ptr) layouts.getLayout(held.getIdx()) else held;
-        carried.* = layouts.layoutContainsRefcounted(pointee);
+        carried.* = layouts.layoutContainsRefcounted(pointee) and !layouts.layoutHoldsHole(store.getLocal(@fromBackingInt(@intCast(index))).layout_idx);
     }
     return carries;
 }
@@ -1427,6 +1438,7 @@ pub fn solveWithOptions(
             const params = store.getLocalSpan(proc.args);
             for (0..GuardedList.borrowLen(params)) |position| {
                 const param = GuardedList.at(params, position);
+                if (layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) sig = sig.withBorrowedParam(position);
                 const param_index = domain.indexOf(param) orelse continue;
                 solver.param_position.set(param_index, @intCast(position));
                 solver.param_proc[param_index] = .some(@intCast(proc_index));
@@ -1437,19 +1449,13 @@ pub fn solveWithOptions(
         } else {
             // A pinned signature is the one the procedure's types determine,
             // and a parameter holding a demand hole is borrowed by its type:
-            // the body demands nothing of the hole, and no refcount operation
-            // exists for a value holding one (design.md "Specialization By
-            // Demand"). Such a parameter is a borrowed binding like any
-            // borrowed parameter, which nothing demands, so no demand flips
-            // the pinned position.
+            // it is plain bytes to the body, and the caller keeps the units
+            // behind it (design.md "Specialization By Demand"). It is outside
+            // the ARC domain, so no demand flips the position.
             const params = store.getLocalSpan(proc.args);
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
                 const param = GuardedList.at(params, position);
-                if (!layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) continue;
-                sig = sig.withBorrowedParam(position);
-                const param_index = domain.indexOf(param) orelse continue;
-                solver.param_position.set(param_index, @intCast(position));
-                solver.param_proc[param_index] = .some(@intCast(proc_index));
+                if (layouts.layoutHoldsHole(store.getLocal(param).layout_idx)) sig = sig.withBorrowedParam(position);
             }
         }
         solver.sigs[proc_index] = sig;
@@ -3430,7 +3436,12 @@ fn buildTailCallTable(
 
         var fact = TailCallLifetime{ .stmt = call.stmt, .frame_call = tailFrameCall(solver.store, call) };
         const args = solver.store.getLocalSpan(call.args);
+        const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
         for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (solver.layouts.layoutHoldsHole(solver.store.getLocal(GuardedList.at(params, position)).layout_idx)) {
+                fact.bytes_only_params |= arc_sig.paramBit(position).?;
+                continue;
+            }
             const argument = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
             if (!binding.borrowed.isSet(argument)) continue;
             // A borrow of several anchors outlives the frame only through
@@ -5033,24 +5044,6 @@ fn liftVisibilitySeed(solver: *Solver, local: LIR.LocalId) SolveError!void {
     try solver.visibility_facts.append(solver.allocator, .{ .seed = local });
 }
 
-/// Whether a join parameter carries an ownership unit into its body. One
-/// holding a demand hole carries none (design.md "Specialization By
-/// Demand"): only a tail loop over a demand-shaped procedure binds such a
-/// parameter, which is one of that procedure's own parameters or carries a
-/// field of one, and every value the loop rebinds it to holds a hole too, so
-/// it is a borrow of one of those parameters, which live for the whole call.
-fn joinParamCarriesUnit(solver: *const Solver, param: LIR.LocalId) bool {
-    return !solver.layouts.layoutHoldsHole(solver.store.getLocal(param).layout_idx);
-}
-
-fn isProcParam(solver: *const Solver, proc_index: u32, local: LIR.LocalId) bool {
-    const args = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
-    for (0..GuardedList.borrowLen(args)) |position| {
-        if (GuardedList.at(args, position) == local) return true;
-    }
-    return false;
-}
-
 /// The binding facts of an `assign_struct` or `assign_tag`. Its layout is
 /// by value, so the aggregate holds exactly the units of its refcounted
 /// operands: with none it is immortal, with one it holds that operand's unit
@@ -5354,10 +5347,6 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             }
         },
         .set_local => |assign| {
-            // A join parameter holding a demand hole carries no ownership
-            // unit (`joinParamCarriesUnit`): initializing it neither defines
-            // a unit nor demands one of its value.
-            if (assign.mode == .initialize_join_param and !joinParamCarriesUnit(solver, assign.target)) return;
             switch (assign.mode) {
                 // A write into a join parameter is a flow edge: the parameter
                 // borrows the value when nothing demands the parameter, and a
@@ -5445,12 +5434,6 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             const params = store.getLocalSpan(join_stmt.params);
             for (0..GuardedList.borrowLen(params)) |param_index| {
                 const param = GuardedList.at(params, param_index);
-                if (!joinParamCarriesUnit(solver, param)) {
-                    // A procedure parameter's signature binds it borrowed; any
-                    // other is a borrow whose lenders outlive the loop.
-                    if (!isProcParam(solver, proc_index, param)) try solver.binding_facts.append(allocator, .{ .immortal = param });
-                    continue;
-                }
                 if (solver.domain.indexOf(param)) |arc_index| solver.join_param.set(arc_index);
                 try solver.unique_facts.append(allocator, .{ .join_target = param });
             }

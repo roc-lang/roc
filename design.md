@@ -25744,23 +25744,32 @@ caller's locals directly. When a header-only operand is snapshotted inside
 that body, its temporary keeps the concrete binding's item layout. The
 snapshot can then own a reference if its source does not outlive it.
 
-No refcount plan exists for a value holding a hole. ARC borrows every such
-parameter, because the body never consumes it: the solver starts the position
-borrowed and nothing demands it, and a pinned signature (a code-keyed, root,
-hosted, or erased-callable procedure's, which is the one its types determine)
-borrows the position by its type. A tail loop over a shaped procedure makes
-such a parameter a join parameter that each loop jump rebinds. That join
-parameter carries no ownership unit, and rebinding it demands nothing of its
-value: a value holding a hole comes only from the procedure's parameters, so
-every value the loop rebinds it to is a borrow of a parameter that lives for
-the whole call. When the loop carries a record parameter's fields separately,
-the join parameter is a local of its own rather than one of the procedure's
-parameters, and the solver binds it as a borrow with no lender. Two invariants
-pin this: requesting a refcount operation on such a value fails, and so does a
-procedure signature that owns such a parameter. The interpreter's refcount-effect conformance
-observer names what such a value's fields without a hole reach, and the
-allocation of each list or box header that holds one, but nothing behind that
-header.
+A value holding a hole is plain bytes to a shaped body. The demand analysis
+gives a variable `none` only when the body does nothing with the values that
+mention it but pass them whole to positions that demand `none` too, so the body
+reads at most a list's length, which is in the bytes it was passed, and never an
+allocation those bytes name. ARC therefore counts no such value
+(`layout.Store.layoutIsCounted`): it is outside the ARC domain, owns nothing,
+and lends nothing, in a parameter, a local alias, or a join parameter alike. No
+refcount plan exists for one, not even for a record's other fields.
+
+The units behind such an argument stay with the caller, so every signature,
+solved or pinned, borrows the position by its type. Because the callee reads no
+allocation, the caller may release the argument before the call as well as
+after it. A frame-replacing call depends on that: its caller has no frame left
+to release anything in afterwards, and its callee could not release a value
+whose items it cannot name, so the caller releases the argument and then passes
+its bytes (`TailCallLifetime.bytes_only_params`). A tail loop that rebinds such
+a parameter to a value it built does the same with a jump.
+
+The rule holds only while no pass makes a shaped body read more than its source
+did. Splitting a record parameter into one loop parameter per field would read
+the record's other fields, so `scalarize_joins` keeps a parameter that holds a
+hole whole. These invariants pin the rule: requesting a refcount operation on
+such a value fails, so does a procedure signature that owns such a parameter,
+and the ARC certifier rejects a body that reads a counted value out of one. The
+debug interpreter's value checks and refcount-effect conformance observer follow
+no pointer in such a value, whose allocations may be gone.
 
 A shaped specialization's procedure identity renders its holes as holes,
 and the specialization set stays a function of the source tree: the demand

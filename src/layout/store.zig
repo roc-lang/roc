@@ -2682,6 +2682,14 @@ pub const Store = struct {
         return self.layout_facts.items()[@backingInt(layout_idx)].holds_hole;
     }
 
+    /// Whether ARC counts references held by a value of this layout: it
+    /// contains refcounted data and holds no demand hole. A value holding a
+    /// hole is plain bytes to every procedure that has one, and the caller
+    /// keeps the units behind it (design.md "Specialization By Demand").
+    pub fn layoutIsCounted(self: *const Self, layout_idx: Idx) bool {
+        return self.layoutContainsRefcounted(self.getLayout(layout_idx)) and !self.layoutHoldsHole(layout_idx);
+    }
+
     /// `layoutHoldsHole` from the layout's contents, whose own facts are
     /// settled.
     fn reachesHole(self: *const Self, layout_idx: Idx) bool {

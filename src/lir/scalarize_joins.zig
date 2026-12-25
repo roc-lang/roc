@@ -1683,6 +1683,10 @@ const Pass = struct {
         const param_local = self.store.getLocal(param);
         const param_layout = self.layouts.getLayout(param_local.layout_idx);
         if (param_layout.tag != .struct_) return false;
+        // A demand-shaped procedure reads nothing out of a value holding a
+        // demand hole, so its fields must not become values of their own
+        // (design.md "Specialization By Demand").
+        if (self.layouts.layoutHoldsHole(param_local.layout_idx)) return false;
 
         const info = self.layouts.getStructInfo(param_layout);
         var field_count: usize = 0;
@@ -2638,6 +2642,50 @@ test "scalarize keeps parameters with whole-value uses" {
     const unchanged_set = store.getCFStmtImmediate(set_state).set_local;
     try testing.expectEqual(state, unchanged_set.target);
     try testing.expectEqual(wrapper, unchanged_set.value);
+}
+
+test "scalarize keeps a procedure parameter that holds a demand hole" {
+    // The same loop over a parameter with and without a hole: only the one
+    // without is split.
+    for ([_]bool{ true, false }) |holds_hole| {
+        var f = try ScalarizeTest.init(testing.allocator);
+        defer f.deinit();
+        const store = &f.store;
+
+        const item = if (holds_hole) try f.layouts.insertLayout(layout_mod.Layout.hole()) else layout_mod.Idx.str;
+        const record = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = try f.layouts.insertList(item) },
+            .{ .index = 1, .layout = .str },
+        });
+        const param = try store.addLocal(.{ .layout_idx = record });
+        const result = try store.addLocal(.{ .layout_idx = .i64 });
+        const join_id = f.freshJoinPointId();
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+        const body = try store.addCFStmt(.{ .assign_literal = .{
+            .target = result,
+            .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .i64 } },
+            .next = ret,
+        } }, .test_fixture);
+        const enter = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const join = try store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try store.addLocalSpan(&.{param}),
+            .body = body,
+            .remainder = enter,
+        } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(10),
+            .args = try store.addLocalSpan(&.{param}),
+            .body = .some(join),
+            .ret_layout = .i64,
+        }, .none);
+
+        try run(store, &f.layouts);
+
+        const loop = store.getCFStmtImmediate(store.getProcSpecImmediate(proc).body.get().?).join;
+        try testing.expectEqual(@as(usize, if (holds_hole) 1 else 2), store.getLocalSpan(loop.params).len);
+    }
 }
 
 test "scalarize splits a parameter built directly by a struct literal" {
