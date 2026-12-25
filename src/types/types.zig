@@ -32,7 +32,7 @@ const MkSafeMultiList = collections.SafeMultiList;
 test {
     // If your changes caused this number to go down, great! Please update it to the lower number.
     // If it went up, please make sure your changes are absolutely required!
-    // A rank counts nested generalization scopes in 14 bits. Source nesting
+    // A rank counts nested generalization scopes in 13 bits. Source nesting
     // scopes deeper than `Rank.deepest` is reported as a problem, and the
     // scopes past it are checked without being generalized
     // (`VarPool.pushRank`).
@@ -206,9 +206,9 @@ pub const DescriptorFlags = packed struct(u16) {
     /// preserve it), and so does a frozen replay copy, which stands for a
     /// fresh instance (design.md "Concrete dispatch replay").
     pub fn copied(self: DescriptorFlags) DescriptorFlags {
-        // A rigid an annotation wrote as both a record's and a tag union's
-        // `..` is rejected, the tag row blamed (`validateSettledValueRows`),
-        // so its copies are record rows.
+        // A rigid that is both a record's and a tag union's `..` is reported
+        // (`Check.requireAnnotatedRowExtKind`, `validateSettledValueRows`),
+        // and its copies are record rows.
         return .{
             .nominal_backing_structure = self.nominal_backing_structure,
             .host_fixed_row = self.host_fixed_row,
@@ -308,9 +308,44 @@ pub const Descriptor = struct {
             return self.bits.unpack(self.kind);
         }
 
-        /// Replace the class's flags, keeping a flex's literal.
+        /// Whether the class is a record or tag union tail no use has
+        /// committed: `uncommitted_record_tail` on a flex and
+        /// `uncommitted_tag_tail` on an empty tag union.
+        pub fn uncommittedTail(self: Word) bool {
+            return switch (self.kind) {
+                .flex => self.flags().uncommitted_record_tail,
+                .empty_tag_union => self.flags().uncommitted_tag_tail,
+                .alias, .field_presence, .err, .rigid, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union => false,
+            };
+        }
+
+        /// Replace the class's flags, keeping a flex's literal and the
+        /// unlisted-tags tail mark.
         pub fn setFlags(self: *Word, flags_: DescriptorFlags) void {
+            const unlisted = self.bits.unlisted_tags_tail;
             self.bits = FlagBits.pack(self.kind, flags_, self.literal());
+            self.bits.unlisted_tags_tail = unlisted;
+        }
+
+        /// Whether the class is the empty tag union that stands for the tags
+        /// a non-exhaustive nominal declaration does not list yet (design.md
+        /// "Non-Exhaustive Nominal Tag Unions"). It has no tags, so every
+        /// post-check stage reads it as the empty tag union, but checking
+        /// never closes, extends, or lifts a row ending in it except into
+        /// its own declaration, it relates only to another such tail, and a
+        /// match on a row ending in it needs a default branch. The mark is
+        /// held by the stored word alone, not by `DescriptorFlags`: a write
+        /// of a whole row clears it, and the type store keeps it through a
+        /// merge and a copy (`Store.markUnlistedTagsTail`).
+        pub fn unlistedTagsTail(self: Word) bool {
+            return self.bits.unlisted_tags_tail;
+        }
+
+        /// Set or clear the unlisted-tags tail mark (`unlistedTagsTail`).
+        pub fn setUnlistedTagsTail(self: *Word, value: bool) void {
+            const flags_ = self.flags();
+            std.debug.assert(!value or (self.kind == .empty_tag_union and !flags_.annotation_tag_union and !flags_.uncommitted_tag_tail));
+            self.bits.unlisted_tags_tail = value;
         }
 
         /// Set one of the class's flags, keeping the others.
@@ -370,7 +405,7 @@ pub const Descriptor = struct {
     /// empty-tag-union, host-row and annotated-union marks. A flag that has
     /// no bit on a kind is false on it: setting it there is a compiler bug
     /// (`pack`).
-    pub const FlagBits = packed struct(u12) {
+    pub const FlagBits = packed struct(u13) {
         frozen: bool = false,
         static_dispatch_rejected: bool = false,
         default_decided: bool = false,
@@ -381,6 +416,11 @@ pub const Descriptor = struct {
         /// `FlexBits` on a flex, `RigidBits` on a rigid, `OtherBits` on
         /// every other kind.
         by_kind: u5 = 0,
+        /// The class is a non-exhaustive nominal declaration's unlisted-tags
+        /// tail (`Word.unlistedTagsTail`). Only the stored word holds it:
+        /// `DescriptorFlags` does not, so `pack` leaves it clear and
+        /// `unpack` ignores it.
+        unlisted_tags_tail: bool = false,
 
         /// The bits shared by kind, as a flex holds them.
         pub fn flexBits(self: FlagBits) FlexBits {
@@ -866,7 +906,7 @@ pub const ContentKind = enum(u4) {
 ///
 /// Keeping track of ranks makes type inference faster.
 ///
-pub const Rank = enum(u14) {
+pub const Rank = enum(u13) {
     /// When the corresponding type is generic, like in `List.len`.
     generalized = 0,
     outermost = 1,
@@ -875,7 +915,7 @@ pub const Rank = enum(u14) {
     /// own (`VarPool.pushRank`): the scope is checked at this rank and not
     /// generalized, after the module reports that its definitions nest too
     /// deeply.
-    deepest = std.math.maxInt(u14),
+    deepest = std.math.maxInt(u13),
     _,
 
     /// Get the lowest rank
@@ -2238,6 +2278,20 @@ test "a descriptor word keeps every flag its kind holds at once" {
         try std.testing.expectEqual(Rank.deepest, word.rank);
         try std.testing.expect(!word.marked());
     }
+}
+
+test "a descriptor word keeps the unlisted-tags tail mark apart from its flags" {
+    var word = Descriptor.Word.init(.empty_tag_union, .{ .frozen = true }, .none, Rank.outermost);
+    try std.testing.expect(!word.unlistedTagsTail());
+    word.setUnlistedTagsTail(true);
+    try std.testing.expect(word.unlistedTagsTail());
+    try std.testing.expectEqual(DescriptorFlags{ .frozen = true }, word.flags());
+    word.setFlag(.frozen, false);
+    try std.testing.expect(word.unlistedTagsTail());
+    try std.testing.expectEqual(DescriptorFlags{}, word.flags());
+    try std.testing.expectEqual(Rank.outermost, word.rank);
+    word.setUnlistedTagsTail(false);
+    try std.testing.expect(!word.unlistedTagsTail());
 }
 
 test "a rigid keeps its tag-row requirement at the bit every other non-flex kind does" {
