@@ -63569,6 +63569,12 @@ fn varDeriveComponentObligations(
                 .nominal_type => |nominal| blk: {
                     const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
                     if (!staticDispatchBindingIsDerivedMarker(method_lookup)) {
+                        // A builtin scalar's method has the derived type, no
+                        // `where` clause, and no reference to this module, so
+                        // its comparison has nothing to resolve.
+                        if (self.nominalIsBuiltinNumberType(nominal) or
+                            self.nominalIsBuiltinStrType(nominal) or
+                            self.nominalIsBuiltinBoolType(nominal)) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
                         _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);

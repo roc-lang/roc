@@ -17999,7 +17999,9 @@ its lowered body makes. Checking walks the value's structure, opening the
 backing of every nominal whose method is derived at that application's own
 arguments, and relates each type variable and each nominal with its own method
 exactly as a direct comparison of that component would, `where` clause
-included. A backing is opened even inside another backing, so
+included. `Str`, `Bool`, and the builtin number types make no relation: their
+methods have the derived type, no `where` clause, and no reference to the
+module being checked. A backing is opened even inside another backing, so
 `{ handlers : List(U64 -> U64) }` is no more comparable inside a nominal than
 on its own. One root comparison derives the components of a nominal
 application, named by its declaration and its arguments' resolved roots, once:
