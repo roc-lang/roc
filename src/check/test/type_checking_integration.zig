@@ -16195,6 +16195,24 @@ test "issue 14379 - an expect comparing a custom literal in a tag uses the liter
     try test_env.assertNoErrors();
 }
 
+test "issue 14379 - hashing a tag in a tag uses the payload's to_hash" {
+    try checkTypesModuleDefs(
+        \\H(a) := [V(U64)].{
+        \\    is_eq : H(a), H(a) -> Bool
+        \\    is_eq = |_, _| True
+        \\
+        \\    to_hash : H(List(U8)), Hasher -> Hasher
+        \\    to_hash = |_, hasher| hasher
+        \\}
+        \\
+        \\check = |_| {
+        \\    h = H.V(1)
+        \\    _ = Set.from_list([R(Ok(h))])
+        \\    h
+        \\}
+    , &.{.{ .def = "check", .expected = "_arg -> H(List(U8))" }});
+}
+
 /// `W(U64)` has no `is_eq`: `W`'s takes a `W(List(U8))`.
 fn expectNestedComparisonRejected(comptime use: []const u8) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("Test", nested_component_decls ++
