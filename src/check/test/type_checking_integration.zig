@@ -16229,6 +16229,10 @@ test "issue 14379 - a function comparing a tag in a tag whose payload's is_eq do
     try expectNestedComparisonRejected("check = |_| same(R(Ok(w)), R(Ok(w)))");
 }
 
+test "issue 14379 - an operator on a tag in a tag whose payload's is_eq does not accept it is rejected" {
+    try expectNestedComparisonRejected("check = |_| R(Ok(w)) == R(Ok(w))");
+}
+
 test "issue 14379 - an expect comparing a tag in a tag whose payload's is_eq does not accept it is rejected" {
     try expectNestedComparisonRejected("expect same(R(Ok(w)), R(Ok(w)))");
 }
