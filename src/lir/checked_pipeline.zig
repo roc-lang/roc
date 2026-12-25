@@ -240,8 +240,9 @@ pub const TargetConfig = struct {
     /// With `boxy_compile_time`, the roots hold function values
     /// (`postcheck.Boxy.Lower.Input.stored_functions`).
     boxy_stored_functions: bool = false,
-    /// Content identity of a compiler-only module unit's function/type metadata.
-    boxy_function_unit: ?[32]u8 = null,
+    /// With `boxy_unit`, the unit's function metadata is recorded
+    /// (`postcheck.Boxy.Lower.Input.function_metadata`).
+    boxy_function_metadata: bool = false,
     /// The compilation session evaluates the program's literal roots.
     literal_roots: bool = false,
     inline_mode: InlineMode = .none,
@@ -261,6 +262,10 @@ pub const TargetConfig = struct {
     /// runs SpecConstr; `.wrappers_and_source_single_use` requires
     /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
+    /// Whether a SpecConstr call-pattern worker may stay beside the function
+    /// it copies (`SpecConstrCallPatternCopies`). Consulted only when
+    /// `inline_mode` runs SpecConstr.
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies = .beside_original,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
     consume_dead_boxes: bool = false,
@@ -1484,6 +1489,7 @@ pub const RuntimeTagSchema = postcheck.SolvedLirLower.RuntimeTagSchema;
 pub const RuntimeTagUnionSchema = postcheck.SolvedLirLower.RuntimeTagUnionSchema;
 pub const InlineMode = postcheck.SolvedInline.Mode;
 pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
+pub const SpecConstrCallPatternCopies = postcheck.MonotypeLifted.SpecConstr.CallPatternCopies;
 pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
 /// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
@@ -1547,6 +1553,7 @@ pub const Observers = struct {
 pub const SolvedPolicy = struct {
     inline_mode: InlineMode,
     spec_constr_clone_inlining: SpecConstrCloneInlining,
+    spec_constr_call_pattern_copies: SpecConstrCallPatternCopies,
 
     pub fn fromTarget(target: TargetConfig) SolvedPolicy {
         var policy: SolvedPolicy = undefined;
@@ -1752,7 +1759,8 @@ pub const LoweredProgram = struct {
     target_usize: base.target.TargetUsize,
     runtime_value_schemas: RuntimeValueSchemaStore,
     frozen_static_data: ?LirProgram.FrozenStaticData = null,
-    /// See `TargetConfig.boxy_stored_functions`.
+    /// See `TargetConfig.boxy_stored_functions` and
+    /// `TargetConfig.boxy_function_metadata`.
     boxy_functions: ?*postcheck.Boxy.StoredFn.Retained = null,
 
     pub fn deinit(self: *LoweredProgram) void {
@@ -2034,7 +2042,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var procedure_usage = if (specConstrCloneInlining(target)) |clone_inlining| blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, spec_constr_options);
+        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, target.spec_constr_call_pattern_copies, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
@@ -2638,7 +2646,7 @@ pub const PreparedBoxy = struct {
             .host_boundary_digests = target.host_boundary_digests,
             .compile_time = target.boxy_compile_time,
             .stored_functions = target.boxy_stored_functions,
-            .function_unit = target.boxy_function_unit,
+            .function_metadata = target.boxy_function_metadata,
             .unit = if (target.boxy_unit) |unit| .{ .module = unit } else .program,
             .timing = if (boxy_detail) |*detail| detail else null,
         });

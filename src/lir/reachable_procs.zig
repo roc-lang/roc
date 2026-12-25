@@ -1224,6 +1224,7 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
     defer frozen.deinit();
     exports[0].value_id = discarded_slot;
     exports[1].value_id = retained_slot;
+    exports[2].distinct = @fromBackingInt(41);
     const root_relocations = try allocator.alloc(LirProgram.StaticDataRelocation, 1);
     root_relocations[0] = .{
         .offset = 0,
@@ -1259,6 +1260,8 @@ test "frozen runtime data prunes witnesses and remaps callable and data identiti
     try std.testing.expectEqualStrings("roc__d0", frozen.exports[0].symbol_name);
     // The retained value's node is renamed after its new slot.
     try std.testing.expectEqualStrings("roc__d0_1", frozen.exports[1].symbol_name);
+    // Its identity is not its name, and stays.
+    try std.testing.expectEqual(@as(u32, 41), @backingInt(frozen.exports[1].distinct.?));
     try std.testing.expectEqual(@as(u32, 1), @backingInt(frozen.exports[0].relocations[0].target.data_symbol));
     try std.testing.expectEqualStrings(frozen.exports[1].symbol_name, frozen.exports[0].relocations[0].target_symbol_name);
     try std.testing.expectEqual(@as(u32, 0), @backingInt(frozen.exports[1].relocations[0].procedure.get().?));
