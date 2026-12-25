@@ -479,9 +479,9 @@ pub const StandardArgs = struct {
     /// parallel executor for runners without persistent workers.
     worker_index: ?usize = null,
     /// Persistent worker mode: the runner reads test requests from stdin (one
-    /// per line), runs each, writes a framed serialized
-    /// result to stdout, and loops until stdin EOFs. Used by the Windows
-    /// Child-based executor to amortize process-boot cost across many tests.
+    /// per line), runs each, writes a framed serialized result to stdout, and
+    /// loops until stdin EOFs. Used by the Windows Child-based executor to
+    /// amortize process-boot cost across many tests.
     worker_stream: bool = false,
     /// Remaining positional args (runner-specific)
     positional: []const []const u8 = &.{},
@@ -597,8 +597,8 @@ pub const WorkerArgvError = Allocator.Error || std.process.ExecutablePathError |
 /// Build the argv template the Windows Child-based executor uses to re-invoke
 /// the current binary as a worker: the executable path followed by every
 /// original argument except per-worker flags (`--worker N`,
-/// `--stats-json PATH`) and the `--worker-stream`
-/// mode flag, which the pool appends itself. Selection flags (filters,
+/// `--stats-json PATH`) and the `--worker-stream` mode flag, which the pool
+/// appends itself. Selection flags (filters,
 /// suites, positionals) survive so parent and worker derive identical spec
 /// lists and protocol indices stay aligned. On POSIX the template is unused
 /// (children fork in place); build it unconditionally for a uniform call site.
@@ -1414,13 +1414,13 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// result to stdout, exit) or `--worker-stream` (persistent: read
         /// requests from stdin one per line, each a decimal spec index and
         /// optionally the parts of that spec to skip, write a result frame
-        /// per request, loop until stdin EOFs). Returns true when the process served as a worker and the
-        /// caller must return without starting its own pool—a worker that
-        /// fell through would recursively spawn workers. The caller must pass
-        /// the same specs, in the same order, that the parent pool sees:
-        /// `buildWorkerArgvTemplate` preserves every selection flag so both
-        /// sides derive identical spec lists, keeping protocol indices
-        /// aligned.
+        /// per request, loop until stdin EOFs). Returns true when the process
+        /// served as a worker and the caller must return without starting its
+        /// own pool—a worker that fell through would recursively spawn
+        /// workers. The caller must pass the same specs, in the same order,
+        /// that the parent pool sees: `buildWorkerArgvTemplate` preserves
+        /// every selection flag so both sides derive identical spec lists,
+        /// keeping protocol indices aligned.
         pub fn runWorkerMode(io: std.Io, cli: StandardArgs, specs: []const Spec, timeout_ms: u64) bool {
             if (cli.worker_index) |idx| {
                 if (idx >= specs.len) std.process.exit(2);

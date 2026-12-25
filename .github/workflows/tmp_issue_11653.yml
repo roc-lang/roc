@@ -28,6 +28,11 @@ jobs:
         with:
           command: zig build run-test-zig-build-helpers
           retry_count: 3
+      - shell: bash
+        run: |
+          exe=$(ls .zig-cache/o/*/worker_pool_fixture.exe | head -1)
+          echo "== worker_pool_fixture"; "$exe" 2>/dev/null
+          echo "== worker_pool_fixture parts"; "$exe" parts 2>/dev/null
   windows-host-effects:
     runs-on: windows-2025
     timeout-minutes: 180
