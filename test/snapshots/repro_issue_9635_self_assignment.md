@@ -89,9 +89,9 @@ main! = |_args| Ok({})
 			(e-block
 				(s-let
 					(p-assign (ident "total"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 249)
+					(e-dispatch-call (method "plus") (constraint-fn-var 238)
 						(receiver
-							(e-dispatch-call (method "plus") (constraint-fn-var 248)
+							(e-dispatch-call (method "plus") (constraint-fn-var 237)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "base"))))

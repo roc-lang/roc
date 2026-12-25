@@ -69,34 +69,29 @@ TYPE MISMATCH - let_polymorphism_records.md:8:7:8:14
 		(title "Type Mismatch")
 		(region (start 48 6) (end 48 17))
 		(headline
-			(reflow "I'm having trouble with this bool operation."))
+			(reflow "I'm having trouble with this")
+			(reflow " ")
+			(annotated operator "+")
+			(reflow " ")
+			(reflow "operation."))
 		(document
 			(source-region (file "let_polymorphism_records.md") (start 48 6) (end 48 17) (annotation error) (line-text "\t1 + update_data"))
 			(line-break)
-			(reflow "Both sides of")
+			(reflow "The other side of")
 			(reflow " ")
-			(annotated code "and")
+			(annotated operator "+")
 			(reflow " ")
-			(reflow "must be")
-			(reflow " ")
-			(annotated code "Bool")
-			(reflow " ")
-			(reflow "values, but the")
+			(reflow "is a number, so the")
 			(reflow " ")
 			(reflow "right")
 			(reflow " ")
-			(reflow "side is:")
+			(reflow "side must be a number too, but it is:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{ data: a, ..b }, a -> { data: a, ..b }")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated underline "Note:")
-			(reflow " ")
-			(reflow "Roc does not have \"truthiness\". You must convert values to bools yourself.")))
+			(annotation-end)))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -312,21 +307,21 @@ NO CHANGE
 						(e-num (value "1")))))))
 	(d-let
 		(p-assign (ident "int_container"))
-		(e-call (constraint-fn-var 337)
+		(e-call (constraint-fn-var 336)
 			(e-lookup-local
 				(p-assign (ident "make_container")))
 			(e-lookup-local
 				(p-assign (ident "num")))))
 	(d-let
 		(p-assign (ident "str_container"))
-		(e-call (constraint-fn-var 346)
+		(e-call (constraint-fn-var 345)
 			(e-lookup-local
 				(p-assign (ident "make_container")))
 			(e-lookup-local
 				(p-assign (ident "str")))))
 	(d-let
 		(p-assign (ident "list_container"))
-		(e-call (constraint-fn-var 359)
+		(e-call (constraint-fn-var 358)
 			(e-lookup-local
 				(p-assign (ident "make_container")))
 			(e-lookup-local
@@ -347,7 +342,7 @@ NO CHANGE
 							(p-assign (ident "new_value"))))))))
 	(d-let
 		(p-assign (ident "updated_int"))
-		(e-call (constraint-fn-var 368)
+		(e-call (constraint-fn-var 367)
 			(e-lookup-local
 				(p-assign (ident "update_data")))
 			(e-lookup-local
@@ -355,7 +350,7 @@ NO CHANGE
 			(e-num (value "100"))))
 	(d-let
 		(p-assign (ident "updated_str"))
-		(e-call (constraint-fn-var 373)
+		(e-call (constraint-fn-var 372)
 			(e-lookup-local
 				(p-assign (ident "update_data")))
 			(e-lookup-local
@@ -363,7 +358,7 @@ NO CHANGE
 			(e-runtime-error (tag "erroneous_value_expr"))))
 	(d-let
 		(p-assign (ident "updated_mismatch"))
-		(e-call (constraint-fn-var 378)
+		(e-call (constraint-fn-var 377)
 			(e-lookup-local
 				(p-assign (ident "update_data")))
 			(e-lookup-local
@@ -381,20 +376,20 @@ NO CHANGE
 							(p-assign (ident "x"))))))))
 	(d-let
 		(p-assign (ident "int_record"))
-		(e-call (constraint-fn-var 386)
+		(e-call (constraint-fn-var 385)
 			(e-lookup-local
 				(p-assign (ident "identity_record")))
 			(e-num (value "42"))))
 	(d-let
 		(p-assign (ident "str_record"))
-		(e-call (constraint-fn-var 392)
+		(e-call (constraint-fn-var 391)
 			(e-lookup-local
 				(p-assign (ident "identity_record")))
 			(e-string
 				(e-literal (string "test")))))
 	(d-let
 		(p-assign (ident "list_record"))
-		(e-call (constraint-fn-var 399)
+		(e-call (constraint-fn-var 397)
 			(e-lookup-local
 				(p-assign (ident "identity_record")))
 			(e-list
@@ -409,7 +404,7 @@ NO CHANGE
 				(p-underscore))
 			(e-block
 				(s-runtime-error (tag "erroneous_value_expr"))
-				(e-dispatch-call (method "plus") (constraint-fn-var 407)
+				(e-dispatch-call (method "plus") (constraint-fn-var 403)
 					(receiver
 						(e-field-access
 							(receiver

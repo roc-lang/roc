@@ -86,7 +86,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 267)
+								(e-call (constraint-fn-var 266)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -118,7 +118,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 281)
+								(e-call (constraint-fn-var 271)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -152,7 +152,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 323)
+		(e-call (constraint-fn-var 300)
 			(e-lookup-local
 				(p-assign (ident "run")))
 			(e-lambda

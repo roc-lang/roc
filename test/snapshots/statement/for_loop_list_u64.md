@@ -115,7 +115,7 @@ NO CHANGE
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "total_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 304)
+						(e-dispatch-call (method "plus") (constraint-fn-var 258)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "total_"))))
@@ -128,71 +128,12 @@ NO CHANGE
 		(annotation
 			(ty-lookup (name "U64") (builtin))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-lookup-local
-													(p-assign (ident "sum"))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-num (value "15")))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_1"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect sum == 15")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 336)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 340)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-lookup-local
+					(p-assign (ident "sum"))))
+			(rhs
+				(e-num (value "15"))))))
 ~~~
 # TYPES
 ~~~clojure

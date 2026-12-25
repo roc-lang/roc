@@ -132,7 +132,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 266)
+								(e-call (constraint-fn-var 265)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -163,7 +163,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 281)
+								(e-call (constraint-fn-var 271)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -196,9 +196,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-call (constraint-fn-var 314)
-			(e-lookup-local
-				(p-assign (ident "run")))
+		(e-runtime-error (tag "erroneous_value_expr")
 			(e-lambda
 				(args
 					(p-underscore))

@@ -11,12 +11,12 @@ RBMut(k) := [
 ].{
 	delA : RBMut(k) -> RBMut(k)
 	delA = |inner| match inner {
-		RBMut.Node(x) => x->delB()
+		RBMut.Node(x) => x |> delB()
 		Empty => Empty
 	}
 	delB : RBMut(k) -> RBMut(k)
 	delB = |t| match t {
-		RBMut.Node(inner) => inner->delA()
+		RBMut.Node(inner) => inner |> delA()
 		_ => t
 	}
 }
@@ -33,12 +33,12 @@ UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Cl
 CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpArrow,LowerIdent,NoSpaceOpenRound,CloseRound,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpPizza,LowerIdent,NoSpaceOpenRound,CloseRound,
 Underscore,OpFatArrow,LowerIdent,
 CloseCurly,
 CloseCurly,
@@ -153,7 +153,7 @@ RBMut(k) := [
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-call (constraint-fn-var 283)
+								(e-call (constraint-fn-var 273)
 									(e-lookup-local
 										(p-assign (ident "RBMut.delB")))
 									(e-lookup-local
@@ -187,7 +187,7 @@ RBMut(k) := [
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-call (constraint-fn-var 295)
+								(e-call (constraint-fn-var 279)
 									(e-lookup-local
 										(p-assign (ident "RBMut.delA")))
 									(e-lookup-local

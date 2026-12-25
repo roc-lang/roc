@@ -8,7 +8,7 @@ type=snippet
 call : a, (a -> b) -> b
 call = |thing, f| { f(thing) }
 
-y = 5 -> call(|i| {i + 1})
+y = 5 |> call(|i| {i + 1})
 
 main = "${y}"
 ~~~
@@ -71,7 +71,7 @@ TYPE MISMATCH - issue_9075.md:6:11:6:12
 ~~~zig
 LowerIdent,OpColon,LowerIdent,Comma,OpenRound,LowerIdent,OpArrow,LowerIdent,CloseRound,OpArrow,LowerIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,OpenCurly,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseCurly,
-LowerIdent,OpAssign,Int,OpArrow,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
+LowerIdent,OpAssign,Int,OpPizza,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,OpenCurly,LowerIdent,OpPlus,Int,CloseCurly,CloseRound,
 LowerIdent,OpAssign,StringStart,StringPart,OpenStringInterpolation,LowerIdent,CloseStringInterpolation,StringPart,StringEnd,
 EndOfFile,
 ~~~
@@ -145,7 +145,7 @@ main = "${y}"
 				(p-assign (ident "thing"))
 				(p-assign (ident "f")))
 			(e-block
-				(e-call (constraint-fn-var 249)
+				(e-call (constraint-fn-var 244)
 					(e-lookup-local
 						(p-assign (ident "f")))
 					(e-lookup-local
@@ -160,7 +160,7 @@ main = "${y}"
 				(ty-rigid-var-lookup (ty-rigid-var (name "b"))))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-call (constraint-fn-var 254)
+		(e-call (constraint-fn-var 249)
 			(e-lookup-local
 				(p-assign (ident "call")))
 			(e-num (value "5"))
@@ -168,7 +168,7 @@ main = "${y}"
 				(args
 					(p-assign (ident "i")))
 				(e-block
-					(e-dispatch-call (method "plus") (constraint-fn-var 253)
+					(e-dispatch-call (method "plus") (constraint-fn-var 248)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "i"))))

@@ -46,6 +46,14 @@ pub const Store = struct {
         reported: bool = false,
         region: base.Region,
         problem: Problem,
+
+        /// Whether this is a match that misses tags a non-exhaustive nominal
+        /// type does not list. No value has such a tag, so evaluation never
+        /// decides it: the match is reported however its site is decided.
+        pub fn missesUnlistedTags(self: PendingStaticExhaustiveness) bool {
+            if (self.problem != .non_exhaustive_match) return false;
+            return self.problem.non_exhaustive_match.unlisted_tags_type.count != 0;
+        }
     };
 
     /// Owns every list in the store, so whoever appends a problem, on
@@ -230,10 +238,33 @@ pub const Store = struct {
         base.invariant("checked artifact invariant violated: empirical exhaustiveness source had no pending diagnostic", .{});
     }
 
+    /// Decide the pending diagnostic a site recorded before its scrutinee's
+    /// type settled: `settled` replaces it when the settled type still leaves
+    /// values uncovered, and `null` withdraws it when it covers every value.
+    /// The site keeps its mode, so a root that runs it still decides it.
+    pub fn settlePendingStaticExhaustiveness(
+        self: *Self,
+        source: ExhaustivenessSiteSource,
+        settled: ?Problem,
+    ) void {
+        for (self.pending_static_exhaustiveness.items, 0..) |*pending, index| {
+            if (!exhaustivenessSourcesEqual(pending.source, source)) continue;
+            if (settled) |problem| {
+                pending.problem = problem;
+            } else {
+                _ = self.pending_static_exhaustiveness.orderedRemove(index);
+            }
+            return;
+        }
+        base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
+    }
+
+    /// Drop the diagnostics evaluation decides at `site`, keeping a match that
+    /// misses unlisted tags, which no evaluation decides.
     pub fn discardPendingStaticExhaustiveness(self: *Self, site: CheckedExhaustivenessSiteId) void {
         var write: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.site != null and pending.site.? == site) continue;
+            if (pending.site != null and pending.site.? == site and !pending.missesUnlistedTags()) continue;
             self.pending_static_exhaustiveness.items[write] = pending;
             write += 1;
         }
@@ -331,6 +362,8 @@ pub const Store = struct {
                     .generalization_nesting_too_deep,
                     .derived_parser_error_row,
                     .derived_codec_open_record,
+                    .row_kind_type_argument,
+                    .row_kind_conflict,
                     .associated_item_not_found,
                     .redundant_open_tag_union,
                     => unreachable, // the checker queues only non-exhaustive match and destructure problems as pending exhaustiveness diagnostics
@@ -350,7 +383,8 @@ pub const Store = struct {
     pub fn flushPendingStaticExhaustiveness(self: *Self) std.mem.Allocator.Error!usize {
         var count: usize = 0;
         for (self.pending_static_exhaustiveness.items) |pending| {
-            if (pending.mode != .static or pending.reported) continue;
+            if (pending.reported) continue;
+            if (pending.mode != .static and !pending.missesUnlistedTags()) continue;
             _ = try self.appendProblem(pending.problem);
             count += 1;
         }

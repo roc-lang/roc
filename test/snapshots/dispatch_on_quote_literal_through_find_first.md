@@ -88,7 +88,7 @@ foo = |letter| {
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "find_first") (constraint-fn-var 254)
+								(e-dispatch-call (method "find_first") (constraint-fn-var 247)
 									(receiver
 										(e-list
 											(elems
@@ -103,9 +103,9 @@ foo = |letter| {
 											(e-lambda
 												(args
 													(p-assign (ident "letters")))
-												(e-dispatch-call (method "contains") (constraint-fn-var 266)
+												(e-dispatch-call (method "contains") (constraint-fn-var 259)
 													(receiver
-														(e-dispatch-call (method "to_utf8") (constraint-fn-var 265)
+														(e-dispatch-call (method "to_utf8") (constraint-fn-var 258)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "letters"))))

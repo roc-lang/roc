@@ -1929,6 +1929,22 @@ pub fn getU32Span(self: *const Self, span: U32Span) StoreSpanBorrow(u32, "u32s")
     return self.borrowStoreSpan(u32, "u32s", getU32Span, span);
 }
 
+/// The slots of parameter `position` that `proc_spec.rc_param_unread_slots`
+/// names unread, as a span of slot numbers. Empty for a position with no
+/// group; the caller decides whether the position is borrowed.
+pub fn paramUnreadSlots(self: *const Self, proc_spec: LirProcSpec, position: usize) U32Span {
+    const words = self.getU32Span(proc_spec.rc_param_unread_slots);
+    var cursor: u32 = 0;
+    while (cursor < words.len) {
+        const count = GuardedList.at(words, cursor + 1);
+        if (GuardedList.at(words, cursor) == position) {
+            return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
+        }
+        cursor += 2 + count;
+    }
+    return .empty();
+}
+
 /// Intern the canonical erased-call argument layout for an ordered signature.
 pub fn internErasedCallArgsPlan(
     self: *Self,
@@ -2034,6 +2050,19 @@ pub fn addStmtRow(self: *Self, comptime T: type, row: T) Allocator.Error!lir_def
     if (std.math.cast(u32, index + 1) == null) return error.OutOfMemory;
     try self.stmt_rows[column].append(self.allocator, row);
     return .fromPosition(@intCast(index));
+}
+
+/// Replace the out-of-line statement row `id` names, in place, so the
+/// statement naming it stays within its procedure's body chunk. Only a
+/// lowering that fixes a row's contents after its body is recorded uses it,
+/// before any pass reads the row (design.md "Loop Step Slots").
+pub fn replaceStmtRow(self: *Self, id: anytype, row: @TypeOf(id).Row) void {
+    const Id = @TypeOf(id);
+    comptime std.debug.assert(isStmtRowId(Id));
+    std.debug.assert(id != .none);
+    std.debug.assert(self.body_coordinator == null);
+    const column = comptime stmtRowColumn(Id.Row);
+    self.stmt_rows[column].getPtrImmediate(id.position()).* = row;
 }
 
 /// The out-of-line statement row `id` names, which must not be `none`.
@@ -2384,7 +2413,7 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
             const row = self.stmtRow(dyn.data);
             if (row == .table_entry) self.shapes.static_literal = true;
             if (row == .call_erased) self.shapes.erased_call = true;
-            if (row == .closure) self.shapes.erased_pack = true;
+            if (row == .closure or row == .erased_slot) self.shapes.erased_pack = true;
         },
         .assign_call_erased => self.shapes.erased_call = true,
         .assign_packed_erased_fn => self.shapes.erased_pack = true,

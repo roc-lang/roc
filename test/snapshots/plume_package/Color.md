@@ -79,6 +79,11 @@ DOES NOT EXIST - Color.md:42:75:42:85
 DOES NOT EXIST - Color.md:42:93:42:103
 MISSING METHOD - Color.md:13:17:13:24
 MISSING METHOD - Color.md:26:19:26:39
+MISSING METHOD - Color.md:27:23:27:43
+MISSING METHOD - Color.md:28:23:28:43
+MISSING METHOD - Color.md:29:23:29:43
+MISSING METHOD - Color.md:30:23:30:43
+MISSING METHOD - Color.md:31:23:31:43
 MISSING METHOD - Color.md:53:12:53:26
 MISSING METHOD - Color.md:47:26:47:32
 MISSING METHOD - Color.md:48:32:48:38
@@ -207,6 +212,171 @@ MISSING METHOD - Color.md:48:32:48:38
 			(reflow "method is being called on a value whose type doesn't have that method."))
 		(document
 			(source-region (file "Color.md") (start 26 19) (end 26 39) (annotation error) (line-text "                a.is_char_in_hex_range()"))
+			(line-break)
+			(reflow "The value's type, which does not have a method named ")
+			(annotated code "is_char_in_hex_range")
+			(reflow ",")
+			(reflow " ")
+			(reflow "is:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "U8")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "For this to work, the type would need to have a method named")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "associated with it in the type's declaration.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 27 23) (end 27 43))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "method is being called on a value whose type doesn't have that method."))
+		(document
+			(source-region (file "Color.md") (start 27 23) (end 27 43) (annotation error) (line-text "                and b.is_char_in_hex_range()"))
+			(line-break)
+			(reflow "The value's type, which does not have a method named ")
+			(annotated code "is_char_in_hex_range")
+			(reflow ",")
+			(reflow " ")
+			(reflow "is:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "U8")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "For this to work, the type would need to have a method named")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "associated with it in the type's declaration.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 28 23) (end 28 43))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "method is being called on a value whose type doesn't have that method."))
+		(document
+			(source-region (file "Color.md") (start 28 23) (end 28 43) (annotation error) (line-text "                and c.is_char_in_hex_range()"))
+			(line-break)
+			(reflow "The value's type, which does not have a method named ")
+			(annotated code "is_char_in_hex_range")
+			(reflow ",")
+			(reflow " ")
+			(reflow "is:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "U8")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "For this to work, the type would need to have a method named")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "associated with it in the type's declaration.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 29 23) (end 29 43))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "method is being called on a value whose type doesn't have that method."))
+		(document
+			(source-region (file "Color.md") (start 29 23) (end 29 43) (annotation error) (line-text "                and d.is_char_in_hex_range()"))
+			(line-break)
+			(reflow "The value's type, which does not have a method named ")
+			(annotated code "is_char_in_hex_range")
+			(reflow ",")
+			(reflow " ")
+			(reflow "is:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "U8")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "For this to work, the type would need to have a method named")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "associated with it in the type's declaration.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 30 23) (end 30 43))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "method is being called on a value whose type doesn't have that method."))
+		(document
+			(source-region (file "Color.md") (start 30 23) (end 30 43) (annotation error) (line-text "                and e.is_char_in_hex_range()"))
+			(line-break)
+			(reflow "The value's type, which does not have a method named ")
+			(annotated code "is_char_in_hex_range")
+			(reflow ",")
+			(reflow " ")
+			(reflow "is:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "U8")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(annotated emphasis "Hint:")
+			(reflow " ")
+			(reflow "For this to work, the type would need to have a method named")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "associated with it in the type's declaration.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 31 23) (end 31 43))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "is_char_in_hex_range")
+			(reflow " ")
+			(reflow "method is being called on a value whose type doesn't have that method."))
+		(document
+			(source-region (file "Color.md") (start 31 23) (end 31 43) (annotation error) (line-text "                and f.is_char_in_hex_range()"))
 			(line-break)
 			(reflow "The value's type, which does not have a method named ")
 			(annotated code "is_char_in_hex_range")
@@ -844,7 +1014,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "rounded"))
-					(e-dispatch-call (method "div_by") (constraint-fn-var 822)
+					(e-dispatch-call (method "div_by") (constraint-fn-var 594)
 						(receiver
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-lookup-local
@@ -877,7 +1047,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "bytes"))
-					(e-dispatch-call (method "to_utf8") (constraint-fn-var 830)
+					(e-dispatch-call (method "to_utf8") (constraint-fn-var 597)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "str"))))
@@ -893,13 +1063,13 @@ is_named_color = |str| {
 									(e-if
 										(if-branches
 											(if-branch
-												(e-dispatch-call (method "is_gte") (constraint-fn-var 835)
+												(e-dispatch-call (method "is_gte") (constraint-fn-var 601)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
 													(args
 														(e-num (value "48"))))
-												(e-dispatch-call (method "is_lte") (constraint-fn-var 836)
+												(e-dispatch-call (method "is_lte") (constraint-fn-var 602)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "b"))))
@@ -919,13 +1089,13 @@ is_named_color = |str| {
 											(e-if
 												(if-branches
 													(if-branch
-														(e-dispatch-call (method "is_gte") (constraint-fn-var 845)
+														(e-dispatch-call (method "is_gte") (constraint-fn-var 607)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
 															(args
 																(e-num (value "97"))))
-														(e-dispatch-call (method "is_lte") (constraint-fn-var 847)
+														(e-dispatch-call (method "is_lte") (constraint-fn-var 609)
 															(receiver
 																(e-lookup-local
 																	(p-assign (ident "b"))))
@@ -942,13 +1112,13 @@ is_named_color = |str| {
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 856)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 614)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
 														(args
 															(e-num (value "65"))))
-													(e-dispatch-call (method "is_lte") (constraint-fn-var 857)
+													(e-dispatch-call (method "is_lte") (constraint-fn-var 615)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "b"))))
@@ -1055,7 +1225,7 @@ is_named_color = |str| {
 																		(p-assign (ident "#interp_0"))
 																		(e-lookup-local
 																			(p-assign (ident "str"))))
-																	(e-interpolation (constraint-fn-var 929) (dispatcher-var 174)
+																	(e-interpolation (constraint-fn-var 669) (dispatcher-var 174)
 																		(first
 																			(e-literal (string "Expected Hex to be in the range 0-9, a-f, A-F, got ")))
 																		(parts
@@ -1076,7 +1246,7 @@ is_named_color = |str| {
 															(p-assign (ident "#interp_1"))
 															(e-lookup-local
 																(p-assign (ident "str"))))
-														(e-interpolation (constraint-fn-var 957) (dispatcher-var 190)
+														(e-interpolation (constraint-fn-var 692) (dispatcher-var 190)
 															(first
 																(e-literal (string "Expected Hex must start with # and be 7 characters long, got ")))
 															(parts
@@ -1177,7 +1347,7 @@ is_named_color = |str| {
 											(p-assign (ident "#interp_9"))
 											(e-lookup-local
 												(p-assign (ident "str"))))
-										(e-interpolation (constraint-fn-var 1043) (dispatcher-var 535)
+										(e-interpolation (constraint-fn-var 718) (dispatcher-var 354)
 											(first
 												(e-literal (string "Unknown color ")))
 											(parts
@@ -1200,7 +1370,7 @@ is_named_color = |str| {
 			(e-block
 				(s-let
 					(p-assign (ident "colors"))
-					(e-call (constraint-fn-var 1070)
+					(e-call (constraint-fn-var 738)
 						(e-lookup-external
 							(builtin))
 						(e-list
@@ -1211,7 +1381,7 @@ is_named_color = |str| {
 									(e-literal (string "AntiqueWhite")))
 								(e-string
 									(e-literal (string "Aqua")))))))
-				(e-dispatch-call (method "contains") (constraint-fn-var 1071)
+				(e-dispatch-call (method "contains") (constraint-fn-var 739)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "colors"))))
@@ -1235,258 +1405,50 @@ is_named_color = |str| {
 			(ty-tag-name (name "Hex")
 				(ty-lookup (name "Str") (builtin)))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_2"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-runtime-error (tag "erroneous_value_expr")))
-									(rhs
-										(e-string
-											(e-literal (string "rgb(124, 56, 245)"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_2"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_2")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_2"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect rgb(124, 56, 245).to_str() == "rgb(124, 56, 245)"")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1129)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 1132)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1136)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2")))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-runtime-error (tag "erroneous_value_expr")
+					(e-call (constraint-fn-var 762)
+						(e-lookup-local
+							(p-assign (ident "rgb")))
+						(e-num (value "124"))
+						(e-num (value "56"))
+						(e-num (value "245")))))
+			(rhs
+				(e-string
+					(e-literal (string "rgb(124, 56, 245)"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_4"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_5"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_2"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-runtime-error (tag "erroneous_value_expr")))
-									(rhs
-										(e-string
-											(e-literal (string "rgba(124, 56, 245, 1.0)"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_5"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_2")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_2"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect rgba(124, 56, 245, 255).to_str() == "rgba(124, 56, 245, 1.0)"")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1169)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 1172)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_4"))))
-								(e-call (constraint-fn-var 1176)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_5")))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-runtime-error (tag "erroneous_value_expr")
+					(e-call (constraint-fn-var 767)
+						(e-lookup-local
+							(p-assign (ident "rgba")))
+						(e-num (value "124"))
+						(e-num (value "56"))
+						(e-num (value "245"))
+						(e-num (value "255")))))
+			(rhs
+				(e-string
+					(e-literal (string "rgba(124, 56, 245, 1.0)"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_6"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_7"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_8"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_9"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_3"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_2"))
-												(e-dispatch-call (method "map_ok") (constraint-fn-var 1194)
-													(receiver
-														(e-block
-															(s-let
-																(p-assign (ident "#expect_value_0"))
-																(e-call (constraint-fn-var 1189)
-																	(e-lookup-local
-																		(p-assign (ident "hex")))
-																	(e-string
-																		(e-literal (string "#ff00ff")))))
-															(s-reassign
-																(p-var-assign (ident "#expect_slot_6"))
-																(e-nominal-external
-																	(builtin)
-																	(e-tag (name "Ok")
-																		(args
-																			(e-lookup-local
-																				(p-assign (ident "#expect_value_0")))))))
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))
-													(args
-														(e-block
-															(s-let
-																(p-assign (ident "#expect_value_1"))
-																(e-lookup-local
-																	(p-assign (ident "to_str"))))
-															(s-reassign
-																(p-var-assign (ident "#expect_slot_7"))
-																(e-nominal-external
-																	(builtin)
-																	(e-tag (name "Ok")
-																		(args
-																			(e-lookup-local
-																				(p-assign (ident "#expect_value_1")))))))
-															(e-lookup-local
-																(p-assign (ident "#expect_value_1")))))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_8"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_2")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_2")))))
-									(rhs
-										(e-tag (name "Ok")
-											(args
-												(e-string
-													(e-literal (string "#ff00ff"))))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_9"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_3")))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-dispatch-call (method "map_ok") (constraint-fn-var 776)
+					(receiver
+						(e-call (constraint-fn-var 775)
 							(e-lookup-local
-								(p-assign (ident "#expect_value_3"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect hex("#ff00ff").map_ok(to_str) == Ok("#ff00ff")")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1247)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_6"))))
-								(e-call (constraint-fn-var 1250)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_7"))))
-								(e-call (constraint-fn-var 1253)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_8"))))
-								(e-call (constraint-fn-var 1257)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_9"))))))))))))
+								(p-assign (ident "hex")))
+							(e-string
+								(e-literal (string "#ff00ff")))))
+					(args
+						(e-lookup-local
+							(p-assign (ident "to_str"))))))
+			(rhs
+				(e-tag (name "Ok")
+					(args
+						(e-string
+							(e-literal (string "#ff00ff")))))))))
 ~~~
 # TYPES
 ~~~clojure

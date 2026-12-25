@@ -82,14 +82,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "process"))
-		(e-lambda
-			(args
-				(p-assign (ident "x")))
-			(e-dispatch-call (method "convert") (constraint-fn-var 243)
-				(receiver
-					(e-lookup-local
-						(p-assign (ident "x"))))
-				(args)))
+		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))

@@ -3,6 +3,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 import pf.Fuzz
 import pf.Star
 import TryProbe
+import OraclePolicy
 
 ## Bool.not, Bool.is_eq, Bool.to_hash, Bool.encode and Bool.decode.
 ##
@@ -165,7 +166,7 @@ check_encode! = |c|
 			if got != expected {
 				crash "Bool.encode produced ${Str.inspect(got)}, expected ${Str.inspect(expected)}"
 			}
-			if r.stats.allocs + r.stats.reallocs > 1 {
+			if OraclePolicy.lss_violated(r.stats.allocs + r.stats.reallocs > 1) {
 				crash "Bool.encode made ${(r.stats.allocs + r.stats.reallocs).to_str()} allocations (at most one for the encoded text)"
 			}
 			wanted = before + heap(expected) - own(c, (TryProbe.text.owned)(c.tag))
@@ -221,7 +222,7 @@ check_decode! = |c|
 			if code != expected_code or rest != expected_rest {
 				crash "Bool.decode returned code ${code.to_str()} with ${rest.len().to_str()} bytes left, expected ${expected_code.to_str()} with ${expected_rest.len().to_str()}"
 			}
-			if r.stats.allocs + r.stats.reallocs != 0 or after > before {
+			if OraclePolicy.lss_violated(r.stats.allocs + r.stats.reallocs != 0) or after > before {
 				crash "Bool.decode allocated or retained memory: ${Str.inspect(r.stats)}, live ${before.to_str()} -> ${after.to_str()}"
 			}
 			match held {

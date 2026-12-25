@@ -32,7 +32,28 @@ TYPE DOES NOT SUPPORT EQUALITY - derived_eq_open_row_extension_payload_without_i
 			(text "[Nope, Yep(Box(U64))]")
 			(annotation-end)
 			(line-break)
-			(line-break))))
+			(line-break)
+			(reflow "This type")
+			(reflow " ")
+			(reflow "gets its")
+			(reflow " ")
+			(annotated code "is_eq")
+			(reflow " ")
+			(reflow "method by combining the")
+			(reflow " ")
+			(annotated code "is_eq")
+			(reflow " ")
+			(reflow "methods of the types it contains, but it contains")
+			(reflow " ")
+			(reflow "this type, which does not have a method named ")
+			(annotated code "is_eq")
+			(reflow ":")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "Box(U64)")
+			(annotation-end))))
 ~~~
 # TOKENS
 ~~~zig
@@ -79,7 +100,7 @@ NO CHANGE
 		(p-assign (ident "b1"))
 		(e-tag (name "Yep")
 			(args
-				(e-call (constraint-fn-var 236)
+				(e-call (constraint-fn-var 231)
 					(e-lookup-external
 						(builtin))
 					(e-num (value "3")))))

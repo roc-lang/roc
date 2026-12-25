@@ -204,25 +204,25 @@ main! = |_| {
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_gt") (constraint-fn-var 302)
+													(e-dispatch-call (method "is_gt") (constraint-fn-var 287)
 														(receiver
 															(e-lookup-local
 																(p-assign (ident "start"))))
 														(args
 															(e-num (value "0"))))
 													(e-block
-														(e-call (constraint-fn-var 309)
+														(e-call (constraint-fn-var 294)
 															(e-lookup-local
 																(p-assign (ident "slice")))
 															(e-lookup-local
 																(p-assign (ident "rest")))
-															(e-dispatch-call (method "minus") (constraint-fn-var 307)
+															(e-dispatch-call (method "minus") (constraint-fn-var 292)
 																(receiver
 																	(e-lookup-local
 																		(p-assign (ident "start"))))
 																(args
 																	(e-num (value "1"))))
-															(e-dispatch-call (method "minus") (constraint-fn-var 307)
+															(e-dispatch-call (method "minus") (constraint-fn-var 292)
 																(receiver
 																	(e-lookup-local
 																		(p-assign (ident "end"))))
@@ -242,16 +242,16 @@ main! = |_| {
 																	(p-assign (ident "x"))))))))
 											(if-else
 												(e-block
-													(e-call (constraint-fn-var 323)
+													(e-call (constraint-fn-var 308)
 														(e-lookup-external
 															(builtin))
-														(e-call (constraint-fn-var 322)
+														(e-call (constraint-fn-var 307)
 															(e-lookup-local
 																(p-assign (ident "slice")))
 															(e-lookup-local
 																(p-assign (ident "rest")))
 															(e-num (value "0"))
-															(e-dispatch-call (method "minus") (constraint-fn-var 307)
+															(e-dispatch-call (method "minus") (constraint-fn-var 292)
 																(receiver
 																	(e-lookup-local
 																		(p-assign (ident "end"))))

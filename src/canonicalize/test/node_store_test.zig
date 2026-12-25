@@ -205,6 +205,7 @@ test "NodeStore round trip - Statements" {
             .header = rand_idx(CIR.TypeHeader.Idx),
             .anno = rand_idx(CIR.TypeAnno.Idx),
             .is_opaque = false,
+            .is_non_exhaustive = true,
         },
     });
 
@@ -877,6 +878,25 @@ test "NodeStore round trip - Diagnostics" {
 
     try diagnostics.append(gpa, CIR.Diagnostic{
         .if_expr_without_else = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_immutable = .{
+            .ident = rand_ident_idx(),
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_field = .{
+            .region = rand_region(),
+        },
+    });
+
+    try diagnostics.append(gpa, CIR.Diagnostic{
+        .var_update_call_target_not_binding = .{
             .region = rand_region(),
         },
     });

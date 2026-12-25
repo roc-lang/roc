@@ -2423,7 +2423,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_incref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, if (count_local) |count| .{ .incref_local = count } else .{ .incref_const = 1 });
             if (count_local) |count| {
                 try self.emitDataPtrIncrefByLocal(payload_ptr_local, count);
             } else {
@@ -2434,7 +2434,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_decref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .decref);
             try self.emitErasedCallableOnDropIfUnique(payload_ptr_local);
             try self.emitDataPtrDecref(
                 payload_ptr_local,
@@ -2446,7 +2446,7 @@ fn emitRawDirectRcPlan(
         },
         .erased_callable_free => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .free);
             try self.emitErasedCallableOnDrop(payload_ptr_local);
             try self.emitDataPtrFree(
                 payload_ptr_local,
@@ -3063,21 +3063,80 @@ fn emitBuiltinInternalBoxChildDropIfUnique(
     self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
 }
 
+/// What an erased callable's retain, release or free does to a loop step
+/// slot (design.md "Loop Step Slots"): a retain adds its count, and the
+/// release of the last reference, or a free, drops the capture and turns the
+/// word into the frame marker. A slot's storage is never freed.
+const SlotRcOp = union(enum) {
+    incref_const: i32,
+    incref_local: u32,
+    decref,
+    free,
+};
+
 /// Open a block that a null pointer or a frame callable
 /// (`utils.REFCOUNT_FRAME`, design.md "Frame Callables") branches out of:
 /// an erased callable's retain, release and free do nothing to frame
-/// storage. The caller closes the block.
-fn emitFrameCallableSkipBlock(self: *Self, payload_ptr_local: u32) Allocator.Error!void {
-    const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+/// storage. A loop step slot does `slot_op` and branches out too. The caller
+/// closes the block.
+fn emitFrameCallableSkipBlock(self: *Self, payload_ptr_local: u32, slot_op: SlotRcOp) Allocator.Error!void {
+    const rc_val, const rc_ptr = try self.allocAnonymousLocals(.i32, 2);
+    const frame_word: i32 = @intCast(builtins.utils.targetRefcountFrame(wasm_word_size));
     try self.emitVoidBlock();
     try self.emitLocalGet(payload_ptr_local);
     self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
     try self.emitBrIf(0);
-    try self.emitLoadI32AtPtrOffset(payload_ptr_local, refcount_offset, rc_val);
+    try self.emitPtrWithOffset(payload_ptr_local, refcount_offset);
+    try self.emitLocalSet(rc_ptr);
+    try self.emitLoadI32AtPtrOffset(rc_ptr, 0, rc_val);
     try self.emitLocalGet(rc_val);
-    try self.emitI32Const(@intCast(builtins.utils.targetRefcountFrame(wasm_word_size)));
+    try self.emitI32Const(frame_word);
     self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
     try self.emitBrIf(0);
+    // A slot's word is `REFCOUNT_FRAME + k` for `1 <= k <= SLOT_MAX_REFS`.
+    try self.emitLocalGet(rc_val);
+    try self.emitI32Const(frame_word +% 1);
+    self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+    try self.emitI32Const(@intCast(builtins.utils.SLOT_MAX_REFS));
+    self.currentCode().append(self.allocator, Op.i32_lt_u) catch return error.OutOfMemory;
+    try self.emitVoidIf();
+    switch (slot_op) {
+        .incref_const, .incref_local => {
+            try self.emitLocalGets(.{ rc_ptr, rc_val });
+            switch (slot_op) {
+                .incref_const => |amount| try self.emitI32Const(amount),
+                .incref_local => |amount| try self.emitLocalGet(amount),
+                .decref, .free => unreachable, // the enclosing prong
+            }
+            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+        },
+        .decref => {
+            try self.emitLocalGet(rc_val);
+            try self.emitI32Const(frame_word +% 1);
+            self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+            try self.emitVoidIf();
+            try self.emitSlotRelease(payload_ptr_local, rc_ptr);
+            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+            try self.emitLocalGets(.{ rc_ptr, rc_val });
+            try self.emitI32Const(1);
+            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        },
+        .free => try self.emitSlotRelease(payload_ptr_local, rc_ptr),
+    }
+    try self.emitBr(1);
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+}
+
+/// The last release of a loop step slot: the word becomes the frame marker,
+/// then the capture is dropped.
+fn emitSlotRelease(self: *Self, payload_ptr_local: u32, rc_ptr: u32) Allocator.Error!void {
+    try self.emitLocalGet(rc_ptr);
+    try self.emitI32Const(@intCast(builtins.utils.targetRefcountFrame(wasm_word_size)));
+    try self.emitStoreOp(.i32, 0);
+    try self.emitErasedCallableOnDrop(payload_ptr_local);
 }
 
 fn emitErasedCallableOnDropIfUnique(
@@ -3168,13 +3227,13 @@ fn generateBuiltinInternalRcHelperBody(
         .box_free_queued => |box_plan| try self.emitQueuedBoxDrop(box_plan, value_ptr_local, .free),
         .erased_callable_incref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .{ .incref_local = count_local.? });
             try self.emitDataPtrIncrefByLocal(payload_ptr_local, count_local.?);
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
         },
         .erased_callable_decref => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .decref);
             try self.emitErasedCallableOnDropIfUnique(payload_ptr_local);
             try self.emitDataPtrDecref(
                 payload_ptr_local,
@@ -3185,7 +3244,7 @@ fn generateBuiltinInternalRcHelperBody(
         },
         .erased_callable_free => {
             const payload_ptr_local = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
-            try self.emitFrameCallableSkipBlock(payload_ptr_local);
+            try self.emitFrameCallableSkipBlock(payload_ptr_local, .free);
             try self.emitErasedCallableOnDrop(payload_ptr_local);
             try self.emitDataPtrFree(
                 payload_ptr_local,
@@ -3599,6 +3658,7 @@ const WasmPlanExtra = struct {
                 .field_addr => |field| try self.pinned_backing.put(field.base, {}),
                 .tag_payload_addr => |payload| try self.pinned_backing.put(payload.base, {}),
                 .frame_alloc,
+                .erased_slot,
                 .table_entry,
                 .copy,
                 .list_item_addr,
@@ -4139,6 +4199,16 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
                 try self.emitI128Sub(rhs_local, lhs_local);
                 self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                if (operand_layout == .dec) {
+                    // The difference is never negative, so a Dec result with its
+                    // sign bit set is a difference greater than Dec.highest.
+                    const result_local = try self.emitSetNewLocal(.i32);
+                    try self.emitLoadAt(result_local, .i64, 8);
+                    try self.emitI64Const(0);
+                    self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+                    try self.emitCrashIfStackBool(CheckedArithmetic.decAbsDiffOverflowMessage());
+                    try self.emitLocalGet(result_local);
+                }
             },
             .num_bitwise_and => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_and),
             .num_bitwise_or => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_or),
@@ -8614,6 +8684,9 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
             try self.generateDynElemLowLevel(assign);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
+        } else if (self.localDyn(assign.target) != null) {
+            try self.generateDynCaptureLoad(assign);
+            try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
         } else {
             if (!self.precomputed_overflow_results.contains(stmt_key)) {
                 const fusion = OverflowFusion.findResultConsumer(self.store, stmt_id);
@@ -9981,6 +10054,30 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
     const dst = target_or_null orelse wasmInvariantFmt("WASM/codegen invariant violated: dyn {s} has no target", .{@tagName(op)});
     switch (op) {
         .frame_alloc => unreachable, // handled above
+        .erased_slot => |slot| {
+            // Frame memory of this statement's own, 16-byte aligned: the
+            // capacity word, the refcount word, then the payload. Nothing
+            // calls an empty slot, so its entry is the null table index.
+            const prefix: u32 = builtins.erased_callable.payload_alignment;
+            const offset = try self.allocPersistentStackMemory(prefix + @as(u32, @intCast(builtins.erased_callable.payloadSizeFor(wasm_word_size, slot.capacity))), builtins.erased_callable.payload_alignment);
+            try self.emitFpOffset(offset);
+            try self.emitI32Const(@intCast(slot.capacity));
+            try self.emitStoreOpSized(.i32, 4, 0);
+            try self.emitFpOffset(offset + prefix - wasm_word_size);
+            try self.emitI32Const(@intCast(builtins.utils.targetRefcountSlotUnique(wasm_word_size)));
+            try self.emitStoreOpSized(.i32, 4, 0);
+            const payload_ptr = try self.emitFpOffsetToNewLocal(offset + prefix);
+            for ([_]u32{ 0, wasm_erased_callable_on_drop_offset, 8 }) |field| {
+                try self.emitLocalGet(payload_ptr);
+                try self.emitI32Const(0);
+                try self.emitStoreOpSized(.i32, 4, field);
+            }
+            try self.emitLocalGet(payload_ptr);
+            try self.emitI32Const(@intCast(slot.capacity));
+            try self.emitStoreOpSized(.i32, 4, 12);
+            try self.emitLocalGet(payload_ptr);
+            try self.bindReturnedScalar(dst, .i32);
+        },
         .table_entry => |entry| {
             try self.emitProcLocal(entry.table);
             try self.emitLoadOp(.i32, LIR.tableEntryOffset(entry.index, wasm_word_size));
@@ -10140,9 +10237,19 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
             // No hot-reload header or drop on wasm.
-            try self.emitI32Const(0);
-            try self.emitI32Const(0);
-            try self.emitBoxyRuntimeCall(.closure_frame);
+            if (c.heap_if_refcounted) {
+                // Placed by the runtime from the capture record's
+                // descriptor.
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame_or_heap);
+            } else {
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame);
+            }
             try self.bindReturnedScalar(dst, .i32);
         } else {
             try self.emitProcTableIndex(c.proc);
@@ -10250,6 +10357,26 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
     const value = try self.emitSetNewLocal(vt);
     try self.emitLocalGets(.{ request, value });
     try self.emitStoreOp(vt, (comptime wasm32FieldOffset(BoxyListOpRequest, field)) + extra_offset);
+}
+
+/// An erased worker's dynamic capture record loaded into its frame storage,
+/// borrowed or taken (`roc_desc_capture_load`); the only low-level operation
+/// with a dynamic target and no element descriptor.
+fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+    if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+        wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
+    }
+    const take = assign.op == .erased_capture_take;
+    const args = self.store.getLocalSpan(assign.args);
+    const t = try self.dynTarget(assign.target);
+    try self.emitTargetAddress(t);
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    try self.emitProcLocal(GuardedList.at(args, 1));
+    try self.emitI32Const(@intFromBool(take));
+    // No hot-reload header on wasm.
+    try self.emitI32Const(0);
+    try self.emitBoxyRuntimeCall(.capture_load);
+    try self.finishTarget(assign.target, t);
 }
 
 /// A list operation a `.boxy` generic body emits: its last argument is the
@@ -10680,36 +10807,50 @@ fn generatePackedErasedFn(self: *Self, c: anytype) Allocator.Error!void {
 
         self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
 
-        if (c.reuse_unique) {
-            try self.emitLocalGet(reuse_ptr);
-            try self.emitLocalSet(payload_ptr);
-            try self.emitErasedCallableOnDrop(payload_ptr);
-        } else {
-            const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLoadI32AtPtrOffset(reuse_ptr, -4, rc_val);
-
+        // The allocation is repacked in place when it is unique (ARC proved
+        // it, or its count is one) and, for a loop step slot, when the
+        // capture fits the slot's capacity, the word before its refcount
+        // word (design.md "Loop Step Slots").
+        const rc_val = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+        const slot_unique: i32 = @intCast(builtins.utils.targetRefcountSlotUnique(wasm_word_size));
+        try self.emitLoadI32AtPtrOffset(reuse_ptr, refcount_offset, rc_val);
+        // Whether the capture fits: a slot's capacity, or any heap callable.
+        try self.emitLocalGet(rc_val);
+        try self.emitI32Const(slot_unique);
+        self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+        try self.emitI32Const(@intCast(capture_size));
+        try self.emitPtrWithOffset(reuse_ptr, -@as(i32, builtins.erased_callable.payload_alignment));
+        try self.emitLoadOp(.i32, 0);
+        self.currentCode().append(self.allocator, Op.i32_le_u) catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+        if (!c.reuse_unique) {
             try self.emitLocalGet(rc_val);
             try self.emitI32Const(1);
             self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            try self.emitLocalGet(reuse_ptr);
-            try self.emitLocalSet(payload_ptr);
-            try self.emitErasedCallableOnDrop(payload_ptr);
-
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            try self.emitFreshErasedCallablePayload(payload_ptr, capture_size);
-            try self.emitFrameCallableSkipBlock(reuse_ptr);
-            try self.emitDataPtrDecref(
-                reuse_ptr,
-                builtins.erased_callable.payload_alignment,
-                builtins.erased_callable.allocation_has_refcounted_children,
-            );
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+            try self.emitLocalGet(rc_val);
+            try self.emitI32Const(slot_unique);
+            self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
         }
+        try self.emitVoidIf();
+
+        try self.emitLocalGet(reuse_ptr);
+        try self.emitLocalSet(payload_ptr);
+        try self.emitErasedCallableOnDrop(payload_ptr);
+
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+
+        try self.emitFreshErasedCallablePayload(payload_ptr, capture_size);
+        try self.emitFrameCallableSkipBlock(reuse_ptr, .decref);
+        try self.emitDataPtrDecref(
+            reuse_ptr,
+            builtins.erased_callable.payload_alignment,
+            builtins.erased_callable.allocation_has_refcounted_children,
+        );
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
 
         self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
     } else {
@@ -12740,8 +12881,14 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
         .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
         .str_contains => {
-            // Check if string a contains substring b
-            try self.generateLLStrSearch(args, .contains);
+            // The builtin's Two-Way search keeps the work linear in both strings.
+            const haystack = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+            const needle = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
+            const haystack_fields = try self.loadRocStrFields(haystack);
+            const needle_fields = try self.loadRocStrFields(needle);
+            try self.emitRocStrFields(haystack_fields);
+            try self.emitRocStrFields(needle_fields);
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_contains)));
         },
         .str_starts_with => {
             try self.generateLLStrSearch(args, .starts_with);
@@ -15359,7 +15506,7 @@ fn emitFloatRemainder(self: *Self, vt: ValType) Allocator.Error!void {
     }
 }
 
-const StrSearchMode = enum { contains, starts_with, ends_with };
+const StrSearchMode = enum { starts_with, ends_with };
 
 fn generateLLStrStaticSmallWordCaselessEq(self: *Self, args: anytype) Allocator.Error!void {
     if (args.len != 4) wasmInvariantFmt("WASM/codegen invariant violated: static small-word caseless string compare takes 4 args, got {d}", .{args.len});
@@ -15510,74 +15657,6 @@ fn generateLLStrSearch(self: *Self, args: anytype, mode: StrSearchMode) Allocato
             try self.emitBytewiseCompare(a_end_ptr, b_ptr, b_len, result_local);
 
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-        },
-        .contains => {
-            // contains: search for b as a substring of a
-            // Naive O(n*m): for each position i in [0..a_len-b_len], compare b_len bytes
-            try self.emitSetI32Local(result_local, 0);
-
-            // if b_len == 0, result = true (empty string is always contained)
-            try self.emitLocalGet(b_len);
-            self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            // if a_len >= b_len, search
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            // search_end = a_len - b_len + 1
-            const search_end = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_end);
-
-            const search_i = try self.emitI32ConstToNewLocal(0);
-
-            // block { loop {
-            try self.emitVoidBlock();
-            try self.emitVoidLoop();
-
-            // if search_i >= search_end: break
-            try self.emitLocalGets(.{ search_i, search_end });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitBrIf(1);
-
-            // Compare b_len bytes at a_ptr+search_i vs b_ptr
-            const cand_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_ptr, search_i });
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(cand_ptr);
-
-            const match_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitBytewiseCompare(cand_ptr, b_ptr, b_len, match_local);
-
-            // if match: result = 1, break
-            try self.emitLocalGet(match_local);
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.br) catch return error.OutOfMemory;
-            WasmModule.leb128WriteU32(self.allocator, self.currentCode(), 3) catch return error.OutOfMemory; // break out of block (past loop + block)
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            // search_i++
-            try self.emitLocalGet(search_i);
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_i);
-
-            // br loop
-            try self.emitBr(0);
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end loop
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end block
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if a_len >= b_len
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if b_len == 0
         },
     }
 

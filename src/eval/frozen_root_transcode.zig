@@ -72,7 +72,17 @@ pub fn transcodeFailure(allocator: Allocator, source_program: *const Program.Res
 
 const Destination = frozen_graph.Destination;
 const Job = struct { source_plan: Program.ConstPlanId, source_layout: layout.Idx, plan: Program.ConstPlanId, layout_idx: layout.Idx, source: Destination, dest: Destination, source_storage: Program.CaptureSlotStorage, storage: Program.CaptureSlotStorage };
-const AllocationKey = struct { source: Destination, plan: ?Program.ConstPlanId, layout_idx: layout.Idx, count: usize, kind: enum { value, list, string, erased } };
+const AllocationKey = struct {
+    source: Destination,
+    plan: ?Program.ConstPlanId,
+    layout_idx: layout.Idx,
+    count: usize,
+    kind: enum { value, list, string, erased },
+
+    pub fn isErased(key: AllocationKey) bool {
+        return key.kind == .erased;
+    }
+};
 const TagPlanPair = struct { source: Program.ConstPlanId, target: Program.ConstPlanId };
 
 /// Join the producer plans' emitted labels in one temporary identity domain.
@@ -505,11 +515,16 @@ test "frozen root transcode preserves shared list strings across pointer widths"
     defer static_data.deinitStaticData(allocator, native);
     // The linker symbol may point inside its owned byte image. Relocation
     // addends are relative to that symbol, not the image's first byte.
-    native[2].symbol_offset = 4;
-    for (@constCast(native[1].relocations)) |*rel| rel.addend -= 4;
+    // The root, and one block holding the list's items and the string's
+    // bytes.
+    try std.testing.expectEqual(@as(usize, 2), native.len);
+    native[1].symbol_offset = 4;
+    for (native) |item| for (@constCast(item.relocations)) |*rel| {
+        if (rel.target == .data_symbol and @backingInt(rel.target.data_symbol) == 1) rel.addend -= 4;
+    };
     const converted = try transcodeRoot(allocator, &source, testRoot(list_plan, source_list), native, try testRootSymbol(native), &target, testRoot(list_plan, target_list), try testSlot(&target, target_list));
     defer static_data.deinitStaticData(allocator, converted);
-    try std.testing.expectEqual(@as(usize, 3), converted.len);
+    try std.testing.expectEqual(@as(usize, 2), converted.len);
     try std.testing.expectEqual(@as(usize, 12), converted[0].bytes.len);
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, converted[0].bytes[4..8], .little));
     const list_rel = converted[0].relocations[0];
@@ -588,7 +603,7 @@ test "frozen root transcode of a list of many string pointers stays proportional
     // and read once. Scanning the list for each offset exceeds this bound.
     try std.testing.expect(test_relocation_reads >= count + 1);
     try std.testing.expect(test_relocation_reads <= 2 * (count + 1));
-    try std.testing.expectEqual(@as(usize, 3), converted.len);
+    try std.testing.expectEqual(@as(usize, 2), converted.len);
     const list_export = converted[@backingInt(converted[0].relocations[0].target.data_symbol)];
     try std.testing.expectEqual(@as(usize, count), list_export.relocations.len);
     const backing = list_export.relocations[0].target.data_symbol;

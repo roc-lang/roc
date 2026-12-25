@@ -197,6 +197,15 @@ pub const CliProblem = union(enum) {
         target: []const u8,
     },
 
+    /// A `roc repl` input performs effects but the session's platform cannot
+    /// run effects in isolation
+    repl_effects_unsupported: struct {
+        platform_path: []const u8,
+        /// The target the platform lacks an isolated link for, or null when
+        /// it has one for no target at all.
+        target: ?[]const u8,
+    },
+
     /// A platform with app requirements was built without an app
     platform_requires_app: struct {
         platform_path: []const u8,
@@ -310,6 +319,13 @@ pub const CliProblem = union(enum) {
 
     /// The platform's wasm `exports:` name symbols nothing defines
     wasm_exports_undefined: struct {
+        symbols: []const []const u8,
+        target: []const u8,
+    },
+
+    /// The platform's `provides` names symbols its checked module does not
+    /// define
+    provides_undefined: struct {
         symbols: []const []const u8,
         target: []const u8,
     },
@@ -489,6 +505,7 @@ pub const CliProblem = union(enum) {
             .file_not_found,
             .no_platform_found,
             .isolated_effects_unsupported,
+            .repl_effects_unsupported,
             .platform_requires_app,
             .build_not_supported_for_headerless,
             .unsupported_opt_level,
@@ -502,6 +519,7 @@ pub const CliProblem = union(enum) {
             .dev_program_too_large,
             .wasm_engine_limit,
             .wasm_exports_undefined,
+            .provides_undefined,
             .wasm_symbols_undefined,
             .wasm_import_conflict,
             .wasm_memory_layout,
@@ -560,6 +578,7 @@ pub const CliProblem = union(enum) {
             .cache_dir_unavailable => |info| try createCacheDirUnavailableReport(allocator, info),
             .no_platform_found => |info| try createNoPlatformFoundReport(allocator, info),
             .isolated_effects_unsupported => |info| try createIsolatedEffectsUnsupportedReport(allocator, info),
+            .repl_effects_unsupported => |info| try createReplEffectsUnsupportedReport(allocator, info),
             .platform_requires_app => |info| try createPlatformRequiresAppReport(allocator, info),
             .platform_source_not_found => |info| try createPlatformSourceNotFoundReport(allocator, info),
             .missing_platform_module => |info| try createMissingPlatformModuleReport(allocator, info),
@@ -578,6 +597,7 @@ pub const CliProblem = union(enum) {
             .dev_program_too_large => |info| try createDevProgramTooLargeReport(allocator, info),
             .wasm_engine_limit => |info| try createWasmEngineLimitReport(allocator, info),
             .wasm_exports_undefined => |info| try createWasmExportsUndefinedReport(allocator, info),
+            .provides_undefined => |info| try createProvidesUndefinedReport(allocator, info),
             .wasm_symbols_undefined => |info| try createWasmSymbolsUndefinedReport(allocator, info),
             .wasm_import_conflict => |info| try createWasmImportConflictReport(allocator, info),
             .wasm_memory_layout => |info| try createWasmMemoryLayoutReport(allocator, info),
@@ -1052,6 +1072,21 @@ fn createIsolatedEffectsUnsupportedReport(allocator: Allocator, info: anytype) A
     return report;
 }
 
+fn createReplEffectsUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Platform Cannot Run REPL Effects", "This input performs effects, which the platform ", info.platform_path, " does not support running in `roc repl`.", .fatal, .build);
+
+    try report.document.addText("`roc repl` runs effects in a process linked with a host the platform builds for that purpose. ");
+    if (info.target) |target| {
+        try report.document.addText("This platform declares no isolated inputs for the target ");
+        try report.document.addAnnotated(target, .emphasized);
+        try report.document.addText(" in the `targets` section of its header.");
+    } else {
+        try report.document.addText("This platform declares none: the `targets` section of its header has neither an `isolated` entry nor a target with `isolated_inputs`.");
+    }
+
+    return report;
+}
+
 fn createPlatformRequiresAppReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     var report = try Report.initWithPath(allocator, "Platform Requires an App", "The platform file ", info.platform_path, " declares app requirements, so it cannot be built by itself.", .fatal, .build);
 
@@ -1264,6 +1299,22 @@ fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Er
     try report.document.addText("Build with ");
     try report.document.addAnnotated("--opt=size", .emphasized);
     try report.document.addText(", whose optimizer removes and merges code, or split the program.");
+    return report;
+}
+
+fn createProvidesUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
+    const headline = try std.fmt.allocPrint(allocator, "The platform provides these symbols to its host for target {s}, and the errors in their definitions leave them without a value.", .{info.target});
+    defer allocator.free(headline);
+    var report = try Report.init(allocator, "Undefined Provided Symbols", headline, .fatal, .build);
+    for (info.symbols) |symbol| {
+        try report.document.addLineBreak();
+        try report.document.addText("    ");
+        try report.document.addAnnotated(symbol, .emphasized);
+    }
+    try report.document.addLineBreaks(2);
+    try report.document.addText("The host cannot be linked without every name in the platform header's ");
+    try report.document.addAnnotated("provides", .emphasized);
+    try report.document.addText(" list.");
     return report;
 }
 

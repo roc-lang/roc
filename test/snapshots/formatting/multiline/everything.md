@@ -694,7 +694,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "e"))
@@ -734,7 +734,7 @@ NO CHANGE
 												(p-assign (ident "y"))))))))))
 				(s-let
 					(p-assign (ident "h2"))
-					(e-call (constraint-fn-var 362)
+					(e-call (constraint-fn-var 356)
 						(e-lookup-local
 							(p-assign (ident "h")))
 						(e-lookup-local

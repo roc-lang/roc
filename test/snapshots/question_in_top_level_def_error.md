@@ -104,7 +104,7 @@ result = f(3)?
 				(e-if
 					(if-branches
 						(if-branch
-							(e-dispatch-call (method "is_lt") (constraint-fn-var 264)
+							(e-dispatch-call (method "is_lt") (constraint-fn-var 254)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "x"))))
@@ -132,7 +132,7 @@ result = f(3)?
 		(e-match
 			(match
 				(cond
-					(e-call (constraint-fn-var 275)
+					(e-call (constraint-fn-var 259)
 						(e-lookup-local
 							(p-assign (ident "f")))
 						(e-num (value "3"))))

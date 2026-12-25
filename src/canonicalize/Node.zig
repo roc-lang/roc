@@ -253,6 +253,9 @@ pub const Tag = enum {
     diag_redundant_expose_main_type,
     diag_invalid_main_type_rename_in_exposing,
     diag_var_across_function_boundary,
+    diag_var_update_call_target_immutable,
+    diag_var_update_call_target_field,
+    diag_var_update_call_target_not_binding,
     diag_shadowing_warning,
     diag_binding_name_does_not_match_mutability,
     diag_var_in_binder_pattern,
@@ -499,7 +502,8 @@ pub const Payload = extern union {
     pub const StatementReassign = extern struct {
         pattern_idx: u32,
         expr: u32,
-        _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        form: u32,
+        _padding: [4]u8 = .{ 0, 0, 0, 0 },
     };
 
     /// statement_crash: msg expr
@@ -557,12 +561,12 @@ pub const Payload = extern union {
         _padding: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
-    /// statement_nominal_decl: header + anno + is_opaque flag
+    /// statement_nominal_decl: header + anno + is_opaque and is_non_exhaustive flags
     pub const StatementNominalDecl = extern struct {
         header: u32,
         anno: u32,
         is_opaque: u32, // 0 or 1
-        _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+        is_non_exhaustive: u32, // 0 or 1
     };
 
     /// statement_where_alias_decl: header + receiver + where clause

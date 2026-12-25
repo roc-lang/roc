@@ -103,7 +103,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "xs")))
-			(e-call (constraint-fn-var 269)
+			(e-call (constraint-fn-var 252)
 				(e-lookup-external
 					(builtin))
 				(e-lookup-local

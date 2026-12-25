@@ -424,7 +424,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 319)
+						(e-dispatch-call (method "plus") (constraint-fn-var 304)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -455,7 +455,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 376)
+						(e-dispatch-call (method "plus") (constraint-fn-var 353)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -479,7 +479,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 397)
+						(e-dispatch-call (method "plus") (constraint-fn-var 374)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -505,7 +505,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 433)
+						(e-dispatch-call (method "plus") (constraint-fn-var 406)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
