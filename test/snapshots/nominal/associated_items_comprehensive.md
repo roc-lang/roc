@@ -443,6 +443,7 @@ NAME NOT IN SCOPE - associated_items_comprehensive.md:361:17:361:26
 NAME NOT IN SCOPE - associated_items_comprehensive.md:372:28:372:35
 NAME NOT IN SCOPE - associated_items_comprehensive.md:387:31:387:39
 NAME NOT IN SCOPE - associated_items_comprehensive.md:401:27:401:40
+TYPE SHADOWED - associated_items_comprehensive.md:408:5:419:6
 NAME NOT IN SCOPE - associated_items_comprehensive.md:423:25:423:33
 NAME NOT IN SCOPE - associated_items_comprehensive.md:428:15:428:24
 NAME NOT IN SCOPE - associated_items_comprehensive.md:429:14:429:21

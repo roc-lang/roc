@@ -17,7 +17,8 @@ Shadow := [].{
 }
 ~~~
 # EXPECTED
-NIL
+TYPE SHADOWED - nested_type_shadows_outer_type.md:5:9:5:26
+TYPE SHADOWED - nested_type_shadows_outer_type.md:6:9:6:25
 # PROBLEMS
 ~~~clojure
 (reports
