@@ -8235,13 +8235,23 @@ A use whose instance no edge names (a frame that derives its literal
 arguments from its types, a dictionary entry) reads the root of some module
 holding that constant at that closed type (`Program.constantInstance`,
 Monotype's instance index): every root of one constant at one type holds
-one value, so the read takes the first such root whose value the reading
-program has, stored or evaluated by that program. A root of a module whose
-evaluation comes later has neither: the platform's evaluation, which runs
-before the app's, passes over the app's root of a platform constant the app
-also reads at that type. Under `.boxy` a program can lower code reading an
-instance none of whose roots has a value there; that read's callable is the
-root's entry wrapper, which computes the instance where the code is reached.
+one value, so the read takes a root whose value the reading program has,
+stored or evaluated by that program. A root of a module whose evaluation
+comes later has neither: the platform's evaluation, which runs before the
+app's, passes over the app's root of a platform constant the app also reads
+at that type. Under `.boxy` a program can lower code reading an instance
+none of whose roots has a value there; that read's callable is the root's
+entry wrapper, which computes the instance where the code is reached. Among
+the roots a read could take, Boxy chooses by the modules' checked identities
+alone, never by the order a program lists its modules in: the constant's own
+module's root, otherwise the root of the module with the least checked key.
+The root a compile-time program reads can lie in a module importing the
+module whose value it computes (an app reading a library's constant at the
+type the library reads it at), so a stored function value names such an
+instance by its constant and type, never by the root
+(`stored_fn.Tag.constant_instance`), and a lowering restoring it reads the
+root its own modules hold. The storing module's import closure always holds
+one, since the closed use the instance came from lies in it.
 
 An instance root's value is stored whatever it holds: an image for data, and
 nodes for a value holding a function. The evaluator of the compilation's own
