@@ -16,7 +16,7 @@
 //! artifact of every module its named types come from, the checked facts of
 //! every nominal declaration it holds, and per variable whether publication
 //! reached it, through which row-tail positions, and whether its type reaches
-//! a flex or rigid variable. A variable's row default
+//! a flex or rigid variable or an uncommitted tag tail. A variable's row default
 //! is the one rendering decision that depends on more than the variable: it
 //! comes from the row-tail positions publication reached it through
 //! (`reach`).
@@ -91,17 +91,33 @@ pub const SealedCapabilityRow = struct {
 };
 
 /// Per solver variable: whether publication reached it, through which
-/// row-tail positions, and whether its type reaches a flex or rigid variable.
+/// row-tail positions, and whether its type reaches a flex or rigid variable
+/// or an uncommitted tag tail.
 pub const SealedVarFacts = packed struct(u8) {
     reached: bool = false,
     record_tail: bool = false,
     tag_tail: bool = false,
     /// Whether the checked type of this class representative reaches a flex
     /// or rigid variable through the children its payload renders
-    /// (`markIdentityVariables`), marked when publication first reaches it.
+    /// (`markReachingFacts`), marked when publication first reaches it.
     /// Meaningful only on reached representatives.
     identity_variables: bool = false,
-    _padding: u4 = 0,
+    /// Whether that type reaches, through the same children, an uncommitted
+    /// tag tail a scheme quantified (`SealedTypeView.uncommittedTagTail`).
+    /// Marked, and meaningful, together with `identity_variables`.
+    uncommitted_tag_tail: bool = false,
+    _padding: u3 = 0,
+
+    /// Add what a child's type reaches to what this type reaches. Returns
+    /// whether that was anything new.
+    fn addReached(self: *SealedVarFacts, child: SealedVarFacts) bool {
+        const identity_variables = self.identity_variables or child.identity_variables;
+        const uncommitted_tag_tail = self.uncommitted_tag_tail or child.uncommitted_tag_tail;
+        const grew = identity_variables != self.identity_variables or uncommitted_tag_tail != self.uncommitted_tag_tail;
+        self.identity_variables = identity_variables;
+        self.uncommitted_tag_tail = uncommitted_tag_tail;
+        return grew;
+    }
 };
 
 /// Append the variable of every one of `facts` publication reached to `out`,
@@ -269,6 +285,16 @@ pub const SealedTypeView = struct {
     /// `var_` is its class's checked representative.
     pub fn hasIdentityVariables(self: SealedTypeView, var_: Var) bool {
         return self.facts(var_).identity_variables;
+    }
+
+    /// What a scheme rooted at `var_`, its class's checked representative,
+    /// holds when its type reaches no flex or rigid variable: whether it
+    /// reaches an uncommitted tag tail. Null for a type that reaches a
+    /// variable or that publication never reached.
+    pub fn closedSchemeTagTail(self: SealedTypeView, var_: Var) ?bool {
+        const var_facts = self.facts(var_);
+        if (!var_facts.reached or var_facts.identity_variables) return null;
+        return var_facts.uncommitted_tag_tail;
     }
 
     /// The kind of `var_`'s checked type: the tag `payload` returns, read
@@ -442,10 +468,14 @@ pub const SealedTypeView = struct {
     }
 
     /// The row default of the variable `var_` whose content is `content`,
-    /// from the row-tail positions publication reached it through.
+    /// from the row-tail positions publication reached it through. A
+    /// variable required to be a record row is one wherever it is reached,
+    /// such as a nominal type's argument for a formal its backing extends a
+    /// record with.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+        const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
+        const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
         return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
     }
 };
@@ -637,37 +667,34 @@ pub const ReachScratch = struct {
     }
 };
 
-/// Mark each representative a walk newly reached whose checked type reaches
-/// a flex or rigid variable: one that is one, or one with a child that
-/// reaches one, over the children `SealedTypeView.payload` renders. Every
+/// Mark, on each representative a walk newly reached, whether its checked
+/// type reaches a flex or rigid variable and whether it reaches an
+/// uncommitted tag tail: a type reaches what it is itself and what its
+/// children reach, over the children `SealedTypeView.payload` renders. Every
 /// child of a reached representative is reached, so each child is either
 /// newly reached too or was reached by an earlier walk, whose fact is
-/// already marked. The new facts are computed backward from the variables
-/// and the earlier facts over the reversed edges between the newly reached
+/// already marked. The new facts are computed backward from the variables,
+/// the tails and the earlier facts over the reversed edges between the newly reached
 /// representatives, so cycles among them are classified exactly and each
-/// edge is visited once.
-fn markIdentityVariables(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch) Allocator.Error!void {
+/// edge is visited at most once per fact.
+fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch) Allocator.Error!void {
     const reached = scratch.newly_reached.items;
     if (scratch.positions.items.len < var_facts.len) try scratch.positions.appendNTimes(allocator, 0, var_facts.len - scratch.positions.items.len);
     for (reached, 1..) |var_, position_plus_one| scratch.positions.items[@backingInt(var_)] = @intCast(position_plus_one);
 
     var lister = IdentityEdgeLister{ .allocator = allocator, .env = env, .var_facts = var_facts, .scratch = scratch };
     for (reached, 0..) |var_, position| {
-        switch (env.types.kindOf(var_)) {
-            .flex, .rigid => {
-                var_facts[@backingInt(var_)].identity_variables = true;
-                try scratch.work.append(allocator, @intCast(position));
-                continue;
-            },
-            .err, .field_presence, .alias, .empty_record, .empty_tag_union, .record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful, .tag_union => {},
-        }
         lister.parent = @intCast(position);
-        lister.reaches = false;
+        lister.reached = switch (env.types.kindOf(var_)) {
+            .flex, .rigid => .{ .identity_variables = true },
+            .empty_tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, var_) },
+            // A row with no tags over an empty tail renders as the empty tag
+            // union, without a child for its tail.
+            .tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, env.types.tagUnionAt(env.types.resolveDescIdx(var_)).ext) },
+            .err, .field_presence, .alias, .empty_record, .record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful => .{},
+        };
         try identityChildren(env, var_, &lister);
-        if (lister.reaches) {
-            var_facts[@backingInt(var_)].identity_variables = true;
-            try scratch.work.append(allocator, @intCast(position));
-        }
+        if (var_facts[@backingInt(var_)].addReached(lister.reached)) try scratch.work.append(allocator, @intCast(position));
     }
 
     // Parents of each newly reached representative, placed by child.
@@ -688,32 +715,37 @@ fn markIdentityVariables(allocator: Allocator, env: *const ModuleEnv, var_facts:
     starts.items[0] = 0;
 
     while (scratch.work.pop()) |child| {
+        const child_facts = var_facts[@backingInt(reached[child])];
         for (scratch.parents.items[starts.items[child]..starts.items[child + 1]]) |parent| {
-            const facts = &var_facts[@backingInt(reached[parent])];
-            if (facts.identity_variables) continue;
-            facts.identity_variables = true;
-            try scratch.work.append(allocator, parent);
+            if (var_facts[@backingInt(reached[parent])].addReached(child_facts)) try scratch.work.append(allocator, parent);
         }
     }
 }
 
-/// Lists the edges between newly reached representatives, and whether one
-/// has a child an earlier walk marked as reaching a variable.
+/// Whether the class of `var_` is an empty tag union inference closed a row
+/// with and a scheme quantified (design.md "Uncommitted Tag Tails").
+fn isUncommittedTagTail(env: *const ModuleEnv, var_: Var) bool {
+    const word = env.types.resolveVarWord(var_).word;
+    return word.kind == .empty_tag_union and word.flags().uncommitted_tag_tail;
+}
+
+/// Lists the edges between newly reached representatives, and collects what
+/// the children an earlier walk marked reach.
 const IdentityEdgeLister = struct {
     allocator: Allocator,
     env: *const ModuleEnv,
     var_facts: []const SealedVarFacts,
     scratch: *ReachScratch,
     parent: u32 = 0,
-    reaches: bool = false,
+    reached: SealedVarFacts = .{},
 
     fn child(self: *IdentityEdgeLister, var_: Var) Allocator.Error!void {
         const representative = self.env.types.resolveVarWord(var_).var_;
         const position_plus_one = self.scratch.positions.items[@backingInt(representative)];
         if (position_plus_one != 0) {
             try self.scratch.edges.append(self.allocator, .{ position_plus_one - 1, self.parent });
-        } else if (self.var_facts[@backingInt(representative)].identity_variables) {
-            self.reaches = true;
+        } else {
+            _ = self.reached.addReached(self.var_facts[@backingInt(representative)]);
         }
     }
 };
@@ -854,10 +886,10 @@ const ColumnBuilder = struct {
 };
 
 /// Mark every variable reachable from `root` reached, recording the row-tail
-/// positions each is reached through, and mark each representative this
-/// reaches for the first time that reaches a flex or rigid variable. Each
-/// such representative is also appended to `newly_reached` when one is
-/// given. `scratch` is the caller's, empty on entry and on return.
+/// positions each is reached through, and mark what the type of each
+/// representative this reaches for the first time reaches
+/// (`markReachingFacts`). Each such representative is also appended to
+/// `newly_reached` when one is given. `scratch` is the caller's, empty on entry and on return.
 pub fn reach(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVarFacts, scratch: *ReachScratch, root: Var, newly_reached: ?*std.ArrayList(Var)) Allocator.Error!void {
     std.debug.assert(scratch.pending.items.len == 0 and scratch.newly_reached.items.len == 0);
     errdefer scratch.clear();
@@ -866,7 +898,7 @@ pub fn reach(allocator: Allocator, env: *const ModuleEnv, var_facts: []SealedVar
     // Most walks start at a type an earlier walk reached and reach nothing.
     if (scratch.newly_reached.items.len == 0) return;
     while (walker.pending.pop()) |var_| try walker.expand(allocator, var_);
-    try markIdentityVariables(allocator, env, var_facts, scratch);
+    try markReachingFacts(allocator, env, var_facts, scratch);
     if (newly_reached) |list| try list.appendSlice(allocator, scratch.newly_reached.items);
     scratch.clear();
 }
@@ -889,7 +921,11 @@ const ReachWalker = struct {
             .empty_record => var_facts.record_tail = true,
             .empty_tag_union => var_facts.tag_tail = true,
         }
-        if (std.debug.runtime_safety and var_facts.record_tail and var_facts.tag_tail and
+        // A variable required to be a record row has the empty record as its
+        // default wherever it is reached (`SealedTypeView.rowDefault`), so it
+        // is a record tail here too.
+        const record_row = var_facts.record_tail or resolved.word.requiresRecordRow();
+        if (std.debug.runtime_safety and record_row and var_facts.tag_tail and
             checked_artifact.checkedRowDefaultForContent(self.env, self.env.types.resolveVar(var_).desc.content, .empty_record) != null)
         {
             invariant("checked row variable {d} received incompatible defaults", .{@backingInt(resolved.var_)});
@@ -1224,11 +1260,10 @@ test "sealed type view renders published types: bounded row extensions" {
 
 test "sealed type view renders published types: a row variable ending both a record and a tag union" {
     // Found by `fuzz-check-syntax`. A rigid written as both `{ ..v }` and
-    // `[A, ..v]` is never unified with either row's structure, so nothing
-    // rejected it and publication reached it as both kinds of row tail.
-    // Checking rejects the tag row instead, wherever the shared tail is
-    // written: in one annotation, through a caller's instantiation of it, and
-    // in an alias declaration.
+    // `[A, ..v]` is one variable of two row kinds (design.md "Record Row
+    // Variables"). Checking rejects the second row's tail where it is
+    // written, so publication never reaches it as both kinds of row tail: in
+    // one annotation, in one a caller then uses, and in an alias declaration.
     try expectViewRendersPublishedTypesAfterErrors(
         \\f : {..v}, [A, ..v] -> Str
         \\f = |_, _| ""
@@ -1238,7 +1273,7 @@ test "sealed type view renders published types: a row variable ending both a rec
         \\f = |_| A
         \\
         \\g = |r| f(r)
-    , &.{ "Type Mismatch", "Type Mismatch" });
+    , &.{"Type Mismatch"});
     try expectViewRendersPublishedTypesAfterErrors(
         \\T(v) : ({..v}, [A, ..v])
         \\
