@@ -26,17 +26,17 @@ Props(ctx) := {
 closed : Props({})
 closed = {}
 
-make : {} -> Props(ctx)
-make = |_| {}
+make : () -> Props(ctx)
+make = || {}
 
 title_of : Props(ctx) -> Str
 title_of = |props| Sig.text(props.title)
 
 expect title_of(closed) == "Save"
-expect title_of(make({})) == "Save"
+expect title_of(make()) == "Save"
 expect {
 	props : Props(U8)
-	props = make({})
+	props = make()
 	(props.reader.read)(1) == "Open"
 }
 
@@ -49,12 +49,12 @@ RowProps(r) := {
 row_closed : RowProps({ y : Str })
 row_closed = {}
 
-make_row : {} -> RowProps(r)
-make_row = |_| {}
+make_row : () -> RowProps(r)
+make_row = || {}
 
 expect Sig.text(row_closed.title) == "Row"
 expect {
 	props : RowProps({ z : U8 })
-	props = make_row({})
+	props = make_row()
 	Sig.text(props.title) == "Row"
 }

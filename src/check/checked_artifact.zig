@@ -24125,8 +24125,9 @@ const Omissions = struct {
     /// The templates whose evaluation materializes each of this module's
     /// defaults, by the default's index in `default_schemes`.
     holders: []std.ArrayListUnmanaged(u32),
-    /// Each default of this module that the default `enclosing` materializes.
-    nested: std.ArrayListUnmanaged(struct { enclosing: u32, default: u32 }) = .empty,
+    /// The other defaults of this module each of its defaults materializes,
+    /// both by index in `default_schemes`.
+    nested: []std.ArrayListUnmanaged(u32),
 
     fn init(allocator: Allocator, omission_count: usize, default_count: usize) Allocator.Error!Omissions {
         const defaults = try allocator.alloc(OmissionDefault, omission_count);
@@ -24139,8 +24140,11 @@ const Omissions = struct {
         var collected = try std.DynamicBitSetUnmanaged.initEmpty(allocator, omission_count);
         errdefer collected.deinit(allocator);
         const holders = try allocator.alloc(std.ArrayListUnmanaged(u32), default_count);
+        errdefer allocator.free(holders);
         @memset(holders, .empty);
-        return .{ .defaults = defaults, .views = views, .substs = substs, .collected = collected, .holders = holders };
+        const nested = try allocator.alloc(std.ArrayListUnmanaged(u32), default_count);
+        @memset(nested, .empty);
+        return .{ .defaults = defaults, .views = views, .substs = substs, .collected = collected, .holders = holders, .nested = nested };
     }
 
     fn deinit(self: *Omissions, allocator: Allocator) void {
@@ -24150,7 +24154,33 @@ const Omissions = struct {
         self.collected.deinit(allocator);
         for (self.holders) |*list| list.deinit(allocator);
         allocator.free(self.holders);
-        self.nested.deinit(allocator);
+        for (self.nested) |*list| list.deinit(allocator);
+        allocator.free(self.nested);
+    }
+
+    /// Give each default the holders of every default that materializes it:
+    /// evaluating a template that materializes the enclosing default
+    /// materializes the nested one too.
+    fn closeHolders(self: *Omissions, allocator: Allocator) Allocator.Error!void {
+        for (self.nested) |list| {
+            if (list.items.len != 0) break;
+        } else return;
+        const Holding = struct { default: u32, template: u32 };
+        var seen: std.AutoHashMapUnmanaged(Holding, void) = .empty;
+        defer seen.deinit(allocator);
+        var pending: std.ArrayListUnmanaged(Holding) = .empty;
+        defer pending.deinit(allocator);
+        for (self.holders, 0..) |holders, default| for (holders.items) |template| {
+            const holding: Holding = .{ .default = @intCast(default), .template = template };
+            try seen.put(allocator, holding, {});
+            try pending.append(allocator, holding);
+        };
+        while (pending.pop()) |holding| for (self.nested[holding.default].items) |default| {
+            const nested: Holding = .{ .default = default, .template = holding.template };
+            if ((try seen.getOrPut(allocator, nested)).found_existing) continue;
+            try self.holders[default].append(allocator, holding.template);
+            try pending.append(allocator, nested);
+        };
     }
 
     fn takeDefaults(self: *Omissions) []OmissionDefault {
@@ -24186,7 +24216,7 @@ const Omissions = struct {
                 if (holders.getLastOrNull() != template) try holders.append(allocator, template);
             }
             // A default materializing itself adds no holder.
-            if (scope.default) |enclosing| if (enclosing != ordinal) try self.nested.append(allocator, .{ .enclosing = enclosing, .default = ordinal });
+            if (scope.default) |enclosing| if (enclosing != ordinal) try self.nested[enclosing].append(allocator, ordinal);
         }
         const omitted = bodies.recordOmittedDefaults()[omission];
         if (vars.len != 0 and !self.collected.isSet(omission)) {
@@ -24772,11 +24802,9 @@ fn publishLiteralArgumentRoots(
         }
     }.get;
 
-    // Own sites: each open literal conversion plan is an literal requirement of the
-    // innermost scheme around it: a template's, or a defaulted-field
-    // expression's.
-    // Only an open literal conversion plan is an own site; the others need
-    // no scope key.
+    // Own sites: each open literal conversion plan is a literal requirement
+    // of the innermost scheme around it, a template's or a defaulted-field
+    // expression's. Any other plan is no own site and needs no scope key.
     const isOwnSite = struct {
         fn get(table: *const static_dispatch.StaticDispatchPlanTable, plan_id: static_dispatch.StaticDispatchPlanId) bool {
             const plan = table.plans.items()[@backingInt(plan_id)];
@@ -24813,32 +24841,30 @@ fn publishLiteralArgumentRoots(
             plan_start = root.plan_end;
         }
     }
-    {
-        for (own_sites.items) |own_site| {
-            const plan = plans.plans.items()[@backingInt(own_site.plan)];
-            const kind = literalKindOfPlan(plans, plan).?;
-            const key = SchemeKey.of(own_site.key);
-            const entry = try scope_states.getOrPut(allocator, key);
-            if (!entry.found_existing) entry.value_ptr.* = .{};
-            const site: LiteralSite = .{ .module = owner_artifact, .node = plan.node, .kind = kind };
-            // The literal requirement's type is the converted value's: the literal's
-            // own for a numeral or a quote, the assembler's for an
-            // interpolation.
-            const ty = switch (kind) {
-                .interpolation => blk: {
-                    const expr: CIR.Expr.Idx = @fromBackingInt(@intCast(plan.node));
-                    if (bodies.exprDataKind(expr) != .interpolation) checkedArtifactInvariant("a literal conversion plan's expression is not a literal", .{});
-                    break :blk bodies.interpolationAssemblerType(expr);
-                },
-                .numeral, .quote => bodies.literalConversion(plan.node).ty,
-                .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
-            };
-            const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
-            const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
-            if (slot.found_existing) continue;
-            slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
-            try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
-        }
+    for (own_sites.items) |own_site| {
+        const plan = plans.plans.items()[@backingInt(own_site.plan)];
+        const kind = literalKindOfPlan(plans, plan).?;
+        const key = SchemeKey.of(own_site.key);
+        const entry = try scope_states.getOrPut(allocator, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const site: LiteralSite = .{ .module = owner_artifact, .node = plan.node, .kind = kind };
+        // The literal requirement's type is the converted value's: the literal's
+        // own for a numeral or a quote, the assembler's for an
+        // interpolation.
+        const ty = switch (kind) {
+            .interpolation => blk: {
+                const expr: CIR.Expr.Idx = @fromBackingInt(@intCast(plan.node));
+                if (bodies.exprDataKind(expr) != .interpolation) checkedArtifactInvariant("a literal conversion plan's expression is not a literal", .{});
+                break :blk bodies.interpolationAssemblerType(expr);
+            },
+            .numeral, .quote => bodies.literalConversion(plan.node).ty,
+            .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
+        };
+        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
+        if (slot.found_existing) continue;
+        slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
+        try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
     }
     // Each polymorphic constant's own value is a literal requirement of its
     // entry wrapper's scheme (design.md "Polymorphic Constants"): every use
@@ -26036,19 +26062,7 @@ fn publishLiteralArgumentRoots(
         errdefer use_edges.deinit(allocator);
         var omission_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer omission_edges.deinit(allocator);
-        // A default another default of this module omits a field to is
-        // materialized by every template materializing the enclosing one.
-        var changed = omissions.nested.items.len != 0;
-        while (changed) {
-            changed = false;
-            for (omissions.nested.items) |nested| {
-                for (omissions.holders[nested.enclosing].items) |template_index| {
-                    if (sliceContains(u32, omissions.holders[nested.default].items, template_index)) continue;
-                    try omissions.holders[nested.default].append(allocator, template_index);
-                    changed = true;
-                }
-            }
-        }
+        try omissions.closeHolders(allocator);
         var pattern_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer pattern_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);

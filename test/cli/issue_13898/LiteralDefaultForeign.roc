@@ -9,8 +9,8 @@ import Sig
 closed : PropsDep({})
 closed = PropsDep.{}
 
-make : {} -> PropsDep(ctx)
-make = |_| PropsDep.{}
+make : () -> PropsDep(ctx)
+make = || PropsDep.{}
 
 expect Sig.text(closed.title) == "Save"
-expect Sig.text(make({}).title) == "Save"
+expect Sig.text(make().title) == "Save"
