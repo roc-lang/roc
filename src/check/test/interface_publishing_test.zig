@@ -113,3 +113,58 @@ test "a private edit leaves what importers depend on alone when a field has a de
     try testing.expect(!std.mem.eql(u8, original.module_env.contentIdentityHash().?, edited.module_env.contentIdentityHash().?));
     try testing.expectEqualSlices(u8, &original.module_env.checking_dependency.digest, &edited.module_env.checking_dependency.digest);
 }
+
+test "a private annotation that names a public type leaves what importers depend on alone" {
+    const source =
+        \\A := [A].{
+        \\    Config : { size : U64, name : Str, tags : List([Plain, Fancy(Str)]) }
+        \\
+        \\    build : Config, Str -> U64
+        \\    build = |config, _| config.size
+        \\
+        \\    grow : Config -> Config
+        \\    grow = |config| { ..config, size: config.size + 1 }
+        \\}
+    ;
+    const private =
+        \\size_of : A.Config, A.Config -> U64
+        \\size_of = |a, b| a.size + b.size
+        \\
+        \\
+    ;
+    var original = try TestEnv.init("A", source);
+    defer original.deinit();
+    var edited = try TestEnv.init("A", private ++ source);
+    defer edited.deinit();
+    try original.assertNoErrors();
+    try edited.assertNoErrors();
+    try testing.expect(original.published_early and edited.published_early);
+    try testing.expectEqualSlices(u8, &original.module_env.checking_dependency.digest, &edited.module_env.checking_dependency.digest);
+}
+
+test "a rejected use of a type two published definitions share leaves the other's uses alone" {
+    var imported = try TestEnv.init("A",
+        \\A := [A].{
+        \\    Config : { size : U64, name : Str }
+        \\
+        \\    build : Config -> U64
+        \\    build = |config| config.size
+        \\
+        \\    label : Config -> Str
+        \\    label = |config| config.name
+        \\}
+    );
+    defer imported.deinit();
+    try imported.assertNoErrors();
+    try testing.expect(imported.published_early);
+
+    var importer = try TestEnv.initWithImport("B",
+        \\import A
+        \\
+        \\bad = A.build({ size: "big", name: "a" })
+        \\good = A.label({ size: 1, name: "a" })
+        \\also_good = A.build({ size: 1, name: "a" })
+    , "A", &imported);
+    defer importer.deinit();
+    try importer.assertOneTypeError("Type Mismatch");
+}

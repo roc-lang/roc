@@ -231,9 +231,9 @@ const Fill = struct {
 /// A finished type reaches no variable, no error, no undecided effect and no
 /// row a use can still decide, so nothing can change it and equal ones are
 /// interchangeable. Only a type with parts is shared. A row's end, a function
-/// and a type that is just a name each stay the class of their one position:
-/// a relation can mark or reject such a class, which says something about that
-/// position only.
+/// and a type that is just a name each stay the class they are in the source:
+/// a relation can mark or reject such a class, which says something about the
+/// positions that share it only.
 pub const FinishedTypes = struct {
     /// The shape number of each finished variable: equal exactly when their
     /// types are.

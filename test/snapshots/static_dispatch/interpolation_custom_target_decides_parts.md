@@ -167,7 +167,19 @@ NO CHANGE
 				(ty-record))))
 	(d-let
 		(p-assign (ident "interpolation_custom_target_decides_parts.Html.from_interpolation"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-lambda
+			(args
+				(p-assign (ident "_segments")))
+			(e-tag (name "Ok")
+				(args
+					(e-lambda
+						(args
+							(p-assign (ident "_items")))
+						(e-nominal (nominal "Html")
+							(e-tag (name "Text")
+								(args
+									(e-string
+										(e-literal (string ""))))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "List") (builtin)
@@ -229,13 +241,13 @@ NO CHANGE
 (inferred-types
 	(defs
 		(patt (type "Str => {}"))
-		(patt (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(patt (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(patt (type "_arg -> [Ok({})]")))
 	(type_decls
 		(nominal (type "Html")
 			(ty-header (name "Html"))))
 	(expressions
 		(expr (type "Str => {}"))
-		(expr (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(expr (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(expr (type "_arg -> [Ok({})]"))))
 ~~~
