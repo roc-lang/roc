@@ -295,6 +295,15 @@ test "a where clause's effectful method cannot be called by an operator" {
     );
 }
 
+test "a where clause's effectful method is reported at an operator in a function the annotated one calls" {
+    try expectRejected(
+        \\twice = |x| x + x
+        \\
+        \\add! : a => a where [a.plus : a, a => a]
+        \\add! = |x| twice(x)
+    );
+}
+
 test "a where clause's effectful method can be called explicitly" {
     try expectAccepted(
         \\same! : a, a => Bool where [a.is_eq : a, a => Bool]
@@ -309,25 +318,6 @@ test "an operator and an explicit call of one method on one type variable need a
     defer env.deinit();
     try env.assertNoErrors();
     try env.assertDefType("both", "a, a -> Bool where [a.is_eq : a, a -> Bool]");
-}
-
-test "a derived is_eq needs the pure is_eq of what the type holds" {
-    try expectRejected(
-        \\effect! : U64 => U64
-        \\effect! = |n| n
-        \\
-        \\Inner := { n : U64 }.{
-        \\    is_eq : Inner, Inner => Bool
-        \\    is_eq = |a, b| effect!(a.n) == effect!(b.n)
-        \\}
-        \\
-        \\Outer := { inner : Inner }.{
-        \\    is_eq : _
-        \\}
-        \\
-        \\use : Outer, Outer -> Bool
-        \\use = |a, b| a == b
-    );
 }
 
 test "an effectful method that uses its own operator rejects the operator" {

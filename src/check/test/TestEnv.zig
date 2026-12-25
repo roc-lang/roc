@@ -1276,6 +1276,7 @@ pub fn assertFirstTypeError(self: *TestEnv, expected: []const u8) TestEnvError!v
     try testing.expectEqualStrings(expected, report.title);
 }
 
+/// Render `report` as Markdown into `buf`, replacing its contents.
 pub fn renderReportToMarkdownBuffer(buf: *std.array_list.Managed(u8), report: anytype) (Allocator.Error || error{WriteFailed})!void {
     buf.clearRetainingCapacity();
     var unmanaged = buf.moveToUnmanaged();
@@ -1290,6 +1291,7 @@ pub fn renderReportToMarkdownBuffer(buf: *std.array_list.Managed(u8), report: an
     };
 }
 
+/// Assert that there were no parse problems.
 pub fn assertNoParseProblems(self: *TestEnv) TestEnvError!void {
     if (self.parse_ast.hasErrors()) {
         var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);

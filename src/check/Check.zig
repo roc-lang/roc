@@ -62063,7 +62063,20 @@ inline fn processDeferredDispatchEntryRelations(
                 else
                     self.ident_to_var_map.get(constraint.fn_name);
                 if (matched_rigid_var) |rigid_var| {
-                    const result = try self.unify(try self.whereMethodUseCallable(rigid_var, constraint, env), constraint.fn_var, env);
+                    // Syntax needs a pure method, so a declared effectful one is
+                    // reported as the method's incompatible type, as a type's
+                    // own effectful method is.
+                    const declared = self.types.resolveThroughAliases(rigid_var).desc.content;
+                    const effect_rejected = declared == .structure and declared.structure == .fn_effectful and
+                        try self.functionEffectState(constraint.fn_var) == .pure;
+                    const context: problem.Context = if (effect_rejected) .{ .method_type = .{
+                        .constraint_region = self.deferredEntryRegion(deferred_constraint),
+                        .dispatcher_name = rigid.name,
+                        .method_name = constraint.fn_name,
+                        .requirement_fn_var = constraint.fn_var,
+                        .owner_expr = failure_expr,
+                    } } else .none;
+                    const result = try self.unifyInContext(try self.whereMethodUseCallable(rigid_var, constraint, env), constraint.fn_var, env, context);
                     if (result.isEstablished()) {
                         // The where-clause signature has decided the item
                         // type, so each part is now checked against it.
