@@ -5935,6 +5935,14 @@ const Inserter = struct {
             } else if (stmt == .assign_low_level) {
                 if (self.spanContainsAlias(stmt.assign_low_level.args, &aliases)) return null;
                 cursor = stmt.assign_low_level.next;
+            } else if (stmt == .dyn) {
+                // A dynamic operation that names no alias of the root, such
+                // as an erased call that computes another argument, does not
+                // mention the container.
+                for (try self.dynOperands(self.store.stmtRow(stmt.dyn.data))) |operand| {
+                    if (aliases.contains(operand)) return null;
+                }
+                cursor = stmt.dyn.next;
             } else if (stmt == .assign_call) {
                 const args = self.store.getLocalSpan(stmt.assign_call.args);
                 var carrier_position: ?usize = null;
@@ -8762,10 +8770,9 @@ const Inserter = struct {
 
     fn fieldRestitutionForEmission(self: *const Inserter, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.FieldRestitutionArg {
         const receipt = self.dismantles.fieldRestitutionArg(stmt, position) orelse return null;
-        // An ownership-complete projection transfers the root unit. Treating
-        // that same read as a partial field take would publish two receipts
-        // for one call position and restore the same committed place twice.
-        if (self.dismantles.completeTakeRoot(receipt.projection) != null) return null;
+        // An ownership-complete projection transfers the root unit, so
+        // dismantle analysis records no partial-field receipt for its read.
+        std.debug.assert(self.dismantles.completeTakeRoot(receipt.projection) == null);
         if (self.dismantles.ownedOnlyContainerOf(receipt.place.root) != null and
             !self.ownership.overridesOwned(receipt.place.root)) return null;
         // A tag-union container's fields are numbered in its payload view,
