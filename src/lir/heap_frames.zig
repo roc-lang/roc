@@ -575,11 +575,9 @@ const Cycle = struct {
             var sharing: Sharing = .{ .mentions = &mentions, .shared = &shared_set, .aliases = &aliases, .arena = arena, .segment = body.segment_of[index] };
             try self.forEachUse(body, @intCast(index), args, &sharing);
             if (index == 0) continue;
-            switch (self.store.getCFStmt(body.nodes[index].stmt)) {
-                .switch_initialized_payload => |s| try shared_set.put(s.payload, {}),
-                .decref_if_initialized => |s| try shared_set.put(s.value, {}),
-                else => {},
-            }
+            const stmt = self.store.getCFStmtImmediate(body.nodes[index].stmt);
+            if (stmt.* == .switch_initialized_payload) try shared_set.put(stmt.switch_initialized_payload.payload, {});
+            if (stmt.* == .decref_if_initialized) try shared_set.put(stmt.decref_if_initialized.value, {});
         }
         // The names one statement gives another local, whose every use reads a
         // field in the same segment: such a read is of the other local. The
