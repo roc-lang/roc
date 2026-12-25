@@ -9464,16 +9464,6 @@ fn customIssue14415SignalEndsChild(
             return customInfraFailure(allocator, timer, "failed to create stderr file: {}", .{err});
         defer stderr_file.close(io);
 
-        // Every process that `roc` starts inherits this pipe's read end, so it
-        // has no reader left exactly when `roc` and all of them have ended.
-        var pipe_fds: [2]std.c.fd_t = undefined;
-        if (std.c.pipe(&pipe_fds) != 0)
-            return customInfraFailure(allocator, timer, "failed to create stdin pipe", .{});
-        const stdin_reader: std.Io.File = .{ .handle = pipe_fds[0], .flags = .{ .nonblocking = false } };
-        const stdin_pipe: std.Io.File = .{ .handle = pipe_fds[1], .flags = .{ .nonblocking = false } };
-        defer stdin_pipe.close(io);
-        for (pipe_fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-
         // An ignored signal stays ignored across exec, so `roc` must start
         // with the default action even when this runner ignores the signal.
         var inherited_action: posix.Sigaction = undefined;
@@ -9486,13 +9476,12 @@ fn customIssue14415SignalEndsChild(
             .argv = argv,
             .cwd = .{ .path = work_dir },
             .environ_map = &case_env_map,
-            .stdin = .{ .file = stdin_reader },
+            .stdin = .ignore,
             .stdout = if (command == .run) .{ .file = started_file } else .ignore,
             .stderr = .{ .file = stderr_file },
             .pgid = 0,
         });
         posix.sigaction(signal, &inherited_action, null);
-        stdin_reader.close(io);
         const child = spawned catch |err|
             return customInfraFailure(allocator, timer, "roc spawn error: {}", .{err});
 
@@ -9531,14 +9520,12 @@ fn customIssue14415SignalEndsChild(
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
         }
 
-        // Polling a pipe for writing also reports that it has no reader left.
-        // Darwin reports that only when some event is requested.
+        // Every process that `roc` starts belongs to its process group, so the
+        // group is gone exactly when `roc` and all of them have ended. SIGCONT
+        // does nothing to a process that is running already.
         waited_ms = 0;
         while (true) : (waited_ms += 20) {
-            var poll_fds = [_]posix.pollfd{.{ .fd = stdin_pipe.handle, .events = posix.POLL.OUT, .revents = 0 }};
-            _ = posix.poll(&poll_fds, 0) catch |err|
-                return customInfraFailure(allocator, timer, "failed to poll stdin pipe: {}", .{err});
-            if (poll_fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) break;
+            posix.kill(-roc_pid, .CONT) catch |err| if (err == error.ProcessNotFound) break;
             if (waited_ms >= grace_ms) {
                 child_survived.* = true;
                 break;
