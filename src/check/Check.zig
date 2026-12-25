@@ -38478,6 +38478,10 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
                 };
                 try self.registerPredeclaredSlots(decl_stmt.anno.?, scheme);
                 try self.predeclared_local_annotations.put(self.gpa, decl_stmt.pattern, decl_stmt.anno.?);
+                // An erroneous annotation declares no type, so a use of the name
+                // in the function's own body is erroneous too (design.md "Every
+                // Rejection Is Explicit Recovery").
+                if (self.cir.store.getAnnotation(decl_stmt.anno.?).erroneous) try self.markErroneousValuePattern(decl_stmt.pattern);
             }
 
             const decl_pattern_var: Var = ModuleEnv.varFrom(decl_stmt.pattern);
@@ -38748,11 +38752,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
             const destructured_alias = self.isBindingSchemeVar(decl_expr_var) and
                 body_analyses.destructuresLookup(self.cir, decl_stmt.pattern, decl_stmt.expr);
             if (!destructured_alias) try self.recordHoistBindingCandidate(decl_stmt.pattern, decl_stmt.expr, decl.expectation.hoist_position);
-            // An erroneous annotation declares no type, so every use of the
-            // name is erroneous at the use (design.md "Every Rejection Is
-            // Explicit Recovery").
-            const declares_type = if (applied_annotation) |annotation_idx| !self.cir.store.getAnnotation(annotation_idx).erroneous else false;
             if (self.erroneous_value_exprs.contains(decl_stmt.expr)) {
+                // An erroneous annotation declares no type, so every use of
+                // the name is erroneous at the use (design.md "Every Rejection
+                // Is Explicit Recovery").
+                const declares_type = if (applied_annotation) |annotation_idx| !self.cir.store.getAnnotation(annotation_idx).erroneous else false;
                 if (!declares_type) try self.markErroneousValuePattern(decl_stmt.pattern);
                 // Destructuring an erroneous value binds nothing, so every
                 // name the pattern introduces is erroneous, annotated or not.
