@@ -2511,7 +2511,7 @@ const EqualityOracle = struct {
                 const backward = try self.backward.getOrPut(right.var_);
                 if (forward.found_existing or backward.found_existing) {
                     return forward.found_existing and backward.found_existing and
-                        forward.value_ptr.* == right.var_ and backward.value_ptr.* == left.var_;
+                        right.isRootedAt(forward.value_ptr.*) and left.isRootedAt(backward.value_ptr.*);
                 }
                 forward.value_ptr.* = right.var_;
                 backward.value_ptr.* = left.var_;
