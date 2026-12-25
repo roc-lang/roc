@@ -487,7 +487,7 @@ pub const RowKindRefusal = struct {
 pub fn snapshotRowKindRefusal(env: *const Env) std.mem.Allocator.Error!?problem_mod.RowKindRefusal {
     const refusal = env.unify_scratch.row_kind_refusal orelse return null;
     return .{
-        .variable = try env.snapshots.snapshotVarForError(env.types, env.type_writer, refusal.variable),
+        .variable = try env.snapshotForError(refusal.variable),
         .kind = refusal.kind,
     };
 }

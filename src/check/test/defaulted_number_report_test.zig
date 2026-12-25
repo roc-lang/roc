@@ -119,6 +119,19 @@ test "a type mismatch does not name the default type of a number inside a record
     , "Type Mismatch", "{ z: Dec }");
 }
 
+test "a row variable's note does not name the default type of a number its requirements mention" {
+    // `l` is defaulted before `plus` is related to `r`, which `plus` refuses
+    // because `r` is a record's remaining fields.
+    const source =
+        \\l = 2
+        \\
+        \\f = |{ a, ..r }| (a, r.foo(l), l.abs().plus(r))
+    ;
+    try expectReportShows(source, "Type Mismatch", "stands for the rest of a record's fields");
+    try expectReportShows(source, "Type Mismatch", "b.foo : b, c -> _ret");
+    try expectReportOmits(source, "Type Mismatch", "b.foo : b, Dec -> _ret");
+}
+
 test "a loop pattern report does not name the default type of the list's items" {
     try expectReportShows(
         \\x = {
