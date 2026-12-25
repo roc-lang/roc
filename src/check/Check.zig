@@ -3089,6 +3089,24 @@ const DerivationTargetEdge = struct {
     scheme_use: u32,
     /// The entry listed before this one under the same `DerivationTarget`.
     previous: collections.OptionalU32,
+    /// The edge's state as of the last search that reached it.
+    outline: DispatchStateOutline,
+};
+
+/// The start of a dispatch state, enough to tell most states apart without
+/// comparing them: a breadth-first walk of the receiver and callable, up to
+/// the first variable whose content can still change or
+/// `max_nodes` types. It is a function of what `matchDispatchStates` requires
+/// two equal states to share, so equal states have equal outlines.
+const DispatchStateOutline = struct {
+    /// Everything the walk passed.
+    hash: u64,
+    /// How many types that was.
+    nodes: u32,
+    /// The variable the walk stopped at, or none if it met no such variable.
+    open_at: collections.OptionalId(Var),
+
+    const max_nodes = 32;
 };
 
 /// An edge that closed on another edge of its derivation, one that is not its
@@ -61044,10 +61062,20 @@ fn closeOnDischargedObligation(
     }));
     if (next_entry == .none) return .unlisted;
     const scheme_root = try self.selectedMethodScheme(method_lookup, predeclared_scheme_for_method);
+    const outline = self.outlineDispatchState(dispatcher_var, constraint.fn_var);
     var found: DischargedObligation = .different;
     const entry = while (next_entry.get()) |entry_idx| {
         const entry = self.derivation_target_edges.items[entry_idx];
         next_entry = entry.previous;
+        const entry_outline = self.currentEdgeOutline(entry_idx);
+        switch (self.compareDispatchOutlines(entry_outline, outline)) {
+            .may_be_same => {},
+            .may_become_same => if (found == .unsolved) continue,
+            .different => {
+                if (std.debug.runtime_safety) std.debug.assert(try self.matchDispatchStates(self.dispatch_target_instantiations.items[entry.edge], dispatcher_var, constraint.fn_var) == .different); // TEMPORARY
+                continue;
+            },
+        }
         const edge = self.dispatch_target_instantiations.items[entry.edge];
         // An edge selected while the binding was still being checked can hold
         // an instance of its predeclared scheme.
@@ -61157,6 +61185,7 @@ fn listDerivationTargetEdge(self: *Self, raw_index: u32, records_before: usize) 
         .edge = raw_index,
         .scheme_use = scheme_use,
         .previous = if (head.found_existing) .some(head.value_ptr.*) else .none,
+        .outline = self.outlineDispatchState(edge.receiver_var, edge.constraint_fn_var),
     });
     head.value_ptr.* = entry_idx;
 }
@@ -61188,6 +61217,126 @@ fn edgeDerivationTarget(self: *const Self, edge: DispatchTargetInstantiation) ?D
         },
         .method_name = edge.method_name,
     };
+}
+
+/// The outline of the state `receiver_var` and `constraint_fn_var` are in.
+fn outlineDispatchState(self: *const Self, receiver_var: Var, constraint_fn_var: Var) DispatchStateOutline {
+    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse
+        return .{ .hash = 0, .nodes = 0, .open_at = .of(constraint_fn_var) };
+    const Queue = struct {
+        vars: [DispatchStateOutline.max_nodes]Var = undefined,
+        len: u32 = 0,
+
+        fn push(queue: *@This(), vars: []const Var) void {
+            const count = @min(vars.len, queue.vars.len - queue.len);
+            @memcpy(queue.vars[queue.len..][0..count], vars[0..count]);
+            queue.len += @intCast(count);
+        }
+    };
+    var hasher = std.hash.Wyhash.init(0);
+    var queue: Queue = .{};
+    const args = self.types.sliceVars(callable.args);
+    std.hash.autoHash(&hasher, args.len);
+    queue.push(&.{ receiver_var, callable.ret });
+    queue.push(args);
+    var index: u32 = 0;
+    while (index < queue.len) : (index += 1) {
+        const resolved = self.types.resolveVar(queue.vars[index]);
+        if (dispatchOutlineStopsAt(resolved.desc.content)) {
+            return .{ .hash = hasher.final(), .nodes = index, .open_at = .of(resolved.var_) };
+        }
+        std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
+        switch (resolved.desc.content) {
+            .flex, .rigid, .err => unreachable, // the walk stops at these above
+            .field_presence => {},
+            .alias => |alias| {
+                std.hash.autoHash(&hasher, alias.origin_module);
+                queue.push(self.types.sliceAliasArgs(alias));
+            },
+            .structure => |flat| {
+                std.hash.autoHash(&hasher, std.meta.activeTag(flat));
+                switch (flat) {
+                    .fn_unbound => unreachable, // the walk stops at these above
+                    .empty_record, .empty_tag_union => {},
+                    .fn_pure, .fn_effectful => |func| {
+                        const func_args = self.types.sliceVars(func.args);
+                        std.hash.autoHash(&hasher, func_args.len);
+                        queue.push(&.{func.ret});
+                        queue.push(func_args);
+                    },
+                    .tuple => |tuple| {
+                        const elems = self.types.sliceVars(tuple.elems);
+                        std.hash.autoHash(&hasher, elems.len);
+                        queue.push(elems);
+                    },
+                    .nominal_type => |nominal| {
+                        std.hash.autoHash(&hasher, nominal.origin_module);
+                        std.hash.autoHash(&hasher, nominal.ident.ident_idx);
+                        queue.push(self.types.sliceNominalArgs(nominal));
+                    },
+                    .record => |record| {
+                        const fields = self.types.getRecordFieldsSlice(record.fields);
+                        std.hash.autoHash(&hasher, fields.len);
+                        for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                            std.hash.autoHash(&hasher, name);
+                            queue.push(&.{presence.var_});
+                        }
+                        queue.push(&.{record.ext});
+                    },
+                    .tag_union => |tag_union| {
+                        const tags = self.types.getTagsSlice(tag_union.tags);
+                        std.hash.autoHash(&hasher, tags.len);
+                        for (tags.items(.name), tags.items(.args)) |name, tag_args| {
+                            std.hash.autoHash(&hasher, name);
+                            const payload = self.types.sliceVars(tag_args);
+                            std.hash.autoHash(&hasher, payload.len);
+                            queue.push(payload);
+                        }
+                        queue.push(&.{tag_union.ext});
+                    },
+                }
+            },
+        }
+    }
+    return .{ .hash = hasher.final(), .nodes = index, .open_at = .none };
+}
+
+/// Whether a type's content can still change, or is equal only to itself.
+fn dispatchOutlineStopsAt(content: types_mod.Content) bool {
+    return switch (content) {
+        .flex, .rigid, .err => true,
+        .alias, .field_presence => false,
+        .structure => |flat| flat == .fn_unbound,
+    };
+}
+
+/// The outline of a listed edge's state as it stands, walked again only when
+/// the variable it stopped at has since been solved.
+fn currentEdgeOutline(self: *Self, entry_idx: u32) DispatchStateOutline {
+    const entry = &self.derivation_target_edges.items[entry_idx];
+    const open_at = entry.outline.open_at.get() orelse return entry.outline;
+    if (dispatchOutlineStopsAt(self.types.resolveVar(open_at).desc.content)) return entry.outline;
+    const edge = self.dispatch_target_instantiations.items[entry.edge];
+    const outline = self.outlineDispatchState(edge.receiver_var, edge.constraint_fn_var);
+    // A probe may discard what it solved.
+    if (self.probe_depth == 0 and !self.commit_probe_active) entry.outline = outline;
+    return outline;
+}
+
+/// What two outlines say `matchDispatchStates` can answer for their states.
+fn compareDispatchOutlines(
+    self: *const Self,
+    a: DispatchStateOutline,
+    b: DispatchStateOutline,
+) enum { may_be_same, may_become_same, different } {
+    // Two walks of one length passed the same positions, and so did two that
+    // met no variable, unless they already parted before the shorter's end.
+    const comparable = a.nodes == b.nodes or (a.open_at == .none and b.open_at == .none);
+    if (!comparable) return .may_become_same;
+    if (a.nodes != b.nodes or a.hash != b.hash) return .different;
+    const a_open = a.open_at.get() orelse return if (b.open_at == .none) .may_be_same else .may_become_same;
+    const b_open = b.open_at.get() orelse return .may_become_same;
+    return if (self.types.resolveVar(a_open).var_ == self.types.resolveVar(b_open).var_) .may_be_same else .may_become_same;
 }
 
 /// How an obligation relates to the one `edge` discharges. They are the same
