@@ -6696,9 +6696,15 @@ Checking a module has three parts, run in this order for every module:
 
 An interface is published early only when it is settled: no problem has been
 reported, every published variable is quantified by a scheme, no published type
-is erroneous, and no published scheme has a relation still recorded only in the
-checker. Otherwise the module publishes in its third part and its importers wait
-for it to complete. Which one happens is a function of the module's own source
+is erroneous, no published scheme has a relation still recorded only in the
+checker, and the end of checking would leave every published type as it is
+(`Check.publishedTypesAreFinal`). The end of checking rejects a type that
+contains itself, and normalizes or rejects a row that repeats a label or holds
+what a row of its kind cannot, so an interface with one of those is not settled.
+An importer can therefore rely on every type it reads being finite: it freezes
+their ground parts (Shared Ground Types), and no ground part has a cycle.
+Otherwise the module publishes in its third part and its importers wait for it to
+complete. Which one happens is a function of the module's own source
 and its imports' interfaces, never of scheduling. An app or platform root never
 publishes early, because no module checked at the same time imports it.
 

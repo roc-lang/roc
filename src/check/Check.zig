@@ -10665,6 +10665,130 @@ test "a replay shape records every flag relating can observe and no defaulting d
     try std.testing.expect(std.mem.order(u8, written_shape, backing_shape) != .eq);
 }
 
+/// What the parts of one settled row, from its head to its end, say about it.
+const SettledRow = struct {
+    kind: enum { tags, fields },
+    /// The part whose content is no part of a row of this kind.
+    invalid_at: ?Var = null,
+    /// The type variable the row ends at.
+    open_tail: ?Var = null,
+    /// Whether two parts hold the same label.
+    repeats: bool = false,
+};
+
+/// Reads settled rows, reusing its sets from one row to the next.
+const SettledRowScanner = struct {
+    seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty,
+    seen_parts: collections.DenseMapUnmanaged(Var, void) = .empty,
+
+    fn deinit(scanner: *SettledRowScanner, gpa: Allocator) void {
+        scanner.seen_names.deinit(gpa);
+        scanner.seen_parts.deinit(gpa);
+    }
+
+    fn scan(scanner: *SettledRowScanner, checker: *const Self, row_root: Var) Allocator.Error!SettledRow {
+        const gpa = checker.gpa;
+        scanner.seen_names.clearRetainingCapacity();
+        scanner.seen_parts.clearRetainingCapacity();
+        var row: SettledRow = .{ .kind = switch (checker.types.resolveVar(row_root).desc.content.structure) {
+            .record => .fields,
+            .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => .tags,
+        } };
+        var current = row_root;
+        while (true) {
+            const resolved = checker.types.resolveVar(current);
+            if ((try scanner.seen_parts.getOrPut(gpa, resolved.var_)).found_existing) return row;
+
+            switch (resolved.desc.content) {
+                .alias => |alias| current = checker.types.getAliasBackingVar(alias),
+                .structure => |flat_type| switch (row.kind) {
+                    .tags => switch (flat_type) {
+                        .tag_union => |tag_union| {
+                            for (checker.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
+                                if ((try scanner.seen_names.getOrPut(gpa, name)).found_existing) row.repeats = true;
+                            }
+                            current = tag_union.ext;
+                        },
+                        .empty_tag_union => return row,
+                        .record,
+                        .tuple,
+                        .nominal_type,
+                        .fn_pure,
+                        .fn_effectful,
+                        .fn_unbound,
+                        .empty_record,
+                        => {
+                            row.invalid_at = resolved.var_;
+                            return row;
+                        },
+                    },
+                    .fields => switch (flat_type) {
+                        .record => |record| {
+                            for (checker.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
+                                if ((try scanner.seen_names.getOrPut(gpa, name)).found_existing) row.repeats = true;
+                            }
+                            current = record.ext;
+                        },
+                        .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return row,
+                    },
+                },
+                .flex, .rigid => {
+                    row.open_tail = resolved.var_;
+                    return row;
+                },
+                .err => return row,
+                .field_presence => {
+                    row.invalid_at = resolved.var_;
+                    return row;
+                },
+            }
+        }
+    }
+};
+
+/// Whether the end of the module's checking leaves each of `published` as it
+/// is, so an interface may publish them before that. The end of checking
+/// rejects a type that contains itself (`rejectSettledInfiniteTypes`) and
+/// normalizes or rejects a row that repeats a label, holds what is no part of
+/// it, or shares its tail with a row of the other kind, whether the type
+/// writes the row or opening a nominal application builds it
+/// (`validateSettledValueRows`). Those are the only rewrites it makes to a
+/// type without an unquantified variable. An application whose arguments could
+/// build such a row is one of them here without opening it, because opening
+/// one mints types.
+fn publishedTypesAreFinal(context: *anyopaque, published: []const Var) Allocator.Error!bool {
+    const self: *Self = @ptrCast(@alignCast(context));
+    var walk = try SettledWalk.init(self.gpa, self.types);
+    defer walk.deinit(self.gpa);
+    var row_roots: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer row_roots.deinit(self.gpa);
+    for (published) |var_| try self.walkSettledRoot(var_, &walk, &row_roots);
+    if (walk.cycles.items.len != 0) return false;
+
+    var scanner: SettledRowScanner = .{};
+    defer scanner.deinit(self.gpa);
+    // The kind of the rows that end at each type variable.
+    var tail_kinds: collections.DenseMapUnmanaged(Var, @FieldType(SettledRow, "kind")) = .empty;
+    defer tail_kinds.deinit(self.gpa);
+    var rows = row_roots.keyIterator();
+    while (rows.next()) |row_root| {
+        const row = try scanner.scan(self, row_root.*);
+        if (row.invalid_at != null or row.repeats) return false;
+        const tail = row.open_tail orelse continue;
+        const known = try tail_kinds.getOrPut(self.gpa, tail);
+        if (!known.found_existing) known.value_ptr.* = row.kind;
+        if (known.value_ptr.* != row.kind) return false;
+    }
+
+    var extended_labels: ExtendedLabels = .{};
+    defer extended_labels.deinit(self.gpa);
+    for (walk.nominal_applications.items) |reached| {
+        const nominal = self.types.resolveVar(reached.application).desc.content.structure.nominal_type;
+        if (try self.openingCanBuildInvalidRow(nominal, &extended_labels)) return false;
+    }
+    return true;
+}
+
 /// Validate every tag and record row reachable from a checked value after
 /// inference has settled. Source annotations are validated when they are
 /// materialized, but instantiating an inferred open row can repeat a label
@@ -10742,10 +10866,8 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
         }
     }.lessThan);
 
-    var seen_names: std.AutoHashMapUnmanaged(Ident.Idx, void) = .empty;
-    defer seen_names.deinit(self.gpa);
-    var seen_parts: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer seen_parts.deinit(self.gpa);
+    var scanner: SettledRowScanner = .{};
+    defer scanner.deinit(self.gpa);
     var invalid_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer invalid_rows.deinit(self.gpa);
     var repeating_rows: std.ArrayListUnmanaged(Var) = .empty;
@@ -10768,89 +10890,29 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     defer mixed_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
-        seen_names.clearRetainingCapacity();
-        seen_parts.clearRetainingCapacity();
-        const row_kind: enum { tags, fields } = switch (self.types.resolveVar(row_root).desc.content.structure) {
-            .record => .fields,
-            .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => .tags,
-        };
-        var current = row_root;
-        var invalid_at: ?Var = null;
-        var open_tail: ?Var = null;
-        var repeats = false;
-
-        while (true) {
-            const resolved = self.types.resolveVar(current);
-            if (seen_parts.contains(resolved.var_)) break;
-            try seen_parts.put(self.gpa, resolved.var_, {});
-
-            switch (resolved.desc.content) {
-                .alias => |alias| current = self.types.getAliasBackingVar(alias),
-                .structure => |flat_type| switch (row_kind) {
-                    .tags => switch (flat_type) {
-                        .tag_union => |tag_union| {
-                            for (self.types.getTagsSlice(tag_union.tags).items(.name)) |name| {
-                                if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
-                            }
-                            current = tag_union.ext;
-                        },
-                        .empty_tag_union => break,
-                        .record,
-                        .tuple,
-                        .nominal_type,
-                        .fn_pure,
-                        .fn_effectful,
-                        .fn_unbound,
-                        .empty_record,
-                        => {
-                            invalid_at = resolved.var_;
-                            break;
-                        },
-                    },
-                    .fields => switch (flat_type) {
-                        .record => |record| {
-                            for (self.types.getRecordFieldsSlice(record.fields).items(.name)) |name| {
-                                if ((try seen_names.getOrPut(self.gpa, name)).found_existing) repeats = true;
-                            }
-                            current = record.ext;
-                        },
-                        .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => break,
-                    },
-                },
-                .flex, .rigid => {
-                    open_tail = resolved.var_;
-                    break;
-                },
-                .err => break,
-                .field_presence => {
-                    invalid_at = resolved.var_;
-                    break;
-                },
-            }
-        }
-
-        if (open_tail) |tail| {
-            std.debug.assert(invalid_at == null);
-            switch (row_kind) {
+        const row = try scanner.scan(self, row_root);
+        if (row.open_tail) |tail| {
+            std.debug.assert(row.invalid_at == null);
+            switch (row.kind) {
                 .fields => {
                     const entry = try record_row_tails.getOrPut(self.gpa, tail);
                     if (!entry.found_existing) entry.value_ptr.* = row_root;
                 },
                 .tags => {
-                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = repeats });
+                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = row.repeats });
                     continue;
                 },
             }
         }
 
-        if (invalid_at) |bad_var| {
+        if (row.invalid_at) |bad_var| {
             const problem_idx = try self.reportInvalidRow(.tag_union, bad_var, env, self.getRegionAt(row_root), .none);
             // The row head introduces the content that conflicts with its
             // extension. Keep the offending suffix snapshot, but blame that head.
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = row_root;
             self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(row_root);
             try invalid_rows.append(self.gpa, row_root);
-        } else if (repeats) {
+        } else if (row.repeats) {
             try repeating_rows.append(self.gpa, row_root);
         }
     }
@@ -10994,17 +11056,8 @@ fn validateSettledNominalBackings(
                 },
                 .alias, .flex, .rigid, .field_presence, .err => continue,
             };
-            // Only an argument the opening can put at the end of a row with
-            // a label of its own, or that is no row of the kind that row
-            // extends, can make the opened rows invalid.
             const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-            const extension = try self.nominalBackingExtension(decl_idx, &extended_labels);
-            if (!extension.tag_rows and !extension.record_rows) continue;
-            const labels = extended_labels.slice(extension);
-            const args_can_conflict = for (self.types.sliceNominalArgs(nominal)) |arg| {
-                if (!self.argumentExtendsCleanly(arg, extension, labels)) break true;
-            } else false;
-            if (!args_can_conflict) continue;
+            if (!try self.openingCanBuildInvalidRow(nominal, &extended_labels)) continue;
 
             key.clearRetainingCapacity();
             try key.appendSlice(self.gpa, std.mem.asBytes(&@as(u32, @backingInt(decl_idx))));
@@ -11157,6 +11210,21 @@ fn validateSettledNominalBackings(
 fn identIn(labels: []const Ident.Idx, name: Ident.Idx) bool {
     for (labels) |label| {
         if (label == name) return true;
+    }
+    return false;
+}
+
+/// Whether opening the backing of `nominal` could build a row that is invalid
+/// or repeats a label. Only an argument the opening can put at the end of a
+/// row with a label of its own, or that is no row of the kind that row
+/// extends, can do that.
+fn openingCanBuildInvalidRow(self: *Self, nominal: types_mod.NominalType, extended_labels: *ExtendedLabels) Allocator.Error!bool {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return false;
+    const extension = try self.nominalBackingExtension(decl_idx, extended_labels);
+    if (!extension.tag_rows and !extension.record_rows) return false;
+    const labels = extended_labels.slice(extension);
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        if (!self.argumentExtendsCleanly(arg, extension, labels)) return true;
     }
     return false;
 }
@@ -18133,6 +18201,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
             .isBindingScheme = settledIsBindingScheme,
             .positions = interfacePositions,
             .isSettled = interfaceNodeIsSettled,
+            .typesAreFinal = publishedTypesAreFinal,
         }, .given)).?;
     } else self.debugAssertEarlyInterfaceComplete();
     try checking_interface.complete(self.cir, &file.scope, &file.published.?);
@@ -18186,6 +18255,7 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
         .isBindingScheme = declaredIsBindingScheme,
         .positions = interfacePositions,
         .isSettled = interfaceNodeIsSettled,
+        .typesAreFinal = publishedTypesAreFinal,
     }, .required);
     return file.published != null;
 }
@@ -55984,7 +56054,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             // exception: it never widens, so it is equated with the result
             // and a wider result is a mismatch (design.md "Row Joins").
             const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
-                self.types.resolveVar(gathered.tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_;
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
             if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));

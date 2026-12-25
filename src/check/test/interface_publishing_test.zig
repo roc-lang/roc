@@ -64,6 +64,80 @@ test "a rejected body the interface needs is published when checking ends" {
     );
 }
 
+test "a definition whose inferred type contains itself is published when checking ends" {
+    // Checking the definition's body reports nothing: its type is rejected
+    // once every body is checked.
+    for ([_][]const u8{
+        "pair = |n| (n + 1.U64, pair(n))",
+        "record = |n| { n: n + 1.U64, rest: [record(n)] }",
+        "returns_itself = |_| returns_itself",
+    }) |definition| {
+        const source = try std.fmt.allocPrint(testing.allocator, "A := [].{{\n    {s}\n}}", .{definition});
+        defer testing.allocator.free(source);
+        try expectPublishedEarly(false, "A", source);
+    }
+    try expectPublishedEarly(true, "A",
+        \\A := [].{
+        \\    pair = |n| (n + 1.U64, n)
+        \\}
+    );
+}
+
+test "a recursive nominal type is published before bodies are checked" {
+    try expectPublishedEarly(true, "A",
+        \\A := [Leaf, Node(A, List(A))].{
+        \\    Tree(a) := [Empty, Branch(a, Tree(a), Tree(a))]
+        \\
+        \\    wrap = |a| A.Node(a, [a])
+        \\
+        \\    depth : Tree(a) -> U64
+        \\    depth = |tree| match tree {
+        \\        Empty => 0
+        \\        Branch(_, left, _) => 1 + depth(left)
+        \\    }
+        \\}
+    );
+}
+
+test "an application whose opened backing repeats a tag is published when checking ends" {
+    const declaration =
+        \\A := [].{
+        \\    Wrap(r) := [Outer([Shared, ..r])]
+        \\
+    ;
+    try expectPublishedEarly(false, "A", declaration ++
+        \\
+        \\    unwrap : Wrap([Shared, Own]) -> U64
+        \\    unwrap = |_| 1
+        \\}
+    );
+    try expectPublishedEarly(true, "A", declaration ++
+        \\
+        \\    unwrap : Wrap([Own]) -> U64
+        \\    unwrap = |_| 1
+        \\}
+    );
+}
+
+test "a type that contains itself is reported by the module that declares it alone" {
+    var imported = try TestEnv.init("A",
+        \\A := [].{
+        \\    pair = |n| (n + 1.U64, pair(n))
+        \\}
+    );
+    defer imported.deinit();
+    try testing.expect(!imported.published_early);
+    try imported.assertOneTypeError("Infinite Type");
+
+    var importer = try TestEnv.initWithImport("B",
+        \\import A
+        \\
+        \\uses = (A.pair(1), A.pair(2), A.pair)
+    , "A", &imported);
+    defer importer.deinit();
+    try importer.assertNoErrors();
+}
+
 test "groups checked for the interface report in dependency order" {
     try expectMismatchLines(&.{ 3, 6, 9, 12 },
         \\A := [A].{

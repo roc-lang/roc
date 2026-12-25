@@ -32,6 +32,10 @@ pub const Producer = struct {
     /// Whether nothing the producer has still to check can change what it
     /// publishes for a node (`settled` in `publish`).
     isSettled: *const fn (*anyopaque, CIR.Node.Idx) bool,
+    /// Whether the end of the producer's checking leaves each of these types,
+    /// in which every variable is quantified, as it is (`settled` in
+    /// `publish`).
+    typesAreFinal: *const fn (*anyopaque, []const Var) Allocator.Error!bool,
 };
 
 /// What a published interface leaves for `complete`: its digest, and the
@@ -84,8 +88,9 @@ pub fn makeScope(
 /// module does afterwards changes it, so importers may start at once.
 ///
 /// With `settled`, every published type must already be decided: a type that
-/// still has a variable no scheme quantifies, or that is erroneous, could be
-/// changed by what remains to be checked. Then nothing is published and the
+/// still has a variable no scheme quantifies, that is erroneous, or that the
+/// end of checking rejects or normalizes could be changed by what remains to
+/// be checked. Then nothing is published and the
 /// result is null.
 pub fn publish(
     env: *ModuleEnv,
@@ -101,7 +106,7 @@ pub fn publish(
     var publication = try Publication.init(env, scope, producer);
     defer publication.deinit();
     try publication.writeInterface();
-    if (settled == .required and !publication.isSettled()) return null;
+    if (settled == .required and !try publication.isSettled()) return null;
     publication.published.interface_digest = try publication.finish();
     var owners = try scope.copyOwners(env.gpa);
     errdefer owners.deinit(env.gpa);
@@ -215,8 +220,9 @@ const Publication = struct {
     }
 
     /// Whether what was written can no longer change: every variable the
-    /// published types reach is quantified by a scheme, and none is erroneous.
-    fn isSettled(self: *const Publication) bool {
+    /// published types reach is quantified by a scheme, none is erroneous, and
+    /// the end of checking leaves them all as they are.
+    fn isSettled(self: *const Publication) Allocator.Error!bool {
         for (self.projected.roots.items()) |root| {
             if (!self.producer.?.isSettled(self.producer.?.context, @fromBackingInt(root.node))) return false;
         }
@@ -228,7 +234,7 @@ const Publication = struct {
                 .structure, .alias, .field_presence => {},
             }
         }
-        return true;
+        return self.producer.?.typesAreFinal(self.producer.?.context, self.copied.keys.items);
     }
 
     /// A name of this module, in the interface's own identifiers.
