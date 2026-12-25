@@ -161,5 +161,40 @@ test "values parsed through type aliases are stored in other values" {
     );
     defer env.deinit();
     try env.assertNoErrors();
-    try env.assertDefType("used", "Try({ first: Str, items: List({ foo: Str }), second: Str }, [Missing])");
+    try env.assertDefType("used", "[Err([Missing]), Ok({ first: Str, items: List({ foo: Str }), second: Str })]");
+}
+
+test "a format method a derived parser is missing is reported at the call through the alias in an unannotated function" {
+    const source =
+        \\Fmt := [Default].{}
+        \\f = |state| {
+        \\    Shape : { foo : Str }
+        \\    parse_shape = Shape.parser_for(Fmt.Default)
+        \\    match parse_shape(state) {
+        \\        Ok(_) => "ok"
+        \\        Err(_) => "err"
+        \\    }
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 4, .start_column = 19, .end_column = 47 });
+}
+
+test "a format method a derived parser is missing is reported at the call through the alias in an annotated function" {
+    const source =
+        \\Fmt := [Default].{}
+        \\f : {} -> Str
+        \\f = |state| {
+        \\    Shape : { foo : Str }
+        \\    parse_shape = Shape.parser_for(Fmt.Default)
+        \\    match parse_shape(state) {
+        \\        Ok(_) => "ok"
+        \\        Err(_) => "err"
+        \\    }
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertOneTypeErrorHighlightsWithin("Missing Method", .{ .line = 5, .start_column = 19, .end_column = 47 });
 }

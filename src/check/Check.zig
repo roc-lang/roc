@@ -40785,7 +40785,7 @@ fn resumeTypeMethodCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck
 
     try self.noteTypeDeclReferenceForLocalProcedures(method_call.type_dispatch_stmt);
     if (!did_err) {
-        const dispatcher_var = try self.typeMethodCallDispatcher(method_call.type_dispatch_stmt, env);
+        const dispatcher_var = try self.typeMethodCallDispatcher(method_call.type_dispatch_stmt, frame.expr_region, env);
         const constraint_fn_var = try self.mkTypeMethodCallConstraint(
             dispatcher_var,
             arg_vars,
@@ -45470,13 +45470,14 @@ fn mkReceiverDispatchConstraint(
 /// copy keeps the alias's parameters rigid and shares its deferred tag rows: a
 /// derivation closes the declaration's own rows (design.md "Polarity"). The
 /// copy is otherwise the declaration's type exactly, so the declaration stands
-/// for the dispatcher in the checked call.
-fn typeMethodCallDispatcher(self: *Self, stmt: CIR.Statement.Idx, env: *Env) Allocator.Error!Var {
+/// for the dispatcher in the checked call. The copy belongs to the call at
+/// `call_region`, where a problem with the dispatch is reported.
+fn typeMethodCallDispatcher(self: *Self, stmt: CIR.Statement.Idx, call_region: Region, env: *Env) Allocator.Error!Var {
     const owner_var = static_dispatch.typeDispatchOwnerVar(self.cir, stmt);
     if (self.cir.store.statementKind(stmt) != .s_alias_decl) return owner_var;
     var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_rigid);
     instantiate_ctx.polarity_var_behavior = .share;
-    return self.instantiateOrphanCopy(owner_var, &instantiate_ctx, env, .{ .explicit = self.getRegionAt(owner_var) });
+    return self.instantiateOrphanCopy(owner_var, &instantiate_ctx, env, .{ .explicit = call_region });
 }
 
 fn mkTypeMethodCallConstraint(
