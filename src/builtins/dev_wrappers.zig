@@ -1002,9 +1002,9 @@ pub fn roc_builtins_list_swap(out: *RocList, list_bytes: ?[*]u8, list_len: usize
     // (`BuiltinFn.inlinePin`), and that must inline the swap with it.
     const inc_ctx = if (elements_refcounted) elementIncrefContext(requireElementIncref(element_incref, roc_ops)) else null;
     const dec_ctx = if (elements_refcounted) elementDecrefContext(requireElementDecref(element_decref, roc_ops)) else null;
-    const inc: list.Inc = if (elements_refcounted) &callbackListElementIncref else &rcNone;
-    const dec: list.Dec = if (elements_refcounted) &callbackListElementDecref else &rcNone;
-    out.* = listSwap(l, alignment, element_width, index_1, index_2, elements_refcounted, inc_ctx, inc, dec_ctx, dec, update_mode, &copy_fallback, roc_ops);
+    const inc_item: list.Inc = if (elements_refcounted) &callbackListElementIncref else &rcNone;
+    const dec_item: list.Dec = if (elements_refcounted) &callbackListElementDecref else &rcNone;
+    out.* = listSwap(l, alignment, element_width, index_1, index_2, elements_refcounted, inc_ctx, inc_item, dec_ctx, dec_item, update_mode, &copy_fallback, roc_ops);
 }
 
 /// Wrapper: listReserve. The update mode is forwarded to the builtin's
