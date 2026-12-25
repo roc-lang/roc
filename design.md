@@ -22252,7 +22252,7 @@ Nothing a module emits depends on a module that imports it:
   parameters (`nonescaping_fn_params`, `capture_reuse_fn_params`, Frame
   Callables) are functions of its body and its callees' published masks, and whether a caller in another module
   passes it a frame callable changes nothing in the worker's object;
-- the slots of its borrowed product parameters an exported worker never reads
+- the slots of its product parameters an exported worker never reads
   (`rc_param_unread_slots`, Borrowed Read Slots) are a function of its body
   and its callees' published ones;
 - whether an exported worker takes a tail carry (`tail_carry`,
@@ -31536,7 +31536,10 @@ exact signature with its object. An importing caller moves a dying argument
 and retains an argument it still needs. A borrowed return's lenders, demand
 holes, and pinned ABI positions retain their existing contracts. The emitted
 body applies the same ownership override as an ordinary owned variant, never
-an ABI bit change applied after emitting a borrowed body. On a read-only or
+an ABI bit change applied after emitting a borrowed body. The position owns
+only the slots the body reads (Borrowed Read Slots): a caller keeps the units
+of the others, so owning a record for one field's sake costs it nothing for
+the rest. On a read-only or
 early-error path the owning convention can add a retain/drop pair for a caller
 that keeps its argument; on a consuming path it permits the field transfer
 that a fixed borrowed import convention would prevent. No importer requests
@@ -33002,7 +33005,9 @@ therefore carries `R(a) subseteq F(a)`: the exact stored units still owned by
 `a` on that path. An absent aggregate resource and `R(a) = empty` are distinct:
 the former has no usable value, while the latter is a representation shell
 whose non-refcounted bytes may still be read under the shell rules above. The
-initial state of an owned binding is `R(a) = F(a)`.
+initial state of an owned binding is `R(a) = F(a)`, except that an owned
+parameter whose position has read slots `S` (see "Borrowed Read Slots") starts
+with `R(a) = S intersect F(a)`.
 
 The transfer equations use committed field identities, never statement shape
 or source names:
@@ -33013,9 +33018,10 @@ or source names:
   unchanged
 - a whole move, whole release, call argument, aggregate insertion, or return
   requires `R(a) = F(a)`; it removes the aggregate resource exactly as before
-- a borrowed direct-call position whose callee publishes read slots `S`
-  (see "Borrowed Read Slots") requires only `S intersect F(a) subseteq R(a)`
-  and leaves `R(a)` unchanged
+- a direct-call position whose callee publishes read slots `S` (see "Borrowed
+  Read Slots") requires only `S intersect F(a) subseteq R(a)`; a borrowed one
+  leaves `R(a)` unchanged, and an owned one receives a unit of each field in
+  `S intersect F(a)` and no other
 - a retained whole move at a committed whole-move site with mask `D` requires
   `R(a) = F(a)`, gives the receiver a retained unit of every field, dismantles
   `D` before the receiver runs, and leaves `R'(a) = F(a) - D`
@@ -33149,20 +33155,21 @@ variant.
 
 #### Borrowed Read Slots
 
-A step function that updates one field of a record and then passes the
-record to a helper that borrows it would copy that field on every step if
-the call observed every field: the take that lets the update run in place
-has to run before the call. When the helper never reads that field, the call
-observes nothing the take gave away, so the caller can take it first and lend
-the helper the rest.
+A step function that updates one field of a record and also passes the
+record to a helper would copy that field on every step if the call observed
+every field: the call would need a unit of the field while the update needs
+the only one. When the helper never reads that field, the call observes
+nothing the update consumes. Whichever of the two runs first, the caller
+keeps the field's unit for the update and lends or gives the helper only the
+rest.
 
 This covers a helper that receives the record whole. When SpecConstr has
 already split the record into one parameter per field, the field the helper
 never reads is a parameter nothing reads, which unread procedure-parameter
 pruning removes before ARC (see "Unread Procedure-Parameter Pruning").
 
-Dismantling solves, for each borrowed parameter of a procedure whose
-signature is not pinned that is a product with refcounted fields and at most
+Dismantling solves, for each parameter that is solved borrowed, of a procedure
+whose signature is not pinned, that is a product with refcounted fields and at most
 64 ownership slots, the ownership slots its body may read
 (`arc_read_slots.zig`). A product is a plain struct, or a dynamic local whose
 shape names its fields (`LIR.ProductShape`), as unspecialized code holds a
@@ -33175,12 +33182,17 @@ any occurrence that disqualifies it, so no further walk over any body runs:
   the same slots, reads the slots of that field, except that a
   representation-only list field read copies only the saved descriptor and
   reads none;
-- passing it at a borrowed position of a direct call reads that position's
-  read slots, when the callee has a row for it, the slots of the two
-  parameters correspond (below), and the callee does not lend that position
-  back through a borrowed return;
+- passing it to a direct call reads that position's read slots, when the
+  callee has a row for it and the slots of the two parameters correspond
+  (below);
 - any other use, a lent result included, reads every slot. A descriptor
-  operation on a dynamic parameter is such a use.
+  operation on a dynamic parameter is such a use. A position the final
+  signature lends back through a borrowed return reads every slot too, since
+  its caller reads the result.
+
+An owned emission takes and releases whole field places, so where dismantling
+commits field places for a parameter, reading one slot of a place reads all
+of that place.
 
 A row counts the slots of the callee's parameter. An argument of the same
 struct layout has the same slots. A dynamic parameter's slots need not be its
@@ -33200,18 +33212,20 @@ arguments moves or drops their records with them
 
 Dismantling may still turn borrowed positions owned while it solves
 call-graph components, callees first (owned-only benefits of exported
-procedures and module workers, and parameters every return forwards whole).
-A forward is only exact once its callee's signature is final, so the rows of
+procedures and module workers, and parameters every return forwards whole),
+and it commits their field places as it goes. So the rows of
 a component are solved right after that component publishes its signatures:
-a forward into an earlier component takes the callee's published row, a
-forward to a position its final signature owns or lends back reads every
-slot, and forwards within the component are the least fixed point of those
+a forward into an earlier component takes the callee's published row, and
+forwards within the component are the least fixed point of those
 equations, so a recursive helper that only forwards the parameter reads only
 what its non-recursive paths read. While a component is being solved, a call
 to one of its own procedures reads every slot. A procedure records a row only for a position
 that reads fewer than all of its refcounted slots, in its signature table
 (`SigTable.read_slot_spans`); a position without a row reads every slot.
-Ownership variants share their source's body, and with it its rows. Pinned
+Ownership variants share their source's body, and with it its rows, whether
+they own the position or borrow it. A parameter solved owned from the start is
+moved, stored or returned whole somewhere, so it has no row; outcome
+restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
 publish none, since a caller compiled against one body could otherwise be
 paired with another. So a dev build, whose procedures are all stable,
@@ -33221,30 +33235,54 @@ never reads with the rest of its solved signature
 rows of the body-less external procedure an importer calls.
 
 Field-take dismantling uses the rows at a whole use of a container by a
-direct call that passes it only at borrowed positions: the call observes the
-container pieces holding the read slots, and the inline representation,
-instead of every piece. A take of another field may then run before the
-call. A frame-replacing call observes every piece, because it moves its
-arguments out of the frame it replaces, and so does a call at a position
-whose callee's owned variant takes a field: that variant is the mandatory
-schedule for a dying container, which it receives whole. Emission never turns such a borrowed
-position into an owned transfer (an owned variant for a field take, a
-borrowed return, a unique seed) while the container's residual lacks a field:
-the shell holds no unit of the fields it gave away.
+direct call: the call observes the container pieces holding the slots it
+reads, and the inline representation, instead of every piece. Another field
+may then be taken before the call. A container's pieces are cut at the
+boundaries of those slots, so a nested record a call reads part of does not
+count as read whole. A frame-replacing call observes every piece, because it
+moves its arguments out of the frame it replaces.
+
+A borrowed position with a row lends the argument as any borrowed position
+does. An owned position with a row moves one unit of each slot the callee
+reads, and no unit of the others:
+
+- an argument that dies at the call gives up its units of the read slots, and
+  the caller releases its remaining units right before the call
+  (`RcReason.unread_arg_slots`);
+- an argument the caller keeps is retained slot by slot, only at the read
+  slots, or keeps the units of the unread ones and gives up the read ones
+  when only the unread ones are used later;
+- the owned parameter arrives as a container without its unread pieces
+  (`Container.full_mask`), so the callee neither releases nor moves them. A
+  parameter the callee reads nothing refcounted of arrives as a bare shell.
+
+This is what keeps an update in place in unspecialized code. A helper such as
+`|s| { tick: s.tick + 1 }` over an open record holds `tick` as a dynamic value
+its body consumes, so its worker's base signature owns `s` (Mode
+Specialization). The caller of that worker keeps the unit of `bytes`, which
+the row says the worker never reads, and updates it in place. Borrowing the
+position instead would keep `bytes` too, but would make a helper that updates
+a field of its own copy that field.
 
 The certifier checks both halves independently. For every procedure it
 recomputes its parameters' reads from the emitted body and rejects a row
 that omits a refcounted slot the body reads, using the callees' rows for
 forwarded positions, so the rows hold by induction over the call graph. It
 follows each list read out of a field through its descriptor copies, and
-charges the field's slots at every use that needs more than the descriptor. At
-every borrowed call position it rejects a taken slot of the argument's
-container that the callee's row (or every slot, without a row) names. A
+charges the field's slots at every use that needs more than the descriptor.
+An owned parameter with a row starts with its unread slots already claimed,
+so a body that takes, releases or moves one of them claims it twice and is
+rejected. At every call position it rejects a taken slot of the argument's
+container that the callee's row (or every slot, without a row) names, and an
+owned position consumes exactly the units of the slots its row names: a
+caller that also gives up or forgets the others is unbalanced. A row at a
+position whose slots the call does not record is rejected, since neither
+side could say which units move. A borrowed
 position whose row names none of an inline aggregate argument's refcounted
-slots, through the slots the call records for a dynamic parameter, reads only the argument's inline bytes, like a scalar field read, so it
+slots reads only the argument's inline bytes, like a scalar field read, so it
 needs the argument's representation rather than a live unit: the container
 may have given every stored unit away. The
-debug interpreter validates a borrowed parameter's value without the slots
+debug interpreter validates a parameter's value without the slots
 its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
 hold stale bytes of a field its caller gave away; ARC names the same slots
 on the residual shell of a borrowed same-layout alias of a struct parameter. A

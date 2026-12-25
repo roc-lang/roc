@@ -141,9 +141,9 @@ pub const ExportRecord = struct {
     /// (`LIR.LirProcSpec.takesTailCarry`): an importer's calls pass it one.
     tail_carry: bool,
     rc_ret_conditions: []const u32,
-    /// The slots of its borrowed product parameters the worker never reads
+    /// The slots of its product parameters the worker never reads
     /// (`LIR.LirProcSpec.rc_param_unread_slots`), which an importer's call
-    /// may have given away.
+    /// may have given away, and never transfers.
     rc_param_unread_slots: []const u32 = &.{},
     /// The outcome table of the outcome-restitution variant the object
     /// publishes for the worker, as discriminant and mask word pairs

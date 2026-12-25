@@ -1931,7 +1931,7 @@ pub fn getU32Span(self: *const Self, span: U32Span) StoreSpanBorrow(u32, "u32s")
 
 /// The slots of parameter `position` that `proc_spec.rc_param_unread_slots`
 /// names unread, as a span of slot numbers. Empty for a position with no
-/// group; the caller decides whether the position is borrowed.
+/// group.
 pub fn paramUnreadSlots(self: *const Self, proc_spec: LirProcSpec, position: usize) U32Span {
     return self.positionGroup(proc_spec.rc_param_unread_slots, position) orelse .empty();
 }

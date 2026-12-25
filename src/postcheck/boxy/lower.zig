@@ -184,7 +184,7 @@ pub const ExportInterface = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: []const u32 = &.{},
-    /// The slots of its borrowed product parameters the worker never reads
+    /// The slots of its product parameters the worker never reads
     /// (`LIR.LirProcSpec.rc_param_unread_slots`).
     rc_param_unread_slots: []const u32 = &.{},
     may_leave_pending: bool = false,

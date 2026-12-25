@@ -362,7 +362,8 @@ pub const RcReason = enum(u8) {
     borrowed_call_result,
     /// `ArcPlanStep.pre_retain` from `transfer.args.retain_args`: the callee
     /// signature (`RcSig` param mode owned) demands ownership of an argument
-    /// that stays live after the call.
+    /// that stays live after the call. Where the callee reads only some of
+    /// the argument's stored units, only those are raised.
     owned_param_demand,
     /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveRetain`): the
     /// fields an aggregate keeps across the call, struct, or binding its
@@ -407,6 +408,9 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
+    /// `ArcPlanStep.arg_releases`: the stored units of an argument moving
+    /// into a call that its callee never reads and so does not receive.
+    unread_arg_slots,
     /// The allocation a consuming dead-lender read takes its result out of:
     /// the box of a consuming unbox, the reuse argument of a consuming
     /// capture load.
@@ -2235,12 +2239,12 @@ pub const LirProcSpec = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
-    /// The refcounted ownership slots of borrowed product parameters that
-    /// the body never reads, which a caller may have given away before the
-    /// call (design.md "Borrowed Read Slots"): for each such position, the
-    /// position, the slot count, then the slots. Positions this procedure's
-    /// `rc_borrowed_params` names owned ignore their group. A body-less
-    /// `external` proc gets the ones its object published.
+    /// The refcounted ownership slots of product parameters that the body
+    /// never reads (design.md "Borrowed Read Slots"): for each such position,
+    /// the position, the slot count, then the slots. A borrowed position's
+    /// caller may have given them away before the call, and an owned
+    /// position receives no unit of them. A body-less `external` proc gets
+    /// the ones its object published.
     rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument

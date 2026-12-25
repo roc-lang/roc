@@ -295,9 +295,17 @@ pub const Container = struct {
     /// container's own, or its payload view's for a tag union.
     layout_idx: layout_mod.Idx,
     pieces: []const SlotRange,
+    /// The pieces the container holds when it is defined: every one, except
+    /// that a parameter arrives without the pieces its procedure never reads
+    /// (design.md "Borrowed Read Slots").
     full_mask: u64,
     /// Set for a tag-union container, whose fields belong to this view.
     payload_view: ?PayloadView = null,
+
+    /// Every piece, held at the definition or not.
+    pub fn everyPiece(self: Container) u64 {
+        return arc_read_slots.allSlots(@intCast(self.pieces.len));
+    }
 
     /// The mask bit of the piece holding `slot`, if one does.
     pub fn pieceOf(self: Container, slot: u32) ?u6 {
@@ -4575,15 +4583,14 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
     return false;
 }
 
-/// The slots tracked borrowed parameter `param` reads directly, from its
-/// candidate's occurrences, and a forward for each borrowed call it passes
-/// the parameter to. An occurrence that is neither reads every slot.
+/// The slots tracked parameter `param` reads directly, from its candidate's
+/// occurrences, and a forward for each call it passes the parameter to. An
+/// occurrence that is neither reads every slot.
 fn summarizeParamReads(
     gpa: Allocator,
     analysis: *Analysis,
     store: *const LirStore,
     layouts: *const layout_mod.Store,
-    solution: *const arc_solve.Solution,
     summary: *arc_read_slots.Summary,
     entry_index: u32,
     param: LIR.LocalId,
@@ -4609,7 +4616,7 @@ fn summarizeParamReads(
             const arg = GuardedList.at(args, position);
             if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
             if (!arc_read_slots.sameSlots(store, arg, param) or
-                !try summary.addForward(gpa, store, layouts, solution, entry_index, call, position)) return entry.readsAll();
+                !try summary.addForward(gpa, store, layouts, entry_index, call, position)) return entry.readsAll();
         }
     }
 }
@@ -4620,53 +4627,82 @@ fn slotRangeMask(range: SlotRange) u64 {
     return arc_read_slots.allSlots(width) << @intCast(range.first);
 }
 
-/// The pieces a whole use of container `local` observes: every piece, except
-/// at a direct call passing the container only at borrowed positions whose
-/// callee reads only some of its slots, which observes the pieces holding
-/// those slots (design.md "Borrowed Read Slots"). A frame-replacing call
-/// moves every argument out of the frame it replaces, so it observes every
-/// piece. Bits outside `rc_mask` stay set: a whole use reads the container's
-/// inline representation.
-fn wholeUseObservation(
+/// The slots of container `local` a whole use of it reads, or null when it
+/// may read every slot: a direct call reads the slots its callee reads of
+/// each position it passes the container to (design.md "Borrowed Read
+/// Slots"). A frame-replacing call moves every argument out of the frame it
+/// replaces, so it reads every slot.
+fn wholeUseReads(
     store: *const LirStore,
     layouts: *const layout_mod.Store,
     solution: *const arc_solve.Solution,
     read_summary: *const arc_read_slots.Summary,
-    owned_benefits: []const arc_sig.ParamMask,
     analysis: *const Analysis,
     owner: LIR.LirProcSpecId,
     local: LIR.LocalId,
-    pieces: []const SlotRange,
-    rc_mask: u64,
     stmt: LIR.CFStmtId,
-) u64 {
-    const every_piece = ~@as(u64, 0);
+) ?u64 {
     const node = store.getCFStmtImmediate(stmt);
-    if (node.* != .assign_call) return every_piece;
+    if (node.* != .assign_call) return null;
     const call = &node.assign_call;
-    if (solution.tailCallAt(owner, stmt) != null) return every_piece;
+    if (solution.tailCallAt(owner, stmt) != null) return null;
     const args = store.getLocalSpan(call.args);
     var read_slots: u64 = 0;
     var passed = false;
     for (0..GuardedList.borrowLen(args)) |position| {
         const arg = GuardedList.at(args, position);
         if (analysis.isView(arg) or analysis.resolveRoot(arg) != local) continue;
-        if (!arc_read_slots.sameSlots(store, arg, local)) return every_piece;
-        // A callee whose owned variant takes a field of this position is a
-        // mandatory variant for a dying container, which moves it whole.
-        const bit = arc_sig.paramBit(position) orelse return every_piece;
-        if ((owned_benefits[@backingInt(call.proc)] & bit) != 0) return every_piece;
-        read_slots |= read_summary.argReads(store, layouts, solution, call, position) orelse return every_piece;
+        if (!arc_read_slots.sameSlots(store, arg, local)) return null;
+        read_slots |= read_summary.argReads(store, layouts, call, position) orelse return null;
         passed = true;
     }
-    if (!passed) return every_piece;
+    return if (passed) read_slots else null;
+}
+
+/// The pieces a whole use reading `read_slots` (`wholeUseReads`) observes.
+/// Bits outside `rc_mask` stay set: a whole use reads the container's inline
+/// representation.
+fn wholeUseObservation(read_slots: ?u64, pieces: []const SlotRange, rc_mask: u64) u64 {
+    const slots = read_slots orelse return ~@as(u64, 0);
     var observed = ~rc_mask;
     for (pieces, 0..) |piece, index| {
-        if (piece.first >= 64) continue;
-        const piece_slots = (if (piece.count >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(piece.count)) - 1) << @intCast(piece.first);
-        if (read_slots & piece_slots != 0) observed |= @as(u64, 1) << @intCast(index);
+        if (slotRangeMask(piece) & slots != 0) observed |= @as(u64, 1) << @intCast(index);
     }
     return observed;
+}
+
+/// Append the bounds of the runs of `slots` to `bounds`.
+fn appendRunBounds(gpa: Allocator, slots: u64, bounds: *std.ArrayList(u32)) Error!void {
+    var edges = slots ^ (slots << 1);
+    while (edges != 0) : (edges &= edges - 1) try bounds.append(gpa, @ctz(edges));
+}
+
+/// Commit `param` as a container that arrives holding only its slots
+/// `held`, in the emissions its procedure owns it in.
+fn dismantleArrivingParam(
+    gpa: Allocator,
+    result: *Dismantles,
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    param: LIR.LocalId,
+    held: u64,
+) Error!void {
+    if (result.owned_only_containers.getPtr(param)) |container| {
+        for (container.pieces, 0..) |piece, index| {
+            if (slotRangeMask(piece) & held == 0) container.full_mask &= ~(@as(u64, 1) << @intCast(index));
+        }
+        return;
+    }
+    const refcounted = try arc_read_slots.refcountedSlots(gpa, store, layouts, param);
+    const pieces = try result.arena.allocator().alloc(SlotRange, @popCount(refcounted));
+    var full_mask: u64 = 0;
+    var remaining = refcounted;
+    for (pieces, 0..) |*piece, index| {
+        piece.* = .{ .first = @ctz(remaining), .count = 1 };
+        if (slotRangeMask(piece.*) & held != 0) full_mask |= @as(u64, 1) << @intCast(index);
+        remaining &= remaining - 1;
+    }
+    try result.owned_only_containers.put(param, .{ .layout_idx = store.getLocal(param).layout_idx, .pieces = pieces, .full_mask = full_mask });
 }
 
 /// A reachable statement naming the candidate, which places it in its
@@ -5174,7 +5210,7 @@ pub fn compute(
         const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
         for (first..first + count) |entry_index| {
             const param = GuardedList.at(params, read_summary.entries.items[entry_index].position);
-            try summarizeParamReads(gpa, &analysis, store, layouts, solution, &read_summary, @intCast(entry_index), param);
+            try summarizeParamReads(gpa, &analysis, store, layouts, &read_summary, @intCast(entry_index), param);
         }
     }
     try read_summary.finishForwards(gpa);
@@ -5317,6 +5353,9 @@ pub fn compute(
     defer rc_slots.deinit(gpa);
     var bounds = std.ArrayList(u32).empty;
     defer bounds.deinit(gpa);
+    // What each whole use of the current candidate reads (`wholeUseReads`).
+    var whole_use_reads = std.ArrayList(?u64).empty;
+    defer whole_use_reads.deinit(gpa);
     var pieces = std.ArrayList(SlotRange).empty;
     defer pieces.deinit(gpa);
     var read_masks = std.ArrayList(u64).empty;
@@ -5854,6 +5893,15 @@ pub fn compute(
                     try bounds.append(gpa, read.slots.first);
                     try bounds.append(gpa, read.slots.end());
                 }
+                whole_use_reads.clearRetainingCapacity();
+                if (!entry.view and union_root == null) {
+                    const reader = stmt_proc[@backingInt(candidate.reads.items[0].stmt)].get() orelse continue;
+                    for (candidate.whole_uses.items) |stmt| {
+                        const reads = wholeUseReads(store, layouts, solution, &read_summary, &analysis, @fromBackingInt(@intCast(reader)), local, stmt);
+                        try whole_use_reads.append(gpa, reads);
+                        try appendRunBounds(gpa, reads orelse continue, &bounds);
+                    }
+                }
                 std.sort.pdq(u32, bounds.items, {}, std.sort.asc(u32));
                 pieces.clearRetainingCapacity();
                 var next_rc: usize = 0;
@@ -6129,11 +6177,11 @@ pub fn compute(
                     // is the intact container. A whole use of the union a payload
                     // view dismantles is a whole use of the view's slots.
                     const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
-                    for (candidate.whole_uses.items) |stmt| {
+                    for (candidate.whole_uses.items, 0..) |stmt, use_index| {
                         const observed = if (entry.view or union_root != null)
                             ~@as(u64, 0)
                         else
-                            wholeUseObservation(store, layouts, solution, &read_summary, result.owned_only_param_benefits, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
+                            wholeUseObservation(whole_use_reads.items[use_index], pieces.items, rc_mask);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
                             slot.value_ptr.bit |= observed;
@@ -7107,7 +7155,22 @@ pub fn compute(
             component_totals[proc_index] = 0;
             if (mask != 0) solution.ownParams(proc, mask);
         }
+        for (scc_procs) |proc_index| {
+            const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
+            for (read_summary.entriesOf(proc_index)) |*entry| {
+                if (result.owned_only_containers.get(GuardedList.at(params, entry.position))) |container| entry.pieces = container.pieces;
+            }
+        }
         read_summary.publishComponent(store, solution, scc_procs);
+        // An owned emission receives such a parameter without the slots its
+        // procedure never reads, so it holds and releases only the others.
+        for (scc_procs) |proc_index| {
+            const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(proc_index)).args);
+            for (read_summary.entriesOf(proc_index)) |*entry| {
+                if (!try entry.leavesSlots(gpa, store, layouts, GuardedList.at(params, entry.position))) continue;
+                try dismantleArrivingParam(gpa, &result, store, layouts, GuardedList.at(params, entry.position), entry.mask);
+            }
+        }
     }
     try read_summary.writeRows(gpa, store, layouts, solution);
     // Materialize only equivalences whose representative holds a committed

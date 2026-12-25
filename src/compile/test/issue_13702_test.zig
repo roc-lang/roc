@@ -269,6 +269,95 @@ test "issue 13702: a step over any record with the fields does not retain the li
     );
 }
 
+/// A record no pass can split, whose helper consumes `name` and reads
+/// neither list.
+fn consumingHelperSource(comptime helper: []const u8, comptime use: []const u8) []const u8 {
+    return
+    \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    \\
+    \\make = |n| {
+    \\    size = (n |> pad |> pad |> pad |> pad |> pad) + 0
+    \\    { bytes: List.repeat(n.to_u8_wrap(), 98304), inner: { marks: List.repeat(n.to_u8_wrap(), 98304), name: Str.repeat("ab", size) }, name: Str.repeat("a", size) }
+    \\}
+    \\
+    \\
+    ++ helper ++
+        \\
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    s = make(n)
+        \\
+    ++ "    " ++ use ++
+        \\
+        \\    Ok({})
+        \\}
+    ;
+}
+
+test "issue 13702: a helper consuming one field does not retain the list in another" {
+    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+        \\rename = |s, n| s.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
+    ,
+        \\bytes = s.bytes.set(1, 3)?
+        \\    name = rename(s, n)
+        \\    echo!("${bytes.get(1)?.to_str()}/${name}")
+    ));
+}
+
+test "issue 13702: a helper consuming a field of any record does not retain the list in the rest" {
+    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+        \\rename : { name : Str, .. }, U64 -> Str
+        \\rename = |s, n| s.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
+    ,
+        \\bytes = s.bytes.set(1, 3)?
+        \\    name = rename(s, n)
+        \\    echo!("${bytes.get(1)?.to_str()}/${name}")
+    ));
+}
+
+test "issue 13702: a caller and its helper each update a list of one record in place" {
+    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+        \\mark = |s, n| {
+        \\    x = (n |> pad |> pad |> pad |> pad |> pad) + 0
+        \\    match s.inner.marks.set(x, 1) {
+        \\        Ok(marks) => marks
+        \\        Err(_) => []
+        \\    }
+        \\}
+    ,
+        \\bytes = s.bytes.set(1, 3)?
+        \\    marks = mark(s, n)
+        \\    echo!("${bytes.get(1)?.to_str()}/${marks.len().to_str()}")
+    ));
+}
+
+test "issue 13702: a list updated after the helper consumed another field is not retained" {
+    try expectInPlaceWhenOptimized(comptime consumingHelperSource(
+        \\rename = |s, n| s.inner.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
+    ,
+        \\name = rename(s, n)
+        \\    bytes = s.bytes.set(1, 3)?
+        \\    marks = s.inner.marks.set(1, 3)?
+        \\    echo!("${bytes.get(1)?.to_str()}/${marks.get(1)?.to_str()}/${name}/${s.name}")
+    ));
+}
+
+test "issue 13702: releasing a record a consuming helper read part of" {
+    // The helper takes `name`; the caller releases everything else.
+    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(comptime consumingHelperSource(
+        \\rename = |s, n| s.inner.name.concat(((n |> pad |> pad |> pad |> pad |> pad) + 0).to_str())
+    ,
+        \\echo!(rename(s, n))
+        \\    echo!(rename(make(n + 1), n))
+        \\    t = make(n + 2)
+        \\    echo!(rename(t, n))
+        \\    echo!(rename(t, n))
+    ), mode, struct {
+        fn inspect(_: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {}
+    }.inspect);
+}
+
 test "issue 13702: a dev build passes the record owned, which retains the list" {
     try harness.expectLirInspectionWithOptions(recursive_source, dev_mode, expectListSetListRetained);
 }

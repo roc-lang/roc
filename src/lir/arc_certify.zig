@@ -2729,15 +2729,18 @@ const Certifier = struct {
         seen: *std.bit_set.DynamicBitSetUnmanaged,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
-        return self.parentUnit(state, root, seen, mutations, .consume);
+        return self.parentUnit(state, root, null, seen, mutations, .consume);
     }
 
     /// Observing the same projection uses the same availability proof,
-    /// without settling balances or recording a claim on the path.
+    /// without settling balances or recording a claim on the path. The walk
+    /// starts at the projection `root` denotes, or at the slots `own_slots`
+    /// of `root` itself.
     fn parentUnit(
         self: *Certifier,
         state: *State,
         root: ValueId,
+        own_slots: ?SlotRange,
         seen: *std.bit_set.DynamicBitSetUnmanaged,
         mutations: ?*std.ArrayList(OwnershipMutation),
         comptime mode: enum { observe, consume },
@@ -2754,27 +2757,47 @@ const Certifier = struct {
         // The slots a view's read addresses in the view's parent, once the
         // walk has passed through that view.
         var carried: ?SlotRange = null;
+        var start = own_slots;
         var claimed = walk: while (true) {
-            if (value == no_value or value >= self.values.items.len) break :walk false;
-            const value_index: usize = @intCast(value);
-            if (seen.isSet(value_index)) break :walk false;
-            try marked.ensureUnusedCapacity(self.allocator, 1);
-            seen.set(value_index);
-            marked.appendAssumeCapacity(value);
+            const container: ValueId, const range: SlotRange = if (start) |slots| own: {
+                start = null;
+                break :own .{ value, slots };
+            } else projected: {
+                if (value == no_value or value >= self.values.items.len) break :walk false;
+                const value_index: usize = @intCast(value);
+                if (seen.isSet(value_index)) break :walk false;
+                try marked.ensureUnusedCapacity(self.allocator, 1);
+                seen.set(value_index);
+                marked.appendAssumeCapacity(value);
 
-            const info = self.values.items[value];
-            if (info.payload_source == no_value) break :walk false;
-            const container = info.payload_source;
-            if (info.payload_projection.isNone()) break :walk false;
-            const container_origin = self.values.items[container].origin;
-            const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
-            const container_layout = self.layouts.getLayout(container_layout_idx);
-            const range: SlotRange = switch (container_layout.tag) {
-                .struct_, .dynamic => blk: {
-                    const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, container_origin) orelse {
-                        // A dynamic tag union has no enumerated shape: its
-                        // complete payload projection spends its one unit.
-                        if (container_layout.tag != .dynamic or !arc_dismantle.projectionOwnsAllRc(
+                const info = self.values.items[value];
+                if (info.payload_source == no_value) break :walk false;
+                const parent = info.payload_source;
+                if (info.payload_projection.isNone()) break :walk false;
+                const container_origin = self.values.items[parent].origin;
+                const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
+                const container_layout = self.layouts.getLayout(container_layout_idx);
+                const projected_range: SlotRange = switch (container_layout.tag) {
+                    .struct_, .dynamic => blk: {
+                        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, container_origin) orelse {
+                            // A dynamic tag union has no enumerated shape: its
+                            // complete payload projection spends its one unit.
+                            if (container_layout.tag != .dynamic or !arc_dismantle.projectionOwnsAllRc(
+                                self.store,
+                                self.layouts,
+                                container_origin,
+                                info.origin,
+                                info.payload_projection,
+                            )) break :walk false;
+                            break :blk .{ .first = 0, .count = 1 };
+                        };
+                        break :blk carried orelse .{
+                            .first = fields.slotBase(info.payload_projection.first),
+                            .count = self.layouts.ownershipSlotCount(self.store.getLocal(info.origin).layout_idx),
+                        };
+                    },
+                    .tag_union => blk: {
+                        if (!arc_dismantle.projectionOwnsAllRc(
                             self.store,
                             self.layouts,
                             container_origin,
@@ -2782,33 +2805,20 @@ const Certifier = struct {
                             info.payload_projection,
                         )) break :walk false;
                         break :blk .{ .first = 0, .count = 1 };
-                    };
-                    break :blk carried orelse .{
-                        .first = fields.slotBase(info.payload_projection.first),
-                        .count = self.layouts.ownershipSlotCount(self.store.getLocal(info.origin).layout_idx),
-                    };
-                },
-                .tag_union => blk: {
-                    if (!arc_dismantle.projectionOwnsAllRc(
-                        self.store,
-                        self.layouts,
-                        container_origin,
-                        info.origin,
-                        info.payload_projection,
-                    )) break :walk false;
-                    break :blk .{ .first = 0, .count = 1 };
-                },
-                .scalar,
-                .box,
-                .box_of_zst,
-                .list,
-                .list_of_zst,
-                .closure,
-                .erased_callable,
-                .zst,
-                .hole,
-                .ptr,
-                => break :walk false,
+                    },
+                    .scalar,
+                    .box,
+                    .box_of_zst,
+                    .list,
+                    .list_of_zst,
+                    .closure,
+                    .erased_callable,
+                    .zst,
+                    .hole,
+                    .ptr,
+                    => break :walk false,
+                };
+                break :projected .{ parent, projected_range };
             };
             carried = null;
             if (self.viewParent(state, container)) |view| {
@@ -2838,7 +2848,7 @@ const Certifier = struct {
                         return true;
                     }
                     if (!existing.eql(required)) {
-                        break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                        break :walk try self.claimRepeatedFields(state, container, required, claim, range, mutations);
                     }
                     // A complete earlier claim set spent a whole unit, and
                     // settles against it. The field is then spent from an
@@ -2848,7 +2858,7 @@ const Certifier = struct {
                         try self.settleSpentClaims(state, container, existing, mutations);
                         const remaining = state.claimsOf(container);
                         if (remaining.intersects(claim)) {
-                            break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                            break :walk try self.claimRepeatedFields(state, container, required, claim, range, mutations);
                         }
                         try self.claimContainerField(state, container, claim, remaining, mutations);
                         break :walk true;
@@ -2948,10 +2958,51 @@ const Certifier = struct {
             try state.setClaims(container, try required.withoutAll(self.state_arena.allocator(), supplied));
             return;
         }
-        if (state.repeatClaimsOf(container) != null or !existing.containsAll(supplied)) {
-            return self.fail("supply incref of local {d} refilled slots local {d}'s dismantling unit still holds", .{ @backingInt(origin), @backingInt(container_origin) });
+        if (state.repeatClaimsOf(container) == null and existing.containsAll(supplied)) {
+            try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
+            return;
         }
-        try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
+        // The dismantling unit still holds a supplied slot, so the container
+        // gains a further unit, every other slot of which is claimed.
+        try state.addBalance(container, 1);
+        const others = try required.withoutAll(self.state_arena.allocator(), supplied);
+        const every: SlotRange = .{ .first = 0, .count = self.originSlotCount(container) };
+        if (!others.isEmpty() and !try self.claimRepeatedFields(state, container, required, others, every, null)) {
+            return self.fail("supply incref of local {d} raised slots local {d} holds no unit of", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+    }
+
+    /// The ownership slot count of the product `value` was first bound as.
+    fn originSlotCount(self: *const Certifier, value: ValueId) u32 {
+        const origin = self.values.items[value].origin;
+        if (arc_dismantle.ProductFields.of(self.store, self.layouts, origin)) |fields| return fields.slotCount();
+        return self.layouts.ownershipSlotCount(self.store.getLocal(origin).layout_idx);
+    }
+
+    /// Consumes the stored units of the slots of argument `local` that a
+    /// call's callee reads (`reads`), which are all an owned position with a
+    /// read-slot row receives. The caller keeps the others.
+    fn consumeReadSlots(self: *Certifier, state: *State, value: ValueId, local: LIR.LocalId, reads: ReadSlots) CertifyError!void {
+        if (value == no_value) return;
+        try self.settleNegativeClaims(state);
+        const required = try self.requiredClaims(value) orelse
+            return self.fail("call owns some slots of local {d}, which is no product", .{@backingInt(local)});
+        for (0..self.originSlotCount(value)) |index| {
+            const slot: u32 = @intCast(index);
+            if (!required.contains(slot) or !reads.has(self.store, slot)) continue;
+            if (try self.parentUnit(state, value, .{ .first = slot, .count = 1 }, try self.valueWalkScratch(), null, .consume)) continue;
+            self.diag.context_local = local;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("call consumed slot {d} of local {d} without its ownership unit", .{ slot, @backingInt(local) });
+        }
+        // Units raised for the call out of a value something else keeps live
+        // are gone with it, and leave the value as it was.
+        if (state.balanceOf(value) != 1 or !state.claimsOf(value).eql(required)) return;
+        try state.setClaims(value, .{});
+        try state.addBalance(value, -1);
+        if (try self.valueIsLive(state, value)) return;
+        try state.addBalance(value, 1);
+        try state.setClaims(value, required);
     }
 
     /// Settles a claim set that spent one whole unit of `container` while it
@@ -2990,8 +3041,9 @@ const Certifier = struct {
         }
     }
 
-    /// Claims the fields `required` names within `range` of `container`,
-    /// some of which an earlier claim already took from one of its units:
+    /// Claims `claim`, some of the fields `required` of `container` and all
+    /// within `range`, which an earlier claim may have taken from one of its
+    /// units:
     /// each field is taken from the first unit that still holds it, so it
     /// joins the first claim layer missing it (`RepeatClaims`). Declines,
     /// changing nothing, when some field would need more units than the
@@ -3001,6 +3053,7 @@ const Certifier = struct {
         state: *State,
         container: ValueId,
         required: ClaimSet,
+        claim: ClaimSet,
         range: SlotRange,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
@@ -3016,7 +3069,7 @@ const Certifier = struct {
         while (layer) |repeat| : (layer = repeat.next) try layers.append(self.allocator, repeat.set);
         var slot = range.first;
         while (slot < range.first + range.count) : (slot += 1) {
-            if (!required.contains(slot)) continue;
+            if (!claim.contains(slot)) continue;
             var index: usize = 0;
             while (index < layers.items.len and layers.items[index].contains(slot)) index += 1;
             if (index == layers.items.len) try layers.append(self.allocator, .{});
@@ -5939,7 +5992,21 @@ const Certifier = struct {
                 const param = GuardedList.at(proc_args, index);
                 if (!self.isRc(param)) continue;
                 switch (self.current_sig.paramMode(index)) {
-                    .owned => _ = try self.bindFresh(&state, param, 1, &.{}),
+                    .owned => {
+                        const value = try self.bindFresh(&state, param, 1, &.{});
+                        // The caller kept the units of the slots this body
+                        // never reads.
+                        if (self.sigs.paramReadSlots(proc_id, index)) |reads| {
+                            const required = try self.requiredClaims(value) orelse
+                                return self.fail("read-slot row named parameter position {d}, which is no tracked product", .{index});
+                            var kept: ClaimSet = .{};
+                            for (0..self.originSlotCount(value)) |slot| {
+                                if (!required.contains(@intCast(slot)) or (reads >> @intCast(slot)) & 1 != 0) continue;
+                                kept = try kept.withField(self.state_arena.allocator(), @intCast(slot));
+                            }
+                            try state.setClaims(value, kept);
+                        }
+                    },
                     .borrowed => {
                         const value = try self.newValue(param, &.{}, true);
                         try state.bindValue(param, value);
@@ -7150,31 +7217,45 @@ const Certifier = struct {
         return listed.eql(required);
     }
 
-    /// Whether a direct call's borrowed position `index` reads none of the
-    /// refcounted slots of `arg`, an inline aggregate: the callee's row names
-    /// none of them. Such a position reads only the argument's inline bytes,
-    /// like a scalar field read, so it needs the argument's representation
-    /// rather than a live unit (design.md "Borrowed Read Slots").
-    fn lendsOnlyRepresentation(
-        self: *Certifier,
-        direct_call: ?*const DirectCall,
-        callee_sig: arc_sig.RcSig,
-        index: usize,
-        arg: LIR.LocalId,
-    ) Allocator.Error!bool {
-        const call = direct_call orelse return false;
-        if (index >= arc_sig.tracked_param_count or callee_sig.paramMode(index) != .borrowed) return false;
-        if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
-        const slots = self.directReadSlots(call, index) orelse return false;
-        if (arc_read_slots.trackedSlotCount(self.store, self.layouts, arg) == null) return false;
-        const refcounted = try arc_read_slots.refcountedSlots(self.allocator, self.store, self.layouts, arg);
-        return slots & refcounted == 0;
+    /// The slots of its argument that a direct call reads at one position.
+    const ReadSlots = struct {
+        slots: arc_read_slots.ParamSlots,
+        param_reads: u64,
+
+        fn has(self: ReadSlots, store: *const LirStore, slot: u32) bool {
+            return self.slots.reads(store, self.param_reads, slot);
+        }
+    };
+
+    /// The read-slot row of position `index` of a call, which must say where
+    /// its argument's slots lie in the callee's parameter, or null when the
+    /// position has no row.
+    fn requireReadSlots(self: *Certifier, direct_call: ?*const DirectCall, index: usize) CertifyError!?ReadSlots {
+        const call = direct_call orelse return null;
+        const param_reads = self.sigs.paramReadSlots(call.proc, index) orelse return null;
+        const slots = arc_read_slots.ParamSlots.of(self.store, self.layouts, call, index) orelse
+            return self.fail("call does not say where the slots of its argument at position {d} lie", .{index});
+        return .{ .slots = slots, .param_reads = param_reads };
     }
 
-    /// The read-slot row of `call`'s borrowed position `index`, in the slots
-    /// of its argument there. A row counts the slots of the callee's
-    /// parameter, so an argument whose slots the call does not place in it
-    /// lends every slot.
+    /// Whether a call reads none of the refcounted slots of its argument
+    /// `arg` at a position with a read-slot row. Such a position reads only
+    /// the argument's inline bytes, like a scalar field read, so it needs the
+    /// argument's representation rather than a live unit (design.md "Borrowed
+    /// Read Slots").
+    fn readsOnlyRepresentation(self: *Certifier, reads: ReadSlots, arg: LIR.LocalId) Allocator.Error!bool {
+        if (!self.isRc(arg) or !self.isInlineAggregateRepresentation(arg)) return false;
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, arg) orelse return false;
+        var slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
+        defer slots.deinit(self.allocator);
+        try fields.appendRcSlots(self.allocator, &slots);
+        for (slots.items) |slot| if (reads.has(self.store, slot.slot)) return false;
+        return true;
+    }
+
+    /// The read-slot row of `call`'s position `index`, in the slots of its
+    /// argument there, or null when the callee may read every slot or the
+    /// argument has more slots than a row counts.
     fn directReadSlots(self: *Certifier, call: *const DirectCall, index: usize) ?u64 {
         const reads = self.sigs.paramReadSlots(call.proc, index) orelse return null;
         const slots = arc_read_slots.ParamSlots.of(self.store, self.layouts, call, index) orelse return null;
@@ -7213,7 +7294,7 @@ const Certifier = struct {
         const required = try self.requiredClaims(container) orelse return;
         if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
             self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return;
+            try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe)) return;
         const units: u32 = @intCast(@max(state.balanceOf(container), 1));
         var slot = first;
         while (slot < first + count) : (slot += 1) {
@@ -7250,7 +7331,6 @@ const Certifier = struct {
         var list_reads = std.AutoHashMapUnmanaged(u32, u64).empty;
         defer list_reads.deinit(self.allocator);
         for (rows) |row| {
-            if (self.current_sig.paramMode(row.position) != .borrowed) continue;
             if (row.position >= GuardedList.borrowLen(params)) return self.fail("read-slot row named absent parameter position {d}", .{row.position});
             const param = GuardedList.at(params, row.position);
             if (arc_read_slots.trackedSlotCount(self.store, self.layouts, param) == null) {
@@ -7311,7 +7391,7 @@ const Certifier = struct {
                         if (!aliases.contains(@backingInt(assign.op.source))) continue;
                         break :blk switch (assign.op.kind) {
                             .local => if (arc_read_slots.sameSlots(self.store, assign.target, param)) continue else ~@as(u64, 0),
-                            .field => if (self.isListRepresentation(assign.target)) 0 else arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target),
+                            .field => if (self.isListRepresentation(assign.target)) 0 else self.viewReadSlots(assign, row.position),
                             .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
                         };
                     },
@@ -7386,6 +7466,20 @@ const Certifier = struct {
                 }
             }
         }
+    }
+
+    /// The slots of a parameter at `position` that its field read `assign`
+    /// reads. An owned parameter's unread slots start out claimed, so a view
+    /// of a field holding some of them, whose shell names them, can only be
+    /// read for the others.
+    fn viewReadSlots(self: *const Certifier, assign: @FieldType(LIR.CFStmt, "assign_ref"), position: usize) u64 {
+        const read = arc_read_slots.fieldSlots(self.store, self.layouts, assign.op.source, assign.op.index, assign.target);
+        if (self.current_sig.paramMode(position) != .owned) return read;
+        const first = arc_dismantle.ProductFields.of(self.store, self.layouts, assign.op.source).?.slotBase(assign.op.index);
+        const shell = self.store.getU32Span(self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields);
+        var absent: u64 = 0;
+        for (0..shell.len) |index| absent |= @as(u64, 1) << @intCast(first + GuardedList.at(shell, index));
+        return read & ~absent;
     }
 
     /// The slots a statement reads through the aliases of a parameter and
@@ -7488,7 +7582,7 @@ const Certifier = struct {
         if (!taken) return true;
         if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
             self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, try self.valueWalkScratch(), null, .observe)) return true;
+            try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe)) return true;
         return false;
     }
 
@@ -7694,7 +7788,12 @@ const Certifier = struct {
         // while it still reads its borrowed ones.
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
             if (callee_sig.paramMode(index) != .owned) continue;
-            const value = try self.requireLive(state, GuardedList.at(arg_locals, index));
+            const arg = GuardedList.at(arg_locals, index);
+            const reads = try self.requireReadSlots(direct, index);
+            const value = if (reads != null and try self.readsOnlyRepresentation(reads.?, arg))
+                try self.requireAggregateRepresentation(state, arg)
+            else
+                try self.requireLive(state, arg);
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
         }
         if (restitutable_mask != 0) {
@@ -7718,7 +7817,12 @@ const Certifier = struct {
             else
                 state.valueOf(arg);
             const bit = arc_sig.paramBit(index);
-            if (bit != null and (restitutable_mask & bit.?) != 0) {
+            if (try self.requireReadSlots(direct, index)) |reads| {
+                if (bit != null and (restitutable_mask & bit.?) != 0) {
+                    return self.fail("outcome restitution named position {d}, which its callee does not receive whole", .{index});
+                }
+                try self.consumeReadSlots(state, value, arg, reads);
+            } else if (bit != null and (restitutable_mask & bit.?) != 0) {
                 var mutations = std.ArrayList(OwnershipMutation).empty;
                 defer mutations.deinit(self.allocator);
                 try self.consumeUnitRecording(state, value, arg, &mutations);
@@ -7734,7 +7838,8 @@ const Certifier = struct {
         for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
             if (callee_sig.paramMode(index) != .borrowed) continue;
             const arg = GuardedList.at(arg_locals, index);
-            arg_values_buffer[index] = if (try self.lendsOnlyRepresentation(direct, callee_sig, index, arg))
+            const reads = try self.requireReadSlots(direct, index);
+            arg_values_buffer[index] = if (reads != null and try self.readsOnlyRepresentation(reads.?, arg))
                 try self.requireAggregateRepresentation(state, arg)
             else
                 try self.requireLive(state, arg);
@@ -13858,13 +13963,88 @@ test "certify reads an open record parameter's row through the slots its call re
         try testing.expectError(error.Certification, certifyOpenRecordCallAfterTake(&f, 1, .{ 1, 0 }));
         try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
     }
-    // A call that records nothing lends every slot.
+    // A call must record where the slots of an argument lie in a parameter
+    // its callee reads part of.
     {
         var f = try CertifyTest.init(testing.allocator);
         defer f.deinit();
         try testing.expectError(error.Certification, certifyOpenRecordCallAfterTake(&f, 0, null));
-        try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+        try testing.expect(std.mem.find(u8, f.diag.message(), "does not say where the slots") != null);
     }
+}
+
+/// Certifies `caller() { pair = {a, b}; n = helper(pair); n }`, where `helper`
+/// owns the pair under a row naming only slot 1, releases that slot's unit,
+/// and with `helper_releases_unread` the other's too. The caller releases the
+/// unit of slot 0 where `caller_releases` says.
+fn certifyOwnedReadSlotCall(f: *CertifyTest, caller_releases: enum { before_call, after_call, never }, helper_releases_unread: bool) CertifyError!void {
+    const param = try f.local(f.pair_str);
+    const y = try f.local(.str);
+    const read_count = try f.local(.i64);
+    const release_read = try f.decrefStmt(y, .str, try f.assignI64(read_count, try f.ret(read_count)));
+    var helper_body = try takeFieldStmt(f, y, param, 1, release_read);
+    if (helper_releases_unread) {
+        const z = try f.local(.str);
+        helper_body = try takeFieldStmt(f, z, param, 0, try f.decrefStmt(z, .str, helper_body));
+    }
+    const helper = try f.addProc(&.{param}, helper_body, .i64);
+
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const x = try f.local(.str);
+    const count = try f.local(.i64);
+    var after = try f.ret(count);
+    if (caller_releases == .after_call) after = try takeFieldStmt(f, x, pair, 0, try f.decrefStmt(x, .str, after));
+    var call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{pair}),
+        .next = after,
+    } }, .test_fixture);
+    if (caller_releases == .before_call) call = try takeFieldStmt(f, x, pair, 0, try f.decrefStmt(x, .str, call));
+    const make_pair = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = pair,
+        .fields = try f.store.addLocalSpan(&.{ a, b }),
+        .next = call,
+    } }, .test_fixture);
+    const body = try f.assignStr(a, try f.assignStr(b, make_pair));
+    _ = try f.addProc(&.{}, body, .i64);
+
+    const sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = 0b10 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify moves only the read slots into an owned position with a read-slot row" {
+    {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        try certifyOwnedReadSlotCall(&f, .before_call, false);
+    }
+    {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        try certifyOwnedReadSlotCall(&f, .after_call, false);
+    }
+}
+
+test "certify flags a caller that forgets the slots its owning callee never reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyOwnedReadSlotCall(&f, .never, false));
+}
+
+test "certify flags an owned parameter's release of a slot its row says it never reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyOwnedReadSlotCall(&f, .before_call, true));
 }
 
 /// pair = {a, b}; x = pair.0 (take); release x; y = pair.1 (take); release y;

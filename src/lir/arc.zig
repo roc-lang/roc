@@ -1358,6 +1358,7 @@ const ArcLaneScratch = struct {
     transfer_positions: std.ArrayList(u32) = .empty,
     retain_args: std.ArrayList(LIR.LocalId) = .empty,
     kept_retains: std.ArrayList(PreRetain) = .empty,
+    arg_releases: std.ArrayList(ReleaseDecision) = .empty,
     dismantle_temps: std.ArrayList(LIR.LocalId) = .empty,
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
 
@@ -1374,6 +1375,7 @@ const ArcLaneScratch = struct {
         self.transfer_positions.deinit(self.allocator);
         self.retain_args.deinit(self.allocator);
         self.kept_retains.deinit(self.allocator);
+        self.arg_releases.deinit(self.allocator);
         self.dismantle_temps.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
     }
@@ -1384,6 +1386,7 @@ const ArcLaneScratch = struct {
         self.transfer_positions.clearRetainingCapacity();
         self.retain_args.clearRetainingCapacity();
         self.kept_retains.clearRetainingCapacity();
+        self.arg_releases.clearRetainingCapacity();
         self.dismantle_temps.clearRetainingCapacity();
         self.dyn_operands.clearRetainingCapacity();
     }
@@ -1928,7 +1931,11 @@ const EmissionOwner = struct {
         for (0..GuardedList.borrowLen(emit_params_for_owned)) |position| {
             const param = GuardedList.at(emit_params_for_owned, position);
             if (emit_sig.paramMode(position) == .owned) {
-                if (inserter.localContainsRefcounted(param)) try owned.set(param);
+                if (!inserter.localContainsRefcounted(param)) continue;
+                // A procedure that reads none of the parameter's stored
+                // units receives none.
+                if (inserter.dismantleFor(param)) |container| if (container.full_mask == 0) continue;
+                try owned.set(param);
             }
         }
 
@@ -2420,6 +2427,46 @@ const ReleaseDecision = union(enum) {
         condition: LIR.LocalId,
         condition_mask: u64,
     },
+    /// Release some slots of a product before a call that owns the others.
+    slots: PartialArg,
+};
+
+/// Some ownership slots of a product: those in committed pieces of its
+/// container, and of those, the ones a call position reads or the ones it
+/// does not.
+const SlotSet = struct {
+    /// Every slot when null.
+    pieces: ?struct { container: arc_dismantle.Container, mask: u64 } = null,
+    /// Every slot when null.
+    call: ?struct { position: CallSlots, read: bool } = null,
+
+    fn has(self: SlotSet, store: *const LirStore, slot: u32) bool {
+        if (self.pieces) |pieces| {
+            const piece = pieces.container.pieceOf(slot) orelse arcInvariant("ARC container pieces missed a refcounted slot");
+            if ((pieces.mask & (@as(u64, 1) << piece)) == 0) return false;
+        }
+        if (self.call) |call| return call.position.reads(store, slot) == call.read;
+        return true;
+    }
+};
+
+/// A call position whose callee reads only some of its parameter's slots
+/// (design.md "Borrowed Read Slots"): where the argument's slots lie in that
+/// parameter, and which of the parameter's slots are read.
+const CallSlots = struct {
+    slots: arc_read_slots.ParamSlots,
+    param_reads: u64,
+
+    fn reads(self: CallSlots, store: *const LirStore, arg_slot: u32) bool {
+        return self.slots.reads(store, self.param_reads, arg_slot);
+    }
+};
+
+/// Slots of product `source`, in the numbering of its own layout, whose
+/// stored units have the atomicity of `source`'s payloads.
+const PartialArg = struct {
+    source: LIR.LocalId,
+    slots: SlotSet,
 };
 
 /// One planned retain before a statement, with the solver decision that
@@ -2427,9 +2474,11 @@ const ReleaseDecision = union(enum) {
 const PreRetain = struct {
     local: LIR.LocalId,
     reason: LIR.RcReason,
-    /// Set at a whole-move site: `local` is a dismantled container, and only
-    /// these committed pieces of it are raised, through supply reads.
-    kept_pieces: ?u64 = null,
+    /// Set where only some of `local`'s stored units are raised, through
+    /// supply reads: at a whole-move site, the committed pieces the container
+    /// keeps, and at a call position whose callee reads only some slots,
+    /// those slots.
+    kept: ?SlotSet = null,
 };
 
 /// Statement and solver decision that cause an ARC-emitted RC statement. The
@@ -2451,6 +2500,8 @@ const ArcPlanStep = struct {
     /// Why `pre_release_extra` was filled: the tail-call frame release of an
     /// `assign_call`. Set by the planner that fills the list.
     pre_release_extra_reason: collections.OptionalEnum(LIR.RcReason) = .none,
+    /// Stored units of moving call arguments that the callee never reads.
+    arg_releases: PlanSpan = .{},
     pre_retain: PlanSpan = .{},
     retain_assign_ref_target: bool = true,
     take_assign_ref_target: bool = false,
@@ -2502,6 +2553,7 @@ const ArcPlanStep = struct {
         self.pre_release = null;
         self.pre_release_extra.len = 0;
         self.pre_release_extra_reason = .none;
+        self.arg_releases.len = 0;
         self.pre_retain.len = 0;
         self.retain_assign_ref_target = true;
         self.take_assign_ref_target = false;
@@ -2765,6 +2817,7 @@ const Inserter = struct {
     transfer_position_scratch: *std.ArrayList(u32) = undefined,
     retain_arg_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     kept_retain_scratch: *std.ArrayList(PreRetain) = undefined,
+    arg_release_scratch: *std.ArrayList(ReleaseDecision) = undefined,
     dyn_operand_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     lane_allocator: Allocator = undefined,
     /// Storage that dies when the current ARC task callback returns.
@@ -2774,7 +2827,11 @@ const Inserter = struct {
         retain_args: []const LIR.LocalId = &.{},
         /// Whole-move arguments: each passes the caller's unit to the callee,
         /// and the caller raises only the fields it reads after the call.
+        /// Also arguments whose callee reads only some slots, of which the
+        /// caller raises only those.
         kept_retains: []const PreRetain = &.{},
+        /// The stored units of moving arguments that the callee never reads.
+        releases: []const ReleaseDecision = &.{},
         /// Ownership vector the call site demands; differs from the callee's
         /// solved signature only when borrowed positions upgrade to moves.
         demanded: arc_sig.RcSig = arc_sig.RcSig.all_owned,
@@ -2817,6 +2874,7 @@ const Inserter = struct {
         self.transfer_position_scratch = &env.lane.transfer_positions;
         self.retain_arg_scratch = &env.lane.retain_args;
         self.kept_retain_scratch = &env.lane.kept_retains;
+        self.arg_release_scratch = &env.lane.arg_releases;
         self.dyn_operand_scratch = &env.lane.dyn_operands;
         self.dismantle_temps = &env.lane.dismantle_temps;
         self.lane_allocator = env.lane.allocator;
@@ -3082,6 +3140,7 @@ const Inserter = struct {
                 cause,
                 next,
             ),
+            .slots => |partial| try self.releaseSlots(partial.source, partial.source, partial.slots, cause, next),
         };
     }
 
@@ -3162,7 +3221,7 @@ const Inserter = struct {
         const container_unit = self.unitOf(if (placement) |view| view.root else self.solution.representationSourceOf(assign.op.source));
         const container = self.dismantleFor(container_unit) orelse
             arcInvariant("ARC residual representation-shell alias has no committed field domain");
-        if ((absent_mask & ~container.full_mask) != 0) {
+        if ((absent_mask & ~container.everyPiece()) != 0) {
             arcInvariant("ARC representation-shell alias exceeded its committed field domain");
         }
         const first: u32 = if (placement) |view| view.base else switch (self.completeProjectionPlace(container, target_layout)) {
@@ -3182,7 +3241,7 @@ const Inserter = struct {
         }
         var absent = std.ArrayList(u32).empty;
         defer absent.deinit(self.emission_allocator);
-        try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
+        try self.appendAbsentSlots(.{ .pieces = .{ .container = container, .mask = ~absent_mask } }, target_layout, first, first, &absent);
         return try self.store.addU32Span(absent.items);
     }
 
@@ -3599,6 +3658,9 @@ const Inserter = struct {
             const reason = step.pre_release_extra_reason.get() orelse arcInvariant("ARC plan step filled pre_release_extra without its reason");
             cloned = try self.materializeReleaseDecision(pre_release_extra[pre_release_index], .{ .stmt = at, .reason = reason }, cloned);
         }
+        for (step.arg_releases.of(ReleaseDecision, &self.arc_plans.releases)) |release| {
+            cloned = try self.materializeReleaseDecision(release, .{ .stmt = at, .reason = .unread_arg_slots }, cloned);
+        }
         if (step.preserve_consumed_args != 0) {
             const assign = stmt.assign_low_level;
             cloned = try self.retainMaskedArgs(assign.args, step.preserve_consumed_args, .{ .stmt = at, .reason = .low_level_consumed_arg_live }, cloned);
@@ -3727,13 +3789,13 @@ const Inserter = struct {
             const source_unit = self.unitOf(shell_source);
             if (self.dismantleFor(source_unit)) |container| {
                 if (owned.contains(source_unit)) {
-                    step.residual_shell_absent_mask = container.full_mask & ~owned.residualMask(source_unit);
+                    step.residual_shell_absent_mask = container.everyPiece() & ~owned.residualMask(source_unit);
                 } else {
                     // A dismantlable unit that is no longer in
                     // the path state leaves only its inline
                     // representation. Every committed RC field
                     // is absent from that shell.
-                    step.residual_shell_absent_mask = container.full_mask;
+                    step.residual_shell_absent_mask = container.everyPiece();
                 }
             } else if (!owned.contains(source_unit) and !self.isBindingBorrowed(source_unit)) {
                 // Complete-root transfer or whole release leaves
@@ -3799,7 +3861,7 @@ const Inserter = struct {
                                     // where the source keeps only some
                                     // fields.
                                     if (transfer.retain_target) {
-                                        if (try self.wholeMoveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source)) |retain| {
+                                        if (try self.wholeMoveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source, null)) |retain| {
                                             transfer.retain_target = false;
                                             try self.appendStepRetain(step, retain);
                                         }
@@ -3866,6 +3928,7 @@ const Inserter = struct {
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
                     for (transfer.args.kept_retains) |retain| try self.appendStepRetain(step, retain);
+                    try step.arg_releases.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.releases);
                     step.retain_call_result = transfer.retain_call_result;
                     step.call_callee = .some(assign.proc);
                     step.call_demanded = transfer.args.demanded;
@@ -3895,9 +3958,9 @@ const Inserter = struct {
                     const transfer = try self.transferForCall(&segment.owned, null, null, null, arc_sig.RcSig.all_owned, false, assign.args, assign_stmt.next, assign_stmt.target, assign.closure);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
-                    // Whole-move sites are solved at direct call statements
-                    // only.
-                    std.debug.assert(transfer.args.kept_retains.len == 0);
+                    // Whole-move sites are solved, and callees' read slots
+                    // known, at direct call statements only.
+                    std.debug.assert(transfer.args.kept_retains.len == 0 and transfer.args.releases.len == 0);
                     self.death_scratch.clearRetainingCapacity();
                     const owner = LIR.erasedCallOwner(assign);
                     if (self.ownsUnit(&segment.owned, owner) and !try self.groupUsedInPath(assign_stmt.next, owner)) {
@@ -4010,7 +4073,7 @@ const Inserter = struct {
                             const position8 = std.math.cast(u8, position) orelse break;
                             if (std.mem.findScalar(u32, self.transfer_position_scratch.items[0..transferred], position8) != null) continue;
                             const local = GuardedList.at(fields, position);
-                            if (try self.wholeMoveRetain(&segment.owned, segment.cursor, position, assign.fields, local)) |retain| {
+                            if (try self.wholeMoveRetain(&segment.owned, segment.cursor, position, assign.fields, local, null)) |retain| {
                                 try self.appendStepRetain(step, retain);
                                 try self.transfer_position_scratch.append(self.lane_allocator, position8);
                             }
@@ -6619,8 +6682,8 @@ const Inserter = struct {
         while (i > 0) {
             i -= 1;
             const cause: RcCause = .{ .stmt = stmt, .reason = retains[i].reason };
-            current = if (retains[i].kept_pieces) |kept|
-                try self.retainKeptPieces(retains[i].local, kept, cause, current)
+            current = if (retains[i].kept) |kept|
+                try self.retainSlots(retains[i].local, kept, cause, current)
             else
                 try self.retainLocalIfRc(retains[i].local, cause, current);
         }
@@ -7638,6 +7701,7 @@ const Inserter = struct {
     ) ResourceError!CallArgOwnership {
         self.retain_arg_scratch.clearRetainingCapacity();
         self.kept_retain_scratch.clearRetainingCapacity();
+        self.arg_release_scratch.clearRetainingCapacity();
         var demanded = callee_sig;
         const locals = self.store.getLocalSpan(span);
         // A call across emission units adapts to the callee's base signature,
@@ -7765,9 +7829,11 @@ const Inserter = struct {
         for (0..GuardedList.borrowLen(locals)) |position| {
             const local = GuardedList.at(locals, position);
             if (!self.localContainsRefcounted(local)) continue;
+            const call_slots = self.callSlotsAt(call_stmt, callee, position);
             if (call_stmt) |stmt_id| {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
+                    if (call_slots) |slots| try self.releaseUnreadSlots(local, null, slots);
                     if (outcome_admissible and position < arc_sig.tracked_param_count) {
                         if (receipts[position]) |receipt| try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, receipt);
                     }
@@ -7793,20 +7859,6 @@ const Inserter = struct {
                 // variant from, so the caller keeps ownership here.
                 if (callee) |direct| {
                     if (self.solution.isPinnedProc(direct)) continue;
-                }
-                // A container that has given a field away no longer holds a
-                // unit of every field, so it lends its remaining fields to
-                // a callee that never reads the others and cannot move
-                // (design.md "Borrowed Read Slots").
-                if (owned.contains(self.unitOf(local)) and
-                    owned.residualMask(self.unitOf(local)) != owned.fullResidualMask(self.unitOf(local)))
-                {
-                    // Dismantling observes every piece of a container at a
-                    // recursive tail transfer and at a position whose owned
-                    // variant takes a field, so no take precedes either.
-                    if (tail_call) |fact| std.debug.assert(fact.argumentOutlivesScc(position, self.current_sig));
-                    if (callee) |direct| std.debug.assert(!same_unit or (self.dismantles.ownedOnlyParamBenefits(direct) & bit) == 0);
-                    continue;
                 }
                 const requires_tail_transfer = if (tail_call) |fact|
                     !fact.argumentOutlivesScc(position, self.current_sig)
@@ -7847,7 +7899,7 @@ const Inserter = struct {
                 // the container raises only the fields still read.
                 if (enables_field_take and !can_transfer and !requires_tail_transfer and tail_call == null) {
                     if (call_stmt) |stmt_id| {
-                        if (try self.wholeMoveRetain(owned, stmt_id, position, span, local)) |retain| {
+                        if (try self.wholeMoveRetain(owned, stmt_id, position, span, local, call_slots)) |retain| {
                             demanded.borrowed_params &= ~bit;
                             if (return_borrows_param) {
                                 demanded.ret_mode = .owned;
@@ -7869,12 +7921,12 @@ const Inserter = struct {
                     demanded.unique_params |= bit;
                 }
                 if (can_transfer) {
-                    try owned.unset(owner);
+                    try self.moveArgument(owned, local, call_slots);
                 } else {
                     // The original carrier cannot move (for example, two
                     // positions name it). Manufacture the callee's unit, then
                     // the tail boundary releases the carrier before the call.
-                    try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    try self.retainArgument(local, call_slots);
                 }
                 continue;
             }
@@ -7892,6 +7944,9 @@ const Inserter = struct {
             // Dismantle analysis records a field receipt only where the call
             // admits its outcome convention, which then always restores it.
             if (field_receipt != null and receipt == null) arcInvariant("ARC field receipt reached a call that did not admit its outcome convention");
+            // Outcome conventions name only parameters solved owned, and
+            // read-slot rows only ones solved borrowed.
+            if (receipt != null and call_slots != null) arcInvariant("ARC outcome convention hands back a position its callee does not receive whole");
             if (receipt) |resource| {
                 if (resource == .release) {
                     // No place receives the unit the callee hands back, so
@@ -7941,11 +7996,11 @@ const Inserter = struct {
                 {
                     demanded.unique_params |= arc_sig.paramBit(position).?;
                 }
-                try owned.unset(owner);
+                try self.moveArgument(owned, local, call_slots);
             } else {
                 const kept: ?PreRetain = if (call_stmt) |stmt_id|
                     if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
-                        try self.wholeMoveRetain(owned, stmt_id, position, span, local)
+                        try self.wholeMoveRetain(owned, stmt_id, position, span, local, call_slots)
                     else
                         null
                 else
@@ -7953,7 +8008,7 @@ const Inserter = struct {
                 if (kept) |retain| {
                     try self.kept_retain_scratch.append(self.lane_allocator, retain);
                 } else {
-                    try self.retain_arg_scratch.append(self.lane_allocator, local);
+                    try self.retainArgument(local, call_slots);
                 }
             }
         }
@@ -7965,8 +8020,59 @@ const Inserter = struct {
         return .{
             .retain_args = self.retain_arg_scratch.items,
             .kept_retains = self.kept_retain_scratch.items,
+            .releases = self.arg_release_scratch.items,
             .demanded = demanded,
         };
+    }
+
+    /// The slots `call_stmt`'s callee reads of its parameter at `position`,
+    /// or null when it receives the argument whole.
+    fn callSlotsAt(self: *const Inserter, call_stmt: ?LIR.CFStmtId, callee: ?LIR.LirProcSpecId, position: usize) ?CallSlots {
+        const param_reads = self.solution.sigTable().paramReadSlots(callee orelse return null, position) orelse return null;
+        const call = &self.store.getCFStmtImmediate(call_stmt orelse arcInvariant("ARC planned a direct call without its statement")).assign_call;
+        const slots = arc_read_slots.ParamSlots.of(self.store, self.layouts, call, position) orelse
+            arcInvariant("a call does not say where its argument's slots lie in a parameter its callee reads part of");
+        return .{ .slots = slots, .param_reads = param_reads };
+    }
+
+    /// Move the unit of argument `local` into a call. A callee that reads
+    /// only some slots receives only those units, and the call releases the
+    /// others that the argument still holds.
+    fn moveArgument(self: *Inserter, owned: *OwnedSet, local: LIR.LocalId, call_slots: ?CallSlots) ResourceError!void {
+        const owner = self.unitOf(local);
+        if (call_slots) |slots| {
+            // A complete projection of the owner numbers slots of its own,
+            // and moves only while the owner is intact.
+            const same_slots = arc_read_slots.sameSlots(self.store, local, owner);
+            const full = owned.fullResidualMask(owner);
+            if (!same_slots and owned.residualMask(owner) != full) arcInvariant("ARC moved a projection of a container that gave a field away");
+            const held: @FieldType(SlotSet, "pieces") = if (same_slots and full != 0) .{
+                .container = self.dismantleFor(owner) orelse arcInvariant("ARC residual argument had no committed container"),
+                .mask = owned.residualMask(owner),
+            } else null;
+            try self.releaseUnreadSlots(local, held, slots);
+        }
+        try owned.unset(owner);
+    }
+
+    /// Release, before the call being planned, the slots of argument `local`
+    /// in `held` that its callee never reads.
+    fn releaseUnreadSlots(self: *Inserter, local: LIR.LocalId, held: @FieldType(SlotSet, "pieces"), slots: CallSlots) ResourceError!void {
+        try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
+            .source = local,
+            .slots = .{ .pieces = held, .call = .{ .position = slots, .read = false } },
+        } });
+    }
+
+    /// Raise a unit of argument `local` for the call being planned: of the
+    /// slots its callee reads, when it does not read all of them.
+    fn retainArgument(self: *Inserter, local: LIR.LocalId, call_slots: ?CallSlots) ResourceError!void {
+        const slots = call_slots orelse return try self.retain_arg_scratch.append(self.lane_allocator, local);
+        try self.kept_retain_scratch.append(self.lane_allocator, .{
+            .local = local,
+            .reason = .owned_param_demand,
+            .kept = .{ .call = .{ .position = slots, .read = true } },
+        });
     }
 
     /// Record a finalized demand without assigning a coordinator identity.
@@ -8707,10 +8813,12 @@ const Inserter = struct {
     /// again afterwards needs a second unit. At a whole-move site the
     /// receiver takes the aggregate's original unit, and the aggregate keeps
     /// a unit of only the fields read after the statement, raised field by
-    /// field (`retainKeptPieces`). The fields nothing reads afterwards are
-    /// never raised, so the receiver holds their only unit. Returns that
-    /// retain and removes the given-up fields from the aggregate's residual
-    /// mask, or null when the operand keeps its ordinary whole retain.
+    /// field (`retainSlots`). The fields nothing reads afterwards are never
+    /// raised, so the receiver holds their only unit. A callee that reads
+    /// only `call_slots` receives only those: the aggregate gives up and
+    /// raises none of the others. Returns that retain and removes the
+    /// given-up fields from the aggregate's residual mask, or null when the
+    /// operand keeps its ordinary retain.
     fn wholeMoveRetain(
         self: *Inserter,
         owned: *OwnedSet,
@@ -8718,6 +8826,7 @@ const Inserter = struct {
         position: usize,
         span: ?LIR.LocalSpan,
         local: LIR.LocalId,
+        call_slots: ?CallSlots,
     ) ResourceError!?PreRetain {
         const plan = self.dismantles.wholeMoveSiteAt(stmt, position) orelse return null;
         const root = self.unitOf(plan.root);
@@ -8741,10 +8850,29 @@ const Inserter = struct {
         if (span) |operands| {
             if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
-        if (owned.residualMask(root) != container.full_mask) return null;
-        if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
-        try owned.takeResidualField(root, plan.field_mask);
-        return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept_pieces = container.full_mask & ~plan.field_mask };
+        const residual = owned.residualMask(root);
+        const slots = call_slots orelse {
+            if (residual != container.full_mask) return null;
+            if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
+            try owned.takeResidualField(root, plan.field_mask);
+            return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept = .{
+                .pieces = .{ .container = container, .mask = container.full_mask & ~plan.field_mask },
+            } };
+        };
+        var read_pieces: u64 = 0;
+        for (container.pieces, 0..) |piece, index| {
+            for (piece.first..piece.end()) |slot| {
+                if (slots.reads(self.store, @intCast(slot))) read_pieces |= @as(u64, 1) << @intCast(index);
+            }
+        }
+        if ((residual & read_pieces) != read_pieces) return null;
+        const given = plan.field_mask & read_pieces;
+        try owned.takeResidualField(root, given);
+        try self.releaseUnreadSlots(root, .{ .container = container, .mask = given }, slots);
+        return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept = .{
+            .pieces = .{ .container = container, .mask = read_pieces & ~given },
+            .call = .{ .position = slots, .read = true },
+        } };
     }
 
     /// Moves the committed field unit out of the container's residual mask
@@ -8819,15 +8947,15 @@ const Inserter = struct {
     fn dismantleContainer(self: *Inserter, local: LIR.LocalId, container: arc_dismantle.Container, residual_mask: u64, extent: ReleaseExtent, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
         if ((residual_mask & ~container.full_mask) != 0) arcInvariant("ARC residual release exceeded its committed aggregate field domain");
         if (container.payload_view) |view| return try self.dismantleUnion(local, container, view, residual_mask, extent, cause, next);
-        // A path that took nothing still holds every stored unit, which one
-        // whole release covers exactly.
-        if (residual_mask == container.full_mask) return try self.store.addCFStmt(.{ .decref = .{
+        // A path that took nothing of a container that arrived whole still
+        // holds every stored unit, which one whole release covers exactly.
+        if (residual_mask == container.everyPiece()) return try self.store.addCFStmt(.{ .decref = .{
             .value = local,
             .rc = try self.store.addRcHelperRef(self.rcHelperForLocal(.decref, local)),
             .atomicity = self.rcAtomicity(local),
             .next = next,
         } }, self.rcOrigin(cause, .decref, local));
-        return try self.releaseResidualFields(local, local, container, residual_mask, cause, next);
+        return try self.releaseSlots(local, local, .{ .pieces = .{ .container = container, .mask = residual_mask } }, cause, next);
     }
 
     /// Release a dismantled tag union. The death point cannot name the
@@ -8858,7 +8986,7 @@ const Inserter = struct {
         } }, self.rcOrigin(cause, .decref, local));
         if (extent == .container and residual_mask == container.full_mask) return other_variant;
 
-        const arm = try self.releaseResidualFields(local, view.view, container, residual_mask, cause, next);
+        const arm = try self.releaseSlots(local, view.view, .{ .pieces = .{ .container = container, .mask = residual_mask } }, cause, next);
         const discriminant = try self.store.addLocal(.{ .layout_idx = .u32 });
         try self.dismantle_temps.append(self.lane_allocator, discriminant);
         const branches = try self.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
@@ -8878,49 +9006,41 @@ const Inserter = struct {
         } }, self.dismantleOrigin(cause, local));
     }
 
-    /// Read each residual refcounted field of `fields_source` into a
-    /// temporary and release it. `local` names the container whose
-    /// atomicity covers the stored payloads; for a tag union it differs from
-    /// the payload view the fields are read through.
-    fn releaseResidualFields(
+    /// Read each refcounted field of `fields_source` whose slots are in
+    /// `slots` into a temporary and release it. `local` names the container
+    /// whose atomicity covers the stored payloads; for a tag union it differs
+    /// from the payload view the fields are read through.
+    fn releaseSlots(
         self: *Inserter,
         local: LIR.LocalId,
         fields_source: LIR.LocalId,
-        container: arc_dismantle.Container,
-        residual_mask: u64,
+        slots: SlotSet,
         cause: RcCause,
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
-        return try self.releaseResidualSlots(local, fields_source, container.layout_idx, 0, container, residual_mask, cause, next);
+        return try self.releaseSlotsFrom(local, fields_source, 0, slots, cause, next);
     }
 
-    /// Raise the committed `kept` pieces of the dismantled container `local`
-    /// (`wholeMoveRetain`): each field whose slots are all kept is read with
-    /// a supply stamp (`LIR.TakeKind.supply`) and its read retained, which
-    /// gives the container one more unit of exactly those slots. A struct
-    /// field holding only some kept slots is itself read with a supply stamp
-    /// and raised field by field.
-    fn retainKeptPieces(self: *Inserter, local: LIR.LocalId, kept: u64, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
-        if (kept == 0) return next;
-        const container = self.dismantleFor(local) orelse arcInvariant("ARC kept-field retain had no committed container");
-        if ((kept & ~container.full_mask) != 0) arcInvariant("ARC kept-field retain exceeded its committed aggregate field domain");
-        return try self.retainKeptSlots(local, local, container.layout_idx, 0, container, kept, cause, next);
+    /// Raise the stored units of `local` in `kept`: each field whose slots
+    /// are all kept is read with a supply stamp (`LIR.TakeKind.supply`) and
+    /// its read retained, which gives `local` one more unit of exactly those
+    /// slots. A struct field holding only some kept slots is itself read with
+    /// a supply stamp and raised field by field.
+    fn retainSlots(self: *Inserter, local: LIR.LocalId, kept: SlotSet, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        return try self.retainSlotsFrom(local, local, 0, kept, cause, next);
     }
 
     /// Raise the kept stored units of the struct `source`, whose slots start
-    /// at `slot_base` among the container's (`retainKeptPieces`).
-    fn retainKeptSlots(
+    /// at `slot_base` among those of `local` (`retainSlots`).
+    fn retainSlotsFrom(
         self: *Inserter,
         local: LIR.LocalId,
         source: LIR.LocalId,
-        layout_idx: layout_mod.Idx,
         slot_base: u32,
-        container: arc_dismantle.Container,
-        kept: u64,
+        kept: SlotSet,
         cause: RcCause,
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
-        std.debug.assert(self.store.getLocal(source).layout_idx == layout_idx);
         const atomicity = self.rcAtomicity(local);
         const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, source) orelse arcInvariant("kept product has no ownership shape");
         var tail = next;
@@ -8932,16 +9052,18 @@ const Inserter = struct {
             if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
             const first = slot_base + fields.slotBaseAt(@intCast(index));
             var coverage: SlotCoverage = .{};
-            self.residualCoverage(container, kept, field.layout, first, &coverage);
-            if (!coverage.residual) continue;
+            self.slotCoverage(kept, field.layout, first, &coverage);
+            if (!coverage.in) continue;
             // A supply read borrows the field in place.
             const temp = try self.store.addLocal(.{
                 .layout_idx = field.layout,
                 .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = .view } else null,
             });
             try self.dismantle_temps.append(self.lane_allocator, temp);
-            if (coverage.absent) {
-                tail = try self.retainKeptSlots(local, temp, field.layout, first, container, kept, cause, tail);
+            var extra: LIR.RefExtra = .{ .take_kind = .supply };
+            if (coverage.out) {
+                tail = try self.retainSlotsFrom(local, temp, first, kept, cause, tail);
+                extra.residual_shell_absent_fields = try self.absentFieldSlots(kept, field.layout, first);
             } else {
                 const rc = self.rcHelperForLocal(.incref, temp);
                 tail = try addCanonicalRetain(self.store, temp, rc, atomicity, 1, self.rcOrigin(cause, .incref, local), tail);
@@ -8949,25 +9071,24 @@ const Inserter = struct {
             tail = try self.store.addCFStmt(.{ .assign_ref = .{
                 .target = temp,
                 .op = LIR.RefOp.field(source, @intCast(field.index)),
-                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = .supply }),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, extra),
                 .next = tail,
             } }, self.dismantleOrigin(cause, local));
         }
         return tail;
     }
 
-    /// Which of a field's refcounted slots its container still holds.
+    /// Whether a field has refcounted slots in a slot set, and outside it.
     const SlotCoverage = struct {
-        residual: bool = false,
-        absent: bool = false,
+        in: bool = false,
+        out: bool = false,
     };
 
-    /// The residual coverage of the refcounted slots of a value of
-    /// `layout_idx` whose slots start at `slot_base` in `container`.
-    fn residualCoverage(
+    /// The coverage by `slots` of the refcounted slots of a value of
+    /// `layout_idx` whose slots start at `slot_base` among the set's.
+    fn slotCoverage(
         self: *const Inserter,
-        container: arc_dismantle.Container,
-        residual_mask: u64,
+        slots: SlotSet,
         layout_idx: layout_mod.Idx,
         slot_base: u32,
         coverage: *SlotCoverage,
@@ -8975,25 +9096,35 @@ const Inserter = struct {
         const layout_val = self.layouts.getLayout(layout_idx);
         if (!self.layouts.layoutContainsRefcounted(layout_val)) return;
         if (layout_val.tag != .struct_) {
-            const piece = container.pieceOf(slot_base) orelse arcInvariant("ARC container pieces missed a refcounted slot");
-            if ((residual_mask & (@as(u64, 1) << piece)) != 0) coverage.residual = true else coverage.absent = true;
+            if (slots.has(self.store, slot_base)) coverage.in = true else coverage.out = true;
             return;
         }
         const info = self.layouts.getStructInfo(layout_val);
         for (0..info.fields.len) |index| {
             const field = info.fields.get(@intCast(index));
             if (field.is_padding) continue;
-            self.residualCoverage(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), coverage);
+            self.slotCoverage(slots, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), coverage);
         }
     }
 
+    /// The refcounted slots of a value of `layout_idx`, whose slots start at
+    /// `slot_base` among those of `slots`, that are outside it, in the
+    /// value's own numbering: the residual shell of a view only the others
+    /// are read through. Only builds that read shells compute them.
+    fn absentFieldSlots(self: *Inserter, slots: SlotSet, layout_idx: layout_mod.Idx, slot_base: u32) ResourceError!LIR.U32Span {
+        if (!residualShellsAreRead()) return .empty();
+        var absent = std.ArrayList(u32).empty;
+        defer absent.deinit(self.emission_allocator);
+        try self.appendAbsentSlots(slots, layout_idx, slot_base, slot_base, &absent);
+        return try self.store.addU32Span(absent.items);
+    }
+
     /// Append the refcounted slots of a value of `layout_idx` (slots from
-    /// `slot_base` in `container`) the container no longer holds, numbered
+    /// `slot_base` among those of `slots`) that are outside `slots`, numbered
     /// from `shell_base`.
     fn appendAbsentSlots(
         self: *Inserter,
-        container: arc_dismantle.Container,
-        residual_mask: u64,
+        slots: SlotSet,
         layout_idx: layout_mod.Idx,
         slot_base: u32,
         shell_base: u32,
@@ -9002,36 +9133,32 @@ const Inserter = struct {
         const layout_val = self.layouts.getLayout(layout_idx);
         if (!self.layouts.layoutContainsRefcounted(layout_val)) return;
         if (layout_val.tag != .struct_) {
-            const piece = container.pieceOf(slot_base) orelse arcInvariant("ARC container pieces missed a refcounted slot");
-            if ((residual_mask & (@as(u64, 1) << piece)) == 0) try absent.append(self.emission_allocator, slot_base - shell_base);
+            if (!slots.has(self.store, slot_base)) try absent.append(self.emission_allocator, slot_base - shell_base);
             return;
         }
         const info = self.layouts.getStructInfo(layout_val);
         for (0..info.fields.len) |index| {
             const field = info.fields.get(@intCast(index));
             if (field.is_padding) continue;
-            try self.appendAbsentSlots(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), shell_base, absent);
+            try self.appendAbsentSlots(slots, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), shell_base, absent);
         }
     }
 
-    /// Release the residual stored units of the struct `source`, whose slots
-    /// start at `slot_base` among the container's. A field all of whose
-    /// refcounted slots are residual is taken whole into a temporary and
-    /// released through its layout's helper; a struct field holding only
-    /// some is read as a view, marked with the slots it no longer holds, and
-    /// released field by field.
-    fn releaseResidualSlots(
+    /// Release the stored units in `slots` of the struct `source`, whose
+    /// slots start at `slot_base` among the set's. A field all of whose
+    /// refcounted slots are released is taken whole into a temporary and
+    /// released through its layout's helper; a struct field with only some
+    /// released is read as a view, marked with the slots it no longer holds,
+    /// and released field by field.
+    fn releaseSlotsFrom(
         self: *Inserter,
         local: LIR.LocalId,
         source: LIR.LocalId,
-        layout_idx: layout_mod.Idx,
         slot_base: u32,
-        container: arc_dismantle.Container,
-        residual_mask: u64,
+        slots: SlotSet,
         cause: RcCause,
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
-        std.debug.assert(self.store.getLocal(source).layout_idx == layout_idx);
         const atomicity = self.rcAtomicity(local);
         const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, source) orelse arcInvariant("residual product has no ownership shape");
         var tail = next;
@@ -9043,8 +9170,8 @@ const Inserter = struct {
             if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
             const first = slot_base + fields.slotBaseAt(@intCast(index));
             var coverage: SlotCoverage = .{};
-            self.residualCoverage(container, residual_mask, field.layout, first, &coverage);
-            if (!coverage.residual) continue;
+            self.slotCoverage(slots, field.layout, first, &coverage);
+            if (!coverage.in) continue;
             // A boxable field leaves its slot when it is taken, so its
             // temporary holds the value in storage of its own.
             const temp = try self.store.addLocal(.{
@@ -9053,17 +9180,14 @@ const Inserter = struct {
             });
             try self.dismantle_temps.append(self.lane_allocator, temp);
             const read_op: LIR.RefOp = LIR.RefOp.field(source, @intCast(field.index));
-            if (coverage.absent) {
+            if (coverage.out) {
                 std.debug.assert(!field.boxable);
-                tail = try self.releaseResidualSlots(local, temp, field.layout, first, container, residual_mask, cause, tail);
-                var absent = std.ArrayList(u32).empty;
-                defer absent.deinit(self.emission_allocator);
-                if (residualShellsAreRead()) try self.appendAbsentSlots(container, residual_mask, field.layout, first, first, &absent);
+                tail = try self.releaseSlotsFrom(local, temp, first, slots, cause, tail);
                 tail = try self.store.addCFStmt(.{ .assign_ref = .{
                     .target = temp,
                     .op = read_op,
                     .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{
-                        .residual_shell_absent_fields = try self.store.addU32Span(absent.items),
+                        .residual_shell_absent_fields = try self.absentFieldSlots(slots, field.layout, first),
                     }),
                     .next = tail,
                 } }, self.dismantleOrigin(cause, local));
@@ -10629,6 +10753,15 @@ const ArcTest = struct {
             try body_clone.appendSuccessors(&self.store, &stack, current, self.allocator);
         }
         return mask;
+    }
+
+    fn countIncrefs(self: *const ArcTest) usize {
+        var count: usize = 0;
+        for (0..self.store.cfStmtCount()) |stmt_index| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+            if (stmt.* == .incref) count += 1;
+        }
+        return count;
     }
 
     fn countAllRc(self: *const ArcTest) usize {
@@ -12514,26 +12647,31 @@ test "RC borrowed alias of a parameter names the slots its procedure never reads
     try testing.expectEqualSlices(u32, &.{0}, shell);
 }
 
-test "RC field take waits for a borrowed call forwarding to a position dismantling made owned" {
+/// `inner(p) = { t = p.field; consume(t); 1 }`, exported, so its owned
+/// variant's take of `field` makes dismantling own its parameter. Its solved
+/// signature borrows the pair.
+fn addOwningPairReader(f: *ArcTest, field: u32) Allocator.Error!LIR.LirProcSpecId {
+    const param = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const consumed = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const one = try f.assignI64(count, 1, try f.ret(count));
+    const consume = try f.assignCall(consumed, &.{taken}, one);
+    const body = try f.assignRefField(taken, param, field, consume);
+    const inner = try f.addProc(&.{param}, body, .i64);
+    f.store.getProcSpecPtr(inner).exported = true;
+    return inner;
+}
+
+/// Builds `caller() { pair = {[], []}; taken = pair.0; grown = consume(taken);
+/// n = outer(pair); {grown, pair.1} }`, where `outer` borrows the pair,
+/// forwards it to a procedure that owns it and takes field `inner_takes`, and
+/// reads field 1 afterwards. Returns the retains of `taken`.
+fn retainsBeforeOwningForward(inner_takes: u32) (Allocator.Error || ArcTest.ExpectError)!usize {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
+    const inner = try addOwningPairReader(&f, inner_takes);
 
-    // inner(p) = { t = p.1; consume(t); 1 } is exported, so its owned
-    // variant's take of field 1 makes dismantling own its parameter. Its
-    // phase-one signature borrowed the pair and read only field 1.
-    const inner_param = try f.local(f.pair_list);
-    const inner_field = try f.local(f.list_i64);
-    const inner_consumed = try f.local(f.list_i64);
-    const inner_count = try f.local(.i64);
-    const inner_ret = try f.ret(inner_count);
-    const inner_one = try f.assignI64(inner_count, 1, inner_ret);
-    const inner_consume = try f.assignCall(inner_consumed, &.{inner_field}, inner_one);
-    const inner_body = try f.assignRefField(inner_field, inner_param, 1, inner_consume);
-    const inner = try f.addProc(&.{inner_param}, inner_body, .i64);
-    f.store.getProcSpecPtr(inner).exported = true;
-
-    // outer(q) = { n = inner(q); r = q.1; r[0]; n } borrows the pair,
-    // forwards it, and reads field 1 afterwards.
     const outer_param = try f.local(f.pair_list);
     const outer_result = try f.local(.i64);
     const outer_read = try f.local(f.list_i64);
@@ -12572,12 +12710,78 @@ test "RC field take waits for a borrowed call forwarding to a position dismantli
     _ = try f.addProc(&.{}, make_left, f.pair_list);
     try f.run();
 
-    // `inner` owns its parameter, so `outer` passes the whole pair to an
-    // owned position and reads every field: the take of field 0 cannot run
-    // before the call.
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(inner).rc_borrowed_params & 1);
     try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(outer).rc_borrowed_params & 1);
-    try testing.expectEqual(@as(usize, 1), f.countRc(taken, .incref));
+    // The owned position needs a unit of only the field it reads.
+    try testing.expectEqual(@as(usize, 0), f.countRc(outer_param, .incref));
+    return f.countRc(taken, .incref);
+}
+
+test "RC field take runs before a call forwarding to an owned position that never reads the field" {
+    try testing.expectEqual(@as(usize, 0), try retainsBeforeOwningForward(1));
+}
+
+test "RC field take waits for a call forwarding to an owned position that takes the field" {
+    try testing.expectEqual(@as(usize, 1), try retainsBeforeOwningForward(0));
+}
+
+test "RC field updated after a call that owns only another field of its container is never retained" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner = try addOwningPairReader(&f, 1);
+
+    // caller() { pair = {[], []}; n = inner(pair); kept = pair.0; consume(kept) }
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const count = try f.local(.i64);
+    const kept = try f.local(f.list_i64);
+    const grown = try f.local(f.list_i64);
+    const consume = try f.assignCall(grown, &.{kept}, try f.ret(grown));
+    const read = try f.assignRefField(kept, pair, 0, consume);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = inner,
+        .args = try f.span(&.{pair}),
+        .next = read,
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, call);
+    const make_right = try f.assignList(right, &.{}, make_pair);
+    _ = try f.addProc(&.{}, try f.assignList(left, &.{}, make_right), f.list_i64);
+    try f.run();
+
+    try testing.expectEqual(@as(usize, 0), f.countIncrefs());
+}
+
+test "RC dying argument releases the fields its owning callee never reads before the call" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner = try addOwningPairReader(&f, 1);
+
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const count = try f.local(.i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = inner,
+        .args = try f.span(&.{pair}),
+        .next = try f.ret(count),
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, call);
+    const make_right = try f.assignList(right, &.{}, make_pair);
+    _ = try f.addProc(&.{}, try f.assignList(left, &.{}, make_right), .i64);
+    try f.run();
+
+    try testing.expectEqual(@as(usize, 0), f.countIncrefs());
+    var releases: usize = 0;
+    for (0..f.store.cfStmtCount()) |stmt_index| {
+        const id: LIR.CFStmtId = @fromBackingInt(@intCast(@as(u32, @intCast(stmt_index))));
+        if (f.store.getCFStmtImmediate(id).* != .decref) continue;
+        const kind = f.store.stmtOrigin(id).kind;
+        if (kind == .arc_decref and kind.arc_decref.reason == .unread_arg_slots) releases += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), releases);
 }
 
 test "RC field takes apply to a record rebuilt on every loop iteration" {

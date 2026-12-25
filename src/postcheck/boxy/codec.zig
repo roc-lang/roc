@@ -2172,7 +2172,8 @@ const Gen = struct {
         const all = try self.b.callArgs(explicit_all, worker, try self.familyInputs());
         defer self.b.allocator.free(all);
         const target = try self.local(ret_ty);
-        try self.b.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program().worker(worker).proc, .args = try self.b.store.addLocalSpan(all), .next = undefined } });
+        // The explicit arguments have the helper's own parameter types.
+        try self.b.emitWorkerCall(target, worker, 0, self.program().worker(worker).params, all);
         return target;
     }
 
