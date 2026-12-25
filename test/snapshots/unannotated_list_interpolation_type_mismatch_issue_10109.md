@@ -131,7 +131,7 @@ expect f(["a"]) == "x"
 			(e-block
 				(s-let
 					(p-assign (ident "inner"))
-					(e-dispatch-call (method "map") (constraint-fn-var 303)
+					(e-dispatch-call (method "map") (constraint-fn-var 264)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "list"))))
@@ -144,7 +144,7 @@ expect f(["a"]) == "x"
 										(p-assign (ident "#interp_0"))
 										(e-lookup-local
 											(p-assign (ident "x"))))
-									(e-interpolation (constraint-fn-var 289) (dispatcher-var 14)
+									(e-interpolation (constraint-fn-var 250) (dispatcher-var 14)
 										(first
 											(e-literal (string "")))
 										(parts
@@ -156,7 +156,7 @@ expect f(["a"]) == "x"
 						(p-assign (ident "#interp_1"))
 						(e-lookup-local
 							(p-assign (ident "inner"))))
-					(e-interpolation (constraint-fn-var 313) (dispatcher-var 24)
+					(e-interpolation (constraint-fn-var 274) (dispatcher-var 24)
 						(first
 							(e-literal (string "<tr>")))
 						(parts
@@ -164,76 +164,17 @@ expect f(["a"]) == "x"
 								(p-assign (ident "#interp_1")))
 							(e-literal (string "</tr>"))))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 345)
-													(e-runtime-error (tag "erroneous_value_expr"))
-													(e-list
-														(elems
-															(e-string
-																(e-literal (string "a")))))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-string
-											(e-literal (string "x"))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_1"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect f(["a"]) == "x"")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 360)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 363)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 304)
+					(e-runtime-error (tag "erroneous_value_expr"))
+					(e-list
+						(elems
+							(e-string
+								(e-literal (string "a")))))))
+			(rhs
+				(e-string
+					(e-literal (string "x")))))))
 ~~~
 # TYPES
 ~~~clojure

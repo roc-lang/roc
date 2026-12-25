@@ -16521,3 +16521,23 @@ test "methods on open rows - a held comparison joining a bounded result row is t
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }
+
+test "issue 14495: a single pattern in parentheses is just that pattern" {
+    try checkTypesModuleDefs(
+        \\param = |(x)| Str.concat(x, "")
+        \\nested = |((x, (y)))| (Str.concat(x, ""), Str.concat(y, ""))
+        \\branch = |item| match item {
+        \\    One(("" as x)) => x
+        \\    One((x)) => Str.concat(x, "")
+        \\}
+        \\assigned = {
+        \\    (x) = "text"
+        \\    x
+        \\}
+    , &.{
+        .{ .def = "param", .expected = "Str -> Str" },
+        .{ .def = "nested", .expected = "(Str, Str) -> (Str, Str)" },
+        .{ .def = "branch", .expected = "[One(Str)] -> Str" },
+        .{ .def = "assigned", .expected = "Str" },
+    });
+}

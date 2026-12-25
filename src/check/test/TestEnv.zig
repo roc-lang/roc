@@ -277,13 +277,19 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful);
 }
 
 /// `init` with every compilation allocation made through `gpa`, so a test
 /// can count the allocations checking a file performs.
 pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest);
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful);
+}
+
+/// `init` with every top-level `expect` recording its intermediate values
+/// (design.md "Expect Failure Diagrams").
+pub fn initDiagrammed(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every);
 }
 
 fn initConfigured(
@@ -293,7 +299,7 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful);
 }
 
 fn initConfiguredWithDeepestRank(
@@ -304,6 +310,7 @@ fn initConfiguredWithDeepestRank(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
 ) TestEnvError!TestEnv {
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
@@ -345,6 +352,7 @@ fn initConfiguredWithDeepestRank(
             .builtin_module_env = builtin_module.env,
             .builtin_indices = builtin_indices,
         },
+        .expect_diagrams = expect_diagrams,
         .is_entry_module = true,
     });
     errdefer can.deinit();

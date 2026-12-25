@@ -6532,14 +6532,19 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
-                            !assign.borrowed and
+                            switch (assign.param_unit) {
+                                .moved => true,
+                                .retained => self.values.items[value].payload_taken,
+                                .borrowed => false,
+                            } and
                             try self.tryClaim(&state, value))
                         {
-                            // A take crossing into its explicit join cell
+                            // A field moving into its explicit join cell
                             // settles here, so later residual releases cannot
-                            // claim the transferred field first. A write ARC
-                            // stamped borrowed takes nothing: the parameter
-                            // borrows through its container.
+                            // claim the transferred field first, and so does
+                            // a retained one that a take already moved out of
+                            // its container. Any other field a retained or
+                            // borrowed write reads stays in its container.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
@@ -10195,6 +10200,62 @@ test "certify rejects dismantling a payload view in a join after its only unit w
     try buildPayloadViewDismantledBeforeJoin(&f, false);
     try testing.expectError(error.Certification, f.certify());
     try testing.expect(std.mem.find(u8, f.diag.message(), "use of dead refcounted local") != null);
+}
+
+/// A payload view of `tag_value` enters a join with a retain after the write,
+/// and the join's body releases both the parameter and the whole tag.
+fn buildPayloadViewEnteringJoin(f: *CertifyTest, param_unit: LIR.JoinParamUnit) Allocator.Error!void {
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+    const tag_value = try f.local(tag_layout);
+    const view = try f.local(f.pair_str);
+    const state = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    const join_id = f.freshJoinPointId();
+    const ret = try f.ret(result);
+    const assign_result = try f.assignI64(result, ret);
+    const release_tag = try f.decrefStmt(tag_value, tag_layout, assign_result);
+    const release_state = try f.decrefStmt(state, f.pair_str, release_tag);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const retain = try f.increfStmt(state, f.pair_str, jump);
+    const initialize = try f.store.addCFStmt(.{ .set_local = .{
+        .target = state,
+        .value = view,
+        .mode = .initialize_join_param,
+        .param_unit = param_unit,
+        .next = retain,
+    } }, .test_fixture);
+    const join_stmt = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{state}),
+        .body = release_state,
+        .remainder = initialize,
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag_value, 1, 1),
+        .next = join_stmt,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag_value}, body, .i64);
+}
+
+test "certify keeps a tag whole when a view of its payload enters a join retained" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .retained);
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try f.certify();
+}
+
+test "certify rejects releasing a tag whole after its payload moved into a join" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .moved);
+    try testing.expectError(error.Certification, f.certify());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "whole release of partially dismantled") != null);
 }
 
 test "certify a field borrow after dismantling one of a projected record's two units" {
