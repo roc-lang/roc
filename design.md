@@ -20941,10 +20941,10 @@ identifies dependencies that affect meaning; it is not a payload-integrity check
 A cached object's header records its total byte length. Loading compares it
 with the loaded slice's length, without another file-size syscall or hashing
 serialized export records. Complete entries are trusted compiler-produced data.
-In a compile-time program that stores function values, each table ends with a
-producer identity and table ordinal, by which the stored function writer reads a
-function value's table inputs across cached units (design.md "Stored
-Function Values").
+In a compile-time program that stores function values, each of the program's
+own tables ends with its ordinal, by which the stored function writer reads a
+function value's table inputs; a loaded unit's tables are identified by address
+("Function Values Of Loaded Units").
 
 #### Dynamic Values In LIR
 
@@ -22047,8 +22047,8 @@ A linked CTFE root program uses module-unit identities to call its imports,
 but produces no module interface: nothing links against that program. Its
 `compile_time` flag excludes both definition-worker seeding and exported
 table-needs serialization; only its requested roots and their dependencies
-are lowered. Ordinary object producers and compiler-only function-metadata
-producers keep `compile_time = false` and emit their complete module interface.
+are lowered. Object producers keep `compile_time = false` and emit their
+complete module interface.
 
 A module test below an owning app uses the selected platform header without
 checking the platform body. Its hosted library units still implement the same
@@ -22057,7 +22057,7 @@ dispatch slot, and the target module's checked declarations identify its worker.
 The unit's object key covers its own resolved slots, not the command that
 requested it or how the loader will bind its external symbols. A hosted unit
 publishes its exports before an importing unit can lower a call against them.
-Function-storage metadata does not turn a producer into a CTFE root program.
+Recording function metadata does not turn a producer into a CTFE root program.
 
 #### Caching Under `.boxy`
 
@@ -22276,8 +22276,7 @@ under the running compiler and serves the unit from the table when one
 equals the unit's key, before it looks in the cache. Every other key misses
 the table and takes the ordinary cache path unchanged: a `v1` CPU-level host
 (its target name differs), another target, another opt, a test unit with
-expect sites, the compiler-only function-value variant (`functionUnitKey`),
-and a link in which another module shares the Builtin's stable name, which
+expect sites, and a link in which another module shares the Builtin's stable name, which
 names the Builtin by content.
 
 The entry is built by a Debug host tool (src/build/builtin_unit.zig): the
@@ -22486,9 +22485,12 @@ references, in any module of the program, with every read a dependency).
 A compilation that links module objects lowers each module's pending roots as one `.boxy` program of compile-time
 roots (`TargetConfig.boxy_compile_time`), module by module in an order that
 puts an import before the modules importing it, against its imports'
-objects, which compile the imports' code once. A compilation that links no
-module objects (no cache, a Solved compilation, or a host that interprets
-compile-time code) lowers every pending root as one program: a module's own
+objects, which compile the imports' code once. A compilation builds module
+objects when something besides the evaluation reads them: a cache files them,
+or the compilation's own link places them, which a `--no-cache` dev build of
+the host's target does. A compilation that links no module objects (neither
+reader, a Solved compilation, or a host that interprets compile-time code)
+lowers every pending root as one program: a module's own
 program would lower everything its roots reach, so the programs of modules
 reaching the same code would each lower and compile it. A root reads a
 value an earlier program completed from its module's constant store, exactly as a runtime
@@ -22530,13 +22532,14 @@ ownership anchor, which is deliberately absent from the ordinary import list.
 Cache hits change which roots need evaluation, not which type declarations
 are visible when classifying their values.
 
-Where a cache exists and the compiler runs native code, a module's roots first
-run in a program linked against its imports' cached objects: a module unit
+Where a compilation builds module objects and the compiler runs native code, a
+module's roots first
+run in a program linked against its imports' objects: a module unit
 (`TargetConfig.boxy_unit`) lowering only what those roots reach, compiled into
 the compiler's process and calling the imports' objects, loaded once per
 evaluation (`BoxyLinkedImages`), by symbol. A module with no object yet is
-compiled whole and filed by the compilation that first needs it, whichever
-command that is; the root module's own constant code is compiled for the
+compiled whole by the compilation that first needs it, whichever
+command that is, and filed where there is a cache; the root module's own constant code is compiled for the
 evaluation and discarded. A module can have an object only once every
 compile-time root of its own is complete: a body that reads an evaluated root
 restores its stored value where it reads, so an object lowered while a root was
@@ -22631,7 +22634,8 @@ unit image where it has one. A failure in an
 object's code is therefore found and reported exactly as one in a whole
 program's own code, and the two forms report identically. The table is read
 only when something fails, so the code that succeeds carries nothing extra. A
-compilation with no cache has no objects, and runs as the whole program.
+compilation with neither a cache nor a link that reads its objects (`roc
+check --no-cache`) has no objects, and runs as the whole program.
 
 The coordinator memoizes a completed module's immutable object and diagnostic
 view lists by checked-module identity for the current naming epoch. Settling
@@ -22649,7 +22653,8 @@ outcome and discarded.
 
 #### Evaluation During Checking
 
-A compilation that links module objects (a cache, `.boxy`, a host that runs
+A compilation that links module objects (a cache or a link reading them,
+`.boxy`, a host that runs
 native code) starts compile-time evaluation while checking continues
 (`CompileTimeFinalization.EarlyEvaluation`, which the coordinator drives).
 Once every module of the build is known (every module parsed, so every import
@@ -22799,21 +22804,27 @@ The analysis is created on first demand and freed with the lowering; it writes
 no cache files, changes no checked identities, and retains no second type
 representation.
 
-#### Cached Function-Value Evaluation Units
+#### Function Values Of Loaded Units
 
-An evaluation that stores function-containing constants may demand imported
-compiler-only units. These remain per-module content-addressed cache entries, under
-a distinct variant of the ordinary object key. Ordinary runtime units emit no
-function-storage metadata or producer trailers. A module unit is demanded by the
-code references of the evaluation and the transitive references of those units;
-merely being visible to the evaluator does not demand such a unit.
+A compile-time program that stores function values runs against the same
+module objects as every other compile-time program and the program's link: no
+module is lowered or compiled again for it. A native library unit records,
+beside its image, what reading a function value made of its code and data
+needs (`StoredFn.encodeMetadata`, `boxy_unit.Image.function_metadata`). The
+unit's code and data are the same whether or not anything reads that record,
+and the record is a function of the unit alone, so it adds nothing to the
+unit's key. A test unit, a root unit and a unit no image is built for record
+none, since no evaluation loads them.
 
-A compiler-only unit records the callable workers its code emits, their capture
-shapes and worker recipes, their exact native image symbol indices, the
-immutable inputs of its explicitly filled type tables, and the number of
-words preceding each worker table's producer trailer. Descriptor inputs retain
-their nominal override scopes: each override is an explicit callable with its
-capture edges, not a method to resolve again from a type.
+The metadata lists the callable workers the unit's code emits, their capture
+shapes and worker recipes, and, for each type table and capture-record
+descriptor of the unit, its immutable
+inputs. Each worker, table and descriptor is named by its symbol in the unit's
+image. Descriptor inputs retain their nominal override scopes: each override
+is an explicit callable with its capture edges, not a method to resolve again
+from a type. A node the image does not hold, because nothing the unit emits
+reaches it, is left out: no address can name it.
+
 Lowering's explicit callable-worker inventory is intersected with the backend's
 emitted procedure inventory: dead workers have no symbol, and direct-call
 ownership variants introduced by ARC have no function-value capture recipe.
@@ -22834,28 +22845,36 @@ from runtime layout, lower source bodies to rediscover metadata, or execute code
 to reconstruct an already stored constant. Captured dictionaries and recursive
 captures follow the same immutable constant-graph rules as uncached evaluation.
 
-Each table used to store function values ends with its producing unit's content
-key and its explicit table ordinal; a root program uses its local domain. This
-trailer exists only for function-storing evaluation, never ordinary runtime code.
-The unit metadata records the input capture graph at each ordinal: descriptors
-with scopes, callables with their worker recipes and captures, and tables with
-their inputs. It records neither derived table words nor lowered worker bodies.
-A returned function's table can belong to its caller rather than the unit that
-emitted its worker, so these identities remain separate. A reader uses the table's
-producer to interpret its inputs and the callable's producer to interpret its
-capture shape and recipe. No process-local type or worker id crosses that boundary.
-Compilation-local addresses bind loaded callable code to the producer's explicit
-procedure identity. Completed captures and tables are emitted as immutable data,
-never reconstructed by runtime allocation instructions.
+The evaluator identifies a function value's code, type table and
+capture-record descriptor by the addresses the value holds
+(`BoxyLinkedImages.origins`). A unit names its constants by content, so two
+constants with the same content are one symbol at one address. Tables of two
+workers, or of one worker at two override scopes, can have the same content and
+different recipes, so lowering marks every type table and capture-record
+descriptor with its identity in the program (`StaticDataExport.distinct`),
+which compaction keeps although it renumbers slots and renames symbols. The
+content name of such a constant digests the identity too, so no other constant
+shares its address, and an address names exactly one table or descriptor of one
+unit. The identity does not depend on whether metadata is recorded. The backend
+reports the name it gave each (`UnitPieces.Pieces.distinct_data`), which the
+metadata's symbols come from. The addresses of an image are indexed when a
+program storing function values first selects the image; a program storing none
+reads no metadata. A table or descriptor in no loaded unit is the evaluating
+program's own, which ends with its ordinal among that program's
+(`StaticDescs.data_ordinals`); only a program storing function values emits
+those ordinals.
 
-A dynamic function capture-record descriptor carries its own producer key and
-ordinal after its descriptor header, identifying its item descriptors with
-their scopes. Its producer can differ from both the callable's and its table's.
-The argument-descriptor recipe records capture-record purpose explicitly; a
-matching shape or leading-word count cannot confer that purpose. Only function-
-storing evaluation emits these records and trailers, and ordinary argument
-buffers emit none even in those units. Stored values keep only the capture graph
-reachable from their table inputs and capture-record item descriptors.
+A returned function's table can belong to its caller rather than the unit that
+emitted its worker, and the producer of its capture-record descriptor can
+differ from both, so each is identified by its own address. A reader uses the
+table's producer to interpret its inputs and the callable's producer to
+interpret its capture shape and recipe. No process-local type or worker id
+crosses that boundary. Completed captures and tables are emitted as immutable
+data, never reconstructed by runtime allocation instructions. The
+argument-descriptor recipe records capture-record purpose explicitly; a
+matching shape or leading-word count cannot confer that purpose. Stored values
+keep only the capture graph reachable from their table inputs and
+capture-record item descriptors.
 
 #### Stored Function Values
 
@@ -22892,8 +22911,8 @@ pieces by their family's derivation, a compile-time slot by its root. The
 positions table locates each template in the modules the recipe was stored
 with; it is no part of what the recipe names (`ConstStore.recipeBody`), so a
 stored function value's digest changes only when the value does, not when an
-edit elsewhere in a module moves its templates. A needs list and a function
-unit's metadata, which are read against modules built apart from them, name a
+edit elsewhere in a module moves its templates. A needs list and a unit's
+function metadata, which are read against modules built apart from them, name a
 template by its worker's identity alone, which the reader resolves through the
 worker's export record. That includes a template whose worker the unit names
 but does not emit: a lambda's encoding names its owner's template and its outer
@@ -31970,6 +31989,13 @@ A later write first checks its value operand against
 the previous definition's take state, then starts the new definition with all
 fields available. This includes loop back edges: the join cell has no global
 incoming ownership origin, and each explicit write supplies its own intact unit.
+ARC records on the write where that unit comes from (`LIR.JoinParamUnit`): the
+value's own unit moved, a retain following the write, or none, for a parameter
+that borrows. The certifier settles a moved field against its container at the
+write; a field a retained or borrowed write reads stays in its container, which
+can still be released whole. The exception is a retained write of a field that
+a take already moved out, which a committed reread of that field also names:
+the certifier settles that take at the write.
 Join cells with
 no explicit initializer or with any other kind of definition remain ineligible.
 

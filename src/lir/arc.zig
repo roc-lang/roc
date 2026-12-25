@@ -3480,11 +3480,11 @@ const Inserter = struct {
             },
             .set_local => |assign| blk: {
                 if (assign.target != assign.value and step.retain_set_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
-                if (assign.mode == .initialize_join_param and assign.target != assign.value and self.isBindingBorrowed(assign.target)) {
-                    var borrowed = assign;
-                    borrowed.borrowed = true;
-                    borrowed.next = next;
-                    break :blk try self.store.addCFStmt(.{ .set_local = borrowed }, origin);
+                if (assign.mode == .initialize_join_param and assign.target != assign.value) {
+                    var write = assign;
+                    write.param_unit = if (step.retain_set_target) .retained else if (self.isBindingBorrowed(assign.target)) .borrowed else .moved;
+                    write.next = next;
+                    break :blk try self.store.addCFStmt(.{ .set_local = write }, origin);
                 }
                 break :blk try self.addWithNext(stmt, next, origin);
             },
@@ -16836,6 +16836,127 @@ test "uniqueness: a join result cell assigned a field read the record still hold
     // cannot move the field's unit into the cell.
     try f.run();
     try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(built.appended));
+}
+
+test "RC an aliased reread of a taken field enters a join retained" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // state = {[], []}; left = []; right = []; jump loop;
+    // join loop(state, left, right) {
+    //     first = state[0];
+    //     switch flag {
+    //         1 => again = state[0]; next = {left, right};
+    //              left = again; right = again; state = next; jump loop;
+    //         _ => ret {first, left}
+    //     }
+    // }
+    //
+    // `first` takes the field on both paths, so `again` is its alias and, in
+    // the looping arm, moves its unit. Two parameters receive that one unit:
+    // the write to `left` is retained and the write to `right` moves it.
+    // `state` is rebound before the jump, so nothing past the writes names
+    // the record the field came out of, and the certifier accepts the jump
+    // only if the retained write settled the take.
+    const flag = try f.local(.bool);
+    const state = try f.local(f.pair_list);
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const first = try f.local(f.list_i64);
+    const again = try f.local(f.list_i64);
+    const next = try f.local(f.pair_list);
+    const result = try f.local(f.pair_list);
+    const join_id = f.freshJoinPointId();
+
+    const jump_back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind_state = try f.setLocal(state, next, .initialize_join_param, jump_back);
+    const write_right = try f.setLocal(right, again, .initialize_join_param, rebind_state);
+    const write_left = try f.setLocal(left, again, .initialize_join_param, write_right);
+    const make_next = try f.assignStruct(next, &.{ left, right }, write_left);
+    const loop_arm = try f.assignRefField(again, state, 0, make_next);
+
+    const ret = try f.ret(result);
+    const exit_arm = try f.assignStruct(result, &.{ first, left }, ret);
+    const dispatch = try f.switchStmt(flag, loop_arm, exit_arm, null);
+    const join_body = try f.assignRefField(first, state, 0, dispatch);
+
+    const start_first = try f.local(f.list_i64);
+    const start_second = try f.local(f.list_i64);
+    const start = try f.local(f.pair_list);
+    const start_left = try f.local(f.list_i64);
+    const start_right = try f.local(f.list_i64);
+    const jump_in = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_right = try f.setLocal(right, start_right, .initialize_join_param, jump_in);
+    const init_left = try f.setLocal(left, start_left, .initialize_join_param, init_right);
+    const init_state = try f.setLocal(state, start, .initialize_join_param, init_left);
+    const make_right = try f.assignList(start_right, &.{}, init_state);
+    const make_left = try f.assignList(start_left, &.{}, make_right);
+    const make_start = try f.assignStruct(start, &.{ start_first, start_second }, make_left);
+    const make_second = try f.assignList(start_second, &.{}, make_start);
+    const make_first = try f.assignList(start_first, &.{}, make_second);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{ state, left, right }),
+        .body = join_body,
+        .remainder = make_first,
+    } }, .test_fixture);
+    const proc = try f.addProc(&.{flag}, join, f.pair_list);
+    try f.run();
+
+    var work = std.ArrayList(LIR.CFStmtId).empty;
+    defer work.deinit(testing.allocator);
+    var seen = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(testing.allocator, f.store.cfStmtCount());
+    defer seen.deinit(testing.allocator);
+    var takes: usize = 0;
+    var aliases: usize = 0;
+    var retained_writes: usize = 0;
+    var moved_writes: usize = 0;
+    try work.append(testing.allocator, f.store.getProcSpecImmediate(proc).body.get().?);
+    while (work.pop()) |cursor| {
+        if (seen.isSet(@backingInt(cursor))) continue;
+        seen.set(@backingInt(cursor));
+        const stmt = f.store.getCFStmt(cursor);
+        if (stmt == .assign_ref and stmt.assign_ref.target == first) {
+            try testing.expectEqual(LIR.RefOp.Kind.field, stmt.assign_ref.op.kind);
+            try testing.expectEqual(state, stmt.assign_ref.op.source);
+            try testing.expectEqual(LIR.TakeKind.take, f.store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind);
+            takes += 1;
+        } else if (stmt == .assign_ref and stmt.assign_ref.target == again) {
+            try testing.expectEqual(LIR.RefOp.Kind.local, stmt.assign_ref.op.kind);
+            try testing.expectEqual(first, stmt.assign_ref.op.source);
+            aliases += 1;
+        } else if (stmt == .set_local and stmt.set_local.value == again) {
+            if (stmt.set_local.target == left) {
+                try testing.expectEqual(LIR.JoinParamUnit.retained, stmt.set_local.param_unit);
+                const retain = f.store.getCFStmt(stmt.set_local.next);
+                try testing.expect(retain == .incref and retain.incref.value == left);
+                retained_writes += 1;
+            } else {
+                try testing.expectEqual(right, stmt.set_local.target);
+                try testing.expectEqual(LIR.JoinParamUnit.moved, stmt.set_local.param_unit);
+                moved_writes += 1;
+            }
+        }
+        try body_clone.appendSuccessors(&f.store, &work, cursor, testing.allocator);
+    }
+    try testing.expectEqual(@as(usize, 1), takes);
+    try testing.expectEqual(@as(usize, 1), aliases);
+    try testing.expectEqual(@as(usize, 1), retained_writes);
+    try testing.expectEqual(@as(usize, 1), moved_writes);
+
+    // The taken unit goes to `right` and the one retain to `left`. The exit
+    // arm releases `right`, the only parameter its result does not consume.
+    try f.expectRc(first, 0, 0, 0);
+    try f.expectRc(again, 0, 0, 0);
+    try f.expectRc(left, 1, 0, 0);
+    try f.expectRc(right, 0, 1, 0);
+    try f.expectRc(state, 0, 0, 0);
+
+    // `insert` certifies its output only in Debug builds.
+    const sigs = [_]arc_sig.RcSig{.all_owned};
+    var diag: arc_certify.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    try arc_certify.certifyStore(testing.allocator, &f.store, &f.layouts, .{ .sigs = &sigs }, &.{}, &diag);
 }
 
 test "uniqueness: a borrowed view of a list does not consume it" {

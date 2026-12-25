@@ -65,11 +65,13 @@ pub const Input = struct {
     /// instance-dependent literal is converted where it is.
     compile_time: bool = false,
     /// The program evaluates roots holding function values: each type table
-    /// names itself (`StaticDescs.table_identities`), and the lowering keeps
+    /// names itself (`StaticDescs.data_ordinals`), and the lowering keeps
     /// the program for reading those values (`Output.retained`).
     stored_functions: bool = false,
-    /// Only a demanded compiler-only unit has persistent capture/type metadata.
-    function_unit: ?[32]u8 = null,
+    /// The unit's function metadata is recorded (`StoredFn.encodeMetadata`):
+    /// the lowering keeps the program for encoding it (`Output.retained`).
+    /// The unit's code and data do not depend on it.
+    function_metadata: bool = false,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
     /// Receives step durations and worker counts when detailed timing is
@@ -389,7 +391,8 @@ pub const Output = struct {
     lir_result: LirProgram.Result,
     static_data: []LirProgram.StaticDataExport,
     runtime_schemas: @import("../runtime_schemas.zig").RuntimeSchemaStore,
-    /// With `Input.stored_functions`, the program's types and workers.
+    /// With `Input.stored_functions` or `Input.function_metadata`, the
+    /// program's types and workers.
     retained: ?*StoredFn.Retained = null,
 };
 
@@ -5606,8 +5609,8 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
         .layouts = &program.result.layouts,
     };
     program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, input.target_usize);
-    program.static_descs.table_identities = input.stored_functions;
-    program.static_descs.table_owner = input.function_unit orelse @splat(0);
+    program.static_descs.retain_captures = input.stored_functions or input.function_metadata;
+    program.static_descs.data_ordinals = input.stored_functions;
     return program;
 }
 
@@ -5868,7 +5871,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     if (input.timing) |timing| step_started = timing.lap(step_started, .finish);
     const static_data = try program.static_descs.takeExports();
     if (input.timing) |timing| _ = timing.lap(step_started, .static_descriptors);
-    const kept = if (input.stored_functions) try StoredFn.retain(allocator, program) else null;
+    const kept = if (input.stored_functions or input.function_metadata) try StoredFn.retain(allocator, program) else null;
     retained = kept != null;
     return .{
         .lir_result = program.result,
