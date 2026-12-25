@@ -100,7 +100,7 @@ foo = |num| {
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_gt") (constraint-fn-var 236)
+								(e-dispatch-call (method "is_gt") (constraint-fn-var 226)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "num"))))

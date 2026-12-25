@@ -206,7 +206,7 @@ y = x == x
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "frob") (constraint-fn-var 267)
+								(e-dispatch-call (method "frob") (constraint-fn-var 257)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "v"))))

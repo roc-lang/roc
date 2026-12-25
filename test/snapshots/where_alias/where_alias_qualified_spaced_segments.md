@@ -78,7 +78,7 @@ describe = |value| value.to_str()
 		(e-lambda
 			(args
 				(p-assign (ident "value")))
-			(e-dispatch-call (method "to_str") (constraint-fn-var 234)
+			(e-dispatch-call (method "to_str") (constraint-fn-var 224)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "value"))))

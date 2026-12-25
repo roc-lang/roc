@@ -201,7 +201,7 @@ NO CHANGE
 				(e-record
 					(fields
 						(field (name "count")
-							(e-dispatch-call (method "plus") (constraint-fn-var 307)
+							(e-dispatch-call (method "plus") (constraint-fn-var 297)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "count"))))
@@ -293,9 +293,9 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "count_of") (constraint-fn-var 320)
+				(e-dispatch-call (method "count_of") (constraint-fn-var 310)
 					(receiver
-						(e-dispatch-call (method "bump") (constraint-fn-var 319)
+						(e-dispatch-call (method "bump") (constraint-fn-var 309)
 							(receiver
 								(e-nominal (nominal "Counter")
 									(e-record
@@ -314,9 +314,9 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "to_num") (constraint-fn-var 326)
+				(e-dispatch-call (method "to_num") (constraint-fn-var 316)
 					(receiver
-						(e-dispatch-call (method "toggle") (constraint-fn-var 325)
+						(e-dispatch-call (method "toggle") (constraint-fn-var 315)
 							(receiver
 								(e-nominal (nominal "expect_in_associated_block.Counter.Flag")
 									(e-tag (name "Off"))))

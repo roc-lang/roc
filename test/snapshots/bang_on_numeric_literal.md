@@ -45,7 +45,7 @@ NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 222)
+(e-call (constraint-fn-var 212)
 	(e-lookup-associated-resolved (source "Bool.not") (builtin))
 	(e-runtime-error (tag "erroneous_value_expr")))
 ~~~

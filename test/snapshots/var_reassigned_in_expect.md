@@ -325,7 +325,7 @@ NO CHANGE
 							(e-block
 								(s-reassign
 									(p-var-assign (ident "$left"))
-									(e-dispatch-call (method "plus") (constraint-fn-var 323)
+									(e-dispatch-call (method "plus") (constraint-fn-var 313)
 										(receiver
 											(e-lookup-local
 												(p-var-assign (ident "$left"))))
@@ -356,13 +356,13 @@ NO CHANGE
 						(e-tag (name "True"))))
 				(s-reassign
 					(p-var-assign (ident "$count"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 336)
+					(e-dispatch-call (method "plus") (constraint-fn-var 326)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$count"))))
 						(args
 							(e-num (value "1")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 323)
+				(e-dispatch-call (method "plus") (constraint-fn-var 313)
 					(receiver
 						(e-dispatch-call (method "minus") (constraint-fn-var 286)
 							(receiver

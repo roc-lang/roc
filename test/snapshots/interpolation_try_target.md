@@ -163,9 +163,9 @@ main = {
 		(e-lambda
 			(args
 				(p-assign (ident "segments")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 287)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 277)
 				(receiver
-					(e-call (constraint-fn-var 285)
+					(e-call (constraint-fn-var 275)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -183,7 +183,7 @@ main = {
 								(e-nominal (nominal "Url")
 									(e-tag (name "Url")
 										(args
-											(e-call (constraint-fn-var 298)
+											(e-call (constraint-fn-var 288)
 												(e-lookup-local
 													(p-assign (ident "assemble")))
 												(e-lookup-local

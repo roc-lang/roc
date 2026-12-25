@@ -178,7 +178,7 @@ main = build(1.U64, "not a number")
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "good"))))
-						(e-interpolation (constraint-fn-var 278) (dispatcher-var 40)
+						(e-interpolation (constraint-fn-var 268) (dispatcher-var 40)
 							(first
 								(e-literal (string "")))
 							(parts

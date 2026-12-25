@@ -189,7 +189,7 @@ main! = |_| {
 			(args
 				(p-assign (ident "exposes"))
 				(p-assign (ident "requires")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 282)
+			(e-dispatch-call (method "plus") (constraint-fn-var 272)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "exposes"))))
@@ -219,7 +219,7 @@ main! = |_| {
 												(required
 													(p-assign (ident "app"))))))))
 							(value
-								(e-call (constraint-fn-var 288)
+								(e-call (constraint-fn-var 278)
 									(e-lookup-local
 										(p-assign (ident "combine")))
 									(e-lookup-local
@@ -252,7 +252,7 @@ main! = |_| {
 							(segment (name "package") (mode "required")))))
 				(s-let
 					(p-assign (ident "total"))
-					(e-call (constraint-fn-var 298)
+					(e-call (constraint-fn-var 288)
 						(e-lookup-local
 							(p-assign (ident "pick")))
 						(e-record

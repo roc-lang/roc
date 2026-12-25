@@ -120,7 +120,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "first") (constraint-fn-var 285)
+								(e-dispatch-call (method "first") (constraint-fn-var 275)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "strings"))))
@@ -171,7 +171,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "first") (constraint-fn-var 302)
+								(e-dispatch-call (method "first") (constraint-fn-var 292)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "strings"))))

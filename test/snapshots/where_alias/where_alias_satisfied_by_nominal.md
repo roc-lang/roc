@@ -116,7 +116,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "value")))
-			(e-dispatch-call (method "to_str") (constraint-fn-var 256)
+			(e-dispatch-call (method "to_str") (constraint-fn-var 246)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "value"))))
@@ -131,7 +131,7 @@ NO CHANGE
 					(ty-lookup (name "Stringable") (local))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 262)
+		(e-call (constraint-fn-var 252)
 			(e-lookup-local
 				(p-assign (ident "stringify")))
 			(e-nominal (nominal "Name")
