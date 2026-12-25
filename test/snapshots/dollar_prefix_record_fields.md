@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=Dollar-prefixed record labels are allowed, while a punned pattern field is checked as an immutable binding
+description=Record field names spelled like a var ($name or _$name) are one parse error each, wherever a field is named
 type=snippet
 ~~~
 # SOURCE
@@ -11,6 +11,26 @@ f = |{ $a }| "y"
 
 g : { $b : Str } -> Str
 g = |_| "x"
+
+h : { _$c : Str } -> Str
+h = |_| "x"
+
+k = |n| {
+	var $count = n
+	var _$unused = 0
+	short = { $count, _$unused }
+	updated = { ..my_record, $field: "new" }
+	{ _$d } = { _$d: 1 }
+	fields = match my_record {
+		{ $field: v, ok: _ } => v
+	}
+	(short, updated, fields, my_record.$field, short._$unused)
+}
+
+ok = |{ value: var $total }| {
+	$total = $total + 1
+	{ value: $total }
+}
 ~~~
 # EXPECTED
 DOLLAR PREFIX WITHOUT `VAR` - dollar_prefix_record_fields.md:3:8:3:10

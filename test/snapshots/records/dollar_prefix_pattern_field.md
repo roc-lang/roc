@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=A dollar-prefixed punned record pattern is an immutable binding
+description=A dollar-prefixed punned record pattern field is a single parse error
 type=expr
 ~~~
 # SOURCE

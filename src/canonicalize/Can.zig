@@ -19750,7 +19750,10 @@ fn canonicalizePatternInGroup(
                 const adopted_binder = if (duplicate_binder == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
                 const assign_pattern_idx = duplicate_binder orelse adopted_binder orelse
                     try self.env.addPattern(Pattern{ .assign = .{ .ident = field_name_ident } }, field_region);
-                if (adopted_binder != null) {
+                // A label spelled like a `var` already has a parse error, and
+                // renaming the binder alone would change which field it reads.
+                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
+                if (adopted_binder != null and !label_is_var_spelled) {
                     try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                 }
 
@@ -19774,9 +19777,13 @@ fn canonicalizePatternInGroup(
                 // already there, and a duplicate binder binds nothing)
                 if (duplicate_binder == null and adopted_binder == null) {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, field_name_ident, assign_pattern_idx, true)) {
-                        .success => try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable),
-                        .shadowing_warning => |original_region| {
+                        .success => if (!label_is_var_spelled) {
                             try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
+                        },
+                        .shadowing_warning => |original_region| {
+                            if (!label_is_var_spelled) {
+                                try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
+                            }
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = field_name_ident,
                                 .region = field_region,
@@ -22578,6 +22585,14 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
 
         // Skip if this is an ignored variable (starts with _)
         if (identIsIgnored(ident_idx)) {
+            continue;
+        }
+
+        // A shorthand record field spelled like a `var` already has a parse
+        // error on its label, and no rename of the binder alone is valid.
+        if (self.shorthand_record_field_binders.contains(pattern_idx) and
+            nameIsVarSpelling(self.env.getIdent(ident_idx)))
+        {
             continue;
         }
 

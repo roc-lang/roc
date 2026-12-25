@@ -2621,11 +2621,8 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
                     try report.document.addUnqualifiedSymbol(ident_with_underscore);
                 },
                 .shorthand_record_field => {
-                    // A shorthand field's binder is immutable, so its
-                    // underscore name drops any `$` the field label has.
                     try report.document.addReflowingText("If this field's value is intentionally unused, write the field as ");
-                    const binder_name = std.mem.trimStart(u8, owned_ident, "$");
-                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, binder_name });
+                    const field_with_underscore = try std.fmt.allocPrint(allocator, "{s}: _{s}", .{ owned_ident, owned_ident });
                     defer allocator.free(field_with_underscore);
                     try report.document.addInlineCode(field_with_underscore);
                 },

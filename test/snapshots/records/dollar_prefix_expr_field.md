@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=Dollar-prefixed expression record field names are preserved
+description=A dollar-prefixed expression record field name is a single parse error
 type=expr
 ~~~
 # SOURCE

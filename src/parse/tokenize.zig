@@ -1537,7 +1537,8 @@ pub const Tokenizer = struct {
                             }
                             try self.pushTokenNormalHere(gpa, tag, start);
                         } else if (n == '?') {
-                            const begins_field = if (self.cursor.peekAt(2)) |c|
+                            const var_prefix_len = self.varSpelledPrefixLenAt(2);
+                            const begins_field = var_prefix_len > 0 or if (self.cursor.peekAt(2)) |c|
                                 (c >= 'a' and c <= 'z') or c >= 0x80
                             else
                                 false;
@@ -1548,6 +1549,7 @@ pub const Tokenizer = struct {
                                 // permitted; `.`/`?`/the lowercase field name stay adjacent.
                                 self.cursor.pos += 2;
                                 const text_start = self.cursor.pos;
+                                self.cursor.pos += var_prefix_len;
                                 const valid = self.cursor.chompIdentGeneral();
                                 const tag: Token.Tag = if (valid)
                                     if (sp) .DotQuestionLowerIdent else .NoSpaceDotQuestionLowerIdent
@@ -1560,10 +1562,14 @@ pub const Tokenizer = struct {
                                 self.cursor.pos += 1;
                                 try self.pushTokenNormalHere(gpa, .Dot, start);
                             }
-                        } else if (n >= 'a' and n <= 'z') {
+                        } else if ((n >= 'a' and n <= 'z') or self.varSpelledPrefixLenAt(1) > 0) {
+                            // A `.$name` or `._$name` field is tokenized like any other so
+                            // the parser can report its name once.
+                            const var_prefix_len = self.varSpelledPrefixLenAt(1);
                             var tag: Token.Tag = if (sp) .DotLowerIdent else .NoSpaceDotLowerIdent;
                             self.cursor.pos += 1;
                             const text_start = self.cursor.pos;
+                            self.cursor.pos += var_prefix_len;
                             if (!self.cursor.chompIdentGeneral()) {
                                 tag = .MalformedDotUnicodeIdent;
                             }
@@ -1841,7 +1847,7 @@ pub const Tokenizer = struct {
                                 tok = .MalformedNamedUnderscoreUnicode;
                             }
                             try self.pushTokenInternedHere(gpa, tok, start, start);
-                        } else if (n == '$' and std.ascii.isLower(self.cursor.peekAt(2) orelse 0)) {
+                        } else if (self.varSpelledPrefixLenAt(0) == 2) {
                             // `_$name`: an intentionally unused `var`
                             var tag: Token.Tag = .LowerIdent;
                             self.cursor.pos += 2;
@@ -1982,6 +1988,17 @@ pub const Tokenizer = struct {
             // Everything else suggests binary minus
             else => false,
         };
+    }
+
+    /// The length of the `$` or `_$` prefix of a `var`-spelled name starting
+    /// `lookahead` bytes ahead, or 0 if no such name starts there.
+    fn varSpelledPrefixLenAt(self: *Tokenizer, lookahead: u32) u32 {
+        const prefix_len: u32 = switch (self.cursor.peekAt(lookahead) orelse return 0) {
+            '$' => 1,
+            '_' => if (self.cursor.peekAt(lookahead + 1) == '$') 2 else return 0,
+            else => return 0,
+        };
+        return if (std.ascii.isLower(self.cursor.peekAt(lookahead + prefix_len) orelse 0)) prefix_len else 0;
     }
 
     pub fn tokenizeStringLikeLiteral(self: *Tokenizer, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -3076,6 +3093,9 @@ test "tokenizer" {
     try testTokenization(gpa, "_$foo = $bar", &[_]Token.Tag{ .LowerIdent, .OpAssign, .LowerIdent });
     try testTokenization(gpa, "_$Foo", &[_]Token.Tag{ .Underscore, .UpperIdent });
     try testTokenization(gpa, "_$", &[_]Token.Tag{ .Underscore, .MalformedUnknownToken });
+    try testTokenization(gpa, "a.$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a._$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotLowerIdent });
+    try testTokenization(gpa, "a.?$foo", &[_]Token.Tag{ .LowerIdent, .NoSpaceDotQuestionLowerIdent });
 
     // Carriage return handling
     try testTokenization(gpa, "a\r\nb", &[_]Token.Tag{ .LowerIdent, .LowerIdent }); // Windows line ending

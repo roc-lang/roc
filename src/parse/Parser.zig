@@ -833,6 +833,17 @@ fn tokenText(self: *const Parser, token: Token.Idx) []const u8 {
     return self.tok_buf.env.source[region.start.offset..region.end.offset];
 }
 
+/// Reports a record field or package shorthand whose name is spelled like a
+/// `var` (`$name`, or `_$name` for an unused one). This is a naming rule
+/// only: the parse continues as if the name were spelled normally.
+fn reportVarSpelledFieldName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    const ident = self.tok_buf.resolveIdentifier(token) orelse return;
+    const text = self.tok_buf.env.getIdent(ident);
+    if (std.mem.startsWith(u8, text, "$") or std.mem.startsWith(u8, text, "_$")) {
+        try self.pushDiagnostic(.record_field_name_cannot_be_var, .{ .start = token, .end = token + 1 });
+    }
+}
+
 /// Intern the source module target selected by import parsing, excluding nested
 /// types. Package targets retain their qualifier; local targets retain their
 /// explicit base spelling. Building from tokens keeps layout whitespace out of
@@ -1193,6 +1204,7 @@ fn parseRecordFieldTokens(self: *Parser) std.mem.Allocator.Error!AST.RecordField
     self.expect(.LowerIdent) catch {
         return try self.pushMalformed(AST.RecordField.Idx, .expected_expr_record_field_name, start);
     };
+    try self.reportVarSpelledFieldName(start);
     const name = start;
     var value: AST.RecordField.Value = .punned;
     if (self.peek() == .OpColon) {
@@ -1679,6 +1691,7 @@ fn parseOpenedDependencyRecordTokens(
             return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .expected_package_or_platform_name, header_start, self.pos) };
         }
         const name_tok = self.pos;
+        try self.reportVarSpelledFieldName(name_tok);
         self.advance();
         var is_platform = false;
         const field_value: AST.RecordField.Value = if (self.peek() != .OpColon) blk: {
@@ -4284,6 +4297,7 @@ fn runExprStatementKernel(
                         });
                         continue :expr_kernel .collection_next;
                     }
+                    try self.reportVarSpelledFieldName(s);
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         receiver,
                         .{ .field_token = s, .mode = .required },
@@ -4295,6 +4309,7 @@ fn runExprStatementKernel(
                 if (tok_int >= @backingInt(Token.Tag.DotQuestionLowerIdent) and tok_int <= @backingInt(Token.Tag.NoSpaceDotQuestionLowerIdent)) {
                     open_syntax.notePipeNonMethodPostfix();
                     const field_token = self.pos;
+                    try self.reportVarSpelledFieldName(field_token);
                     self.advance();
                     expr_finish_state.expr = try self.store.addOrExtendFieldAccess(
                         expr_finish_state.expr,
@@ -5228,6 +5243,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
+                try self.reportVarSpelledFieldName(field_start);
                 self.advance();
                 const name = field_start;
                 if (self.peek() == .OpColon or self.peek() == .OpAssign) {
@@ -5919,6 +5935,7 @@ fn runExprStatementKernel(
             else if (self.peek() == .LowerIdent or self.peek() == .Underscore or self.peek() == .NamedUnderscore) {
                 const field_start = self.pos;
                 const name_tag = self.peek();
+                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 var optional_mark: ?Token.Idx = null;
@@ -7366,6 +7383,7 @@ fn runExprStatementKernel(
                 continue :expr_kernel .pattern_record_finish;
             } else if (self.peek() == .LowerIdent) {
                 const field_start = self.pos;
+                try self.reportVarSpelledFieldName(field_start);
                 const name = self.pos;
                 self.advance();
                 if (self.peek() == .Comma or self.peek() == .CloseCurly) {
