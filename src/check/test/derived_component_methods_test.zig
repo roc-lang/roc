@@ -341,3 +341,32 @@ test "every expect that compares a component whose is_eq performs effects is rep
     defer env.deinit();
     try testing.expectEqual(2, try env.typeProblemCount());
 }
+
+test "one comparison reports each type variable without the method once" {
+    var env = try TestEnv.init("Test",
+        \\Pair(a, b) := { lefts : List(a), rights : List(b), again : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Pair(a, b), Pair(a, b) -> Bool
+        \\same = |x, y| x == y
+    );
+    defer env.deinit();
+    try testing.expectEqual(2, try env.typeProblemCount());
+}
+
+test "each comparison reports a type without the method" {
+    var env = try TestEnv.init("Test",
+        \\Holder(a) := { items : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\first : Holder(Box(U64)) -> Bool
+        \\first = |x| x == x
+        \\
+        \\second : Holder(Box(U64)) -> Bool
+        \\second = |x| x == x
+    );
+    defer env.deinit();
+    try testing.expectEqual(2, try env.typeProblemCount());
+}

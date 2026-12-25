@@ -1610,6 +1610,9 @@ derived_backings: DerivedBackings = .{},
 settled_backings: DerivedBackings = .{},
 scratch_settled_relations: std.ArrayListUnmanaged(Var) = .empty,
 scratch_settled_roots: std.AutoHashMapUnmanaged(Var, bool) = .empty,
+/// The component failures each comparison or hash has reported
+/// (`componentFailureAlreadyReported`).
+reported_component_failures: std.AutoHashMapUnmanaged(ComponentFailure, void) = .empty,
 /// Scratch for one `derivedBackingKey`, read before the next is written.
 scratch_derived_backing_key: std.ArrayListUnmanaged(u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
@@ -2420,6 +2423,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .settled_backings = .keyed,
     .scratch_settled_relations = .scratch,
     .scratch_settled_roots = .scratch,
+    .reported_component_failures = .keyed,
     .scratch_derived_backing_key = .scratch,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
@@ -3252,6 +3256,16 @@ const DerivedRelation = struct {
     /// The range of `component_derivations` it derived.
     components_start: u32,
     components_end: u32,
+};
+
+/// A type that lacks a method which one comparison or hash needs of its
+/// components.
+const ComponentFailure = struct {
+    /// The comparison's or hash's root relation (`comparisonRoot`).
+    root: Var,
+    /// The type's class.
+    component: Var,
+    method_name: Ident.Idx,
 };
 
 /// Nominal applications whose derived `is_eq` or `to_hash` has its components
@@ -73188,7 +73202,8 @@ fn reportConstraintErrorAt(
 /// a method the receiver lacks is a mistake of its own. The platform's use of
 /// a definition copies each requirement twice (`rejectedInPlatformUse`). When
 /// this requirement was already reported, poison this replay's failure site and return true so
-/// the caller reports nothing new.
+/// the caller reports nothing new. The components of one structural comparison
+/// or hash are one use of it, however many of them reach the same type.
 fn constraintErrorAlreadyReported(
     self: *Self,
     dispatcher_var: Var,
@@ -73197,12 +73212,41 @@ fn constraintErrorAlreadyReported(
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint)) return false;
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and
+            !self.rejectedInPlatformUse(constraint) and
+            !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
     return true;
+}
+
+/// Record that `constraint` fails on `dispatcher_var` in the structural
+/// comparison or hash it is derived from, returning whether that comparison or
+/// hash already reported the same type for the same method. A type argument,
+/// for example, is reached both as an argument and inside the backing that
+/// uses it.
+fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (!self.derivesFromComponent(constraint.fn_var)) return false;
+    const reported = try self.reported_component_failures.getOrPut(self.gpa, .{
+        .root = self.comparisonRoot(constraint.fn_var),
+        .component = self.types.resolveVar(dispatcher_var).var_,
+        .method_name = constraint.fn_name,
+    });
+    return reported.found_existing;
+}
+
+/// Whether `fn_var` is a component relation of a structural comparison or
+/// hash, or descends from one.
+fn derivesFromComponent(self: *const Self, fn_var: Var) bool {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("derivesFromComponent");
+    while (true) {
+        guard.tick();
+        if (self.component_derivation_by_child_fn_var.contains(current)) return true;
+        current = self.dispatchDerivationParent(current) orelse return false;
+    }
 }
 
 /// Whether `constraint` converts a literal to the type of an expression that

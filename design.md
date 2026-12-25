@@ -17996,27 +17996,28 @@ The component relations of a derived `is_eq` or `to_hash` are the comparisons
 its lowered body makes. Checking walks the value's structure, opening the
 backing of every nominal whose method is derived at that application's own
 arguments, and relates each type variable and each nominal with its own method
-exactly as a direct comparison of that component would, `where` clause
-included. `Str`, `Bool`, and the builtin number types make no relation: their
-methods have the derived type, no `where` clause, and no reference to the
-module being checked. A backing is opened even inside another backing, so
-`{ handlers : List(U64 -> U64) }` is no more comparable inside a nominal than
-on its own. One root comparison derives the components of a nominal
-application, named by its declaration and its arguments' resolved roots, once:
-a later occurrence, such as a recursive type reached again through the `where`
-clause of `List`'s method, is covered by the first, whose relations are
-evaluated by the same root and fail at the same site. The work is therefore
-linear in the components of the types a comparison reaches, where a walk that
-stopped only at repeats on its own lineage would visit every path through a
-group of mutually recursive types. A later root skips an application whose
-arguments are all nominal types without arguments of their own once an earlier
-root has resolved it and every relation of that root has settled without
-rejection, selecting no method that performs effects and no method of the
-module being checked: such an application's components are the same relations at
-every site, so they succeed at each. Any other coverage belongs to one root,
-because each root's failure, its effects, and its references to local
-procedures belong to its own site. Growing declarations are invalid and have no backing to open, so
-the applications one walk opens are finitely many. Pinned by
+exactly as a direct comparison of that component would, `where` clause included.
+`Str`, `Bool`, and the builtin number types make no relation: their methods have
+the derived type, no `where` clause, and no reference to the module being
+checked. A backing is opened even inside another backing, so `{ handlers :
+List(U64 -> U64) }` is no more comparable inside a nominal than on its own. One
+root comparison derives the components of a nominal application, named by its
+declaration and its arguments' resolved roots, once: a later occurrence, such as
+a recursive type reached again through the `where` clause of `List`'s method, is
+covered by the first, whose relations are evaluated by the same root and fail at
+the same site. The work is therefore linear in the components of the types a
+comparison reaches, where a walk that stopped only at repeats on its own lineage
+would visit every path through a group of mutually recursive types. A later root
+skips an application whose arguments are all nominal types without arguments of
+their own once an earlier root has resolved it and every relation of that root
+has settled without rejection, selecting no method that performs effects and no
+method of the module being checked: such an application's components are the
+same relations at every site, so they succeed at each. Any other coverage
+belongs to one root, because each root's failure, its effects, and its
+references to local procedures belong to its own site. One root reports a type
+that lacks the method once, however many of its components reach that type.
+Growing declarations are invalid and have no backing to open, so the
+applications one walk opens are finitely many. Pinned by
 `src/check/test/derived_component_methods_test.zig`.
 
 Before selecting a target for a derived child, the
