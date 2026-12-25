@@ -24,12 +24,10 @@ pub const Host = struct {
 
 /// The host's memory right now, or null where the host states none.
 pub fn host() ?Host {
-    return switch (comptime builtin.os.tag) {
-        .linux => linuxHost(),
-        .macos => macosHost(),
-        .windows => windowsHost(),
-        else => null,
-    };
+    if (comptime builtin.os.tag == .linux) return linuxHost();
+    if (comptime builtin.os.tag == .macos) return macosHost();
+    if (comptime builtin.os.tag == .windows) return windowsHost();
+    return null;
 }
 
 /// How many workers fit in `available_bytes` when each may use up to
@@ -59,11 +57,11 @@ pub const Process = struct {
 /// right now, or null when `pid` cannot be read. Descendants are followed on
 /// Linux only.
 pub fn largestInTree(pid: posix.pid_t) ?Process {
-    return switch (comptime builtin.os.tag) {
-        .linux => linuxLargestInTree(pid, 0),
-        .macos => .{ .pid = pid, .resident_bytes = macosResidentBytes(pid) orelse return null },
-        else => null,
-    };
+    if (comptime builtin.os.tag == .linux) return linuxLargestInTree(pid, 0);
+    if (comptime builtin.os.tag == .macos) {
+        return .{ .pid = pid, .resident_bytes = macosResidentBytes(pid) orelse return null };
+    }
+    return null;
 }
 
 /// Makes this process and everything it forks the kernel's first choice to
@@ -92,11 +90,9 @@ fn readProcFile(path: [*:0]const u8, buf: []u8) ?[]const u8 {
     var len: usize = 0;
     while (len < buf.len) {
         const read_rc = linux.read(fd, buf[len..].ptr, buf.len - len);
-        switch (linux.errno(read_rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return null,
-        }
+        const errno = linux.errno(read_rc);
+        if (errno == .INTR) continue;
+        if (errno != .SUCCESS) return null;
         if (read_rc == 0) break;
         len += read_rc;
     }
@@ -278,10 +274,8 @@ test "workersThatFit leaves the reserve free and always runs one worker" {
 }
 
 test "the host states its memory on every host CI runs" {
-    const memory = host() orelse return switch (builtin.os.tag) {
-        .linux, .macos, .windows => error.NoHostMemory,
-        else => error.SkipZigTest,
-    };
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .windows) return error.SkipZigTest;
+    const memory = host() orelse return error.NoHostMemory;
     try std.testing.expect(memory.total_bytes >= memory.available_bytes);
     try std.testing.expect(memory.available_bytes > 0);
 }

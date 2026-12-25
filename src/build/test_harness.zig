@@ -230,10 +230,7 @@ const reap = if (has_fork) reapPosix else {};
 fn reapPosix(pid: posix.pid_t) ReapResult {
     var status: c_int = 0;
     var usage = std.mem.zeroes(posix.rusage);
-    while (true) switch (posix.errno(std.c.wait4(pid, &status, 0, &usage))) {
-        .INTR => continue,
-        else => break,
-    };
+    while (posix.errno(std.c.wait4(pid, &status, 0, &usage)) == .INTR) {}
     return .{
         .status = @bitCast(status),
         .peak_rss_bytes = host_memory.peakResidentBytes(usage.maxrss),
@@ -1021,7 +1018,7 @@ pub fn printLargestN(
     if (entries.items.len == 0) return;
     std.mem.sort(Entry, entries.items, {}, Entry.largerThan);
 
-    std.debug.print("\n  Largest test processes (peak resident memory):\n", .{});
+    std.debug.print("\n  Largest test processes (peak RSS):\n", .{});
     for (entries.items[0..@min(n, entries.items.len)], 1..) |entry, position| {
         std.debug.print("    {d}. {s}  ({d} MiB)\n", .{ position, entry.name, entry.peak_rss_bytes / host_memory.mib });
     }
@@ -1055,11 +1052,11 @@ pub const MemoryFailure = struct {
         const budget_mib = self.budget_bytes / host_memory.mib;
         switch (self.reason) {
             .over_budget => try writer.print(
-                "over the memory budget: its largest process peaked at {d} MiB resident, and the budget is {d} MiB",
+                "over the memory budget: its largest process reached a peak RSS of {d} MiB, and the budget is {d} MiB",
                 .{ peak_mib, budget_mib },
             ),
             .killed_by_host => try writer.print(
-                "killed by SIGKILL from outside the test pool, as when the host runs out of memory; its largest process peaked at {d} MiB resident (budget {d} MiB)",
+                "killed by SIGKILL from outside the test pool, as when the host runs out of memory; its largest process reached a peak RSS of {d} MiB (budget {d} MiB)",
                 .{ peak_mib, budget_mib },
             ),
         }
@@ -2197,7 +2194,7 @@ test "a memory failure states the peak and the budget" {
         .budget_bytes = 1024 * host_memory.mib,
     }});
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("over the memory budget: its largest process peaked at 1500 MiB resident, and the budget is 1024 MiB", text);
+    try std.testing.expectEqualStrings("over the memory budget: its largest process reached a peak RSS of 1500 MiB, and the budget is 1024 MiB", text);
 }
 
 /// Send the forked child's stderr to `<dir>/child_<index>.log`.

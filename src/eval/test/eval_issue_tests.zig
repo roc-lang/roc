@@ -5401,4 +5401,30 @@ pub const tests = [_]TestCase{
         .specialization_strategy = .boxy,
         .skip = .{ .wasm = true },
     },
+    .{
+        // repro for https://github.com/roc-lang/roc/issues/12497
+        // Holds 4 GiB of written string data at once, several times the
+        // memory budget of a test process. It is
+        // `strategy_differential_memory_test.zig` that selects it, by name,
+        // and requires the runner to fail it with its peak RSS.
+        .name = "issue 12497: case holds four gibibytes",
+        .source =
+        \\{
+        \\    fill : U64, List(Str) -> List(Str)
+        \\    fill = |remaining, chunks|
+        \\        if remaining == 0 {
+        \\            chunks
+        \\        } else {
+        \\            fill(remaining - 1, chunks.append(Str.repeat("x", 1073741824)))
+        \\        }
+        \\    count = {
+        \\        dbg 4.U64
+        \\        4.U64
+        \\    }
+        \\    fill(count, []).fold(0.U64, |total, chunk| total + chunk.count_utf8_bytes())
+        \\}
+        ,
+        .expected = .{ .inspect_str = "4294967296" },
+        .opt_in = true,
+    },
 };

@@ -34,6 +34,7 @@ pub const suites = [_]Suite{
     .{ .suffix = "lir-inline", .coverage = .minici },
     .{ .suffix = "trmc-lir", .coverage = .minici },
     .{ .suffix = "build-helpers", .coverage = .minici },
+    .{ .suffix = "strategy-differential-memory", .coverage = .minici },
     .{ .suffix = "backend-llvm", .coverage = .minici },
     .{ .suffix = "rc-conformance", .coverage = .minici },
     .{ .suffix = "cli-runner-unit", .coverage = .minici },

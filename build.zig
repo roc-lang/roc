@@ -4938,6 +4938,28 @@ pub fn build(b: *std.Build) void {
         .compile = build_helpers_test,
     });
 
+    // Runs the built strategy-differential runner as a child process, so it
+    // checks what the runner reports rather than any of its internals.
+    const strategy_differential_memory_options = b.addOptions();
+    strategy_differential_memory_options.addOptionPathUntracked("runner_path", strategy_differential_exe.getEmittedBin());
+    const strategy_differential_memory_test = b.addTest(.{
+        .name = "strategy_differential_memory",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/eval/test/strategy_differential_memory_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = test_filters,
+    });
+    strategy_differential_memory_test.root_module.addOptions("runner_options", strategy_differential_memory_options);
+    test_suites.register(.{
+        .step_suffix = "strategy-differential-memory",
+        .description = "Check how the strategy differential reports a case that exceeds its memory budget",
+        .compile = strategy_differential_memory_test,
+        .deps = &.{&strategy_differential_exe.step},
+    });
+
     // CLI runner unit tests: parallel_cli_runner.zig is an executable root, so
     // its test decls are only collected by this dedicated test compile.
     const cli_runner_unit_test = b.addTest(.{
