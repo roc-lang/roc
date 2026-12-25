@@ -41,7 +41,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "sum"))
-		(e-dispatch-call (method "plus") (constraint-fn-var 210)
+		(e-dispatch-call (method "plus") (constraint-fn-var 200)
 			(receiver
 				(e-num (value "1")))
 			(args

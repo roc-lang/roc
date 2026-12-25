@@ -78,13 +78,13 @@ NO CHANGE
 				(p-assign (ident "n")))
 			(e-block
 				(s-expect
-					(e-dispatch-call (method "is_gt") (constraint-fn-var 223)
+					(e-dispatch-call (method "is_gt") (constraint-fn-var 213)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))
 						(args
 							(e-num (value "0")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 226)
+				(e-dispatch-call (method "plus") (constraint-fn-var 216)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "n"))))

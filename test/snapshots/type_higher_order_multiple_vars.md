@@ -237,10 +237,10 @@ main! = |_| {}
 				(e-lambda
 					(args
 						(p-assign (ident "x")))
-					(e-call (constraint-fn-var 239)
+					(e-call (constraint-fn-var 229)
 						(e-lookup-local
 							(p-assign (ident "f")))
-						(e-call (constraint-fn-var 238)
+						(e-call (constraint-fn-var 228)
 							(e-lookup-local
 								(p-assign (ident "g")))
 							(e-lookup-local

@@ -111,7 +111,7 @@ items = [1, 2, 3]
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 225)
+			(e-dispatch-call (method "plus") (constraint-fn-var 215)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "a"))))
@@ -120,7 +120,7 @@ items = [1, 2, 3]
 						(p-assign (ident "b")))))))
 	(d-let
 		(p-assign (ident "sum"))
-		(e-call (constraint-fn-var 229)
+		(e-call (constraint-fn-var 219)
 			(e-lookup-local
 				(p-assign (ident "add")))
 			(e-num (value "1"))

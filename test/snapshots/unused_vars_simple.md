@@ -208,7 +208,7 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "number")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 267)
+			(e-dispatch-call (method "plus") (constraint-fn-var 257)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "number"))))
@@ -222,33 +222,33 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-assign (ident "a"))
-					(e-call (constraint-fn-var 275)
+					(e-call (constraint-fn-var 265)
 						(e-lookup-local
 							(p-assign (ident "unused_regular")))
 						(e-num (value "5"))))
 				(s-let
 					(p-assign (ident "b"))
-					(e-call (constraint-fn-var 278)
+					(e-call (constraint-fn-var 268)
 						(e-lookup-local
 							(p-assign (ident "used_underscore")))
 						(e-num (value "10"))))
 				(s-let
 					(p-assign (ident "c"))
-					(e-call (constraint-fn-var 283)
+					(e-call (constraint-fn-var 273)
 						(e-lookup-local
 							(p-assign (ident "unused_underscore")))
 						(e-num (value "15"))))
 				(s-let
 					(p-assign (ident "d"))
-					(e-call (constraint-fn-var 288)
+					(e-call (constraint-fn-var 278)
 						(e-lookup-local
 							(p-assign (ident "used_regular")))
 						(e-num (value "20"))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 291)
+				(e-dispatch-call (method "plus") (constraint-fn-var 281)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 290)
+						(e-dispatch-call (method "plus") (constraint-fn-var 280)
 							(receiver
-								(e-dispatch-call (method "plus") (constraint-fn-var 289)
+								(e-dispatch-call (method "plus") (constraint-fn-var 279)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "a"))))

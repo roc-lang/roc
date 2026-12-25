@@ -144,7 +144,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 297)
+								(e-call (constraint-fn-var 287)
 									(e-lookup-local
 										(p-assign (ident "execute")))
 									(e-string
@@ -173,7 +173,7 @@ NO CHANGE
 															(args
 																(e-lookup-local
 																	(p-assign (ident "#err")))))))))))))))
-				(e-call (constraint-fn-var 306)
+				(e-call (constraint-fn-var 296)
 					(e-lookup-local
 						(p-assign (ident "operation")))
 					(e-empty_record)))))
@@ -182,7 +182,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "execute")))
-			(e-call (constraint-fn-var 333)
+			(e-call (constraint-fn-var 323)
 				(e-lookup-local
 					(p-assign (ident "transaction")))
 				(e-lookup-local
@@ -200,7 +200,7 @@ NO CHANGE
 								(e-match
 									(match
 										(cond
-											(e-call (constraint-fn-var 322)
+											(e-call (constraint-fn-var 312)
 												(e-lookup-local
 													(p-assign (ident "execute")))
 												(e-string
@@ -232,7 +232,7 @@ NO CHANGE
 									(e-empty_record)))))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 350)
+		(e-call (constraint-fn-var 340)
 			(e-lookup-local
 				(p-assign (ident "save")))
 			(e-lambda
@@ -246,7 +246,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "execute")))
-			(e-call (constraint-fn-var 363)
+			(e-call (constraint-fn-var 353)
 				(e-lookup-local
 					(p-assign (ident "transaction")))
 				(e-lookup-local
@@ -258,7 +258,7 @@ NO CHANGE
 						(args
 							(p-record-destructure
 								(destructs)))
-						(e-call (constraint-fn-var 362)
+						(e-call (constraint-fn-var 352)
 							(e-lookup-local
 								(p-assign (ident "execute")))
 							(e-string

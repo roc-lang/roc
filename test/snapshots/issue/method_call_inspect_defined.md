@@ -72,7 +72,7 @@ EndOfFile,
 			(e-literal (string "hello"))))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
-	(e-dispatch-call (method "inspect") (constraint-fn-var 218)
+	(e-dispatch-call (method "inspect") (constraint-fn-var 208)
 		(receiver
 			(e-lookup-local
 				(p-assign (ident "x"))))

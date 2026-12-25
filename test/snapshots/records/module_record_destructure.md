@@ -89,9 +89,9 @@ extract_age = |person| {
 									(p-assign (ident "age"))))))
 					(e-lookup-local
 						(p-assign (ident "person"))))
-				(e-dispatch-call (method "minus") (constraint-fn-var 240)
+				(e-dispatch-call (method "minus") (constraint-fn-var 230)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 238)
+						(e-dispatch-call (method "plus") (constraint-fn-var 228)
 							(receiver
 								(e-field-access
 									(receiver

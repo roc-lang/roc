@@ -454,7 +454,7 @@ main = {
 								(e-literal (string "hello")))))))
 			(s-let
 				(p-assign (ident "next_val"))
-				(e-dispatch-call (method "update_str") (constraint-fn-var 347)
+				(e-dispatch-call (method "update_str") (constraint-fn-var 337)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "val"))))
@@ -504,9 +504,9 @@ main = {
 								(e-literal (string "hello")))))))
 			(s-let
 				(p-assign (ident "next_val"))
-				(e-dispatch-call (method "update_u64") (constraint-fn-var 363)
+				(e-dispatch-call (method "update_u64") (constraint-fn-var 353)
 					(receiver
-						(e-dispatch-call (method "update_str") (constraint-fn-var 361)
+						(e-dispatch-call (method "update_str") (constraint-fn-var 351)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "val"))))
@@ -517,12 +517,12 @@ main = {
 						(e-num (value "20")))))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "to_str") (constraint-fn-var 366)
+					(e-dispatch-call (method "to_str") (constraint-fn-var 356)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "next_val"))))
 						(args))
-					(e-dispatch-call (method "to_u64") (constraint-fn-var 368)
+					(e-dispatch-call (method "to_u64") (constraint-fn-var 358)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "next_val"))))

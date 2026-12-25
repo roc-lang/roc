@@ -387,13 +387,13 @@ main = |_| {
 			(e-empty_list)))
 	(d-let
 		(p-assign (ident "empty_int_list"))
-		(e-call (constraint-fn-var 292)
+		(e-call (constraint-fn-var 282)
 			(e-lookup-local
 				(p-assign (ident "get_empty")))
 			(e-num (value "42"))))
 	(d-let
 		(p-assign (ident "empty_str_list"))
-		(e-call (constraint-fn-var 297)
+		(e-call (constraint-fn-var 287)
 			(e-lookup-local
 				(p-assign (ident "get_empty")))
 			(e-string

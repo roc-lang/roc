@@ -167,9 +167,9 @@ y = Dict.empty().insert(k, 99)
 						(ty-lookup (name "Str") (builtin)))))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-dispatch-call (method "insert") (constraint-fn-var 278)
+		(e-dispatch-call (method "insert") (constraint-fn-var 268)
 			(receiver
-				(e-call (constraint-fn-var 276)
+				(e-call (constraint-fn-var 266)
 					(e-lookup-external
 						(builtin))))
 			(args

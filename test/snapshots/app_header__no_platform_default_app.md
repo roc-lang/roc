@@ -80,7 +80,7 @@ main! = |_args| {
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 230)
+					(e-call (constraint-fn-var 220)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
 						(e-string

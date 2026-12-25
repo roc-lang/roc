@@ -84,16 +84,16 @@ EndOfFile,
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 247)
-	(e-call (constraint-fn-var 246)
-		(e-call (constraint-fn-var 245)
+(e-call (constraint-fn-var 237)
+	(e-call (constraint-fn-var 236)
+		(e-call (constraint-fn-var 235)
 			(e-lambda
 				(args
 					(p-assign (ident "a")))
 				(e-block
 					(s-let
 						(p-assign (ident "a_loc"))
-						(e-dispatch-call (method "times") (constraint-fn-var 239)
+						(e-dispatch-call (method "times") (constraint-fn-var 229)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -108,7 +108,7 @@ EndOfFile,
 							(e-block
 								(s-let
 									(p-assign (ident "b_loc"))
-									(e-dispatch-call (method "plus") (constraint-fn-var 241)
+									(e-dispatch-call (method "plus") (constraint-fn-var 231)
 										(receiver
 											(e-lookup-local
 												(p-assign (ident "a_loc"))))
@@ -121,7 +121,7 @@ EndOfFile,
 									(e-lambda
 										(args
 											(p-assign (ident "c")))
-										(e-dispatch-call (method "plus") (constraint-fn-var 243)
+										(e-dispatch-call (method "plus") (constraint-fn-var 233)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "b_loc"))))

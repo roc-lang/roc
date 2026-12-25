@@ -35,13 +35,13 @@ NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 219)
+(e-call (constraint-fn-var 209)
 	(e-lambda
 		(args
 			(p-assign (ident "x")))
-		(e-dispatch-call (method "negate") (constraint-fn-var 217)
+		(e-dispatch-call (method "negate") (constraint-fn-var 207)
 			(receiver
-				(e-dispatch-call (method "negate") (constraint-fn-var 215)
+				(e-dispatch-call (method "negate") (constraint-fn-var 205)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))

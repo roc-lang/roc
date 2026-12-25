@@ -125,7 +125,7 @@ EndOfFile,
 				(p-assign (ident "x")))
 			(e-lookup-local
 				(p-assign (ident "x")))))
-	(e-call (constraint-fn-var 260)
+	(e-call (constraint-fn-var 250)
 		(e-lookup-local
 			(p-assign (ident "f")))
 		(e-tuple

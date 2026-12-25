@@ -106,16 +106,16 @@ main = {
 					(p-assign (ident "t"))))
 			(e-tuple
 				(elems
-					(e-call (constraint-fn-var 245)
+					(e-call (constraint-fn-var 235)
 						(e-lookup-local
 							(p-assign (ident "a")))
 						(e-num (value "1")))
-					(e-call (constraint-fn-var 248)
+					(e-call (constraint-fn-var 238)
 						(e-lookup-local
 							(p-assign (ident "a")))
 						(e-string
 							(e-literal (string "x"))))
-					(e-call (constraint-fn-var 251)
+					(e-call (constraint-fn-var 241)
 						(e-lookup-local
 							(p-assign (ident "b")))
 						(e-num (value "2"))))))))

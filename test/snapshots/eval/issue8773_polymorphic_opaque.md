@@ -191,7 +191,7 @@ NO CHANGE
 		(e-match
 			(match
 				(cond
-					(e-call (constraint-fn-var 291)
+					(e-call (constraint-fn-var 281)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -202,7 +202,7 @@ NO CHANGE
 							(pattern (degenerate false)
 								(p-applied-tag)))
 						(value
-							(e-call (constraint-fn-var 293)
+							(e-call (constraint-fn-var 283)
 								(e-lookup-local
 									(p-assign (ident "get_text")))
 								(e-lookup-local

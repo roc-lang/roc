@@ -2972,7 +2972,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 914) (dispatcher-var 281)
+						(e-interpolation (constraint-fn-var 904) (dispatcher-var 281)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -3036,18 +3036,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 959)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 949)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 957)
+															(e-dispatch-call (method "plus") (constraint-fn-var 947)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 962)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 952)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 960)
+															(e-dispatch-call (method "minus") (constraint-fn-var 950)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3062,11 +3062,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 970)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 960)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 968)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 958)
 												(receiver
 													(e-num (value "3")))
 												(args

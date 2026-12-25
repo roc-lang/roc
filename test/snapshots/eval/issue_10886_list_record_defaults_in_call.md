@@ -377,7 +377,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 				(ty-lookup (name "Wrapped") (local)))))
 	(d-let
 		(p-assign (ident "foos"))
-		(e-call (constraint-fn-var 403)
+		(e-call (constraint-fn-var 393)
 			(e-lookup-local
 				(p-assign (ident "accept")))
 			(e-list
@@ -396,7 +396,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 									(e-num (value "789"))))))))))
 	(d-let
 		(p-assign (ident "wrapped"))
-		(e-call (constraint-fn-var 413)
+		(e-call (constraint-fn-var 403)
 			(e-lookup-local
 				(p-assign (ident "accept_wrapped")))
 			(e-record
@@ -480,7 +480,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 446)
+				(e-call (constraint-fn-var 436)
 					(e-lookup-external
 						(builtin))
 					(e-lookup-local
@@ -490,7 +490,67 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 444)
+						(e-dispatch-call (method "plus") (constraint-fn-var 434)
+							(receiver
+								(e-lookup-local
+									(p-assign (ident "sum"))))
+							(args
+								(e-field-access
+									(receiver
+										(e-lookup-local
+											(p-assign (ident "foo"))))
+									(segments
+										(segment (name "b") (mode "required")))))))))
+			(rhs
+				(e-num (value "799")))))
+	(s-expect
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 443)
+					(e-lookup-external
+						(builtin))
+					(e-field-access
+						(receiver
+							(e-lookup-local
+								(p-assign (ident "wrapped"))))
+						(segments
+							(segment (name "items") (mode "required"))))
+					(e-num (value "0"))
+					(e-lambda
+						(args
+							(p-assign (ident "sum"))
+							(p-assign (ident "foo")))
+						(e-dispatch-call (method "plus") (constraint-fn-var 434)
+							(receiver
+								(e-lookup-local
+									(p-assign (ident "sum"))))
+							(args
+								(e-field-access
+									(receiver
+										(e-lookup-local
+											(p-assign (ident "foo"))))
+									(segments
+										(segment (name "b") (mode "required")))))))))
+			(rhs
+				(e-num (value "799")))))
+	(s-expect
+		(e-method-eq (negated "false")
+			(lhs
+				(e-call (constraint-fn-var 447)
+					(e-lookup-external
+						(builtin))
+					(e-field-access
+						(receiver
+							(e-lookup-local
+								(p-assign (ident "updated"))))
+						(segments
+							(segment (name "items") (mode "required"))))
+					(e-num (value "0"))
+					(e-lambda
+						(args
+							(p-assign (ident "sum"))
+							(p-assign (ident "foo")))
+						(e-dispatch-call (method "plus") (constraint-fn-var 434)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))
@@ -512,66 +572,6 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 					(e-field-access
 						(receiver
 							(e-lookup-local
-								(p-assign (ident "wrapped"))))
-						(segments
-							(segment (name "items") (mode "required"))))
-					(e-num (value "0"))
-					(e-lambda
-						(args
-							(p-assign (ident "sum"))
-							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 444)
-							(receiver
-								(e-lookup-local
-									(p-assign (ident "sum"))))
-							(args
-								(e-field-access
-									(receiver
-										(e-lookup-local
-											(p-assign (ident "foo"))))
-									(segments
-										(segment (name "b") (mode "required")))))))))
-			(rhs
-				(e-num (value "799")))))
-	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-call (constraint-fn-var 457)
-					(e-lookup-external
-						(builtin))
-					(e-field-access
-						(receiver
-							(e-lookup-local
-								(p-assign (ident "updated"))))
-						(segments
-							(segment (name "items") (mode "required"))))
-					(e-num (value "0"))
-					(e-lambda
-						(args
-							(p-assign (ident "sum"))
-							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 444)
-							(receiver
-								(e-lookup-local
-									(p-assign (ident "sum"))))
-							(args
-								(e-field-access
-									(receiver
-										(e-lookup-local
-											(p-assign (ident "foo"))))
-									(segments
-										(segment (name "b") (mode "required")))))))))
-			(rhs
-				(e-num (value "799")))))
-	(s-expect
-		(e-method-eq (negated "false")
-			(lhs
-				(e-call (constraint-fn-var 463)
-					(e-lookup-external
-						(builtin))
-					(e-field-access
-						(receiver
-							(e-lookup-local
 								(p-assign (ident "nominal"))))
 						(segments
 							(segment (name "items") (mode "required"))))
@@ -580,7 +580,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 444)
+						(e-dispatch-call (method "plus") (constraint-fn-var 434)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))

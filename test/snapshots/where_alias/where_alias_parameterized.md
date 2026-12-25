@@ -76,12 +76,12 @@ NO CHANGE
 			(args
 				(p-assign (ident "value"))
 				(p-assign (ident "fmt")))
-			(e-dispatch-call (method "encode") (constraint-fn-var 239)
+			(e-dispatch-call (method "encode") (constraint-fn-var 229)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "value"))))
 				(args
-					(e-dispatch-call (method "encode") (constraint-fn-var 237)
+					(e-dispatch-call (method "encode") (constraint-fn-var 227)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "value"))))

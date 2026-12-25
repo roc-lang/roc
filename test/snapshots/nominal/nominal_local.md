@@ -158,7 +158,7 @@ test = |{}| {
 						(args
 							(p-assign (ident "_fmt"))
 							(p-assign (ident "s")))
-						(e-call (constraint-fn-var 260)
+						(e-call (constraint-fn-var 250)
 							(e-lookup-external
 								(builtin))
 							(e-lookup-local

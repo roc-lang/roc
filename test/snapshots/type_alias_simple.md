@@ -88,7 +88,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 234)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 224)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "id"))))
@@ -108,7 +108,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-underscore))
-			(e-call (constraint-fn-var 240)
+			(e-call (constraint-fn-var 230)
 				(e-lookup-local
 					(p-assign (ident "getUser")))
 				(e-num (value "100")))))
