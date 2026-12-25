@@ -24920,19 +24920,45 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Emit the compile-time evaluator's stand-in for the hosted
         /// function `symbol_name`, which spliced object-cache code calls by
-        /// relocation: it reports the function unavailable and traps.
-        /// Returns the stub's code offset.
+        /// relocation: it reports the function unavailable and traps. The
+        /// stub is a function with its own frame, so `roc_crashed` is entered
+        /// with an aligned stack and the frame records lead from it to the
+        /// procedure that made the call. Returns the stub's code offset.
         pub fn generateHostedStub(self: *Self, symbol_name: []const u8) Allocator.Error!usize {
             self.assertImageOpen();
-            const start = self.codegen.currentOffset();
             const msg = try std.fmt.allocPrint(
                 self.allocator,
                 "hosted function `{s}` is not available while evaluating at compile time",
                 .{symbol_name},
             );
             defer self.allocator.free(msg);
+
+            const saved_stack_offset = self.codegen.stack_offset;
+            const saved_free_general = self.codegen.free_general;
+            const saved_free_float = self.codegen.free_float;
+            defer {
+                self.codegen.stack_offset = saved_stack_offset;
+                self.codegen.free_general = saved_free_general;
+                self.codegen.free_float = saved_free_float;
+            }
+            const locals_start: i32 = switch (isa) {
+                .x86_64 => -CodeGen.CALLEE_SAVED_AREA_SIZE,
+                .aarch64 => 16 + CodeGen.CALLEE_SAVED_AREA_SIZE,
+            };
+            self.codegen.stack_offset = locals_start;
+            self.codegen.free_general = CodeGen.INITIAL_FREE_GENERAL;
+            self.codegen.free_float = CodeGen.INITIAL_FREE_FLOAT;
+
+            // The call to `roc_crashed` saves at most one register, in a
+            // 16-byte slot.
+            const locals_size = 16;
+            const start = self.codegen.currentOffset();
+            var frame = CodeGen.DeferredFrameBuilder.init();
+            frame.setStackSize(locals_size);
+            _ = try frame.emitPrologue(&self.codegen.emit);
             try self.emitRocCrash(msg);
             try self.emitTrap();
+            std.debug.assert(@abs(self.codegen.stack_offset - locals_start) <= locals_size);
             try self.code_regions.append(self.allocator, .{
                 .start = start,
                 .end = self.codegen.currentOffset(),
