@@ -947,11 +947,11 @@ implicit_open_exts: std.ArrayListUnmanaged(ImplicitOpenExt) = .empty,
 /// Scratch for `computeCoercionReach`: the positions the row coercion
 /// reaches from a value's type, and the positions below one it does not.
 coercion_reach_stack: std.ArrayListUnmanaged(Var) = .empty,
-coercion_reach_seen: std.AutoHashMapUnmanaged(Var, void) = .empty,
+coercion_reach_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 coercion_outside_stack: std.ArrayListUnmanaged(Var) = .empty,
-coercion_outside_seen: std.AutoHashMapUnmanaged(Var, void) = .empty,
+coercion_outside_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Scratch for `widenedReachCopy`: each reached variable's copy.
-widened_use_copies: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+widened_use_copies: collections.DenseMapUnmanaged(Var, Var) = .empty,
 /// Whether the copy in progress re-opens only rows whose tail is closed
 /// (`widenedClosedRowsCopy`), leaving every open row shared.
 widen_closed_rows_only: bool = false,
@@ -1577,11 +1577,11 @@ same_target_reach: std.AutoHashMapUnmanaged(u64, bool) = .empty,
 /// nothing that re-enters it.
 scratch_same_target_pending: std.ArrayListUnmanaged(MethodNameId) = .empty,
 scratch_same_target_visited: collections.DenseMapUnmanaged(MethodNameId, void) = .empty,
-/// Scratch for `dispatchStateRepeatsRowLabel`, which calls nothing that
-/// re-enters it.
+/// Scratch for `structureWalkFinds`, which calls nothing that re-enters it.
 scratch_row_label_stack: std.ArrayListUnmanaged(Var) = .empty,
 scratch_row_label_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
 scratch_row_labels: std.ArrayListUnmanaged(Ident.Idx) = .empty,
+scratch_row_label_set: collections.DenseMapUnmanaged(u32, void) = .empty,
 scratch_row_chain_seen: std.ArrayListUnmanaged(Var) = .empty,
 /// Component obligations of a structural comparison or hash, each linked to
 /// the constraint callable of the comparison or hash it serves. Evaluating
@@ -2392,6 +2392,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_row_label_stack = .scratch,
     .scratch_row_label_seen = .scratch,
     .scratch_row_labels = .scratch,
+    .scratch_row_label_set = .scratch,
     .scratch_row_chain_seen = .scratch,
     .component_derivations = .keyed,
     .component_derived_relations = .keyed,
@@ -28805,8 +28806,8 @@ fn widenedReachCopy(self: *Self, root: Var, use_expr: CIR.Expr.Idx, env: *Env, r
     const Step = struct { var_: Var, expanded: bool };
     var stack: std.ArrayListUnmanaged(Step) = .empty;
     defer stack.deinit(self.gpa);
-    var in_progress: std.AutoHashMapUnmanaged(Var, void) = .empty;
-    defer in_progress.deinit(self.gpa);
+    var in_progress = self.reach_marks.acquire();
+    defer self.reach_marks.release(&in_progress);
     var children: std.ArrayListUnmanaged(Var) = .empty;
     defer children.deinit(self.gpa);
     try stack.append(self.gpa, .{ .var_ = root, .expanded = false });
@@ -28815,7 +28816,8 @@ fn widenedReachCopy(self: *Self, root: Var, use_expr: CIR.Expr.Idx, env: *Env, r
         if (!self.coercionMayWiden(resolved.var_)) continue;
         if (self.widened_use_copies.contains(resolved.var_)) continue;
         if (!step.expanded) {
-            if ((try in_progress.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+            if (in_progress.contains(resolved.var_)) continue;
+            try in_progress.insert(resolved.var_);
             try stack.append(self.gpa, .{ .var_ = resolved.var_, .expanded = true });
             children.clearRetainingCapacity();
             try self.appendWidenedReachChildren(resolved.var_, &children);
@@ -51190,71 +51192,34 @@ fn dispatchConstraintOriginFlag(origin: StaticDispatchConstraint.Origin) bool {
 /// The identities of a generalized type, ignoring requirements, with any row
 /// that repeats a label normalized first. A conflict is reported at `value`.
 fn generalizedIdentityVars(self: *Self, var_: Var, value: ?Var, env: *Env) Allocator.Error![]Var {
-    return try self.generalizedIdentityVarsIn(var_, value, env, .whole_type);
-}
-
-/// `outside_settled` leaves out every class the store records as settled: a
-/// settled class holds no identity with more than one constraint and no row,
-/// so the walk's answer to whether a scheme can deduplicate anything, and the
-/// rows it normalizes, are the same.
-fn generalizedIdentityVarsIn(
-    self: *Self,
-    var_: Var,
-    value: ?Var,
-    env: *Env,
-    comptime extent: enum { whole_type, outside_settled },
-) Allocator.Error![]Var {
     self.canonical_key_writer.setReportDuplicateRows(true);
     defer self.canonical_key_writer.setReportDuplicateRows(false);
     while (true) {
-        const identity_vars = switch (extent) {
-            .whole_type => try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_),
-            .outside_settled => try self.canonical_key_writer.identityVarsFromVarIgnoringConstraintsOutsideSettled(var_),
-        };
+        const identity_vars = try self.canonical_key_writer.identityVarsFromVarIgnoringConstraints(var_);
         if (!try self.normalizeReportedDuplicateRow(value, env)) return identity_vars;
         self.gpa.free(identity_vars);
     }
 }
 
-/// Whether deduplicating `scheme_var`'s requirements could merge anything:
-/// some identity it reaches holds more than one constraint, or its scheme
-/// holds more than one requirement. Rows that repeat a label are normalized
-/// on the way, exactly as the full walk does.
+/// Whether deduplicating `scheme_var`'s requirements has anything to do: its
+/// scheme holds more than one requirement, some identity it reaches holds
+/// more than one constraint, or some row it reaches repeats a label and must
+/// be normalized. `generalizedIdentityVars` then does that work in its
+/// canonical order; this walk needs no order, so it neither describes a type
+/// nor sorts a row's labels.
 ///
-/// Classes already settled are not walked again. When nothing can merge, the
-/// classes this walk visited are settled in turn, provided none of them is a
-/// row: a row's description reads its extension chain without visiting it, so
-/// a row's class alone does not cover everything it depends on. Each nested
+/// Classes already settled are not walked again. When there is nothing to do,
+/// the classes this walk visited, which are every class the scheme's type
+/// reaches outside the settled ones, are settled in turn. Each nested
 /// lambda's generalization therefore walks only the part of its type that
 /// enclosed lambdas have not already walked.
-fn generalizedSchemeHasDeduplicationCandidates(self: *Self, scheme_var: Var, value: ?Var, env: *Env) Allocator.Error!bool {
-    const identity_vars = try self.generalizedIdentityVarsIn(scheme_var, value, env, .outside_settled);
-    defer self.gpa.free(identity_vars);
-    const has_receiver_candidates = for (identity_vars) |identity_var| {
-        const resolved = self.types.resolveVar(identity_var);
-        const constraints = contentConstraintRange(resolved.desc.content) orelse continue;
-        if (constraints.len() > 1) break true;
-    } else false;
-    const has_scheme_candidates = if (self.typeSchemeIndexForRoot(scheme_var)) |scheme_idx|
-        self.type_schemes.items[scheme_idx].dispatch_requirements.items.len > 1
-    else
-        false;
-    if (has_receiver_candidates or has_scheme_candidates) return true;
-
-    var nodes = self.canonical_key_writer.lastWalkVisited();
-    while (nodes.next()) |node| {
-        const settles = switch (self.types.resolveVar(@fromBackingInt(@intCast(node.*))).desc.content) {
-            .flex, .rigid, .alias => true,
-            .structure => |flat| switch (flat) {
-                .fn_pure, .fn_effectful, .fn_unbound, .tuple, .nominal_type, .empty_record, .empty_tag_union => true,
-                .record, .tag_union => false,
-            },
-            .field_presence, .err => false,
-        };
-        if (!settles) return false;
+fn generalizedSchemeHasDeduplicationWork(self: *Self, scheme_var: Var) Allocator.Error!bool {
+    if (self.typeSchemeIndexForRoot(scheme_var)) |scheme_idx| {
+        if (self.type_schemes.items[scheme_idx].dispatch_requirements.items.len > 1) return true;
     }
-    nodes = self.canonical_key_writer.lastWalkVisited();
-    while (nodes.next()) |node| try self.types.markSettled(&.{@fromBackingInt(@intCast(node.*))});
+    if (try self.structureWalkFinds(&.{scheme_var}, .deduplication_work)) return true;
+    var reached = self.scratch_row_label_seen.keyIterator();
+    while (reached.next()) |class| try self.types.markSettled(&.{class.*});
     return false;
 }
 
@@ -51333,7 +51298,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     value: ?Var,
     env: *Env,
 ) Allocator.Error!void {
-    if (!try self.generalizedSchemeHasDeduplicationCandidates(scheme_var, value, env)) return;
+    if (!try self.generalizedSchemeHasDeduplicationWork(scheme_var)) return;
     const identity_vars = try self.generalizedIdentityVars(scheme_var, value, env);
     defer self.gpa.free(identity_vars);
 
@@ -51618,8 +51583,10 @@ test "issue 11350 singleton dispatch requirements need no deduplication scratch"
             if (attached_count == 0) StaticDispatchConstraint.SafeList.Range.empty() else singleton,
         ) });
         // Cover absent, empty, and singleton side tables independently of
-        // the attached receiver list. Enumeration uses its own writer scratch;
-        // the failing checker allocator catches any deduplication allocation.
+        // the attached receiver list. The first call grows the scratch the
+        // walk keeps; the failing checker allocator then catches any
+        // deduplication allocation.
+        try checker.deduplicateGeneralizedDispatchRequirements(root, root, &env);
         for (0..3) |side_table_case| {
             if (side_table_case == 1) _ = try checker.ensureTypeScheme(root, .generalized);
             if (side_table_case == 2) {
@@ -56597,16 +56564,31 @@ fn normalizeDispatchStateRows(
 /// reaches the same way, so it answers true whenever that walk would report
 /// a row.
 fn dispatchStateRepeatsRowLabel(self: *Self, dispatcher_var: Var, constraint_fn_var: Var) Allocator.Error!bool {
+    return try self.structureWalkFinds(&.{ dispatcher_var, constraint_fn_var }, .repeated_label);
+}
+
+/// Whether the ordinary structure of `roots` (never a type variable's
+/// constraints) holds what `sought` names. A `repeated_label` is a row
+/// `rowChainRepeatsLabel` accepts. `deduplication_work` is such a row or an
+/// identity with more than one constraint, and leaves out every class the
+/// store records as settled, which holds and reaches neither.
+///
+/// After an answer of false, `scratch_row_label_seen` holds every class the
+/// walk reached.
+fn structureWalkFinds(self: *Self, roots: []const Var, comptime sought: enum { repeated_label, deduplication_work }) Allocator.Error!bool {
     const stack = &self.scratch_row_label_stack;
     const seen = &self.scratch_row_label_seen;
     stack.clearRetainingCapacity();
     seen.clearRetainingCapacity();
-    try stack.appendSlice(self.gpa, &.{ dispatcher_var, constraint_fn_var });
+    try stack.appendSlice(self.gpa, roots);
     while (stack.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if ((try seen.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        if (sought == .deduplication_work and self.types.isSettledClass(resolved.desc_idx)) continue;
         switch (resolved.desc.content) {
-            .flex, .rigid, .err, .field_presence => {},
+            .flex => |flex| if (sought == .deduplication_work and flex.constraints.len() > 1) return true,
+            .rigid => |rigid| if (sought == .deduplication_work and rigid.constraints.len() > 1) return true,
+            .err, .field_presence => {},
             .alias => |alias| {
                 try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
                 try stack.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
@@ -56675,11 +56657,12 @@ fn rowChainRepeatsLabel(self: *Self, row: Var, comptime kind: enum { record, tag
             },
         }
     }
-    const idents = self.cir.getIdentStoreConst();
-    for (labels.items, 0..) |label, index| {
-        for (labels.items[index + 1 ..]) |other| {
-            if (idents.idxTextEql(label, other)) return true;
-        }
+    // Two identifiers of one store have equal text exactly when they share
+    // an index.
+    const label_set = &self.scratch_row_label_set;
+    label_set.clearRetainingCapacity();
+    for (labels.items) |label| {
+        if ((try label_set.getOrPut(self.gpa, label.idx)).found_existing) return true;
     }
     return false;
 }
@@ -73182,7 +73165,7 @@ test "every checker frame stack and frame's own storage is checked for balance" 
     }
 }
 
-test "a dispatch state repeats a row label exactly when the canonical key writer reports a row" {
+test "structure walks find a repeated row label exactly when the canonical key writer reports a row" {
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("RowLabelRepeats", "1.U64");
     defer test_env.deinit();
@@ -73227,6 +73210,9 @@ test "a dispatch state repeats a row label exactly when the canonical key writer
         fn expectAgreement(checker_: *Self, receiver: Var, fn_var: Var, expected: bool) (Allocator.Error || error{TestExpectedEqual})!void {
             try std.testing.expectEqual(expected, try writerReports(checker_, receiver, fn_var));
             try std.testing.expectEqual(expected, try checker_.dispatchStateRepeatsRowLabel(receiver, fn_var));
+            // Each callable below reaches every repeating row its case
+            // builds. The second answer reads what the first one settled.
+            for (0..2) |_| try std.testing.expectEqual(expected, try checker_.generalizedSchemeHasDeduplicationWork(fn_var));
         }
     };
     const empty_tags = try store.freshFromContent(.{ .structure = .empty_tag_union });
@@ -73266,6 +73252,28 @@ test "a dispatch state repeats a row label exactly when the canonical key writer
         const receiver = try Case.tagRow(store, &.{a}, try store.fresh());
         const other = try Case.tagRow(store, &.{a}, empty_tags);
         try Case.expectAgreement(checker, receiver, try Case.callable(store, other), false);
+    }
+    // `[A, ..tail]` settles; giving `tail` another `[A]` forgets that.
+    {
+        const tail = try store.fresh();
+        const fn_var = try Case.callable(store, try Case.tagRow(store, &.{a}, tail));
+        try Case.expectAgreement(checker, fn_var, fn_var, false);
+        try std.testing.expect(store.isSettled(fn_var));
+        try store.setVarContent(tail, store.resolveVar(try Case.tagRow(store, &.{a}, empty_tags)).desc.content);
+        try Case.expectAgreement(checker, fn_var, fn_var, true);
+    }
+    // One identity with two method requirements is work for deduplication and
+    // no row at all.
+    {
+        const requirement: StaticDispatchConstraint = .{
+            .fn_name = a,
+            .fn_var = try Case.callable(store, try store.fresh()),
+            .origin = .method_call,
+        };
+        const methods = try store.appendStaticDispatchConstraints(&.{ requirement, requirement });
+        const fn_var = try Case.callable(store, try store.freshFromContent(.{ .flex = Flex.init().withConstraints(methods) }));
+        try std.testing.expect(!try checker.dispatchStateRepeatsRowLabel(fn_var, fn_var));
+        try std.testing.expect(try checker.generalizedSchemeHasDeduplicationWork(fn_var));
     }
 }
 

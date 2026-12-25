@@ -2102,7 +2102,12 @@ pub const Store = struct {
     /// Whether a checking scan recorded `var_`'s class as settled (see
     /// `markSettled`). This scan hint is discarded when checking seals the store.
     pub fn isSettled(self: *const Self, var_: Var) bool {
-        return self.settled_descs.contains(self.resolveVar(var_).desc_idx);
+        return self.isSettledClass(self.resolveVar(var_).desc_idx);
+    }
+
+    /// `isSettled` for a class whose descriptor the caller already resolved.
+    pub fn isSettledClass(self: *const Self, desc_idx: DescStore.Idx) bool {
+        return self.settled_descs.contains(desc_idx);
     }
 
     /// Record the class of each of `vars` as reaching no function type. The
