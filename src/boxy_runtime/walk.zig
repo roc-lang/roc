@@ -607,6 +607,15 @@ const EqCtx = struct {
         };
     }
 
+    /// Not inlined, so that the native levels above keep `pending` out of
+    /// their frames.
+    pub noinline fn eqPending(self: EqCtx, lhs: Value, rhs: Value) WalkError!bool {
+        var pending: Pending = undefined;
+        pending.init(self.ops);
+        defer pending.deinit();
+        return Eval.eqPending(self, &pending, lhs, rhs);
+    }
+
     pub fn componentCount(_: EqCtx, aggregate: Aggregate) u32 {
         return aggregate.lhs.desc.count;
     }
@@ -777,10 +786,7 @@ pub fn eq(desc: *const TypeDesc, lhs: [*]u8, rhs: [*]u8, ops: *RocOps) bool {
     // A custom `is_eq` can compare its own components through here.
     builtins.stack_guard.check();
     const ctx: EqCtx = .{ .ops = ops };
-    var pending: EqCtx.Pending = undefined;
-    pending.init(ops);
-    defer pending.deinit();
-    return EqCtx.Eval.eq(ctx, &pending, .at(desc, lhs), .at(desc, rhs)) catch |err| switch (err) {};
+    return EqCtx.Eval.eq(ctx, .at(desc, lhs), .at(desc, rhs)) catch |err| switch (err) {};
 }
 
 // Hashing.
@@ -823,6 +829,15 @@ const HashCtx = struct {
             else
                 .{ .retarget = .at(d.child.?, value.ptr) },
         };
+    }
+
+    /// Not inlined, so that the native levels above keep `pending` out of
+    /// their frames.
+    pub noinline fn hashPending(self: HashCtx, value: Value, hasher: u64) WalkError!u64 {
+        var pending: Pending = undefined;
+        pending.init(self.ops);
+        defer pending.deinit();
+        return Eval.hashPending(self, &pending, value, hasher);
     }
 
     /// The step for the tag union of a `Try`, whose discriminants number `Err`
@@ -913,10 +928,7 @@ pub fn hash(desc: *const TypeDesc, hasher: u64, ptr: [*]u8, ops: *RocOps) u64 {
     // A custom `to_hash` can hash its own components through here.
     builtins.stack_guard.check();
     const ctx: HashCtx = .{ .ops = ops };
-    var pending: HashCtx.Pending = undefined;
-    pending.init(ops);
-    defer pending.deinit();
-    return HashCtx.Eval.hash(ctx, &pending, .at(desc, ptr), hasher) catch |err| switch (err) {};
+    return HashCtx.Eval.hash(ctx, .at(desc, ptr), hasher) catch |err| switch (err) {};
 }
 
 // Inspection.
@@ -1192,9 +1204,9 @@ pub fn inspect(desc: *const TypeDesc, names: ?*const Names, ptr: [*]u8, ops: *Ro
             const is_set = named.value.desc.flags.collection == .set;
             const entries = named.value.entries();
             const entry_names = named.entriesNames();
-            out.append(if (is_set) "Set.from_list(" else "Dict.from_list(", ops);
+            out.append(if (is_set) inspect_rules.text.set_open else inspect_rules.text.dict_open, ops);
             out.append(inspect_rules.text.list_open, ops);
-            stack.push(.{ .literal = ")" }, ops);
+            stack.push(.{ .literal = if (is_set) inspect_rules.text.set_close else inspect_rules.text.dict_close }, ops);
             stack.push(if (is_set)
                 .{ .set_items = .{ .list = entries.list, .pair = entries.pair, .names = entry_names, .index = 0 } }
             else

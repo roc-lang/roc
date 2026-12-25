@@ -646,6 +646,12 @@ pub fn HashLower(comptime Ctx: type) type {
     };
 }
 
+/// How many values the evaluators below may be inside of in native frames. A
+/// value's last part takes the value's own frame, so only the parts before it
+/// count. So many levels take a few kilobytes of stack, and hold nearly every
+/// value programs nest. The values below them wait in `Pending`.
+const native_levels: u32 = 64;
+
 /// Two operands a comparison reads.
 pub fn OperandPair(comptime Operand: type) type {
     return struct { lhs: Operand, rhs: Operand };
@@ -684,10 +690,12 @@ pub fn VariantPair(comptime Operand: type) type {
 /// keyOperands(Entries, lhs_index, rhs_index) OperandPair   // the right key, then the left
 /// valueOperands(Entries, lhs_index, rhs_index) OperandPair
 /// Pending   // a stack of `EqEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
+/// eqPending(lhs, rhs) WalkError!bool   // `eqPending` with an empty `Pending`
 /// ```
 ///
-/// The values left to compare wait in `Pending`, so a comparison uses constant
-/// native stack however deeply the values nest.
+/// A comparison calls itself for the values within `native_levels` of the
+/// outermost, and the values left to compare below those wait in `Pending`, so
+/// it uses bounded native stack however deeply the values nest.
 pub fn EqEval(comptime Ctx: type) type {
     return struct {
         const Operand = Ctx.Operand;
@@ -731,7 +739,87 @@ pub fn EqEval(comptime Ctx: type) type {
         /// What to compare next, or the answer.
         const Next = union(enum) { pair: Pair, finished: bool };
 
-        pub fn eq(ctx: Ctx, pending: *Ctx.Pending, lhs: Operand, rhs: Operand) Error!bool {
+        pub fn eq(ctx: Ctx, lhs: Operand, rhs: Operand) Error!bool {
+            return eqWithin(ctx, native_levels, lhs, rhs);
+        }
+
+        /// Compare in native frames, at most `levels` of them below this one.
+        fn eqWithin(ctx: Ctx, levels: u32, lhs: Operand, rhs: Operand) Error!bool {
+            if (levels == 0) return ctx.eqPending(lhs, rhs);
+            var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
+            next: while (true) {
+                switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
+                    .done => |equal| return equal,
+                    .retarget => |target| pair = target,
+                    .always_equal => return true,
+                    .components => |aggregate| {
+                        const count = ctx.componentCount(aggregate);
+                        for (0..count) |index| {
+                            const component = try ctx.componentOperands(aggregate, @intCast(index)) orelse continue;
+                            if (index + 1 == count) {
+                                pair = component;
+                                continue :next;
+                            }
+                            if (!try partsEqual(ctx, levels, component)) return false;
+                        }
+                        return true;
+                    },
+                    .tag_union => |tag_union| switch (try ctx.variants(tag_union)) {
+                        .different => return false,
+                        .extension => |extension| pair = extension,
+                        .same => |discriminant| {
+                            const count = ctx.payloadCount(tag_union, discriminant);
+                            for (0..count) |index| {
+                                const payload = try ctx.payloadOperands(tag_union, discriminant, @intCast(index));
+                                if (index + 1 == count) {
+                                    pair = payload;
+                                    continue :next;
+                                }
+                                if (!try partsEqual(ctx, levels, payload)) return false;
+                            }
+                            return true;
+                        },
+                    },
+                    .list => |list| {
+                        const lens = ctx.listLens(list);
+                        if (lens[0] != lens[1]) return false;
+                        var index: u64 = 0;
+                        while (index != lens[0]) {
+                            const item = try ctx.itemOperands(list, index);
+                            index += 1;
+                            if (index == lens[0]) {
+                                pair = item;
+                                continue :next;
+                            }
+                            if (!try partsEqual(ctx, levels, item)) return false;
+                        }
+                        return true;
+                    },
+                    .entries => |entries| {
+                        const counts = ctx.entryCounts(entries);
+                        if (counts[0] != counts[1]) return false;
+                        var state: EntriesFrame = .{ .entries = entries, .index = 0, .len = counts[0] };
+                        while (state.index != state.len) : (state.index += 1) {
+                            state.lookup = ctx.startLookup(entries, state.index);
+                            while (true) {
+                                const key = nextKey(ctx, &state) orelse return false;
+                                if (try partsEqual(ctx, levels, key)) break;
+                            }
+                            if (!try partsEqual(ctx, levels, ctx.valueOperands(entries, state.index, state.candidate))) return false;
+                        }
+                        return true;
+                    },
+                }
+            }
+        }
+
+        /// Compare a part of a value that `levels` levels may be below.
+        inline fn partsEqual(ctx: Ctx, levels: u32, pair: Pair) Error!bool {
+            return ctx.eqLeaf(pair.lhs, pair.rhs) orelse try eqWithin(ctx, levels - 1, pair.lhs, pair.rhs);
+        }
+
+        /// Compare with every unfinished value in `pending`.
+        pub fn eqPending(ctx: Ctx, pending: *Ctx.Pending, lhs: Operand, rhs: Operand) Error!bool {
             var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
             while (true) {
                 const equal = switch (try ctx.eqStep(pair.lhs, pair.rhs)) {
@@ -908,10 +996,12 @@ pub fn HashVariant(comptime Operand: type) type {
 /// entryOperand(Entries, index) Operand     // the key and value as a tuple
 /// finish(Hasher) u64
 /// Pending   // a stack of `HashEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
+/// hashPending(value, hasher) WalkError!Hasher   // `hashPending` with an empty `Pending`
 /// ```
 ///
-/// The values left to hash wait in `Pending`, so hashing uses constant native
-/// stack however deeply the value nests.
+/// Hashing calls itself for the values within `native_levels` of the
+/// outermost, and the values left to hash below those wait in `Pending`, so it
+/// uses bounded native stack however deeply the value nests.
 pub fn HashEval(comptime Ctx: type) type {
     return struct {
         const Operand = Ctx.Operand;
@@ -946,7 +1036,84 @@ pub fn HashEval(comptime Ctx: type) type {
             entries: struct { entries: Ctx.Entries, index: u64, len: u64, given: Hasher, combined: u64 },
         };
 
-        pub fn hash(ctx: Ctx, pending: *Ctx.Pending, root: Operand, initial: Hasher) Error!Hasher {
+        pub fn hash(ctx: Ctx, root: Operand, initial: Hasher) Error!Hasher {
+            return hashWithin(ctx, native_levels, root, initial);
+        }
+
+        /// Hash in native frames, at most `levels` of them below this one.
+        fn hashWithin(ctx: Ctx, levels: u32, root: Operand, initial: Hasher) Error!Hasher {
+            if (levels == 0) return ctx.hashPending(root, initial);
+            var value = root;
+            var hasher = initial;
+            next: while (true) {
+                const tag_union, const discriminant, const row_index = switch (try ctx.hashStep(value, hasher)) {
+                    .done => |result| return result,
+                    .retarget => |operand| {
+                        value = operand;
+                        continue;
+                    },
+                    .nothing => return hasher,
+                    .components => |aggregate| {
+                        const count = ctx.componentCount(aggregate);
+                        for (0..count) |index| {
+                            const component = try ctx.componentOperand(aggregate, @intCast(index)) orelse continue;
+                            if (index + 1 == count) {
+                                value = component;
+                                continue :next;
+                            }
+                            hasher = try hashWithin(ctx, levels - 1, component, hasher);
+                        }
+                        return hasher;
+                    },
+                    .tag_union => |tag_union| switch (try ctx.variant(tag_union)) {
+                        .extension => |operand| {
+                            value = operand;
+                            continue;
+                        },
+                        .variant => |variant| .{ tag_union, variant.discriminant, variant.row_index },
+                    },
+                    .variant => |variant| .{ variant.tag_union, variant.discriminant, variant.index },
+                    .list => |list| {
+                        const len = ctx.listLen(list);
+                        hasher = ctx.writeU64(hasher, len);
+                        var index: u64 = 0;
+                        while (index != len) {
+                            const item = try ctx.itemOperand(list, index);
+                            index += 1;
+                            if (index == len) {
+                                value = item;
+                                continue :next;
+                            }
+                            hasher = try hashWithin(ctx, levels - 1, item, hasher);
+                        }
+                        return hasher;
+                    },
+                    .entries => |entries| {
+                        const len = ctx.entryCount(entries);
+                        var combined: u64 = 0;
+                        var index: u64 = 0;
+                        while (index != len) : (index += 1) {
+                            combined ^= ctx.finish(try hashWithin(ctx, levels - 1, ctx.entryOperand(entries, index), hasher));
+                        }
+                        return ctx.writeU64(ctx.writeU64(hasher, len), combined);
+                    },
+                };
+                hasher = ctx.writeU64(hasher, row_index);
+                const count = ctx.payloadCount(tag_union, discriminant);
+                for (0..count) |index| {
+                    const payload = try ctx.payloadOperand(tag_union, discriminant, @intCast(index));
+                    if (index + 1 == count) {
+                        value = payload;
+                        continue :next;
+                    }
+                    hasher = try hashWithin(ctx, levels - 1, payload, hasher);
+                }
+                return hasher;
+            }
+        }
+
+        /// Hash with every unfinished value in `pending`.
+        pub fn hashPending(ctx: Ctx, pending: *Ctx.Pending, root: Operand, initial: Hasher) Error!Hasher {
             var value = root;
             var hasher = initial;
             while (true) {

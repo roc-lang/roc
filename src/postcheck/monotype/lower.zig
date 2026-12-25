@@ -28965,6 +28965,19 @@ const BodyContext = struct {
         def: struct { value_ty: Type.TypeId, def_id: DraftDefId = undefined, acc_local: DraftLocalId = undefined, arg_local: DraftLocalId = undefined },
         body: struct { acc: DraftExprId, value: DraftExprId, value_ty: Type.TypeId, shape_ty: Type.TypeId },
         box: struct { acc: DraftExprId, value: DraftExprId, elem_ty: Type.TypeId },
+        /// A `Dict` or `Set`, whose entries render as the list its `from_list`
+        /// takes. `value` has type `value_ty`, and the collection's type,
+        /// `shape_ty`, is that or a nominal backing reached through it.
+        collection: struct {
+            acc: DraftExprId,
+            value: DraftExprId,
+            value_ty: Type.TypeId,
+            shape_ty: Type.TypeId,
+            kind: InspectCollection,
+            pat: DraftPatId = undefined,
+            entries_pat: DraftPatId = undefined,
+            entries: DraftExprId = undefined,
+        },
         /// A record field's slot, appended onto an accumulator bound to
         /// `acc_local` so both the present and the missing branch read one
         /// binding of it.
@@ -28994,6 +29007,8 @@ const BodyContext = struct {
             acc: DraftExprId,
             value: DraftExprId,
             elem_ty: Type.TypeId,
+            /// Each item is a `Set`'s entry, which renders as its key.
+            keys: bool = false,
             u64_ty: Type.TypeId = undefined,
             len_pat: DraftPatId = undefined,
             len_value: DraftExprId = undefined,
@@ -29005,12 +29020,15 @@ const BodyContext = struct {
         list_step: struct {
             value: DraftExprId,
             elem_ty: Type.TypeId,
+            keys: bool,
             index_local: DraftLocalId,
             out_local: DraftLocalId,
             u64_ty: Type.TypeId = undefined,
             index_expr: DraftExprId = undefined,
         },
     };
+
+    const InspectCollection = enum { dict, set };
 
     const InspectFrame = struct {
         task: InspectTask,
@@ -29140,7 +29158,7 @@ const BodyContext = struct {
                 tag_union.branches.deinit(self.allocator);
                 self.allocator.free(tag_union.payload_exprs);
             },
-            .call, .def, .body, .box, .field_slot, .list, .list_step => {},
+            .call, .def, .body, .box, .collection, .field_slot, .list, .list_step => {},
         }
     }
 
@@ -29238,7 +29256,7 @@ const BodyContext = struct {
     fn inspectCall(self: *BodyContext, value: DraftExprId, value_ty: Type.TypeId, str_ty: Type.TypeId) Allocator.Error!DraftExprId {
         if (try self.typeIsProvenUninhabited(value_ty)) return try self.uninhabitedInspect(value, str_ty);
         var shape_ty = value_ty;
-        while (true) {
+        while (self.inspectCollectionOf(shape_ty) == null) {
             const action = InspectRules.actionForShape(InspectShapes{ .body = self }, try self.inspectShapeOf(shape_ty));
             if (action == .backing) {
                 shape_ty = action.backing;
@@ -29351,6 +29369,42 @@ const BodyContext = struct {
                     return .{ .child = .{ .call = .{ .acc = opened, .value = unboxed, .value_ty = box.elem_ty } } };
                 }
                 return .{ .done = .{ .expr = try self.appendExpr(input.?.expr, try self.stringExpr(inspect_text.box_close, str_ty), str_ty) } };
+            },
+            .collection => |*collection| {
+                const open, const close = switch (collection.kind) {
+                    .dict => .{ inspect_text.dict_open, inspect_text.dict_close },
+                    .set => .{ inspect_text.set_open, inspect_text.set_close },
+                };
+                if (!started) {
+                    const entries = try self.bindCollectionEntries(collection.value_ty, collection.shape_ty, collection.kind);
+                    collection.pat = entries.pat;
+                    collection.entries = entries.value;
+                    const reserved = try self.inspectReserved(collection.acc, open.len + close.len, 3, str_ty);
+                    const opened = try self.appendExpr(reserved, try self.stringExpr(open, str_ty), str_ty);
+                    if (collection.kind == .dict) return .{ .child = .{ .call = .{ .acc = opened, .value = entries.value, .value_ty = entries.ty } } };
+                    // The loop over the entries reads the list more than once.
+                    const list_local = try self.addLocal(self.builder.symbols.fresh(), entries.ty);
+                    collection.entries_pat = try self.bindPat(list_local, entries.ty);
+                    return .{ .child = .{ .list = .{
+                        .acc = opened,
+                        .value = try self.localExpr(list_local, entries.ty),
+                        .elem_ty = entries.elem_ty,
+                        .keys = true,
+                    } } };
+                }
+                const closed = try self.appendExpr(input.?.expr, try self.stringExpr(close, str_ty), str_ty);
+                const rendered = switch (collection.kind) {
+                    .dict => closed,
+                    .set => try self.addExpr(.{ .ty = str_ty, .data = .{ .let_ = .{
+                        .bind = collection.entries_pat,
+                        .value = collection.entries,
+                        .rest = closed,
+                    } } }),
+                };
+                return .{ .done = .{ .expr = try self.addExpr(.{ .ty = str_ty, .data = .{ .match_ = .{
+                    .scrutinee = collection.value,
+                    .branches = try self.addBranchSpan(&.{.{ .pat = collection.pat, .body = rendered }}),
+                } } }) } };
             },
             .field_slot => |*field_slot| {
                 // An inline (required/defaulted) slot renders as the value
@@ -29516,6 +29570,7 @@ const BodyContext = struct {
                     return .{ .child = .{ .list_step = .{
                         .value = list.value,
                         .elem_ty = list.elem_ty,
+                        .keys = list.keys,
                         .index_local = list.index_local,
                         .out_local = list.out_local,
                     } } };
@@ -29562,7 +29617,10 @@ const BodyContext = struct {
                     const sep = try self.ifExpr(first_cond, try self.stringExpr(InspectRules.listSeparator(0), str_ty), try self.stringExpr(InspectRules.listSeparator(1), str_ty), str_ty);
                     const with_sep = try self.appendExpr(out_expr, sep, str_ty);
                     const elem = try self.lowLevelExpr(.list_get_unsafe, &.{ step.value, step.index_expr }, step.elem_ty);
-                    return .{ .child = .{ .call = .{ .acc = with_sep, .value = elem, .value_ty = step.elem_ty } } };
+                    if (!step.keys) return .{ .child = .{ .call = .{ .acc = with_sep, .value = elem, .value_ty = step.elem_ty } } };
+                    const key_ty = self.spanTypeAt(self.typeStore().get(step.elem_ty).tuple, 0);
+                    const key = try self.addExpr(.{ .ty = key_ty, .data = .{ .tuple_access = .{ .tuple = elem, .elem_index = 0 } } });
+                    return .{ .child = .{ .call = .{ .acc = with_sep, .value = key, .value_ty = key_ty } } };
                 }
                 const next_index = try self.lowLevelExpr(.num_plus, &.{ step.index_expr, try self.intLiteralExpr(1, step.u64_ty) }, step.u64_ty);
                 return .{ .done = .{ .expr = try self.addExpr(.{
@@ -29583,6 +29641,13 @@ const BodyContext = struct {
         shape_ty: Type.TypeId,
         str_ty: Type.TypeId,
     ) Allocator.Error!InspectStep {
+        if (self.inspectCollectionOf(shape_ty)) |kind| return .{ .tail = .{ .collection = .{
+            .acc = acc,
+            .value = value,
+            .value_ty = value_ty,
+            .shape_ty = shape_ty,
+            .kind = kind,
+        } } };
         const shapes = InspectShapes{ .body = self };
         const action = InspectRules.actionForShape(shapes, try self.inspectShapeOf(shape_ty));
         switch (try self.inspectLeaf(value, value_ty, shape_ty, str_ty, action)) {
@@ -29613,6 +29678,52 @@ const BodyContext = struct {
             .list => |elem_ty| .{ .tail = .{ .list = .{ .acc = acc, .value = value, .elem_ty = elem_ty } } },
             .box => |elem_ty| .{ .tail = .{ .box = .{ .acc = acc, .value = value, .elem_ty = elem_ty } } },
             .literal, .primitive, .override, .uninhabited, .presence_slot, .bool, .transparent, .descriptor => Common.invariant("a leaf inspect shape reached structural rendering"),
+        };
+    }
+
+    /// Whether `ty` is a builtin collection, whose rendering is what its
+    /// `to_inspect` returns, appended onto the accumulator.
+    fn inspectCollectionOf(self: *BodyContext, ty: Type.TypeId) ?InspectCollection {
+        if (self.typeHasBuiltinOwner(ty, .dict)) return .dict;
+        if (self.typeHasBuiltinOwner(ty, .set)) return .set;
+        return null;
+    }
+
+    /// A pattern for a value of type `value_ty` that binds what the `Dict` or
+    /// `Set` of type `shape_ty` in it holds, and the list of its entries.
+    fn bindCollectionEntries(self: *BodyContext, value_ty: Type.TypeId, shape_ty: Type.TypeId, kind: InspectCollection) Allocator.Error!struct {
+        pat: DraftPatId,
+        value: DraftExprId,
+        ty: Type.TypeId,
+        elem_ty: Type.TypeId,
+    } {
+        const types = self.typeStore();
+        const dict_ty = switch (kind) {
+            .dict => shape_ty,
+            .set => (nominalConstructionLayer(types, shape_ty) orelse Common.invariant("Set reached inspection without its Dict")).backing,
+        };
+        const row_ty = (nominalConstructionLayer(types, dict_ty) orelse Common.invariant("Dict reached inspection without its variants")).backing;
+        // `Dict` has one variant, holding one record.
+        const variant = GuardedList.at(types.tagSpan(types.get(row_ty).tag_union), 0);
+        const data_ty = self.spanTypeAt(variant.payloads, 0);
+        const fields = types.get(data_ty).record;
+        const entries = for (0..fields.len) |index| {
+            const field = self.spanFieldAt(fields, index);
+            if (std.mem.eql(u8, self.nameStore().recordFieldLabelText(field.name), "entries")) break field;
+        } else Common.invariant("Dict reached inspection without its entries");
+        const data_local = try self.addLocal(self.builder.symbols.fresh(), data_ty);
+        const data_pat = try self.bindPat(data_local, data_ty);
+        return .{
+            .pat = try self.addConstructorPatTo(value_ty, row_ty, .{ .tag = .{
+                .name = variant.name,
+                .payloads = try self.addPatSpan(&.{data_pat}),
+            } }),
+            .value = try self.addFieldAccessExpr(try self.localExpr(data_local, data_ty), entries.name, entries.ty),
+            .ty = entries.ty,
+            .elem_ty = switch (shapeContent(types, entries.ty)) {
+                .list => |elem_ty| elem_ty,
+                else => Common.invariant("Dict entries reached inspection as something other than a list"),
+            },
         };
     }
 
@@ -29769,6 +29880,11 @@ const BodyContext = struct {
                     if (named.builtin_owner.get() == .list) {
                         if (named.args.len != 1) Common.invariant("List inspect graph node did not have one type argument");
                         try pending.append(self.allocator, named.args[0]);
+                        continue;
+                    }
+                    // Inspection renders the entries of these itself.
+                    if (named.builtin_owner.get() == .dict or named.builtin_owner.get() == .set) {
+                        try pending.appendSlice(self.allocator, named.args);
                         continue;
                     }
                     if ((try self.methodOwnerFromNode(node))) |owner| {

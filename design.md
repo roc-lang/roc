@@ -23348,7 +23348,11 @@ it too. Each consumer reads its own representation into the shared
   its parent, and no rendering is built apart and copied in. Every piece
   (literal text, a label, a primitive's text, an override's result, a
   `<missing>` marker, a list separator) is joined with `str_append`, never
-  `str_concat`. The text between one child and the next (a separator, a
+  `str_concat`. A `Dict` or `Set` renders what its Builtin `to_inspect` returns,
+  but not by calling it: the rendering reads the list of entries out of the
+  collection and appends them like any nested value, because an override's
+  result is a string of its own, which every collection around it would copy
+  again. The text between one child and the next (a separator, a
   label, and the label's separator) is one piece, so a record field or a
   payload costs one join for its text and one for its value. A rendering of
   several pieces first reserves
@@ -33363,8 +33367,9 @@ Following a value with a compiler-written operation uses native stack bounded
 by the value's type, never by the value. Derived `is_eq`, `to_hash`,
 `parser_for` and `encoder_for`, and `Str.inspect`, call themselves once per
 level of a recursive type's value. Lowering emits that recursion as ordinary
-direct calls, and `src/lir/heap_frames.zig` gives it a form whose waiting
-activations live on the heap.
+direct calls, and `src/lir/heap_frames.zig` keeps the first levels of it on the
+native stack and gives the levels below them a form whose waiting activations
+live on the heap.
 
 **Which procedures.** Every procedure states where its body came from
 (`LirProcSpec.origin`): `derived` for a body the compiler wrote from a type's
@@ -33380,43 +33385,54 @@ of a type parameter, so `List.is_eq` follows a type's structure even where the
 item's derived equality is lowered into its body and leaves no `derived` member.
 Builtin recursion of its own, such as sorting's, calls no such method; its depth
 does not follow a value, and it keeps its native frames. A cycle of
-frame-replacing calls already runs in constant stack. A recursion the program wrote keeps its native frames:
-following the value is then the program's own code, and Roc's recursion uses
-the stack. So does a cycle through a program's custom method.
+frame-replacing calls already runs in constant stack. A recursion the program
+wrote keeps its native frames: following the value is then the program's own
+code, and Roc's recursion uses the stack. So does a cycle through a program's
+custom method.
 
-**The rewrite.** Each member is cut at its calls into the cycle, into segments.
-Each segment is a procedure that runs from one cut to the next. At a cut it
-writes the locals the rest of the activation reads, and the point to resume at,
-into the activation's record, and replaces its own frame with the callee's
-(Frame-Replacing Calls). The rest of the activation can be the same segment
-again, when a loop holds the cut. A segment that finishes the member pops the record and
-replaces its frame with the segment that the record below names, passing the
-result on. The segments share one tail group, so native stack use is constant.
-A struct whose later segments only read fields of it has those fields in the
-record instead, unless they are most of its bytes.
-The procedure the rest of the program calls keeps its id and signature and runs
-the first segment natively. It enters a frame stack only at its first cut, so
-following a value with nothing nested in it costs what it did.
+**Native levels.** Each member's body stays native recursion, as its *native
+form*, with one more parameter: how many more levels may wait in native frames.
+A call into the cycle that waits for its result passes one less, a call that
+replaces its frame (Frame-Replacing Calls) passes the same number, and a native
+form given zero calls the member's *deep form* instead, which has the member's
+signature, owns a frame stack, and runs the member's segments on it. The
+procedure the rest of the program calls keeps its id and signature and starts a
+native form with a fixed number of levels: `native_walk_bytes` divided by the
+bytes of the largest member's locals. A dynamic local counts as its address, so
+the bytes its value takes on the native stack come on top, at most once per
+level. If not even one level fits, that procedure is the deep form itself. So a
+value within those levels costs one integer comparison per level more than native
+recursion, and never touches a frame stack.
+
+**The rewrite.** A deep form's segments are the member's body cut at its calls
+into the cycle. Each segment is a procedure that runs from one cut to the next.
+At a cut it writes the locals the rest of the activation reads, and the point to
+resume at, into the activation's record, and replaces its own frame with the
+callee's (Frame-Replacing Calls). The rest of the activation can be the same
+segment again, when a loop holds the cut. A segment that finishes the member
+pops the record and replaces its frame with the segment that the record below
+names, passing the result on. The segments share one tail group, so native stack
+use is constant. A struct whose later segments only read fields of it has those
+fields in the record instead, unless they are most of its bytes.
 
 **Storage that outlives a segment.** A dynamic value's bytes (Dynamic Values In
 LIR) stay where they are for the whole activation. An activation on a frame
 stack pushes its dynamic frame region there, below its record (`DynOp`'s
 `frame_region`), a record saves a dynamic local's address, and each segment
-gives the local that address again (`place`). An activation that began in a
-native frame keeps its region in that frame, which waits below the frame stack.
-The added procedures take the address of a dynamic argument, and of the storage
-a dynamic result goes to, as `opaque_ptr` parameters, so none has a dynamic
-signature. Other bytes whose address outlives a segment are slots of the record:
-a closed value passed to a dynamic parameter, a closed target of a dynamic
-result, a closed value a view points into, a `ptr_alloca` cell, and a loop step
-slot. A call into the cycle that would have to relocate its dynamic arguments
-(Frame-Replacing Calls) waits instead, in a record, for the call to return.
+gives the local that address again (`place`). The segments take the address of a
+dynamic argument, and of the storage a dynamic result goes to, as `opaque_ptr`
+parameters, so none has a dynamic signature. Other bytes whose address outlives
+a segment are slots of the record: a closed value passed to a dynamic parameter,
+a closed target of a dynamic result, a closed value a view points into, a
+`ptr_alloca` cell, and a loop step slot. A call into the cycle that would have
+to relocate its dynamic arguments (Frame-Replacing Calls) waits instead, in a
+record, for the call to return.
 
 **The frame stack** (`builtins.frame_stack`) is a stack of records in the native
-frame of the procedure that entered the cycle. Its first records go in inline
-storage there, so a shallow value allocates nothing. Deeper ones go in heap
-chunks that at least double in size and never move, so a record's address is
-stable. A crash abandons the stack as it abandons every other allocation.
+frame of the deep form that entered the cycle. Its first records go in inline
+storage there, and the ones after those in heap chunks that at least double in
+size and never move, so a record's address is stable. A crash abandons the stack
+as it abandons every other allocation.
 
 **Ownership.** The pass runs after ARC and moves values as bytes. A record's slot
 holds exactly what the local held, so every reference count, borrow and transfer
@@ -33429,25 +33445,27 @@ such bytes, and the interpreter does not check them as it checks a value.
 
 **Erased and runtime recursion.** The pass sees direct calls only, so a derived
 codec never hands a format method a function that descends (Structural
-Serialization Methods). The Boxy runtime's descriptor-guided equality, hashing
-and inspection keep their work on an explicit stack of their own
-(`src/boxy_runtime/walk.zig`). A nominal type's own method runs natively and may
-walk its components in turn, so a value nested through such a method uses native
-stack at every level. Builtin has three types whose methods call the methods of
-their type parameters, and the walkers do what those methods do rather than call
-them (`Program.nominalOverrides` gives the three no overrides). A `Try` compares
-as its tag union, and hashes as one whose `Ok` is numbered 0 and `Err` 1, which
-is how `Try.to_hash` numbers them (`desc.Flags.is_try`). A `Dict` or `Set` is
-marked in its descriptor
+Serialization Methods). The Boxy runtime's descriptor-guided equality and
+hashing are written the same way by hand: they recurse natively for a fixed
+number of levels and keep the values left below those on an explicit stack
+(`EqEval` and `HashEval` in `value_rules/structural.zig`). Its inspection keeps
+all its work on an explicit stack (`src/boxy_runtime/walk.zig`). A nominal
+type's own method runs natively and may walk its components in turn, so a value
+nested through such a method uses native stack at every level. Builtin has three
+types whose methods call the methods of their type parameters, and the walkers
+do what those methods do rather than call them (`Program.nominalOverrides` gives
+the three no overrides). A `Try` compares as its tag union, and hashes as one
+whose `Ok` is numbered 0 and `Err` 1, which is how `Try.to_hash` numbers them
+(`desc.Flags.is_try`). A `Dict` or `Set` is marked in its descriptor
 (`desc.Collection`), and the shared value rules define its equality and hash
-over its entries: two are equal when they have as many entries and each entry
-of one has an entry of the other with an equal key and an equal value. The
-walk finds that entry in the other's buckets, reading the buckets
-`Dict.get` reads in the order it reads them, so the two agree on every pair
-of values, including one whose key type breaks the rule that equal keys hash
-equally. The Boxy runtime is an object of its own with its own copy of the
-builtins, so the runtime `Dict` seed is the address of a function they share,
-the host's `roc_alloc` (`builtins.utils.dictPseudoSeed`).
+over its entries: two are equal when they have as many entries and each entry of
+one has an entry of the other with an equal key and an equal value. The walk
+finds that entry in the other's buckets, reading the buckets `Dict.get` reads in
+the order it reads them, so the two agree on every pair of values, including one
+whose key type breaks the rule that equal keys hash equally. The Boxy runtime is
+an object of its own with its own copy of the builtins, so the runtime `Dict`
+seed is the address of a function they share, the host's `roc_alloc`
+(`builtins.utils.dictPseudoSeed`).
 
 ### Queued Teardown
 

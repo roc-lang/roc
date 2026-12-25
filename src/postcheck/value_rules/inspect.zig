@@ -34,6 +34,11 @@ pub const text = struct {
     pub const empty_list = list_open ++ list_close;
     pub const box_open = "Box(";
     pub const box_close = ")";
+    /// Around the list of a `Dict`'s entries, or of a `Set`'s items.
+    pub const dict_open = "Dict.from_list(";
+    pub const dict_close = ")";
+    pub const set_open = "Set.from_list(";
+    pub const set_close = ")";
     /// An unset optional field.
     pub const missing = "<missing>";
     pub const function = "<function>";
