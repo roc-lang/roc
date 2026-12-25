@@ -2301,11 +2301,14 @@ pub const ExpectDiagramDemand = union(enum) {
         name: []const u8,
     };
 
-    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+    /// A dependency has no top-level `expect` to diagram, so its cache entries
+    /// do not depend on what the command diagrams.
+    fn ofModule(self: ExpectDiagramDemand, module: *const ModuleState) ModuleEnv.ExpectDiagrams {
+        if (module.module_role == .dependency) return .effectful;
         return switch (self) {
             .effectful => .effectful,
             .every => .every,
-            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+            .modules => |modules| if (modules.contains(module.path)) .every else .effectful,
         };
     }
 };
@@ -3819,7 +3822,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -7653,7 +7656,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -9649,6 +9652,14 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, &cold.artifact_key, &warm.artifact_key);
     try std.testing.expectEqualSlices(u8, cold.executable_root_bytes, warm.executable_root_bytes);
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
+}
+
+test "a dependency diagrams the same expects whatever the build demands" {
+    const user = ModuleState.init("Main", "app.Main", "/app/Main.roc", .user);
+    const dependency = ModuleState.init("Counter", "counter.Counter", "/packages/Counter.roc", .dependency);
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.every, (ExpectDiagramDemand{ .every = {} }).ofModule(&user));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .every = {} }).ofModule(&dependency));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .effectful = {} }).ofModule(&dependency));
 }
 
 test "the platform is observed once, before the app is checked, whether checked or cached" {

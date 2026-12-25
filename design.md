@@ -30200,7 +30200,11 @@ generates constraints per statement:
   operation's `may_runtime_uniqueness_check_args` and its `consume_args` (a
   count query only reads a count, so a borrow held across it adds no holder),
   or an owned argument at a position of
-  a direct callee whose signature's `checked_params` names it. A procedure's
+  a direct callee whose signature's `checked_params` names it. An operation
+  solved through its borrowed-result variant (`list_sublist`, which
+  `List.drop_last` and its relatives become) checks its list only as the
+  consuming form, so its list is a checked consume exactly when its result is
+  demanded; the masks are solved again after every round of demands. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the
@@ -35426,7 +35430,9 @@ in one is not. Inline `expect`s inside function bodies are code the consumer
 can run and are unaffected.
 
 The rule is the same for every command, so `roc check`, `roc build` and
-`roc test` share a dependency's cache entries. The role is part of the
+`roc test` share a dependency's cache entries. A dependency has no top-level
+`expect` to diagram, so a run that records every expect's values ("Expect
+Failure Diagrams") shares them too. The role is part of the
 canonicalized-module key, the typing key and the checked-module key: the same
 source is a different module when the developer owns it. Everything else in the
 package is resolved, checked, and lowered as in the developer's own packages,
