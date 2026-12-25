@@ -21,7 +21,8 @@
 //! them keep their activation lifetime: procedure arguments, which the
 //! prologue writes, and every local that takes part in a deferred string-match
 //! capture, which the backend materializes lazily. A local defined in the
-//! caller's result storage has no slot of its own to mark.
+//! caller's result storage, or in a list literal's allocation, has no slot of
+//! its own to mark.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");

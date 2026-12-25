@@ -5,6 +5,8 @@
 # CPU without rounding instructions (`floor`, `ceil`, `trunc` and their F32
 # forms), floating point on MSVC (`_fltused`), and on Windows a stack frame
 # larger than a page, which is probed through `__chkstk` or `___chkstk_ms`.
+# In a build optimized for size, a 128-bit shift by a runtime amount
+# (`__ashlti3`, `__lshrti3`, `__ashrti3`) is one as well.
 # Wide and 64-bit integer arithmetic and conversions are here too, so a target
 # that lowers them to compiler-rt helpers calls those as well.
 
@@ -61,6 +63,7 @@ main! = |args| {
 			(u128 % (n.to_u128() + 3)).to_str(),
 			(i128.times_try(i128) ?? 0).to_str(),
 			i128.shl_wrap(n.to_u8_wrap()).to_str(),
+			i128.shr_wrap(n.to_u8_wrap()).to_str(),
 			u128.shr_zf_wrap(n.to_u8_wrap()).to_str(),
 			i128.to_f64().to_str(),
 			u128.to_f32().to_str(),
