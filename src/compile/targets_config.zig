@@ -8,6 +8,7 @@
 //! eliminating redundant re-parsing in CLI commands.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const builtins = @import("builtins");
 const check = @import("check");
@@ -488,7 +489,8 @@ pub const TargetLinkSpec = struct {
         };
     }
 
-    fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
+    /// Whether this target links any input file from the inputs directory.
+    pub fn hasDeclaredTargetFiles(self: TargetLinkSpec) bool {
         for (self.items) |item| {
             switch (item) {
                 .file_path => return true,
@@ -532,6 +534,30 @@ pub const OutputKind = enum {
         return null;
     }
 };
+
+/// Join relative paths from a platform header's `targets` section onto
+/// `base_dir`, spelled the way this host's filesystem expects: each component
+/// is joined with the native separator, and empty and `.` components are
+/// dropped. Headers separate components with `/` on every host. A Windows
+/// verbatim path (`\\?\C:\...`) takes every character literally, so a `/`
+/// or a `.` component left in it would name a file that does not exist.
+pub fn joinHeaderPaths(allocator: Allocator, base_dir: []const u8, header_paths: []const []const u8) Allocator.Error![]u8 {
+    const separators = if (builtin.os.tag == .windows) "/\\" else "/";
+    var joined = std.ArrayList(u8).empty;
+    errdefer joined.deinit(allocator);
+    try joined.appendSlice(allocator, base_dir);
+    for (header_paths) |header_path| {
+        var components = std.mem.tokenizeAny(u8, header_path, separators);
+        while (components.next()) |component| {
+            if (std.mem.eql(u8, component, ".")) continue;
+            if (joined.items.len > 0 and !std.fs.path.isSep(joined.items[joined.items.len - 1])) {
+                try joined.append(allocator, std.fs.path.sep);
+            }
+            try joined.appendSlice(allocator, component);
+        }
+    }
+    return joined.toOwnedSlice(allocator);
+}
 
 /// Complete targets configuration from a platform header.
 pub const TargetsConfig = struct {
@@ -583,6 +609,13 @@ pub const TargetsConfig = struct {
         try resolveLinkTypeCheckedConstants(allocator, checked_module, @constCast(self.targets), diagnostic);
     }
 
+    /// The inputs directory as the header spells it, or `targets` when the
+    /// header leaves it out. Join it onto a platform directory with
+    /// `joinHeaderPaths`.
+    pub fn inputsDir(self: TargetsConfig) []const u8 {
+        return self.inputs_dir orelse "targets";
+    }
+
     pub fn validateDeclaredTargetFilesExist(
         self: TargetsConfig,
         allocator: Allocator,
@@ -612,8 +645,8 @@ pub const TargetsConfig = struct {
 
         if (!spec.hasDeclaredTargetFiles()) return .{ .issues = try issues.toOwnedSlice(allocator) };
 
-        const inputs_dir = self.inputs_dir orelse "targets";
-        const inputs_dir_path = try std.fs.path.join(allocator, &.{ platform_dir, inputs_dir });
+        const inputs_dir = self.inputsDir();
+        const inputs_dir_path = try joinHeaderPaths(allocator, platform_dir, &.{inputs_dir});
         var inputs_dir_path_owned = true;
         defer if (inputs_dir_path_owned) allocator.free(inputs_dir_path);
 
@@ -632,7 +665,7 @@ pub const TargetsConfig = struct {
         for (spec.items) |item| {
             switch (item) {
                 .file_path => |path| {
-                    const full_path = try std.fs.path.join(allocator, &.{ platform_dir, inputs_dir, target_name, path });
+                    const full_path = try joinHeaderPaths(allocator, platform_dir, &.{ inputs_dir, target_name, path });
                     var full_path_owned = true;
                     defer if (full_path_owned) allocator.free(full_path);
 
@@ -1627,6 +1660,75 @@ test "validateDeclaredTargetFilesExist uses default targets directory" {
     const missing_dir = validation.issues[0].missing_inputs_directory;
     try testing.expectEqualStrings("targets", missing_dir.inputs_dir);
     try testing.expect(std.mem.endsWith(u8, missing_dir.expected_path, "targets"));
+}
+
+test "issue 13828: validateDeclaredTargetFilesExist spells header paths with native separators" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const platform_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(platform_dir);
+    const filesystem = CoreCtx.default(allocator, allocator, testing.io);
+
+    const items: []const LinkItem = &.{ .{ .file_path = "./lib/libhost.a" }, .app };
+    const specs: []const TargetLinkSpec = &.{
+        .{ .target = .x64mac, .output = .exe, .items = items },
+    };
+    const config = TargetsConfig{
+        .inputs_dir = "./targets/",
+        .targets = specs,
+    };
+
+    const missing_dir_validation = try config.validateDeclaredTargetFilesExist(allocator, filesystem, platform_dir, .x64mac);
+    defer missing_dir_validation.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), missing_dir_validation.issues.len);
+    const missing_dir = missing_dir_validation.issues[0].missing_inputs_directory;
+    try testing.expectEqualStrings("./targets/", missing_dir.inputs_dir);
+    const expected_dir = try std.fs.path.join(allocator, &.{ platform_dir, "targets" });
+    defer allocator.free(expected_dir);
+    try testing.expectEqualStrings(expected_dir, missing_dir.expected_path);
+
+    try tmp.dir.createDirPath(testing.io, "targets");
+    const missing_file_validation = try config.validateDeclaredTargetFilesExist(allocator, filesystem, platform_dir, .x64mac);
+    defer missing_file_validation.deinit(allocator);
+    try testing.expectEqual(@as(usize, 1), missing_file_validation.issues.len);
+    const missing_file = missing_file_validation.issues[0].missing_target_file;
+    try testing.expectEqualStrings("./lib/libhost.a", missing_file.file_path);
+    const expected_file = try std.fs.path.join(allocator, &.{ platform_dir, "targets", "x64mac", "lib", "libhost.a" });
+    defer allocator.free(expected_file);
+    try testing.expectEqualStrings(expected_file, missing_file.expected_full_path);
+}
+
+test "issue 13828: validateDeclaredTargetFilesExist finds inputs under a Windows verbatim platform path" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(testing.io, "targets\\x64win");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "targets\\x64win\\host.lib", .data = "" });
+
+    const real_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(real_dir);
+    const platform_dir = try std.mem.concat(allocator, u8, &.{ "\\\\?\\", real_dir });
+    defer allocator.free(platform_dir);
+    const filesystem = CoreCtx.default(allocator, allocator, testing.io);
+
+    const items: []const LinkItem = &.{ .{ .file_path = "host.lib" }, .app };
+    const specs: []const TargetLinkSpec = &.{
+        .{ .target = .x64win, .output = .exe, .items = items },
+    };
+    const config = TargetsConfig{
+        .inputs_dir = "targets/",
+        .targets = specs,
+    };
+
+    const validation = try config.validateDeclaredTargetFilesExist(allocator, filesystem, platform_dir, .x64win);
+    defer validation.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), validation.issues.len);
 }
 
 fn platformSourceWithTargets(comptime targets: []const u8) []const u8 {

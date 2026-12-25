@@ -13231,9 +13231,8 @@ const Builder = struct {
         view: ModuleView,
         template: names.ProcTemplate,
     ) Allocator.Error!void {
-        const proc_base = view.names.procBase(template.proc_base);
-        const export_name = proc_base.export_name.get() orelse return;
-        const name = try self.program.names.internExportName(view.names.exportNameText(export_name));
+        const source_name = view.templates.sourceName(view.names, template.template) orelse return;
+        const name = try self.program.names.internExportName(view.names.exportNameText(source_name));
         try self.program.setProcDebugName(symbol, name);
     }
 
@@ -13244,9 +13243,20 @@ const Builder = struct {
         view: ModuleView,
         template: names.ProcTemplate,
     ) Allocator.Error!void {
-        const proc_base = view.names.procBase(template.proc_base);
-        const export_name = proc_base.export_name.get() orelse return;
-        const name = try self.activeNameStore().internExportName(view.names.exportNameText(export_name));
+        const source_name = view.templates.sourceName(view.names, template.template) orelse return;
+        try self.registerDraftProcDebugName(draft, symbol, view, source_name);
+    }
+
+    /// Record `source_name`, an export name of `view`'s, as the debug name
+    /// of the procedure `symbol` names.
+    fn registerDraftProcDebugName(
+        self: *Builder,
+        draft: *BodyDraftStore,
+        symbol: Common.Symbol,
+        view: ModuleView,
+        source_name: names.ExportNameId,
+    ) Allocator.Error!void {
+        const name = try self.activeNameStore().internExportName(view.names.exportNameText(source_name));
         try draft.proc_debug_names.append(self.allocator, .{ .symbol = symbol, .name = name });
     }
 
@@ -15445,6 +15455,17 @@ const Builder = struct {
             .const_evidence_frame_head = .of(stored_evidence.head),
         } });
         const symbol = self.symbols.fresh();
+        const site = source_ctx.view.nested_proc_sites.sites.items()[@backingInt(nested.site)];
+        if (!switch (site.owner) {
+            .template => |owner| nested.default_root == null and names.procedureTemplateRefEql(owner, nested.owner),
+            .default_root => nested.default_root != null,
+        }) Common.invariant("a nested procedure's checked site belonged to another owner");
+        try self.registerDraftProcDebugName(
+            source_ctx.draft,
+            symbol,
+            source_ctx.view,
+            site.source_name.get() orelse Common.invariant("a checked nested procedure site had no source name"),
+        );
         const spec_index = source_ctx.draft.nested_specs.items.len;
         try source_ctx.draft.nested_specs.append(self.allocator, .{
             .state = .lowering,
