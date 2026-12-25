@@ -782,14 +782,25 @@ pub const ErasedSlots = enum(u32) { none = 0, single = 1, several = 2 };
 
 /// The program-wide type store.
 pub const Store = struct {
+    /// What is reachable from a node.
+    const Reach = packed struct(u8) {
+        /// Whether the node's representation is independent of every type
+        /// variable: no `variable` node is reachable from it except through a
+        /// function type, whose values are erased callables.
+        closed: bool,
+        /// Unlike representation closure, includes function arguments and results.
+        variable_free: bool,
+        /// Whether no variable, kind variable or closed row node
+        /// (`tail_node_of`) is reachable from the node, function arguments and
+        /// results included. Such a type has no position an instantiation binds.
+        binding_free: bool,
+        _: u5 = 0,
+    };
+
     allocator: Allocator,
     nodes: std.ArrayList(Node) = .empty,
-    /// Whether each node's representation is independent of every type
-    /// variable: no `variable` node is reachable from it except through a
-    /// function type, whose values are erased callables.
-    closed_flags: std.ArrayList(bool) = .empty,
-    /// Unlike representation closure, includes function arguments and results.
-    variable_free_flags: std.ArrayList(bool) = .empty,
+    /// What is reachable from each node, computed as it is interned.
+    reach: std.ArrayList(Reach) = .empty,
     /// The payload of each presence-slot type (design.md "Field Kinds"),
     /// recorded as `intern` meets its reserved labels, which no source type
     /// can spell, however the type came to be interned.
@@ -918,8 +929,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.presence_payloads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
-        self.closed_flags.deinit(self.allocator);
-        self.variable_free_flags.deinit(self.allocator);
+        self.reach.deinit(self.allocator);
         self.type_ids.deinit(self.allocator);
         self.fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -1067,58 +1077,79 @@ pub const Store = struct {
     }
 
     pub fn isClosed(self: *const Store, id: TypeId) bool {
-        return self.closed_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].closed;
     }
 
     pub fn isVariableFree(self: *const Store, id: TypeId) bool {
-        return self.variable_free_flags.items[@backingInt(id)];
+        return self.reach.items[@backingInt(id)].variable_free;
     }
 
     /// Computed once from interned children; adapters need signature variables
     /// even though an erased callable itself always has a closed layout.
     fn inputVariableFree(self: *const Store, node: NodeInput) bool {
+        return self.inputFree(node, isVariableFree);
+    }
+
+    /// Whether `id` has no position an instantiation binds
+    /// (`Reach.binding_free`), so relating it to another type binds nothing.
+    pub fn isBindingFree(self: *const Store, id: TypeId) bool {
+        return self.reach.items[@backingInt(id)].binding_free;
+    }
+
+    fn inputBindingFree(self: *const Store, node: NodeInput) bool {
+        const tail_node = switch (node) {
+            .record => |record| record.tail_node,
+            .tag_union => |tag_union| tag_union.tail_node,
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => null,
+        };
+        return tail_node == null and self.inputFree(node, isBindingFree);
+    }
+
+    /// Whether `node` is no variable, has no kind variable, and `childFree`
+    /// holds of its every child.
+    fn inputFree(self: *const Store, node: NodeInput, comptime childFree: fn (*const Store, TypeId) bool) bool {
         switch (node) {
             .primitive, .empty_record => {},
             .variable => return false,
-            .list, .box => |child| return self.isVariableFree(child),
+            .list, .box => |child| return childFree(self, child),
             .record => |record| {
                 for (record.fields) |field| {
-                    if (field.kind == .variable_slot or !self.isVariableFree(field.ty)) return false;
+                    if (field.kind == .variable_slot or !childFree(self, field.ty)) return false;
                 }
                 if (record.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
                 if (record.declared) |declared| {
                     for (declared.padding) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
             },
             .tuple => |items| {
                 for (items) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .tag_union => |tags| {
                 for (tags.tags) |tag| {
                     for (tag.payloads) |child| {
-                        if (!self.isVariableFree(child)) return false;
+                        if (!childFree(self, child)) return false;
                     }
                 }
                 if (tags.ext) |ext| {
-                    if (!self.isVariableFree(ext)) return false;
+                    if (!childFree(self, ext)) return false;
                 }
             },
             .nominal => |nominal| {
                 for (nominal.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
             },
             .function => |function| {
                 for (function.args) |child| {
-                    if (!self.isVariableFree(child)) return false;
+                    if (!childFree(self, child)) return false;
                 }
-                return self.isVariableFree(function.ret);
+                return childFree(self, function.ret);
             },
         }
         return true;
@@ -1326,8 +1357,16 @@ pub const Store = struct {
             .tag_union => |tag_union| if (tag_union.tail_node) |position| try self.tail_node_of.put(self.allocator, id, position),
             .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
         }
-        try self.closed_flags.append(self.allocator, closed);
-        try self.variable_free_flags.append(self.allocator, self.inputVariableFree(node));
+        const variable_free = self.inputVariableFree(node);
+        const binding_free = variable_free and self.inputBindingFree(node);
+        // A closed remainder's fields or tags are the row's own, so
+        // instantiating a binding-free type leaves it as it is.
+        if (std.debug.runtime_safety and binding_free) switch (node) {
+            .record => |record| std.debug.assert(record.ext == null),
+            .tag_union => |tag_union| std.debug.assert(tag_union.ext == null),
+            .primitive, .empty_record, .tuple, .list, .box, .nominal, .function, .variable => {},
+        };
+        try self.reach.append(self.allocator, .{ .closed = closed, .variable_free = variable_free, .binding_free = binding_free });
         switch (node) {
             .tag_union => |tag_union| if (tag_union.ext == null and tag_union.tags.len == 2 and
                 std.mem.eql(u8, self.nameText(tag_union.tags[0].name), missing_label) and
@@ -1566,9 +1605,8 @@ pub const Converter = struct {
         ty: checked.CheckedTypeId,
         /// The checked payload of `ty`, read once by `leaf`.
         payload: checked.CheckedTypePayload,
-        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it; null
-        /// when the converter seals undetermined kinds and memoizes nothing.
-        identity_variables: ?bool,
+        /// `rootHasIdentityVariables` of `ty`, as `leaf` found it.
+        identity_variables: bool,
         /// The children converted so far, in `results`.
         results_start: usize,
         /// Children still to convert, in `pending`.
@@ -1634,9 +1672,11 @@ pub const Converter = struct {
             reaches.shrinkRetainingCapacity(frame.results_start);
             pending.shrinkRetainingCapacity(frame.pending_start);
             // A type with no identity variables converts the same under
-            // every environment that names no closed row node it reaches.
+            // every environment that names no closed row node it reaches. An
+            // undetermined field kind is an identity variable, so such a type
+            // also converts the same whether or not undetermined kinds seal.
             const memo: Store.ClosedMemo = .{ .ty = built, .reaches_row_node = built_reaches };
-            if (frame.identity_variables == false and (!built_reaches or try self.namesNoRow(env, &shared))) {
+            if (!frame.identity_variables and (!built_reaches or try self.namesNoRow(env, &shared))) {
                 try self.store.closed_memo.put(allocator, .{ .module = frame.module, .ty = frame.ty }, memo);
             } else if (schemeKey(frame.module, frame.ty, env)) |key| {
                 if (!self.seal_undetermined_kinds) try self.store.scheme_memo.put(allocator, key, memo);
@@ -1717,7 +1757,7 @@ pub const Converter = struct {
     /// identity variable (`Frame.identity_variables`).
     const Leaf = union(enum) {
         done: TypeId,
-        composite: struct { payload: checked.CheckedTypePayload, identity_variables: ?bool },
+        composite: struct { payload: checked.CheckedTypePayload, identity_variables: bool },
     };
 
     /// The node for `ty` when it needs no children converted first.
@@ -1739,8 +1779,8 @@ pub const Converter = struct {
         }
         if (self.platformIdentity(module, ty)) |solved| return .{ .done = solved };
         const view = self.modules.get(module);
-        const identity_variables: ?bool = if (self.seal_undetermined_kinds) null else try rootHasIdentityVariables(view, ty);
-        if (identity_variables == false) {
+        const identity_variables = try rootHasIdentityVariables(view, ty);
+        if (!identity_variables) {
             if (self.store.closed_memo.get(.{ .module = module, .ty = ty })) |memo| {
                 if (!memo.reaches_row_node or try self.namesNoRow(env, shared)) {
                     reaches.* = memo.reaches_row_node;
@@ -1828,17 +1868,29 @@ pub const Converter = struct {
         };
     }
 
+    /// The numeric default `sealedScheme` seals `variable` (of `module`)
+    /// to, or null when it seals to anything else.
+    pub fn numericDefault(self: Converter, module: ModuleIndex, variable: checked.CheckedTypeId) Allocator.Error!?TypeId {
+        return switch (self.modules.get(module).types().payload(variable)) {
+            .flex, .rigid => |payload| try self.sealNumericDefault(payload),
+            .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => null,
+        };
+    }
+
+    fn sealNumericDefault(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!?TypeId {
+        const phase = variable.numeric_default_phase orelse return null;
+        const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
+            invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
+        return switch (target) {
+            .dec => try self.store.primitive(.dec),
+            .str => try self.store.primitive(.str),
+        };
+    }
+
     /// A variable the converting scope does not bind: it seals to its row
     /// default or its numeric default (`CheckedTypePayload.variableSealsToRowDefault`).
     fn sealVariable(self: Converter, variable: checked.CheckedTypeVariable) Allocator.Error!TypeId {
-        if (variable.numeric_default_phase) |phase| {
-            const target = checked.literal_defaulting.defaultTargetForPhase(phase) orelse
-                invariant("a checking-finalized numeric variable reached Boxy lowering unresolved");
-            return switch (target) {
-                .dec => try self.store.primitive(.dec),
-                .str => try self.store.primitive(.str),
-            };
-        }
+        if (try self.sealNumericDefault(variable)) |numeric| return numeric;
         if (variable.row_default) |row_default| return switch (row_default) {
             .empty_record => try self.store.emptyRecord(),
             .empty_tag_union => try self.store.emptyTagUnion(),
@@ -2642,6 +2694,26 @@ test "adapter signatures retain variables behind erased callable layouts" {
     try std.testing.expect(!store.isVariableFree(try store.intern(.{ .list = generic })));
 }
 
+test "a type is binding free when no variable or closed row node is reachable from it" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const number = try store.primitive(.u64);
+    const name = try store.internName("a");
+    const fields = [_]Field{.{ .name = name, .ty = number, .kind = .inline_slot }};
+    const plain = try store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
+    const row_node = try store.intern(.{ .record = .{ .fields = &fields, .ext = null, .tail_node = 0 } });
+    const open = try store.intern(.{ .record = .{ .fields = &fields, .ext = try store.variable(0) } });
+    const slot_fields = [_]Field{.{ .name = name, .ty = number, .kind = .variable_slot }};
+    const kind_variable = try store.intern(.{ .record = .{ .fields = &slot_fields, .ext = null } });
+    try std.testing.expect(store.isVariableFree(row_node));
+    for ([_]TypeId{ number, plain, row_node, open, kind_variable }, [_]bool{ true, true, false, false, false }) |ty, expected| {
+        try std.testing.expectEqual(expected, store.isBindingFree(ty));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .list = ty })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .function = .{ .args = &.{ty}, .ret = number, .effectful = false } })));
+        try std.testing.expectEqual(expected, store.isBindingFree(try store.intern(.{ .tag_union = .{ .tags = &.{.{ .name = name, .payloads = &.{ty} }}, .ext = null } })));
+    }
+}
+
 // Independent pre-memo traversal, used only by the regression tests.
 fn hasErrorUnmemoized(allocator: Allocator, modules: *const Modules, module: ModuleIndex, root: checked.CheckedTypeId) Allocator.Error!bool {
     const types = modules.get(module).types();
@@ -2815,6 +2887,40 @@ test "Boxy literal substitution composes deep chains without native recursion" {
         env = try LazySubstitution.init(arena.allocator(), module, &.{variable}, &.{variable}, module, env, empty);
     }
     try std.testing.expectEqual(try store.emptyRecord(), try converter.convert(module, variable, env));
+}
+
+test "Boxy conversion shares a closed type whether or not undetermined kinds seal" {
+    const a = std.testing.allocator;
+    var checked_store = try errorTestStore(a);
+    defer checked_store.deinit(a);
+    // Each tuple holds the one below it twice, so walking every path to a
+    // leaf would take 2^64 steps.
+    const depth = 64;
+    var tuples: [depth]checked.CheckedTypeId = undefined;
+    var below = try checked_store.appendSyntheticPayloadRoot(a, .empty_record);
+    for (&tuples) |*tuple| {
+        tuple.* = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ below, below }) });
+        below = tuple.*;
+    }
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
+    var modules = Modules{ .allocator = a };
+    defer modules.deinit();
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
+    var store = Store.init(a);
+    defer store.deinit();
+    const env: Env = .{ .module = module, .vars = &.{}, .bound = &.{} };
+    const sealing: Converter = .{ .store = &store, .modules = &modules, .seal_undetermined_kinds = true };
+    // Checked on a small type first, so a conversion that remembers nothing
+    // fails here instead of walking the whole graph.
+    const small = try sealing.convert(module, tuples[1], env);
+    const memo = store.closed_memo.get(.{ .module = module, .ty = tuples[1] }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(small, memo.ty);
+
+    const whole = try sealing.convert(module, tuples[depth - 1], env);
+    const converter: Converter = .{ .store = &store, .modules = &modules };
+    try std.testing.expectEqual(whole, try converter.convert(module, tuples[depth - 1], env));
 }
 
 test "Boxy error reachability separates modules and preserves proofs across append-only publication" {

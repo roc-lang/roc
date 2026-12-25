@@ -475,11 +475,11 @@ expect {
 					(ty-rigid-var (name "a")))
 				(s-let
 					(p-assign (ident "parse_"))
-					(e-type-dispatch-call (method "parser_for") (type-dispatch-stmt 150) (constraint-fn-var 563)
+					(e-type-dispatch-call (method "parser_for") (type-dispatch-stmt 150) (constraint-fn-var 424)
 						(args
 							(e-nominal (nominal "Parser")
 								(e-empty_record)))))
-				(e-call (constraint-fn-var 575)
+				(e-call (constraint-fn-var 436)
 					(e-lookup-local
 						(p-assign (ident "parse_")))
 					(e-nominal (nominal "parser_for_derived_list_error_union_issue_11246.Parser.State")
@@ -527,166 +527,43 @@ expect {
 		(ty-record))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "expected"))
-								(e-empty_list))
-							(e-block
-								(s-let
-									(p-assign (ident "#expect_value_3"))
-									(e-method-eq (negated "false")
-										(lhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_0"))
+			(s-let
+				(p-assign (ident "expected"))
+				(e-empty_list))
+			(e-method-eq (negated "false")
+				(lhs
+					(e-lookup-local
+						(p-assign (ident "expected"))))
+				(rhs
+					(e-field-access
+						(receiver
+							(e-match
+								(match
+									(cond
+										(e-call (constraint-fn-var 445)
+											(e-lookup-local
+												(p-assign (ident "parser_for_derived_list_error_union_issue_11246.Rvn.parse")))
+											(e-empty_list)))
+									(branches
+										(branch
+											(patterns
+												(pattern (degenerate false)
+													(p-nominal-external (builtin)
+														(p-applied-tag))))
+											(value
+												(e-lookup-local
+													(p-assign (ident "#ok")))))
+										(branch
+											(patterns
+												(pattern (degenerate false)
+													(p-nominal-external (builtin)
+														(p-applied-tag))))
+											(value
+												(e-expect-err (snippet "Rvn.parse([])?")
 													(e-lookup-local
-														(p-assign (ident "expected"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_0"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_0")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_0")))))
-										(rhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_2"))
-													(e-field-access
-														(receiver
-															(e-match
-																(match
-																	(cond
-																		(e-block
-																			(s-let
-																				(p-assign (ident "#expect_value_1"))
-																				(e-call (constraint-fn-var 598)
-																					(e-lookup-local
-																						(p-assign (ident "parser_for_derived_list_error_union_issue_11246.Rvn.parse")))
-																					(e-empty_list)))
-																			(s-reassign
-																				(p-var-assign (ident "#expect_slot_1"))
-																				(e-nominal-external
-																					(builtin)
-																					(e-tag (name "Ok")
-																						(args
-																							(e-lookup-local
-																								(p-assign (ident "#expect_value_1")))))))
-																			(e-lookup-local
-																				(p-assign (ident "#expect_value_1")))))
-																	(branches
-																		(branch
-																			(patterns
-																				(pattern (degenerate false)
-																					(p-nominal-external (builtin)
-																						(p-applied-tag))))
-																			(value
-																				(e-lookup-local
-																					(p-assign (ident "#ok")))))
-																		(branch
-																			(patterns
-																				(pattern (degenerate false)
-																					(p-nominal-external (builtin)
-																						(p-applied-tag))))
-																			(value
-																				(e-expect-err (snippet "Rvn.parse([])?")
-																					(e-list
-																						(elems
-																							(e-call (constraint-fn-var 617)
-																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-																								(e-lookup-local
-																									(p-var-assign (ident "#expect_slot_0"))))
-																							(e-call (constraint-fn-var 620)
-																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-																								(e-lookup-local
-																									(p-var-assign (ident "#expect_slot_1"))))
-																							(e-call (constraint-fn-var 624)
-																								(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-																								(e-lookup-local
-																									(p-assign (ident "#err")))))))))))))
-														(segments
-															(segment (name "value") (mode "required")))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_2"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_2")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_2")))))))
-								(s-reassign
-									(p-var-assign (ident "#expect_slot_3"))
-									(e-nominal-external
-										(builtin)
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "#expect_value_3")))))))
-								(e-lookup-local
-									(p-assign (ident "#expect_value_3")))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	expected : List(U8)
-	expected = []
-	expected == Rvn.parse([])?.value
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 653)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 656)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 659)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 663)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))))))))))
+														(p-assign (ident "#err"))))))))))
+						(segments
+							(segment (name "value") (mode "required")))))))))
 ~~~
 # TYPES
 ~~~clojure
