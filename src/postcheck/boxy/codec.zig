@@ -2098,8 +2098,7 @@ const Gen = struct {
             },
             .checked_error => |fn_ty| {
                 const ret_ty = fnRet(program_, fn_ty);
-                const literal = try b.store.insertString("runtime error");
-                try b.emitTerminal(.{ .crash = .{ .msg = .{ .literal = literal }, .checked_error = true } });
+                try b.emitDispatchCrash(.checked_error);
                 return .{ .value = try self.local(ret_ty), .ty = ret_ty };
             },
             .callable => |callable| {
