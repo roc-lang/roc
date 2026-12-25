@@ -863,13 +863,6 @@ checking_constant_rhs: bool = false,
 /// (`platformRequiredValue`): its frame does not generalize, even as a bare
 /// alias, so the definition has one type throughout the application.
 weak_required_alias_rhs: ?CIR.Expr.Idx = null,
-/// The outer RHS expression of the currently checked `_ = ...` discard binding,
-/// if any. Nested instantiations inside that RHS use this as their error target:
-/// the whole discarded expression is the useful source region, rather than an
-/// internal lookup that happened to instantiate the constrained scheme. The
-/// ambiguity judgment derives liveness independently from its caller-pinnable
-/// sets; this lexical context affects diagnostic attribution only.
-discarded_binding_rhs_expr: ?CIR.Expr.Idx = null,
 /// Tracks whether static exhaustiveness diagnostics are compile-time candidates.
 exhaustiveness_context: ExhaustivenessContext.Context = .{},
 /// Tracks all local lookup exprs so erroneous bindings can be poisoned explicitly
@@ -1896,6 +1889,9 @@ literal_defaulting_joined_receivers: collections.DenseMap(Var, void),
 alt_pattern_baseline: std.AutoHashMap(u32, MatchAltBaselineEntry),
 alt_pattern_bindings: std.ArrayList(PatternBinding) = .empty,
 alt_pattern_current: std.AutoHashMap(u32, CIR.Pattern.Idx),
+/// Whether each alternative of the match branch being checked passed its own
+/// check, in order.
+alt_pattern_valid: std.ArrayList(bool) = .empty,
 // Scrutinee analysis scratch (front-loaded; cleared at each use).
 collected_constructed_tags: std.ArrayList(Ident.Idx) = .empty,
 tested_payload_vars: std.ArrayList(Var) = .empty,
@@ -2199,7 +2195,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .checking_binding_rhs_pattern = .lexical,
     .checking_constant_rhs = .lexical,
     .weak_required_alias_rhs = .lexical,
-    .discarded_binding_rhs_expr = .lexical,
     .exhaustiveness_context = .lexical,
     .value_lookup_tracking = .settled,
     .nonlocal_value_lookups = .settled,
@@ -2483,6 +2478,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .alt_pattern_baseline = .scratch,
     .alt_pattern_bindings = .scratch,
     .alt_pattern_current = .scratch,
+    .alt_pattern_valid = .scratch,
     .collected_constructed_tags = .scratch,
     .tested_payload_vars = .scratch,
     .checked_lambda_params = .keyed,
@@ -3175,7 +3171,6 @@ const DeferredLinkContext = struct {
     group_index: collections.OptionalU32,
     active_scheme_root: collections.OptionalId(Var),
     instantiation_source_expr: collections.OptionalId(CIR.Expr.Idx),
-    discarded_binding_rhs_expr: collections.OptionalId(CIR.Expr.Idx),
     checking_executable_root: bool,
     delayed_dependency_depth: u32,
     instantiation_is_immediate_callee: bool,
@@ -3648,7 +3643,7 @@ fn registerInstantiatedSchemeRequirement(
     try self.recordSchemeRequirementCandidate(
         requirement.receiver_var,
         requirement.constraint,
-        .{ .scheme_copy = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr },
+        .{ .scheme_copy = self.instantiation_source_expr },
         requirement.structural_origin,
         requirement.deferred_generated_codec,
     );
@@ -3776,7 +3771,6 @@ const PendingPredeclaredSchemeUse = struct {
     use_var: Var,
     source_expr: CIR.Expr.Idx,
     owner_root: collections.OptionalId(Var),
-    discarded_binding_rhs_expr: collections.OptionalId(CIR.Expr.Idx),
     checking_executable_root: bool,
     delayed_dependency_depth: u32,
     instantiation_is_immediate_callee: bool,
@@ -3786,7 +3780,7 @@ const PendingPredeclaredSchemeUse = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(PendingPredeclaredSchemeUse) == 36);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(PendingPredeclaredSchemeUse) == 32);
 }
 
 /// A dispatch use of an annotated method whose body has not generated its
@@ -9550,7 +9544,7 @@ fn adoptUnifyScratch(self: *Self, env: *Env, actual: Var, owner: DeferredDispatc
     // literal constraints retain their own creation-time provenance. The
     // group whose checking ran this unification owns each obligation's
     // boundary-time resolution.
-    const failure_expr = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr;
+    const failure_expr = self.instantiation_source_expr;
     for (self.unify_scratch.deferred_constraints.items()) |deferred_constraint| {
         const expr_idx = failure_expr orelse {
             try self.enqueueDeferredDispatchConstraint(env, deferred_constraint, owner);
@@ -15254,7 +15248,7 @@ fn instantiateVarHelpFromScheme(
         .records_scheme_use = evidence.recordsSchemeUse(),
         .target_fn_var = if (target) |site| site.constraint_fn_var else null,
         .registers_use = registers_use,
-        .instantiation_expr = self.discarded_binding_rhs_expr orelse self.instantiation_source_expr,
+        .instantiation_expr = self.instantiation_source_expr,
         .group_index = self.currentGroupIndex(),
         .copy_origins = copy_origins,
         .deferred = if (self.scratch_deferred_callables.items.len != 0) &self.scratch_deferred_placeholders else null,
@@ -15306,7 +15300,6 @@ fn instantiateVarHelpFromScheme(
                         .group_index = .of(var_context.group_index),
                         .active_scheme_root = .of(self.active_scheme_root),
                         .instantiation_source_expr = .of(self.instantiation_source_expr),
-                        .discarded_binding_rhs_expr = .of(self.discarded_binding_rhs_expr),
                         .checking_executable_root = self.checking_executable_root,
                         .delayed_dependency_depth = self.delayed_dependency_depth,
                         .instantiation_is_immediate_callee = self.instantiation_is_immediate_callee,
@@ -15330,7 +15323,7 @@ fn instantiateVarHelpFromScheme(
         const requirement = self.instantiated_requirements_stack.items[requirement_idx];
         try self.registerInstantiatedSchemeRequirement(
             requirement,
-            self.discarded_binding_rhs_expr orelse self.instantiation_source_expr,
+            self.instantiation_source_expr,
             requirement_parent,
             self.instantiatedReceiverPosition(&row_tail_copies, requirement.receiver_var),
             env,
@@ -17982,8 +17975,18 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
     try self.finalizeLiteralDispatchResolutions();
+    // Rejecting a strict value cycle or an effectful expect replaces a whole
+    // body with a runtime error, which can discard a promoted local procedure
+    // or a selected root. Those sets are decided again from the surviving
+    // tree whenever either step discarded any expression.
+    const invalidated_before_late_rejections = self.hoist_invalidated_exprs.count();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
+    if (self.hoist_invalidated_exprs.count() != invalidated_before_late_rejections) {
+        try self.pruneSelectedHoistedRootsAfterSolving();
+        try self.poisonErroneousValueUses();
+    }
+    try self.removeRetiredClosureCaptures();
     try self.finalizeComptimeConditions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
@@ -18360,7 +18363,6 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
-    try self.removeRetiredClosureCaptures();
 }
 
 /// A closure's capture of a binder checking retires every use of is a use of
@@ -25069,7 +25071,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
 
     if (ptrn_result.isEstablished()) {
         if (self.patternNodeTag(def.pattern) != .pattern_identifier) {
-            try self.bindSchemeAliasDestructs(expr_var, ModuleEnv.nodeIdxFrom(def_idx), env);
+            try self.bindRelatedPatternDestructs(self.declarationDestructScope(expr_var, ModuleEnv.nodeIdxFrom(def_idx)), env);
         }
         const def_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.pattern));
         const needs_comptime_validation = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
@@ -27598,7 +27600,6 @@ fn instantiatePendingPredeclaredSchemeUse(
         .use_var = use_var,
         .source_expr = source_expr,
         .owner_root = .of(self.active_scheme_root),
-        .discarded_binding_rhs_expr = .of(self.discarded_binding_rhs_expr),
         .checking_executable_root = self.checking_executable_root,
         .delayed_dependency_depth = self.delayed_dependency_depth,
         .instantiation_is_immediate_callee = self.instantiation_is_immediate_callee,
@@ -27613,14 +27614,12 @@ fn replayPredeclaredSchemeUse(
     env: *Env,
 ) Allocator.Error!void {
     const previous_active_scheme_root = self.active_scheme_root;
-    const previous_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const previous_instantiation_source_expr = self.instantiation_source_expr;
     const previous_checking_executable_root = self.checking_executable_root;
     const previous_delayed_dependency_depth = self.delayed_dependency_depth;
     const previous_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
     defer {
         self.active_scheme_root = previous_active_scheme_root;
-        self.discarded_binding_rhs_expr = previous_discarded_binding_rhs_expr;
         self.instantiation_source_expr = previous_instantiation_source_expr;
         self.checking_executable_root = previous_checking_executable_root;
         self.delayed_dependency_depth = previous_delayed_dependency_depth;
@@ -27628,7 +27627,6 @@ fn replayPredeclaredSchemeUse(
     }
 
     self.active_scheme_root = pending.owner_root.get();
-    self.discarded_binding_rhs_expr = pending.discarded_binding_rhs_expr.get();
     self.instantiation_source_expr = pending.source_expr;
     self.checking_executable_root = pending.checking_executable_root;
     self.delayed_dependency_depth = pending.delayed_dependency_depth;
@@ -34159,9 +34157,18 @@ fn stepPatternCheck(
                             .list_length = @intCast(elems.len),
                             .last_elem_idx = ModuleEnv.nodeIdxFrom(state.last_elem),
                         } });
-                        // If we errored, check the rest of the elements without comparing
-                        // to the elem_var to catch their individual errors
-                        if (result.isEstablished()) state.last_elem = elems[checked_index] else state.phase = .remaining;
+                        // A failed element relation rejects the pattern: the
+                        // element type is now `.err`, and a list type built
+                        // from it must never be related to the matched value.
+                        // The remaining elements are still checked, without
+                        // comparing them to the element type, so their own
+                        // errors are reported.
+                        if (result.isEstablished()) {
+                            state.last_elem = elems[checked_index];
+                        } else {
+                            valid.* = false;
+                            state.phase = .remaining;
+                        }
                     },
                     .remaining => {},
                     .rest => unreachable, // state.phase != .rest was checked above
@@ -34695,7 +34702,10 @@ const PatternBinding = struct {
     pattern_idx: CIR.Pattern.Idx,
 };
 
-const MatchAltBaselineEntry = struct { pattern_idx: CIR.Pattern.Idx, pattern_index: u32 };
+/// The binder the other alternatives' binders of one name are related to: the
+/// name's binder in the first valid alternative reached so far, or in the
+/// first alternative while no valid one has been reached.
+const MatchAltBaselineEntry = struct { pattern_idx: CIR.Pattern.Idx, pattern_index: u32, valid: bool };
 
 fn collectPatternBindings(
     self: *const Self,
@@ -34731,15 +34741,24 @@ fn collectPatternBindings(
     }
 }
 
+/// Require a branch's alternatives to bind the same names, each with one type.
+/// A name's binder shares its class with the scrutinee once its alternative is
+/// related to it, so nothing here poisons a binder: a rejected alternative
+/// binds nothing and its binders, whose classes are `.err`, are related to
+/// nothing, and a conflict between two binders retires the match. That rejected
+/// relation may have written part of the scrutinee's type, so no later binder
+/// or pattern is judged against it.
 fn unifyMatchAltPatternBindings(
     self: *Self,
+    state: *MatchCheck,
     branch_ptrn_idxs: []const CIR.Expr.Match.BranchPattern.Idx,
     branch_index: u32,
     num_branches: u32,
     match_expr: CIR.Expr.Idx,
     env: *Env,
-) std.mem.Allocator.Error!bool {
-    if (branch_ptrn_idxs.len <= 1) return false;
+) std.mem.Allocator.Error!void {
+    if (branch_ptrn_idxs.len <= 1) return;
+    std.debug.assert(self.alt_pattern_valid.items.len == branch_ptrn_idxs.len);
 
     self.alt_pattern_baseline.clearRetainingCapacity();
     self.alt_pattern_bindings.clearRetainingCapacity();
@@ -34751,11 +34770,12 @@ fn unifyMatchAltPatternBindings(
             try self.alt_pattern_baseline.put(@as(u32, @bitCast(binding.ident)), .{
                 .pattern_idx = binding.pattern_idx,
                 .pattern_index = 0,
+                .valid = self.alt_pattern_valid.items[0],
             });
         }
     }
 
-    var had_type_error = false;
+    var binder_relation_rejected = false;
 
     for (branch_ptrn_idxs[1..], 1..) |branch_ptrn_idx, pattern_index| {
         self.alt_pattern_bindings.clearRetainingCapacity();
@@ -34767,7 +34787,7 @@ fn unifyMatchAltPatternBindings(
         for (self.alt_pattern_bindings.items) |binding| {
             const key: u32 = @bitCast(binding.ident);
             try self.alt_pattern_current.put(key, binding.pattern_idx);
-            const first = self.alt_pattern_baseline.get(key) orelse {
+            const first = self.alt_pattern_baseline.getPtr(key) orelse {
                 const first_branch_pattern = self.cir.store.getMatchBranchPattern(branch_ptrn_idxs[0]);
                 _ = try self.problems.appendProblem(.{ .match_alt_binder_missing = .{
                     .match_expr = match_expr,
@@ -34777,24 +34797,33 @@ fn unifyMatchAltPatternBindings(
                     .bound_pattern_index = @intCast(pattern_index),
                     .missing_pattern_index = 0,
                 } });
-                had_type_error = true;
+                state.had_type_error = true;
                 continue;
             };
-            const result = try self.unifyInContext(
-                ModuleEnv.varFrom(first.pattern_idx),
-                ModuleEnv.varFrom(binding.pattern_idx),
-                env,
-                .{ .match_alt_binder = .{
-                    .branch_index = branch_index,
-                    .first_pattern_index = first.pattern_index,
-                    .pattern_index = @intCast(pattern_index),
-                    .num_branches = num_branches,
-                    .num_patterns = @intCast(branch_ptrn_idxs.len),
-                    .binder_ident = binding.ident,
-                    .match_expr = match_expr,
-                } },
-            );
-            if (!result.isEstablished()) had_type_error = true;
+            if (!self.alt_pattern_valid.items[pattern_index]) continue;
+            if (!first.valid) {
+                first.* = .{ .pattern_idx = binding.pattern_idx, .pattern_index = @intCast(pattern_index), .valid = true };
+                continue;
+            }
+            if (binder_relation_rejected) continue;
+            const first_var = ModuleEnv.varFrom(first.pattern_idx);
+            const binding_var = ModuleEnv.varFrom(binding.pattern_idx);
+            const ctx: problem.Context = .{ .match_alt_binder = .{
+                .branch_index = branch_index,
+                .first_pattern_index = first.pattern_index,
+                .pattern_index = @intCast(pattern_index),
+                .num_branches = num_branches,
+                .num_patterns = @intCast(branch_ptrn_idxs.len),
+                .binder_ident = binding.ident,
+                .match_expr = match_expr,
+            } };
+            const result = try self.runUnify(first_var, binding_var, env, &unifyOptionsForContext(ctx, .write_no_report));
+            if (result.isEstablished()) continue;
+            state.had_type_error = true;
+            if (result.isAccepted()) continue;
+            binder_relation_rejected = true;
+            state.pattern_relation_rejected = true;
+            _ = try self.appendTypeMismatch(first_var, binding_var, self.mismatchContext(ctx, binding_var));
         }
 
         var baseline_iter = self.alt_pattern_baseline.iterator();
@@ -34809,11 +34838,9 @@ fn unifyMatchAltPatternBindings(
                 .bound_pattern_index = entry.value_ptr.pattern_index,
                 .missing_pattern_index = @intCast(pattern_index),
             } });
-            had_type_error = true;
+            state.had_type_error = true;
         }
     }
-
-    return had_type_error;
 }
 
 // expr //
@@ -35719,7 +35746,6 @@ const ExprCheckFrame = struct {
     binding_pattern: ?CIR.Pattern.Idx,
     previous_instantiation_source: ?CIR.Expr.Idx,
     previous_instantiation_is_immediate_callee: bool,
-    previous_discarded_binding_rhs_expr: ?CIR.Expr.Idx,
     previous_active_scheme_root: ?Var,
     suppress_group_member_generalize: bool,
     should_generalize: bool,
@@ -35748,7 +35774,6 @@ const ExprCheckFrame = struct {
             env.var_pool.popRank();
         }
         checker.active_scheme_root = self.previous_active_scheme_root;
-        checker.discarded_binding_rhs_expr = self.previous_discarded_binding_rhs_expr;
         checker.instantiation_is_immediate_callee = self.previous_instantiation_is_immediate_callee;
         checker.instantiation_source_expr = self.previous_instantiation_source;
         checker.checking_binding_rhs_pattern = null;
@@ -35970,13 +35995,12 @@ fn beginExprCheckFrame(
     const expr_var_raw = ModuleEnv.varFrom(expr_idx);
     const previous_instantiation_source = self.instantiation_source_expr;
     const previous_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
-    const previous_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const previous_active_scheme_root = self.active_scheme_root;
 
     // Each field is written in place, and the expected type is copied
     // straight from `expected`: a struct literal assigned to `frame.*` would
     // copy the expected type through a temporary.
-    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 24);
+    comptime std.debug.assert(std.meta.fieldNames(ExprCheckFrame).len == 23);
     frame.expr_idx = expr_idx;
     frame.expr = expr;
     frame.expr_region = expr_region;
@@ -35991,7 +36015,6 @@ fn beginExprCheckFrame(
     frame.binding_pattern = null;
     frame.previous_instantiation_source = previous_instantiation_source;
     frame.previous_instantiation_is_immediate_callee = previous_instantiation_is_immediate_callee;
-    frame.previous_discarded_binding_rhs_expr = previous_discarded_binding_rhs_expr;
     frame.previous_active_scheme_root = previous_active_scheme_root;
     frame.suppress_group_member_generalize = false;
     frame.should_generalize = false;
@@ -36033,11 +36056,6 @@ fn beginExprCheckFrame(
     self.checking_constant_rhs = false;
     if (frame.is_binding_rhs) {
         frame.binding_pattern = binding_rhs_pattern;
-        if (binding_rhs_pattern) |pattern_idx| {
-            if (self.cir.store.nodes.fieldItem(.tag, ModuleEnv.nodeIdxFrom(pattern_idx)) == .pattern_underscore) {
-                self.discarded_binding_rhs_expr = expr_idx;
-            }
-        }
     }
 
     // A recursive group member's top-level RHS lives in the group's shared
@@ -38904,7 +38922,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (decl_pattern_result.isEstablished()) {
                 if (decl_pattern_kind != .assign) {
-                    try self.bindSchemeAliasDestructs(decl_expr_var, ModuleEnv.nodeIdxFrom(stmt_idx), env);
+                    try self.bindRelatedPatternDestructs(self.declarationDestructScope(decl_expr_var, ModuleEnv.nodeIdxFrom(stmt_idx)), env);
                 }
                 const needs_comptime_validation = try self.checkDestructureExhaustiveness(decl_stmt.pattern, decl_stmt.expr, decl_expr_var, env, stmt_region);
                 if (needs_comptime_validation) {
@@ -39678,6 +39696,7 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
     // the callee's parameter types, even if dispatch is still pending. Do
     // not close those rows as if the callback were an isolated definition.
     const pattern_ctx: PatternCtx = .{ .row_openness = .open, .inferred_parameter = state.mb_anno_func == null, .failure_owner = ModuleEnv.nodeIdxFrom(task.function_owner) };
+    const destructs_start = self.pending_record_destructs.items.len;
     for (0..arg_count) |i| {
         const pattern_idx = self.cir.store.patternAt(lambda.args, i);
         if (!try self.checkPattern(pattern_idx, pattern_ctx, env)) {
@@ -39775,6 +39794,10 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
             // expectation checking.
         }
     }
+    // The parameters' record patterns are related to the types the
+    // annotation or the position states, so each destructured name whose
+    // field kind that decided has the field's type in the body.
+    try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
 
     // Check the the body of the expr
     // If we have an expected function, use that as the expr's expected type
@@ -41413,9 +41436,10 @@ const MatchCheck = struct {
     /// it and every name a branch pattern introduces is erroneous.
     scrutinee_erroneous: bool = false,
     has_invalid_try: bool = false,
-    /// A branch pattern's relation to the scrutinee was rejected. The match
-    /// is retired, and later patterns are checked for their own errors but
-    /// never related to the scrutinee.
+    /// A branch pattern's relation to the scrutinee, or the relation between
+    /// two alternatives' binders of one name, was rejected. The match is
+    /// retired, and later patterns are checked for their own errors but never
+    /// related to the scrutinee.
     pattern_relation_rejected: bool = false,
     ptrn_target_var: Var = undefined,
     val_var: Var = undefined,
@@ -41984,6 +42008,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
     const branch_ptrn_idxs = self.cir.store.sliceMatchBranchPatterns(branch.patterns);
 
     state.branch_scope = try self.beginHoistLexicalScope();
+    const destructs_start = self.pending_record_destructs.items.len;
 
     if (state.checking_other_branches) {
         // Still check the other patterns (skip if invalid try to avoid confusing errors)
@@ -42014,6 +42039,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             }
             try self.settlePendingPatternLiterals(env);
         }
+        try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
         try self.recordHoistMatchBranchContextualBindings(branch_ptrn_idxs, state.match_hoist_owner);
 
         // Then check the other branch's exprs
@@ -42022,6 +42048,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
 
     // Check each of the branch's patterns and relate it to the condition
     // type.
+    self.alt_pattern_valid.clearRetainingCapacity();
     for (branch_ptrn_idxs, 0..) |branch_ptrn_idx, cur_ptrn_index| {
         const branch_ptrn = self.cir.store.getMatchBranchPattern(branch_ptrn_idx);
         var member_tail: ?Var = null;
@@ -42032,6 +42059,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             .literals = .settled_by_owner,
             .match_alternative = matchAlternative(match, state, expr_idx, branch_cur_index, cur_ptrn_index),
         }, env);
+        try self.alt_pattern_valid.append(self.gpa, valid_pattern);
         if (!valid_pattern) state.had_type_error = true;
         // Matching an erroneous value binds nothing.
         if (state.scrutinee_erroneous) try self.markPatternBindingsErroneous(branch_ptrn.pattern);
@@ -42050,10 +42078,11 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         }
         try self.settlePendingPatternLiterals(env);
     }
+    // Each destructured name whose field kind the scrutinee decided has the
+    // field's type in the guard and the branch's value.
+    try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
 
-    if (try self.unifyMatchAltPatternBindings(branch_ptrn_idxs, @intCast(branch_cur_index), @intCast(match.branches.span.len), expr_idx, env)) {
-        state.had_type_error = true;
-    }
+    try self.unifyMatchAltPatternBindings(state, branch_ptrn_idxs, @intCast(branch_cur_index), @intCast(match.branches.span.len), expr_idx, env);
 
     if (branch_cur_index == 0 and !state.had_type_error) {
         try self.recordHoistSingleBranchMatchPatternProvenance(match, branch, branch_ptrn_idxs, child_expected.hoist_position);
@@ -48963,10 +48992,10 @@ fn judgeOptionalFieldAccesses(self: *Self, env: *Env) std.mem.Allocator.Error!vo
 /// and rejects the construct that owns the pattern through
 /// `rejectPatternFailureOwner`.
 ///
-/// A declaration whose value is already a scheme when its pattern meets it
-/// binds the destructures that scheme's row decides right there
-/// (`bindSchemeAliasDestructs`): the pattern is the generalized binding, so
-/// no later commitment point owns it.
+/// A construct that relates a pattern to the value it matches binds the
+/// destructures that relation decides right there
+/// (`bindRelatedPatternDestructs`), so their names have the field's type
+/// while their uses are checked.
 fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     while (true) {
         try self.bindDecidedRecordDestructs(.all, env);
@@ -49011,18 +49040,41 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     }
 }
 
-/// Scheme alias destructure binding (design.md "Field Kinds"), run where a
-/// declaration's pattern has just been related to its value `value_var`. A
-/// value that generalized on its own (a value alias) is a scheme before the
-/// pattern meets it, so the pattern is the generalized binding and no later
-/// boundary owns the destructures of the declaration `owner`. Each one whose
-/// kind the scheme's row decides binds here, before any use of its name: the
-/// name's type is then part of the scheme, which a use instantiates as it
-/// does a name a tuple pattern binds. A value that is not a scheme binds
-/// nothing here.
-fn bindSchemeAliasDestructs(self: *Self, value_var: Var, owner: CIR.Node.Idx, env: *Env) std.mem.Allocator.Error!void {
-    if (!self.isBindingSchemeVar(value_var)) return;
-    try self.bindDecidedRecordDestructs(.{ .owned_by = owner }, env);
+/// Related pattern destructure binding (design.md "Field Kinds"), run where
+/// the construct `owner` has just related its pattern to the value the
+/// pattern matches: a declaration's value, a function's parameter types (its
+/// annotation, or the function type its position supplies), or a `match`
+/// scrutinee. Each destructure of that pattern whose kind is now decided
+/// binds here, before any use of its name, exactly as the next commitment
+/// point would bind it: the name then has the field's type while the code
+/// that uses it is checked, as a name a tuple pattern binds does, so a method
+/// called on it is resolved before its arguments are checked. A value that
+/// generalized on its own (a value alias) is a scheme before the pattern
+/// meets it, so the pattern is the generalized binding and the name's type
+/// is part of the scheme, which a use instantiates. A destructure whose kind
+/// is still undetermined keeps waiting for its commitment point.
+///
+/// `scope` names the destructures of that pattern: the declaration that owns
+/// them (`declarationDestructScope`), whose value is checked between its
+/// pattern and the relation, or `.since` the list's length before the
+/// parameters or branch patterns were checked, which are related at once, so
+/// only their own destructures are read.
+fn bindRelatedPatternDestructs(self: *Self, scope: RecordDestructScope, env: *Env) std.mem.Allocator.Error!void {
+    const first: usize = switch (scope) {
+        .all, .owned_by, .scheme_alias_of => 0,
+        .since => |start| start,
+    };
+    std.debug.assert(first <= self.pending_record_destructs.items.len);
+    if (self.pending_record_destructs.items.len == first) return;
+    try self.bindDecidedRecordDestructs(scope, env);
+}
+
+/// The destructures of the declaration `owner`, whose pattern has just met
+/// its value `value_var`: a value that is already a scheme makes them a
+/// scheme alias's.
+fn declarationDestructScope(self: *Self, value_var: Var, owner: CIR.Node.Idx) RecordDestructScope {
+    if (self.isBindingSchemeVar(value_var)) return .{ .scheme_alias_of = owner };
+    return .{ .owned_by = owner };
 }
 
 /// A record literal's kind can belong to an outer scope even though
@@ -49058,6 +49110,19 @@ const RecordDestructScope = union(enum) {
     /// (`PendingRecordDestruct.failure_owner`), nested record patterns
     /// included.
     owned_by: CIR.Node.Idx,
+    /// The destructures of a declaration whose value is already a scheme
+    /// when its pattern meets it (a value alias), selected as `owned_by`
+    /// selects them. The pattern is the generalized binding, so a
+    /// destructure whose kind is still undetermined is prepared for its
+    /// uses: a nested record, tuple or list pattern, which cannot match an
+    /// optional field's `Try`, demands a required field, and a name over a
+    /// generalized field value has each use instantiate that value
+    /// (`instantiatePendingDestruct`).
+    scheme_alias_of: CIR.Node.Idx,
+    /// The destructures queued from this position of the list on: those of
+    /// the patterns a construct has checked since the list had this length,
+    /// when nothing has judged the list in between.
+    since: usize,
 };
 
 /// Bind every pending destructure in `scope` whose field kind is decided,
@@ -49068,15 +49133,19 @@ fn bindDecidedRecordDestructs(self: *Self, scope: RecordDestructScope, env: *Env
     var bound_any = true;
     while (bound_any) {
         bound_any = false;
-        var retained: usize = 0;
-        var index: usize = 0;
+        const first: usize = switch (scope) {
+            .all, .owned_by, .scheme_alias_of => 0,
+            .since => |start| start,
+        };
+        var retained: usize = first;
+        var index: usize = first;
         while (index < self.pending_record_destructs.items.len) : (index += 1) {
             const pending = self.pending_record_destructs.items[index];
             const in_scope = switch (scope) {
-                .all => true,
-                .owned_by => |owner| pending.failure_owner == owner,
+                .all, .since => true,
+                .owned_by, .scheme_alias_of => |owner| pending.failure_owner == owner,
             };
-            if (in_scope and scope == .owned_by and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
+            if (in_scope and scope == .scheme_alias_of and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
                 const pattern: CIR.Pattern.Idx = @fromBackingInt(@backingInt(pending.binder_var));
                 const kind = self.cir.store.patternKind(pattern);
                 if (kind == .record_destructure or kind == .tuple or kind == .list) {
@@ -53751,13 +53820,10 @@ fn quiesceSchemeRequirementsAtBoundary(
 fn validateBoundaryCodec(self: *Self, codec: FinalCodecDispatchConstraint, env: *Env) std.mem.Allocator.Error!void {
     const instantiation_source_before = self.instantiation_source_expr;
     const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
-    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_is_immediate_callee = false;
-    self.discarded_binding_rhs_expr = null;
     defer {
         self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
-        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
     const boundary_relation = try self.enterRelation(codec.relation_owner);
     const region = self.queuedReceiverRegion(codec.dispatcher_var);
@@ -59501,13 +59567,11 @@ fn registerLinkedCopies(self: *Self, use_idx: u32, new_copies: []const LinkedCop
     self.scratch_use_owned = self.link_scratch_owned;
     const outer_active_scheme_root = self.active_scheme_root;
     const outer_instantiation_source_expr = self.instantiation_source_expr;
-    const outer_discarded_binding_rhs_expr = self.discarded_binding_rhs_expr;
     const outer_checking_executable_root = self.checking_executable_root;
     const outer_delayed_dependency_depth = self.delayed_dependency_depth;
     const outer_instantiation_is_immediate_callee = self.instantiation_is_immediate_callee;
     self.active_scheme_root = link.active_scheme_root.get();
     self.instantiation_source_expr = link.instantiation_source_expr.get();
-    self.discarded_binding_rhs_expr = link.discarded_binding_rhs_expr.get();
     self.checking_executable_root = link.checking_executable_root;
     self.delayed_dependency_depth = link.delayed_dependency_depth;
     self.instantiation_is_immediate_callee = link.instantiation_is_immediate_callee;
@@ -59518,7 +59582,6 @@ fn registerLinkedCopies(self: *Self, use_idx: u32, new_copies: []const LinkedCop
         self.scratch_use_owned = outer_owned;
         self.active_scheme_root = outer_active_scheme_root;
         self.instantiation_source_expr = outer_instantiation_source_expr;
-        self.discarded_binding_rhs_expr = outer_discarded_binding_rhs_expr;
         self.checking_executable_root = outer_checking_executable_root;
         self.delayed_dependency_depth = outer_delayed_dependency_depth;
         self.instantiation_is_immediate_callee = outer_instantiation_is_immediate_callee;
@@ -62047,14 +62110,11 @@ inline fn processDeferredDispatchEntryRelations(
     // (`enterDeferredEntryConstraint`), which is not a callee being checked.
     const instantiation_source_before = self.instantiation_source_expr;
     const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
-    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_source_expr = null;
     self.instantiation_is_immediate_callee = false;
-    self.discarded_binding_rhs_expr = null;
     defer {
         self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
-        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
