@@ -14393,8 +14393,15 @@ marked as that kind of literal (`Flex.literal`), with no `from_numeral` or
 constraint-function variable, and the node waits on the checker's pending
 list.
 
-`settlePendingLiterals` decides each pending literal. It runs after every
-unification the unifier reports as having determined a marked variable
+`settlePendingLiterals` decides each pending literal. It looks only at the
+literals the boundary's own scope introduced and at those whose type stopped
+being a variable since it last ran: `src/check/flex_waiters.zig` keeps, for
+each type class, the work waiting for it to be decided, and the type store
+says which of those classes changed (`Store.trackClass`). A literal of an
+enclosing scope that still waits costs a boundary nothing; Debug builds check
+that each one passed over does still wait.
+
+It runs after every unification the unifier reports as having determined a marked variable
 (`Scratch.determined_literal`), for the literals whose type has settled, in
 that unification's own context: this is where a conversion constraint created
 with the literal would have been deferred, so the literal is judged by the
@@ -16097,6 +16104,35 @@ tests in `src/check/test/exhaustiveness_test.zig` and
 `test/cli/Issue13237AllOkErrorRow.roc` and
 `test/cli/Issue13236UnmatchablePayloadParameter.roc`.
 
+### Ambiguity Judgment Asks What Reaches A Receiver
+
+When a definition generalizes, each method requirement it leaves on a type
+variable must have a receiver something can still pin: a caller, through the
+definition's type; an open literal's default; or, for a requirement in the
+body of a lambda, an argument passed to it. A receiver nothing can pin is
+ambiguous and reported.
+
+A receiver is pinned when the definition's type, or the signature of a method
+requirement on a pinned variable, reaches it. The judgment asks that backward,
+from the receiver: `PendingChoices.pins` reads the requirements whose
+signatures reach the receiver's class, from the index the next section
+describes, and asks the same of the receivers of those. It stops at a class
+the definition's type reaches directly, an open literal of the definition, or
+a parameter of one of its lambdas. The answers for the classes a judgment
+passes are remembered until it ends. So a judgment costs what is on the way
+from its own receivers to what pins them, not what its enclosing definitions
+hold: many functions can share an outer receiver, and judging one of them does
+not read what the others left on it.
+
+The candidates are the receivers recorded since the definition's scope began.
+An earlier one belongs to an enclosing scope, whose boundary judges it.
+
+An argument of a type alias that the alias's backing does not mention is no
+part of the type for a caller, so it pins nothing.
+
+Debug builds check each answer against a walk forward from everything that
+pins (`Check.debugWalkPins`).
+
 ### Exhaustiveness Waits For Pending Method Choices
 
 An exhaustive `match` or destructure closes the inferred tag rows its
@@ -16153,10 +16189,8 @@ about. The index is brought up to date when a question is asked:
   decides the receiver, so a question follows the receiver's own choices
   outward to one that is still open.
 - When a class loses parts, because a record or tag union was lifted into a
-  nominal type, the choices that reached the class are recorded anew. A type
-  error can cut a type off from its parts too. Those keep the choices they
-  had, which can only make a site in a module that already has an error wait
-  for a later judgment.
+  nominal type or a type error cut a type off from them, and when a variable
+  leaves its class, the choices that reached the class are recorded anew.
 
 Debug builds check each answer against a walk of every open choice's
 signature (`Check.debugWalkPendingChoices`).
@@ -17792,7 +17826,9 @@ open literals stay protected by the scheme that owns it, while a copy's
 literals would default with no owning boundary before the shared receiver
 grounds. Each copied relation enters the instantiation ambiguity and
 compatibility worklists. A copy whose receiver is still flex stays on a
-dedicated pending index instead of the per-expression deferred queue. When a
+dedicated pending index instead of the per-expression deferred queue, and
+waits for its receiver's class there (`src/check/flex_waiters.zig`), so a
+boundary visits the copies whose receiver was decided and no others. When a
 generalization boundary grounds such a receiver, the copied relation is
 enqueued and validated before its callable variables generalize; final
 compatibility does the same for copies grounded at module finalization. Copies
@@ -18125,6 +18161,13 @@ counter, so a boundary that resolves pending dispatch targets by checking a
 sibling module-level group in a nested frame sees that group's schemes one rank
 deeper, and only the explicit capture-group identity keeps those live
 module-level schemes out of the closing boundary's nested-frame retirement.
+A boundary finds the entries it can retire without reading every scheme the
+module recorded: each requirement names the schemes that hold it, so consuming
+or rejecting a relation leads to its entries; a scheme is judged against its
+binding's structure by the boundary that records it; and nested schemes are
+kept by capture rank. A rejection can also reach a relation through the
+derivation of another dispatch, so each new rejection in a module that has one
+judges every scheme again.
 The checked-module boundary rejects any remaining ordinary checker-local
 requirement and empties the checker-local scheme index, so no import can observe
 a root type after such a requirement was silently discarded. A successfully
@@ -18172,11 +18215,12 @@ from being guessed before that relation is discharged. Traversal treats the
 receiver root as opaque rather than traversing it and deleting it afterward;
 therefore unrelated sibling constraints on the receiver cannot accidentally
 protect their callable variables. The same receiver-blocked callable closure is
-part of the ambiguity judgment's external-pinnable interface, so variables that
-exist only in a side-table relation receive exactly the same ambiguity treatment
-as variables reachable from the root type. Receiver-blocked walks collect into
-their own overlay, merged into a pinnable or protection set only after every
-full-closure walk into that set has run: membership in those sets promises that
+part of the interface the ambiguity judgment asks about (Ambiguity Judgment
+Asks What Reaches A Receiver), so variables that exist only in a side-table
+relation receive exactly the same ambiguity treatment as variables reachable
+from the root type. In literal defaulting, receiver-blocked walks collect into
+their own overlay, merged into the protection set only after every
+full-closure walk into that set has run: membership in that set promises that
 a member's entire closure is present (the walks early-return on it), and a
 receiver-pruned entry planted mid-build would silently truncate a later full
 walk—which is a def-order dependence, since which walk reaches a shared
@@ -19713,8 +19757,9 @@ exactly as if the use had written the method call on the receiver itself:
 - Once the default grounds the receiver, each copy on it is checked against
   the default like any other grounded pending requirement.
 
-Each defaulting round indexes the pending copies by receiver once, and only
-when a copy is pending; a round with none pays one length check. The rule
+A round finds the pending copies of a receiver from the receiver's class,
+which the copies wait for (`Check.receiverCopies`), so a round pays for the
+copies of the receivers it asks about and for no other. The rule
 changes which programs typecheck: the program above is accepted with
 `weak : Dec` and each `2 : U64`, and `f = |x| weak + x` used as `f(3.U8)`
 gives `weak : U8` as `weak + 3.U8` does. Without it the copy's literal
