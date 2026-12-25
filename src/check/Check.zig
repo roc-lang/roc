@@ -30902,7 +30902,16 @@ fn declareWhereAliasConstraints(
         self.where_alias_substitutions.deinit(self.gpa);
         self.where_alias_substitutions = subs;
     }
-    const receiver_rigid = self.resolvedRigid(resolved.receiver) orelse return;
+    // A declaration whose receiver is erroneous declares no requirements, so
+    // the owner it applies to has none it can satisfy.
+    const receiver_rigid = switch (self.types.resolveVar(resolved.receiver).desc.content) {
+        .rigid => |rigid| rigid,
+        .err => {
+            try self.markErroneous(owner_var);
+            return;
+        },
+        .flex, .alias, .field_presence, .structure => return,
+    };
     try subs.put(self.gpa, receiver_rigid.name, owner_var);
     for (resolved.params, arg_vars) |param_var, arg_var| {
         if (self.resolvedRigid(param_var)) |param_rigid| {
@@ -30913,7 +30922,10 @@ fn declareWhereAliasConstraints(
     // Canonicalization rejects a declaration whose constraints are not all on
     // its receiver, so the receiver carries the whole set. Instantiating one
     // appends to the constraint store, so iterate rather than hold a slice.
+    // A requirement whose method type is erroneous is one no type can meet,
+    // so the owner is erroneous too.
     var constraints = self.types.iterStaticDispatchConstraints(receiver_rigid.constraints);
+    var requirement_erroneous = false;
     while (constraints.next()) |constraint| {
         const instantiated = try self.instantiateWhereAliasConstraint(constraint, &subs, region, env);
         try self.recordDispatchRelationOwner(instantiated.fn_var);
@@ -30923,7 +30935,9 @@ fn declareWhereAliasConstraints(
             .constraint = instantiated,
             .state = .completed,
         });
+        if (try self.varReachesError(instantiated.fn_var)) requirement_erroneous = true;
     }
+    if (requirement_erroneous) try self.markErroneous(owner_var);
 }
 
 /// The arguments a where clause supplies for a where alias's parameters.
@@ -31620,7 +31634,18 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
             return .{ .request = .{ .owners = .{ .where_span = where_alias.where, .ctx = ctx } } };
         },
         .where_owners => {
-            if (input.?.owners) {
+            // A where alias with a requirement no type can meet declares
+            // nothing a signature can apply: its receiver, which local
+            // references read, and its declaration, which importers read, are
+            // both erroneous, so every signature applying it is erroneous too
+            // (`declareWhereAliasConstraints`).
+            const erroneous = input.?.owners or blk: {
+                self.closed_walk_seen.beginTraversal();
+                defer self.closed_walk_seen.endTraversal();
+                break :blk try self.whereSignaturesContainError(where_alias.where);
+            };
+            if (erroneous) {
+                try self.markErroneous(ModuleEnv.varFrom(where_alias.receiver));
                 try self.markErroneous(decl_var);
             } else {
                 _ = try self.unify(decl_var, ModuleEnv.varFrom(where_alias.receiver), env);
@@ -55741,7 +55766,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             // exception: it never widens, so it is equated with the result
             // and a wider result is a mismatch (design.md "Row Joins").
             const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
-                self.types.resolveVar(gathered.tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_;
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
             if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));
@@ -64685,7 +64710,7 @@ fn satisfyDerivedEqHashForShape(
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.resolveVar(blocking_var).var_ == self.types.resolveVar(receiver).var_)
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
             null
         else
             blocking_var;
