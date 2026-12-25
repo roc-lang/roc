@@ -635,6 +635,9 @@ const CustomCase = enum {
     watch_completed_run_refresh_reruns,
     watch_missing_inputs_rest,
     issue_13420_watch_leaves_no_zig_cache_in_cwd,
+    issue_14415_signal_ends_app_dev,
+    issue_14415_signal_ends_app_speed,
+    issue_14415_signal_ends_watch_child,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -1026,6 +1029,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .watch_completed_run_refresh_reruns,
         .watch_missing_inputs_rest,
         .issue_13420_watch_leaves_no_zig_cache_in_cwd,
+        .issue_14415_signal_ends_app_dev,
+        .issue_14415_signal_ends_app_speed,
+        .issue_14415_signal_ends_watch_child,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -3923,6 +3929,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by SIGTERM or SIGHUP (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by SIGTERM or SIGHUP (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by SIGTERM or SIGHUP", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -8457,6 +8466,9 @@ fn runCustomCase(
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
         .watch_missing_inputs_rest => customWatchMissingInputsRest(io, allocator, &env, &timer, timeout_ms),
         .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
+        .issue_14415_signal_ends_app_dev => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=dev" }),
+        .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
+        .issue_14415_signal_ends_watch_child => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .watch_check),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -9275,6 +9287,192 @@ fn customIssue13420WatchLeavesNoZigCacheInCwd(
         return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
     } else |_| {}
 
+    return null;
+}
+
+/// Announces itself on stdout, then never finishes.
+const issue_14415_app_source =
+    \\main! = |_| {
+    \\    echo!("started")
+    \\    var $n = 0.U64
+    \\    while True { $n = $n.plus_wrap(1) }
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// Checking this never finishes: `total` is evaluated at compile time.
+const issue_14415_endless_check_source =
+    \\add_up : U64 -> U64
+    \\add_up = |n| {
+    \\    var $i = 0
+    \\    var $sum = 0
+    \\    while $i < n {
+    \\        $sum = $sum + $i
+    \\    }
+    \\    $sum
+    \\}
+    \\
+    \\total = add_up(3)
+    \\
+    \\main! = |_| {
+    \\    echo!(total.to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// Becomes the real compiler, announcing in a file when it is the process that
+/// `roc check --watch` starts. Both processes keep the wrapper as `argv[0]`, so
+/// the watching process starts its check through the wrapper too.
+const issue_14415_watch_wrapper_source =
+    \\#!/usr/bin/env bash
+    \\for arg in "$@"; do
+    \\    case "$arg" in
+    \\        --watch-inputs-file=*) echo started > "$ROC_WATCH_CHILD_STARTED" ;;
+    \\    esac
+    \\done
+    \\exec -a "$0" "$ROC_WATCH_REAL_COMPILER" "$@"
+    \\
+;
+
+const Issue14415Command = union(enum) {
+    /// `roc <opt> main.roc`
+    run: []const u8,
+    /// `roc check --watch main.roc`
+    watch_check,
+};
+
+// Repro for https://github.com/roc-lang/roc/issues/14415
+// When `roc` is ended by SIGTERM or SIGHUP, the process it started (the app of
+// `roc main.roc`, or the check of `roc check --watch`) must end too.
+fn customIssue14415SignalEndsChild(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    command: Issue14415Command,
+) ?TestResult {
+    if (comptime builtin.os.tag == .windows) unreachable; // the cases are skipped on Windows
+
+    const work_dir = env.dirs.work_dir;
+    var case_env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err});
+    defer case_env_map.deinit();
+
+    const app_path = std.fs.path.join(allocator, &.{ work_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    defer allocator.free(app_path);
+    const wrapper_path = std.fs.path.join(allocator, &.{ work_dir, "roc-watch-wrapper.sh" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate wrapper path: {}", .{err});
+    defer allocator.free(wrapper_path);
+
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = switch (command) {
+        .run => issue_14415_app_source,
+        .watch_check => issue_14415_endless_check_source,
+    } }) catch |err| return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    if (command == .watch_check) {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrapper_path, .data = issue_14415_watch_wrapper_source }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write wrapper: {}", .{err});
+        if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{ "chmod", "755", wrapper_path }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+        case_env_map.put("ROC_WATCH_REAL_COMPILER", roc_binary_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set compiler path: {}", .{err});
+    }
+
+    const run_argv = [_][]const u8{ roc_binary_path, if (command == .run) command.run else "", "--no-cache", app_path };
+    const watch_argv = [_][]const u8{ wrapper_path, "check", "--watch", "--no-cache", app_path };
+    const argv: []const []const u8 = if (command == .run) &run_argv else &watch_argv;
+
+    var survived_term = false;
+    var survived_hup = false;
+    for ([_]posix.SIG{ .TERM, .HUP }, [_]*bool{ &survived_term, &survived_hup }) |signal, survived| {
+        const started_path = std.fmt.allocPrint(allocator, "{s}/started-{t}", .{ work_dir, signal }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate started path: {}", .{err});
+        defer allocator.free(started_path);
+        const stderr_path = std.fmt.allocPrint(allocator, "{s}/stderr-{t}", .{ work_dir, signal }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err});
+        defer allocator.free(stderr_path);
+        case_env_map.put("ROC_WATCH_CHILD_STARTED", started_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set started path: {}", .{err});
+
+        const started_file = std.Io.Dir.cwd().createFile(io, started_path, .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create started file: {}", .{err});
+        defer started_file.close(io);
+        const stderr_file = std.Io.Dir.cwd().createFile(io, stderr_path, .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create stderr file: {}", .{err});
+        defer stderr_file.close(io);
+
+        // An ignored signal stays ignored across exec, so `roc` must start
+        // with the default action even when this runner ignores the signal.
+        var inherited_action: posix.Sigaction = undefined;
+        posix.sigaction(signal, &.{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        }, &inherited_action);
+        const spawned = std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = .{ .path = work_dir },
+            .environ_map = &case_env_map,
+            .stdin = .pipe,
+            .stdout = if (command == .run) .{ .file = started_file } else .ignore,
+            .stderr = .{ .file = stderr_file },
+            .pgid = 0,
+        });
+        posix.sigaction(signal, &inherited_action, null);
+        const child = spawned catch |err|
+            return customInfraFailure(allocator, timer, "roc spawn error: {}", .{err});
+
+        // `roc` and the process it starts share the read end of this pipe, so
+        // it has no reader left exactly when both have ended.
+        const stdin_pipe = child.stdin.?;
+        defer stdin_pipe.close(io);
+        const roc_pid = child.id.?;
+        var roc_reaped = false;
+        defer {
+            posix.kill(-roc_pid, .KILL) catch {};
+            if (!roc_reaped) _ = harness.waitpid(roc_pid, 0);
+        }
+
+        while (true) {
+            const started = std.Io.Dir.cwd().readFileAlloc(io, started_path, allocator, .limited(1024 * 1024)) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read started file: {}", .{err});
+            defer allocator.free(started);
+            if (std.mem.find(u8, started, "started") != null) break;
+
+            roc_reaped = harness.waitpid(roc_pid, std.c.W.NOHANG).pid == roc_pid;
+            if (roc_reaped or childCommandTimeoutMs(timer, timeout_ms) == null) {
+                const stderr = std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(1024 * 1024)) catch "";
+                return customFailure(allocator, timer, "roc {s} before the process it runs started; stderr:\n{s}", .{ if (roc_reaped) "ended" else "timed out", stderr });
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
+
+        posix.kill(roc_pid, signal) catch |err|
+            return customInfraFailure(allocator, timer, "failed to signal roc: {}", .{err});
+
+        const grace_ms = 10_000;
+        var waited_ms: u64 = 0;
+        while (!roc_reaped) : (waited_ms += 20) {
+            roc_reaped = harness.waitpid(roc_pid, std.c.W.NOHANG).pid == roc_pid;
+            if (roc_reaped) break;
+            if (waited_ms >= grace_ms)
+                return customFailure(allocator, timer, "roc was still running {d}ms after SIG{t}", .{ grace_ms, signal });
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
+
+        // With no requested events, poll reports only that the readers are gone.
+        var poll_fds = [_]posix.pollfd{.{ .fd = stdin_pipe.handle, .events = 0, .revents = 0 }};
+        const ready = posix.poll(&poll_fds, grace_ms) catch |err|
+            return customInfraFailure(allocator, timer, "failed to poll stdin pipe: {}", .{err});
+        survived.* = ready == 0;
+    }
+
+    if (survived_term or survived_hup) {
+        return customFailure(allocator, timer, "the process started by roc kept running after roc was ended (by SIGTERM: {}, by SIGHUP: {})", .{ survived_term, survived_hup });
+    }
     return null;
 }
 
