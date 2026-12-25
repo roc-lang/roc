@@ -1521,7 +1521,8 @@ const Unifier = struct {
             // A row is rewritten when its extension reaches the merged class.
             .record => !self.rowExtReachesDesc(.record, self.types_store.recordAt(other.desc_idx).ext, targets),
             .tag_union => !self.rowExtReachesDesc(.tag_union, self.types_store.tagUnionAt(other.desc_idx).ext, targets),
-            // A default is stripped from a committed value as it merges.
+            // A committed value meeting a default takes `required` and leaves
+            // the default unmerged.
             .field_presence => self.types_store.fieldPresenceAt(other.desc_idx) != .defaulted,
             // An erroneous type merges only with a flex that states no
             // requirement, and a flex that is not plain has constraints or a
@@ -1823,14 +1824,24 @@ const Unifier = struct {
         }
     }
 
-    /// Strip a construction-only default from an already supplied value; see
-    /// design.md "Defaulted Fields".
-    fn flexibleFieldPresenceMerge(self: *const Self, presence: types_mod.FieldPresence) types_mod.FieldPresence {
-        if (self.field_presence_relation != .committed_value) return presence;
-        return switch (presence) {
-            .defaulted => .required,
-            .required, .optional => presence,
-        };
+    /// Relate a field kind that is still a variable, `flex_var`, to the decided
+    /// kind `presence` held by `vars`' other side. A committed value supplies
+    /// every field it has, so it takes no construction-only default: its kind
+    /// becomes `required` and the defaulted kind keeps its class, which a
+    /// nominal declaration's backing shares with every opening of it (design.md
+    /// "Defaulted Fields").
+    fn unifyFlexWithFieldPresence(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        flex_var: Var,
+        presence: types_mod.FieldPresence,
+    ) Error!void {
+        if (self.field_presence_relation == .committed_value and presence == .defaulted) {
+            const required = try self.fresh(vars, .{ .field_presence = .required });
+            try self.scheduleGuardedPair(flex_var, required, .propagate);
+            return;
+        }
+        try self.merge(vars, .{ .field_presence = presence });
     }
 
     fn unifyFieldPresence(
@@ -1842,7 +1853,7 @@ const Unifier = struct {
         switch (b_content) {
             .flex => |b_flex| {
                 if (vars.b.desc.flags.uncommitted_record_tail) return error.TypeMismatch;
-                try self.merge(vars, .{ .field_presence = self.flexibleFieldPresenceMerge(a_field_presence) });
+                try self.unifyFlexWithFieldPresence(vars, vars.b.var_, a_field_presence);
                 // b should never have any static dispatch constraints, but if
                 // it somehow does, ensure we record them (preserve soundness)
                 std.debug.assert(b_flex.constraints.len() == 0);
@@ -1852,7 +1863,9 @@ const Unifier = struct {
                 const merged: types_mod.FieldPresence = switch (a_field_presence) {
                     .required => switch (b_field_presence) {
                         .required => .required,
-                        .defaulted => .required,
+                        // A supplied field is required; the default stays
+                        // with the kind that declared it, unmerged.
+                        .defaulted => return,
                         .optional => return error.TypeMismatch,
                     },
                     .optional => switch (b_field_presence) {
@@ -1860,7 +1873,7 @@ const Unifier = struct {
                         .required, .defaulted => return error.TypeMismatch,
                     },
                     .defaulted => |a_id| switch (b_field_presence) {
-                        .required => .required,
+                        .required => return,
                         .defaulted => |b_id| if (a_id.eql(b_id))
                             types_mod.FieldPresence{ .defaulted = a_id }
                         else
@@ -1939,7 +1952,7 @@ const Unifier = struct {
                 try self.merge(vars, b_content);
             },
             .field_presence => |b_field_presence| {
-                try self.merge(vars, .{ .field_presence = self.flexibleFieldPresenceMerge(b_field_presence) });
+                try self.unifyFlexWithFieldPresence(vars, vars.a.var_, b_field_presence);
                 // a should never have any static dispatch constraints, but if
                 // it somehow does, ensure we record them (preserve soundness)
                 std.debug.assert(a_flex.constraints.len() == 0);
@@ -5877,9 +5890,7 @@ pub const DeferredConstraintCheck = struct {
         none,
         unchanged_target,
         flex,
-        /// The watch generation (`types.Store.watchedClassGeneration`) of the
-        /// types `waiting_on_plain_decision` was read from.
-        plain_decision: u64,
+        plain_decision: PlainWait,
     } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
@@ -5894,6 +5905,19 @@ pub const DeferredConstraintCheck = struct {
     region: base.Region = base.Region.zero(),
 
     pub const SafeList = MkSafeList(@This());
+
+    /// What a wait for a plain decision was read under.
+    pub const PlainWait = struct {
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types it was read from.
+        generation: u64,
+        /// How many watched tails had been quantified
+        /// (`types.Store.watchedTailsQuantified`).
+        tails_quantified: u64,
+        /// The checker's bound on the ranks of undecided tails
+        /// (`Check.plainDecisionBound`). The wait holds under any higher one.
+        bound: u32,
+    };
 };
 
 const MismatchHandling = union(enum) {
