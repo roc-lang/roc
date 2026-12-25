@@ -104,6 +104,13 @@ pub const EvidenceParam = struct {
     path_node: collections.OptionalU32 = .none,
     path_len: u32 = 0,
 
+    /// The value the requirement's method is called on: for a requirement a
+    /// row variable holds about the record or tag union that row ends, that
+    /// value; otherwise the dispatcher (design.md "Methods On Open Rows").
+    pub fn receiver(self: EvidenceParam) Var {
+        return self.constraint.openRowValue() orelse self.dispatcher_var;
+    }
+
     pub const Source = union(enum) {
         scheme_callable,
         /// Exact checked expression whose dispatch constraint introduced the
