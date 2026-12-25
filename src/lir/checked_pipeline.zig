@@ -240,8 +240,9 @@ pub const TargetConfig = struct {
     /// With `boxy_compile_time`, the roots hold function values
     /// (`postcheck.Boxy.Lower.Input.stored_functions`).
     boxy_stored_functions: bool = false,
-    /// Content identity of a compiler-only module unit's function/type metadata.
-    boxy_function_unit: ?[32]u8 = null,
+    /// With `boxy_unit`, the unit's function metadata is recorded
+    /// (`postcheck.Boxy.Lower.Input.function_metadata`).
+    boxy_function_metadata: bool = false,
     /// The compilation session evaluates the program's literal roots.
     literal_roots: bool = false,
     inline_mode: InlineMode = .none,
@@ -1753,7 +1754,8 @@ pub const LoweredProgram = struct {
     target_usize: base.target.TargetUsize,
     runtime_value_schemas: RuntimeValueSchemaStore,
     frozen_static_data: ?LirProgram.FrozenStaticData = null,
-    /// See `TargetConfig.boxy_stored_functions`.
+    /// See `TargetConfig.boxy_stored_functions` and
+    /// `TargetConfig.boxy_function_metadata`.
     boxy_functions: ?*postcheck.Boxy.StoredFn.Retained = null,
 
     pub fn deinit(self: *LoweredProgram) void {
@@ -2650,7 +2652,7 @@ pub const PreparedBoxy = struct {
             .host_boundary_digests = target.host_boundary_digests,
             .compile_time = target.boxy_compile_time,
             .stored_functions = target.boxy_stored_functions,
-            .function_unit = target.boxy_function_unit,
+            .function_metadata = target.boxy_function_metadata,
             .unit = if (target.boxy_unit) |unit| .{ .module = unit } else .program,
             .timing = if (boxy_detail) |*detail| detail else null,
         });

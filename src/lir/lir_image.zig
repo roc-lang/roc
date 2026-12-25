@@ -127,10 +127,15 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      time (`heap_if_refcounted`).
 /// v96: a procedure records the owned parameters whose unit may reach a
 ///      runtime uniqueness check (`rc_checked_params`).
-/// v97: the frame-stack low-level and dynamic operations, whose immediates a
+/// v97: a `set_local` states where its join parameter's unit comes from
+///      (`JoinParamUnit`).
+/// v98: a field read can be a supply read (`TakeKind.supply`), and whole-move
+///      sites retain kept fields (`moved_aggregate_kept_fields`) rather than
+///      release dead ones.
+/// v99: the frame-stack low-level and dynamic operations, whose immediates a
 ///      low-level statement carries, and each procedure's origin, by which the
 ///      Heap Frames pass picks the recursion it converts.
-pub const FORMAT_VERSION: u32 = 97;
+pub const FORMAT_VERSION: u32 = 99;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
