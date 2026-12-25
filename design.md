@@ -17694,18 +17694,32 @@ state one obligation, and the other edge's requirements are already on the
 worklist or settled. So the edges a derivation selects grow with its distinct
 states and the requirements of each, never with the number of paths that reach
 a state. Seven unannotated methods that each call the other six on one value
-have seven states and 42 requirements, and 1,956 paths through them.
-When the target can require itself again, the closed edge states its evidence
-as the same callable recipe an ancestor repeat uses, and it closes only when
-the target's evidence parameters are determined by its callable. When it
-cannot, no evidence can lead back to the edge, so the edge records the other
-edge's own substitution and shares its evidence. An edge equal to another only
-up to renaming selects its own target, because each may still resolve
-differently, and so does an edge whose counterpart was rejected. Every edge is
-judged by the repeated-state and growth rules on its own lineage before it
-closes. The states beneath a shared edge are judged on the lineage that
-selected it. Those rules exist to stop derivations that never end, and a
-derivation that would never end still has a lineage along which they stop it.
+have seven states and 42 requirements, and 1,956 paths through them. An edge
+whose counterpart was rejected, or whose types are only equal to another's up
+to renaming, selects its own target. When the two differ only where a variable
+is still unsolved, a relation still on the queue may solve it and make them the
+same, so the edge goes to the end of the queue and selects its target once a
+whole round of the queue has selected nothing. That changes only the order in
+which targets are selected.
+
+An edge that closes this way has the other edge's own evidence, under the same
+substitution, unless that evidence leads back to it. Only the finished
+derivation tells: an edge and the one it closed on in one strongly connected
+component of the derivation's requirements form a cycle, and the edge then
+states the callable recipe an ancestor repeat uses (`decideSharedEvidence`).
+The decision is made when a use is frozen for replay or when inference
+finishes, whichever comes first.
+
+Which lineage reaches a shared state first must not decide whether the program
+is accepted, and neither must an unrelated call that reaches it too. Each edge
+is judged by the repeated-state and growth rules on the lineage that selected
+it, and once inference finishes `settleSharedDispatches` judges the remaining
+lineages, the ones that pass through a shared edge, by the same two rules
+without selecting anything again. A lineage is a path of distinct edges from
+the root. Only two things can fail there: a state that repeats although its
+callable does not determine its evidence, and a target with three states that
+grow twice along one lineage. Lineages are searched only for those, so a
+derivation with neither pays for nothing but collecting them.
 
 Rejection reports the cycle and poisons only the failing use: it never writes
 the receiver's solved class, which a concrete receiver shares with every
@@ -19853,11 +19867,11 @@ Other solved-graph mutations:
   Type Schemes (above). An edge whose receiver and callable are, over the very
   same variables, those of an edge its derivation already selected for the
   same exact binding reuses that edge's method instance through ordinary
-  unification, whether or not it is an ancestor. Its evidence is the finite
-  recursive recipe when the target can require itself again and the shared
-  edge's own substitution otherwise. States equal only up to renaming,
-  rejected edges, and a self-requiring target whose evidence its callable does
-  not determine do not qualify, and select their own target.
+  unification, whether or not it is an ancestor. States equal only up to
+  renaming and rejected edges do not qualify and select their own target, and
+  a lineage through a shared edge that repeats a state whose evidence its
+  callable does not determine, or that grows a state twice, is rejected when
+  inference finishes, exactly as if the state had been selected again for it.
 - structural-origin retirement (`retiredRequirementCallableUnified`,
   `unifyEquivalentGeneralizedCallables` committed probe)—policy: Pending
   Dispatch Requirements In Type Schemes (above). A copied requirement whose

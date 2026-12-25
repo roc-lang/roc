@@ -1401,6 +1401,16 @@ dispatch_target_instantiation_by_fn_var: std.AutoHashMapUnmanaged(Var, u32) = .e
 /// `derivation_target_heads`.
 derivation_target_edges: std.ArrayListUnmanaged(DerivationTargetEdge) = .empty,
 derivation_target_heads: std.AutoHashMapUnmanaged(DerivationTarget, u32) = .empty,
+/// The edges that closed on an edge of their derivation that is not their
+/// ancestor. The entries of one derivation form a chain through `previous`,
+/// headed by the last one in `shared_dispatch_heads` under its root edge.
+shared_dispatch_edges: std.ArrayListUnmanaged(SharedDispatchEdge) = .empty,
+shared_dispatch_heads: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+/// The edges that closed on an ancestor.
+repeated_dispatch_edges: std.ArrayListUnmanaged(RepeatedDispatchEdge) = .empty,
+/// The edges that selected a binding their derivation had already selected
+/// for another state, where the binding can require itself.
+restated_target_edges: std.ArrayListUnmanaged(u32) = .empty,
 /// Concrete dispatch replay (design.md): per replay shape hash, the edges
 /// whose target instance was ground right after their relation settled,
 /// with their exact shapes in `dispatch_replay_shapes`. Sources of one hash
@@ -2314,6 +2324,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .dispatch_target_instantiation_by_fn_var = .keyed,
     .derivation_target_edges = .keyed,
     .derivation_target_heads = .keyed,
+    .shared_dispatch_edges = .keyed,
+    .shared_dispatch_heads = .keyed,
+    .repeated_dispatch_edges = .keyed,
+    .restated_target_edges = .keyed,
     .dispatch_replay_sources = .keyed,
     .dispatch_replay_source_heads = .keyed,
     .dispatch_replay_shapes = .keyed,
@@ -3061,10 +3075,48 @@ const DispatchTargetInstantiation = struct {
 /// An edge later edges of its derivation can close on.
 const DerivationTargetEdge = struct {
     edge: u32,
-    /// The edge's own dispatch-target scheme-use record, if it wrote one.
-    scheme_use: collections.OptionalU32,
+    /// The edge's own dispatch-target scheme-use record.
+    scheme_use: u32,
     /// The entry listed before this one under the same `DerivationTarget`.
     previous: collections.OptionalU32,
+};
+
+/// An edge that closed on another edge of its derivation, one that is not its
+/// ancestor.
+const SharedDispatchEdge = struct {
+    edge: u32,
+    closed_on: u32,
+    /// The edge's own scheme-use record, and the one it shares.
+    record: u32,
+    shared_record: u32,
+    /// The entry before this one in the same derivation.
+    previous: collections.OptionalU32,
+    evidence: Evidence,
+
+    const Evidence = enum(u8) {
+        /// The shared evidence may lead back to this edge, which only the
+        /// finished derivation can tell (`decideSharedEvidence`). Until then
+        /// the record is a recursive one.
+        undecided,
+        /// This edge's evidence is the other edge's own.
+        shared,
+        /// The shared evidence leads back to this edge, whose evidence is the
+        /// finite recipe over its callable.
+        recipe,
+    };
+};
+
+/// An edge that closed on its ancestor.
+const RepeatedDispatchEdge = struct { edge: u32, closed_on: u32 };
+
+/// How an obligation relates to the one a selected edge discharges.
+const DispatchStateMatch = enum {
+    /// They differ in type structure.
+    different,
+    /// They differ only where a variable is still unsolved, so inference may
+    /// yet make them the same.
+    unsolved,
+    same,
 };
 
 /// One derivation, named by its root edge, and a method binding selected
@@ -48138,8 +48190,17 @@ const InstantiationMark = struct {
             if (open.instantiation < self.dispatch_target_instantiations_len) break;
             _ = self.check.open_recursive_dispatches.pop();
         }
+        while (self.check.repeated_dispatch_edges.getLastOrNull()) |repeated| {
+            if (repeated.edge < self.dispatch_target_instantiations_len) break;
+            _ = self.check.repeated_dispatch_edges.pop();
+        }
+        while (self.check.restated_target_edges.getLastOrNull()) |restated| {
+            if (restated < self.dispatch_target_instantiations_len) break;
+            _ = self.check.restated_target_edges.pop();
+        }
         while (self.check.dispatch_target_instantiations.items.len > self.dispatch_target_instantiations_len) {
             self.check.unlistLastDerivationTargetEdge();
+            self.check.unlistLastSharedDispatchEdge();
             const removed = self.check.dispatch_target_instantiations.pop().?;
             const did_remove = self.check.dispatch_target_instantiation_by_fn_var.remove(removed.constraint_fn_var);
             std.debug.assert(did_remove);
@@ -59857,6 +59918,14 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
     // processed again, so a function whose effect is open stays as it is.
     if (!try self.freezeTypeGraphRoots(roots.items, .unbound_effects)) return;
 
+    // The use's relations have settled, so its derivations are finished.
+    if (self.shared_dispatch_edges.items.len != 0) {
+        for (self.use_owned_fns.items[use.owned_start..][0..use.owned_len]) |fn_var| {
+            const edge = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse continue;
+            if (!try self.decideSharedEvidence(self.derivationRootAbove(fn_var) orelse edge)) return;
+        }
+    }
+
     // Every record the use's relations wrote is checked before any is
     // restated, so a record that cannot be restated leaves nothing behind.
     var record_idx = use.record + 1;
@@ -60632,14 +60701,19 @@ fn resolveDispatchTargetMethodVar(
     // directly. The edge keeps its state key only if a later same-target
     // descendant could compare against it.
     if (!self.hasSameTargetDispatchAncestor(constraint, parent_constraint_fn_var, method_lookup)) {
-        if (try self.closeOnDischargedObligation(
+        const restates_target = switch (try self.closeOnDischargedObligation(
             dispatcher_var,
             parent_constraint_fn_var,
             constraint,
             method_lookup,
             cycle_method_expr_var,
             predeclared_scheme_for_method,
-        )) |method_var| return method_var;
+        )) {
+            .closed => |method_var| return method_var,
+            .unsolved => if (try self.postponeDispatchSelection(env, repeat_entry.deferred)) return null else true,
+            .different => true,
+            .unlisted => false,
+        };
         // Only a replayable binding's edges can replay or become sources.
         const replay_eligible = self.dispatch_replay_bindings.count() != 0 and
             self.dispatch_replay_bindings.contains(dispatchReplayBinding(method_lookup)) and try self.dispatchReplayEligible(
@@ -60675,6 +60749,9 @@ fn resolveDispatchTargetMethodVar(
             try self.dispatchStateTypeKey(dispatcher_var, constraint.fn_var, dispatch_value, env)
         else
             null;
+        if (restates_target and state_type_key != null) {
+            try self.restated_target_edges.append(self.gpa, @intCast(self.dispatch_target_instantiations.items.len));
+        }
         return try self.instantiateDispatchTargetMethodVar(
             dispatcher_var,
             parent_constraint_fn_var,
@@ -60745,14 +60822,19 @@ fn resolveDispatchTargetMethodVar(
         try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, ancestor_receiver);
         return null;
     }
-    if (try self.closeOnDischargedObligation(
+    switch (try self.closeOnDischargedObligation(
         dispatcher_var,
         parent_constraint_fn_var,
         constraint,
         method_lookup,
         cycle_method_expr_var,
         predeclared_scheme_for_method,
-    )) |method_var| return method_var;
+    )) {
+        .closed => |method_var| return method_var,
+        .unsolved => if (try self.postponeDispatchSelection(env, repeat_entry.deferred)) return null,
+        .different, .unlisted => {},
+    }
+    try self.restated_target_edges.append(self.gpa, @intCast(self.dispatch_target_instantiations.items.len));
 
     return try self.instantiateDispatchTargetMethodVar(
         dispatcher_var,
@@ -60817,6 +60899,7 @@ fn closeRecursiveDispatch(
         ancestor_idx,
         state_type_key,
     );
+    try self.repeated_dispatch_edges.append(self.gpa, .{ .edge = raw_index, .closed_on = ancestor_idx });
     if (!try self.varHasConcreteType(dispatcher_var) or !try self.varHasConcreteType(constraint.fn_var)) {
         try self.open_recursive_dispatches.append(self.gpa, .{
             .instantiation = raw_index,
@@ -60913,11 +60996,22 @@ fn recordClosedDispatch(
     return raw_index;
 }
 
+/// What `closeOnDischargedObligation` found among the edges its derivation
+/// already selected.
+const DischargedObligation = union(enum) {
+    /// The edge closed, and this is the method instance it shares.
+    closed: Var,
+    /// A selected state may yet turn out to be this one.
+    unsolved,
+    /// The binding was selected, only for other states.
+    different,
+    /// No selected edge of the derivation can be closed on.
+    unlisted,
+};
+
 /// POLICY: recursive dispatch (design.md). Close an edge on another edge of
 /// its derivation that already discharges the same obligation, so a
-/// derivation selects each state once however many paths reach it. Null when
-/// no edge does, or when the target's evidence does not follow from its
-/// callable; the edge then selects its target itself.
+/// derivation selects each state once however many paths reach it.
 fn closeOnDischargedObligation(
     self: *Self,
     dispatcher_var: Var,
@@ -60926,61 +61020,100 @@ fn closeOnDischargedObligation(
     method_lookup: StaticDispatchMethodBinding,
     cycle_method_expr_var: ?Var,
     predeclared_scheme_for_method: ?Var,
-) Allocator.Error!?Var {
-    if (cycle_method_expr_var != null) return null;
-    if (self.derivation_target_edges.items.len == 0) return null;
-    const root = self.derivationRootAbove(parent_constraint_fn_var) orelse return null;
-    var entry_idx = self.derivation_target_heads.get(.{
+) Allocator.Error!DischargedObligation {
+    if (cycle_method_expr_var != null) return .unlisted;
+    if (self.derivation_target_edges.items.len == 0) return .unlisted;
+    const root = self.derivationRootAbove(parent_constraint_fn_var) orelse return .unlisted;
+    var next_entry: collections.OptionalU32 = .of(self.derivation_target_heads.get(.{
         .root = root,
         .binding = dispatchReplayBinding(method_lookup),
         .method_name = constraint.fn_name,
-    }) orelse return null;
+    }));
+    if (next_entry == .none) return .unlisted;
     const scheme_root = try self.selectedMethodScheme(method_lookup, predeclared_scheme_for_method);
-    const entry = while (true) {
+    var found: DischargedObligation = .different;
+    const entry = while (next_entry.get()) |entry_idx| {
         const entry = self.derivation_target_edges.items[entry_idx];
+        next_entry = entry.previous;
         const edge = self.dispatch_target_instantiations.items[entry.edge];
         // An edge selected while the binding was still being checked can hold
         // an instance of its predeclared scheme.
-        if (edge.scheme_var.get() == scheme_root and
-            !self.types.varStaticDispatchRejected(edge.constraint_fn_var) and
-            try self.dispatchStatesCoincide(edge, dispatcher_var, constraint.fn_var)) break entry;
-        entry_idx = entry.previous.get() orelse return null;
-    };
-    const edge = self.dispatch_target_instantiations.items[entry.edge];
-    if (try self.dispatchEdgeCanBeSameTargetAncestor(constraint, method_lookup, null, predeclared_scheme_for_method)) {
-        // The target can reach itself, so `edge`'s evidence can lead back to
-        // this edge. Only a recipe over the callable is finite then.
-        if (!try self.schemeEvidenceFollowsFromCallable(scheme_root)) return null;
-        _ = try self.recordClosedDispatch(dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, entry.edge, null);
-        return edge.method_var;
-    }
-    // Nothing the target requires leads back to it, so this edge's evidence
-    // is `edge`'s own, under the same substitution.
-    try self.dispatch_target_instantiations.ensureUnusedCapacity(self.gpa, 1);
-    try self.dispatch_target_instantiation_by_fn_var.ensureUnusedCapacity(self.gpa, 1);
-    if (entry.scheme_use.get()) |record_idx| {
-        var record = self.cir.scheme_uses.items()[record_idx];
-        record.node_idx = if (constraintIntroExpr(constraint)) |expr| @backingInt(expr) else 0;
-        record.slot_data = @backingInt(constraint.fn_var);
-        _ = try self.cir.scheme_uses.append(self.gpa, record);
-    }
-    const raw_index: u32 = @intCast(self.dispatch_target_instantiations.items.len);
-    self.dispatch_target_instantiations.appendAssumeCapacity(.{
-        .constraint_fn_var = constraint.fn_var,
-        .is_literal_conversion = constraint.origin.literalKind() != null,
-        .receiver_var = dispatcher_var,
-        .parent_constraint_fn_var = .of(parent_constraint_fn_var),
-        .state_type_key = null,
-        .grew_from_ancestor = false,
-        .target_env = method_lookup.env,
-        .target_binding = method_lookup.binding,
-        .method_name = constraint.fn_name,
-        .method_var = edge.method_var,
-        .scheme_var = edge.scheme_var,
-        .intro_expr = .of(constraintIntroExpr(constraint)),
+        if (edge.scheme_var.get() != scheme_root or
+            self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
+        switch (try self.matchDispatchStates(edge, dispatcher_var, constraint.fn_var)) {
+            .same => break entry,
+            .unsolved => found = .unsolved,
+            .different => {},
+        }
+    } else return found;
+
+    // Unless the target can require itself, nothing it requires leads back to
+    // this edge.
+    const evidence: SharedDispatchEdge.Evidence = if (try self.dispatchEdgeCanBeSameTargetAncestor(constraint, method_lookup, null, predeclared_scheme_for_method))
+        .undecided
+    else
+        .shared;
+    try self.shared_dispatch_edges.ensureUnusedCapacity(self.gpa, 1);
+    try self.shared_dispatch_heads.ensureUnusedCapacity(self.gpa, 1);
+    const record: u32 = @intCast(self.cir.scheme_uses.items().len);
+    const raw_index = try self.recordClosedDispatch(dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, entry.edge, null);
+    const head = self.shared_dispatch_heads.getOrPutAssumeCapacity(root);
+    self.shared_dispatch_edges.appendAssumeCapacity(.{
+        .edge = raw_index,
+        .closed_on = entry.edge,
+        .record = record,
+        .shared_record = entry.scheme_use,
+        .previous = if (head.found_existing) .some(head.value_ptr.*) else .none,
+        .evidence = evidence,
     });
-    self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
-    return edge.method_var;
+    head.value_ptr.* = @intCast(self.shared_dispatch_edges.items.len - 1);
+    if (evidence == .shared) self.shareDispatchRecord(record, entry.scheme_use);
+    return .{ .closed = self.dispatch_target_instantiations.items[entry.edge].method_var };
+}
+
+/// Make a closed edge's record state the substitution of the edge it shares.
+fn shareDispatchRecord(self: *Self, record_idx: u32, shared_idx: u32) void {
+    const records = self.cir.scheme_uses.items();
+    const own = records[record_idx];
+    records[record_idx] = records[shared_idx];
+    records[record_idx].node_idx = own.node_idx;
+    records[record_idx].slot_data = own.slot_data;
+}
+
+/// Undo a closing for the last selected edge, which a discarded probe is
+/// about to remove.
+fn unlistLastSharedDispatchEdge(self: *Self) void {
+    const last_edge = self.dispatch_target_instantiations.items.len - 1;
+    const entry = self.shared_dispatch_edges.getLastOrNull() orelse return;
+    if (entry.edge != last_edge) return;
+    _ = self.shared_dispatch_edges.pop();
+    const root = self.derivationRootAbove(self.dispatch_target_instantiations.items[last_edge].parent_constraint_fn_var.get()).?;
+    if (entry.previous.get()) |previous| {
+        self.shared_dispatch_heads.getPtr(root).?.* = previous;
+    } else {
+        const did_remove = self.shared_dispatch_heads.remove(root);
+        std.debug.assert(did_remove);
+    }
+}
+
+/// Put an obligation whose state may yet match a selected one at the end of
+/// the queue, behind the relations that can solve its variables. It is
+/// selected once a whole round of the queue has selected nothing. False when
+/// that round is over. Only the order of selection changes, which decides no
+/// type (design.md "A use's relations settle as one unit").
+fn postponeDispatchSelection(self: *Self, env: *Env, deferred: DeferredConstraintCheck) Allocator.Error!bool {
+    if (self.probe_depth != 0 or self.commit_probe_active) return false;
+    // Zero marks an obligation that was never postponed.
+    const round: u32 = @intCast(self.dispatch_target_instantiations.items.len + 1);
+    if (deferred.postponed_in_round == round) return false;
+    if (env.deferred_static_dispatch_constraints.items().len != 0) {
+        const last = env.deferred_static_dispatch_constraints.items()[env.deferred_static_dispatch_constraints.items().len - 1];
+        if (last.postponed_in_round == round and sameDeferredDispatchRelation(last, deferred)) return true;
+    }
+    var postponed = deferred;
+    postponed.postponed_in_round = round;
+    _ = try env.deferred_static_dispatch_constraints.append(self.gpa, postponed);
+    return true;
 }
 
 /// The root of the derivation that an edge whose parent is
@@ -61005,13 +61138,14 @@ fn derivationRootAbove(self: *const Self, parent_constraint_fn_var: ?Var) ?u32 {
 fn listDerivationTargetEdge(self: *Self, raw_index: u32, records_before: usize) Allocator.Error!void {
     const edge = self.dispatch_target_instantiations.items[raw_index];
     if (edge.derivations_start == edge.derivations_end or edge.scheme_var == .none) return;
+    const scheme_use = self.dispatchTargetSchemeUse(records_before, edge.constraint_fn_var) orelse return;
     const target = self.edgeDerivationTarget(edge) orelse return;
     try self.derivation_target_edges.ensureUnusedCapacity(self.gpa, 1);
     const entry_idx: u32 = @intCast(self.derivation_target_edges.items.len);
     const head = try self.derivation_target_heads.getOrPut(self.gpa, target);
     self.derivation_target_edges.appendAssumeCapacity(.{
         .edge = raw_index,
-        .scheme_use = .of(self.dispatchTargetSchemeUse(records_before, edge.constraint_fn_var)),
+        .scheme_use = scheme_use,
         .previous = if (head.found_existing) .some(head.value_ptr.*) else .none,
     });
     head.value_ptr.* = entry_idx;
@@ -61046,50 +61180,431 @@ fn edgeDerivationTarget(self: *const Self, edge: DispatchTargetInstantiation) ?D
     };
 }
 
-/// Whether an obligation is the one `edge` discharges: the same receiver and
-/// callable over the very same variables, as both stand now, so whatever
-/// inference later learns about one applies to the other. Two equal rows
-/// stored in different orders are not recognized, which only leaves the
-/// obligation to be discharged on its own.
-fn dispatchStatesCoincide(
+/// How an obligation relates to the one `edge` discharges. They are the same
+/// when they have the same receiver and callable over the very same
+/// variables, as both stand now, so whatever inference later learns about one
+/// applies to the other. Two equal rows stored in different orders are not
+/// recognized, which only leaves the obligation to be discharged on its own.
+fn matchDispatchStates(
     self: *Self,
     edge: DispatchTargetInstantiation,
     dispatcher_var: Var,
     constraint_fn_var: Var,
-) Allocator.Error!bool {
-    const edge_callable = self.types.resolveThroughAliases(edge.constraint_fn_var).desc.content.unwrapFunc() orelse return false;
-    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse return false;
+) Allocator.Error!DispatchStateMatch {
+    const edge_callable = self.types.resolveThroughAliases(edge.constraint_fn_var).desc.content.unwrapFunc() orelse return .different;
+    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse return .different;
     self.scratch_replay_walk.clearRetainingCapacity();
     self.scratch_replay_walked.clearRetainingCapacity();
     // The two callables' own effects are not compared: the closed edge's
     // callable is related to the shared method instance, which decides both.
     try self.scratch_replay_walk.append(self.gpa, .{ .source = edge.receiver_var, .target = dispatcher_var });
-    try self.pairReplayVars(self.types.sliceVars(edge_callable.args), self.types.sliceVars(callable.args)) orelse return false;
+    try self.pairReplayVars(self.types.sliceVars(edge_callable.args), self.types.sliceVars(callable.args)) orelse return .different;
     try self.scratch_replay_walk.append(self.gpa, .{ .source = edge_callable.ret, .target = callable.ret });
+    var match: DispatchStateMatch = .same;
     while (self.scratch_replay_walk.pop()) |pair| {
         const source = self.types.resolveVar(pair.source);
         const target = self.types.resolveVar(pair.target);
         if (source.var_ == target.var_) continue;
         if ((try self.scratch_replay_walked.getOrPut(self.gpa, .{ .source = source.var_, .target = target.var_ })).found_existing) continue;
+        if (source.desc.content == .flex or target.desc.content == .flex) {
+            match = .unsolved;
+            continue;
+        }
         switch (target.desc.content) {
-            .flex, .rigid, .err => return false,
+            .flex, .rigid, .err => return .different,
             .field_presence => {},
-            .alias => |alias| if (source.desc.content != .alias or !dispatchSameAliasIdentity(source.desc.content.alias, alias)) return false,
+            .alias => |alias| if (source.desc.content != .alias or !dispatchSameAliasIdentity(source.desc.content.alias, alias)) return .different,
             .structure => |flat| {
-                if (source.desc.content != .structure) return false;
+                if (source.desc.content != .structure) return .different;
                 const source_flat = source.desc.content.structure;
-                if (std.meta.activeTag(source_flat) != std.meta.activeTag(flat)) return false;
+                if (std.meta.activeTag(source_flat) != std.meta.activeTag(flat)) return .different;
                 switch (flat) {
                     // An undecided effect is an unknown of its own class.
-                    .fn_unbound => return false,
-                    .nominal_type => |nominal| if (!dispatchSameNominalIdentity(source_flat.nominal_type, nominal)) return false,
+                    .fn_unbound => return .different,
+                    .nominal_type => |nominal| if (!dispatchSameNominalIdentity(source_flat.nominal_type, nominal)) return .different,
                     .fn_pure, .fn_effectful, .record, .tuple, .empty_record, .tag_union, .empty_tag_union => {},
                 }
             },
         }
-        if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return false;
+        if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return .different;
     }
-    return true;
+    return match;
+}
+
+/// The edges that require each selected edge: its parent, and the edges that
+/// closed on it. Reading a derivation this way, from an edge towards its
+/// root, needs only the edges that closed.
+const DispatchRequirers = struct {
+    /// Per edge closed on, the last entry of `closings` that closed on it.
+    heads: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    closings: std.ArrayListUnmanaged(Closing) = .empty,
+
+    const Closing = struct { edge: u32, next: collections.OptionalU32 };
+    const Cursor = union(enum) { parent, closing: collections.OptionalU32 };
+
+    fn deinit(self: *DispatchRequirers, gpa: Allocator) void {
+        self.heads.deinit(gpa);
+        self.closings.deinit(gpa);
+    }
+
+    fn add(self: *DispatchRequirers, gpa: Allocator, edge: u32, closed_on: u32) Allocator.Error!void {
+        try self.closings.ensureUnusedCapacity(gpa, 1);
+        const head = try self.heads.getOrPut(gpa, closed_on);
+        self.closings.appendAssumeCapacity(.{
+            .edge = edge,
+            .next = if (head.found_existing) .some(head.value_ptr.*) else .none,
+        });
+        head.value_ptr.* = @intCast(self.closings.items.len - 1);
+    }
+};
+
+fn nextDispatchRequirer(self: *const Self, requirers: *const DispatchRequirers, edge: u32, cursor: *DispatchRequirers.Cursor) ?u32 {
+    if (cursor.* == .parent) {
+        cursor.* = .{ .closing = .of(requirers.heads.get(edge)) };
+        if (self.parentDispatchEdge(edge)) |parent| return parent;
+    }
+    const closing = requirers.closings.items[cursor.closing.get() orelse return null];
+    cursor.* = .{ .closing = closing.next };
+    return closing.edge;
+}
+
+fn parentDispatchEdge(self: *const Self, edge: u32) ?u32 {
+    const parent_fn = self.dispatch_target_instantiations.items[edge].parent_constraint_fn_var.get() orelse return null;
+    return self.dispatch_target_instantiation_by_fn_var.get(parent_fn);
+}
+
+/// Number the strongly connected components of `requirers` among the edges
+/// that lead to `starts` (Tarjan).
+fn dispatchRequirerComponents(
+    self: *Self,
+    requirers: *const DispatchRequirers,
+    starts: []const u32,
+    components: *std.AutoHashMapUnmanaged(u32, u32),
+) Allocator.Error!void {
+    const Visit = struct { number: u32, low: u32 };
+    const Frame = struct { edge: u32, cursor: DispatchRequirers.Cursor };
+    var visits: std.AutoHashMapUnmanaged(u32, Visit) = .empty;
+    defer visits.deinit(self.gpa);
+    var frames: std.ArrayListUnmanaged(Frame) = .empty;
+    defer frames.deinit(self.gpa);
+    var open: std.ArrayListUnmanaged(u32) = .empty;
+    defer open.deinit(self.gpa);
+    for (starts) |start| {
+        if (visits.contains(start)) continue;
+        const first: u32 = visits.count();
+        try visits.put(self.gpa, start, .{ .number = first, .low = first });
+        try open.append(self.gpa, start);
+        try frames.append(self.gpa, .{ .edge = start, .cursor = .parent });
+        while (frames.items.len != 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (self.nextDispatchRequirer(requirers, frame.edge, &frame.cursor)) |requirer| {
+                const number: u32 = visits.count();
+                const visit = try visits.getOrPut(self.gpa, requirer);
+                if (!visit.found_existing) {
+                    visit.value_ptr.* = .{ .number = number, .low = number };
+                    try open.append(self.gpa, requirer);
+                    try frames.append(self.gpa, .{ .edge = requirer, .cursor = .parent });
+                } else if (!components.contains(requirer)) {
+                    const reached = visit.value_ptr.number;
+                    const own = visits.getPtr(frame.edge).?;
+                    own.low = @min(own.low, reached);
+                }
+                continue;
+            }
+            const done = frame.edge;
+            _ = frames.pop();
+            const visit = visits.get(done).?;
+            if (visit.low == visit.number) {
+                while (true) {
+                    const member = open.pop().?;
+                    try components.put(self.gpa, member, visit.number);
+                    if (member == done) break;
+                }
+            }
+            if (frames.items.len != 0) {
+                const above = visits.getPtr(frames.items[frames.items.len - 1].edge).?;
+                above.low = @min(above.low, visit.low);
+            }
+        }
+    }
+}
+
+/// Decide the evidence of every edge of a finished derivation that closed on
+/// an edge other than its ancestor. An edge whose shared evidence leads back
+/// to it takes the finite recipe over its callable, and any other shares the
+/// evidence itself. False when evidence would lead back to an edge whose
+/// target's evidence its callable does not determine: that edge stays
+/// undecided.
+fn decideSharedEvidence(self: *Self, root: u32) Allocator.Error!bool {
+    const head: collections.OptionalU32 = .of(self.shared_dispatch_heads.get(root));
+    var follows: std.AutoHashMapUnmanaged(Var, bool) = .empty;
+    defer follows.deinit(self.gpa);
+    var undecided: std.ArrayListUnmanaged(u32) = .empty;
+    defer undecided.deinit(self.gpa);
+    while (true) {
+        var requirers: DispatchRequirers = .{};
+        defer requirers.deinit(self.gpa);
+        undecided.clearRetainingCapacity();
+        var next = head;
+        while (next.get()) |index| {
+            const entry = self.shared_dispatch_edges.items[index];
+            next = entry.previous;
+            if (entry.evidence == .undecided) try undecided.append(self.gpa, entry.edge);
+            // A recipe leads nowhere.
+            if (entry.evidence != .recipe) try requirers.add(self.gpa, entry.edge, entry.closed_on);
+        }
+        if (undecided.items.len == 0) return true;
+        var components: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer components.deinit(self.gpa);
+        try self.dispatchRequirerComponents(&requirers, undecided.items, &components);
+
+        var wrote_recipe = false;
+        var left_undecided = false;
+        next = head;
+        while (next.get()) |index| {
+            const entry = &self.shared_dispatch_edges.items[index];
+            next = entry.previous;
+            if (entry.evidence != .undecided) continue;
+            if (components.get(entry.closed_on) != components.get(entry.edge).?) {
+                self.shareDispatchRecord(entry.record, entry.shared_record);
+                entry.evidence = .shared;
+            } else if (try self.edgeEvidenceFollowsFromCallable(entry.closed_on, &follows)) {
+                entry.evidence = .recipe;
+                wrote_recipe = true;
+            } else {
+                left_undecided = true;
+            }
+        }
+        if (!left_undecided) return true;
+        if (!wrote_recipe) return false;
+    }
+}
+
+fn edgeEvidenceFollowsFromCallable(self: *Self, edge: u32, follows: *std.AutoHashMapUnmanaged(Var, bool)) Allocator.Error!bool {
+    const scheme_root = self.dispatch_target_instantiations.items[edge].scheme_var.get().?;
+    if (follows.get(scheme_root)) |known| return known;
+    const result = try self.schemeEvidenceFollowsFromCallable(scheme_root);
+    try follows.put(self.gpa, scheme_root, result);
+    return result;
+}
+
+/// POLICY: recursive dispatch (design.md). Inference has finished, so decide
+/// the evidence of the edges that closed on an edge other than their
+/// ancestor, and judge every lineage that passes through one. Each edge was
+/// judged on the lineage that selected it alone, so without this the
+/// repeated-state and growth rules would answer differently depending on
+/// which lineage reached a shared state first.
+fn settleSharedDispatches(self: *Self, env: *Env) Allocator.Error!void {
+    if (self.shared_dispatch_edges.items.len == 0) return;
+    var requirers: DispatchRequirers = .{};
+    defer requirers.deinit(self.gpa);
+    for (self.shared_dispatch_edges.items) |entry| try requirers.add(self.gpa, entry.edge, entry.closed_on);
+    for (self.repeated_dispatch_edges.items) |entry| try requirers.add(self.gpa, entry.edge, entry.closed_on);
+
+    var rejected_roots: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer rejected_roots.deinit(self.gpa);
+    var follows: std.AutoHashMapUnmanaged(Var, bool) = .empty;
+    defer follows.deinit(self.gpa);
+    var judged: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer judged.deinit(self.gpa);
+    for (self.shared_dispatch_edges.items) |first| {
+        // Each derivation is judged once, at the first of its entries.
+        if (first.previous != .none) continue;
+        const root = self.derivationRootAbove(self.dispatch_target_instantiations.items[first.edge].constraint_fn_var).?;
+        const decided = try self.decideSharedEvidence(root);
+        var next: collections.OptionalU32 = .of(self.shared_dispatch_heads.get(root));
+        while (next.get()) |index| {
+            const entry = self.shared_dispatch_edges.items[index];
+            next = entry.previous;
+            if (decided) {
+                // A state that repeats needs evidence its callable determines.
+                if ((try judged.getOrPut(self.gpa, entry.closed_on)).found_existing) continue;
+                if (try self.edgeEvidenceFollowsFromCallable(entry.closed_on, &follows)) continue;
+                if (!try self.dispatchLineageThrough(&requirers, entry.closed_on, &.{entry.closed_on})) continue;
+            } else if (entry.evidence != .undecided) continue;
+            try self.rejectSettledDispatch(entry.edge, env, null);
+            try rejected_roots.put(self.gpa, root, {});
+        }
+    }
+
+    // The growth rule compares three states of one target.
+    var targets: std.AutoArrayHashMapUnmanaged(DerivationTarget, void) = .empty;
+    defer targets.deinit(self.gpa);
+    for (self.restated_target_edges.items) |edge| {
+        const target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
+        if (!self.shared_dispatch_heads.contains(target.root)) continue;
+        if (rejected_roots.contains(target.root)) continue;
+        try targets.put(self.gpa, target, {});
+    }
+    for (targets.keys()) |target| {
+        if (rejected_roots.contains(target.root)) continue;
+        if (try self.rejectGrownSharedState(&requirers, target, env)) try rejected_roots.put(self.gpa, target.root, {});
+    }
+}
+
+/// Reject a state of `target` that some lineage through a shared edge grows
+/// into twice (`dispatchStateGrowsAlongLineage`). Returns whether one was.
+fn rejectGrownSharedState(self: *Self, requirers: *const DispatchRequirers, target: DerivationTarget, env: *Env) Allocator.Error!bool {
+    var states: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    defer states.deinit(self.gpa);
+    const root_edge = self.dispatch_target_instantiations.items[target.root];
+    if (@intFromPtr(root_edge.target_env) == target.binding.env and
+        @backingInt(root_edge.target_binding.type_node_idx) == target.binding.type_node and
+        @backingInt(root_edge.target_binding.def_idx) == target.binding.def and
+        root_edge.method_name.eql(target.method_name)) try states.put(self.gpa, target.root, {});
+    var next: collections.OptionalU32 = .of(self.derivation_target_heads.get(target));
+    while (next.get()) |index| {
+        const entry = self.derivation_target_edges.items[index];
+        next = entry.previous;
+        try states.put(self.gpa, entry.edge, {});
+    }
+    for (self.restated_target_edges.items) |edge| {
+        const edge_target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
+        if (std.meta.eql(edge_target, target)) try states.put(self.gpa, edge, {});
+    }
+    if (states.count() < 3) return false;
+
+    const Growth = struct { from: u32, to: u32 };
+    var growths: std.ArrayListUnmanaged(Growth) = .empty;
+    defer growths.deinit(self.gpa);
+    var leading: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    defer leading.deinit(self.gpa);
+    for (states.keys()) |state| {
+        // Every edge some lineage of `state` passes through.
+        leading.clearRetainingCapacity();
+        try leading.put(self.gpa, state, {});
+        var walked: usize = 0;
+        while (walked < leading.count()) : (walked += 1) {
+            const edge = leading.keys()[walked];
+            if (walked != 0 and states.contains(edge) and try self.dispatchStateStrictlyEmbeds(edge, state)) {
+                try growths.append(self.gpa, .{ .from = edge, .to = state });
+            }
+            var cursor: DispatchRequirers.Cursor = .parent;
+            while (self.nextDispatchRequirer(requirers, edge, &cursor)) |requirer| try leading.put(self.gpa, requirer, {});
+        }
+    }
+    for (growths.items) |second| {
+        for (growths.items) |first| {
+            if (first.to != second.from) continue;
+            // The lineage that selected an edge was judged when it did.
+            if (self.dispatchEdgeIsAncestor(second.from, second.to) and self.dispatchEdgeIsAncestor(first.from, first.to)) continue;
+            if (!try self.dispatchLineageThrough(requirers, second.to, &.{ second.from, first.from })) continue;
+            try self.rejectSettledDispatch(second.to, env, self.dispatch_target_instantiations.items[second.from].receiver_var);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn dispatchEdgeIsAncestor(self: *const Self, ancestor: u32, edge: u32) bool {
+    var current = self.parentDispatchEdge(edge);
+    while (current) |above| {
+        if (above == ancestor) return true;
+        current = self.parentDispatchEdge(above);
+    }
+    return false;
+}
+
+/// Whether the state of the edge `small` embeds in that of `big`, strictly in
+/// its receiver or its callable (`dispatchStateGrowsAlongLineage`).
+fn dispatchStateStrictlyEmbeds(self: *Self, small: u32, big: u32) Allocator.Error!bool {
+    self.scratch_embed_memo.clearRetainingCapacity();
+    self.scratch_embed_active_pairs.clearRetainingCapacity();
+    self.scratch_embed_cut_count = 0;
+    self.scratch_size_memo.clearRetainingCapacity();
+    const small_edge = self.dispatch_target_instantiations.items[small];
+    const big_edge = self.dispatch_target_instantiations.items[big];
+    switch (try self.dispatchReceiverSize(small_edge.receiver_var)) {
+        .cyclic => {},
+        .acyclic => |small_measure| switch (try self.dispatchReceiverSize(big_edge.receiver_var)) {
+            .cyclic => {},
+            .acyclic => |big_measure| if (small_measure.exceeds(big_measure)) return false,
+        },
+    }
+    const receiver_grade = try self.dispatchReceiverEmbedGrade(small_edge.receiver_var, big_edge.receiver_var);
+    if (receiver_grade == .none) return false;
+    const callable_grade = try self.dispatchReceiverEmbedGrade(small_edge.constraint_fn_var, big_edge.constraint_fn_var);
+    return callable_grade != .none and (receiver_grade == .strict or callable_grade == .strict);
+}
+
+/// Whether some lineage, a path of distinct edges from the derivation's root,
+/// reaches `end` and passes through `waypoints`, nearest to `end` first. When
+/// the first waypoint is `end` itself, the lineage must reach it again.
+fn dispatchLineageThrough(self: *Self, requirers: *const DispatchRequirers, end: u32, waypoints: []const u32) Allocator.Error!bool {
+    const Frame = struct { edge: u32, cursor: DispatchRequirers.Cursor, passed: usize };
+    var frames: std.ArrayListUnmanaged(Frame) = .empty;
+    defer frames.deinit(self.gpa);
+    var on_path: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer on_path.deinit(self.gpa);
+    try frames.append(self.gpa, .{ .edge = end, .cursor = .parent, .passed = 0 });
+    if (waypoints[0] != end) try on_path.put(self.gpa, end, {});
+    while (frames.items.len != 0) {
+        const frame = &frames.items[frames.items.len - 1];
+        const requirer = self.nextDispatchRequirer(requirers, frame.edge, &frame.cursor) orelse {
+            _ = on_path.remove(frame.edge);
+            _ = frames.pop();
+            continue;
+        };
+        if (on_path.contains(requirer)) continue;
+        const passed = frame.passed + @intFromBool(frame.passed < waypoints.len and requirer == waypoints[frame.passed]);
+        if (self.parentDispatchEdge(requirer) == null) {
+            if (passed == waypoints.len) return true;
+            continue;
+        }
+        try on_path.put(self.gpa, requirer, {});
+        // Extend the path only where the rest of it can still exist.
+        if (!try self.dispatchEdgeLeadsBack(requirers, requirer, if (passed < waypoints.len) waypoints[passed] else null, &on_path)) {
+            _ = on_path.remove(requirer);
+            continue;
+        }
+        try frames.append(self.gpa, .{ .edge = requirer, .cursor = .parent, .passed = passed });
+    }
+    return false;
+}
+
+/// Whether walking requirers from `start`, avoiding the edges in `avoid`,
+/// reaches `goal`, or the derivation's root when there is none.
+fn dispatchEdgeLeadsBack(
+    self: *Self,
+    requirers: *const DispatchRequirers,
+    start: u32,
+    goal: ?u32,
+    avoid: *const std.AutoHashMapUnmanaged(u32, void),
+) Allocator.Error!bool {
+    var seen: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(self.gpa);
+    try seen.put(self.gpa, start, {});
+    var walked: usize = 0;
+    while (walked < seen.count()) : (walked += 1) {
+        const edge = seen.keys()[walked];
+        var cursor: DispatchRequirers.Cursor = .parent;
+        while (self.nextDispatchRequirer(requirers, edge, &cursor)) |requirer| {
+            if (avoid.contains(requirer)) continue;
+            if (goal) |wanted| {
+                if (requirer == wanted) return true;
+            }
+            // A lineage starts at the root, so it passes through it only there.
+            if (self.parentDispatchEdge(requirer) == null) {
+                if (goal == null) return true;
+                continue;
+            }
+            try seen.put(self.gpa, requirer, {});
+        }
+    }
+    return false;
+}
+
+/// Reject a selected edge after inference has finished with it.
+fn rejectSettledDispatch(self: *Self, edge_idx: u32, env: *Env, grown_from_receiver: ?Var) Allocator.Error!void {
+    const edge = self.dispatch_target_instantiations.items[edge_idx];
+    const constraint = for (self.types.static_dispatch_constraints.items()) |candidate| {
+        if (candidate.fn_var == edge.constraint_fn_var) break candidate;
+    } else base.invariant("a selected dispatch edge had no constraint", .{});
+    const failure_expr: ?CIR.Expr.Idx = if (self.settled_static_dispatch_failure_exprs.get(constraint.fn_var)) |recorded|
+        if (recorded.get()) |expr| @fromBackingInt(expr) else null
+    else
+        null;
+    try self.rejectRecursiveStaticDispatch(edge.receiver_var, constraint, env, failure_expr, grown_from_receiver);
 }
 
 /// Whether inference has finished with `var_`: every variable it still
@@ -61122,6 +61637,7 @@ fn settleDispatchRepeats(self: *Self, env: *Env) Allocator.Error!void {
         try self.rejectRecursiveStaticDispatch(instantiation.receiver_var, open.constraint, env, open.failure_expr.get(), null);
     }
     self.open_recursive_dispatches.clearRetainingCapacity();
+    try self.settleSharedDispatches(env);
 }
 
 fn localProcedureMethodBinding(self: *const Self, method_lookup: StaticDispatchMethodBinding) bool {

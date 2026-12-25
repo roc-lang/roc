@@ -52,3 +52,147 @@ test "issue 14847: unannotated methods that all call each other check in work pr
     }
     try std.testing.expect(large <= limit);
 }
+
+/// The method targets checking selects for `depth` layers of two unannotated
+/// methods, where each method calls both methods of the next layer, and one
+/// use of the first layer. No method can reach itself, and the number of
+/// paths doubles with every layer.
+fn layeredSelections(depth: usize) TestEnv.TestEnvError!usize {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("T := [T].{\n");
+    for (0..depth) |layer| {
+        for ("ab") |side| {
+            if (layer + 1 == depth) {
+                try w.print("    {c}{d} = |_, n| n\n", .{ side, layer });
+            } else {
+                try w.print("    {c}{d} = |t, n| t.a{d}(n + 1) + t.b{d}(n + 2)\n", .{ side, layer, layer + 1, layer + 1 });
+            }
+        }
+    }
+    try w.writeAll("}\n\nresult : U64\nresult = T.T.a0(2)\n");
+
+    var env = try TestEnv.initOpen("Test", source.written());
+    defer env.deinit();
+    try env.assertNoErrors();
+    return env.checker.dispatch_target_instantiations.items.len;
+}
+
+test "layers of unannotated methods select targets in proportion to their calls" {
+    const small = try layeredSelections(5);
+    const large = try layeredSelections(10);
+    // Twice the layers make a little over twice the calls.
+    try std.testing.expect(large <= 3 * small);
+}
+
+test "calls to one method at different types on two paths each select their own target" {
+    var env = try TestEnv.init("Test",
+        \\T := [T].{
+        \\    left = |t, x| t.wrap(x)
+        \\    right = |t, x| t.wrap((x, x))
+        \\    wrap = |t, x| t.pair(x)
+        \\    pair = |_, x| [x]
+        \\    both = |t, x| (t.left(x), t.right(x))
+        \\}
+        \\result = T.T.both("a")
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+    try env.assertDefType("result", "(List(Str), List((Str, Str)))");
+}
+
+test "a missing method reached on two paths is still reported" {
+    var env = try TestEnv.init("Test",
+        \\T := [T].{
+        \\    left = |t| t.shared()
+        \\    right = |t| t.shared()
+        \\    shared = |t| t.missing()
+        \\    both = |t| (t.left(), t.right())
+        \\}
+        \\result = T.T.both()
+    );
+    defer env.deinit();
+    try env.assertHasTypeError("Missing Method");
+}
+
+/// A chain through `go` whose receiver grows twice, with a use whose own
+/// chain starts at the chain's second receiver.
+fn growingChainSource(comptime both: []const u8) []const u8 {
+    return
+    \\A := [A].{
+    \\    next : A -> Wrap(Wrap(A))
+    \\    next = |a| Wrap.W(Wrap.W(a))
+    \\    up : A -> Wrap(Wrap(Wrap(A)))
+    \\    up = |a| Wrap.W(Wrap.W(Wrap.W(a)))
+    \\}
+    \\Stop := [S].{
+    \\    go : Stop -> U64
+    \\    go = |_| 7
+    \\}
+    \\Wrap(a) := [W(a)].{
+    \\    next = |Wrap.W(x)| x.up()
+    \\    up = |_| Stop.S
+    \\    go = |Wrap.W(x)| x.next().go()
+    \\}
+    \\R := [R].{
+    \\    small = |_, x| x.go()
+    \\    big = |_, y| y.go()
+    \\
+    ++ "    both = |r, x, y| " ++ both ++
+        \\
+        \\}
+        \\result = R.R.both(Wrap.W(A.A), Wrap.W(Wrap.W(A.A)))
+    ;
+}
+
+test "a growing chain is rejected whatever other call reaches its states first" {
+    inline for (.{
+        "(r.small(x), y)",
+        "(r.small(x), r.big(y))",
+        "(r.big(y), r.small(x))",
+    }) |both| {
+        var env = try TestEnv.init("Test", growingChainSource(both));
+        defer env.deinit();
+        try env.assertOneTypeError("Recursive Dispatch");
+    }
+}
+
+test "states a growing chain passes through check on their own" {
+    var env = try TestEnv.init("Test", growingChainSource("(x, r.big(y))"));
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+/// The method targets checking selects for `method_count` unannotated
+/// methods that each call every other one with the result of a method call,
+/// whose type is known only once that call's own method is.
+fn selectionsThroughCallResults(method_count: usize) TestEnv.TestEnvError!usize {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("N := [N(U64)].{\n    pred = |N.N(n)| N.N(n - 1)\n    is_zero = |N.N(n)| n == 0\n}\nT := [T].{\n");
+    for (0..method_count) |method| {
+        try w.print("    m{d} = |t, n| if n.is_zero() 0 else ", .{method});
+        var separator: []const u8 = "";
+        for (0..method_count) |callee| {
+            if (callee == method) continue;
+            try w.print("{s}t.m{d}(n.pred())", .{ separator, callee });
+            separator = " + ";
+        }
+        try w.writeAll("\n");
+    }
+    try w.writeAll("}\n\nresult : U64\nresult = T.T.m0(N.N(2))\n");
+
+    var env = try TestEnv.initOpen("Test", source.written());
+    defer env.deinit();
+    try env.assertNoErrors();
+    return env.checker.dispatch_target_instantiations.items.len;
+}
+
+test "unannotated methods that pass on call results select targets in proportion to their calls" {
+    const small = try selectionsThroughCallResults(3);
+    const large = try selectionsThroughCallResults(6);
+    // Six methods make five times the calls of three.
+    try std.testing.expect(large <= 10 * small);
+}
