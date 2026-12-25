@@ -3897,6 +3897,272 @@ test "check type - value restriction - should fail 2" {
     try checkTypesModule(source, .fail, "Type Mismatch");
 }
 
+test "each unrelated use of one type reports its own missing method" {
+    const source =
+        \\Test := [].{
+        \\    first : U64
+        \\    first = "one"
+        \\
+        \\    second : U64
+        \\    second = "two"
+        \\
+        \\    third : U64 -> U64
+        \\    third = |n| n.missing_method()
+        \\
+        \\    fourth : U64 -> U64
+        \\    fourth = |n| n.missing_method()
+        \\
+        \\    fifth : List(U64)
+        \\    fifth = ["three", 4, "five"]
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{
+        "Type Mismatch",
+        "Type Mismatch",
+        "Missing Method",
+        "Missing Method",
+        "Type Mismatch",
+        "Type Mismatch",
+    });
+}
+
+test "a literal given its type by a rejected use is not reported as well" {
+    const source =
+        \\Test := [].{
+        \\    discard : {} -> {}
+        \\    discard = |_| {
+        \\        g = |a| a + 0
+        \\        g(5)
+        \\        {}
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "unrelated literals of one type are each judged by their own value" {
+    const source =
+        \\Test := [].{
+        \\    pairs : {} -> ((U8, U8), (U8, U8))
+        \\    pairs = |_| {
+        \\        x = 300
+        \\        y = 400
+        \\        z = 5
+        \\        ((x, x), (y, z))
+        \\    }
+        \\
+        \\    compare : U8, U8 -> Bool
+        \\    compare = |n, m| n == 500 and m == 5 and n < 999 and m > 7
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "x = 300", "y = 400", "n == 500", "n < 999" });
+}
+
+test "a type error in a function's result is reported at the value, not at another binding of its type" {
+    const source =
+        \\Test := [].{
+        \\    early : U64 -> U64
+        \\    early = |n| {
+        \\        if n == 1 {
+        \\            return "no"
+        \\        }
+        \\        other = n
+        \\        other
+        \\    }
+        \\
+        \\    choose : Bool, U64 -> Str
+        \\    choose = |b, n| {
+        \\        m = n
+        \\        if b { m } else { n }
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "return \"no\"", "if b { m } else { n }", "if b { m } else { n }" });
+}
+
+test "interpolated values of one type conflict only where the string's own values do" {
+    const source =
+        \\Test := [].{
+        \\    count_first : U64, Str -> Str
+        \\    count_first = |count, name| "${count} ${name} ${count}"
+        \\
+        \\    names : Str, Str -> Str
+        \\    names = |a, b| "${a} ${b}"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "U64", "U64" });
+}
+
+test "a mismatch in another argument is not blamed on the interpolated values that share its type" {
+    const source =
+        \\Test := [].{
+        \\    label = |a, b, n| {
+        \\        _ = n + 1.U64
+        \\        "${a} ${b}"
+        \\    }
+        \\
+        \\    use : Str -> Str
+        \\    use = |s| label(s, s, s)
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{"label(s, s, s)"});
+    try std.testing.expect(test_env.checker.problems.problems.items[0].type_mismatch.interpolation_tie == null);
+}
+
+test "each wrongly typed interpolated value is reported, and the conversion keeps its annotated type" {
+    const source =
+        \\Html := [Text(Str)].{
+        \\    from_interpolation : List(Str) -> Try((Iter(Html) -> Html), [InvalidInterpolation(Str)])
+        \\    from_interpolation = |_segments| Ok(|_items| Html.Text(""))
+        \\
+        \\    first : Html, Str -> Html
+        \\    first = |title, label| "${label}: ${title}"
+        \\
+        \\    second : Html, Str -> Html
+        \\    second = |title, label| "${title}, ${label}"
+        \\
+        \\    third : U64, Str -> Html
+        \\    third = |count, label| "${count}; ${label}"
+        \\}
+    ;
+    var test_env = try TestEnv.init("Html", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "${label}: ${title}", "${title}, ${label}", "${count}; ${label}", "${count}; ${label}" });
+}
+
+test "a type error reported beside a discarded speculative import leaves every shared type intact" {
+    // The report asks whether the number has a `to_str`, a question whose
+    // imports are discarded with it, frozen types and all.
+    const source =
+        \\Send :: {}.{
+        \\    send = |_| Ok({ status: 200, body: [] })
+        \\}
+        \\
+        \\main : {} -> Try(Str, [Exit(I32)])
+        \\main = |_| {
+        \\    response = Send.send({})?
+        \\    if response.status == 200 {
+        \\        Ok("OK")
+        \\    } else {
+        \\        Ok("HTTP status: ${response.status}")
+        \\    }
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "a tuple access settled after its tuple is reported at the access" {
+    const source =
+        \\pair : (Str, U64)
+        \\pair = ("hello", 44)
+        \\
+        \\bad : Bool -> U64
+        \\bad = |run| if run (|t| t.0)(pair) else pair.1
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 5, .start_column = 25, .end_column = 28 });
+}
+
+test "an operator's callable keeps the alias names of its operands" {
+    const source =
+        \\Scalar : F32
+        \\
+        \\first : Scalar, Scalar -> Scalar
+        \\first = |a, b| a + b
+        \\
+        \\second : Scalar, Scalar -> Scalar
+        \\second = |a, b| a + b
+        \\
+        \\plain : F32, F32 -> F32
+        \\plain = |a, b| a + b
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+    const store = test_env.module_env.store;
+    var type_writer = try test_env.module_env.initTypeWriter();
+    defer type_writer.deinit();
+    for ([_][]const u8{ "first", "second", "plain" }, [_][]const u8{
+        "Scalar, Scalar -> Scalar",
+        "Scalar, Scalar -> Scalar",
+        "F32, F32 -> F32",
+    }) |name, expected| {
+        const sum = store.getExpr(store.getExpr(try test_env.defExpr(name)).e_lambda.body);
+        try testing.expectEqualStrings(expected, try type_writer.writeGet(sum.e_dispatch_call.constraint_fn_var, .one_line));
+    }
+}
+
+test "using an annotated value keeps the alias names inside its type" {
+    const source =
+        \\Test := [].{
+        \\    Pos : { x : I64, y : I64 }
+        \\
+        \\    by_tuple : (Pos, I64) -> Str
+        \\    by_tuple = |r| {
+        \\        _ = match r { ({ x, y }, n) => x + y + n }
+        \\        r
+        \\    }
+        \\
+        \\    by_list : List(Pos) -> Str
+        \\    by_list = |r| {
+        \\        _ = match r {
+        \\            [{ x, y }, ..] => x + y
+        \\            _ => 0
+        \\        }
+        \\        r
+        \\    }
+        \\
+        \\    by_field : { p : Pos, n : I64 } -> Str
+        \\    by_field = |r| {
+        \\        _ = match r { { p: { x, y }, n } => x + y + n }
+        \\        r
+        \\    }
+        \\
+        \\    by_tag : [Ok(I64), At(Pos)] -> Str
+        \\    by_tag = |r| {
+        \\        _ = match r {
+        \\            Ok(n) => n
+        \\            At({ x, y }) => x + y
+        \\        }
+        \\        r
+        \\    }
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "(Test.Pos, I64)", "List(Test.Pos)", "p: Test.Pos", "At(Test.Pos)" });
+}
+
+test "equal types in separate classes compare structurally with an explicit is_eq" {
+    const source =
+        \\Test := [].{
+        \\    Rec : { a : U64, b : Str }
+        \\
+        \\    make : U64 -> Rec
+        \\    make = |n| { a: n, b: "z" }
+        \\
+        \\    compare : Rec, Rec -> List(Bool)
+        \\    compare = |p, q| [p.is_eq(q), p.is_eq({ a: 1, b: "z" }), p.is_eq(make(1)), { a: 1, b: "z" }.is_eq(p)]
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
 test "issue 10763 - a stored call result is monomorphic" {
     // `mk` is rank-1 polymorphic: each call may choose a fresh `val`, but the
     // closure returned by one particular call is not itself polymorphic.
@@ -16254,4 +16520,24 @@ test "methods on open rows - a held comparison joining a bounded result row is t
     );
     defer test_env.deinit();
     try test_env.assertNoErrors();
+}
+
+test "issue 14495: a single pattern in parentheses is just that pattern" {
+    try checkTypesModuleDefs(
+        \\param = |(x)| Str.concat(x, "")
+        \\nested = |((x, (y)))| (Str.concat(x, ""), Str.concat(y, ""))
+        \\branch = |item| match item {
+        \\    One(("" as x)) => x
+        \\    One((x)) => Str.concat(x, "")
+        \\}
+        \\assigned = {
+        \\    (x) = "text"
+        \\    x
+        \\}
+    , &.{
+        .{ .def = "param", .expected = "Str -> Str" },
+        .{ .def = "nested", .expected = "(Str, Str) -> (Str, Str)" },
+        .{ .def = "branch", .expected = "[One(Str)] -> Str" },
+        .{ .def = "assigned", .expected = "Str" },
+    });
 }
