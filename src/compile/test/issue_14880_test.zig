@@ -74,7 +74,10 @@ fn runMain(lowered: *const lir.CheckedPipeline.LoweredProgram) (eval.LirInterpre
         .arg_ptr = @ptrCast(&empty_args),
         .ret_ptr = @ptrCast(&exit_code),
     }) catch |err| {
-        if (err == error.Crash) std.debug.print("issue 14880 program crashed with message: \"{s}\"\n", .{interpreter.getCrashMessage()});
+        switch (err) {
+            error.Crash => std.debug.print("issue 14880 program crashed with message: \"{s}\"\n", .{interpreter.getCrashMessage()}),
+            else => {},
+        }
         return err;
     };
     try host.checkForLeaks();
