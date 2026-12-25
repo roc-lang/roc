@@ -10,7 +10,9 @@ const TestEnv = @import("./TestEnv.zig");
 
 const testing = std.testing;
 
-fn expectOneDuplicateBinder(source: []const u8, name: []const u8) !void {
+const DuplicateBinderTestError = std.mem.Allocator.Error || error{TestExpectedEqual};
+
+fn expectOneDuplicateBinder(source: []const u8, name: []const u8) DuplicateBinderTestError!void {
     var test_env = try TestEnv.init(source);
     defer test_env.deinit();
 

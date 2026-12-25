@@ -16,6 +16,13 @@ const CoreCtx = @import("ctx").CoreCtx;
 
 const testing = std.testing;
 
+const ForwardUseTestError = std.mem.Allocator.Error || error{
+    TestExpectedDefNotFound,
+    TestExpectedEqual,
+    TestUnexpectedPattern,
+    TestUseHasNoDefinition,
+};
+
 /// Whether `target` is `pattern_idx` or one of the patterns nested in it.
 fn patternContains(env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx, target: CIR.Pattern.Idx) error{TestUnexpectedPattern}!bool {
     if (pattern_idx == target) return true;
@@ -31,14 +38,27 @@ fn patternContains(env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx, target: 
             const capture = env.store.getStrPatternStep(str.steps, @intCast(offset)).capture orelse continue;
             if (try patternContains(env, capture, target)) return true;
         },
-        else => return error.TestUnexpectedPattern,
+        .var_assign,
+        .as,
+        .applied_tag,
+        .nominal,
+        .nominal_external,
+        .deferred_import_ref,
+        .list,
+        .num_literal,
+        .small_dec_literal,
+        .dec_literal,
+        .num_from_numeral_literal,
+        .str_literal,
+        .runtime_error,
+        => return error.TestUnexpectedPattern,
     }
     return false;
 }
 
 /// Expect `source` to canonicalize without diagnostics, with the lookup that
 /// is the body of `x` resolving to a `b` that another definition binds.
-fn expectUseResolvesToDestructuredName(source: []const u8) !void {
+fn expectUseResolvesToDestructuredName(source: []const u8) ForwardUseTestError!void {
     const allocator = testing.allocator;
     var builtin_ctx = try BuiltinTestContext.init(allocator);
     defer builtin_ctx.deinit();
