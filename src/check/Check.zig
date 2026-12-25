@@ -1424,8 +1424,11 @@ scratch_replay_shape: std.ArrayListUnmanaged(u8) = .empty,
 scratch_replay_shape_vars: collections.DenseMapUnmanaged(Var, u32) = .empty,
 /// Replay sources whose whole nested requirement tree has settled.
 dispatch_replay_ready: std.AutoHashMapUnmanaged(u32, void) = .empty,
-/// Edges whose target concrete dispatch replay selected.
+/// Edges whose target concrete dispatch replay selected, in edge order.
 dispatch_replayed_edges: std.ArrayListUnmanaged(u32) = .empty,
+/// The edge each of `dispatch_replayed_edges` replayed, whose nested
+/// requirements are also its own.
+dispatch_replayed_edge_sources: std.ArrayListUnmanaged(u32) = .empty,
 /// Whole-use replay (design.md): every value use of a constrained scheme
 /// instantiated outside a probe, and the use owning each relation callable
 /// those uses copied or derived.
@@ -1596,7 +1599,21 @@ component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = 
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
-component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
+component_derived_relation_set: std.AutoHashMapUnmanaged(Var, DerivedRelation) = .empty,
+/// The nominal applications whose backing each root comparison or hash has
+/// already derived its component obligations from.
+derived_backings: DerivedBackings = .{},
+/// The closed nominal applications whose every component comparison or hash is
+/// known to succeed wherever it is made (`shareSettledBackings`). Written only
+/// outside solver probes, so never rewound.
+settled_backings: DerivedBackings = .{},
+scratch_settled_relations: std.ArrayListUnmanaged(Var) = .empty,
+scratch_settled_roots: std.AutoHashMapUnmanaged(Var, bool) = .empty,
+/// The component failures each comparison or hash has reported
+/// (`componentFailureAlreadyReported`).
+reported_component_failures: std.AutoHashMapUnmanaged(ComponentFailure, void) = .empty,
+/// Scratch for one `derivedBackingKey`, read before the next is written.
+scratch_derived_backing_key: std.ArrayListUnmanaged(u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -2330,6 +2347,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_replay_shape_vars = .scratch,
     .dispatch_replay_ready = .keyed,
     .dispatch_replayed_edges = .keyed,
+    .dispatch_replayed_edge_sources = .keyed,
     .use_instances = .keyed,
     .use_owned_fns = .keyed,
     .use_instance_by_fn_var = .keyed,
@@ -2404,6 +2422,12 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivations = .keyed,
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
+    .derived_backings = .keyed,
+    .settled_backings = .keyed,
+    .scratch_settled_relations = .scratch,
+    .scratch_settled_roots = .scratch,
+    .reported_component_failures = .keyed,
+    .scratch_derived_backing_key = .scratch,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -3225,6 +3249,114 @@ const DispatchReplayBinding = struct {
 const DispatchDerivation = struct {
     child_fn_var: Var,
     parent_fn_var: Var,
+};
+
+/// A structural comparison or hash whose component obligations have been
+/// derived.
+const DerivedRelation = struct {
+    /// The root relation it descends from (`comparisonRoot`).
+    root: Var,
+    /// The range of `component_derivations` it derived.
+    components_start: u32,
+    components_end: u32,
+};
+
+/// A type that lacks a method which one comparison or hash needs of its
+/// components.
+const ComponentFailure = struct {
+    /// The comparison's or hash's root relation (`comparisonRoot`).
+    root: Var,
+    /// The type's class.
+    component: Var,
+    method_name: Ident.Idx,
+};
+
+/// Nominal applications whose derived `is_eq` or `to_hash` has its components
+/// resolved. An application is named by its declaration and its arguments, so
+/// two occurrences share an entry only when they are the same type over the
+/// same variables. In insertion order, so that a solver probe can rewind them.
+const DerivedBackings = struct {
+    /// Every entry's words, end to end: the root relation whose components
+    /// include them (`derived_backings` only), the derivation, the
+    /// declaration, and each argument's `DerivedBackingArg`.
+    words: std.ArrayListUnmanaged(u32) = .empty,
+    entries: std.ArrayListUnmanaged(Entry) = .empty,
+    index: std.HashMapUnmanaged(u32, void, Context, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Entry = struct { start: u32, end: u32 };
+
+    const Context = struct {
+        backings: *const DerivedBackings,
+
+        pub fn hash(ctx: Context, entry: u32) u64 {
+            return hashWords(ctx.backings.wordsOf(entry));
+        }
+
+        pub fn eql(_: Context, a: u32, b: u32) bool {
+            return a == b;
+        }
+    };
+
+    const Lookup = struct {
+        backings: *const DerivedBackings,
+
+        pub fn hash(_: Lookup, key: []const u32) u64 {
+            return hashWords(key);
+        }
+
+        pub fn eql(ctx: Lookup, key: []const u32, entry: u32) bool {
+            const words = ctx.backings.wordsOf(entry);
+            if (key.len != words.len) return false;
+            for (key, words) |a, b| if (a != b) return false;
+            return true;
+        }
+    };
+
+    fn hashWords(key: []const u32) u64 {
+        return std.hash.Wyhash.hash(0, @as([*]const u8, @ptrCast(key.ptr))[0 .. key.len * @sizeOf(u32)]);
+    }
+
+    fn wordsOf(self: *const DerivedBackings, entry: u32) []const u32 {
+        const range = self.entries.items[entry];
+        return self.words.items[range.start..range.end];
+    }
+
+    pub fn deinit(self: *DerivedBackings, gpa: std.mem.Allocator) void {
+        self.words.deinit(gpa);
+        self.entries.deinit(gpa);
+        self.index.deinit(gpa);
+    }
+
+    fn len(self: *const DerivedBackings) usize {
+        return self.entries.items.len;
+    }
+
+    fn contains(self: *const DerivedBackings, key: []const u32) bool {
+        return self.index.containsAdapted(key, Lookup{ .backings = self });
+    }
+
+    /// Add `key`, returning whether it was absent.
+    fn add(self: *DerivedBackings, gpa: std.mem.Allocator, key: []const u32) std.mem.Allocator.Error!bool {
+        try self.words.ensureUnusedCapacity(gpa, key.len);
+        try self.entries.ensureUnusedCapacity(gpa, 1);
+        const found = try self.index.getOrPutContextAdapted(gpa, key, Lookup{ .backings = self }, Context{ .backings = self });
+        if (found.found_existing) return false;
+        found.key_ptr.* = @intCast(self.entries.items.len);
+        const start: u32 = @intCast(self.words.items.len);
+        self.words.appendSliceAssumeCapacity(key);
+        self.entries.appendAssumeCapacity(.{ .start = start, .end = @intCast(self.words.items.len) });
+        return true;
+    }
+
+    fn shrinkTo(self: *DerivedBackings, new_len: usize) void {
+        while (self.entries.items.len > new_len) {
+            const last: u32 = @intCast(self.entries.items.len - 1);
+            const did_remove = self.index.removeContext(last, Context{ .backings = self });
+            std.debug.assert(did_remove);
+            self.words.shrinkRetainingCapacity(self.entries.items[last].start);
+            self.entries.items.len -= 1;
+        }
+    }
 };
 
 /// One gathered literal's method signatures reaching another
@@ -9797,7 +9929,8 @@ fn appendTypeMismatch(
 
 /// A method's type that does not match a dispatch obligation is reported as
 /// the method conflict when relating two requirements of one method deferred
-/// the obligation (`relateSameMethodRequirements`), and at the use when the
+/// the obligation (`relateSameMethodRequirements`), at the comparison or hash
+/// when the obligation is one of its components', and at the use when the
 /// obligation is a copy a use made out of another definition's type. Only
 /// failures ask.
 fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Allocator.Error!void {
@@ -9807,6 +9940,12 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     if (self.merged_method_obligations.get(requirement_fn_var)) |merged| {
         self.problems.problems.items[@backingInt(problem_idx)] = try self.methodConflictProblem(merged.conflict, merged.first_fn_var, merged.use_var, requirement_fn_var);
         return;
+    }
+    // A component's own variable is where its type was written, which names no
+    // comparison; the obligation's owner is the comparison that needs it.
+    if (self.derivesFromComponent(requirement_fn_var)) {
+        self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.source_region =
+            self.constraintOwnerRegion(ctx.method_type.owner_expr);
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
@@ -48525,6 +48664,7 @@ const InstantiationMark = struct {
     codec_derivation_recurrences_len: usize,
     component_derivations_len: usize,
     component_derived_relations_len: usize,
+    derived_backings_len: usize,
     dispatch_relation_owner_log_len: usize,
     imported_schemes_len: usize,
     probe_links_len: usize,
@@ -48624,6 +48764,7 @@ const InstantiationMark = struct {
         self.check.codec_derivation_recurrences.shrinkRetainingCapacity(self.codec_derivation_recurrences_len);
         self.check.shrinkComponentDerivationsTo(self.component_derivations_len);
         self.check.shrinkComponentDerivedRelationsTo(self.component_derived_relations_len);
+        self.check.derived_backings.shrinkTo(self.derived_backings_len);
         self.check.shrinkDispatchRelationOwnersTo(self.dispatch_relation_owner_log_len);
         while (self.check.imported_schemes.items.len > self.imported_schemes_len) {
             const removed = self.check.imported_schemes.pop().?;
@@ -48683,6 +48824,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const nested_template_links_len = self.nested_template_links.items.len;
     const component_derivations_len = self.component_derivations.items.len;
     const component_derived_relations_len = self.component_derived_relations.items.len;
+    const derived_backings_len = self.derived_backings.len();
     const dispatch_relation_owner_log_len = self.dispatch_relation_owner_log.items.len;
     const imported_schemes_len = self.imported_schemes.items.len;
     self.probe_depth += 1;
@@ -48733,6 +48875,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .codec_derivation_recurrences_len = self.codec_derivation_recurrences.items.len,
         .component_derivations_len = component_derivations_len,
         .component_derived_relations_len = component_derived_relations_len,
+        .derived_backings_len = derived_backings_len,
         .dispatch_relation_owner_log_len = dispatch_relation_owner_log_len,
         .imported_schemes_len = imported_schemes_len,
     };
@@ -48770,7 +48913,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 37;
+const probe_side_list_count = 38;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
@@ -48810,6 +48953,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.codec_derivation_recurrences.items.len,
         self.component_derivations.items.len,
         self.component_derived_relations.items.len,
+        self.derived_backings.len(),
         self.dispatch_relation_owner_log.items.len,
         self.problems.len(),
     };
@@ -60723,6 +60867,7 @@ fn replayDispatchTarget(
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
     try self.dispatch_replayed_edges.append(self.gpa, raw_index);
+    try self.dispatch_replayed_edge_sources.append(self.gpa, pending_source.edge);
     return method_var;
 }
 
@@ -61707,6 +61852,7 @@ const StaticDispatchDrain = struct {
     /// later, when maybe they've been resolved.
     scratch_top: u32,
     settled_relations_before: usize,
+    derived_backings_before: usize,
     is_numeric_default_pass: bool,
     /// The children a stopped relation appended, which inherit its failure
     /// expression again once the derived-parser validations it queued have
@@ -62030,6 +62176,7 @@ fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: u
         .index = start,
         .scratch_top = self.scratch_deferred_static_dispatch_constraints.top(),
         .settled_relations_before = self.settled_static_dispatch_constraint_fns.count(),
+        .derived_backings_before = self.derived_backings.len(),
         .is_numeric_default_pass = is_numeric_default_pass,
     };
 }
@@ -62202,6 +62349,9 @@ fn resumeStaticDispatchDrain(
         self.settled_static_dispatch_constraint_fns.count() != drain.settled_relations_before)
     {
         try self.retireResolvedTypeSchemeRequirements();
+    }
+    if (self.probe_depth == 0 and !self.commit_probe_active) {
+        try self.shareSettledBackings(drain.derived_backings_before);
     }
     return .done;
 }
@@ -63707,32 +63857,179 @@ fn nominalStructuralDeriveBlocker(
 /// leaves that can never qualify (functions, nominals declaring neither
 /// derivation); this pass then resolves every remaining component comparison
 /// exactly as if it were written directly: structural components and
-/// derived-marker nominals recurse, while a generic (flex/rigid) component or
-/// a nominal component with its own method enqueues a child static-dispatch
-/// obligation on the component. Without this pass the parent comparison is
-/// satisfied structurally even though a component's comparability was never
-/// resolved, and lowering panics later (issue 11575).
+/// derived-marker nominals recurse, the latter through their backing at the
+/// application's own arguments, while a generic (flex/rigid) component or a
+/// nominal component with its own method enqueues a child static-dispatch
+/// obligation on the component. A component whose comparability is never
+/// resolved here has no valid lowering (issues 11575 and 14889).
 fn deriveStructuralEqHashComponentObligations(
     self: *Self,
     dispatcher_var: Var,
     derivation: EqHashDerivation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
+    region: Region,
     owner: DeferredDispatchObligationOwner,
 ) Allocator.Error!void {
     // The components belong to the relation, not to the queue entry carrying
     // it: a relation queued both by the unification that grounded its
     // receiver and by its instantiation dispatcher derives them once.
+    const root = self.comparisonRoot(parent_constraint.fn_var);
     try self.component_derived_relations.ensureUnusedCapacity(self.gpa, 1);
     const derived = try self.component_derived_relation_set.getOrPut(self.gpa, parent_constraint.fn_var);
     if (derived.found_existing) return;
+    const components_start: u32 = @intCast(self.component_derivations.items.len);
+    derived.value_ptr.* = .{ .root = root, .components_start = components_start, .components_end = components_start };
     self.component_derived_relations.appendAssumeCapacity(parent_constraint.fn_var);
     const saved_scheme_root = self.active_scheme_root;
     self.active_scheme_root = self.dispatchRelationOwner(parent_constraint.fn_var);
     defer self.active_scheme_root = saved_scheme_root;
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, parent_constraint, false, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, region, parent_constraint, root, owner);
+    self.component_derived_relation_set.getPtr(parent_constraint.fn_var).?.components_end = @intCast(self.component_derivations.items.len);
+}
+
+/// The relation at the root of `fn_var`'s derivation lineage. Everything
+/// derived from one root is evaluated by it and fails at its site.
+fn comparisonRoot(self: *const Self, fn_var: Var) Var {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("comparisonRoot");
+    while (true) {
+        guard.tick();
+        // A relation whose components are derived recorded its root then.
+        if (self.component_derived_relation_set.get(current)) |derived| return derived.root;
+        current = self.dispatchDerivationParent(current) orelse return current;
+    }
+}
+
+/// How a `DerivedBackings` entry names one argument of its application, as a
+/// kind word and an identity word.
+const DerivedBackingArg = enum(u32) {
+    /// A nominal type without arguments, named by its declaration, so every
+    /// occurrence of the type has the same name.
+    closed,
+    /// Any other type, named by its resolved root.
+    root,
+};
+
+/// Write to `key` the words naming `nominal`'s entry in `derived_backings` for
+/// the comparison or hash at `root`, or return null for a nominal with no
+/// declaration. The words after the first name its entry in
+/// `settled_backings`.
+fn derivedBackingKey(
+    self: *Self,
+    root: Var,
+    derivation: EqHashDerivation,
+    nominal: types_mod.NominalType,
+    key: *std.ArrayListUnmanaged(u32),
+) Allocator.Error!?[]const u32 {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return null;
+    key.clearRetainingCapacity();
+    try key.appendSlice(self.gpa, &.{ @backingInt(root), @backingInt(derivation), @backingInt(decl_idx) });
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        const words: [2]u32 = if (self.closedNominalDecl(arg)) |decl|
+            .{ @backingInt(DerivedBackingArg.closed), @backingInt(decl) }
+        else
+            .{ @backingInt(DerivedBackingArg.root), @backingInt(self.types.resolveVar(arg).var_) };
+        try key.appendSlice(self.gpa, &words);
+    }
+    return key.items;
+}
+
+/// The declaration of the nominal type without arguments that `var_` is, or
+/// null for any other type.
+fn closedNominalDecl(self: *const Self, var_: Var) ?types_mod.NominalDecl.Idx {
+    const content = self.types.resolveThroughAliases(var_).desc.content;
+    const nominal = content.unwrapNominalType() orelse return null;
+    if (types_mod.Store.getNominalArgsRange(nominal).count != 0) return null;
+    return self.types.lookupNominalDecl(nominal);
+}
+
+/// Whether every argument the `derived_backings` entry `key` names is a type
+/// without variables.
+fn derivedBackingIsClosed(key: []const u32) bool {
+    var index: usize = 3;
+    while (index < key.len) : (index += 2) {
+        if (key[index] != @backingInt(DerivedBackingArg.closed)) return false;
+    }
+    return true;
+}
+
+/// Whether every component of `nominal`'s derived method is already resolved
+/// for the comparison or hash `fn_var` descends from: by that comparison
+/// itself, or by an earlier one that settled every component for every site. A
+/// recursive type reaches itself this way through a component with its own
+/// method (`List`), whose `where` clause requires the recursive type's derived
+/// method again.
+fn derivedBackingIsCovered(self: *Self, fn_var: Var, derivation: EqHashDerivation, nominal: types_mod.NominalType) Allocator.Error!bool {
+    const key = try self.derivedBackingKey(self.comparisonRoot(fn_var), derivation, nominal, &self.scratch_derived_backing_key) orelse return false;
+    return self.settled_backings.contains(key[1..]) or self.derived_backings.contains(key);
+}
+
+/// Let later comparisons and hashes skip the closed nominal applications whose
+/// components were resolved since `derived_backings` had `start` entries, when
+/// every relation of the root that resolved them succeeded without selecting a
+/// method of this module. A closed application's components are the same
+/// relations at every site, so they succeed there too. A rejected relation is
+/// reported and retired at each site, a method of this module is referenced by
+/// each site that selects it, and a method that performs effects makes each
+/// site effectful, so those roots' applications are derived again.
+fn shareSettledBackings(self: *Self, start: usize) Allocator.Error!void {
+    std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
+    const end = self.derived_backings.len();
+    if (end <= start) return;
+    const roots = &self.scratch_settled_roots;
+    roots.clearRetainingCapacity();
+    for (start..end) |entry| {
+        const key = self.derived_backings.wordsOf(@intCast(entry));
+        if (!derivedBackingIsClosed(key) or self.settled_backings.contains(key[1..])) continue;
+        const root: Var = @fromBackingInt(key[0]);
+        const judged = try roots.getOrPut(self.gpa, root);
+        if (!judged.found_existing) judged.value_ptr.* = try self.comparisonSettledElsewhere(root);
+        if (judged.value_ptr.*) _ = try self.settled_backings.add(self.gpa, key[1..]);
+    }
+}
+
+/// Whether the comparison or hash at `root` and every relation derived beneath
+/// it have settled without rejection, each selecting a derived method or a
+/// method of another module that performs no effects. The relations form a
+/// tree, so each is visited once.
+fn comparisonSettledElsewhere(self: *Self, root: Var) Allocator.Error!bool {
+    const pending = &self.scratch_settled_relations;
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |fn_var| {
+        if (!self.settled_static_dispatch_constraint_fns.contains(fn_var)) return false;
+        if (self.types.varStaticDispatchRejected(fn_var)) return false;
+        if (self.component_derived_relation_set.get(fn_var)) |derived| {
+            for (self.component_derivations.items[derived.components_start..derived.components_end]) |component| {
+                try pending.append(self.gpa, component.child_fn_var);
+            }
+        }
+        if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
+            if (self.dispatch_target_instantiations.items[raw_index].target_env == self.cir) return false;
+            if (self.types.resolveThroughAliases(fn_var).desc.content.unwrapFuncFull()) |func| {
+                if (func.ext == .effectful) return false;
+            }
+            const requirements = self.dispatch_target_instantiations.items[self.replayedEdgeSource(raw_index)];
+            for (self.dispatch_derivations.items[requirements.derivations_start..requirements.derivations_end]) |requirement| {
+                try pending.append(self.gpa, requirement.child_fn_var);
+            }
+        }
+    }
+    return true;
+}
+
+/// The edge that instantiated the target of edge `raw_index`: the one it
+/// replayed, or itself.
+fn replayedEdgeSource(self: *const Self, raw_index: u32) u32 {
+    const found = std.sort.binarySearch(u32, self.dispatch_replayed_edges.items, raw_index, compareEdges) orelse return raw_index;
+    return self.dispatch_replayed_edge_sources.items[found];
+}
+
+fn compareEdges(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
 }
 
 fn varDeriveComponentObligations(
@@ -63741,24 +64038,20 @@ fn varDeriveComponentObligations(
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
     env: *Env,
+    region: Region,
     parent_constraint: StaticDispatchConstraint,
-    root_admits_rigids: bool,
+    comparison_root: Var,
     owner: DeferredDispatchObligationOwner,
 ) Allocator.Error!void {
     // Components are visited in order: each popped var pushes its
     // components last-first. Deriving a component obligation appends type
     // variables, so components are read by index rather than through a held
     // slice.
-    const Item = struct {
-        var_: Var,
-        admit_rigids: bool,
-    };
-    var pending: std.ArrayList(Item) = .empty;
+    var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, .{ .var_ = root, .admit_rigids = root_admits_rigids });
-    while (pending.pop()) |item| {
-        const admit_rigids = item.admit_rigids;
-        const resolved = self.types.resolveVar(item.var_);
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         const start = pending.items.len;
@@ -63771,7 +64064,7 @@ fn varDeriveComponentObligations(
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
-                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
                 } else {
                     // Compared as the plain type: its uncommitted tail commits.
                     try self.commitComparedRowTail(resolved.var_, env);
@@ -63781,7 +64074,7 @@ fn varDeriveComponentObligations(
                         .record => |record| ext: {
                             for (0..record.fields.count) |offset| {
                                 const presence = self.types.getRecordFieldAt(record.fields, @intCast(offset)).presence;
-                                try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .admit_rigids = admit_rigids });
+                                try pending.append(self.gpa, presence.typeVar());
                             }
                             break :ext record.ext;
                         },
@@ -63789,7 +64082,7 @@ fn varDeriveComponentObligations(
                             for (0..tag_union.tags.count) |tag_offset| {
                                 const tag_args = self.types.getTagAt(tag_union.tags, @intCast(tag_offset)).args;
                                 for (0..tag_args.count) |offset| {
-                                    try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tag_args, @intCast(offset)), .admit_rigids = admit_rigids });
+                                    try pending.append(self.gpa, self.types.getVarAt(tag_args, @intCast(offset)));
                                 }
                             }
                             break :ext tag_union.ext;
@@ -63804,47 +64097,52 @@ fn varDeriveComponentObligations(
                         => unreachable, // this arm matched only .record and .tag_union
                     };
                     switch (self.types.resolveVar(ext).desc.content) {
-                        .structure, .alias => try pending.append(self.gpa, .{ .var_ = ext, .admit_rigids = admit_rigids }),
+                        .structure, .alias => try pending.append(self.gpa, ext),
                         .flex, .rigid, .err, .field_presence => {},
                     }
                 },
                 .tuple => |tuple| {
                     for (0..tuple.elems.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tuple.elems, @intCast(offset)), .admit_rigids = admit_rigids });
+                        try pending.append(self.gpa, self.types.getVarAt(tuple.elems, @intCast(offset)));
                     }
                 },
                 .nominal_type => |nominal| blk: {
                     const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
                     if (self.methodUse(method_lookup) != .derived_method) {
-                        if (admit_rigids) break :blk;
+                        // A builtin scalar's method has the derived type, no
+                        // `where` clause, and no reference to this module, so
+                        // its comparison has nothing to resolve.
+                        if (self.nominalIsBuiltinNumberType(nominal) or
+                            self.nominalIsBuiltinStrType(nominal) or
+                            self.nominalIsBuiltinBoolType(nominal)) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
                         _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
                         break :blk;
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
+                    if (try self.derivedBackingKey(comparison_root, derivation, nominal, &self.scratch_derived_backing_key)) |key| {
+                        if (self.settled_backings.contains(key[1..])) break :blk;
+                        if (!try self.derived_backings.add(self.gpa, key)) break :blk;
+                    }
                     const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
                     for (0..nominal_args.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(nominal_args, @intCast(offset)), .admit_rigids = admit_rigids });
+                        try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
                     }
-                    // Formals in the template stand for the args checked above; a
-                    // method nominal inside a template compares formal-typed values,
-                    // whose contracts belong to the derived method's own design, so
-                    // the whole template is admitted rather than dispatched.
-                    if (self.nominalDeclBackingTemplate(nominal)) |template| {
-                        try pending.append(self.gpa, .{ .var_ = template, .admit_rigids = true });
+                    // The backing at this application's arguments holds the
+                    // values the derived method compares, so its components
+                    // are the application's own. An invalid declaration was
+                    // reported where it is written.
+                    if (try self.openNominalBackingForApp(nominal, env, region)) |backing| {
+                        try pending.append(self.gpa, backing);
                     }
                 },
             },
-            .flex, .rigid => {
-                if (!admit_rigids) {
-                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
-                }
-            },
-            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .admit_rigids = admit_rigids }),
+            .flex, .rigid => _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value),
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
         }
-        std.mem.reverse(Item, pending.items[start..]);
+        std.mem.reverse(Var, pending.items[start..]);
     }
 }
 
@@ -65082,6 +65380,14 @@ fn satisfyDerivedEqHashForShape(
     region: Region,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    const covered = switch (shape) {
+        .nominal_shape => |nominal| try self.derivedBackingIsCovered(constraint.fn_var, derivation, nominal),
+        .shape, .flat => false,
+    };
+    if (covered) {
+        try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+        return;
+    }
     const receiver = switch (shape) {
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
@@ -65119,7 +65425,7 @@ fn satisfyDerivedEqHashForShape(
         }
         return;
     }
-    try self.deriveStructuralEqHashComponentObligations(receiver, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    try self.deriveStructuralEqHashComponentObligations(receiver, derivation, constraint, env, region, .{ .recorded = deferred.owner_group_index });
     try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
@@ -73308,7 +73614,8 @@ fn reportConstraintErrorAt(
 /// a method the receiver lacks is a mistake of its own. The platform's use of
 /// a definition copies each requirement twice (`rejectedInPlatformUse`). When
 /// this requirement was already reported, poison this replay's failure site and return true so
-/// the caller reports nothing new.
+/// the caller reports nothing new. The components of one structural comparison
+/// or hash are one use of it, however many of them reach the same type.
 fn constraintErrorAlreadyReported(
     self: *Self,
     dispatcher_var: Var,
@@ -73317,12 +73624,41 @@ fn constraintErrorAlreadyReported(
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
     if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
-        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint)) return false;
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and
+            !self.rejectedInPlatformUse(constraint) and
+            !try self.componentFailureAlreadyReported(dispatcher_var, constraint)) return false;
         try self.markStaticDispatchRejected(constraint);
     }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
     return true;
+}
+
+/// Record that `constraint` fails on `dispatcher_var` in the structural
+/// comparison or hash it is derived from, returning whether that comparison or
+/// hash already reported the same type for the same method. A type argument,
+/// for example, is reached both as an argument and inside the backing that
+/// uses it.
+fn componentFailureAlreadyReported(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) Allocator.Error!bool {
+    if (!self.derivesFromComponent(constraint.fn_var)) return false;
+    const reported = try self.reported_component_failures.getOrPut(self.gpa, .{
+        .root = self.comparisonRoot(constraint.fn_var),
+        .component = self.types.resolveVar(dispatcher_var).var_,
+        .method_name = constraint.fn_name,
+    });
+    return reported.found_existing;
+}
+
+/// Whether `fn_var` is a component relation of a structural comparison or
+/// hash, or descends from one.
+fn derivesFromComponent(self: *const Self, fn_var: Var) bool {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("derivesFromComponent");
+    while (true) {
+        guard.tick();
+        if (self.component_derivation_by_child_fn_var.contains(current)) return true;
+        current = self.dispatchDerivationParent(current) orelse return false;
+    }
 }
 
 /// Whether `constraint` converts a literal to the type of an expression that

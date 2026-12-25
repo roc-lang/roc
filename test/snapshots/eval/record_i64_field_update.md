@@ -215,7 +215,7 @@ NO CHANGE
 	(s-expect
 		(e-structural-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 307)
+				(e-call (constraint-fn-var 306)
 					(e-lookup-local
 						(p-assign (ident "retreat")))
 					(e-record
@@ -234,10 +234,10 @@ NO CHANGE
 	(s-expect
 		(e-structural-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 314)
+				(e-call (constraint-fn-var 313)
 					(e-lookup-local
 						(p-assign (ident "advance")))
-					(e-call (constraint-fn-var 313)
+					(e-call (constraint-fn-var 312)
 						(e-lookup-local
 							(p-assign (ident "retreat")))
 						(e-record
