@@ -93,3 +93,23 @@ test "polymorphic recursion reports in source order" {
         \\}
     );
 }
+
+test "a private edit leaves what importers depend on alone when a field has a default" {
+    const source =
+        \\A := [A].{
+        \\    Kind := [Plain, Fancy]
+        \\    Config := { size : U64, kind : Kind ?? Kind.Plain }
+        \\
+        \\    build : Config -> U64
+        \\    build = |config| config.size
+        \\}
+    ;
+    var original = try TestEnv.init("A", source);
+    defer original.deinit();
+    var edited = try TestEnv.init("A", source ++ "\n\nunused : U64\nunused = 7\n");
+    defer edited.deinit();
+    try original.assertNoErrors();
+    try edited.assertNoErrors();
+    try testing.expect(!std.mem.eql(u8, original.module_env.contentIdentityHash().?, edited.module_env.contentIdentityHash().?));
+    try testing.expectEqualSlices(u8, &original.module_env.checking_dependency.digest, &edited.module_env.checking_dependency.digest);
+}

@@ -142,13 +142,24 @@ pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *c
         try dependencies.hashBytes(&hasher, if (env.diagnosticHostedReturn(def)) |origin| env.getIdent(origin) else "");
     }
     dependencies.hashU32(&hasher, @intCast(published.defaults.items.len));
-    for (published.defaults.items) |default| {
-        const key = try canonical_type_keys.schemeFromVar(env.gpa, &env.types, env, ModuleEnv.varFrom(default));
-        hasher.update(&key.bytes);
-        dependencies.hashU32(&hasher, @intFromBool(env.store.exprKind(default) == .e_runtime_error));
+    if (published.defaults.items.len != 0) {
+        hasher.update(&try defaultTypesDigest(env, scope, published.defaults.items));
+        for (published.defaults.items) |default| {
+            dependencies.hashU32(&hasher, @intFromBool(env.store.exprKind(default) == .e_runtime_error));
+        }
     }
     dependency.digest = hasher.finalResult();
     dependency.published = true;
+}
+
+/// The identity of the types checking gave published field defaults. Like the
+/// interface's, it names each type's owner by its place in the scope, so a
+/// module's own content is no part of it.
+fn defaultTypesDigest(env: *const ModuleEnv, scope: *const dependencies.Scope, defaults: []const CIR.Expr.Idx) Allocator.Error![32]u8 {
+    var publication = try Publication.init(env, scope, null);
+    defer publication.deinit();
+    for (defaults) |default| _ = try publication.ty(ModuleEnv.varFrom(default));
+    return publication.finish();
 }
 
 const Publication = struct {
@@ -164,10 +175,11 @@ const Publication = struct {
     annos: std.ArrayList(CIR.TypeAnno.Idx) = .empty,
     hasher: base.Sha256 = base.Sha256.init(.{}),
     rooted: collections.DenseMap(CIR.Node.Idx, void),
-    producer: Producer,
+    /// What source nodes are published through. Null when only types are.
+    producer: ?Producer,
     published: Published = .{},
 
-    fn init(env: *const ModuleEnv, scope: *const dependencies.Scope, producer: Producer) Allocator.Error!Publication {
+    fn init(env: *const ModuleEnv, scope: *const dependencies.Scope, producer: ?Producer) Allocator.Error!Publication {
         var projected = try can.ModuleInterface.init(env.gpa);
         errdefer projected.deinit(env.gpa);
         var result = Publication{
@@ -201,7 +213,7 @@ const Publication = struct {
     /// published types reach is quantified by a scheme, and none is erroneous.
     fn isSettled(self: *const Publication) bool {
         for (self.projected.roots.items()) |root| {
-            if (!self.producer.isSettled(self.producer.context, @fromBackingInt(root.node))) return false;
+            if (!self.producer.?.isSettled(self.producer.?.context, @fromBackingInt(root.node))) return false;
         }
         for (self.copied.keys.items) |source| {
             const desc = self.env.types.resolveVar(source).desc;
@@ -221,7 +233,7 @@ const Publication = struct {
     }
 
     fn typeOf(self: *const Publication, node_id: CIR.Node.Idx) Var {
-        return self.producer.typeOf(self.producer.context, node_id);
+        return self.producer.?.typeOf(self.producer.?.context, node_id);
     }
 
     fn bytes(self: *Publication, data: []const u8) Allocator.Error!void {
@@ -344,7 +356,7 @@ const Publication = struct {
         _ = try self.projected.roots.append(self.env.gpa, .{
             .node = @backingInt(node_id),
             .type_var = @backingInt(copied),
-            .is_binding_scheme = @intFromBool(self.producer.isBindingScheme(self.producer.context, node_id)),
+            .is_binding_scheme = @intFromBool(self.producer.?.isBindingScheme(self.producer.?.context, node_id)),
         });
     }
 
@@ -368,7 +380,7 @@ const Publication = struct {
         try self.node(node_id);
         const first_publication = !self.rooted.contains(node_id);
         try self.nodeType(node_id);
-        try self.value(self.producer.isBindingScheme(self.producer.context, node_id));
+        try self.value(self.producer.?.isBindingScheme(self.producer.?.context, node_id));
         const requirements = self.env.bindingSchemeCodecRequirementsForNode(node_id);
         dependencies.hashU32(&self.hasher, std.math.cast(u32, requirements.len) orelse return error.OutOfMemory);
         for (requirements) |requirement| {
@@ -526,7 +538,7 @@ const Publication = struct {
                 } else false;
                 if (abstract) {
                     facts.formals = .abstract;
-                } else if (try self.producer.positions(self.producer.context, id)) |positions| {
+                } else if (try self.producer.?.positions(self.producer.?.context, id)) |positions| {
                     _ = try interface.positions.appendSlice(gpa, positions);
                     facts.positions.len = @intCast(positions.len);
                     facts.formals = .positioned;
