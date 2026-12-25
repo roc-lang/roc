@@ -966,11 +966,23 @@ const LenderBorrow = struct {
 };
 
 /// One operand `local` that the operation at `stmt` of procedure `proc`
-/// consumes and may check at runtime to mutate in place.
+/// consumes, or consumes once `result` is demanded, and may check at runtime
+/// to mutate in place.
 const CheckedConsume = struct {
     local: LIR.LocalId,
     stmt: LIR.CFStmtId,
     proc: u32,
+    /// The result whose demand makes the operation consume `local`, for an
+    /// operation that otherwise runs as its borrowing variant (a slice
+    /// borrows its list until its result is owned).
+    result: ?LIR.LocalId = null,
+
+    fn consumes(self: CheckedConsume, solver: *const Solver) bool {
+        const result = self.result orelse return true;
+        // The result shares its operand's allocation, so it is tracked
+        // whenever the operand is.
+        return solver.demand[solver.domain.indexOf(result).?];
+    }
 };
 
 const BindingFact = union(enum) {
@@ -1504,6 +1516,9 @@ pub fn solveWithOptions(
     try solveCheckedParams(&solver);
     while (try demandMutationCrossingBorrows(&solver, &binding_updates, &binding)) {
         try demandDeadLenderBorrows(&solver, &binding_updates, &binding);
+        // A demanded slice result makes its slice consume the list, which
+        // can add checked parameters.
+        try solveCheckedParams(&solver);
     }
     try collectMergeLenders(&solver, &binding);
 
@@ -3652,7 +3667,9 @@ fn liftProcStmtFacts(
             },
         }),
         .assign_low_level => |assign| {
-            const rc_effect = inferenceRcEffect(solver, assign.op, solver.store.stmtRow(assign.rc_effect));
+            const result: ?LIR.LocalId = if (assign.op.arcOwnedResultConsumesLender()) assign.target else null;
+            const declared = solver.store.stmtRow(assign.rc_effect);
+            const rc_effect = if (result != null) declared else inferenceRcEffect(solver, assign.op, declared);
             // A count query reads its operand's count without an in-place
             // path; only a consumed operand's check can mutate or copy.
             const checked = rc_effect.may_runtime_uniqueness_check_args & rc_effect.consume_args;
@@ -3662,7 +3679,7 @@ fn liftProcStmtFacts(
                 if ((checked & (@as(u64, 1) << @as(u6, @intCast(position)))) == 0) continue;
                 const arg = GuardedList.at(args, position);
                 if (solver.domain.indexOf(arg) == null) continue;
-                try solver.checked_consumes.append(solver.allocator, .{ .local = arg, .stmt = current, .proc = proc_index });
+                try solver.checked_consumes.append(solver.allocator, .{ .local = arg, .stmt = current, .proc = proc_index, .result = result });
             }
         },
         .ret => |ret_stmt| try solver.proc_returns.append(solver.allocator, @backingInt(ret_stmt.value)),
@@ -4627,6 +4644,7 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
     var work = std.ArrayList(u32).empty;
     defer work.deinit(allocator);
     for (solver.checked_consumes.items) |site| {
+        if (!site.consumes(solver)) continue;
         const bit = paramBitOfUnit(solver, site.proc, site.local) orelse continue;
         solver.sigs[site.proc].checked_params |= bit;
     }
@@ -4740,7 +4758,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         }
         var candidate = false;
         for (sites.items) |site| {
-            if (anchoredAlongChain(solver, binding, &anchors, solver.domain.indexOf(site.local).?)) {
+            if (site.consumes(solver) and anchoredAlongChain(solver, binding, &anchors, solver.domain.indexOf(site.local).?)) {
                 candidate = true;
                 break;
             }
@@ -4755,6 +4773,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, updates: *BindingUpdates, bind
         var order_proc: u32 = 0;
         demanded.clearRetainingCapacity();
         for (sites.items) |site| {
+            if (!site.consumes(solver)) continue;
             const consumed = solver.domain.indexOf(site.local).?;
             if (!anchoredAlongChain(solver, binding, &anchors, consumed)) continue;
             pinned_members.clearRetainingCapacity();
