@@ -758,7 +758,7 @@ fn emitConstraints(
             const param_index = existing.?;
             const param = &out.items[param_index];
             const callable = store.resolveVar(constraint.fn_var).var_;
-            if (callable != store.resolveVar(param.constraint.fn_var).var_) {
+            if (!store.callableHasRoot(param.constraint.fn_var, callable)) {
                 if (try scratch.recordContractClass(gpa, param_index, callable)) {
                     try scratch.contract_entries.append(gpa, .{ .param = param_index, .constraint = constraint });
                     param.contract_len += 1;
