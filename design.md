@@ -2059,6 +2059,13 @@ checker recovery. The recovery rules:
   `match`; the branch patterns after it are checked for their own errors but
   not related to the scrutinee. A branch pattern never binds a `var`
   (canonicalization rejects one), so the pattern's class is its own.
+- A `match` owns the relation between the names its alternatives bind the
+  same way. Once an alternative is related to the scrutinee, its names share
+  the scrutinee's class, so relating two alternatives' names poisons neither.
+  A rejected alternative binds nothing, so its names are related to no other
+  alternative's. When two valid alternatives give one name conflicting types,
+  the conflict is reported and retires the `match`, and no later pattern is
+  related to the scrutinee.
 - A pattern can also be rejected by a judgment made after its check: a
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested
@@ -2083,6 +2090,11 @@ checker recovery. The recovery rules:
   literal expression whose conversion fails is not a pattern owner: it
   becomes a runtime error itself, like the source of any other rejected
   dispatch.
+- A list pattern whose item patterns' types do not unify is rejected: they
+  state no one item type, so no list type built from them is related to the
+  matched value. The value keeps its own type, so a name matched this way stays
+  usable, and the report about the items is not withdrawn as the consequence
+  of an erroneous value.
 - A source literal's conversion, and every requirement derived from it, fails
   at the literal's own occurrences (every literal merged into its relation),
   whichever unification grounded the literal's type and whichever queued
@@ -2196,6 +2208,10 @@ checker recovery. The recovery rules:
   `apply : p -> Str where [p.to_str : p -> Str]` a use `apply(crash "boom")`
   that leaves `p` undetermined is the crash while `apply(5.U8)` elsewhere
   still runs `apply`'s body.
+  The use is the innermost expression that instantiated the scheme, never an
+  expression enclosing it, even one whose value is discarded: in
+  `_ = if c apply(crash "boom") else ""` only the `apply` call is the crash, so
+  the statement completes when `c` is false.
 - Rejecting a static-dispatch constraint never writes `.err` into the
   receiver's solved class. A concrete receiver's class is shared with every
   expression and definition that mentions its type, so the rejection marks the
@@ -6001,8 +6017,9 @@ retired with its explicit subtree invalidation state.
 
 The compile coordinator records phase progress separately from user diagnostics.
 A source module that reaches checking has no user-error `Failure` outcome. It
-must produce its complete `ModuleEnv`, final content identity, and sealed
-solver store, which importers read. Checking seals its solver store when it
+must produce its complete `ModuleEnv`, final content identity, published
+checking interface, which importers' checking reads, and sealed solver store,
+which every later stage reads. Checking seals its solver store when it
 finishes, and the sealed store stays alive until every consumer of the module
 is done ("The Live Checked Module"). Every module provides its complete
 parametric checked interface and selected roots. Platform/app composition
@@ -6489,9 +6506,11 @@ on a miss parse) →
 canonicalization (enqueued as soon as the parse result is handled, never
 waiting on an import; canonicalize, store the entry, then read the file imports
 before the module leaves the task) → `WaitingOnImports` (canonicalized, waiting
-for every direct import to complete) → `WaitingOnPlatformRequirements` (app
-roots only) → `TypeCheck` (compute content identity, probe checked cache, on
-miss drain the worklist then check) → `Done`. No phase before
+for every direct import to publish its interface, or with a cache to complete)
+→ `WaitingOnPlatformRequirements` (app roots only) → `TypeCheck` (compute
+content identity, probe checked cache, on miss drain the worklist then check) →
+`WaitingToFinish` (only when an import is still not complete; then `TypeCheck`
+again for the rest, "Publishing An Interface Early") → `Done`. No phase before
 `WaitingOnImports` depends on any other module. The package-qualified display
 identity is recorded on the env when the canonicalized result is handled,
 before the hosted transform, on a cache hit exactly as on a miss, and again on
@@ -6692,6 +6711,89 @@ combine existing fingerprints rather than rehashing dependency source graphs.
 They are native-code identity inputs, not a second serialized inference result
 or a payload-integrity checksum. Changing this independent native-code reuse
 contract requires its own correctness and performance evaluation.
+
+The interface also carries the types themselves. Publishing copies every type
+the fingerprint covers into one self-contained store (`can.ModuleInterface`) with
+the identifiers and module identities those types name, a table from each
+published source node to its variable, the codec relations of published schemes,
+and each platform requirement's identity variables in canonical slot order. The
+copy is canonicalized and sealed like a module's own store, so a row is read in
+one piece, and is packed into one block that holds exactly its entries. It lives
+in the module's environment, is persisted with it, and is rebound with it when a
+restored environment's owners or source nodes have moved.
+
+Besides types, the interface holds every fact an importer looks up while it
+resolves its references and checks: exposed names, method bindings, what each
+published definition is, and each type declaration's kind, name, alias target
+and parameters. Import resolution and checking read an imported module only
+through `can.ModuleView`, which reads its interface; the only things read from
+the module itself are the ones its checking never changes: its name, kind, role
+and content identity. Asking an interface for something its producer did not
+publish is a compiler bug, not a reason to read the producer's own data. Builtin
+publishes no interface: it is complete before any module that imports it is
+checked, so importers read it directly. Tests check importers with everything
+else in their imports taken away (`HiddenModules` in `TestEnv`).
+
+#### Publishing An Interface Early
+
+A module's importers need its interface to start, not its checked bodies, so a
+module publishes its interface as soon as nothing left to check can change it.
+Checking a module has three parts, run in this order for every module:
+
+1. `Check.checkInterface` generates declarations and annotations, checks the
+   definitions whose bodies the interface depends on, and publishes.
+2. `Check.checkBodies` checks everything else. Like the first part, it reads
+   imports only through their interfaces.
+3. `Check.finishChecking` does what needs facts about imported bodies: whether a
+   foreign callable's result can be stored, which host function an imported
+   function's error comes from, whether an imported default was rejected. Every
+   import must be completely checked. It ends by computing the module's checking
+   dependency digest, which covers the interface, those facts about its own
+   published definitions, and the types of published record defaults.
+
+An interface is published early only when it is settled: no problem has been
+reported, every published variable is quantified by a scheme, no published type
+is erroneous, no published scheme has a relation still recorded only in the
+checker, and the end of checking would leave every published type as it is
+(`Check.publishedTypesAreFinal`). The end of checking rejects a type that
+contains itself, and normalizes or rejects a row that repeats a label or holds
+what a row of its kind cannot, so an interface with one of those is not settled.
+An importer can therefore rely on every type it reads being finite: it freezes
+their ground parts (Shared Ground Types), and no ground part has a cycle.
+Otherwise the module publishes in its third part and its importers wait for it to
+complete. Which one happens is a function of the module's own source
+and its imports' interfaces, never of scheduling. An app or platform root never
+publishes early, because no module checked at the same time imports it.
+
+The first part checks the body of every published definition whose declared type
+has a variable, since a body can add relations its scheme's uses must satisfy
+and decides which `where` methods they need, and of every published definition
+without a declared type. A definition that is neither declared nor generalized has
+one type which all its uses refine, so what a use finds depends on the uses
+checked before it. The first part therefore also checks every earlier group that
+reaches such a definition (`Check.closeInterfaceGroups`), which keeps the
+relative order of all groups that can affect one another. What an early group
+reports is held until the second part reaches that group. Checking a module
+gives the same result, and the same reports in the same order, as checking its
+groups in dependency order.
+
+Checking a module's bodies merges equal types into one class: every definition
+that mentions a module's `State` record ends up holding the same one. An
+interface published early is written before that, so writing an interface shares
+equal finished types itself (`copy_import.FinishedTypes`), and an importer copies
+and relates each of them once. A finished type reaches no variable, no error, no
+undecided effect and no row a use can still decide. Only a type with parts is
+shared: a record, tag union, tuple, applied nominal type, or an alias of one. The
+end of a row, a function, and a type that is just a name each keep the class
+they have in the module, because a relation can mark or reject such a class on
+behalf of the positions that share it.
+
+The coordinator starts a module once every import has published its interface. If
+an import is not complete when the module's second part ends, the module waits as
+a `ModuleCheck` and its third part is a task of its own. That task goes ahead of
+every queued one, because the waiting module holds its whole checker until it
+runs. A build with a cache starts each module once its imports are complete,
+because a cached entry's address covers their digests.
 
 Stored-constant eligibility of a foreign callable is a producer result. Checking
 scans the own body of each module-global definition and of each method
@@ -8467,7 +8569,7 @@ sealed. It consists of exactly these parts:
 - The solver type store (`types.Store`). Checking seals it when it finishes
   (`seal()`), and every write funnel of the store asserts that the store is
   unsealed in debug builds. The sealed store stays alive, unchanged, until
-  every consumer of the module is done: importers' checking, lowering under
+  every consumer of the module is done: lowering under
   either strategy, compile-time evaluation, glue, bump and the LSP. Nothing
   releases or replaces a module's solver store while a build runs.
 - The checker's recorded outputs, kept in `ModuleEnv` side lists and in the
@@ -8614,8 +8716,8 @@ module is complete. It reads the module through the same readers every later
 stage uses and writes only the evaluation output. Lowering for compile-time
 evaluation is ordinary post-check lowering of the sealed module; it has no
 separate view of in-progress checked data, and nothing it does is visible to
-importers' checking, which reads only the sealed store and the checker's
-recorded outputs.
+importers' checking, which reads only the module's published checking
+interface, its CIR and the checker's recorded outputs.
 
 The checked module stores checked-stage constant values in `ConstStore` and
 checked procedure templates for promoted callables. It does not store
@@ -9755,7 +9857,11 @@ local functions and globally resolvable patterns from captures. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
-declaration's canonical lambda or closure. A promoted
+declaration's canonical lambda or closure. A candidate whose lambda checking
+discarded is never promoted. The strict value cycle and effectful `expect`
+rejections need the settled module, so they run after promotion and root
+pruning; when either discards an expression, both sets are decided again from
+the surviving tree, before any stage consumes them. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
@@ -18252,8 +18358,11 @@ instance made for a host-boundary annotation has its tag rows marked as the
 host's, so it is copied whole from the declaration (`Instantiator.copy_frozen`),
 marked, and only then frozen, and later host-boundary annotations share it.
 
-Checking a module ends by thawing every frozen class, so no later stage,
-serialized store, or import sees the mark.
+A freeze belongs to the check that made it. Checking a module ends by thawing
+every frozen class, and an interface published before that (Publishing An
+Interface Early) has one unfrozen class for each frozen class it copies, so no
+later stage, serialized store, or importer sees the mark. An importer freezes
+the ground parts of each scheme it copies out of an interface itself.
 
 Builds with runtime safety record what each class holds when it is frozen, by
 whichever mechanism (`Store.FrozenRecord`), after checking that it is no row
@@ -21113,6 +21222,15 @@ reaches such an override, through its structure or its nominals' backings,
 is described by a recipe of the body even when it is closed. The override is
 the local procedure's function value at the method's interface, an immortal
 callable, since the descriptor holding it lives for the program's lifetime.
+
+A nominal whose argument is phantom (`Token(who) := { access : Str }`) has one
+committed layout even where the argument is one of a body's type variables,
+but its overrides are still instantiated at that argument: a hand-written
+`is_eq` on `Token(who)` captures the descriptor of `who`, which only the body's
+inputs give. A type whose descriptor reaches an override whose scheme takes a
+type without one committed layout is likewise described by a recipe of the
+body, which the type table evaluates at each instantiation
+(`Program.composedInBody`).
 
 Two descriptors of the same type may be distinct static data (one without
 override scope, one carrying a body's overrides); no consumer compares
