@@ -16138,7 +16138,7 @@ const nested_component_decls =
 
 /// Comparing `operand`, which holds `w`, uses `W`'s `is_eq`, so `check`
 /// returns a `W(List(U8))`.
-fn expectNestedComparisonFixesParameter(comptime operand: []const u8) anyerror!void {
+fn expectNestedComparisonFixesParameter(comptime operand: []const u8) TestEnv.TestEnvError!void {
     try checkTypesModuleDefs(nested_component_decls ++
         \\check = |_| {
         \\    w = W.V(1)
