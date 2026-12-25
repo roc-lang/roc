@@ -63587,7 +63587,9 @@ inline fn processDeferredDispatchEntryRelations(
     }
     try self.leaveDeferredEntryConstraints(env, &ownership);
 
-    if (!self.deferredDispatchRelationWasRetained(deferred_constraint, retained_top)) {
+    // An entry held back has yet to select a target, so it has consumed none
+    // of its relations.
+    if (!drain.entry_is_held and !self.deferredDispatchRelationWasRetained(deferred_constraint, retained_top)) {
         try self.recordSettledDeferredDispatchRelation(
             deferred_constraint,
             self.scratch_scheme_owned_codec_fns.items[scheme_owned_codecs_top..],
