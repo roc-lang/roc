@@ -997,6 +997,7 @@ test "issue 13262: qualified type lookup rejects a private sibling alias" {
     var shape_can = try Can.initModule(ctx, &shape, shape_ast, builtins.canInitContext());
     defer shape_can.deinit();
     try shape_can.canonicalizeFile();
+    try shape.ensureContentIdentity(&.{});
     try testing.expect(shape.module_kind == .type_module);
     const shape_diags = try shape.getDiagnostics();
     defer allocator.free(shape_diags);

@@ -17542,11 +17542,18 @@ const PendingRecordDestruct = struct {
 };
 
 /// Type-check every def in the module, including the numeric-literal
-/// defaulting rounds at finalize (see `checkFileInternal`), then canonicalize
+/// defaulting rounds at finalize (see `checkBodies`), then canonicalize
 /// and seal the solved type store: every later stage only reads it. The
 /// finished module then gives up the growth room of its CIR and side lists.
 pub fn checkFile(self: *Self) std.mem.Allocator.Error!void {
-    try self.checkFileInternal(false);
+    _ = try self.checkInterface();
+    try self.checkBodies(false);
+    try self.finishFile();
+}
+
+/// `finishChecking`, then seal the finished module.
+pub fn finishFile(self: *Self) std.mem.Allocator.Error!void {
+    try self.finishChecking();
     self.printSpeculationStats();
     try self.sealTypes();
     try self.cir.releaseUnusedCapacity();
@@ -17646,12 +17653,8 @@ fn printSpeculationStats(self: *const Self) void {
 /// then reads the module as checked output seals it first.
 pub fn checkFileLeavingStoreOpen(self: *Self) std.mem.Allocator.Error!void {
     if (comptime !builtin.is_test) @compileError("checkFileLeavingStoreOpen is test scaffolding");
-    try self.checkFileInternal(false);
-}
-
-fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.Error!void {
     _ = try self.checkInterface();
-    try self.checkBodies(skip_numeric_defaults);
+    try self.checkBodies(false);
     try self.finishChecking();
 }
 
@@ -18081,10 +18084,11 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
 
 /// Publish the interface before any body that cannot decide it is checked.
 ///
-/// An annotated definition's type is its declared scheme. A definition without
-/// one is checked here, with every group it depends on, and so is one whose
-/// scheme requires methods of its variables: checking its body is what finds
-/// the relations its uses must satisfy (`BindingSchemeCodecRequirement`).
+/// An annotated definition whose type has no variables is its declared scheme.
+/// Every other definition is checked here, with every group it depends on: a
+/// body can add relations to its scheme's variables that each use must satisfy
+/// (`BindingSchemeCodecRequirement`), and decides which `where` methods a use
+/// needs (`markWhereClauseBodyRequired`).
 fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     switch (self.cir.module_kind) {
         .type_module, .package, .hosted, .module => {},
@@ -18123,7 +18127,7 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
 
 fn noteInterfaceGroup(self: *Self, def_idx: CIR.Def.Idx, needed: *std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
     if (self.predeclaredSchemeVar(def_idx)) |scheme_var| {
-        if (!try self.schemeHasEvidenceParams(scheme_var)) return;
+        if (try self.varIsGround(scheme_var)) return;
     }
     if (self.defGroupIndex(def_idx)) |group_index| needed.set(group_index);
 }
@@ -18134,7 +18138,8 @@ fn interfaceDefOf(self: *const Self, node_idx: CIR.Node.Idx) ?CIR.Def.Idx {
 }
 
 /// The type importers see for a node before the module's bodies are checked:
-/// an annotated definition's declared scheme, or the node's own type.
+/// the declared scheme of a definition whose body is still to be checked, or
+/// the node's own type.
 fn declaredTypeOf(context: *anyopaque, node_idx: CIR.Node.Idx) Var {
     const self: *const Self = @ptrCast(@alignCast(context));
     if (self.cir.store.nodes.get(node_idx).tag == .annotation) {
@@ -18142,7 +18147,11 @@ fn declaredTypeOf(context: *anyopaque, node_idx: CIR.Node.Idx) Var {
         if (self.predeclared_slots.get(annotation_idx)) |slots| return slots.scheme_var;
     }
     if (self.interfaceDefOf(node_idx)) |def_idx| {
-        if (self.predeclaredSchemeVar(def_idx)) |scheme_var| return scheme_var;
+        const checked = if (self.topLevelPattern(self.cir.store.getDef(def_idx).pattern)) |processing_def|
+            processing_def.status == .processed
+        else
+            false;
+        if (!checked) if (self.predeclaredSchemeVar(def_idx)) |scheme_var| return scheme_var;
     }
     return ModuleEnv.varFrom(node_idx);
 }
@@ -20520,11 +20529,17 @@ fn hoistedCallableDefForExpr(
     expr: CIR.Expr.Idx,
 ) ?HoistedCallableDef {
     return switch (module.store.exprKind(expr)) {
-        .e_lookup_local => self.hoistedTopLevelDefForNode(module, ModuleEnv.nodeIdxFrom(module.store.exprView(expr).e_lookup_local.get(.pattern_idx))),
+        .e_lookup_local => .{
+            .module = module,
+            .def = module.topLevelDefOwner(ModuleEnv.nodeIdxFrom(module.store.exprView(expr).e_lookup_local.get(.pattern_idx))) orelse return null,
+        },
         .e_lookup_external => blk: {
             const external = module.store.exprView(expr).e_lookup_external.decode();
             const imported_module = self.hoistedImportedModule(module, external.module_idx) orelse break :blk null;
-            break :blk self.hoistedTopLevelDefForNode(imported_module, @fromBackingInt(@intCast(external.target_node_idx)));
+            break :blk .{
+                .module = imported_module,
+                .def = self.viewOf(imported_module).definitionOfNode(@fromBackingInt(@intCast(external.target_node_idx))) orelse break :blk null,
+            };
         },
         .e_lookup_associated_resolved => blk: {
             const resolved = module.store.exprView(expr).e_lookup_associated_resolved.decode();
@@ -20599,11 +20614,6 @@ fn hoistedImportedModule(
     const module_idx = module.imports.getResolvedModule(import_idx) orelse return null;
     if (module_idx >= self.imported_modules.len) base.invariant("resolved checking imports belong to the explicit import scope", .{});
     return self.imported_modules[module_idx];
-}
-
-fn hoistedTopLevelDefForNode(self: *const Self, module: *const ModuleEnv, node: CIR.Node.Idx) ?HoistedCallableDef {
-    const def = self.viewOf(module).definitionOfNode(node) orelse return null;
-    return .{ .module = module, .def = def };
 }
 
 fn exprHasDedicatedLiteralConversionRoot(self: *Self, expr: CIR.Expr.Idx) bool {
@@ -42631,7 +42641,7 @@ fn ownerEnvForOriginModule(
 
     if (self.owner_envs_by_identity.get(origin_hash.*)) |owner| {
         if (owner.env.module_role != .builtin or owner.is_this_module) {
-            debugAssertOwnerEnvSourceDecl(owner.env, owner_source_decl, context);
+            self.debugAssertOwnerDeclaresType(owner.env, owner_source_decl, context);
             return .{ owner.env, owner.is_this_module };
         }
     }
@@ -42642,9 +42652,12 @@ fn ownerEnvForOriginModule(
     );
 }
 
-fn debugAssertOwnerEnvSourceDecl(candidate: *const ModuleEnv, source_decl: u32, context: []const u8) void {
+fn debugAssertOwnerDeclaresType(self: *const Self, candidate: *const ModuleEnv, source_decl: u32, context: []const u8) void {
     if (builtin.mode != .debug) return;
-    if (ownerModuleEnvSourceDeclMatches(candidate, source_decl)) return;
+    if (self.viewOf(candidate).declarationKind(source_decl)) |kind| switch (kind) {
+        .alias, .nominal => return,
+        .where_alias, .rejected => {},
+    };
     base.invariant(
         "type checker invariant violated: {s} owner resolved by content identity to module '{s}' whose node {d} is not a type declaration",
         .{ context, candidate.module_name, source_decl },
@@ -62216,10 +62229,10 @@ inline fn processDeferredDispatchEntryRelations(
                 const method_is_this_module = method_lookup.is_this_module;
                 const method_binding = method_lookup.binding;
                 const def_idx = method_binding.def_idx;
-                const def = method_env.store.getDef(def_idx);
                 var cycle_method_expr_var: ?Var = null;
                 var predeclared_scheme_for_method: ?Var = null;
                 if (method_is_this_module) {
+                    const def = self.cir.store.getDef(def_idx);
                     if (self.topLevelPattern(def.pattern)) |processing_def| {
                         switch (try self.resolveLocalDispatchTargetByStatus(
                             deferred_constraint,
@@ -62256,7 +62269,7 @@ inline fn processDeferredDispatchEntryRelations(
                 // "Row Joins"), so it satisfies no requirement whose result
                 // reaches a tag row.
                 if (constraint.origin == .where_clause and
-                    method_env.store.exprKind(def.expr) == .e_hosted_lambda and
+                    self.viewOf(method_env).isHosted(def_idx) and
                     try self.varReachesHostFixedRow(method_var))
                 {
                     const use_region = if (failure_expr orelse constraintIntroExpr(constraint)) |use_expr|
@@ -64790,7 +64803,7 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                         self.cir,
                         method_name,
                     ) orelse continue;
-                    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) {
+                    if (!self.isGeneratedStructuralCodecMethodBinding(method, kind)) {
                         // A declared codec's requirements on the type's
                         // arguments are ordinary dispatch obligations of its
                         // instantiation, which wait on their own targets.
@@ -68580,9 +68593,9 @@ fn markErroneousNameUse(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var) Allo
 /// type's backing shape, so its obligations are the shape's obligations.
 /// Canonicalization stamps the requested kind on the marker, which is the only
 /// authority on what the declaration asked for.
-fn isGeneratedStructuralCodecMethodBinding(method: StaticDispatchMethodBinding, kind: CIR.DerivedMethodKind) bool {
-    const expr = method.env.store.exprAs(method.env.store.getDef(method.binding.def_idx).expr, .e_derived_method) orelse return false;
-    return expr.kind == kind;
+fn isGeneratedStructuralCodecMethodBinding(self: *const Self, method: StaticDispatchMethodBinding, kind: CIR.DerivedMethodKind) bool {
+    const use = self.methodUse(method);
+    return use == .derived_method and use.derived_method.kind == kind;
 }
 
 /// The shape a derived codec's obligations belong to, or null when the
@@ -68616,7 +68629,7 @@ fn generatedStructuralCodecBackingVar(
         self.cir,
         method_ident,
     ) orelse return null;
-    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) return null;
+    if (!self.isGeneratedStructuralCodecMethodBinding(method, kind)) return null;
     // Open the shape before recording the application: a declaration the
     // checker already rejected has no shape to walk, and the nominal
     // validation this falls back to has to see an unrecorded application to
@@ -71093,7 +71106,7 @@ fn stepDerivedParseNominal(
     // error row), so two contexts that agree on that key cannot freeze
     // disagreeing contracts. A CUSTOM nominal parser instead settles its own
     // declared error type before enforcing equality with the format below.
-    const generated_parser = isGeneratedStructuralCodecMethodBinding(method_lookup, .parser);
+    const generated_parser = self.isGeneratedStructuralCodecMethodBinding(method_lookup, .parser);
     const child_err_var = if (generated_parser) err_var else try self.fresh(env, region);
     const expected_ret = try self.freshParseResultTryVar(nominal_var, state_var, child_err_var, env, region);
     const expected_runtime_fn = try self.freshFromContent(try self.types.mkFuncUnbound(&.{state_var}, expected_ret), env, region);
@@ -71814,7 +71827,7 @@ fn stepDerivedEncodeNominal(
         },
     });
     frame.nominal = .{
-        .generated = isGeneratedStructuralCodecMethodBinding(method_lookup, .encoder),
+        .generated = self.isGeneratedStructuralCodecMethodBinding(method_lookup, .encoder),
         .child_err_var = err_var,
         .expected_fn = expected_fn,
         .expected_runtime_fn = expected_runtime_fn,

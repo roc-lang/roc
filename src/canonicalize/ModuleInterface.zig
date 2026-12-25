@@ -113,6 +113,8 @@ pub const Definition = extern struct {
     def: CIR.Def.Idx,
     pattern: CIR.Pattern.Idx,
     use: Use,
+    /// Whether the definition is a function its platform's host provides.
+    is_hosted: u32,
     /// Whether the definition has an annotation that was rejected.
     annotation_erroneous: u32,
     /// For a derived method, what it derives.

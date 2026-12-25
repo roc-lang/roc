@@ -79,42 +79,56 @@ pub fn initWithImportOpen(module_name: []const u8, source: []const u8, other_mod
     return initWithImportLeaving(module_name, source, other_module_name, other_test_env, .open);
 }
 
-/// Solver stores taken out of their modules, each replaced by an empty one, so
-/// a read of one fails instead of finding types.
-const HiddenStores = struct {
+/// Modules emptied of everything their own checking may still change, leaving
+/// each one's identity and what it published, so an importer that reads
+/// anything else fails instead of finding it.
+const HiddenModules = struct {
     gpa: std.mem.Allocator,
     envs: []const *const ModuleEnv,
-    stores: []types.Store,
+    others: []ModuleEnv,
 
-    fn hide(gpa: std.mem.Allocator, envs: []const *const ModuleEnv) Allocator.Error!HiddenStores {
-        const stores = try gpa.alloc(types.Store, envs.len);
-        errdefer gpa.free(stores);
+    fn hide(gpa: std.mem.Allocator, envs: []const *const ModuleEnv) Allocator.Error!HiddenModules {
+        const others = try gpa.alloc(ModuleEnv, envs.len);
+        errdefer gpa.free(others);
         var made: usize = 0;
-        errdefer for (stores[0..made]) |*store| store.deinit();
-        for (stores) |*store| {
-            store.* = try types.Store.initCapacity(gpa, 0, 0);
+        errdefer for (others[0..made]) |*other| other.deinit();
+        for (others) |*other| {
+            other.* = try ModuleEnv.init(gpa, "");
             made += 1;
         }
-        const hidden = HiddenStores{ .gpa = gpa, .envs = envs, .stores = stores };
+        const hidden = HiddenModules{ .gpa = gpa, .envs = envs, .others = others };
         hidden.swap();
         return hidden;
     }
 
-    fn restore(self: *HiddenStores) void {
+    fn restore(self: *HiddenModules) void {
         self.swap();
-        for (self.stores) |*store| store.deinit();
-        self.gpa.free(self.stores);
+        for (self.others) |*other| other.deinit();
+        self.gpa.free(self.others);
     }
 
-    /// Exchange each module's store with the one held for it. A module listed
-    /// twice is exchanged once.
-    fn swap(self: *const HiddenStores) void {
+    /// Exchange each module with the one held for it. A module listed twice is
+    /// exchanged once.
+    fn swap(self: *const HiddenModules) void {
         for (self.envs, 0..) |env, index| {
             const listed_before = for (self.envs[0..index]) |earlier| {
                 if (earlier == env) break true;
             } else false;
             if (env.module_role == .builtin or listed_before) continue;
-            std.mem.swap(types.Store, &@constCast(env).types, &self.stores[index]);
+            const module = @constCast(env);
+            std.mem.swap(ModuleEnv, module, &self.others[index]);
+            // Exchanged back, so these stay with the module.
+            inline for (.{
+                "module_name",
+                "module_kind",
+                "module_role",
+                "module_identities",
+                "module_identity_displays",
+                "self_module_identity",
+                "checking_dependency",
+            }) |field| {
+                std.mem.swap(@FieldType(ModuleEnv, field), &@field(module, field), &@field(self.others[index], field));
+            }
         }
     }
 };
@@ -254,6 +268,10 @@ fn initWithImportLeaving(
     // Settle this module's deferred references into its imports before any
     // checking reads them.
     try can_mod.resolveDeferredFileImports(module_env, .skip);
+    // This and checking read an imported module only through what it published,
+    // so everything else is out of reach until its bodies' facts are needed.
+    var hidden: ?HiddenModules = try HiddenModules.hide(gpa, transitive_envs);
+    defer if (hidden) |*modules| modules.restore();
     try can_mod.resolveDeferredImports(module_env, .{
         .imports = .{ .resolved_store = imported_envs.items },
         .reachable_envs = transitive_envs,
@@ -272,15 +290,15 @@ fn initWithImportLeaving(
     checker.fixupTypeWriter();
     errdefer checker.deinit();
 
-    {
-        // Checking reads an imported module's types only through its published
-        // interface, so every module reached here is checked against with its
-        // own solver store out of reach.
-        var hidden = try HiddenStores.hide(gpa, transitive_envs);
-        defer hidden.restore();
-        try runChecker(&checker, store_after_check);
-        _ = try checker.problems.flushAllPendingStaticExhaustiveness();
+    _ = try checker.checkInterface();
+    try checker.checkBodies(false);
+    hidden.?.restore();
+    hidden = null;
+    switch (store_after_check) {
+        .sealed => try checker.finishFile(),
+        .open => try checker.finishChecking(),
     }
+    _ = try checker.problems.flushAllPendingStaticExhaustiveness();
 
     var type_writer = try module_env.initTypeWriter();
     errdefer type_writer.deinit();

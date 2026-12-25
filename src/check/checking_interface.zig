@@ -411,12 +411,15 @@ const Publication = struct {
             self.env.types.resolveThroughAliases(self.typeOf(ModuleEnv.nodeIdxFrom(annotation))).desc.content
         else
             null);
+        const is_hosted = can.ModuleView.source(self.env).isHosted(id);
         try self.value(use);
+        try self.value(is_hosted);
         const derived: ?@FieldType(can.ModuleView.Use, "derived_method") = if (use == .derived_method) use.derived_method else null;
         _ = try self.projected.definitions.append(self.env.gpa, .{
             .def = id,
             .pattern = def.pattern,
             .use = use,
+            .is_hosted = @intFromBool(is_hosted),
             .annotation_erroneous = @intFromBool(if (def.annotation) |annotation| self.env.store.getAnnotation(annotation).erroneous else false),
             .derived_ident = if (derived) |method| try self.publishedName(method.ident) else .NONE,
             .derived_kind = if (derived) |method| @backingInt(method.kind) else 0,
