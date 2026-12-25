@@ -826,13 +826,7 @@ Builtin :: [].{
 
 			write_record_field : JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
 			write_record_field = |state, field, write_value| {
-				with_comma = if state.needs_comma {
-					u8_append(state.output, 44)
-				} else {
-					state.output
-				}
-				output = u8_append(Json.append_json_quoted_string(with_comma, field), 58)
-
+				output = Json.append_json_string(state.output, state.needs_comma, field, True)
 				encoded = write_value(JsonEncodeState.{ output })?
 				Ok(
 					JsonContainerEncodeState.{
@@ -892,25 +886,49 @@ Builtin :: [].{
 			}
 
 			append_json_quoted_string : List(U8), Str -> List(U8)
-			append_json_quoted_string = |out, value| {
+			append_json_quoted_string = |out, value| Json.append_json_string(out, False, value, False)
+
+			## Append `value` as a quoted JSON string, after a comma when
+			## `after_comma` and with a colon behind it when `before_colon`. One
+			## reservation covers every byte that needs no escape, so an object
+			## key costs one capacity check rather than one for each part.
+			append_json_string : List(U8), Bool, Str, Bool -> List(U8)
+			append_json_string = |out, after_comma, value, before_colon| {
 				len = Str.count_utf8_bytes(value)
-				var $out = u8_list_reserve_for_append(out, len + 2)
+				var $out = u8_list_reserve_for_append(out, len + 4)
 				var $index = 0
+
+				if after_comma {
+					$out = u8_append($out, 44)
+				}
 
 				$out = u8_append($out, 34)
 
 				while $index < len {
 					byte = str_get_utf8_byte_unsafe(value, $index)
-					$out = Json.append_json_string_byte($out, byte)
+
+					$out = if byte >= 32 and byte != 34 and byte != 92 {
+						u8_append($out, byte)
+					} else {
+						Json.append_json_escaped_byte($out, byte)
+					}
+
 					$index = $index + 1
 				}
 
 				$out = u8_append($out, 34)
-				$out
+
+				if before_colon {
+					u8_append($out, 58)
+				} else {
+					$out
+				}
 			}
 
-			append_json_string_byte : List(U8), U8 -> List(U8)
-			append_json_string_byte = |bytes, byte|
+			## Append the escape for a byte JSON strings cannot hold as it is: a
+			## quote, a backslash or a control character.
+			append_json_escaped_byte : List(U8), U8 -> List(U8)
+			append_json_escaped_byte = |bytes, byte|
 				if byte == 34 {
 					u8_append(u8_append(bytes, 92), 34)
 				} else if byte == 92 {
@@ -925,10 +943,8 @@ Builtin :: [].{
 					u8_append(u8_append(bytes, 92), 102)
 				} else if byte == 13 {
 					u8_append(u8_append(bytes, 92), 114)
-				} else if byte < 32 {
-					Json.append_json_unicode_escape(bytes, byte)
 				} else {
-					u8_append(bytes, byte)
+					Json.append_json_unicode_escape(bytes, byte)
 				}
 
 			append_json_unicode_escape : List(U8), U8 -> List(U8)
