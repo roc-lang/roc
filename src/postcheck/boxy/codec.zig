@@ -2153,7 +2153,12 @@ const Gen = struct {
                 const all = try b.callArgs(args, callee, instance.hidden);
                 defer b.allocator.free(all);
                 const target = try self.local(instance.ret);
-                try b.emitLinear(.{ .assign_call = .{ .target = target, .proc = target_worker.proc, .args = try b.store.addLocalSpan(all), .next = undefined } });
+                const arg_types = switch (program_.store.get(callable.fn_ty)) {
+                    .function => |function| try b.allocator.dupe(TypeId, program_.store.span(function.args)),
+                    .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a generated codec call's callable type is not a function type"),
+                };
+                defer b.allocator.free(arg_types);
+                try b.emitWorkerCall(target, callee, 0, arg_types, all);
                 return .{ .value = try b.adaptValue(target, instance.ret, ret_ty), .ty = ret_ty };
             },
         }

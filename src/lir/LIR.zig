@@ -1271,6 +1271,16 @@ pub const CallExtra = struct {
     /// Set by the tail-drive pass on a call whose callee can return with
     /// an erased call pending.
     drive: PendingDrive = .none,
+    /// Which slots of the callee's parameter hold the slots of an argument
+    /// passed to it, for a parameter that is a dynamic product
+    /// (`ProductShape`), whose fields need not be the argument's: an open
+    /// row's record holds every field its row does not name in its last
+    /// field, and a field of a type variable's type is one slot. For each
+    /// such position, the position, the argument's ownership slot count,
+    /// then for each of those slots the parameter's slot holding it. A call
+    /// without a group for such a position says nothing of its slots
+    /// (design.md "Borrowed Read Slots").
+    param_slots: U32Span = .empty(),
 };
 
 /// The lifetime of dynamic argument addresses on a direct call. A carry
@@ -2225,11 +2235,12 @@ pub const LirProcSpec = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
-    /// The refcounted ownership slots of borrowed struct parameters that the
-    /// body never reads, which a caller may have given away before the call
-    /// (design.md "Borrowed Read Slots"): for each such position, the
+    /// The refcounted ownership slots of borrowed product parameters that
+    /// the body never reads, which a caller may have given away before the
+    /// call (design.md "Borrowed Read Slots"): for each such position, the
     /// position, the slot count, then the slots. Positions this procedure's
-    /// `rc_borrowed_params` names owned ignore their group.
+    /// `rc_borrowed_params` names owned ignore their group. A body-less
+    /// `external` proc gets the ones its object published.
     rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument

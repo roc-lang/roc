@@ -191,6 +191,7 @@ pub const Built = struct {
     pub fn deinitKeepingCode(self: Built, gpa: Allocator) void {
         for (self.exports) |record| {
             gpa.free(record.rc_ret_conditions);
+            gpa.free(record.rc_param_unread_slots);
             gpa.free(record.rc_outcomes);
             gpa.free(record.table_needs);
             gpa.free(record.slot_fills);
@@ -386,6 +387,7 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .rc_ret_unique = record.rc_ret_unique,
         .rc_ret_unique_fields = record.rc_ret_unique_fields,
         .rc_ret_conditions = record.rc_ret_conditions,
+        .rc_param_unread_slots = record.rc_param_unread_slots,
         .may_leave_pending = record.may_leave_pending,
         .tail_carry = record.tail_carry,
         .rc_outcomes = record.rc_outcomes,
@@ -434,6 +436,7 @@ fn exportRecord(interfaces: *ExportInterfaces, identity: lir.LIR.ProcIdentity) o
         .may_leave_pending = interface.may_leave_pending,
         .tail_carry = interface.tail_carry,
         .rc_ret_conditions = interface.rc_ret_conditions,
+        .rc_param_unread_slots = interface.rc_param_unread_slots,
         .rc_outcomes = interface.rc_outcomes,
         .nonescaping_fn_params = interface.nonescaping_fn_params,
         .capture_reuse_fn_params = interface.capture_reuse_fn_params,
@@ -1088,6 +1091,7 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
     var duped: usize = 0;
     errdefer for (copies[0..duped]) |copy| {
         gpa.free(copy.rc_ret_conditions);
+        gpa.free(copy.rc_param_unread_slots);
         gpa.free(copy.rc_outcomes);
         gpa.free(copy.table_needs);
         gpa.free(copy.slot_fills);
@@ -1095,6 +1099,8 @@ fn dupeRecords(gpa: Allocator, records: []const object_cache.ExportRecord) Alloc
     for (records, copies) |record, *copy| {
         copy.rc_ret_conditions = try gpa.dupe(u32, record.rc_ret_conditions);
         errdefer gpa.free(copy.rc_ret_conditions);
+        copy.rc_param_unread_slots = try gpa.dupe(u32, record.rc_param_unread_slots);
+        errdefer gpa.free(copy.rc_param_unread_slots);
         copy.rc_outcomes = try gpa.dupe(u32, record.rc_outcomes);
         errdefer gpa.free(copy.rc_outcomes);
         copy.table_needs = try gpa.dupe(u8, record.table_needs);
@@ -1125,6 +1131,7 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
                 .may_leave_pending = false,
                 .tail_carry = false,
                 .rc_ret_conditions = &.{ 7, 9 },
+                .rc_param_unread_slots = &.{ 0, 1, 2 },
                 .rc_outcomes = &.{ 0, 1 },
                 .nonescaping_fn_params = 2,
                 .capture_reuse_fn_params = 1,
@@ -1157,6 +1164,7 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
     // Both the decoded view and its byte buffer are gone; Built owns its data.
     try std.testing.expectEqualStrings("table inputs", built.exports[0].table_needs);
     try std.testing.expectEqualSlices(u32, &.{ 7, 9 }, built.exports[0].rc_ret_conditions);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, built.exports[0].rc_param_unread_slots);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, built.exports[0].rc_outcomes);
     try std.testing.expectEqual(@as(u64, 2), built.exports[0].nonescaping_fn_params);
     try std.testing.expectEqual(@as(u64, 1), built.exports[0].capture_reuse_fn_params);

@@ -22252,6 +22252,9 @@ Nothing a module emits depends on a module that imports it:
   parameters (`nonescaping_fn_params`, `capture_reuse_fn_params`, Frame
   Callables) are functions of its body and its callees' published masks, and whether a caller in another module
   passes it a frame callable changes nothing in the worker's object;
+- the slots of its borrowed product parameters an exported worker never reads
+  (`rc_param_unread_slots`, Borrowed Read Slots) are a function of its body
+  and its callees' published ones;
 - whether an exported worker takes a tail carry (`tail_carry`,
   Frame-Replacing Calls) is a function of its signature and of the same-SCC
   tail calls among its own module's bodies, none of which another module can
@@ -29251,14 +29254,20 @@ linked, nor a static initializer. A dev build fixes every signature
 (`owned_proc_signatures` marks every procedure stable), so there no procedure
 qualifies and the normalization reads no statement.
 
-Compaction leaves exactly the statements some body reaches, so the
-normalization scans the statement array in order instead of walking bodies,
-and solves liveness over every local at once. A read makes its local live,
-except a read by a pure definition (as in join-parameter pruning) of a local
-with exactly one definition, which makes it live only once that definition's
-target is live, and a read as an argument of a direct call of a procedure
-whose parameters may change, which makes it live only once the parameter at
-that position is live. A live parameter makes the argument at its position
+Compaction remaps every statement of every body, and records each direct call
+of a procedure whose parameters may change as it does, with the procedure
+making it. The normalization examines the bodies of the procedures whose
+parameters may change, then the bodies of the callers of each one that loses a
+parameter, since only those bodies can lose anything, and solves liveness over
+the examined statements. A read makes its local live, except a read by a pure
+definition (as in join-parameter pruning) of a local with exactly one examined
+definition, which makes it live only once that definition's target is live,
+and a read as an argument of a direct call of a procedure whose parameters may
+change, which makes it live only once the parameter at that position is live.
+Examining a caller can add a definition of a local already found live, whose
+reads are then live at once. Examining more bodies only adds live locals, so
+the procedures that lose a parameter only shrink, and the examined bodies
+settle. A live parameter makes the argument at its position
 live in every call. A parameter something defines (a self-tail-call join that
 reuses it), or names as an erased-call marker, is live, as are reads outside
 operand positions (a join's retained or maybe-uninitialized lists, and every
@@ -33153,22 +33162,41 @@ never reads is a parameter nothing reads, which unread procedure-parameter
 pruning removes before ARC (see "Unread Procedure-Parameter Pruning").
 
 Dismantling solves, for each borrowed parameter of a procedure whose
-signature is not pinned, whose layout is a plain struct with refcounted
-fields and at most 64 ownership slots, the ownership slots its body may read
-(`arc_read_slots.zig`). It reads them off the candidate its one
+signature is not pinned that is a product with refcounted fields and at most
+64 ownership slots, the ownership slots its body may read
+(`arc_read_slots.zig`). A product is a plain struct, or a dynamic local whose
+shape names its fields (`LIR.ProductShape`), as unspecialized code holds a
+record whose row or field types are open. It reads them off the candidate its one
 classification scan builds for the parameter, which already records each of
 its field reads with its slots, each whole use, each result lent from it, and
 any occurrence that disqualifies it, so no further walk over any body runs:
 
-- a field read of the parameter, or of a borrowed same-layout `ref.local`
-  alias of it, reads the slots of that field, except that a
+- a field read of the parameter, or of a borrowed `ref.local` alias of it with
+  the same slots, reads the slots of that field, except that a
   representation-only list field read copies only the saved descriptor and
   reads none;
 - passing it at a borrowed position of a direct call reads that position's
-  read slots, when the callee has a row for it, the parameter's layout is
-  the callee parameter's, and the callee does not lend that position back
-  through a borrowed return;
-- any other use, a lent result included, reads every slot.
+  read slots, when the callee has a row for it, the slots of the two
+  parameters correspond (below), and the callee does not lend that position
+  back through a borrowed return;
+- any other use, a lent result included, reads every slot. A descriptor
+  operation on a dynamic parameter is such a use.
+
+A row counts the slots of the callee's parameter. An argument of the same
+struct layout has the same slots. A dynamic parameter's slots need not be its
+argument's: `advance = |s| s.tick + 1` compiles once, with a parameter whose
+fields are `tick` and the rest of the record, and a caller passes it the
+struct `{ bytes, tick }`, whose `bytes` lies in that rest. So `.boxy` lowering,
+which has both checked types, records on each direct call which slot of a
+dynamic product parameter holds each slot of its argument
+(`LIR.CallExtra.param_slots`): a field both types name corresponds slot for
+slot when its type is closed in the parameter, and is held whole by the
+field's one slot when it is open; every other field, and an open argument's
+own rest, is held by the parameter's rest. A read of a parameter slot reads
+every argument slot it holds. A call that records nothing for a dynamic
+parameter reads every slot there. A pass that moves or drops a call's
+arguments moves or drops their records with them
+(`LirStore.movePositionGroups`).
 
 Dismantling may still turn borrowed positions owned while it solves
 call-graph components, callees first (owned-only benefits of exported
@@ -33184,9 +33212,13 @@ to one of its own procedures reads every slot. A procedure records a row only fo
 that reads fewer than all of its refcounted slots, in its signature table
 (`SigTable.read_slot_spans`); a position without a row reads every slot.
 Ownership variants share their source's body, and with it its rows. Pinned
-procedures (roots, hosted, erased-callable, external, and stable-signature
-procedures) publish none, since a caller compiled against one body could
-otherwise be paired with another.
+procedures (roots, hosted, erased-callable, and stable-signature procedures)
+publish none, since a caller compiled against one body could otherwise be
+paired with another. So a dev build, whose procedures are all stable,
+publishes none. An exported worker's object publishes the slots its body
+never reads with the rest of its solved signature
+(`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the
+rows of the body-less external procedure an importer calls.
 
 Field-take dismantling uses the rows at a whole use of a container by a
 direct call that passes it only at borrowed positions: the call observes the
@@ -33209,13 +33241,14 @@ charges the field's slots at every use that needs more than the descriptor. At
 every borrowed call position it rejects a taken slot of the argument's
 container that the callee's row (or every slot, without a row) names. A
 position whose row names none of an inline aggregate argument's refcounted
-slots reads only the argument's inline bytes, like a scalar field read, so it
+slots, through the slots the call records for a dynamic parameter, reads only the argument's inline bytes, like a scalar field read, so it
 needs the argument's representation rather than a live unit: the container
 may have given every stored unit away. The
 debug interpreter validates a borrowed parameter's value without the slots
 its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
 hold stale bytes of a field its caller gave away; ARC names the same slots
-on the residual shell of a borrowed same-layout alias of that parameter.
+on the residual shell of a borrowed same-layout alias of a struct parameter. A
+dynamic value's bytes are opaque to the interpreter's validation.
 
 ### Debug Borrow Certifier
 

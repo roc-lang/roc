@@ -354,6 +354,21 @@ const Pass = struct {
         return self.pruned.items.len != 0;
     }
 
+    /// Where a call's arguments are once `rewrite` removed the ones `keeps`
+    /// leaves out, of a callee whose parameters start at `first`.
+    const KeptArgs = struct {
+        pass: *const Pass,
+        first: usize,
+        arg_count: usize,
+
+        pub fn newPosition(self: KeptArgs, position: u32) ?u32 {
+            if (position < self.arg_count and !self.pass.keeps.isSet(self.first + position)) return null;
+            var kept: u32 = 0;
+            for (0..position) |earlier| kept += @intFromBool(earlier >= self.arg_count or self.pass.keeps.isSet(self.first + earlier));
+            return kept;
+        }
+    };
+
     /// Remove every parameter `decide` dropped and each call's argument at
     /// its position, then delete every examined pure definition whose target
     /// is not live.
@@ -382,6 +397,12 @@ const Pass = struct {
                     try call_kept.append(self.allocator, GuardedList.at(call_args, index));
                 }
                 const span = try store.addLocalSpan(call_kept.items);
+                var extra = store.stmtRowOrDefault(store.getCFStmt(site.stmt).assign_call.extra);
+                if (extra.param_slots.len != 0) {
+                    extra.param_slots = try store.movePositionGroups(extra.param_slots, KeptArgs{ .pass = self, .first = first, .arg_count = arg_count });
+                    const row = try store.addOptionalStmtRow(LIR.CallExtra, extra);
+                    store.getCFStmtPtr(site.stmt).assign_call.extra = row;
+                }
                 store.getCFStmtPtr(site.stmt).assign_call.args = span;
             }
             const span = try store.addLocalSpan(kept.items);
@@ -694,6 +715,80 @@ test "a descriptor only a dynamic local's metadata names keeps its definition" {
 
     try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{read});
     try std.testing.expectEqual(desc_def, store.getProcSpecImmediate(caller).body.get().?);
+}
+
+test "a definition examined after its target became live keeps what it reads" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = read } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, read }, callee_ret);
+
+    // `read` makes `passed` live before the caller, whose parameters stay,
+    // is examined for losing an argument.
+    const x = try program.local();
+    const base = try program.local();
+    const passed = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ x, passed }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const passed_def = try store.addCFStmt(.{ .assign_ref = .{ .target = passed, .op = .local(base), .next = call } }, .test_fixture);
+    const base_def = try store.addCFStmt(.{ .assign_ref = .{ .target = base, .op = .local(x), .next = passed_def } }, .test_fixture);
+    const caller = try program.proc(&.{x}, base_def);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{read});
+    try program.expectArgs(store.getCFStmt(call).assign_call.args, &.{passed});
+    try std.testing.expectEqual(base_def, store.getProcSpecImmediate(caller).body.get().?);
+    try std.testing.expectEqual(passed_def, store.getCFStmt(base_def).assign_ref.next);
+}
+
+test "a call's slot records follow its arguments when a parameter goes" {
+    var program = TestProgram.init();
+    defer program.deinit();
+    const store = &program.store;
+
+    const unread = try program.local();
+    const first_read = try program.local();
+    const second_read = try program.local();
+    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = second_read } }, .test_fixture);
+    const read_first = try store.addCFStmt(.{ .debug = .{ .message = first_read, .next = callee_ret } }, .test_fixture);
+    const callee = try program.proc(&.{ unread, first_read, second_read }, read_first);
+
+    const x = try program.local();
+    const result = try program.local();
+    const caller_ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ x, x, x }),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{
+            .is_cold = true,
+            .param_slots = try store.addU32Span(&.{ 0, 1, 7, 2, 2, 1, 0 }),
+        }),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller = try program.proc(&.{x}, call);
+
+    try program.run(&.{caller});
+
+    try program.expectArgs(store.getProcSpecImmediate(callee).args, &.{ first_read, second_read });
+    const extra = store.stmtRow(store.getCFStmt(call).assign_call.extra);
+    try std.testing.expect(extra.is_cold);
+    try std.testing.expectEqual(null, store.positionGroup(extra.param_slots, 0));
+    const moved = store.getU32Span(store.positionGroup(extra.param_slots, 1).?);
+    try std.testing.expectEqual(@as(usize, 2), moved.len);
+    try std.testing.expectEqual(@as(u32, 1), GuardedList.at(moved, 0));
+    try std.testing.expectEqual(@as(u32, 0), GuardedList.at(moved, 1));
 }
 
 test "a local that is the parameter at two positions passes liveness to both" {

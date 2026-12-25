@@ -1166,7 +1166,7 @@ fn recordProcedureFacts(store: *LirStore, layouts: *const layout_mod.Store, solu
         if (read_rows.len != 0) {
             const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
             for (read_rows) |row| {
-                const refcounted = try arc_read_slots.refcountedSlots(store.allocator, layouts, store.getLocal(GuardedList.at(params, row.position)).layout_idx);
+                const refcounted = try arc_read_slots.refcountedSlots(store.allocator, store, layouts, GuardedList.at(params, row.position));
                 const unread = refcounted & ~row.slots;
                 try words.appendSlice(store.allocator, &.{ row.position, @popCount(unread) });
                 var bits = unread;
@@ -3194,6 +3194,9 @@ const Inserter = struct {
         if (!self.isBindingBorrowed(target)) return .empty();
         const param = self.ownershipPlaceLeader(source);
         const layout_idx = self.store.getLocal(param).layout_idx;
+        // The bytes of a dynamic value are opaque to the shell's one reader,
+        // the debug interpreter, whatever slots they lack.
+        if (self.layouts.getLayout(layout_idx).tag == .dynamic) return .empty();
         if (layout_idx != self.store.getLocal(source).layout_idx or layout_idx != self.store.getLocal(target).layout_idx) return .empty();
         const spec = self.store.getProcSpecImmediate(self.current_proc);
         const params = self.store.getLocalSpan(spec.args);

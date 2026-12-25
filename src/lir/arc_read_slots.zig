@@ -1,6 +1,6 @@
 //! Borrowed read slots (design.md "Borrowed Read Slots").
 //!
-//! For each borrowed struct parameter of a procedure whose signature ARC
+//! For each borrowed product parameter of a procedure whose signature ARC
 //! solves, the refcounted ownership slots the procedure's body may read: the
 //! slots of the fields it reads, and the read slots of every borrowed
 //! position it forwards the parameter to. Any other use of the parameter
@@ -13,50 +13,112 @@ const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
+const arc_dismantle = @import("arc_dismantle.zig");
 const arc_solve = @import("arc_solve.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;
+const ProductFields = arc_dismantle.ProductFields;
+
+pub const DirectCall = @FieldType(LIR.CFStmt, "assign_call");
 
 /// The ownership slot count of a parameter whose read slots are tracked: a
-/// plain struct with refcounted fields and at most 64 ownership slots.
+/// product with refcounted fields and at most 64 ownership slots, either a
+/// plain struct or a dynamic product whose shape names its fields.
 pub fn trackedSlotCount(store: *const LirStore, layouts: *const layout_mod.Store, param: LIR.LocalId) ?u32 {
-    const value = store.getLocal(param);
-    if (value.product != .none) return null;
-    const layout = layouts.getLayout(value.layout_idx);
-    if (layout.tag != .struct_ or !layouts.layoutContainsRefcounted(layout)) return null;
-    const count = layouts.ownershipSlotCount(value.layout_idx);
+    const fields = ProductFields.of(store, layouts, param) orelse return null;
+    if (!layouts.layoutContainsRefcounted(layouts.getLayout(fields.layout_idx))) return null;
+    const count = fields.slotCount();
     if (count == 0 or count > 64) return null;
     return count;
 }
 
-/// Every ownership slot of a tracked layout.
+/// Every ownership slot of a tracked product.
 pub fn allSlots(slot_count: u32) u64 {
     return if (slot_count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(slot_count)) - 1;
 }
 
-/// The ownership slots of `layout_idx` that hold refcounted units.
-pub fn refcountedSlots(gpa: Allocator, layouts: *const layout_mod.Store, layout_idx: layout_mod.Idx) Allocator.Error!u64 {
+/// The ownership slots of `product`, a product of at most 64 slots, that
+/// hold refcounted units.
+pub fn refcountedSlots(gpa: Allocator, store: *const LirStore, layouts: *const layout_mod.Store, product: LIR.LocalId) Allocator.Error!u64 {
     var slots = std.ArrayList(layout_mod.Store.RcSlot).empty;
     defer slots.deinit(gpa);
-    try layouts.appendRcSlots(gpa, layout_idx, 0, &slots);
+    try ProductFields.of(store, layouts, product).?.appendRcSlots(gpa, &slots);
     var mask: u64 = 0;
     for (slots.items) |slot| mask |= @as(u64, 1) << @intCast(slot.slot);
     return mask;
 }
 
-/// The ownership slots of `source_layout` a read of field `field_index`
-/// into a local of `target_layout` observes.
-pub fn fieldSlots(layouts: *const layout_mod.Store, source_layout: layout_mod.Idx, field_index: u32, target_layout: layout_mod.Idx) u64 {
-    const count = layouts.ownershipSlotCount(target_layout);
-    if (count == 0) return 0;
-    const first = layouts.ownershipSlotBase(source_layout, field_index);
-    return allSlots(count) << @intCast(first);
+/// The ownership slots of `source`, a product of at most 64 slots, a read of
+/// its field `field_index` into `target` observes.
+pub fn fieldSlots(store: *const LirStore, layouts: *const layout_mod.Store, source: LIR.LocalId, field_index: u32, target: LIR.LocalId) u64 {
+    const fields = ProductFields.of(store, layouts, source).?;
+    const first = fields.slotBase(field_index);
+    const count = if (fields.shape != null)
+        fields.slotBase(field_index + 1) - first
+    else
+        layouts.ownershipSlotCount(store.getLocal(target).layout_idx);
+    return if (count == 0) 0 else allSlots(count) << @intCast(first);
 }
 
-/// One tracked borrowed parameter: a plain struct position of a procedure
+/// Whether two locals of one procedure have the same ownership slots.
+pub fn sameSlots(store: *const LirStore, a: LIR.LocalId, b: LIR.LocalId) bool {
+    const left = store.getLocal(a);
+    const right = store.getLocal(b);
+    return left.layout_idx == right.layout_idx and left.product == right.product;
+}
+
+/// How the ownership slots of a direct call's argument lie in the callee's
+/// parameter.
+pub const ParamSlots = union(enum) {
+    /// The two have one committed struct layout, so the same slots.
+    same,
+    /// The parameter's slot holding each of the argument's slots
+    /// (`LIR.CallExtra.param_slots`).
+    held_in: LIR.U32Span,
+
+    /// Null when the call does not say, or the argument has more than 64
+    /// slots.
+    pub fn of(store: *const LirStore, layouts: *const layout_mod.Store, call: *const DirectCall, position: usize) ?ParamSlots {
+        if (store.positionGroup(store.stmtRowOrDefault(call.extra).param_slots, position)) |slots| {
+            return if (slots.len > 64) null else .{ .held_in = slots };
+        }
+        const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
+        if (position >= GuardedList.borrowLen(params)) return null;
+        const layout_idx = store.getLocal(GuardedList.at(store.getLocalSpan(call.args), position)).layout_idx;
+        if (store.getLocal(GuardedList.at(params, position)).layout_idx != layout_idx) return null;
+        if (layouts.getLayout(layout_idx).tag != .struct_ or layouts.ownershipSlotCount(layout_idx) > 64) return null;
+        return .same;
+    }
+
+    /// The argument's slots that `param_reads`, a set of the parameter's
+    /// slots, reads.
+    pub fn read(self: ParamSlots, store: *const LirStore, param_reads: u64) u64 {
+        const slots = switch (self) {
+            .same => return param_reads,
+            .held_in => |span| store.getU32Span(span),
+        };
+        var arg_reads: u64 = 0;
+        for (0..GuardedList.borrowLen(slots)) |slot| {
+            if ((param_reads >> @intCast(GuardedList.at(slots, slot))) & 1 != 0) arg_reads |= @as(u64, 1) << @intCast(slot);
+        }
+        return arg_reads;
+    }
+};
+
+/// The parameter's slots the object defining `spec`, a body-less external
+/// procedure, published `position` as reading, or null when it published
+/// none unread.
+fn publishedReads(store: *const LirStore, spec: *const LIR.LirProcSpec, position: usize) ?u64 {
+    const unread = store.getU32Span(store.positionGroup(spec.rc_param_unread_slots, position) orelse return null);
+    var reads = ~@as(u64, 0);
+    for (0..GuardedList.borrowLen(unread)) |index| reads &= ~(@as(u64, 1) << @intCast(GuardedList.at(unread, index)));
+    return reads;
+}
+
+/// One tracked borrowed parameter: a product position of a procedure
 /// whose signature is not pinned. `mask` holds the slots it reads directly.
 pub const Entry = struct {
     proc: u32,
@@ -93,12 +155,14 @@ pub const Summary = struct {
         from: u32,
         /// The callee's entry for the forwarded position.
         to: u32,
+        /// Where the forwarded parameter's slots lie in the callee's.
+        slots: ParamSlots,
     };
 
     pub const ProcState = enum(u8) { pending, solving, published };
 
     /// Every borrowed position of a procedure without a pinned signature
-    /// whose parameter is a refcounted plain struct of at most 64 slots.
+    /// whose parameter is a refcounted product of at most 64 slots.
     pub fn init(
         gpa: Allocator,
         store: *const LirStore,
@@ -153,27 +217,36 @@ pub const Summary = struct {
         return null;
     }
 
-    /// Record that entry `from` passes `arg` to `callee` at `position`.
-    /// False means the call may read every slot: the position is not a
-    /// tracked borrowed position of a parameter with `arg`'s layout. Entries
-    /// must record their forwards in entry order.
+    /// Record that entry `from` passes its parameter to `call`'s callee at
+    /// `position`. False means the call may read every slot: the position is
+    /// not a tracked borrowed position, or the call does not say how the two
+    /// parameters' slots correspond. Entries must record their forwards in
+    /// entry order.
     pub fn addForward(
         self: *Summary,
         gpa: Allocator,
         store: *const LirStore,
+        layouts: *const layout_mod.Store,
+        solution: *const arc_solve.Solution,
         from: u32,
-        callee: LIR.LirProcSpecId,
-        arg: LIR.LocalId,
+        call: *const DirectCall,
         position: usize,
     ) Allocator.Error!bool {
-        const callee_params = store.getLocalSpan(store.getProcSpecImmediate(callee).args);
-        if (position >= GuardedList.borrowLen(callee_params)) return false;
-        if (store.getLocal(GuardedList.at(callee_params, position)).layout_idx != store.getLocal(arg).layout_idx) return false;
-        const to = self.entryAt(@backingInt(callee), position) orelse return false;
+        const slots = ParamSlots.of(store, layouts, call, position) orelse return false;
+        const callee = @backingInt(call.proc);
+        const spec = store.getProcSpecImmediate(call.proc);
+        if (spec.external) {
+            const reads = publishedReads(store, spec, position) orelse return false;
+            if (!lendsOnly(solution, callee, @intCast(position))) return false;
+            const entry = &self.entries.items[from];
+            entry.mask |= slots.read(store, reads) & allSlots(entry.slot_count);
+            return true;
+        }
+        const to = self.entryAt(callee, position) orelse return false;
         if (self.forwards.items.len != 0 and self.forwards.items[self.forwards.items.len - 1].from > from) {
             base.invariant("ARC read-slot forwards were recorded out of entry order", .{});
         }
-        try self.forwards.append(gpa, .{ .from = from, .to = to });
+        try self.forwards.append(gpa, .{ .from = from, .to = to, .slots = slots });
         return true;
     }
 
@@ -198,16 +271,31 @@ pub const Summary = struct {
         return !(sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0);
     }
 
-    /// The slots `callee` may read of the struct it borrows at `position`,
-    /// or null when that is not yet known to be fewer than every slot: the
-    /// callee's component is unpublished, or its final signature does not
-    /// borrow the position.
-    pub fn paramReads(self: *const Summary, solution: *const arc_solve.Solution, callee: LIR.LirProcSpecId, position: usize) ?u64 {
-        const callee_index = @backingInt(callee);
-        if (callee_index >= self.states.len or self.states[callee_index] != .published) return null;
-        if (position >= arc_sig.tracked_param_count or !lendsOnly(solution, callee_index, @intCast(position))) return null;
-        const entry_index = self.entryAt(callee_index, position) orelse return null;
-        return self.entries.items[entry_index].mask;
+    /// The slots of its argument at `position` that `call`'s callee may
+    /// read, or null when that is not yet known to be fewer than every slot:
+    /// the callee's component is unpublished, its final signature does not
+    /// borrow the position, or the call does not say how the argument's slots
+    /// lie in the parameter.
+    pub fn argReads(
+        self: *const Summary,
+        store: *const LirStore,
+        layouts: *const layout_mod.Store,
+        solution: *const arc_solve.Solution,
+        call: *const DirectCall,
+        position: usize,
+    ) ?u64 {
+        const callee = @backingInt(call.proc);
+        if (callee >= self.states.len or position >= arc_sig.tracked_param_count) return null;
+        const spec = store.getProcSpecImmediate(call.proc);
+        const reads = if (spec.external)
+            publishedReads(store, spec, position) orelse return null
+        else if (self.states[callee] == .published)
+            self.entries.items[self.entryAt(callee, position) orelse return null].mask
+        else
+            return null;
+        if (!lendsOnly(solution, callee, @intCast(position))) return null;
+        const slots = ParamSlots.of(store, layouts, call, position) orelse return null;
+        return slots.read(store, reads);
     }
 
     /// Solve the masks of the procedures of one call-graph component, whose
@@ -217,6 +305,7 @@ pub const Summary = struct {
     /// position the final signature does not borrow reads every slot.
     pub fn publishComponent(
         self: *Summary,
+        store: *const LirStore,
         solution: *const arc_solve.Solution,
         procs: []const u32,
     ) void {
@@ -232,7 +321,7 @@ pub const Summary = struct {
                         continue;
                     }
                     switch (self.states[target.proc]) {
-                        .published => entry.mask |= target.mask,
+                        .published => entry.mask |= forward.slots.read(store, target.mask),
                         .solving => intra = true,
                         .pending => base.invariant("ARC read slots forwarded into a component solved later", .{}),
                     }
@@ -250,7 +339,7 @@ pub const Summary = struct {
                         const target = self.entries.items[forward.to];
                         if (self.states[target.proc] != .solving or !lendsOnly(solution, target.proc, target.position)) continue;
                         const entry = &self.entries.items[entry_index];
-                        const merged = entry.mask | target.mask;
+                        const merged = entry.mask | forward.slots.read(store, target.mask);
                         if (merged == entry.mask) continue;
                         entry.mask = merged;
                         changed = true;
@@ -262,7 +351,8 @@ pub const Summary = struct {
     }
 
     /// Record in `solution` the rows of positions the final signatures still
-    /// borrow that name fewer than every refcounted slot.
+    /// borrow that name fewer than every refcounted slot, an external
+    /// procedure's being the ones its object published.
     pub fn writeRows(
         self: *Summary,
         gpa: Allocator,
@@ -270,7 +360,6 @@ pub const Summary = struct {
         layouts: *const layout_mod.Store,
         solution: *arc_solve.Solution,
     ) Allocator.Error!void {
-        if (self.entries.items.len == 0) return;
         const proc_count = self.first_entry.len - 1;
         var rows = std.ArrayList(arc_sig.ParamReadSlots).empty;
         defer rows.deinit(gpa);
@@ -278,15 +367,26 @@ pub const Summary = struct {
         errdefer gpa.free(spans);
         @memset(spans, .empty);
         for (0..proc_count) |proc_index| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
+            const spec = store.getProcSpecImmediate(proc);
+            const row_start = rows.items.len;
+            if (spec.external and spec.rc_param_unread_slots.len != 0) {
+                for (0..arc_sig.tracked_param_count) |position| {
+                    if (solution.sigs[proc_index].paramMode(position) != .borrowed) continue;
+                    const reads = publishedReads(store, spec, position) orelse continue;
+                    try rows.append(gpa, .{ .position = @intCast(position), .slots = reads });
+                }
+                if (rows.items.len != row_start) spans[proc_index] = .{ .start = @intCast(row_start), .len = @intCast(rows.items.len - row_start) };
+                continue;
+            }
             const proc_entries = self.entriesOf(proc_index);
             if (proc_entries.len == 0) continue;
             if (self.states[proc_index] != .published) base.invariant("ARC read slots of a procedure no component published", .{});
-            const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
-            const row_start = rows.items.len;
+            const params = store.getLocalSpan(spec.args);
             for (proc_entries) |entry| {
                 if (solution.sigs[proc_index].paramMode(entry.position) != .borrowed) continue;
                 const param = GuardedList.at(params, entry.position);
-                const refcounted = try refcountedSlots(gpa, layouts, store.getLocal(param).layout_idx);
+                const refcounted = try refcountedSlots(gpa, store, layouts, param);
                 if (entry.mask & refcounted == refcounted) continue;
                 try rows.append(gpa, .{ .position = entry.position, .slots = entry.mask & refcounted });
             }

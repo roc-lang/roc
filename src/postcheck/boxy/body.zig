@@ -3720,7 +3720,7 @@ pub const Builder = struct {
                 const all = try self.callArgs(values, call.target, call.inputs);
                 defer self.allocator.free(all);
                 const target = try self.localOf(ret, .frame);
-                try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(call.target).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
+                try self.emitWorkerCall(target, call.target, 0, params, all);
                 break :blk target;
             },
             .structural => |method| blk: {
@@ -7453,8 +7453,96 @@ pub const Builder = struct {
         if (table) |local| all[captures.len + args.len] = local;
         if (reuse) |local| all[all.len - 1] = local;
         const target = try self.localOf(ret, .frame);
-        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(target_worker).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
+        try self.emitWorkerCall(target, target_worker, captures.len, params, all);
         try self.pushValue(try self.adaptValue(target, ret, result_ty));
+    }
+
+    /// Emit a direct call of `callee` into `target`, with `args`: the
+    /// `capture_count` values a local procedure captures, then the explicit
+    /// arguments, values of `arg_types`, then the hidden ones.
+    pub fn emitWorkerCall(self: *Builder, target: LocalId, callee: WorkerId, capture_count: usize, arg_types: []const TypeId, args: []const LocalId) Allocator.Error!void {
+        const worker = self.program.worker(callee).*;
+        if (worker.params.len != arg_types.len) invariant("a direct call's arity differs from its worker's");
+        var groups: std.ArrayList(u32) = .empty;
+        defer groups.deinit(self.allocator);
+        // A captured value's type is its worker's own.
+        for (worker.capture_types[0..capture_count], 0..) |ty, position| try self.appendParamSlots(&groups, position, args[position], ty, ty);
+        for (arg_types, worker.params, capture_count..) |arg_ty, param_ty, position| try self.appendParamSlots(&groups, position, args[position], arg_ty, param_ty);
+        try self.emitLinear(.{ .assign_call = .{
+            .target = target,
+            .proc = worker.proc,
+            .args = try self.store.addLocalSpan(args),
+            .extra = try self.store.addOptionalStmtRow(LIR.CallExtra, .{ .param_slots = try self.store.addU32Span(groups.items) }),
+            .next = undefined,
+        } });
+    }
+
+    /// Append to `groups` where the ownership slots of `arg`, a value of
+    /// `arg_ty` passed at `position`, lie in a parameter of type `param_ty`
+    /// (`LIR.CallExtra.param_slots`), when that parameter is a dynamic
+    /// product. A field both types name, or both tuples have, is one field;
+    /// any other field of the argument is in the parameter's rest. A field
+    /// whose type is open in the parameter is one slot there.
+    fn appendParamSlots(self: *Builder, groups: *std.ArrayList(u32), position: usize, arg: LocalId, arg_ty: TypeId, param_ty: TypeId) Allocator.Error!void {
+        if (try self.closed(param_ty)) return;
+        const param = try self.structuralType(param_ty);
+        var param_has_rest = false;
+        const param_names: []const types.Field = switch (self.program.store.get(param)) {
+            .record => |record| blk: {
+                param_has_rest = record.ext.get() != null;
+                break :blk self.program.store.fieldSpan(record.fields);
+            },
+            .tuple => &.{},
+            .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => return,
+        };
+        const layouts = &self.program.result.layouts;
+        const value = self.store.getLocal(arg);
+        const shape: ?LIR.ProductShape = if (value.product == .none) null else self.store.stmtRow(value.product);
+        if (shape == null) {
+            const arg_layout = layouts.getLayout(value.layout_idx);
+            if (arg_layout.tag != .struct_ or !layouts.layoutContainsRefcounted(arg_layout)) return;
+        }
+        const slot_count = if (shape) |known| collections.GuardedList.at(self.store.getU32Span(known.slots), known.layouts.len) else layouts.ownershipSlotCount(value.layout_idx);
+
+        const param_fields = try self.structComponentTypes(param);
+        defer self.allocator.free(param_fields);
+        const param_first = try self.allocator.alloc(u32, param_fields.len + 1);
+        defer self.allocator.free(param_first);
+        param_first[0] = 0;
+        for (param_fields, 0..) |field, index| {
+            const field_layout = if (try self.closed(field)) try self.program.layouts.layoutOf(field) else try layouts.dynamicLayout();
+            param_first[index + 1] = param_first[index] + layouts.ownershipSlotCount(field_layout);
+        }
+        const rest_slot = param_first[param_fields.len];
+
+        const given = try self.structuralType(arg_ty);
+        const given_names: []const types.Field = switch (self.program.store.get(given)) {
+            .record => |record| self.program.store.fieldSpan(record.fields),
+            .tuple => &.{},
+            .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a product parameter's argument is no product"),
+        };
+        const given_fields = try self.structComponentTypes(given);
+        defer self.allocator.free(given_fields);
+
+        const start = groups.items.len;
+        try groups.appendSlice(self.allocator, &.{ @intCast(position), slot_count });
+        // An open row's own rest, the argument's last slot, is in the
+        // parameter's.
+        try groups.appendNTimes(self.allocator, rest_slot, slot_count);
+        const slots = groups.items[start + 2 ..];
+        for (given_fields, 0..) |field, index| {
+            const param_index = if (given_names.len == 0) index else for (param_names, 0..) |param_name, param_index| {
+                if (param_name.name == given_names[index].name) break param_index;
+            } else {
+                if (!param_has_rest) invariant("a closed row's parameter lacks a field of its argument");
+                continue;
+            };
+            const first = if (shape) |known| collections.GuardedList.at(self.store.getU32Span(known.slots), index) else layouts.ownershipSlotBase(value.layout_idx, @intCast(index));
+            const count = if (shape) |known| collections.GuardedList.at(self.store.getU32Span(known.slots), index + 1) - first else layouts.ownershipSlotCount(try self.program.layouts.layoutOf(field));
+            const whole = !try self.closed(param_fields[param_index]);
+            if (!whole and count != param_first[param_index + 1] - param_first[param_index]) invariant("a closed field's slots differ between an argument and its parameter");
+            for (slots[first..][0..count], 0..) |*slot, offset| slot.* = param_first[param_index] + if (whole) 0 else @as(u32, @intCast(offset));
+        }
     }
 
     /// Whether the table of worker `callee` at `inputs` is this worker's own
@@ -9963,8 +10051,7 @@ pub const Builder = struct {
         const args = if (reuse) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
         defer self.allocator.free(args);
         const target = try self.localOf(ret, .frame);
-        const proc = self.program.worker(target_worker).proc;
-        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = proc, .args = try self.store.addLocalSpan(args), .next = undefined } });
+        try self.emitWorkerCall(target, target_worker, 0, arg_types, args);
         try self.pushValue(try self.adaptValue(target, ret, result_ty));
     }
 
@@ -12447,7 +12534,12 @@ pub const Builder = struct {
                 const all = if (slot) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
                 defer self.allocator.free(all);
                 const target = try self.localOf(instance.ret, .frame);
-                try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker_id).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
+                const arg_types = switch (self.program.store.get(call_fn)) {
+                    .function => |function| try self.allocator.dupe(TypeId, self.program.store.span(function.args)),
+                    .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a dispatched call's callable type is not a function type"),
+                };
+                defer self.allocator.free(arg_types);
+                try self.emitWorkerCall(target, worker_id, 0, arg_types, all);
                 return try self.adaptValue(target, instance.ret, result_ty);
             },
             .evidence_dependent => |dependent| {

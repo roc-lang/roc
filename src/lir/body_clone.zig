@@ -2217,10 +2217,18 @@ pub fn CallResultFusion(comptime Spec: type) type {
                 .args = try self.store.addLocalSpan(self.args.items),
                 .extra = try self.store.addOptionalStmtRow(LIR.CallExtra, .{
                     .is_cold = self.store.stmtRowOrDefault(call.extra).is_cold,
+                    .param_slots = try self.store.movePositionGroups(self.store.stmtRowOrDefault(call.extra).param_slots, AfterLeadingArg{}),
                 }),
                 .next = site.consumer.next,
             } }, origin);
         }
+
+        /// Where a fused call's own arguments are, after its leading one.
+        const AfterLeadingArg = struct {
+            pub fn newPosition(_: AfterLeadingArg, position: u32) ?u32 {
+                return position + 1;
+            }
+        };
 
         fn variant(self: *Self, key: Spec.VariantKey) Allocator.Error!LIR.LirProcSpecId {
             if (self.variants.get(key)) |existing| return existing;
@@ -3092,11 +3100,13 @@ pub fn BodyCloner(comptime Rewriter: type) type {
             return if (maybe) |local| try self.mapLocal(local) else null;
         }
 
-        /// The extra fields a call's clone carries: its cold-path flag.
+        /// The extra fields a call's clone carries: its cold-path flag and
+        /// where its arguments' slots lie in the callee's parameters.
         pub fn mapCallExtra(self: *Self, id: LIR.StmtRowId(LIR.CallExtra)) Allocator.Error!LIR.StmtRowId(LIR.CallExtra) {
             const extra = self.store.stmtRowOrDefault(id);
             return self.store.addOptionalStmtRow(LIR.CallExtra, .{
                 .is_cold = extra.is_cold,
+                .param_slots = extra.param_slots,
             });
         }
 

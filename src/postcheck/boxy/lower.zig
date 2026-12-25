@@ -184,6 +184,9 @@ pub const ExportInterface = struct {
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: []const u32 = &.{},
+    /// The slots of its borrowed product parameters the worker never reads
+    /// (`LIR.LirProcSpec.rc_param_unread_slots`).
+    rc_param_unread_slots: []const u32 = &.{},
     may_leave_pending: bool = false,
     tail_carry: bool = false,
     /// The outcome table of the outcome-restitution variant the worker's
@@ -274,6 +277,7 @@ pub const ExportInterfaces = struct {
         while (entries.next()) |entry| {
             var owned = entry.value_ptr.*;
             owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, owned.rc_ret_conditions);
+            owned.rc_param_unread_slots = try self.arena.allocator().dupe(u32, owned.rc_param_unread_slots);
             owned.rc_outcomes = try self.arena.allocator().dupe(u32, owned.rc_outcomes);
             owned.table_needs = try self.arena.allocator().dupe(u8, owned.table_needs);
             owned.slot_fills = try self.arena.allocator().dupe(u32, owned.slot_fills);
@@ -287,6 +291,7 @@ pub const ExportInterfaces = struct {
         defer self.mutex.unlock(self.io);
         var owned = interface;
         owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, interface.rc_ret_conditions);
+        owned.rc_param_unread_slots = try self.arena.allocator().dupe(u32, interface.rc_param_unread_slots);
         owned.rc_outcomes = try self.arena.allocator().dupe(u32, interface.rc_outcomes);
         owned.table_needs = try self.arena.allocator().dupe(u8, interface.table_needs);
         owned.slot_fills = try self.arena.allocator().dupe(u32, interface.slot_fills);
@@ -303,6 +308,9 @@ pub const ExportInterfaces = struct {
         defer self.mutex.unlock(self.io);
         const conditions = try self.arena.allocator().alloc(u32, collections.GuardedList.borrowLen(words));
         for (conditions, 0..) |*word, index| word.* = collections.GuardedList.at(words, index);
+        const unread_words = store.getU32Span(spec.rc_param_unread_slots);
+        const unread_slots = try self.arena.allocator().alloc(u32, collections.GuardedList.borrowLen(unread_words));
+        for (unread_slots, 0..) |*word, index| word.* = collections.GuardedList.at(unread_words, index);
         const outcome_words = store.getU32Span(spec.rc_outcomes);
         const outcomes = try self.arena.allocator().alloc(u32, collections.GuardedList.borrowLen(outcome_words));
         for (outcomes, 0..) |*word, index| word.* = collections.GuardedList.at(outcome_words, index);
@@ -315,6 +323,7 @@ pub const ExportInterfaces = struct {
             .rc_ret_unique = spec.rc_ret_unique,
             .rc_ret_unique_fields = spec.rc_ret_unique_fields,
             .rc_ret_conditions = conditions,
+            .rc_param_unread_slots = unread_slots,
             .may_leave_pending = spec.may_leave_pending,
             .tail_carry = spec.tail_carry,
             .rc_outcomes = outcomes,
@@ -1800,6 +1809,9 @@ pub const Program = struct {
         proc.nonescaping_fn_params = interface.nonescaping_fn_params;
         proc.capture_reuse_fn_params = interface.capture_reuse_fn_params;
         proc.rc_ret_conditions = self.result.store.addU32Span(interface.rc_ret_conditions) catch |err| switch (err) {
+            error.OutOfMemory => invariant("out of memory binding an imported worker's interface"),
+        };
+        proc.rc_param_unread_slots = self.result.store.addU32Span(interface.rc_param_unread_slots) catch |err| switch (err) {
             error.OutOfMemory => invariant("out of memory binding an imported worker's interface"),
         };
         proc.rc_outcomes = self.result.store.addU32Span(interface.rc_outcomes) catch |err| switch (err) {

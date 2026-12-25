@@ -4582,6 +4582,8 @@ fn summarizeParamReads(
     gpa: Allocator,
     analysis: *Analysis,
     store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
     summary: *arc_read_slots.Summary,
     entry_index: u32,
     param: LIR.LocalId,
@@ -4601,12 +4603,13 @@ fn summarizeParamReads(
     for (candidate.whole_uses.items) |stmt| {
         const node = store.getCFStmtImmediate(stmt);
         if (node.* != .assign_call) return entry.readsAll();
-        const call = node.assign_call;
+        const call = &node.assign_call;
         const args = store.getLocalSpan(call.args);
         for (0..GuardedList.borrowLen(args)) |position| {
             const arg = GuardedList.at(args, position);
             if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
-            if (!try summary.addForward(gpa, store, entry_index, call.proc, arg, position)) return summary.entries.items[entry_index].readsAll();
+            if (!arc_read_slots.sameSlots(store, arg, param) or
+                !try summary.addForward(gpa, store, layouts, solution, entry_index, call, position)) return entry.readsAll();
         }
     }
 }
@@ -4626,6 +4629,7 @@ fn slotRangeMask(range: SlotRange) u64 {
 /// inline representation.
 fn wholeUseObservation(
     store: *const LirStore,
+    layouts: *const layout_mod.Store,
     solution: *const arc_solve.Solution,
     read_summary: *const arc_read_slots.Summary,
     owned_benefits: []const arc_sig.ParamMask,
@@ -4639,21 +4643,20 @@ fn wholeUseObservation(
     const every_piece = ~@as(u64, 0);
     const node = store.getCFStmtImmediate(stmt);
     if (node.* != .assign_call) return every_piece;
-    const call = node.assign_call;
+    const call = &node.assign_call;
     if (solution.tailCallAt(owner, stmt) != null) return every_piece;
-    const local_layout = store.getLocal(local).layout_idx;
     const args = store.getLocalSpan(call.args);
     var read_slots: u64 = 0;
     var passed = false;
     for (0..GuardedList.borrowLen(args)) |position| {
         const arg = GuardedList.at(args, position);
         if (analysis.isView(arg) or analysis.resolveRoot(arg) != local) continue;
-        if (store.getLocal(arg).layout_idx != local_layout) return every_piece;
+        if (!arc_read_slots.sameSlots(store, arg, local)) return every_piece;
         // A callee whose owned variant takes a field of this position is a
         // mandatory variant for a dying container, which moves it whole.
         const bit = arc_sig.paramBit(position) orelse return every_piece;
         if ((owned_benefits[@backingInt(call.proc)] & bit) != 0) return every_piece;
-        read_slots |= read_summary.paramReads(solution, call.proc, position) orelse return every_piece;
+        read_slots |= read_summary.argReads(store, layouts, solution, call, position) orelse return every_piece;
         passed = true;
     }
     if (!passed) return every_piece;
@@ -5157,7 +5160,7 @@ pub fn compute(
         candidate.own_read_count = @intCast(candidate.reads.items.len);
     }
 
-    // Classification recorded every occurrence of each borrowed struct
+    // Classification recorded every occurrence of each borrowed product
     // parameter on its candidate, which is all its read slots need (design.md
     // "Borrowed Read Slots"). Each component's slots are solved once its
     // signatures are final, before any caller is solved, so a whole use by a
@@ -5171,7 +5174,7 @@ pub fn compute(
         const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
         for (first..first + count) |entry_index| {
             const param = GuardedList.at(params, read_summary.entries.items[entry_index].position);
-            try summarizeParamReads(gpa, &analysis, store, &read_summary, @intCast(entry_index), param);
+            try summarizeParamReads(gpa, &analysis, store, layouts, solution, &read_summary, @intCast(entry_index), param);
         }
     }
     try read_summary.finishForwards(gpa);
@@ -6130,7 +6133,7 @@ pub fn compute(
                         const observed = if (entry.view or union_root != null)
                             ~@as(u64, 0)
                         else
-                            wholeUseObservation(store, solution, &read_summary, result.owned_only_param_benefits, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
+                            wholeUseObservation(store, layouts, solution, &read_summary, result.owned_only_param_benefits, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
                             slot.value_ptr.bit |= observed;
@@ -7104,7 +7107,7 @@ pub fn compute(
             component_totals[proc_index] = 0;
             if (mask != 0) solution.ownParams(proc, mask);
         }
-        read_summary.publishComponent(solution, scc_procs);
+        read_summary.publishComponent(store, solution, scc_procs);
     }
     try read_summary.writeRows(gpa, store, layouts, solution);
     // Materialize only equivalences whose representative holds a committed

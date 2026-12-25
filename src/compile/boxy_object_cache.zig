@@ -24,7 +24,7 @@ const compiler_identity = @import("compiler_identity");
 const Allocator = std.mem.Allocator;
 
 /// The entry format: bumped whenever `encode`'s layout changes.
-pub const format_version: u32 = 34;
+pub const format_version: u32 = 35;
 
 const magic = "RBXO";
 
@@ -141,6 +141,10 @@ pub const ExportRecord = struct {
     /// (`LIR.LirProcSpec.takesTailCarry`): an importer's calls pass it one.
     tail_carry: bool,
     rc_ret_conditions: []const u32,
+    /// The slots of its borrowed product parameters the worker never reads
+    /// (`LIR.LirProcSpec.rc_param_unread_slots`), which an importer's call
+    /// may have given away.
+    rc_param_unread_slots: []const u32 = &.{},
     /// The outcome table of the outcome-restitution variant the object
     /// publishes for the worker, as discriminant and mask word pairs
     /// (`LIR.LirProcSpec.rc_outcomes`); empty when it publishes none. The
@@ -196,13 +200,16 @@ pub fn exportRecordsDigest(allocator: Allocator, records: []const ExportRecord) 
         }
     }.lessThan);
     var hasher = base.Sha256.init(.{});
-    hasher.update("roc.boxy.export_records.v7");
+    hasher.update("roc.boxy.export_records.v8");
     for (sorted) |record| {
         hasher.update(&record.identity);
         inline for (.{ record.rc_borrowed_params, record.rc_ret_lenders, record.rc_read_only_params, record.rc_checked_params, record.rc_ret_unique_fields }) |word| hasher.update(std.mem.asBytes(&word));
         hasher.update(&[_]u8{ @intFromBool(record.rc_ret_borrowed), @intFromBool(record.rc_ret_unique), @intFromBool(record.may_leave_pending), @intFromBool(record.tail_carry) });
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.rc_ret_conditions.len))));
         hasher.update(std.mem.sliceAsBytes(record.rc_ret_conditions));
+        // An importer's calls may give away what these parameters leave.
+        hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.rc_param_unread_slots.len))));
+        hasher.update(std.mem.sliceAsBytes(record.rc_param_unread_slots));
         // An importer's calls may demand the published outcome variant.
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.rc_outcomes.len))));
         hasher.update(std.mem.sliceAsBytes(record.rc_outcomes));
@@ -335,6 +342,8 @@ pub fn encodeParts(allocator: Allocator, entry: Entry) Allocator.Error!Encoded {
         try bytes.append(allocator, @intFromBool(record.tail_carry));
         try appendU32(&bytes, allocator, @intCast(record.rc_ret_conditions.len));
         for (record.rc_ret_conditions) |word| try appendU32(&bytes, allocator, word);
+        try appendU32(&bytes, allocator, @intCast(record.rc_param_unread_slots.len));
+        for (record.rc_param_unread_slots) |word| try appendU32(&bytes, allocator, word);
         try appendU32(&bytes, allocator, @intCast(record.rc_outcomes.len));
         for (record.rc_outcomes) |word| try appendU32(&bytes, allocator, word);
         try appendU64(&bytes, allocator, record.nonescaping_fn_params);
@@ -394,7 +403,7 @@ pub fn piecesKey(image_key: Key) Key {
 /// needs: its identity, seven 64-bit masks, six flags, and its condition
 /// count, outcome-word count, needs length, slot fill count and template
 /// position.
-const min_export_record_size = 32 + 7 * @sizeOf(u64) + 6 + 5 * @sizeOf(u32);
+const min_export_record_size = 32 + 7 * @sizeOf(u64) + 6 + 6 * @sizeOf(u32);
 
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);
@@ -444,6 +453,7 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
     var decoded_exports: usize = 0;
     errdefer for (exports[0..decoded_exports]) |record| {
         allocator.free(record.rc_ret_conditions);
+        allocator.free(record.rc_param_unread_slots);
         allocator.free(record.rc_outcomes);
         allocator.free(record.table_needs);
         allocator.free(record.slot_fills);
@@ -468,6 +478,11 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         const conditions = try allocator.alloc(u32, condition_count);
         errdefer allocator.free(conditions);
         for (conditions) |*word| word.* = reader.word32();
+        const unread_count = reader.word32();
+        reader.expectCount(unread_count, @sizeOf(u32));
+        const unread_slots = try allocator.alloc(u32, unread_count);
+        errdefer allocator.free(unread_slots);
+        for (unread_slots) |*word| word.* = reader.word32();
         const outcome_count = reader.word32();
         reader.expectCount(outcome_count, @sizeOf(u32));
         const outcomes = try allocator.alloc(u32, outcome_count);
@@ -484,6 +499,7 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         errdefer allocator.free(fills);
         for (fills) |*word| word.* = reader.word32();
         record.rc_ret_conditions = conditions;
+        record.rc_param_unread_slots = unread_slots;
         record.rc_outcomes = outcomes;
         record.table_needs = needs;
         record.slot_fills = fills;
@@ -584,6 +600,7 @@ pub fn deinitEntry(allocator: Allocator, entry: Entry) void {
 pub fn deinitEntryView(allocator: Allocator, entry: Entry) void {
     for (entry.exports) |record| {
         allocator.free(record.rc_ret_conditions);
+        allocator.free(record.rc_param_unread_slots);
         allocator.free(record.rc_outcomes);
         allocator.free(record.table_needs);
         allocator.free(record.slot_fills);
@@ -717,7 +734,7 @@ test "a Boxy object entry round-trips through its bytes" {
     const conditions = [_]u32{ 3, 9 };
     var entry: Entry = .{
         .exports = &.{
-            .{ .identity = @splat(1), .rc_borrowed_params = 5, .rc_ret_lenders = 1, .rc_read_only_params = 4, .rc_checked_params = 1, .rc_ret_unique_fields = 0, .rc_ret_borrowed = true, .rc_ret_unique = false, .may_leave_pending = true, .tail_carry = false, .rc_ret_conditions = &conditions, .rc_outcomes = &.{ 0, 0, 1, 1 }, .nonescaping_fn_params = 6, .capture_reuse_fn_params = 2, .template = .some(6), .visible = true },
+            .{ .identity = @splat(1), .rc_borrowed_params = 5, .rc_ret_lenders = 1, .rc_read_only_params = 4, .rc_checked_params = 1, .rc_ret_unique_fields = 0, .rc_ret_borrowed = true, .rc_ret_unique = false, .may_leave_pending = true, .tail_carry = false, .rc_ret_conditions = &conditions, .rc_param_unread_slots = &.{ 2, 1, 0 }, .rc_outcomes = &.{ 0, 0, 1, 1 }, .nonescaping_fn_params = 6, .capture_reuse_fn_params = 2, .template = .some(6), .visible = true },
             .{ .identity = @splat(2), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 2, .rc_ret_borrowed = false, .rc_ret_unique = true, .may_leave_pending = false, .tail_carry = true, .rc_ret_conditions = &.{} },
             // A template the object names without emitting its worker.
             .{ .identity = @splat(9), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_checked_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{}, .template = .some(11), .procedure = false },
@@ -790,6 +807,9 @@ test "an export records digest is a function of the records in identity order" {
     try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
     changed = second;
     changed.rc_ret_conditions = &.{1};
+    try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
+    changed = second;
+    changed.rc_param_unread_slots = &.{ 0, 1, 0 };
     try std.testing.expect(!std.mem.eql(u8, &baseline, &try exportRecordsDigest(allocator, &.{ first, changed })));
     changed = second;
     changed.rc_outcomes = &.{ 1, 1 };
@@ -936,6 +956,7 @@ test "a Boxy object export digest round-trip releases every failed allocation" {
                 .may_leave_pending = true,
                 .tail_carry = true,
                 .rc_ret_conditions = &.{ 3, 9 },
+                .rc_param_unread_slots = &.{ 0, 1, 1 },
                 .rc_outcomes = &.{ 0, 2 },
                 .nonescaping_fn_params = 3,
                 .capture_reuse_fn_params = 1,

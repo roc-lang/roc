@@ -4,7 +4,8 @@
 //! to it must not retain `s.bytes`. The list handed to `List.set` therefore
 //! stays unique and is updated in place. This holds regardless of how large
 //! `advance`'s body is: the trailing `+ 0` must not change whether the list is
-//! retained before `List.set`.
+//! retained before `List.set`. It holds in every optimized build, whether or
+//! not it specializes.
 const std = @import("std");
 const collections = @import("collections");
 const layout = @import("layout");
@@ -34,12 +35,16 @@ fn source(comptime advance_result: []const u8) []const u8 {
     ;
 }
 
-/// Fails when any reachable statement increfs a local that is later passed as
+/// Whether a direct call of `proc` is a call of a `List.set` worker, which
+/// unspecialized code calls where specialized code has the low-level itself.
+fn isListSetWorker(store: *const lir.LirStore, proc: lir.LIR.LirProcSpecId) bool {
+    const name = store.procDebugName(proc) orelse return false;
+    return std.mem.eql(u8, name, "Builtin.List.set") or std.mem.startsWith(u8, name, "Builtin.List.set@");
+}
+
+/// How many reachable `incref`s retain a local that is passed as
 /// `List.set`'s list argument.
-fn expectListSetListNotRetained(
-    store: *const lir.LirStore,
-    _: *const layout.Store,
-) harness.LowerToLirHarnessError!void {
+fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usize {
     const allocator = std.testing.allocator;
     var set_lists = collections.DenseMap(lir.LIR.LocalId, void).init(allocator);
     defer set_lists.deinit();
@@ -58,8 +63,10 @@ fn expectListSetListNotRetained(
         const stmt = store.getCFStmt(id);
         if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
         if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {
-            const args = store.getLocalSpan(stmt.assign_low_level.args);
-            _ = try set_lists.getOrPut(GuardedList.at(args, 0));
+            _ = try set_lists.getOrPut(GuardedList.at(store.getLocalSpan(stmt.assign_low_level.args), 0));
+        }
+        if (stmt == .assign_call and isListSetWorker(store, stmt.assign_call.proc)) {
+            _ = try set_lists.getOrPut(GuardedList.at(store.getLocalSpan(stmt.assign_call.args), 0));
         }
         try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
     }
@@ -69,24 +76,44 @@ fn expectListSetListNotRetained(
         if (set_lists.get(value) != null) retained += 1;
     }
     try std.testing.expect(set_lists.count() > 0);
-    if (retained != 0) std.debug.print("{d} incref(s) of List.set's list argument\n", .{retained});
-    try std.testing.expectEqual(@as(usize, 0), retained);
+    return retained;
+}
+
+/// Fails when a reachable statement retains `List.set`'s list argument.
+fn expectListSetListNotRetained(
+    store: *const lir.LirStore,
+    _: *const layout.Store,
+) harness.LowerToLirHarnessError!void {
+    try std.testing.expectEqual(@as(usize, 0), try listSetRetains(store));
+}
+
+/// The optimized builds: `--opt=speed` and `--opt=size --specialize=yes`
+/// compile specialized code, and `--opt=size` and `--opt=speed
+/// --specialize=no` unspecialized code.
+const optimized_modes = [_]harness.LirLoweringOptions{
+    .{ .inline_mode = .wrappers },
+    .{ .inline_mode = .wrappers, .optimized_lir = true },
+    .{ .specialization_strategy = .boxy, .optimized_lir = true },
+};
+
+/// `--opt=dev`: unspecialized code whose every procedure takes its arguments
+/// owned, whatever its body does with them.
+const dev_mode: harness.LirLoweringOptions = .{ .specialization_strategy = .boxy, .owned_proc_signatures = true };
+
+fn expectInPlaceWhenOptimized(roc_source: []const u8) harness.LowerToLirHarnessError!void {
+    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListNotRetained);
+}
+
+fn expectRetainedWhenOptimized(roc_source: []const u8) harness.LowerToLirHarnessError!void {
+    for (optimized_modes) |mode| try harness.expectLirInspectionWithOptions(roc_source, mode, expectListSetListRetained);
 }
 
 test "issue 13702: a helper reading only tick does not retain the list before List.set" {
-    try harness.expectLirInspectionWithOptions(
-        source("x |> pad |> pad |> pad |> pad |> pad"),
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
+    try expectInPlaceWhenOptimized(source("x |> pad |> pad |> pad |> pad |> pad"));
 }
 
 test "issue 13702: a trailing + 0 in the helper does not retain the list before List.set" {
-    try harness.expectLirInspectionWithOptions(
-        source("(x |> pad |> pad |> pad |> pad |> pad) + 0"),
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
+    try expectInPlaceWhenOptimized(source("(x |> pad |> pad |> pad |> pad |> pad) + 0"));
 }
 
 /// The recursive shape from the issue: each step sets one byte of the
@@ -161,41 +188,6 @@ const returned_record_source =
     \\}
 ;
 
-/// How many reachable `incref`s retain a local that is later passed as
-/// `List.set`'s list argument.
-fn listSetRetains(store: *const lir.LirStore) harness.LowerToLirHarnessError!usize {
-    const allocator = std.testing.allocator;
-    var set_lists = collections.DenseMap(lir.LIR.LocalId, void).init(allocator);
-    defer set_lists.deinit();
-    var increfs: std.ArrayList(lir.LIR.LocalId) = .empty;
-    defer increfs.deinit(allocator);
-
-    var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
-    defer pending.deinit(allocator);
-    var seen = collections.DenseMap(lir.LIR.CFStmtId, void).init(allocator);
-    defer seen.deinit();
-    for (store.getProcSpecs()) |proc| {
-        if (proc.body.get()) |body| try pending.append(allocator, body);
-    }
-    while (pending.pop()) |id| {
-        if ((try seen.getOrPut(id)).found_existing) continue;
-        const stmt = store.getCFStmt(id);
-        if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
-        if (stmt == .assign_low_level and stmt.assign_low_level.op == .list_set) {
-            const args = store.getLocalSpan(stmt.assign_low_level.args);
-            _ = try set_lists.getOrPut(GuardedList.at(args, 0));
-        }
-        try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
-    }
-
-    var retained: usize = 0;
-    for (increfs.items) |value| {
-        if (set_lists.get(value) != null) retained += 1;
-    }
-    try std.testing.expect(set_lists.count() > 0);
-    return retained;
-}
-
 /// Fails unless some reachable statement increfs a local that is later
 /// passed as `List.set`'s list argument.
 fn expectListSetListRetained(
@@ -206,37 +198,77 @@ fn expectListSetListRetained(
 }
 
 test "issue 13702: a recursive step lending its old state to a tick-only helper does not retain the list" {
-    try harness.expectLirInspectionWithOptions(
-        recursive_source,
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
+    try expectInPlaceWhenOptimized(recursive_source);
 }
 
 test "issue 13702: a helper receiving a returned record whole and reading only tick does not retain the list" {
-    try harness.expectLirInspectionWithOptions(
-        returned_record_source,
-        .{ .inline_mode = .wrappers },
-        expectListSetListNotRetained,
-    );
+    try expectInPlaceWhenOptimized(returned_record_source);
 }
 
 test "issue 13702: a helper that reads the list keeps the retain before List.set" {
-    try harness.expectLirInspectionWithOptions(
+    try expectRetainedWhenOptimized(
         source("(x |> pad |> pad |> pad |> pad |> pad) + s.bytes.len() + 0"),
-        .{ .inline_mode = .wrappers },
-        expectListSetListRetained,
     );
 }
 
 test "issue 13702: a helper that lends the record to one reading the list keeps the retain" {
-    try harness.expectLirInspectionWithOptions(
+    try expectRetainedWhenOptimized(
         comptime source("(x |> pad |> pad |> pad |> pad |> pad) + count(s) + 0") ++
             \\
             \\count = |s| (s.bytes.len() |> pad |> pad |> pad |> pad |> pad) + 0
             \\
         ,
-        .{ .inline_mode = .wrappers },
-        expectListSetListRetained,
     );
+}
+
+test "issue 13702: a helper passing the record on to one reading only tick does not retain the list" {
+    try expectInPlaceWhenOptimized(comptime source("(x |> pad |> pad |> pad |> pad |> pad) + ticks(s) + 0") ++
+        \\
+        \\ticks = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
+        \\
+    );
+}
+
+test "issue 13702: a helper over any item type reading only tick does not retain the list" {
+    try expectInPlaceWhenOptimized(
+        \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+        \\
+        \\advance : { items : List(item), tick : U64 } -> U64
+        \\advance = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    s = { items: List.repeat(n.to_u8_wrap(), 98304), tick: n }
+        \\    items = s.items.set(1, 3)?
+        \\    tick = advance(s)
+        \\    echo!("${items.get(1)?.to_str()}/${tick.to_str()}")
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "issue 13702: a step over any record with the fields does not retain the list" {
+    try expectInPlaceWhenOptimized(
+        \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+        \\
+        \\advance = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
+        \\
+        \\step = |s, n| {
+        \\    if n == 0 return Ok(s)
+        \\    bytes = s.bytes.set(1, 3)?
+        \\    tick = advance(s)
+        \\    step({ ..s, bytes, tick }, n - 1)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    s = step({ bytes: List.repeat(n.to_u8_wrap(), 98304), name: Str.repeat("a", n), tick: n }, n)?
+        \\    echo!("${s.bytes.get(1)?.to_str()}/${s.tick.to_str()}/${s.name}")
+        \\    Ok({})
+        \\}
+    );
+}
+
+test "issue 13702: a dev build passes the record owned, which retains the list" {
+    try harness.expectLirInspectionWithOptions(recursive_source, dev_mode, expectListSetListRetained);
 }

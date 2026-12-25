@@ -1933,16 +1933,43 @@ pub fn getU32Span(self: *const Self, span: U32Span) StoreSpanBorrow(u32, "u32s")
 /// names unread, as a span of slot numbers. Empty for a position with no
 /// group; the caller decides whether the position is borrowed.
 pub fn paramUnreadSlots(self: *const Self, proc_spec: LirProcSpec, position: usize) U32Span {
-    const words = self.getU32Span(proc_spec.rc_param_unread_slots);
+    return self.positionGroup(proc_spec.rc_param_unread_slots, position) orelse .empty();
+}
+
+/// The words `groups` holds for argument position `position`, or null when
+/// it has no group for it. `groups` is a sequence of groups, each a position,
+/// a word count, then that many words.
+pub fn positionGroup(self: *const Self, groups: U32Span, position: usize) ?U32Span {
+    const words = self.getU32Span(groups);
     var cursor: u32 = 0;
     while (cursor < words.len) {
         const count = GuardedList.at(words, cursor + 1);
         if (GuardedList.at(words, cursor) == position) {
-            return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
+            return .{ .start = groups.start + cursor + 2, .len = count };
         }
         cursor += 2 + count;
     }
-    return .empty();
+    return null;
+}
+
+/// `groups` (see `positionGroup`) for a call whose arguments moved: each
+/// group's position becomes `context.newPosition(position)`, and a group
+/// whose argument is gone (null) is dropped.
+pub fn movePositionGroups(self: *Self, groups: U32Span, context: anytype) Allocator.Error!U32Span {
+    if (groups.len == 0) return groups;
+    var moved = std.ArrayList(u32).empty;
+    defer moved.deinit(self.allocator);
+    const words = self.getU32Span(groups);
+    var cursor: u32 = 0;
+    while (cursor < words.len) {
+        const count = GuardedList.at(words, cursor + 1);
+        if (context.newPosition(GuardedList.at(words, cursor))) |position| {
+            try moved.appendSlice(self.allocator, &.{ position, count });
+            for (cursor + 2..cursor + 2 + count) |index| try moved.append(self.allocator, GuardedList.at(words, index));
+        }
+        cursor += 2 + count;
+    }
+    return try self.addU32Span(moved.items);
 }
 
 /// Intern the canonical erased-call argument layout for an ordered signature.
