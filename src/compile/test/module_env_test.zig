@@ -182,11 +182,13 @@ test "ModuleEnv.Serialized roundtrip" {
     try std.testing.expectEqual(@as(u32, 78), codec_requirements_7[0].constraint_index);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].requires_instantiation);
     try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].is_synthetic);
+    try std.testing.expectEqual(@as(u32, 1), codec_requirements_7[0].validation_only);
     const codec_requirements_42 = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(42)));
     try std.testing.expectEqual(@as(usize, 2), codec_requirements_42.len);
     try std.testing.expectEqual(@as(u32, 90), codec_requirements_42[0].scheme_root);
     try std.testing.expectEqual(@as(u32, 12), codec_requirements_42[0].receiver_var);
     try std.testing.expectEqual(@as(u32, 34), codec_requirements_42[0].constraint_index);
+    try std.testing.expectEqual(@as(u32, 0), codec_requirements_42[0].validation_only);
     try std.testing.expectEqual(@as(u32, 13), codec_requirements_42[1].receiver_var);
     try std.testing.expectEqual(@as(u32, 35), codec_requirements_42[1].constraint_index);
     try std.testing.expectEqual(@as(usize, 0), env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(41))).len);

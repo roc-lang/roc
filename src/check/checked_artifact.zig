@@ -1354,7 +1354,7 @@ pub const RootRequest = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 244);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 240);
 }
 
 /// An ordered subset of a `RootRequestTable`'s requests, by their `order`s.
@@ -12927,7 +12927,6 @@ pub const LocalBindingRef = struct {
 
 /// Public `HostedProcRef` declaration.
 pub const HostedProcRef = struct {
-    module_idx: u32,
     def: CIR.Def.Idx,
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
@@ -14171,7 +14170,6 @@ fn categorizeTopLevelValueRef(
         .procedure_binding => |binding| if (hostedProcForDef(hosted_procs, entry.def)) |hosted|
             .{ .hosted_proc = .{
                 .binding = .{ .hosted = .{
-                    .module_idx = hosted.module_idx,
                     .def = hosted.def_idx,
                     .proc = hosted.proc,
                     .template = hosted.template,
@@ -17966,7 +17964,7 @@ const EvidencePass = struct {
             if (self.import_views.viewForKey(target_key)) |view| {
                 return .{ .table = view.checked_procedure_templates, .template = view.checked_procedure_templates.get(procedure.template.template) };
             }
-            if (target.module_idx != self.module.moduleIndex()) {
+            if (!target_key.eql(self.import_views.current_owner)) {
                 checkedArtifactInvariant("procedure evidence target artifact was unavailable during checked publication", .{});
             }
             break :imported self.templates;
@@ -23414,7 +23412,7 @@ const ResolvedDispatchCallableSpecializer = struct {
     /// this module owns the target, else its projection.
     fn projectTargetCallable(self: *ResolvedDispatchCallableSpecializer, target: static_dispatch.MethodTarget) Allocator.Error!CheckedTypeId {
         const target_key = switch (target.kind) {
-            .local_proc => return target.callable_ty,
+            .local_proc => |local| local.module,
             .callable_binding => |binding| binding.module,
             .structural => checkedArtifactInvariant("structural method registry result was published as a direct callable target", .{}),
             .procedure => |procedure| procedure.template.artifact,
@@ -39795,6 +39793,7 @@ const MethodBindingTargets = struct {
         if (!self.module_index.reachesStatement(statement)) return null;
         return .{ .target = .{
             .kind = .{ .local_proc = .{
+                .module = self.artifact_key.digest(),
                 .binder = local.binder,
                 .expr = local.expr,
                 .context_anchor = statement,
@@ -42596,15 +42595,14 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_1 } },
     };
     const procedure_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_0,
         .kind = .{ .procedure = .{ .proc = undefined, .template = undefined } },
         .callable_ty = callable_ty,
     };
     const local_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = local_binder,
             .expr = local_expr,
             .context_anchor = context_anchor,
@@ -42654,7 +42652,6 @@ test "template dispatch classification separates direct calls from graph relatio
     var evidence_nodes = [_]static_dispatch.StoredEvidenceNode{
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_0,
                 .kind = .{ .procedure = .{
                     .proc = undefined,
@@ -42667,9 +42664,9 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_1,
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = local_binder,
                     .expr = local_expr,
                     .context_anchor = context_anchor,
@@ -42680,7 +42677,6 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_2,
                 .kind = .{ .procedure = .{
                     .proc = undefined,

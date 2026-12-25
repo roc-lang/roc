@@ -240,6 +240,9 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
+    /// The checked module declaring the procedure, which every other id here
+    /// indexes. An importing module's evidence can select the procedure too.
+    module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
     /// Exact checked statement whose lexical position declares this target.
@@ -271,7 +274,6 @@ pub const MethodTargetKind = union(enum(u8)) {
 
 /// Public `MethodTarget` declaration.
 pub const MethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -300,7 +302,6 @@ pub const MethodAliasId = enum(u32) { _ };
 /// to a procedure alias, so the alias lives in the storing table's
 /// `method_aliases` pool rather than inline in every target.
 pub const StoredMethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -314,7 +315,6 @@ pub const StoredMethodTarget = struct {
             break :blk .some(id);
         } else .none;
         return .{
-            .module_idx = target.module_idx,
             .def_idx = target.def_idx,
             .kind = target.kind,
             .callable_ty = target.callable_ty,
@@ -325,7 +325,6 @@ pub const StoredMethodTarget = struct {
     /// The target, with its alias read from the storing table's pool.
     pub fn resolve(self: StoredMethodTarget, aliases: []const MethodAlias) MethodTarget {
         return .{
-            .module_idx = self.module_idx,
             .def_idx = self.def_idx,
             .kind = self.kind,
             .callable_ty = self.callable_ty,
@@ -587,7 +586,7 @@ pub const MethodRegistry = struct {
                 } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
                     referenced_callable_var = promoted.callable_var;
                     break :blk promoted.kind;
-                } else if (localProcedureTargetForMethodBinding(module, module_index, entry.key.owner, entry.value)) |local|
+                } else if (localProcedureTargetForMethodBinding(module, owner_artifact, module_index, entry.key.owner, entry.value)) |local|
                     .{ .local_proc = local }
                 else if (try referencedMethodTarget(module, referenced_targets, entry.value)) |referenced| switch (referenced) {
                     // A method bound to a rejected binding is a rejected
@@ -627,7 +626,6 @@ pub const MethodRegistry = struct {
                 try entries.append(allocator, .{
                     .key = method_key,
                     .target = try StoredMethodTarget.store(allocator, &method_aliases, .{
-                        .module_idx = module_idx,
                         .def_idx = def_idx,
                         .kind = target_kind,
                         .callable_ty = callable_ty,
@@ -777,6 +775,7 @@ fn unsupportedGeneratedMethodBinding(
 
 fn localProcedureTargetForMethodBinding(
     module: TypedCIR.Module,
+    owner_artifact: canonical.CheckedModuleDigest,
     module_index: anytype,
     owner_statement: CIR.Statement.Idx,
     binding: ModuleEnv.MethodBinding,
@@ -812,6 +811,7 @@ fn localProcedureTargetForMethodBinding(
     }
 
     return .{
+        .module = owner_artifact,
         .binder = decl.pattern,
         .expr = decl.expr,
         .context_anchor = owner_statement,
@@ -1569,9 +1569,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 132);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 124);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -3188,9 +3188,9 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
         };
         var evidence_nodes = [_]StoredEvidenceNode{.{
             .target = .{
-                .module_idx = 7,
                 .def_idx = @fromBackingInt(@intCast(8)),
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = @fromBackingInt(@intCast(9)),
                     .expr = @fromBackingInt(@intCast(10)),
                     .context_anchor = @fromBackingInt(@intCast(12)),
@@ -3274,10 +3274,10 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
 
 fn testMethodTarget(def_idx: CIR.Def.Idx) StoredMethodTarget {
     return .{
-        .module_idx = 0,
         .def_idx = def_idx,
         .kind = .{
             .local_proc = .{
+                .module = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .binder = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .expr = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .context_anchor = undefined, // The lookup test only asserts def_idx; target kind is never read.

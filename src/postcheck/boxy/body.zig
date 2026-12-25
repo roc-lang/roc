@@ -6513,7 +6513,7 @@ pub const Builder = struct {
     pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
@@ -6523,21 +6523,22 @@ pub const Builder = struct {
     pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
         const method = try self.localMethod(node);
         const site = self.view;
-        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        const declaring = self.program.moduleByKey(method.module);
         self.enterSiteView(declaring);
         defer self.leaveSiteView(site.index, site);
         return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
     }
 
-    /// The local procedure a dispatch edge `node` selected, and the edge's
-    /// evidence and substitution of its scheme.
-    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+    /// The local procedure a dispatch edge `node` selected, the module
+    /// declaring it, and the edge's evidence and substitution of its scheme.
+    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
         const target = switch (node.target.kind) {
             .local_proc => |target| target,
             .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
         const table = self.view.view.static_dispatch_plans;
         return .{
+            .module = target.module,
             .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
             .evidence = switch (node.nested) {
                 .resolved => table.nestedEvidence(node),
