@@ -75427,7 +75427,6 @@ test "frozen codec format index resolves equivalent TypeIds only for agreeing ro
     // tables. Keep the identities explicit instead of manufacturing dummy
     // table entries unrelated to the format-index behavior under test.
     const target: static_dispatch.MethodTarget = .{
-        .module_idx = 0,
         .def_idx = @fromBackingInt(@intCast(1)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(2)) },

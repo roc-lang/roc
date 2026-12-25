@@ -2589,7 +2589,6 @@ test "ConstStore: build, serialize/relocate, and read back values, fns, strings"
     try std.testing.expectEqualSlices(ConstFnEvidence, &evidence, loaded_fn.evidence.nodes);
     const loaded_target = loaded_fn.evidence.target(loaded_fn.evidence.nodes[0].target);
     try std.testing.expectEqualSlices(u8, &target_view.bytes, &loaded_target.view.bytes);
-    try std.testing.expectEqual(@as(u32, 4), loaded_target.method.module_idx);
     try std.testing.expectEqual(@as(u32, 5), @backingInt(loaded_target.method.def_idx));
     try std.testing.expectEqual(evidence_targets[0].method.kind, loaded_target.method.kind);
     try std.testing.expectEqual(@as(checked_ids.CheckedTypeId, @fromBackingInt(@intCast(6))), loaded_target.method.callable_ty);
