@@ -872,6 +872,7 @@ const CustomCase = enum {
     glue_unit_image_cache,
     glue_non_glue_spec_errors,
     glue_spec_with_errors,
+    glue_spec_crash,
     glue_c_tests,
     glue_type_name_plan_tests,
     glue_rust_tests,
@@ -1199,6 +1200,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_unit_image_cache,
         .glue_non_glue_spec_errors,
         .glue_spec_with_errors,
+        .glue_spec_crash,
         .glue_c_tests,
         .glue_type_name_plan_tests,
         .glue_rust_tests,
@@ -3603,6 +3605,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue spec runs from cached unit images and rebuilds only what an edit changes", .body = .{ .custom = .glue_unit_image_cache } },
     .{ .id = 0, .suite = .glue, .name = "glue reports an app on another platform as not a glue spec", .body = .{ .custom = .glue_non_glue_spec_errors } },
     .{ .id = 0, .suite = .glue, .name = "glue refuses a spec with errors and writes nothing", .body = .{ .custom = .glue_spec_with_errors } },
+    .{ .id = 0, .suite = .glue, .name = "glue reports a crashing spec's dbg output and crash message and writes nothing", .body = .{ .custom = .glue_spec_crash } },
     .{ .id = 0, .suite = .glue, .name = "CGlue.roc expect tests pass", .body = .{ .custom = .glue_c_tests } },
     .{ .id = 0, .suite = .glue, .name = "TypeNamePlan.roc expect tests pass", .body = .{ .custom = .glue_type_name_plan_tests } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue.roc expect tests pass", .body = .{ .custom = .glue_rust_tests } },
@@ -8677,6 +8680,7 @@ fn runCustomCase(
         .glue_unit_image_cache => customGlueUnitImageCache(io, allocator, &env, &timer, timeout_ms),
         .glue_non_glue_spec_errors => customGlueNonGlueSpecErrors(io, allocator, &env, &timer, timeout_ms),
         .glue_spec_with_errors => customGlueSpecWithErrors(io, allocator, &env, &timer, timeout_ms),
+        .glue_spec_crash => customGlueSpecCrash(io, allocator, &env, &timer, timeout_ms),
         .glue_c_tests => customGlueCTests(io, allocator, &env, &timer, timeout_ms),
         .glue_type_name_plan_tests => customGlueTypeNamePlanTests(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
@@ -21703,7 +21707,20 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
     if (checkFrozenGlueOutput(io, allocator, timer, glue_out2)) |failure| return failure;
 
-    // 4. Kind mismatch is a specific error, not a fallback.
+    // 4. A plugin another compiler built is refused, and the error says how to
+    //    replace it.
+    if (stampPluginForAnotherCompiler(io, allocator, env.dirs.install_dir)) |message|
+        return customInfraFailure(allocator, timer, "failed to change the installed plugin's stamp: {s}", .{message});
+    const glue_out3 = createWorkSubdir(io, allocator, env, "glue-out3") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue out dir: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "glue", "glue_tool", glue_out3, "test/fx/platform/main.roc" },
+        .exit = .failure,
+        .contains = &.{.{ .stream = .stderr, .text = "Reinstall it with: roc install glue_tool <URL>" }},
+        .not_contains = &.{.{ .stream = .stdout, .text = "callable.txt" }},
+    })) |failure| return failure;
+
+    // 5. Kind mismatch is a specific error, not a fallback.
     if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
         .args = &.{ "run", "glue_tool" },
         .exit = .failure,
@@ -21711,6 +21728,31 @@ fn customInstallGlueRoundtrip(io: std.Io, allocator: Allocator, env: *const Case
     })) |failure| return failure;
 
     return null;
+}
+
+/// Change one byte of the compiler hash in the stamp of the only plugin object
+/// installed under `install_dir`. Returns what went wrong, or null.
+fn stampPluginForAnotherCompiler(io: std.Io, allocator: Allocator, install_dir: []const u8) ?[]const u8 {
+    // `GluePluginStampV1`: an 8-byte magic, four u32 fields and the 32-byte
+    // target hash come before the compiler hash.
+    const magic = "ROCPLG1\x00";
+    const compiler_hash_offset = magic.len + 4 * @sizeOf(u32) + 32;
+
+    var dir = std.Io.Dir.cwd().openDir(io, install_dir, .{ .iterate = true }) catch |err| return @errorName(err);
+    defer dir.close(io);
+    var walker = dir.walk(allocator) catch |err| return @errorName(err);
+    defer walker.deinit();
+    while (walker.next(io) catch |err| return @errorName(err)) |entry| {
+        if (entry.kind != .file) continue;
+        const extension = std.fs.path.extension(entry.basename);
+        if (!std.mem.eql(u8, extension, ".o") and !std.mem.eql(u8, extension, ".obj")) continue;
+        const bytes = dir.readFileAlloc(io, entry.path, allocator, .unlimited) catch |err| return @errorName(err);
+        const stamp = std.mem.find(u8, bytes, magic) orelse return "the plugin has no stamp";
+        bytes[stamp + compiler_hash_offset] ^= 1;
+        dir.writeFile(io, .{ .sub_path = entry.path, .data = bytes }) catch |err| return @errorName(err);
+        return null;
+    }
+    return "no installed plugin object";
 }
 
 /// A small Zstandard frame expanding to a tar file just over the shared cap.
@@ -24498,6 +24540,25 @@ fn customGlueSpecWithErrors(io: std.Io, allocator: Allocator, env: *const CaseEn
             if (written) |entry|
                 return customFailure(allocator, timer, "glue wrote {s} for a spec with errors", .{entry.name});
         }
+    }
+    return null;
+}
+
+fn customGlueSpecCrash(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_dir = createWorkSubdir(io, allocator, env, "glue-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create glue output dir: {}", .{err});
+    // From cached unit images, from the dev backend's code in this process,
+    // and from a plugin object.
+    for ([_][]const u8{ "--opt=dev", "--no-cache", "--opt=speed" }) |flag| {
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &.{ "glue", flag, "test/glue-spec-errors/crash.roc", output_dir, "test/fx/platform/main.roc" },
+            .exit = .{ .code = 1 },
+            .contains = &.{.{ .stream = .stderr, .text = "[dbg] \"before the crash\"\nError running glue spec: crashed with message: the spec crashed\n" }},
+        })) |failure| return failure;
+        std.Io.Dir.cwd().deleteDir(io, output_dir) catch |err|
+            return customFailure(allocator, timer, "glue output dir is not empty after a crash: {}", .{err});
+        std.Io.Dir.cwd().createDirPath(io, output_dir) catch |err|
+            return customInfraFailure(allocator, timer, "failed to recreate the glue output dir: {}", .{err});
     }
     return null;
 }
