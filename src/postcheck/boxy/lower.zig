@@ -65,11 +65,13 @@ pub const Input = struct {
     /// instance-dependent literal is converted where it is.
     compile_time: bool = false,
     /// The program evaluates roots holding function values: each type table
-    /// names itself (`StaticDescs.table_identities`), and the lowering keeps
+    /// names itself (`StaticDescs.data_ordinals`), and the lowering keeps
     /// the program for reading those values (`Output.retained`).
     stored_functions: bool = false,
-    /// Only a demanded compiler-only unit has persistent capture/type metadata.
-    function_unit: ?[32]u8 = null,
+    /// The unit's function metadata is recorded (`StoredFn.encodeMetadata`):
+    /// the lowering keeps the program for encoding it (`Output.retained`).
+    /// The unit's code and data do not depend on it.
+    function_metadata: bool = false,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
     /// Receives step durations and worker counts when detailed timing is
@@ -389,7 +391,8 @@ pub const Output = struct {
     lir_result: LirProgram.Result,
     static_data: []LirProgram.StaticDataExport,
     runtime_schemas: @import("../runtime_schemas.zig").RuntimeSchemaStore,
-    /// With `Input.stored_functions`, the program's types and workers.
+    /// With `Input.stored_functions` or `Input.function_metadata`, the
+    /// program's types and workers.
     retained: ?*StoredFn.Retained = null,
 };
 
@@ -2757,8 +2760,8 @@ pub const Program = struct {
     }
 
     /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
-    /// the lambdas of a variant's body are the lambdas of the procedure it
-    /// varies, whose scope and tables are the variant's.
+    /// the lambdas and adapters of a variant's body are those of the
+    /// procedure it varies, whose scope and tables are the variant's.
     pub fn reuseOriginal(self: *Program, id: WorkerId) WorkerId {
         var original = self.worker(id).key;
         switch (original) {
@@ -3113,7 +3116,10 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
         try pending.appendSlice(allocator, roots);
+        if (std.debug.runtime_safety) for (row_nodes) |node| std.debug.assert(!store.isBindingFree(node.ty));
         while (pending.pop()) |pair| {
+            // Neither a variable nor a row node is below such a type.
+            if (store.isBindingFree(pair[0])) continue;
             if (captured) |out| for (row_nodes, out) |node, *slot| {
                 if (node.ty != pair[0] or slot.* != .none) continue;
                 slot.* = .some(pair[1]);
@@ -3470,6 +3476,24 @@ pub const Program = struct {
     /// (`Store.tailNode`).
     const TailNodes = enum { keep, strip };
 
+    /// What each type of a rewrite in progress becomes. A binding-free type
+    /// (`Store.isBindingFree`) becomes itself, unless the rewrite also
+    /// replaces function types, which such a type can contain.
+    const Rewritten = struct {
+        store: *const types.Store,
+        done: *const collections.DenseMapUnmanaged(TypeId, TypeId),
+        keeps_binding_free: bool,
+
+        fn known(self: Rewritten, ty: TypeId) ?TypeId {
+            if (self.keeps_binding_free and self.store.isBindingFree(ty)) return ty;
+            return self.done.get(ty);
+        }
+
+        fn of(self: Rewritten, ty: TypeId) TypeId {
+            return self.known(ty).?;
+        }
+    };
+
     /// `rewriteType`, reading each of `row_nodes` as its variable.
     fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
@@ -3481,9 +3505,10 @@ pub const Program = struct {
         const stack = &scratch.stack;
         const ids = &scratch.ids;
         const gpa = self.allocator;
+        const read: Rewritten = .{ .store = &self.store, .done = done, .keeps_binding_free = function_as == null };
         try stack.append(gpa, .{ .ty = root, .expanded = false });
         while (stack.pop()) |frame| {
-            if (done.contains(frame.ty)) continue;
+            if (read.known(frame.ty) != null) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
                 const row_node = for (row_nodes) |candidate| {
@@ -3519,21 +3544,21 @@ pub const Program = struct {
             const result: TypeId = switch (node) {
                 .primitive, .empty_record => frame.ty,
                 .variable => |index| bound.get(index) orelse invariant("a substituted type names a variable past its bindings"),
-                .list => |elem| try self.store.intern(.{ .list = done.get(elem).? }),
-                .box => |payload| try self.store.intern(.{ .box = done.get(payload).? }),
+                .list => |elem| try self.store.intern(.{ .list = read.of(elem) }),
+                .box => |payload| try self.store.intern(.{ .box = read.of(payload) }),
                 .tuple => |items| blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.span(items)) |item| try ids.append(gpa, done.get(item).?);
+                    for (self.store.span(items)) |item| try ids.append(gpa, read.of(item));
                     break :blk try self.store.intern(.{ .tuple = ids.items });
                 },
                 .function => |function| function_as orelse blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.span(function.args)) |arg| try ids.append(gpa, done.get(arg).?);
-                    break :blk try self.store.intern(.{ .function = .{ .args = ids.items, .ret = done.get(function.ret).?, .effectful = function.effectful } });
+                    for (self.store.span(function.args)) |arg| try ids.append(gpa, read.of(arg));
+                    break :blk try self.store.intern(.{ .function = .{ .args = ids.items, .ret = read.of(function.ret), .effectful = function.effectful } });
                 },
                 .nominal => |nominal| blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.nominalArgs(nominal)) |arg| try ids.append(gpa, done.get(arg).?);
+                    for (self.store.nominalArgs(nominal)) |arg| try ids.append(gpa, read.of(arg));
                     var copy = nominal;
                     _ = &copy;
                     break :blk try self.store.intern(.{ .nominal = .{ .decl = nominal.decl, .args = ids.items, .name = nominal.name, .is_opaque = nominal.is_opaque, .builtin = nominal.builtin, .has_backing = nominal.has_backing } });
@@ -3542,7 +3567,7 @@ pub const Program = struct {
                     const fields = &scratch.fields;
                     fields.clearRetainingCapacity();
                     for (self.store.fieldSpan(record.fields)) |field| {
-                        const ty = done.get(field.ty).?;
+                        const ty = read.of(field.ty);
                         if (field.kind == .variable_slot) {
                             const slot_ty = bound.get(field.slot_variable) orelse invariant("a substituted field kind names a variable past its bindings");
                             try fields.append(gpa, self.store.instantiatedField(field.name, ty, slot_ty));
@@ -3552,7 +3577,7 @@ pub const Program = struct {
                             try fields.append(gpa, substituted);
                         }
                     }
-                    var ext: ?TypeId = if (record.ext.get()) |ext| done.get(ext).? else null;
+                    var ext: ?TypeId = if (record.ext.get()) |ext| read.of(ext) else null;
                     // The row's own fields stay sorted by label under
                     // substitution, and so do the remainder's, so a
                     // remainder that substituted to a record merges in.
@@ -3572,7 +3597,7 @@ pub const Program = struct {
                     // just as they would had the row been closed already.
                     if (record.declared.get()) |declared| {
                         ids.clearRetainingCapacity();
-                        for (self.store.span(declared.padding)) |ty| try ids.append(gpa, done.get(ty).?);
+                        for (self.store.span(declared.padding)) |ty| try ids.append(gpa, read.of(ty));
                         break :blk try self.store.intern(.{ .record = .{
                             .fields = fields.items,
                             .ext = ext,
@@ -3592,13 +3617,13 @@ pub const Program = struct {
                     const payloads = ids;
                     payloads.clearRetainingCapacity();
                     const own = self.store.tagSpan(tag_union.tags);
-                    for (own) |tag| for (self.store.span(tag.payloads)) |payload| try payloads.append(gpa, done.get(payload).?);
+                    for (own) |tag| for (self.store.span(tag.payloads)) |payload| try payloads.append(gpa, read.of(payload));
                     var at: usize = 0;
                     for (own) |tag| {
                         try tags.append(gpa, .{ .name = tag.name, .payloads = payloads.items[at..][0..tag.payloads.len] });
                         at += tag.payloads.len;
                     }
-                    var ext: ?TypeId = if (tag_union.ext) |ext| done.get(ext).? else null;
+                    var ext: ?TypeId = if (tag_union.ext) |ext| read.of(ext) else null;
                     if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                         .tag_union => |ext_union| {
                             for (self.store.tagSpan(ext_union.tags)) |tag| {
@@ -3612,8 +3637,9 @@ pub const Program = struct {
                         .variable => {},
                         .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder substituted to a non-tag type"),
                     };
-                    const store = &self.store;
-                    std.mem.sort(types.TagInput, tags.items, store, struct {
+                    // The row's own tags stay sorted by label under
+                    // substitution.
+                    if (tags.items.len != own.len) std.mem.sort(types.TagInput, tags.items, &self.store, struct {
                         fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
                             return s.nameLessThan(a.name, b.name);
                         }
@@ -3626,7 +3652,7 @@ pub const Program = struct {
             };
             try done.put(gpa, frame.ty, result);
         }
-        return done.get(root).?;
+        return read.of(root);
     }
 
     /// The override method entries a nominal type's descriptor carries, in
@@ -4328,8 +4354,10 @@ pub const Program = struct {
         return view.view.method_registry.lookup(.{ .owner = view_owner, .method = method });
     }
 
-    /// The worker of an adapter function value (see `WorkerKey.adapter`).
-    pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+    /// The worker of an adapter function value (see `WorkerKey.adapter`) the
+    /// body of `outer_creator` packs.
+    pub fn adapterWorker(self: *Program, outer_creator: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+        const outer = self.reuseOriginal(outer_creator);
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
 
@@ -5622,8 +5650,8 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
         .layouts = &program.result.layouts,
     };
     program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, input.target_usize);
-    program.static_descs.table_identities = input.stored_functions;
-    program.static_descs.table_owner = input.function_unit orelse @splat(0);
+    program.static_descs.retain_captures = input.stored_functions or input.function_metadata;
+    program.static_descs.data_ordinals = input.stored_functions;
     return program;
 }
 
@@ -5884,7 +5912,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     if (input.timing) |timing| step_started = timing.lap(step_started, .finish);
     const static_data = try program.static_descs.takeExports();
     if (input.timing) |timing| _ = timing.lap(step_started, .static_descriptors);
-    const kept = if (input.stored_functions) try StoredFn.retain(allocator, program) else null;
+    const kept = if (input.stored_functions or input.function_metadata) try StoredFn.retain(allocator, program) else null;
     retained = kept != null;
     return .{
         .lir_result = program.result,
