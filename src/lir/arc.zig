@@ -9881,10 +9881,11 @@ test "RC forwarded join parameter owns its value when some path hands a unit ove
         defer solution.deinit();
 
         // One path that hands its list over is enough for the parameter to
-        // own its value. Each wrapper still borrows a list read after it.
-        try testing.expectEqual(read_after == .both, solution.isBorrowed(chosen));
-        try testing.expectEqual(read_after != .neither, solution.isBorrowed(wrapped_left));
-        try testing.expectEqual(read_after == .both, solution.isBorrowed(wrapped_right));
+        // own its value, and each wrapper written into it then gives it a
+        // unit. When both lists are read after the call, all three borrow.
+        for ([_]LIR.LocalId{ chosen, wrapped_left, wrapped_right }) |local| {
+            try testing.expectEqual(read_after == .both, solution.isBorrowed(local));
+        }
     }
 }
 

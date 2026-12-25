@@ -4264,7 +4264,6 @@ fn demandConsumedMergedBorrows(
         try demanded.append(allocator, @intCast(index));
     }
 
-    // Walk everything a consumed value borrows through.
     for (solver.direct_calls.items) |call| {
         const mask = openWorkerParams(solver, call.callee);
         if (mask == 0) continue;
@@ -4282,62 +4281,63 @@ fn demandConsumedMergedBorrows(
     defer lent.deinit(allocator);
     var arguments = std.ArrayList(u32).empty;
     defer arguments.deinit(allocator);
-    while (work.pop()) |source| {
-        if (visited.isSet(source)) continue;
-        visited.set(source);
-        if (paramIsBorrowed(solver, source)) {
-            try graph.appendVariantArguments(solver, source, &arguments);
-            continue;
+    var passed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
+    defer passed.deinit(allocator);
+    var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
+    defer places.deinit();
+    var asked = std.ArrayList(OperandPlaces.Asked).empty;
+    defer asked.deinit(allocator);
+    while (true) {
+        // Walk everything a consumed value borrows through.
+        while (work.pop()) |source| {
+            if (visited.isSet(source)) continue;
+            visited.set(source);
+            if (paramIsBorrowed(solver, source)) {
+                try graph.appendVariantArguments(solver, source, &arguments);
+                continue;
+            }
+            if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            try appendDefSources(solver, source, &work);
+            if (merged_borrows.isSet(source)) {
+                solver.demand[source] = true;
+                try demanded.append(allocator, source);
+                continue;
+            }
+            try lent.append(allocator, source);
         }
-        if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
-        try appendDefSources(solver, source, &work);
-        if (merged_borrows.isSet(source)) {
-            solver.demand[source] = true;
-            try demanded.append(allocator, source);
-            continue;
-        }
-        try lent.append(allocator, source);
-    }
 
-    // A borrowed parameter reached above is consumed by its procedure, so an
-    // owned variant can take the unit of the argument at that position: walk
-    // what each such argument borrows through, and so on through any number
-    // of procedures that only forward it. The merged borrows each pass
-    // reaches are asked in procedure order, so that a pass orders the uses
-    // of each procedure once.
-    if (arguments.items.len != 0) {
-        var passed = try visited.clone(allocator);
-        defer passed.deinit(allocator);
-        var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
-        defer places.deinit();
-        var asked = std.ArrayList(OperandPlaces.Asked).empty;
-        defer asked.deinit(allocator);
-        while (true) {
-            while (arguments.pop()) |source| {
-                if (passed.isSet(source)) continue;
-                passed.set(source);
-                if (paramIsBorrowed(solver, source)) {
-                    try graph.appendVariantArguments(solver, source, &arguments);
-                    continue;
-                }
-                if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
-                if (merged_borrows.isSet(source)) {
-                    try asked.append(allocator, places.ask(source));
-                    continue;
-                }
-                try appendDefSources(solver, source, &arguments);
-                try lent.append(allocator, source);
+        // A borrowed parameter reached above is consumed by its procedure, so
+        // an owned variant can take the unit of the argument at that position:
+        // walk what each such argument borrows through, and so on through any
+        // number of procedures that only forward it.
+        while (arguments.pop()) |source| {
+            if (visited.isSet(source) or passed.isSet(source)) continue;
+            passed.set(source);
+            if (paramIsBorrowed(solver, source)) {
+                try graph.appendVariantArguments(solver, source, &arguments);
+                continue;
             }
-            if (asked.items.len == 0) break;
-            std.mem.sortUnstable(OperandPlaces.Asked, asked.items, {}, OperandPlaces.Asked.lessThan);
-            for (asked.items) |merged_borrow| {
-                if (!try places.takesUnit(merged_borrow.local)) continue;
-                solver.demand[merged_borrow.local] = true;
-                try demanded.append(allocator, merged_borrow.local);
-                try appendDefSources(solver, merged_borrow.local, &arguments);
+            if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+            if (merged_borrows.isSet(source)) {
+                try asked.append(allocator, places.ask(source));
+                continue;
             }
-            asked.clearRetainingCapacity();
+            try appendDefSources(solver, source, &arguments);
+            try lent.append(allocator, source);
         }
+        if (asked.items.len == 0) break;
+
+        // Ask the merged borrows this pass reached in procedure order, so that
+        // the pass orders the uses of each procedure once. One that takes a
+        // unit consumes its sources.
+        std.mem.sortUnstable(OperandPlaces.Asked, asked.items, {}, OperandPlaces.Asked.lessThan);
+        for (asked.items) |merged_borrow| {
+            if (!try places.takesUnit(merged_borrow.local)) continue;
+            solver.demand[merged_borrow.local] = true;
+            try demanded.append(allocator, merged_borrow.local);
+            try appendDefSources(solver, merged_borrow.local, &work);
+        }
+        asked.clearRetainingCapacity();
     }
 
     // Walk what a procedure returns: every value of an owned return, and
