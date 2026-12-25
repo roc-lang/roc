@@ -23376,33 +23376,34 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
     const base_proc_count = f.store.procSpecCount();
     try f.run();
 
-    // The public recursive entry still borrows its external argument. The
-    // borrowed result backed by a locally created lender instead materializes
-    // a unit and moves it into one mandatory owned variant, whose recursive
-    // edge targets itself with no cleanup after the call.
-    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    const owned_variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
+    // The borrowed result backed by a locally created lender materializes a
+    // unit the recursive tail call must hand over, so the procedure's own
+    // signature owns that position rather than gaining an owned copy of its
+    // body. Its recursive edge targets itself with no cleanup after the
+    // call.
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    const solved: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(recurse).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.owned, solved.paramMode(0));
     const base_switch = f.walkToSwitch(f.store.getProcSpecImmediate(recurse).body.get().?);
     const base_borrow_call = f.walkToDirectCall(base_switch.default_branch);
     try testing.expectEqual(identity, base_borrow_call.proc);
     const base_call = f.walkToDirectCall(base_borrow_call.next);
-    try testing.expectEqual(owned_variant, base_call.proc);
-    const variant_switch = f.walkToSwitch(f.store.getProcSpecImmediate(owned_variant).body.get().?);
-    const variant_borrow_call = f.walkToDirectCall(variant_switch.default_branch);
-    try testing.expectEqual(identity, variant_borrow_call.proc);
-    const variant_call = f.walkToDirectCall(variant_borrow_call.next);
-    try testing.expectEqual(owned_variant, variant_call.proc);
-    const after_variant_call = f.store.getCFStmt(variant_call.next);
-    try testing.expect(after_variant_call == .ret and after_variant_call.ret.value == variant_call.target);
-    try f.expectReachableRcBefore(variant_switch.default_branch, .decref, text, .ret);
-    // The owned variant releases its entry value on either branch: at the
-    // base return, or before the recursive tail edge replaces its frame.
+    try testing.expectEqual(recurse, base_call.proc);
+    const after_base_call = f.store.getCFStmt(base_call.next);
+    try testing.expect(after_base_call == .ret and after_base_call.ret.value == base_call.target);
+    try f.expectReachableRcBefore(base_switch.default_branch, .decref, text, .ret);
+    // The procedure releases its entry value on either branch: at the base
+    // return, or before the recursive tail edge replaces its frame.
     try f.expectRc(text, 0, 2, 0);
-    // Both emitted recursive bodies retain the borrowed identity result into
-    // its tail-call unit and release the SCC-local lender before the edge.
-    try f.expectRc(next_text, 2, 0, 0);
-    try f.expectRc(local_lender, 0, 2, 0);
-    try f.expectRc(value, 0, 1, 0);
+    // The recursive body retains the borrowed identity result into its
+    // tail-call unit and releases the SCC-local lender before the edge.
+    try f.expectRc(next_text, 1, 0, 0);
+    try f.expectRc(local_lender, 0, 1, 0);
+    // The caller reads its string after the call, so it retains the unit it
+    // hands over and releases its own after that read.
+    try f.expectRc(value, 1, 1, 0);
 }
 
 test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {
