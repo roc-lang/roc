@@ -3291,10 +3291,8 @@ pub const SyntaxChecker = struct {
             null;
         defer if (normalized) |copy| self.allocator.free(copy);
         const source: []const u8 = normalized orelse text;
-        const context = completion_context.detectCompletionContext(source, line, character);
-
-        // Compute cursor offset for scope-based completions
         const cursor_offset = completion_context.computeOffset(source, line, character);
+        const context = try completion_context.detectCompletionContext(self.allocator, source, cursor_offset);
 
         // Collect completions based on context. The items and their strings
         // live in one arena that the result owns.
@@ -3327,7 +3325,7 @@ pub const SyntaxChecker = struct {
                 // A name can be both a module and a nominal type, whose tags
                 // are members too.
                 if (module_env_opt) |module_env| {
-                    _ = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
+                    try builder.addTagCompletionsForNominalType(module_env, module_name, .declaring_module);
                 }
             },
             .after_namespace_dot => |path| {
@@ -3340,17 +3338,20 @@ pub const SyntaxChecker = struct {
                 self.logDebug(.completion, "completion: after_value_dot at offset {d}", .{value_dot.dot_offset});
                 if (module_env_opt) |module_env| {
                     if (cir_queries.findAccessReceiverTypeVar(module_env, value_dot.dot_offset)) |receiver_var| {
-                        // At `value.` nothing yet says whether a field, a
-                        // tuple item or a method follows, so each kind the
-                        // receiver's type has is offered.
-                        try builder.addFieldsFromTypeVar(module_env, receiver_var);
-                        try builder.addTupleIndexCompletions(module_env, receiver_var);
-                        try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        if (value_dot.optional) {
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot_question);
+                        } else {
+                            // At `value.` nothing yet says whether a field, a
+                            // tuple item or a method follows, so each kind the
+                            // receiver's type has is offered.
+                            try builder.addFieldsFromTypeVar(module_env, receiver_var, .dot);
+                            try builder.addTupleIndexCompletions(module_env, receiver_var);
+                            try builder.addMethodsFromTypeVar(module_env, receiver_var);
+                        }
                     }
                 }
             },
-            .after_colon => {
-                // Type annotation context - add type names
+            .type_name => {
                 if (module_env_opt) |module_env| {
                     try builder.addTypeCompletions(module_env);
                     try builder.addModuleNameCompletions(module_env);
@@ -3358,10 +3359,15 @@ pub const SyntaxChecker = struct {
                 try builder.addTypeCompletionsFromEnv(env);
                 try builder.addModuleNameCompletionsFromEnv(env);
             },
-            .expression => {
+            .tag_declaration => {
+                // A union may declare any tag, so offer the ones the module
+                // already uses.
+                if (module_env_opt) |module_env| try builder.addAmbientTagCompletions(module_env);
+            },
+            .expression => |expression| {
                 // General expression context - add local definitions + module names + structural tags + nominal types
                 if (module_env_opt) |module_env| {
-                    try builder.addLocalCompletions(module_env, cursor_offset);
+                    try builder.addLocalCompletions(module_env, expression.scope_offset);
                     try builder.addModuleNameCompletions(module_env);
                     try builder.addAmbientTagCompletions(module_env);
                     try builder.addTypeCompletions(module_env);
