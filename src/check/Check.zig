@@ -62798,7 +62798,9 @@ fn typeSupportsStructuralDeriveInternal(
 }
 
 /// Push a structure's components in order (last-first on the stack), or
-/// return false when the structure itself can never qualify.
+/// return false when the structure itself can never qualify. `roc bump`
+/// applies the same rules to a declaration (`src/bump/DerivedNeeds.zig`), so a
+/// change here changes both.
 fn pushStructuralDeriveComponents(
     self: *Self,
     pending: *std.ArrayList(Var),
@@ -67521,6 +67523,8 @@ fn declaredMapArgsAreEligible(self: *Self, args: DeclaredMapArgs, env: *Env, reg
     return true;
 }
 
+/// Find the payload a derived `map` maps. `roc bump` records what this reads of
+/// a declaration (`src/bump/DerivedNeeds.zig`), so a change here changes both.
 fn analyzeDerivedMap(
     self: *Self,
     dispatcher_var: Var,
@@ -70732,6 +70736,8 @@ fn derivedCodecFailed(input: ?DerivedParseValidation) ?DerivedParseValidation {
     };
 }
 
+/// Advance one position of a derived parser. `roc bump` applies the same rules
+/// to a declaration (`src/bump/DerivedNeeds.zig`), so a change here changes both.
 fn stepDerivedParse(
     self: *Self,
     inputs: DerivedCodecInputs,
@@ -71615,6 +71621,8 @@ fn validateDerivedEncodeVar(
     }
 }
 
+/// Advance one position of a derived encoder. `roc bump` applies the same rules
+/// to a declaration (`src/bump/DerivedNeeds.zig`), so a change here changes both.
 fn stepDerivedEncode(
     self: *Self,
     inputs: DerivedCodecInputs,

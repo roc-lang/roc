@@ -18,6 +18,7 @@ const can = @import("can");
 const check = @import("check");
 
 const PackageApi = @import("PackageApi.zig");
+const DerivedNeeds = @import("DerivedNeeds.zig");
 
 const ModuleEnv = can.ModuleEnv;
 const CheckedArtifact = check.CheckedArtifact;
@@ -55,9 +56,10 @@ pub const OriginMap = struct {
         /// they stay stable when the root package renames a dependency alias.
         /// Platform roots use an empty name because their items are unqualified.
         module_name: []const u8,
-        /// Checked artifact for this compilation, used only while extracting a
-        /// default literal from the identity that owns it. PackageApi copies
-        /// canonical source into its arena and never retains this pointer.
+        /// Checked artifact for this compilation, used only while extracting:
+        /// to read a default literal from the module that owns it, and to
+        /// follow what a derived method reaches. PackageApi copies what it
+        /// keeps into its arena and never retains this pointer.
         artifact: ?*const CheckedModuleArtifact = null,
 
         pub const Kind = union(enum) {
@@ -78,6 +80,12 @@ pub const OriginMap = struct {
 
     pub fn putIdentity(self: *OriginMap, gpa: Allocator, key: *const [32]u8, origin: Origin) Allocator.Error!void {
         try self.identity_map.put(gpa, key.*, origin);
+    }
+
+    /// The builtin module's checked artifact, if one is recorded.
+    pub fn builtinArtifact(self: *const OriginMap) ?*const CheckedModuleArtifact {
+        const origin = self.map.get("Builtin") orelse return null;
+        return origin.artifact;
     }
 
     pub fn deinit(self: *OriginMap, gpa: Allocator) void {
@@ -157,7 +165,8 @@ pub fn extractPackageApi(
     return api;
 }
 
-const Extractor = struct {
+/// The state of one package's extraction, which `DerivedNeeds` shares.
+pub const Extractor = struct {
     gpa: Allocator,
     api: *PackageApi,
     origins: *const OriginMap,
@@ -180,6 +189,11 @@ const Extractor = struct {
     /// All `.self` named-reference paths seen in public signatures, for the
     /// closure check. Slices are arena-owned.
     self_refs: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Set while `DerivedNeeds` converts types that a derived method reaches,
+    /// which are not themselves public. Receives each nominal type's
+    /// declaration. Aliases are then seen through, a type of any package may
+    /// be named, and a new variable is a backing variable.
+    backing_nominals: ?*collections.DenseMapUnmanaged(PackageApi.TypeId, DerivedNeeds.NominalRef) = null,
 
     const RenamingAlias = struct {
         input: usize,
@@ -363,7 +377,8 @@ const Extractor = struct {
         return origin.kind == .self;
     }
 
-    fn fail(self: *Extractor, kind: Failure.Kind, detail: []const u8) ExtractError {
+    /// Record why extraction failed.
+    pub fn fail(self: *Extractor, kind: Failure.Kind, detail: []const u8) ExtractError {
         // The failure outlives the PackageApi arena (which errdefer-frees on
         // this same error), so its strings must be owned copies.
         self.failure.* = .{
@@ -389,14 +404,6 @@ const Extractor = struct {
 
         var seen_paths = std.StringHashMapUnmanaged(void).empty;
         defer seen_paths.deinit(self.gpa);
-
-        // The type declarations that ask the compiler to derive a method.
-        var deriving_decls = collections.DenseMapUnmanaged(can.CIR.Statement.Idx, void).empty;
-        defer deriving_decls.deinit(self.gpa);
-        for (module_env.store.sliceDefs(module_env.all_defs)) |def_idx| {
-            const expr = module_env.store.getExpr(module_env.store.getDef(def_idx).expr);
-            if (expr == .e_derived_method) try deriving_decls.put(self.gpa, expr.e_derived_method.owner, {});
-        }
 
         // Type declaration statements (nominal and alias, including nested
         // associated types—their names are already dotted).
@@ -430,11 +437,7 @@ const Extractor = struct {
                 return self.fail(.unpublished_public_type, "exposed type declaration has no published checked root");
 
             const non_exhaustive = stmt == .s_nominal_decl and stmt.s_nominal_decl.is_non_exhaustive;
-            var kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
-            switch (kind) {
-                .nominal => |*nominal| nominal.derives_methods = deriving_decls.contains(stmt_idx),
-                .value, .alias => {},
-            }
+            const kind = try self.itemKindForTypeDecl(&view, names, root, non_exhaustive);
             try self.api.addItem(module_index, .{ .path = path, .kind = kind });
         }
 
@@ -455,6 +458,12 @@ const Extractor = struct {
             self.current_item = path;
             const gop = try seen_paths.getOrPut(self.gpa, path);
             if (gop.found_existing) continue;
+
+            if (module_env.store.exprAs(def.expr, .e_derived_method)) |derived| {
+                const needs = try DerivedNeeds.compute(self, input.artifact, derived.owner, derived.kind);
+                try self.api.addItem(module_index, .{ .path = path, .kind = .{ .derived = needs } });
+                continue;
+            }
 
             const root = view.sourceTypeRoot(ModuleEnv.varFrom(def_idx)) orelse
                 return self.fail(.unpublished_public_type, "public value has no published checked type");
@@ -516,11 +525,12 @@ const Extractor = struct {
         } };
     }
 
-    const ConvertMemo = collections.DenseMapUnmanaged(CheckedTypeId, PackageApi.TypeId);
+    /// The PackageApi type each checked type of one item was converted to.
+    pub const ConvertMemo = collections.DenseMapUnmanaged(CheckedTypeId, PackageApi.TypeId);
 
     /// Convert a declaration's type parameters, in header order, through the
     /// item's memo, so its body refers to the same variables.
-    fn convertFormals(
+    pub fn convertFormals(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
         names: *const check.CanonicalNames.CanonicalNameStore,
@@ -535,7 +545,7 @@ const Extractor = struct {
     /// Convert a checked type into the PackageApi arena. The memo is
     /// per-item: variable nodes must not be shared across items, because
     /// normalization assigns per-item binding positions.
-    fn convertType(
+    pub fn convertType(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
         names: *const check.CanonicalNames.CanonicalNameStore,
@@ -553,7 +563,10 @@ const Extractor = struct {
                 // constraint signature that mentions its own variable
                 // terminates.
                 const display_name = if (variable.name) |name| try alloc.dupe(u8, name) else null;
-                const api_id = try self.api.addType(.{ .variable = .{ .display_name = display_name } });
+                const api_id = if (self.backing_nominals == null)
+                    try self.api.addType(.{ .variable = .{ .display_name = display_name } })
+                else
+                    try self.addBackingVariable(display_name);
                 try memo.put(self.gpa, id, api_id);
                 const constraints = try alloc.alloc(PackageApi.Constraint, variable.constraints.len());
                 for (0..variable.constraints.len()) |i| {
@@ -567,6 +580,11 @@ const Extractor = struct {
                 return api_id;
             },
             .alias => |alias| {
+                if (self.backing_nominals != null) {
+                    const target = try self.convertType(view, names, alias.backing, memo);
+                    try memo.put(self.gpa, id, target);
+                    return target;
+                }
                 const api_id = try self.convertNamedType(
                     view,
                     names,
@@ -595,6 +613,15 @@ const Extractor = struct {
                     null,
                     memo,
                 );
+                if (self.backing_nominals) |nominals| {
+                    const origin = self.origins.identity_map.get(names.moduleIdentityBytes(nominal.origin_module).*).?;
+                    try nominals.put(self.gpa, api_id, .{
+                        .artifact = origin.artifact orelse
+                            return self.fail(.unpublished_public_type, "type a derived method reaches has no checked artifact"),
+                        .source_decl = nominal.source_decl,
+                        .builtin = nominal.builtin,
+                    });
+                }
                 try memo.put(self.gpa, id, api_id);
                 return api_id;
             },
@@ -668,6 +695,14 @@ const Extractor = struct {
         }
     }
 
+    /// Add a variable for a type no caller chooses.
+    pub fn addBackingVariable(self: *Extractor, display_name: ?[]const u8) Allocator.Error!PackageApi.TypeId {
+        return try self.api.addType(.{ .variable = .{
+            .index = PackageApi.first_backing_variable + @as(u32, @intCast(self.api.types.items.len)),
+            .display_name = display_name,
+        } });
+    }
+
     fn convertFieldKind(
         self: *Extractor,
         view: *const CheckedTypeStoreView,
@@ -678,7 +713,8 @@ const Extractor = struct {
         return switch (kind.tag) {
             .required => .required,
             .optional => .optional,
-            .defaulted => .{ .defaulted = try self.defaultLiteralSource(names, kind) },
+            // Only a public field's default is part of what consumers see.
+            .defaulted => .{ .defaulted = if (self.backing_nominals == null) try self.defaultLiteralSource(names, kind) else "" },
             .undetermined => blk: {
                 const checked_var = kind.undeterminedVariable() orelse
                     return self.fail(.unpublished_public_type, "generalized record field kind has no published presence variable");
@@ -775,7 +811,12 @@ const Extractor = struct {
                     .major = external.major,
                     .minor = external.minor,
                 } },
-                .unstable => |spec| return self.fail(.unstable_dependency_in_public_api, spec),
+                // A path dependency's source is part of the package, so what
+                // a derived method reaches in one is this package's own.
+                .unstable => |spec| if (self.backing_nominals == null)
+                    return self.fail(.unstable_dependency_in_public_api, spec)
+                else
+                    .self,
             };
         } else {
             const origin_hex = std.fmt.bytesToHex(origin_hash.*, .lower);
@@ -795,7 +836,7 @@ const Extractor = struct {
             public_path
         else
             try qualifiedPath(alloc, origin, path_module, type_name);
-        if (origin == .self) {
+        if (origin == .self and self.backing_nominals == null) {
             try self.self_refs.put(self.api.allocator(), path, {});
         }
 

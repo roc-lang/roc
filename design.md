@@ -5901,7 +5901,9 @@ declaration is transparent with the same parameters and lists every tag the
 old one listed with the same payload (`PackageApi.keepsNonExhaustiveTags`):
 it may add tags, and it may drop its `..`, since by the invariant above no
 accepted consumer depends on the exact tags, and with the `..` gone a
-consumer's default branches only become redundant, which warns. Adding a
+consumer's default branches only become redundant, which warns. What an added
+tag makes the type's derived methods need is a change to those methods
+("Derived Methods In Package APIs"). Adding a
 `..` is major, since every consumer's match without a default branch stops
 being accepted, and so is every other change. Docs render the backing with
 its `..`.
@@ -5920,6 +5922,47 @@ diagnostic), `src/bump/test/diff_test.zig`, the snapshots
 `test/snapshots/docs_non_exhaustive_nominal.md`, and the CLI specs on
 `test/cli/NonExhaustiveNominalCompileTime.roc`,
 `test/cli/NonExhaustiveNominalRuntime.roc`, and `test/bump/*exhaustive*`.
+
+## Derived Methods In Package APIs
+
+A method declared `encoder_for : _` has no written type, yet a use of it is
+accepted only when the types the caller chose have the methods the derived
+code calls. `roc bump` therefore records what a derived method needs, not
+only that it exists. This is the one way an opaque type's backing reaches its
+package's API: the needs are recorded, and the backing is not.
+
+`src/bump/DerivedNeeds.zig` computes them from the checked declarations. It
+applies the checker's derivation rules (`stepDerivedEncode`,
+`stepDerivedParse`, `pushStructuralDeriveComponents`, `analyzeDerivedMap` in
+`src/check/Check.zig`) to the type at its own parameters. The checker applies
+the same rules to one use at a time and stops at an unresolved parameter, so
+it has no result for the declaration itself to publish. A change to one of
+those rules must change both.
+
+- `is_eq` and `to_hash` need the same method of every parameter, whether or
+  not the backing stores one, and of every part of the backing.
+- `encoder_for` and `parser_for` need the same method of each parameter the
+  backing stores, `is_eq` and `to_hash` of one that a parsed `Set` or `Dict`
+  is keyed by, and of the format each method the codec protocol calls for the
+  backing's shapes (`encode_list` for a `List`). The format is a type the
+  caller chooses too, and formats that omit methods are allowed, so a backing
+  that gains a shape no earlier one had needs something new of callers.
+- A nominal type in the backing contributes what its own method needs: its
+  backing's needs when the method is derived, and what the signature's
+  `where` clauses require when it is written out. A declared signature can
+  also fix a parameter or the format to one type, which is itself a need.
+- `map` and `map!` record the payload types, since which payload they map
+  follows from all of them at each use's arguments.
+- A backing that no caller can satisfy, such as one holding a function under
+  `is_eq`, makes the method unavailable.
+
+A derived method is a dispatch and never a value, so needing less breaks no
+caller. Needing the same is no change, needing strictly less is minor, and
+any new need is major, as is becoming unavailable. For `map`, any difference
+in the payload types is major. A method that was unavailable had no callers,
+so whatever it becomes is at most minor. Replacing a derived method with a
+written one, or the reverse, is major. The rules are pinned in
+`src/bump/test/diff_test.zig` and the CLI specs on `test/bump/*derived*`.
 
 ## Module Completion Boundary
 

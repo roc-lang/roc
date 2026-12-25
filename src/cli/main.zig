@@ -23578,6 +23578,7 @@ fn bumpExtractApi(ctx: *CliCtx, build_env: *compile.BuildEnv, side: []const u8) 
         const builtin_origin = bump.extract.OriginMap.Origin{
             .kind = .builtin,
             .module_name = builtin_env.module_name,
+            .artifact = &build_env.builtin_modules.checked_artifact,
         };
         try origins.putIdentity(ctx.gpa, builtin_identity_hash, builtin_origin);
         try origins.put(ctx.gpa, builtin_env.module_name, builtin_origin);
