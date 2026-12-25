@@ -1044,28 +1044,13 @@ pub fn assertOneTypeProblemMsgContains(self: *TestEnv, expected_title: []const u
 
 /// Render the sole type problem, checking its title. The caller owns the text.
 pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
-    try self.assertNoParseProblems();
-
     try testing.expectEqual(1, self.checker.problems.problems.items.len);
-    const problem = self.checker.problems.problems.items[0];
-
-    var report_builder = try self.initReportBuilder();
-    defer report_builder.deinit();
-
-    var report = try report_builder.build(problem);
-    defer report.deinit();
-
-    try testing.expectEqualStrings(expected_title, report.title);
-
-    var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
-    defer report_buf.deinit();
-
-    try renderReportToMarkdownBuffer(&report_buf, &report);
-    return report_buf.toOwnedSlice();
+    return self.allocTypeProblemMsgAt(0, expected_title);
 }
 
-/// Render the type problem at `index`. The caller owns the text.
-pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize) TestEnvError![]u8 {
+/// Render the type problem at `index`, checking its title. The caller owns the
+/// text.
+pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize, expected_title: []const u8) TestEnvError![]u8 {
     try self.assertNoParseProblems();
 
     var report_builder = try self.initReportBuilder();
@@ -1073,6 +1058,8 @@ pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize) TestEnvError![]u8 {
 
     var report = try report_builder.build(self.checker.problems.problems.items[index]);
     defer report.deinit();
+
+    try testing.expectEqualStrings(expected_title, report.title);
 
     var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
     defer report_buf.deinit();

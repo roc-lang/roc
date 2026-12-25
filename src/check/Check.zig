@@ -41101,6 +41101,8 @@ const IfCheckPhase = enum {
 
 const IfCheck = struct {
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     branch_var: Var = undefined,
     num_branches: u32 = 0,
     last_if_branch: CIR.Expr.IfBranch.Idx = undefined,
@@ -41208,8 +41210,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = first_branch_idx,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(first_branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 }
                 state.branch_var = if (try self.operandIsErroneousValue(first_branch.body))
                     try self.fresh(env, frame.expr_region)
@@ -41247,8 +41250,9 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
-                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start);
+                    _ = try self.checkBranchBodyAgainstExpected(branch.body, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches);
                 } else if (!try self.operandIsErroneousValue(branch.body)) {
                     const body_var: Var = ModuleEnv.varFrom(branch.body);
                     const previous_relation = try self.enterRelation(.of(.branch, if_expr_idx, @intCast(state.branch_index)));
@@ -41258,6 +41262,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = false,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
                     if (!result.isAccepted()) {
@@ -41336,6 +41341,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         .is_else = true,
                         .parent_if_expr = if_expr_idx,
                         .last_if_branch = state.last_if_branch,
+                        .compared_with = .expected_type,
                     } };
                     _ = try self.checkBranchBodyAgainstExpected(
                         if_.final_else,
@@ -41345,6 +41351,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                         env,
                         expected.branch_target,
                         state.branch_lifts_start,
+                        &state.fitting_branches,
                     );
                     const if_expr_var: Var = ModuleEnv.varFrom(if_expr_idx);
                     _ = try self.unify(if_expr_var, state.branch_acc.?, env);
@@ -41360,6 +41367,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                             .is_else = true,
                             .parent_if_expr = if_expr_idx,
                             .last_if_branch = state.last_if_branch,
+                            .compared_with = .previous_branches,
                         } });
                         try self.leaveRelation(previous_relation);
                     }
@@ -41378,6 +41386,8 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
 const MatchCheck = struct {
     phase: enum { start, cond, guard, value } = .start,
     branch_acc: ?Var = null,
+    /// How many of the branches checked so far fit the expected result.
+    fitting_branches: u32 = 0,
     cond_always_crashes: bool = false,
     match_hoist_owner: usize = 0,
     had_type_error: bool = false,
@@ -41566,8 +41576,9 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                             .branch_index = 0,
                             .num_branches = @intCast(match.branches.span.len),
                             .match_expr = expr_idx,
+                            .compared_with = .expected_type,
                         } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 }
             } else {
                 // Check branch body against expected return type BEFORE
@@ -41580,14 +41591,16 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .expected_type,
                     } };
-                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start) == .rejected) state.branch_value_rejected = true;
+                    if (try self.checkBranchBodyAgainstExpected(branch.value, expected_ret, state.branch_acc.?, branch_ctx, env, expected.branch_target, state.branch_lifts_start, &state.fitting_branches) == .rejected) state.branch_value_rejected = true;
                 } else if (!try self.operandIsErroneousValue(branch.value)) {
                     const previous_relation = try self.enterRelation(.of(.branch, expr_idx, @intCast(branch_cur_index)));
                     const branch_result = try self.unifyInContext(state.val_var, ModuleEnv.varFrom(branch.value), env, .{ .match_branch = .{
                         .branch_index = @intCast(branch_cur_index),
                         .num_branches = @intCast(match.branches.span.len),
                         .match_expr = expr_idx,
+                        .compared_with = .previous_branches,
                     } });
                     try self.leaveRelation(previous_relation);
 
@@ -55741,7 +55754,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             // exception: it never widens, so it is equated with the result
             // and a wider result is a mismatch (design.md "Row Joins").
             const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
-                self.types.resolveVar(gathered.tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_;
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
             if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));
@@ -64685,7 +64698,7 @@ fn satisfyDerivedEqHashForShape(
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.resolveVar(blocking_var).var_ == self.types.resolveVar(receiver).var_)
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
             null
         else
             blocking_var;
@@ -72483,12 +72496,12 @@ fn probeBranchCompatible(self: *Self, body_var: Var, target: Var, scope: *const 
 /// Record a branch-vs-`mismatch_against` diagnostic (actual = the expression
 /// producing the branch body's value, region on it) and queue that expression
 /// for replacement with a runtime error, so only taking this branch crashes.
-/// `mismatch_against` is rendered as "the previous branch(es) result"—either
-/// the annotated return type or the branch accumulator, whichever the body
-/// failed against. No solved type changes: the rejected body is never folded
-/// into the accumulator, so the expected return type and every class the body
-/// shares with other code keep the types they were checked at, and Monotype
-/// lowers the runtime error at the enclosing expression's result type.
+/// `mismatch_against` is either the expected return type or the branch
+/// accumulator, whichever the body failed against, and `ctx` says which. No
+/// solved type changes: the rejected body is never folded into the
+/// accumulator, so the expected return type and every class the body shares
+/// with other code keep the types they were checked at, and Monotype lowers
+/// the runtime error at the enclosing expression's result type.
 fn reportBranchMismatchAndPoison(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -72536,6 +72549,11 @@ const BranchBodyRelation = enum { related, rejected };
 ///      snapshots), leaving `body_var` and `acc` pristine, and the mismatch is
 ///      reported against `acc`.
 /// `expected_ret` stays untouched on every path.
+///
+/// `ctx` names the expected type as what the body is compared with, which also
+/// holds for a relation the body leaves for an enclosing scope
+/// (`DeferredResultRelation`). `fitting_branches` counts the branches that fit
+/// the expected type, so a step-(2) report names the ones it describes.
 fn checkBranchBodyAgainstExpected(
     self: *Self,
     body_expr_idx: CIR.Expr.Idx,
@@ -72545,6 +72563,7 @@ fn checkBranchBodyAgainstExpected(
     env: *Env,
     target: ResultTarget,
     branch_lifts_start: usize,
+    fitting_branches: *u32,
 ) std.mem.Allocator.Error!BranchBodyRelation {
     const body_var = ModuleEnv.varFrom(body_expr_idx);
 
@@ -72555,7 +72574,10 @@ fn checkBranchBodyAgainstExpected(
     // this accumulator design exists to avoid).
     const rb = self.types.resolveVar(body_var);
     const re = self.types.resolveVar(expected_ret);
-    if (rb.sameClassAs(re)) return .related;
+    if (rb.sameClassAs(re)) {
+        fitting_branches.* += 1;
+        return .related;
+    }
     if (rb.desc.content == .err or re.desc.content == .err) return .related;
     // An erroneous body already owns its report and does not join the result
     // (Every Rejection Is Explicit Recovery).
@@ -72606,6 +72628,7 @@ fn checkBranchBodyAgainstExpected(
             try self.probeYes(&probe);
             if (widening) |w| try self.recordResultWidening(w, acc, ctx);
             try self.claimRecordedProblems();
+            fitting_branches.* += 1;
             return .related;
         }
         try self.probeNo(&probe);
@@ -72616,9 +72639,27 @@ fn checkBranchBodyAgainstExpected(
     // already folded into `acc`; rollback has restored everything the failed unify
     // touched. (Distinct from a step-(1) failure only when the annotation is looser
     // than `acc`.)
-    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, ctx);
+    try self.reportBranchMismatchAndPoison(body_expr_idx, acc, contextAgainstEarlierBranches(ctx, fitting_branches.*));
     try self.claimRecordedProblems();
     return .rejected;
+}
+
+/// `ctx`, a branch's context against the expected type, for a branch that the
+/// accumulator rejected after `fitting_branches` earlier branches fit the
+/// expected type.
+fn contextAgainstEarlierBranches(ctx: problem.Context, fitting_branches: u32) problem.Context {
+    var against = ctx;
+    if (against == .if_branch) against.if_branch.compared_with = earlierBranchComparison(ctx.if_branch.branch_index, fitting_branches);
+    if (against == .match_branch) against.match_branch.compared_with = earlierBranchComparison(ctx.match_branch.branch_index, fitting_branches);
+    return against;
+}
+
+/// Which earlier branches gave the accumulator its type, for the branch at
+/// `branch_index`. When none did, it is only a copy of the expected type.
+fn earlierBranchComparison(branch_index: u32, fitting_branches: u32) problem.Context.BranchComparison {
+    if (fitting_branches == 0) return .expected_type;
+    if (fitting_branches == branch_index) return .previous_branches;
+    return if (fitting_branches == 1) .previous_fitting_branch else .previous_fitting_branches;
 }
 
 /// The branch relation a branch's problem context names.

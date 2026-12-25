@@ -1534,57 +1534,73 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a branch of an `if` or `match` (named by `keyword`)
     /// whose type does not match. `branch_index_0` is the 0-based branch index.
-    fn buildBranchReport(self: *Self, types: TypePair, actual_region: Region, branch_index_0: u32, keyword: []const u8, hints: []const []const Doc) Allocator.Error!Report {
+    /// `disagreement_hints` are advice for branches that disagree with each
+    /// other; they do not help a branch that has to fit the expected type.
+    fn buildBranchReport(self: *Self, types: TypePair, actual_region: Region, branch_index_0: u32, compared_with: Context.BranchComparison, keyword: []const u8, disagreement_hints: []const []const Doc) Allocator.Error!Report {
         const branch_index = branch_index_0 + 1;
-        // The first branch has no previous branches, so a mismatch there is
-        // against the type the whole expression is expected to have.
-        const is_first = branch_index_0 == 0;
+        const actual_intro: []const Doc = &.{
+            D.bytes("The"),
+            D.num_ord(branch_index),
+            D.bytes("branch is:"),
+        };
+        if (compared_with == .expected_type) {
+            return try self.makeMismatchReport(
+                .{ .direct = actual_region },
+                &.{
+                    D.bytes("The"),
+                    D.num_ord(branch_index),
+                    D.bytes("branch of this"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("does not have the type this"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("is expected to have."),
+                },
+                actual_intro,
+                types.actual_snapshot,
+                &.{
+                    D.bytes("But the"),
+                    D.bytes(keyword).withAnnotation(.inline_code),
+                    D.bytes("is expected to have the type:"),
+                },
+                types.expected_snapshot,
+                &.{},
+            );
+        }
         return try self.makeMismatchReport(
             .{ .direct = actual_region },
-            if (is_first) &.{
-                D.bytes("The first branch of this"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("does not have the type this"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("is expected to have."),
-            } else &.{
+            &.{
                 D.bytes("The"),
                 D.num_ord(branch_index),
                 D.bytes("branch of this"),
                 D.bytes(keyword).withAnnotation(.inline_code),
                 D.bytes("does not match the previous"),
-                if (branch_index_0 > 1)
-                    D.bytes("branches")
-                else
-                    D.bytes("branch"),
+                D.bytes(switch (compared_with) {
+                    .expected_type => unreachable,
+                    .previous_branches => if (branch_index_0 > 1) "branches" else "branch",
+                    .previous_fitting_branch => "branch that fits the expected type",
+                    .previous_fitting_branches => "branches that fit the expected type",
+                }),
                 D.bytes(".").withNoPrecedingSpace(),
             },
-            &.{
-                D.bytes("The"),
-                D.num_ord(branch_index),
-                D.bytes("branch is:"),
-            },
+            actual_intro,
             types.actual_snapshot,
-            if (is_first) &.{
-                D.bytes("But the"),
-                D.bytes(keyword).withAnnotation(.inline_code),
-                D.bytes("is expected to have the type:"),
-            } else &.{
-                D.bytes("But the previous"),
-                if (branch_index_0 > 1)
-                    D.bytes("branches result")
-                else
-                    D.bytes("branch results"),
+            &.{
+                D.bytes(switch (compared_with) {
+                    .expected_type => unreachable,
+                    .previous_branches => if (branch_index_0 > 1) "But the previous branches result" else "But the previous branch results",
+                    .previous_fitting_branch => "But that branch results",
+                    .previous_fitting_branches => "But those branches result",
+                }),
                 D.bytes("in:"),
             },
             types.expected_snapshot,
-            hints,
+            disagreement_hints,
         );
     }
 
     /// Build a report for if branch type mismatch
     fn buildIfBranchReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.IfBranchContext) Allocator.Error!Report {
-        return self.buildBranchReport(types, actual_region, ctx.branch_index, "if", &.{});
+        return self.buildBranchReport(types, actual_region, ctx.branch_index, ctx.compared_with, "if", &.{});
     }
 
     /// Build a report for match pattern type mismatch
@@ -1683,7 +1699,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for match branch type mismatch
     fn buildMatchBranchReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.MatchBranchContext) Allocator.Error!Report {
-        return self.buildBranchReport(types, actual_region, ctx.branch_index, "match", &.{
+        return self.buildBranchReport(types, actual_region, ctx.branch_index, ctx.compared_with, "match", &.{
             &.{
                 D.bytes("All branches in a"),
                 D.bytes("match").withAnnotation(.inline_code),
