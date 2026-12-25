@@ -3862,7 +3862,17 @@ several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
-every procedure it calls is always-inline and emits no calls itself; it is
+every procedure it calls is always-inline and emits no calls itself. A builtin
+that is pinned inline at every call (`BuiltinFn.inlinePin`) and whose common
+path neither calls nor loops is not a call to a leaf: the uniqueness probes,
+`list_replace_unsafe`, `list_set` of an element without refcounts, and
+`list_swap` of an element narrow enough to move in one step. It counts as the
+statements its inlined body adds. Its only call copies a shared list, off the
+common path, and LLVM's cost model charges that call at full price, so left
+to LLVM a helper that writes a few elements would stay out of line in the
+loop that calls it. `list_set` of a refcounted element releases the element it
+overwrites, which is a call on every write. To a wrapper a pinned builtin is
+still the one operation wrapped. A leaf is
 loop-free only when neither it nor any always-inline callee contains a loop;
 and its size counts a copy of each such callee at each of its call sites, so
 the leaf budget bounds what every call site of a leaf duplicates. A helper is
@@ -3882,8 +3892,9 @@ A size build (`--opt=size`) selects nothing: every function the module
 defines, including the linked builtins and the private runtime, carries
 LLVM's `optsize` and `minsize` and no `inlinehint`, so LLVM's size cost model
 is the one measure of every inlining decision, exactly as it is for a C or
-Zig module built for minimum size. The pinned leaf builtins keep
-`alwaysinline` in every mode.
+Zig module built for minimum size. The builtins pinned in every
+build keep `alwaysinline`; those pinned only in speed builds, `list_set` and
+`list_swap`, leave the decision to the size cost model.
 
 A size build for a WebAssembly target with bulk memory (`wasm32`, not
 `wasm32v1`) also lowers every `llvm.memcpy`, `llvm.memmove` and
