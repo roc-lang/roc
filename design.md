@@ -1580,8 +1580,9 @@ relations before choosing defaults and after each commitment. A receiver's
 commitment can ground a copied relation held outside the deferred queue; that
 relation must constrain its arguments before the next literal round.
 
-A call of a function whose scheme is instantiated for that call depends on
-the instance's dependencies rather than on the instance
+A call of a function whose type is copied for that call, by instantiating its
+scheme or by copying the ground type of a checked top-level definition, depends
+on the copy's dependencies rather than on the copy
 (`recordFreshCalleeEffectDependencies`). Nothing but the call holds the fresh
 copy, so its own effect-polymorphic kind is never related to anything and
 never becomes effectful: the call is effectful exactly when one of the copy's
@@ -1589,6 +1590,19 @@ dependencies is. Depending on the copy instead would carry the callee's whole
 formula into the caller's scheme, so nested definitions that each call the
 next would carry formulas whose total size grows with the square of the
 nesting depth.
+
+A boundary gives each function it generalizes the smallest formula with the
+same meaning (`reduceBoundaryEffectFormulas`): each dependency once, and none
+already pure. Two calls record the same dependency when both reach one
+callback or one method requirement, and since a call contributes a copy of the
+callee's dependencies, a repeated one would double in every function that
+calls the previous one twice. A dependency on a function of the same boundary,
+which a recursive call records, is replaced by that function's own
+dependencies, because each use of the scheme would otherwise hold its own copy
+of the function. A function that the scheme's types also reach (one passed to a
+method it requires, say) stays a dependency: a use can relate its copy of those
+types to an effectful function. The boundary does this once every relation that
+can make two dependencies the same has settled.
 
 Effect solving assigns sparse, dense slots to the reachable formula graph and
 propagates unresolved and effectful states along reverse caller edges using an
