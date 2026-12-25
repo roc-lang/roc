@@ -228,7 +228,6 @@ pub const CompletionBuilder = struct {
         if (env.findModuleByName(module_name)) |module_state| {
             if (module_state.moduleEnv()) |imported_env| {
                 try self.addModuleMemberCompletionsFromModuleEnv(imported_env, module_name);
-                try self.addTagCompletionsForNominalType(imported_env, module_name, .other_module);
             }
             return;
         }

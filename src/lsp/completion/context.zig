@@ -265,7 +265,7 @@ test "detectCompletionContext: expressions" {
     try expectContext(expressionAt(4), "x = @");
     try expectContext(expressionAt(4), "x = val@");
     try expectContext(expressionAt(13), "x = { title: n@ }");
-    try expectContext(expressionAt(13), "x = { title: @ }");
+    try expectContext(expressionAt(14), "x = { title: @ }");
     try expectContext(expressionAt(13), "x = { title: n@");
     try expectContext(expressionAt(8), "x = { ..p@, x: 1 }");
     try expectContext(expressionAt(9), "x = { .. p@, x: 1 }");

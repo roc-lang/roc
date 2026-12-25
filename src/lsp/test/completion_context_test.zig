@@ -1,8 +1,8 @@
 //! Unit tests for completion position conversion.
 //!
-//! These tests exercise the mapping from an LSP position to a byte offset only. They must stay
-//! out of the integration root because they do not require SyntaxChecker,
-//! BuildEnv, compiled builtins, or checked Roc modules.
+//! These tests exercise the mapping from an LSP position to a byte offset
+//! only. They must stay out of the integration root because they do not require
+//! SyntaxChecker, BuildEnv, compiled builtins, or checked Roc modules.
 
 const std = @import("std");
 const completion_context = @import("lsp").completion;
