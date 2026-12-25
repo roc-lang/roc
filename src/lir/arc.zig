@@ -2427,13 +2427,30 @@ const ReleaseDecision = union(enum) {
         condition: LIR.LocalId,
         condition_mask: u64,
     },
-    /// Release some slots of a product before a call that owns the others.
-    slots: PartialArg,
+    /// Release some stored units of a call's argument before the call, which
+    /// owns the others.
+    slots: struct {
+        source: LIR.LocalId,
+        pieces: u64,
+        choice: SlotChoice,
+    },
 };
 
-/// Some ownership slots of a product: those in committed pieces of its
-/// container, and of those, the ones a call position reads or the ones it
-/// does not.
+/// Which stored units of a product an operation on part of it covers: every
+/// one, or those in committed pieces of its container, which a mask beside
+/// the choice names; and of those, the ones the callee of the call being
+/// planned reads at a position, or the ones it does not.
+const SlotChoice = packed struct(u32) {
+    committed_pieces: bool = false,
+    call: enum(u2) { any, read, unread } = .any,
+    /// The argument position, unless `call` is `any`.
+    position: u8 = 0,
+    _: u21 = 0,
+
+    const every: SlotChoice = .{};
+};
+
+/// The ownership slots a `SlotChoice` of a product names.
 const SlotSet = struct {
     /// Every slot when null.
     pieces: ?struct { container: arc_dismantle.Container, mask: u64 } = null,
@@ -2462,23 +2479,17 @@ const CallSlots = struct {
     }
 };
 
-/// Slots of product `source`, in the numbering of its own layout, whose
-/// stored units have the atomicity of `source`'s payloads.
-const PartialArg = struct {
-    source: LIR.LocalId,
-    slots: SlotSet,
-};
-
 /// One planned retain before a statement, with the solver decision that
 /// demanded it.
 const PreRetain = struct {
     local: LIR.LocalId,
     reason: LIR.RcReason,
-    /// Set where only some of `local`'s stored units are raised, through
-    /// supply reads: at a whole-move site, the committed pieces the container
-    /// keeps, and at a call position whose callee reads only some slots,
+    /// Where only some of `local`'s stored units are raised, through supply
+    /// reads: at a whole-move site, the committed pieces the container keeps
+    /// (`pieces`), and at a call position whose callee reads only some slots,
     /// those slots.
-    kept: ?SlotSet = null,
+    choice: SlotChoice = .every,
+    pieces: u64 = 0,
 };
 
 /// Statement and solver decision that cause an ARC-emitted RC statement. The
@@ -2496,12 +2507,14 @@ const ArcPlanStep = struct {
     initialized: bool = false,
     stmt: LIR.CFStmtId = undefined,
     pre_release: ?ReleaseDecision = null,
+    /// Released before the statement: the stored units of moving call
+    /// arguments the callee never reads, then the units a tail call's frame
+    /// still holds.
     pre_release_extra: PlanSpan = .{},
-    /// Why `pre_release_extra` was filled: the tail-call frame release of an
-    /// `assign_call`. Set by the planner that fills the list.
+    /// Why `pre_release_extra` holds units other than arguments' unread
+    /// ones: the tail-call frame release of an `assign_call`. Set by the
+    /// planner that fills the list.
     pre_release_extra_reason: collections.OptionalEnum(LIR.RcReason) = .none,
-    /// Stored units of moving call arguments that the callee never reads.
-    arg_releases: PlanSpan = .{},
     pre_retain: PlanSpan = .{},
     retain_assign_ref_target: bool = true,
     take_assign_ref_target: bool = false,
@@ -2553,7 +2566,6 @@ const ArcPlanStep = struct {
         self.pre_release = null;
         self.pre_release_extra.len = 0;
         self.pre_release_extra_reason = .none;
-        self.arg_releases.len = 0;
         self.pre_retain.len = 0;
         self.retain_assign_ref_target = true;
         self.take_assign_ref_target = false;
@@ -3140,7 +3152,7 @@ const Inserter = struct {
                 cause,
                 next,
             ),
-            .slots => |partial| try self.releaseSlots(partial.source, partial.source, partial.slots, cause, next),
+            .slots => |partial| try self.releaseSlots(partial.source, partial.source, self.chosenSlots(partial.source, partial.choice, partial.pieces, cause.stmt), cause, next),
         };
     }
 
@@ -3655,11 +3667,12 @@ const Inserter = struct {
         var pre_release_index = pre_release_extra.len;
         while (pre_release_index > 0) {
             pre_release_index -= 1;
-            const reason = step.pre_release_extra_reason.get() orelse arcInvariant("ARC plan step filled pre_release_extra without its reason");
-            cloned = try self.materializeReleaseDecision(pre_release_extra[pre_release_index], .{ .stmt = at, .reason = reason }, cloned);
-        }
-        for (step.arg_releases.of(ReleaseDecision, &self.arc_plans.releases)) |release| {
-            cloned = try self.materializeReleaseDecision(release, .{ .stmt = at, .reason = .unread_arg_slots }, cloned);
+            const release = pre_release_extra[pre_release_index];
+            const reason = if (release == .slots)
+                .unread_arg_slots
+            else
+                step.pre_release_extra_reason.get() orelse arcInvariant("ARC plan step filled pre_release_extra without its reason");
+            cloned = try self.materializeReleaseDecision(release, .{ .stmt = at, .reason = reason }, cloned);
         }
         if (step.preserve_consumed_args != 0) {
             const assign = stmt.assign_low_level;
@@ -3928,7 +3941,7 @@ const Inserter = struct {
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
                     for (transfer.args.kept_retains) |retain| try self.appendStepRetain(step, retain);
-                    try step.arg_releases.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.releases);
+                    try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.releases);
                     step.retain_call_result = transfer.retain_call_result;
                     step.call_callee = .some(assign.proc);
                     step.call_demanded = transfer.args.demanded;
@@ -6682,10 +6695,11 @@ const Inserter = struct {
         while (i > 0) {
             i -= 1;
             const cause: RcCause = .{ .stmt = stmt, .reason = retains[i].reason };
-            current = if (retains[i].kept) |kept|
-                try self.retainSlots(retains[i].local, kept, cause, current)
+            const local = retains[i].local;
+            current = if (retains[i].choice == SlotChoice.every)
+                try self.retainLocalIfRc(local, cause, current)
             else
-                try self.retainLocalIfRc(retains[i].local, cause, current);
+                try self.retainSlots(local, self.chosenSlots(local, retains[i].choice, retains[i].pieces, stmt), cause, current);
         }
         return current;
     }
@@ -7833,7 +7847,7 @@ const Inserter = struct {
             if (call_stmt) |stmt_id| {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
-                    if (call_slots) |slots| try self.releaseUnreadSlots(local, null, slots);
+                    if (call_slots != null) try self.releaseUnreadSlots(local, null, position);
                     if (outcome_admissible and position < arc_sig.tracked_param_count) {
                         if (receipts[position]) |receipt| try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, receipt);
                     }
@@ -7921,12 +7935,12 @@ const Inserter = struct {
                     demanded.unique_params |= bit;
                 }
                 if (can_transfer) {
-                    try self.moveArgument(owned, local, call_slots);
+                    try self.moveArgument(owned, local, call_slots != null, position);
                 } else {
                     // The original carrier cannot move (for example, two
                     // positions name it). Manufacture the callee's unit, then
                     // the tail boundary releases the carrier before the call.
-                    try self.retainArgument(local, call_slots);
+                    try self.retainArgument(local, call_slots != null, position);
                 }
                 continue;
             }
@@ -7996,7 +8010,7 @@ const Inserter = struct {
                 {
                     demanded.unique_params |= arc_sig.paramBit(position).?;
                 }
-                try self.moveArgument(owned, local, call_slots);
+                try self.moveArgument(owned, local, call_slots != null, position);
             } else {
                 const kept: ?PreRetain = if (call_stmt) |stmt_id|
                     if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
@@ -8008,7 +8022,7 @@ const Inserter = struct {
                 if (kept) |retain| {
                     try self.kept_retain_scratch.append(self.lane_allocator, retain);
                 } else {
-                    try self.retainArgument(local, call_slots);
+                    try self.retainArgument(local, call_slots != null, position);
                 }
             }
         }
@@ -8035,43 +8049,59 @@ const Inserter = struct {
         return .{ .slots = slots, .param_reads = param_reads };
     }
 
-    /// Move the unit of argument `local` into a call. A callee that reads
-    /// only some slots receives only those units, and the call releases the
-    /// others that the argument still holds.
-    fn moveArgument(self: *Inserter, owned: *OwnedSet, local: LIR.LocalId, call_slots: ?CallSlots) ResourceError!void {
+    /// The slots of `source` that `choice` names, with the committed `pieces`
+    /// of its container, at statement `stmt`.
+    fn chosenSlots(self: *const Inserter, source: LIR.LocalId, choice: SlotChoice, pieces: u64, stmt: LIR.CFStmtId) SlotSet {
+        return .{
+            .pieces = if (choice.committed_pieces) .{
+                .container = self.dismantleFor(self.unitOf(source)) orelse arcInvariant("ARC partial operation had no committed container"),
+                .mask = pieces,
+            } else null,
+            .call = if (choice.call == .any) null else .{
+                .position = self.callSlotsAt(stmt, self.store.getCFStmtImmediate(stmt).assign_call.proc, choice.position) orelse
+                    arcInvariant("ARC partial argument reached a position its callee reads whole"),
+                .read = choice.call == .read,
+            },
+        };
+    }
+
+    /// Move the unit of argument `local` into the call being planned. A
+    /// callee that reads only some slots (`partly_read`) receives only those
+    /// units, and the call releases the others that the argument still holds.
+    fn moveArgument(self: *Inserter, owned: *OwnedSet, local: LIR.LocalId, partly_read: bool, position: usize) ResourceError!void {
         const owner = self.unitOf(local);
-        if (call_slots) |slots| {
+        if (partly_read) {
             // A complete projection of the owner numbers slots of its own,
             // and moves only while the owner is intact.
             const same_slots = arc_read_slots.sameSlots(self.store, local, owner);
             const full = owned.fullResidualMask(owner);
-            if (!same_slots and owned.residualMask(owner) != full) arcInvariant("ARC moved a projection of a container that gave a field away");
-            const held: @FieldType(SlotSet, "pieces") = if (same_slots and full != 0) .{
-                .container = self.dismantleFor(owner) orelse arcInvariant("ARC residual argument had no committed container"),
-                .mask = owned.residualMask(owner),
-            } else null;
-            try self.releaseUnreadSlots(local, held, slots);
+            const residual = owned.residualMask(owner);
+            if (!same_slots and residual != full) arcInvariant("ARC moved a projection of a container that gave a field away");
+            try self.releaseUnreadSlots(local, if (same_slots and full != 0) residual else null, position);
         }
         try owned.unset(owner);
     }
 
     /// Release, before the call being planned, the slots of argument `local`
-    /// in `held` that its callee never reads.
-    fn releaseUnreadSlots(self: *Inserter, local: LIR.LocalId, held: @FieldType(SlotSet, "pieces"), slots: CallSlots) ResourceError!void {
+    /// that its callee never reads: all of them, or those in the committed
+    /// pieces `held`.
+    fn releaseUnreadSlots(self: *Inserter, local: LIR.LocalId, held: ?u64, position: usize) ResourceError!void {
         try self.arg_release_scratch.append(self.lane_allocator, .{ .slots = .{
             .source = local,
-            .slots = .{ .pieces = held, .call = .{ .position = slots, .read = false } },
+            .pieces = held orelse 0,
+            .choice = .{ .committed_pieces = held != null, .call = .unread, .position = @intCast(position) },
         } });
     }
 
     /// Raise a unit of argument `local` for the call being planned: of the
-    /// slots its callee reads, when it does not read all of them.
-    fn retainArgument(self: *Inserter, local: LIR.LocalId, call_slots: ?CallSlots) ResourceError!void {
-        const slots = call_slots orelse return try self.retain_arg_scratch.append(self.lane_allocator, local);
+    /// slots its callee reads, when it does not read all of them
+    /// (`partly_read`).
+    fn retainArgument(self: *Inserter, local: LIR.LocalId, partly_read: bool, position: usize) ResourceError!void {
+        if (!partly_read) return try self.retain_arg_scratch.append(self.lane_allocator, local);
         try self.kept_retain_scratch.append(self.lane_allocator, .{
             .local = local,
             .reason = .owned_param_demand,
-            .kept = .{ .call = .{ .position = slots, .read = true } },
+            .choice = .{ .call = .read, .position = @intCast(position) },
         });
     }
 
@@ -8855,9 +8885,12 @@ const Inserter = struct {
             if (residual != container.full_mask) return null;
             if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
             try owned.takeResidualField(root, plan.field_mask);
-            return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept = .{
-                .pieces = .{ .container = container, .mask = container.full_mask & ~plan.field_mask },
-            } };
+            return .{
+                .local = root,
+                .reason = .moved_aggregate_kept_fields,
+                .choice = .{ .committed_pieces = true },
+                .pieces = container.full_mask & ~plan.field_mask,
+            };
         };
         var read_pieces: u64 = 0;
         for (container.pieces, 0..) |piece, index| {
@@ -8868,11 +8901,14 @@ const Inserter = struct {
         if ((residual & read_pieces) != read_pieces) return null;
         const given = plan.field_mask & read_pieces;
         try owned.takeResidualField(root, given);
-        try self.releaseUnreadSlots(root, .{ .container = container, .mask = given }, slots);
-        return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept = .{
-            .pieces = .{ .container = container, .mask = read_pieces & ~given },
-            .call = .{ .position = slots, .read = true },
-        } };
+        // A given piece can hold slots the callee never reads.
+        try self.releaseUnreadSlots(root, given, position);
+        return .{
+            .local = root,
+            .reason = .moved_aggregate_kept_fields,
+            .choice = .{ .committed_pieces = true, .call = .read, .position = @intCast(position) },
+            .pieces = read_pieces & ~given,
+        };
     }
 
     /// Moves the committed field unit out of the container's residual mask
