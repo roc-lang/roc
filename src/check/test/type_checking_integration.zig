@@ -2987,7 +2987,7 @@ test "check type - branch lambdas - a numeral argument is decided by relating it
     );
     defer test_env.deinit();
 
-    try test_env.assertDefType("f", "List(a), Bool -> (U64 -> U64)");
+    try test_env.assertDefType("f", "List(_item), Bool -> (U64 -> U64)");
 }
 
 test "check type - branch lambdas - plus operands at two types are a type mismatch" {

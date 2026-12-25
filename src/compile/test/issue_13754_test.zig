@@ -1,10 +1,11 @@
 //! Regression tests for https://github.com/roc-lang/roc/issues/13754.
 //!
 //! A top-level value that compares a tag with a later sibling definition in
-//! the same SCC (`r = C == a`, `a = || r`) reports the type mismatch between
-//! the tag and the lambda, and the program still lowers under both
-//! specialization strategies: the rejected comparison is a checked crash, so
-//! post-check lowering never reads an erroneous checked type.
+//! the same SCC (`r = C == a`, `a = || r`) is rejected, and the program still
+//! lowers under both specialization strategies: the rejected comparison is a
+//! checked crash, so post-check lowering never reads an erroneous checked type.
+//! `==` reports that the lambda cannot be compared for equality, and `<` the
+//! type mismatch between the tag and the lambda.
 
 const harness = @import("lower_to_lir_harness.zig");
 
@@ -32,7 +33,7 @@ test "issue 13754: Boxy lowers a tag compared with == to a later SCC sibling lam
     try harness.expectLowersToLirWithOptions(equality_source, .{
         .specialization_strategy = .boxy,
         .allow_user_errors = true,
-        .expected_report_title = "Type Mismatch",
+        .expected_report_title = "Type Does Not Support Equality",
     });
 }
 
@@ -40,7 +41,7 @@ test "issue 13754: Monotype lowers a tag compared with == to a later SCC sibling
     try harness.expectLowersToLirWithOptions(equality_source, .{
         .specialization_strategy = .lss,
         .allow_user_errors = true,
-        .expected_report_title = "Type Mismatch",
+        .expected_report_title = "Type Does Not Support Equality",
     });
 }
 
