@@ -792,8 +792,7 @@ const HashCtx = struct {
     pub const Hasher = u64;
     pub const WalkError = error{};
     pub const Aggregate = Value;
-    /// `is_try` when the tag union is the backing of a `Try`.
-    pub const TagUnion = struct { value: Value, is_try: bool };
+    pub const TagUnion = Value;
     pub const List = struct { list: RocList, elem: *const TypeDesc };
     pub const Entries = WalkedEntries;
 
@@ -813,17 +812,24 @@ const HashCtx = struct {
             .list => .{ .list = .{ .list = value.rocList().*, .elem = d.child.? } },
             .box, .recursive_box => if (d.child.?.size == 0) .nothing else .{ .retarget = value.boxPayload() },
             .record, .tuple => .{ .components = value },
-            .tag_union => .{ .tag_union = .{ .value = value, .is_try = false } },
+            .tag_union => .{ .tag_union = value },
             .erased_callable => invariant(self.ops, "a function value reached descriptor-guided hashing"),
             .nominal => if (d.flags.collection != .none)
                 .{ .entries = value.entries() }
             else if (d.flags.is_try)
-                .{ .tag_union = .{ .value = .at(d.child.?, value.ptr), .is_try = true } }
+                tryStep(.at(d.child.?, value.ptr))
             else if (override(d, .to_hash)) |to_hash|
                 .{ .done = callToHash(to_hash, value, hasher, self.ops) }
             else
                 .{ .retarget = .at(d.child.?, value.ptr) },
         };
+    }
+
+    /// The step for the tag union of a `Try`, whose discriminants number `Err`
+    /// 0 and `Ok` 1 and whose hash numbers them the other way round.
+    fn tryStep(tag_union: Value) Eval.Step {
+        const discriminant = tag_union.desc.readDiscriminant(tag_union.ptr);
+        return .{ .variant = .{ .tag_union = tag_union, .discriminant = discriminant, .index = 1 - discriminant } };
     }
 
     pub fn componentCount(_: HashCtx, aggregate: Aggregate) u32 {
@@ -837,18 +843,16 @@ const HashCtx = struct {
     }
 
     pub fn variant(_: HashCtx, tag_union: TagUnion) WalkError!structural.HashVariant(Value) {
-        const discriminant = tag_union.value.desc.readDiscriminant(tag_union.value.ptr);
-        // A `Try`'s discriminants number `Err` 0 and `Ok` 1.
-        const row_index = if (tag_union.is_try) 1 - discriminant else discriminant;
-        return .{ .variant = .{ .discriminant = discriminant, .row_index = row_index } };
+        const discriminant = tag_union.desc.readDiscriminant(tag_union.ptr);
+        return .{ .variant = .{ .discriminant = discriminant, .row_index = discriminant } };
     }
 
     pub fn payloadCount(_: HashCtx, tag_union: TagUnion, discriminant: u32) u32 {
-        return tag_union.value.desc.variants()[discriminant].payload_count;
+        return tag_union.desc.variants()[discriminant].payload_count;
     }
 
     pub fn payloadOperand(_: HashCtx, tag_union: TagUnion, discriminant: u32, index: u32) WalkError!Value {
-        return tag_union.value.tagPayload(&tag_union.value.desc.variants()[discriminant], index);
+        return tag_union.tagPayload(&tag_union.desc.variants()[discriminant], index);
     }
 
     pub fn writeU64(_: HashCtx, hasher: u64, value: u64) u64 {

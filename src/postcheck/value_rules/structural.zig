@@ -928,6 +928,9 @@ pub fn HashEval(comptime Ctx: type) type {
             nothing,
             components: Ctx.Aggregate,
             tag_union: Ctx.TagUnion,
+            /// A tag union whose variant the consumer read, for a type that
+            /// indexes its variants by a rule of its own.
+            variant: struct { tag_union: Ctx.TagUnion, discriminant: u32, index: u64 },
             list: Ctx.List,
             entries: Ctx.Entries,
         };
@@ -966,12 +969,9 @@ pub fn HashEval(comptime Ctx: type) type {
                             value = operand;
                             continue;
                         },
-                        .variant => |variant| {
-                            hasher = ctx.writeU64(hasher, variant.row_index);
-                            const count = ctx.payloadCount(tag_union, variant.discriminant);
-                            if (count != 0) pending.push(.{ .payloads = .{ .tag_union = tag_union, .discriminant = variant.discriminant, .index = 0, .count = count } });
-                        },
+                        .variant => |variant| hasher = startVariant(ctx, pending, tag_union, variant.discriminant, variant.row_index, hasher),
                     },
+                    .variant => |variant| hasher = startVariant(ctx, pending, variant.tag_union, variant.discriminant, variant.index, hasher),
                     // The length, then the items in order.
                     .list => |list| {
                         const len = ctx.listLen(list);
@@ -982,6 +982,13 @@ pub fn HashEval(comptime Ctx: type) type {
                 }
                 value = (try nextValue(ctx, pending, &hasher)) orelse return hasher;
             }
+        }
+
+        /// Hash the variant's index, leaving its payloads in `pending`.
+        inline fn startVariant(ctx: Ctx, pending: *Ctx.Pending, tag_union: Ctx.TagUnion, discriminant: u32, index: u64, hasher: Hasher) Hasher {
+            const count = ctx.payloadCount(tag_union, discriminant);
+            if (count != 0) pending.push(.{ .payloads = .{ .tag_union = tag_union, .discriminant = discriminant, .index = 0, .count = count } });
+            return ctx.writeU64(hasher, index);
         }
 
         /// The next part of the innermost unfinished value, which leaves
