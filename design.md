@@ -38331,7 +38331,6 @@ backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
 
-
 ## Branch Target Identification
 
 On 64-bit ARM ELF targets (`RocTarget.usesBranchTargetIdentification`,
@@ -38366,9 +38365,9 @@ data:
   helper slot, an erased callable's drop function). That variant
   (`layout.rc_helper.Entry`), named apart from the direct-only helper the
   same key also names, is a frameless thunk of `BTI c` and a direct `B` to
-  the direct-only helper, so the helper's body is emitted once. A procedure only called
-  directly gets no pad. The dev backend emits no jump tables, and its
-  frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
+  the direct-only helper, so the helper's body is emitted once. A procedure
+  only called directly gets no pad. The dev backend emits no jump tables, and
+  its frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
 - The fast dev link writes provide windows, which the host may call through
   a pointer, to start with `BTI c` (`jump_window.writeJump`), and the host
   prelink's generated objects claim BTI.

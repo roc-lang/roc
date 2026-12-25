@@ -708,9 +708,9 @@ pub const BuildOptions = struct {
 };
 
 /// The atoms of a block built from one object: the text's symbols and
-/// stubs start its atoms, and the read-only data's atoms are the data the object laid
-/// out, whose symbols may sit inside them (a refcounted datum's symbol
-/// follows its header).
+/// stubs start its atoms, and the read-only data's atoms are the data the
+/// object laid out, whose symbols may sit inside them (a refcounted datum's
+/// symbol follows its header).
 pub const SymbolAtoms = struct {
     /// The code references the object's assembly resolved in place.
     edges: []const CodeEdge,

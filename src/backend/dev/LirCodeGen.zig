@@ -12871,9 +12871,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        /// Emit a placeholder PC-relative address literal for an RC helper.
         /// Load the address of `helper`'s callback variant, the one indirect
-        /// calls reach, and schedule that variant's compilation.
+        /// calls reach, through a placeholder PC-relative address literal,
+        /// and schedule that variant's compilation.
         fn emitPendingRcAddr(self: *Self, helper: RcHelperVariant, dst_reg: GeneralReg) Allocator.Error!void {
             const callback = helper.callback();
             try self.emitPendingRcAddrKey(callback.encode(machine_abi), dst_reg);
@@ -20634,8 +20634,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.early_return_ret_layout = saved_early_return_ret_layout;
 
                 // Point each frame-replacing call at its tail exit: on aarch64
-                // a jump to the exit for its callee and stack delta, and on x86_64 a call to the
-                // shared callee-saved restore, which returns to the call site.
+                // a jump to the exit for its callee and stack delta, and on
+                // x86_64 a call to the shared callee-saved restore, which
+                // returns to the call site.
                 const final_tail_exit = body_tail_exit_offset - body_start + prologue_size + prologue_start;
                 for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |exit| {
                     const site = exit.site;
