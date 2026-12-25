@@ -9767,7 +9767,11 @@ local functions and globally resolvable patterns from captures. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
-declaration's canonical lambda or closure. A promoted
+declaration's canonical lambda or closure. A candidate whose lambda checking
+discarded is never promoted. The strict value cycle and effectful `expect`
+rejections need the settled module, so they run after promotion and root
+pruning; when either discards an expression, both sets are decided again from
+the surviving tree, before any stage consumes them. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it

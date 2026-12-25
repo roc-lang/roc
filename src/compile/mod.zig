@@ -168,6 +168,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12706_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_hash_order_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13780_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
     std.testing.refAllDecls(@import("test/spec_constr_call_pattern_copies_test.zig"));
     std.testing.refAllDecls(@import("test/size_build_recursive_group_test.zig"));

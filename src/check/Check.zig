@@ -17984,8 +17984,18 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     try self.poisonErroneousValueUses();
     try self.publishDispatchRelationMerges();
     try self.finalizeLiteralDispatchResolutions();
+    // Rejecting a strict value cycle or an effectful expect replaces a whole
+    // body with a runtime error, which can discard a promoted local procedure
+    // or a selected root. Those sets are decided again from the surviving
+    // tree whenever either step discarded any expression.
+    const invalidated_before_late_rejections = self.hoist_invalidated_exprs.count();
     try self.finalizeTopLevelDemandDependencies();
     try self.finalizeExpectEffectSlots();
+    if (self.hoist_invalidated_exprs.count() != invalidated_before_late_rejections) {
+        try self.pruneSelectedHoistedRootsAfterSolving();
+        try self.poisonErroneousValueUses();
+    }
+    try self.removeRetiredClosureCaptures();
     try self.finalizeComptimeConditions();
 
     try self.verifyPredeclaredSchemeUsesRecorded();
@@ -18362,7 +18372,6 @@ fn finalizeTopLevelDemandDependencies(self: *Self) Allocator.Error!void {
     try self.retireParamsOfRejectedDispatches();
     try self.poisonErroneousValueUses();
     try self.poisonErroneousValueExprs();
-    try self.removeRetiredClosureCaptures();
 }
 
 /// A closure's capture of a binder checking retires every use of is a use of
