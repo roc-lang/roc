@@ -329,6 +329,8 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "prepare rename reports the occurrence under the cursor", .run = prepareRenameReportsOccurrenceUnderCursor },
     .{ .name = "references handler honours includeDeclaration", .run = referencesHandlerHonoursIncludeDeclaration },
     .{ .name = "references handler respects shadowing", .run = referencesHandlerRespectsShadowing },
+    .{ .name = "issue 14399: references include a use as a shorthand record field", .run = referencesIncludeShorthandRecordField },
+    .{ .name = "issue 14399: rename keeps the field name of a shorthand record field", .run = renameKeepsShorthandRecordFieldName },
     .{ .name = "inlay hints show inferred types and skip annotated bindings", .run = inlayHintsShowInferredTypes },
     .{ .name = "inlay hints stay within the requested range and truncate long types", .run = inlayHintsRespectRangeAndLength },
     .{ .name = "inlay hints survive an out-of-range end line", .run = inlayHintsSurviveOutOfRangeEndLine },
@@ -1611,6 +1613,159 @@ pub fn referencesHandlerRespectsShadowing() integration_spec.SpecError!void {
     var nothing = try responseById(allocator, responses, 3);
     defer nothing.deinit();
     try std.testing.expect((try nothing.result()) == .null);
+}
+
+/// The program from https://github.com/roc-lang/roc/issues/14399, where the
+/// parameter `value` is read by the shorthand record field `{ value, ... }`.
+const shorthand_record_field_source =
+    \\pair : U8 -> { value : U8, rest : U8 }
+    \\pair = |value| {
+    \\    { value, rest: 0 }
+    \\}
+    \\
+    \\expect pair(1) == { value: 1, rest: 0 }
+    \\
+    \\main! = |_| Ok({})
+    \\
+;
+
+/// Repro for https://github.com/roc-lang/roc/issues/14399.
+///
+/// A shorthand record field reads the variable it names, so references to that
+/// variable include it, whether asked from the parameter or from the field.
+pub fn referencesIncludeShorthandRecordField() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "references_shorthand_field.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const from_field = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":2,"character":6}},"context":{{"includeDeclaration":true}}}}}}
+    , .{fixture.uri});
+    defer allocator.free(from_field);
+    const from_parameter = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":1,"character":8}},"context":{{"includeDeclaration":true}}}}}}
+    , .{fixture.uri});
+    defer allocator.free(from_parameter);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, shorthand_record_field_source, &.{ from_field, from_parameter });
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    for ([_]i64{ 2, 3 }) |id| {
+        var response = try responseById(allocator, responses, id);
+        defer response.deinit();
+        const locations = try response.result();
+        errdefer std.debug.print("references response {d}: {f}\n", .{ id, std.json.fmt(locations, .{}) });
+        try std.testing.expect(locations == .array);
+        try std.testing.expect(try hasLocation(locations, fixture.uri, 1, 8, 13));
+        try std.testing.expect(try hasLocation(locations, fixture.uri, 2, 6, 11));
+        try std.testing.expectEqual(@as(usize, 2), locations.array.items.len);
+    }
+}
+
+/// Byte offset of an LSP position in an ASCII document.
+fn asciiOffset(source: []const u8, position: std.json.Value) integration_spec.SpecError!usize {
+    var remaining = try integerField(position, "line");
+    var line_start: usize = 0;
+    while (remaining > 0) : (remaining -= 1) {
+        const newline = std.mem.findScalarPos(u8, source, line_start, '\n') orelse return error.TestUnexpectedResult;
+        line_start = newline + 1;
+    }
+    return line_start + @as(usize, @intCast(try integerField(position, "character")));
+}
+
+/// Apply non-overlapping text edits to an ASCII document. Caller owns the result.
+fn applyAsciiEdits(allocator: std.mem.Allocator, source: []const u8, edits: std.json.Value) integration_spec.SpecError![]u8 {
+    if (edits != .array) return error.TestUnexpectedResult;
+    const Splice = struct {
+        start: usize,
+        end: usize,
+        text: []const u8,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.start < b.start;
+        }
+    };
+    var splices: std.ArrayList(Splice) = .empty;
+    defer splices.deinit(allocator);
+    for (edits.array.items) |edit| {
+        const range = try objectField(edit, "range");
+        try splices.append(allocator, .{
+            .start = try asciiOffset(source, try objectField(range, "start")),
+            .end = try asciiOffset(source, try objectField(range, "end")),
+            .text = try stringField(edit, "newText"),
+        });
+    }
+    std.mem.sort(Splice, splices.items, {}, Splice.lessThan);
+
+    var edited: std.ArrayList(u8) = .empty;
+    errdefer edited.deinit(allocator);
+    var copied: usize = 0;
+    for (splices.items) |splice| {
+        try std.testing.expect(copied <= splice.start and splice.start <= splice.end and splice.end <= source.len);
+        try edited.appendSlice(allocator, source[copied..splice.start]);
+        try edited.appendSlice(allocator, splice.text);
+        copied = splice.end;
+    }
+    try edited.appendSlice(allocator, source[copied..]);
+    return edited.toOwnedSlice(allocator);
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14399.
+///
+/// Renaming a variable read by a shorthand record field writes the field out
+/// in full, because the field keeps its name: `{ value, ... }` becomes
+/// `{ value: zz, ... }`. Refusing the rename is also sound; an edit that leaves
+/// the field reading a name that is not in scope is not.
+pub fn renameKeepsShorthandRecordFieldName() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    var tmp = test_env.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(test_env.io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const fixture = try renameFixture(allocator, tmp_path, "rename_shorthand_field.roc");
+    defer allocator.free(fixture.path);
+    defer allocator.free(fixture.uri);
+
+    const rename = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{s}"}},"position":{{"line":1,"character":8}},"newName":"zz"}}}}
+    , .{fixture.uri});
+    defer allocator.free(rename);
+
+    const responses = try runSessionResponses(allocator, tmp_path, fixture.uri, shorthand_record_field_source, &.{rename});
+    defer {
+        for (responses) |body| allocator.free(body);
+        allocator.free(responses);
+    }
+
+    var response = try responseById(allocator, responses, 2);
+    defer response.deinit();
+    if (response.parsed.value.object.get("error")) |refusal| {
+        try std.testing.expectEqual(@as(i64, -32803), try integerField(refusal, "code"));
+        return;
+    }
+
+    const edits = try workspaceEditsFor(try response.result(), fixture.uri);
+    const renamed = try applyAsciiEdits(allocator, shorthand_record_field_source, edits);
+    defer allocator.free(renamed);
+    try std.testing.expectEqualStrings(
+        \\pair : U8 -> { value : U8, rest : U8 }
+        \\pair = |zz| {
+        \\    { value: zz, rest: 0 }
+        \\}
+        \\
+        \\expect pair(1) == { value: 1, rest: 0 }
+        \\
+        \\main! = |_| Ok({})
+        \\
+    , renamed);
 }
 
 /// Verifies the name written on a type annotation can start an operation, not
