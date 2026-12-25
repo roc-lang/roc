@@ -34,6 +34,9 @@ pub const NumericLiteral = @import("NumericLiteral.zig");
 /// Represents the intermediate representation or Abstract Syntax Tree (AST) of a parsed Roc file.
 pub const AST = @import("AST.zig");
 
+/// A name for a REPL-synthesized definition that the session's source never mentions.
+pub const ReplRootName = @import("ReplRootName.zig");
+
 /// Internal parsing implementation.
 fn runTokenDispatch(gpa: Allocator, env: *CommonEnv, parserCall: *const fn (*Parser) Allocator.Error!u32) Allocator.Error!*AST {
     const trace = tracy.trace(@src());

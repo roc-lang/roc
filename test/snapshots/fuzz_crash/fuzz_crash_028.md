@@ -259,7 +259,7 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:28:1:31:2
 DECLARATION HAS NO VALUE - fuzz_crash_028.md:47:1:47:21
 NAME NOT BOUND IN EVERY ALTERNATIVE - fuzz_crash_028.md:64:17:64:20
 TYPE MISMATCH - fuzz_crash_028.md:68:3:68:8
-TYPE MISMATCH - fuzz_crash_028.md:68:3:68:8
+TYPE MISMATCH - fuzz_crash_028.md:70:3:70:8
 TYPE MISMATCH - fuzz_crash_028.md:64:2:64:2
 DECLARATION HAS NO VALUE - fuzz_crash_028.md:95:1:95:34
 TYPE MISMATCH - fuzz_crash_028.md:102:8:102:11
@@ -2072,11 +2072,11 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 68 3) (end 68 8))
+		(region (start 70 3) (end 70 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "fuzz_crash_028.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
+			(source-region (file "fuzz_crash_028.md") (start 70 3) (end 70 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # t"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
@@ -2972,15 +2972,14 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 960) (dispatcher-var 304)
+						(e-interpolation (constraint-fn-var 914) (dispatcher-var 281)
 							(first
 								(e-literal (string "H, ")))
 							(parts
 								(e-lookup-local
 									(p-assign (ident "#interp_0")))
 								(e-literal (string ""))))))
-				(s-let
-					(p-assign (ident "t"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-runtime-error (tag "erroneous_value_expr"))))
 				(s-for
@@ -2991,8 +2990,7 @@ EndOfFile,
 							(e-runtime-error (tag "erroneous_value_expr")
 								(e-runtime-error (tag "erroneous_value_expr"))))
 						(e-empty_record)))
-				(s-let
-					(p-assign (ident "rd"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3004,8 +3002,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "ident_not_in_scope"))))
-				(s-let
-					(p-assign (ident "tuple"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3017,8 +3014,7 @@ EndOfFile,
 								(e-lookup-local
 									(p-assign (ident "world")))))
 						(e-runtime-error (tag "erroneous_value_expr"))))
-				(s-let
-					(p-assign (ident "mle"))
+				(s-runtime-error (tag "erroneous_value_expr")
 					(e-runtime-error (tag "erroneous_value_expr")
 						(e-num (value "123"))
 						(e-string
@@ -3040,18 +3036,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1005)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 959)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1003)
+															(e-dispatch-call (method "plus") (constraint-fn-var 957)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1008)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 962)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1006)
+															(e-dispatch-call (method "minus") (constraint-fn-var 960)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3066,11 +3062,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1016)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 970)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1014)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 968)
 												(receiver
 													(e-num (value "3")))
 												(args
@@ -3130,61 +3126,13 @@ EndOfFile,
 			(ty-rigid-var-lookup (ty-rigid-var (name "a")))
 			(ty-malformed)))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect # Cord
-	blah == 1")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1177)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0")))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "f"))
-								(e-num (value "1")))
-							(e-runtime-error (tag "erroneous_value_expr")))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	f= 1
-h == foo
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1190)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+			(s-let
+				(p-assign (ident "f"))
+				(e-num (value "1")))
+			(e-runtime-error (tag "erroneous_value_expr")))))
 ~~~
 # TYPES
 ~~~clojure
