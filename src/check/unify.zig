@@ -5858,9 +5858,6 @@ pub const DeferredConstraintCheck = struct {
     /// it waits for those variables. Such an entry is not "resolvable" for the
     /// literal-defaulting cascade even though its receiver is concrete.
     waiting_on_repeated_state: bool = false,
-    /// Set while the entry is held back because the state of one of its
-    /// selections may yet match one its derivation already selected.
-    selection_held: bool = false,
     /// The binding group whose checking created this obligation (for an
     /// instantiated scheme copy, the group that instantiated it), or null when
     /// it was created outside any group frame (REPL, expect bodies, module

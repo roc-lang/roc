@@ -441,10 +441,6 @@ scratch_record_field_vars: base.Scratch(Var),
 scratch_static_dispatch_constraints: base.Scratch(ScratchStaticDispatchConstraint),
 /// scratch deferred static dispatch constraints
 scratch_deferred_static_dispatch_constraints: base.Scratch(DeferredConstraintCheck),
-/// The relations each running drain holds back because a selection of theirs
-/// may yet match a selected state (`holdDispatchSelection`), a stack like
-/// `scratch_deferred_static_dispatch_constraints`.
-held_dispatch_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
 /// Generated-codec obligations with known structure parked until the module's
 /// finalization point. Their receiver can still gain tags or nominal layers while
 /// later definitions are checked, so validating them earlier would publish a
@@ -2118,7 +2114,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_record_field_vars = .scratch,
     .scratch_static_dispatch_constraints = .scratch,
     .scratch_deferred_static_dispatch_constraints = .scratch,
-    .held_dispatch_selections = .scratch,
     .final_codec_dispatch_constraints = .settled,
     .final_codec_dispatch_constraint_fns = .keyed,
     .scheme_deferred_codec_constraint_fns = .keyed,
@@ -9397,6 +9392,11 @@ const Env = struct {
     /// Deferred static dispatch constraints - accumulated during type checking,
     /// then solved for at the end
     deferred_static_dispatch_constraints: DeferredConstraintCheck.SafeList,
+    /// The relations held back because the state of one of their selections
+    /// may yet match a selected one (`holdDispatchSelection`), the longest
+    /// held first. No pass has anything to do for one before a drain releases
+    /// it, so they wait outside the queue.
+    held_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
     /// How many leading deferred entries the last pass over them retained
     /// as obligations waiting exactly as before. A drain leaves this prefix
     /// in place, as that pass would retain each entry again, until a logged
@@ -9451,6 +9451,7 @@ const Env = struct {
         self.parameter_rows.deinit(gpa);
         self.var_pool.deinit();
         self.deferred_static_dispatch_constraints.deinit(gpa);
+        self.held_selections.deinit(gpa);
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
     }
@@ -9482,12 +9483,18 @@ const Env = struct {
         self.var_pool.clearRetainingCapacity();
         try self.var_pool.ensureRanksThrough(to);
         self.deferred_static_dispatch_constraints.clearRetainingCapacity();
+        self.held_selections.clearRetainingCapacity();
         self.clearClean();
         self.truncateParked(0);
     }
 
     fn rank(self: *const Env) Rank {
         return self.var_pool.current_rank;
+    }
+
+    /// How many relations have yet to be discharged, held back or not.
+    fn unsettledRelationCount(self: *const Env) usize {
+        return self.deferred_static_dispatch_constraints.items().len + self.held_selections.items.len;
     }
 
     fn noteParameterRow(self: *Env, gpa: Allocator, owner_rank: Rank, row: Var) Allocator.Error!void {
@@ -15737,7 +15744,7 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
         if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
             self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
         if (self.deferredDispatchRelationIsQueued(
-            env.deferred_static_dispatch_constraints.items(),
+            env,
             requirement.receiver_var,
             requirement.constraint.fn_var,
         )) continue;
@@ -22002,23 +22009,25 @@ fn poisonConstraintFailure(
     const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
     const fn_root = self.types.resolveVar(constraint.fn_var).var_;
     var found_owner = false;
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        if (self.types.resolveVar(deferred.var_).var_ != dispatcher_root) continue;
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+        for (relations) |deferred| {
+            if (self.types.resolveVar(deferred.var_).var_ != dispatcher_root) continue;
 
-        var owns_relation = false;
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |candidate| {
-            if (!candidate.fn_name.eql(constraint.fn_name)) continue;
-            if (self.types.resolveVar(candidate.fn_var).var_ != fn_root) continue;
-            owns_relation = true;
-            break;
-        }
-        if (!owns_relation) continue;
+            var owns_relation = false;
+            for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |candidate| {
+                if (!candidate.fn_name.eql(constraint.fn_name)) continue;
+                if (self.types.resolveVar(candidate.fn_var).var_ != fn_root) continue;
+                owns_relation = true;
+                break;
+            }
+            if (!owns_relation) continue;
 
-        if (explicitDeferredConstraintFailureExpr(deferred)) |owner_expr| {
-            try self.poisonConstraintFailureSource(dispatcher_var, constraint, owner_expr);
-            found_owner = true;
-        } else if (try self.poisonLiteralFailureOwners(deferred)) {
-            found_owner = true;
+            if (explicitDeferredConstraintFailureExpr(deferred)) |owner_expr| {
+                try self.poisonConstraintFailureSource(dispatcher_var, constraint, owner_expr);
+                found_owner = true;
+            } else if (try self.poisonLiteralFailureOwners(deferred)) {
+                found_owner = true;
+            }
         }
     }
 
@@ -26984,7 +26993,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
 
 fn finishGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Error!CheckActivityStep {
     std.debug.assert(env.rank() == state.base_rank);
-    if (std.debug.runtime_safety) std.debug.assert(!holdsDispatchSelections(env));
+    std.debug.assert(env.held_selections.items.len == 0);
     // Invariant B: every dispatch obligation this group discovered was
     // resolved at its boundary.
     std.debug.assert(self.pending_dispatch_targets.items.len ==
@@ -27125,7 +27134,7 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
             // Nothing is left to check that could solve the types of the
             // selections held back, so this pass makes them, and can record
             // further targets.
-            if (!holdsDispatchSelections(env)) return checkActivityDone(.none);
+            if (env.held_selections.items.len == 0) return checkActivityDone(.none);
             try self.checkStaticDispatchConstraintsHolding(env, .await_targets);
         }
     }
@@ -39928,7 +39937,7 @@ const CallCheck = struct {
     /// The length of the deferred dispatch queue when the call's check
     /// began. Relating an argument to an instantiated callee's parameter
     /// queues each dispatch requirement whose receiver it determines.
-    deferred_at_start: u64 = 0,
+    unsettled_at_start: usize = 0,
 };
 
 /// The diagnostic context of the relation between a call's argument and its
@@ -39982,7 +39991,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             self.direct_callee_expr = call.func;
             self.direct_callee_scheme = null;
             state.uses_start = @intCast(self.use_instances.items.len);
-            state.deferred_at_start = env.deferred_static_dispatch_constraints.len();
+            state.unsettled_at_start = env.unsettledRelationCount();
             state.phase = .func;
             child_request.* = .{ .expr = call.func, .expected = child_expected };
             return .child;
@@ -40194,7 +40203,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     // the callee's composed `?` row, which may repeat tags its heads list
     // (design.md "Try Return-Row Composition"); relating the result first
     // would split those tags as if the tail could not hold them.
-    if (env.deferred_static_dispatch_constraints.len() > state.deferred_at_start) try self.checkStaticDispatchConstraintsHolding(env, .keep);
+    if (env.unsettledRelationCount() > state.unsettled_at_start) try self.checkStaticDispatchConstraintsHolding(env, .keep);
 
     // A callee the call shape rejected for being no function (such as a
     // rigid variable, which the rejected owned relation leaves as it was)
@@ -42905,7 +42914,7 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
-    for (self.held_dispatch_selections.items) |deferred| {
+    for (env.held_selections.items) |deferred| {
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
@@ -43512,9 +43521,11 @@ fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, env: *En
         try signature_vars.append(self.gpa, receiver);
         try self.appendReceiverConstraintSignatures(receiver, signature_vars);
     }
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        try signature_vars.append(self.gpa, deferred.var_);
-        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+        for (relations) |deferred| {
+            try signature_vars.append(self.gpa, deferred.var_);
+            for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
+        }
     }
     for (self.final_codec_dispatch_constraints.items) |parked| {
         try signature_vars.append(self.gpa, parked.dispatcher_var);
@@ -49593,18 +49604,20 @@ fn checkDefaultParameterConstraints(
         }
     }
 
-    for (env.deferred_static_dispatch_constraints.items()) |entry| {
-        const entry_root = self.types.resolveVar(entry.var_).var_;
-        for (params) |param| {
-            if (self.types.resolveVar(param.var_).var_ != entry_root) continue;
-            const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
-            // A deferred entry always carries at least one constraint (the
-            // same invariant `checkStaticDispatchConstraints` asserts); an
-            // empty one is a constraint-tracking compiler bug, and skipping
-            // it here keeps the indexing safe in release builds.
-            std.debug.assert(constraints.len > 0);
-            if (constraints.len == 0) continue;
-            return self.rejectDefaultParameterConstraint(pending, param.name, constraints[0].fn_name);
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+        for (relations) |entry| {
+            const entry_root = self.types.resolveVar(entry.var_).var_;
+            for (params) |param| {
+                if (self.types.resolveVar(param.var_).var_ != entry_root) continue;
+                const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
+                // A deferred entry always carries at least one constraint (the
+                // same invariant `checkStaticDispatchConstraints` asserts); an
+                // empty one is a constraint-tracking compiler bug, and skipping
+                // it here keeps the indexing safe in release builds.
+                std.debug.assert(constraints.len > 0);
+                if (constraints.len == 0) continue;
+                return self.rejectDefaultParameterConstraint(pending, param.name, constraints[0].fn_name);
+            }
         }
     }
 
@@ -53269,39 +53282,42 @@ fn settleBoundaryLocalDerivedCodecRecords(
     defer open_in_interface.deinit(self.gpa);
 
     // A flex receiver contains no record fields or extensions to settle.
-    for (env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..]) |deferred| {
-        const codec_constraint = for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
-            if (self.staticDispatchConstraintIsInactive(constraint)) continue;
-            if (constraint.fn_name.eql(self.cir.idents.parser_for) or
-                constraint.fn_name.eql(self.cir.idents.encoder_for))
-            {
-                break constraint;
-            }
-        } else continue;
+    const queued = env.deferred_static_dispatch_constraints.items()[self.unchangedFlexPrefix(env)..];
+    for ([_][]const DeferredConstraintCheck{ queued, env.held_selections.items }) |relations| {
+        for (relations) |deferred| {
+            const codec_constraint = for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
+                if (self.staticDispatchConstraintIsInactive(constraint)) continue;
+                if (constraint.fn_name.eql(self.cir.idents.parser_for) or
+                    constraint.fn_name.eql(self.cir.idents.encoder_for))
+                {
+                    break constraint;
+                }
+            } else continue;
 
-        shape_exts.clearRetainingCapacity();
-        shape_kinds.clearRetainingCapacity();
-        try self.collectDerivedCodecOpenRecordParts(deferred.var_, &shape_exts, &shape_kinds);
-        if (shape_exts.items.len == 0 and shape_kinds.items.len == 0) continue;
-        if (!interface_collected) {
-            for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
-            interface_collected = true;
+            shape_exts.clearRetainingCapacity();
+            shape_kinds.clearRetainingCapacity();
+            try self.collectDerivedCodecOpenRecordParts(deferred.var_, &shape_exts, &shape_kinds);
+            if (shape_exts.items.len == 0 and shape_kinds.items.len == 0) continue;
+            if (!interface_collected) {
+                for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
+                interface_collected = true;
+            }
+            const local_start = exts.items.len;
+            const reaches_interface = for (shape_exts.items) |ext| {
+                const resolved_ext = self.types.resolveVar(ext);
+                if (resolved_ext.desc.rank != rank) continue;
+                // An uncommitted tail's record has known fields: a codec over it
+                // commits it like any boundary-local row (design.md "Uncommitted
+                // Record Tails").
+                if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) break true;
+                try exts.append(self.gpa, ext);
+            } else false;
+            if (reaches_interface) {
+                exts.shrinkRetainingCapacity(local_start);
+                try open_in_interface.append(self.gpa, .{ .deferred = deferred, .constraint = codec_constraint });
+            }
+            try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
         }
-        const local_start = exts.items.len;
-        const reaches_interface = for (shape_exts.items) |ext| {
-            const resolved_ext = self.types.resolveVar(ext);
-            if (resolved_ext.desc.rank != rank) continue;
-            // An uncommitted tail's record has known fields: a codec over it
-            // commits it like any boundary-local row (design.md "Uncommitted
-            // Record Tails").
-            if (interface_vars.contains(ext) and !resolved_ext.desc.flags.uncommitted_record_tail) break true;
-            try exts.append(self.gpa, ext);
-        } else false;
-        if (reaches_interface) {
-            exts.shrinkRetainingCapacity(local_start);
-            try open_in_interface.append(self.gpa, .{ .deferred = deferred, .constraint = codec_constraint });
-        }
-        try self.appendBoundaryLocalKinds(shape_kinds.items, &interface_vars, rank, &kinds);
     }
 
     // A final codec relation the boundary's own definitions created waits on
@@ -53787,7 +53803,7 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
                 if (self.types.resolveVar(requirement.receiver_var).desc.content == .flex) continue;
                 if (enqueued_fn_vars.contains(requirement.constraint.fn_var)) continue;
                 if (self.deferredDispatchRelationIsQueued(
-                    env.deferred_static_dispatch_constraints.items(),
+                    env,
                     requirement.receiver_var,
                     requirement.constraint.fn_var,
                 )) continue;
@@ -53825,14 +53841,16 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
 /// entries for one relation never share a range start.
 fn deferredDispatchRelationIsQueued(
     self: *const Self,
-    queued_constraints: []const DeferredConstraintCheck,
+    env: *const Env,
     receiver_var: Var,
     fn_var: Var,
 ) bool {
-    for (queued_constraints) |queued| {
-        if (queued.var_ != receiver_var) continue;
-        for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
-            if (constraint.fn_var == fn_var) return true;
+    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
+        for (relations) |queued| {
+            if (queued.var_ != receiver_var) continue;
+            for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
+                if (constraint.fn_var == fn_var) return true;
+            }
         }
     }
     return false;
@@ -53868,12 +53886,11 @@ fn dischargedDispatchRelationCount(
 /// `checkStaticDispatchConstraints` pass can make progress (it re-defers only
 /// still-flex receivers; every other receiver is consumed: fired or errored).
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
+    for (env.held_selections.items) |held| {
+        if (!self.dispatchSelectionIsEnclosing(env, held)) return true;
+    }
     for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
-        if (deferred.selection_held) {
-            if (self.dispatchSelectionIsEnclosing(env, deferred)) continue;
-            return true;
-        }
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (self.plainWaitUnchanged(deferred)) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
@@ -59950,9 +59967,13 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
 
     // The use's relations have settled, so its derivations are finished.
     if (self.shared_dispatch_edges.items.len != 0) {
+        var decided: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer decided.deinit(self.gpa);
         for (self.use_owned_fns.items[use.owned_start..][0..use.owned_len]) |fn_var| {
-            const edge = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse continue;
-            if (!try self.decideSharedEvidence(self.derivationRootAbove(fn_var) orelse edge)) return;
+            const root = self.derivationRootAbove(fn_var) orelse continue;
+            if (!self.shared_dispatch_heads.contains(root)) continue;
+            if ((try decided.getOrPut(self.gpa, root)).found_existing) continue;
+            if (!try self.decideSharedEvidence(root)) return;
         }
     }
 
@@ -61587,23 +61608,54 @@ fn settleSharedDispatches(self: *Self, env: *Env) Allocator.Error!void {
     }
 
     // The growth rule compares three states of one target.
-    var targets: std.AutoArrayHashMapUnmanaged(DerivationTarget, void) = .empty;
-    defer targets.deinit(self.gpa);
+    var restated: RestatedTargets = .{};
+    defer restated.deinit(self.gpa);
     for (self.restated_target_edges.items) |edge| {
         const target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
         if (!self.shared_dispatch_heads.contains(target.root)) continue;
         if (rejected_roots.contains(target.root)) continue;
-        try targets.put(self.gpa, target, {});
+        try restated.add(self.gpa, target, edge);
     }
-    for (targets.keys()) |target| {
+    for (restated.heads.keys(), restated.heads.values()) |target, last_restated| {
         if (rejected_roots.contains(target.root)) continue;
-        if (try self.rejectGrownSharedState(&requirers, target, env)) try rejected_roots.put(self.gpa, target.root, {});
+        if (try self.rejectGrownSharedState(&requirers, target, &restated, last_restated, env)) try rejected_roots.put(self.gpa, target.root, {});
     }
 }
 
+/// The edges of `restated_target_edges` that selected each target, as chains
+/// headed by the last one.
+const RestatedTargets = struct {
+    heads: std.AutoArrayHashMapUnmanaged(DerivationTarget, u32) = .empty,
+    links: std.ArrayListUnmanaged(Link) = .empty,
+
+    const Link = struct { edge: u32, previous: collections.OptionalU32 };
+
+    fn deinit(self: *RestatedTargets, gpa: Allocator) void {
+        self.heads.deinit(gpa);
+        self.links.deinit(gpa);
+    }
+
+    fn add(self: *RestatedTargets, gpa: Allocator, target: DerivationTarget, edge: u32) Allocator.Error!void {
+        try self.links.ensureUnusedCapacity(gpa, 1);
+        const head = try self.heads.getOrPut(gpa, target);
+        self.links.appendAssumeCapacity(.{
+            .edge = edge,
+            .previous = if (head.found_existing) .some(head.value_ptr.*) else .none,
+        });
+        head.value_ptr.* = @intCast(self.links.items.len - 1);
+    }
+};
+
 /// Reject a state of `target` that some lineage through a shared edge grows
 /// into twice (`dispatchStateGrowsAlongLineage`). Returns whether one was.
-fn rejectGrownSharedState(self: *Self, requirers: *const DispatchRequirers, target: DerivationTarget, env: *Env) Allocator.Error!bool {
+fn rejectGrownSharedState(
+    self: *Self,
+    requirers: *const DispatchRequirers,
+    target: DerivationTarget,
+    restated: *const RestatedTargets,
+    last_restated: u32,
+    env: *Env,
+) Allocator.Error!bool {
     var states: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
     defer states.deinit(self.gpa);
     const root_edge = self.dispatch_target_instantiations.items[target.root];
@@ -61617,9 +61669,11 @@ fn rejectGrownSharedState(self: *Self, requirers: *const DispatchRequirers, targ
         next = entry.previous;
         try states.put(self.gpa, entry.edge, {});
     }
-    for (self.restated_target_edges.items) |edge| {
-        const edge_target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
-        if (std.meta.eql(edge_target, target)) try states.put(self.gpa, edge, {});
+    next = .some(last_restated);
+    while (next.get()) |index| {
+        const link = restated.links.items[index];
+        next = link.previous;
+        try states.put(self.gpa, link.edge, {});
     }
     if (states.count() < 3) return false;
 
@@ -62147,8 +62201,7 @@ fn checkStaticDispatchConstraints(self: *Self, env: *Env, is_numeric_default_pas
 /// pass still holds back.
 fn checkStaticDispatchConstraintsHolding(self: *Self, env: *Env, holds: DispatchHolding) std.mem.Allocator.Error!void {
     try self.settlePendingLiterals(env, .introduced);
-    var drain = self.beginStaticDispatchDrain(false, 0);
-    if (self.group_stack.items.len != 0) drain.holds = holds;
+    var drain = self.beginStaticDispatchDrain(env, false, 0, if (self.group_stack.items.len != 0) holds else .release);
     switch (try self.resumeStaticDispatchDrain(env, &drain, .validate)) {
         .done => {},
         .stopped => unreachable, // only a queueing drain stops
@@ -62168,9 +62221,10 @@ const StaticDispatchDrain = struct {
     settled_relations_before: usize,
     is_numeric_default_pass: bool,
     holds: DispatchHolding,
-    /// The drain's own part of `held_dispatch_selections`, and the first of
-    /// it that has not been released.
-    held_top: usize,
+    /// The part of `Env.held_selections` this drain can release starts at
+    /// `held_kept`, and its first entry that has not been released is
+    /// `held_next`. Entries before `held_kept` stay.
+    held_kept: usize,
     held_next: usize,
     /// The queue position of the last released relation.
     released_entry: ?usize = null,
@@ -62213,7 +62267,7 @@ const ImplicitParseMode = enum {
 const StaticDispatchDrainProgress = enum { done, stopped };
 
 fn checkStaticDispatchConstraintsFrom(self: *Self, env: *Env, is_numeric_default_pass: bool, start: usize) std.mem.Allocator.Error!void {
-    var drain = self.beginStaticDispatchDrain(is_numeric_default_pass, start);
+    var drain = self.beginStaticDispatchDrain(env, is_numeric_default_pass, start, .release);
     switch (try self.resumeStaticDispatchDrain(env, &drain, .validate)) {
         .done => {},
         .stopped => unreachable, // only a queueing drain stops
@@ -62507,16 +62561,20 @@ fn entryUseWork(self: *const Self, entry: DeferredConstraintCheck) EntryUseWork 
     return if (use.state == .settled and use.deferred_linked) .none_owned else .some;
 }
 
-fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: usize) StaticDispatchDrain {
+fn beginStaticDispatchDrain(self: *Self, env: *const Env, is_numeric_default_pass: bool, start: usize, holds: DispatchHolding) StaticDispatchDrain {
+    // A drain of a suffix releases only what it holds back itself, and so
+    // does one whose work a probe may discard.
+    const releases_earlier = holds != .keep and start == 0 and self.probe_depth == 0 and !self.commit_probe_active;
+    const held_start = if (releases_earlier) 0 else env.held_selections.items.len;
     return .{
         .start = start,
         .index = start,
         .scratch_top = self.scratch_deferred_static_dispatch_constraints.top(),
         .settled_relations_before = self.settled_static_dispatch_constraint_fns.count(),
         .is_numeric_default_pass = is_numeric_default_pass,
-        .holds = .release,
-        .held_top = self.held_dispatch_selections.items.len,
-        .held_next = self.held_dispatch_selections.items.len,
+        .holds = holds,
+        .held_kept = held_start,
+        .held_next = held_start,
     };
 }
 
@@ -62524,21 +62582,21 @@ fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: u
 /// left to process, so it selects its target whether or not its state is
 /// solved. False when none is to be released.
 fn releaseHeldDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!bool {
-    if (drain.held_next == self.held_dispatch_selections.items.len) return false;
+    if (drain.held_next == env.held_selections.items.len) return false;
     switch (drain.holds) {
         .release => {},
         .await_targets => if (self.pending_dispatch_targets.items.len > self.currentFramePendingTargetsTop() or
             self.waitingDispatchUseTargetGroup() != null) return false,
         .keep => return false,
     }
-    while (drain.held_next < self.held_dispatch_selections.items.len) {
-        var released = self.held_dispatch_selections.items[drain.held_next];
+    while (drain.held_next < env.held_selections.items.len) {
+        const released = env.held_selections.items[drain.held_next];
         drain.held_next += 1;
         if (self.dispatchSelectionIsEnclosing(env, released)) {
-            try self.scratch_deferred_static_dispatch_constraints.append(released);
+            env.held_selections.items[drain.held_kept] = released;
+            drain.held_kept += 1;
             continue;
         }
-        released.selection_held = false;
         drain.released_entry = env.deferred_static_dispatch_constraints.items().len;
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, released);
         return true;
@@ -62558,18 +62616,17 @@ fn dispatchSelectionIsEnclosing(self: *const Self, env: *const Env, held: Deferr
     return true;
 }
 
-/// Whether a pass before the current boundary left a relation held back in
-/// the queue. The prefixes a drain leaves in place hold none.
-fn holdsDispatchSelections(env: *const Env) bool {
-    for (env.deferred_static_dispatch_constraints.items()[@max(env.clean_len, env.parked_len)..]) |entry| {
-        if (entry.selection_held) return true;
-    }
-    return false;
+/// Take the relations the drain released out of `Env.held_selections`.
+fn removeReleasedDispatchSelections(env: *Env, drain: *StaticDispatchDrain) void {
+    if (drain.held_kept == drain.held_next) return;
+    const waiting = env.held_selections.items[drain.held_next..];
+    @memmove(env.held_selections.items[drain.held_kept..][0..waiting.len], waiting);
+    env.held_selections.shrinkRetainingCapacity(drain.held_kept + waiting.len);
+    drain.held_next = drain.held_kept;
 }
 
 /// Give back a drain's held receivers without finishing it.
 fn abandonStaticDispatchDrain(self: *Self, drain: *const StaticDispatchDrain) void {
-    self.held_dispatch_selections.shrinkRetainingCapacity(drain.held_top);
     self.scratch_deferred_static_dispatch_constraints.clearFrom(drain.scratch_top);
 }
 
@@ -62623,6 +62680,7 @@ fn resumeStaticDispatchDrain(
     // drain's relation would.
     if (drain.index == drain.start and drain.stopped_children == null and
         drain.start >= env.deferred_static_dispatch_constraints.items().len and
+        drain.held_next == env.held_selections.items.len and
         self.scratch_deferred_static_dispatch_constraints.top() == drain.scratch_top)
     {
         try self.claimRecordedProblems();
@@ -62725,8 +62783,7 @@ fn resumeStaticDispatchDrain(
         self.scratch_deferred_static_dispatch_constraints.sliceFromStart(scratch_deferred_top),
     );
     self.scratch_deferred_static_dispatch_constraints.clearFrom(scratch_deferred_top);
-    _ = try env.deferred_static_dispatch_constraints.appendSlice(self.gpa, self.held_dispatch_selections.items[drain.held_next..]);
-    self.held_dispatch_selections.shrinkRetainingCapacity(drain.held_top);
+    removeReleasedDispatchSelections(env, drain);
     if (!self.commit_probe_active) {
         try self.extendCleanDeferredPrefix(env, start);
         try self.extendParkedPrefix(env);
@@ -62776,14 +62833,14 @@ inline fn processDeferredDispatchEntry(
     drain.entry_is_held = false;
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &enclosing);
-    if (drain.entry_is_held) try self.holdDeferredDispatchEntry(env.deferred_static_dispatch_constraints.items()[entry_index], retained_top);
+    if (drain.entry_is_held) try self.holdDeferredDispatchEntry(env, env.deferred_static_dispatch_constraints.items()[entry_index], retained_top);
     if (enclosing.items.len != 0) try self.restoreEnclosingVarRanks(enclosing.items, env);
     return outcome;
 }
 
 /// Hold `entry` back as the one live copy of its relations: processing it
 /// again also decides whatever else it was retained for.
-fn holdDeferredDispatchEntry(self: *Self, entry: DeferredConstraintCheck, retained_top: u32) Allocator.Error!void {
+fn holdDeferredDispatchEntry(self: *Self, env: *Env, entry: DeferredConstraintCheck, retained_top: u32) Allocator.Error!void {
     const scratch = &self.scratch_deferred_static_dispatch_constraints;
     var kept = retained_top;
     for (scratch.sliceFromStart(retained_top)) |retained| {
@@ -62793,12 +62850,11 @@ fn holdDeferredDispatchEntry(self: *Self, entry: DeferredConstraintCheck, retain
     }
     scratch.clearFrom(kept);
     var held = entry;
-    held.selection_held = true;
     held.retained = .none;
     held.waiting_on_target_def = false;
     held.waiting_on_repeated_state = false;
     held.waiting_on_plain_decision = false;
-    try self.held_dispatch_selections.append(self.gpa, held);
+    try env.held_selections.append(self.gpa, held);
 }
 
 /// Every non-generalized variable reachable from a relation of `entry` whose
@@ -62876,10 +62932,6 @@ inline fn processDeferredDispatchEntryRelations(
     // both attribute a failure to the same use, the entry that reaches
     // the drain second finds it already consumed.
     if (self.deferredRelationsAlreadySettled(deferred_constraint)) return .next;
-    if (deferred_constraint.selection_held) {
-        drain.entry_is_held = true;
-        return .next;
-    }
     if (deferred_constraint.waiting_on_target_def and !self.commit_probe_active and
         (deferred_constraint.waiting_epoch == self.waiting_context_epoch or
             self.waitingObligationUnchanged(deferred_constraint, is_numeric_default_pass)))
@@ -70026,7 +70078,7 @@ fn stepParseSettle(
             settle.settled_before = self.settled_static_dispatch_constraint_fns.count();
             settle.dispatchers_before = self.instantiation_dispatchers.items.len;
             settle.deferred_before = env.deferred_static_dispatch_constraints.items().len;
-            settle.drain = self.beginStaticDispatchDrain(false, settle.deferred_start);
+            settle.drain = self.beginStaticDispatchDrain(env, false, settle.deferred_start, .release);
             settle.requests_start = self.implicit_parse_requests.items.len;
             settle.next_request = settle.requests_start;
             settle.phase = .drain;
