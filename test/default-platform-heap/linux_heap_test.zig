@@ -180,6 +180,6 @@ test "Linux default platform reports out of memory for every length near half th
         const result = try runInChild(allocateHuge, length);
         errdefer std.debug.print("roc_alloc length: {d}\n", .{length});
         try result.expectExit(exit_runtime_crashed);
-        try std.testing.expect(std.mem.indexOf(u8, result.stderr(), "out of memory") != null);
+        try std.testing.expect(std.mem.find(u8, result.stderr(), "out of memory") != null);
     }
 }
