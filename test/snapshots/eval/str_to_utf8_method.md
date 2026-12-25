@@ -56,7 +56,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "bytes"))
-		(e-dispatch-call (method "to_utf8") (constraint-fn-var 263)
+		(e-dispatch-call (method "to_utf8") (constraint-fn-var 224)
 			(receiver
 				(e-string
 					(e-literal (string "hello"))))
@@ -65,77 +65,18 @@ NO CHANGE
 			(ty-apply (name "List") (builtin)
 				(ty-lookup (name "U8") (builtin)))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_1"))
-								(e-method-eq (negated "false")
-									(lhs
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-lookup-local
-													(p-assign (ident "bytes"))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(rhs
-										(e-list
-											(elems
-												(e-num (value "104"))
-												(e-num (value "101"))
-												(e-num (value "108"))
-												(e-num (value "108"))
-												(e-num (value "111")))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_1"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_1")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_1"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect bytes == [104, 101, 108, 108, 111]")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 289)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 293)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))))))))))
+		(e-method-eq (negated "false")
+			(lhs
+				(e-lookup-local
+					(p-assign (ident "bytes"))))
+			(rhs
+				(e-list
+					(elems
+						(e-num (value "104"))
+						(e-num (value "101"))
+						(e-num (value "108"))
+						(e-num (value "108"))
+						(e-num (value "111"))))))))
 ~~~
 # TYPES
 ~~~clojure
