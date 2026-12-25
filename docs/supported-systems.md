@@ -98,7 +98,10 @@ it.
 [Building from source](../BUILDING_FROM_SOURCE.md) has the steps. You can build
 on any system in [the first table](#running-the-compiler), or on Windows arm64.
 
-You need Zig 0.17.1, @@RESOURCES@@
+You need Zig 0.17.1, about 7 GB of free memory, and 4 GB of free disk space.
+That's what a clean `zig build build-release` used on x86-64 Linux with 8
+parallel jobs. Zig keeps the output of every build in `.zig-cache`, so running
+other builds and the tests takes more disk space over time.
 
 Two different options choose a CPU, and they don't affect each other:
 
