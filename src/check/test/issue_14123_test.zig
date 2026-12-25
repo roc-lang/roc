@@ -347,25 +347,42 @@ const Shape = enum {
     nested_functions,
     /// Functions that each match one outer method result.
     shared_result,
+    /// Functions that each return a method result on one outer string.
+    returned_results,
+    /// Functions that each use one that matches a method result.
+    uses,
+    /// Outer strings a function each uses as a `Str`, after all of them.
+    decided_strings,
 };
 
-/// How many facts about open method choices checking `count` matches reads and
-/// writes.
-fn choiceWork(shape: Shape, count: usize) TestEnv.TestEnvError!usize {
+/// What the checker's passes over open method choices, and over the literals,
+/// requirements and schemes that wait for them, have looked at.
+const Work = struct {
+    choices: usize,
+    waiting: usize,
+    candidates: usize,
+    literals: usize,
+    requirements: usize,
+    schemes: usize,
+};
+
+/// The work of checking `count` matches or functions.
+fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     var source = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer source.deinit();
     const w = &source.writer;
     switch (shape) {
-        .shared_string, .one_function, .shared_result => try w.writeAll("str = \"12\"\n\n"),
-        .earlier_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
+        .shared_string, .one_function, .shared_result, .returned_results, .uses => try w.writeAll("str = \"12\"\n\n"),
+        .earlier_strings, .decided_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
         .own_strings, .parameter, .local_strings, .nested_functions => {},
     }
     switch (shape) {
         .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
+        .uses => try w.writeAll("f = |i| match str.to_utf8().get(i) { Ok(x) => x, Err(_) => 0 }\n\n"),
         .one_function, .local_strings => try w.writeAll("f = |i| {\n"),
         .parameter => try w.writeAll("f = |str, i| {\n"),
         .nested_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
-        .shared_string, .own_strings, .earlier_strings => {},
+        .shared_string, .own_strings, .earlier_strings, .returned_results, .decided_strings => {},
     }
     for (0..count) |i| {
         switch (shape) {
@@ -376,29 +393,49 @@ fn choiceWork(shape: Shape, count: usize) TestEnv.TestEnvError!usize {
             .local_strings => try w.print("    str{d} = \"12\"\n    _r{d} = match str{d}.to_utf8().get(i)", .{ i, i, i }),
             .nested_functions => try w.print("    _f{d} = |j| match str.to_utf8().get(i + j)", .{i}),
             .shared_result => try w.print("f{d} = |_| match shared", .{i}),
+            .returned_results => try w.print("f{d} = |i| str.to_utf8().get(i)\n", .{i}),
+            .uses => try w.print("u{d} = |i| f(i)\n", .{i}),
+            .decided_strings => try w.print("f{d} = |s| Str.concat(str{d}, s)\n", .{ i, i }),
         }
-        try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n");
+        switch (shape) {
+            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
+            .returned_results, .uses, .decided_strings => {},
+        }
     }
     switch (shape) {
         .one_function, .parameter, .local_strings, .nested_functions => try w.writeAll("    i\n}\n"),
-        .shared_string, .own_strings, .earlier_strings, .shared_result => {},
+        .shared_string, .own_strings, .earlier_strings, .shared_result, .returned_results, .uses, .decided_strings => {},
     }
 
     var env = try TestEnv.init("Test", source.written());
     defer env.deinit();
     try env.assertNoErrors();
-    return env.checker.pending_choices.test_work;
+    const checker = &env.checker;
+    return .{
+        .choices = checker.pending_choices.test_work,
+        .waiting = checker.flex_waiters.test_work,
+        .candidates = checker.test_ambiguity_candidate_visits,
+        .literals = checker.test_pending_literal_visits,
+        .requirements = checker.test_pending_requirement_visits,
+        .schemes = checker.test_scheme_retirement_visits,
+    };
 }
 
-// Asking which open method choices decide a row costs the same however many
-// choices the module has open, so each further match adds the same work.
+// What a boundary has to look at is what its definition added or changed,
+// however much of the module is still open, so each further match or function
+// adds the same work.
 test "issue 14123: matches on outer method results take linear work" {
+    var linear = true;
     for (std.enums.values(Shape)) |shape| {
-        const small = try choiceWork(shape, 16);
-        const middle = try choiceWork(shape, 32);
-        const large = try choiceWork(shape, 64);
-        errdefer std.debug.print("{t}: 16 matches: {d}; 32: {d}; 64: {d}\n", .{ shape, small, middle, large });
-        try std.testing.expect(small > 0);
-        try std.testing.expectEqual(2 * (middle - small), large - middle);
+        const small = try workOf(shape, 32);
+        const middle = try workOf(shape, 64);
+        const large = try workOf(shape, 128);
+        inline for (@typeInfo(Work).@"struct".field_names) |pass| {
+            const works = [_]usize{ @field(small, pass), @field(middle, pass), @field(large, pass) };
+            if (works[2] - works[1] == 2 * (works[1] - works[0])) continue;
+            linear = false;
+            std.debug.print("{t}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ shape, pass, works[0], works[1], works[2] });
+        }
     }
+    try std.testing.expect(linear);
 }

@@ -69,6 +69,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("exhaustive.zig"));
     std.testing.refAllDecls(@import("exhaustiveness_context.zig"));
     std.testing.refAllDecls(@import("occurs.zig"));
+    std.testing.refAllDecls(@import("flex_waiters.zig"));
     std.testing.refAllDecls(@import("pending_choices.zig"));
     std.testing.refAllDecls(@import("problem.zig"));
     std.testing.refAllDecls(@import("problem/context.zig"));

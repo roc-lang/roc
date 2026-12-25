@@ -26,6 +26,7 @@ const occurs = @import("occurs.zig");
 const problem = @import("problem.zig");
 const snapshot_mod = @import("snapshot.zig");
 const exhaustive = @import("exhaustive.zig");
+const FlexWaiters = @import("flex_waiters.zig");
 const PendingChoices = @import("pending_choices.zig");
 const ExhaustivenessContext = @import("exhaustiveness_context.zig");
 const hoist_roots = @import("can").HoistRoots;
@@ -697,6 +698,24 @@ binding_scheme_classification_stack: std.ArrayListUnmanaged(Var) = .empty,
 /// evidence of discharge: an unrelated error can poison the receiver, and a
 /// relation may be concrete before its place in the worklist is visited.
 settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// The type schemes recorded as holding a requirement, by its callable, and
+/// the callables whose requirements retirement has not looked at since they
+/// settled or their scheme got them (`retireResolvedTypeSchemeRequirements`).
+scheme_requirement_holders: std.AutoHashMapUnmanaged(Var, collections.OptionalU32) = .empty,
+scheme_requirement_holder_links: std.ArrayListUnmanaged(SchemeRequirementHolder) = .empty,
+unretired_requirement_fns: std.ArrayListUnmanaged(Var) = .empty,
+/// `Store.staticDispatchRejectionChanges` when every scheme was last looked
+/// at, and whether a dispatch was recorded as derived from a rejected one
+/// since.
+retired_rejection_changes: u64 = 0,
+rejected_dispatch_derived: bool = false,
+/// The schemes captured by the group frames now open that a boundary around
+/// them may retire, by the rank they were captured at.
+nested_schemes: std.ArrayListUnmanaged(std.ArrayListUnmanaged(NestedScheme)) = .empty,
+/// The schemes a retirement looks at, by index.
+scratch_retiring_schemes: std.ArrayListUnmanaged(u32) = .empty,
+/// How many schemes and requirements retirements have looked at.
+test_scheme_retirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// The context each waiting obligation was last re-deferred in (see
 /// `waitingObligationUnchanged`).
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
@@ -1307,9 +1326,14 @@ instantiation_dispatchers: std.ArrayListUnmanaged(InstantiationDispatcher) = .em
 /// rescanning the completed prefix.
 instantiation_dispatchers_checked: usize = 0,
 /// Indices of explicit requirement dispatchers kept out of the hot deferred
-/// queue while their receivers remain flex. Generalization boundaries compact
-/// this list as receivers settle.
+/// queue while their receivers remain flex. Generalization boundaries enqueue
+/// each whose receiver settled and keep it here, marked `deferred_enqueued`,
+/// until most of the list is.
 pending_scheme_requirement_dispatchers: std.ArrayListUnmanaged(u32) = .empty,
+/// How many of `pending_scheme_requirement_dispatchers` are enqueued, and how
+/// many leading ones `flex_waiters` has been given.
+pending_scheme_requirements_enqueued: usize = 0,
+pending_scheme_requirements_waiting: usize = 0,
 /// Worklist for the local ambiguity judgment. Every dispatch-constrained
 /// receiver var enters this list at the moment it acquires a constraint—
 /// either at a creation site (method call, desugared binop/unaryop,
@@ -1341,6 +1365,12 @@ ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .e
 ambiguity_candidates_def_start: usize = 0,
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many types `collectReachableVars` has reached.
+test_reachable_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many pending requirement copies draining them has looked at.
+test_pending_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many pending literals settling them has looked at.
+test_pending_literal_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Prefix covered by the module-final residual judgment. Generalization may
 /// judge entries out of order, so the first residual pass still scans the
 /// whole prefix; afterward committed target probes only append a suffix and
@@ -1707,6 +1737,8 @@ open_literal_vars: std.ArrayListUnmanaged(Var) = .empty,
 /// "Deferred Literal Conversion"): each is decided, or given its ordinary
 /// constraint, by the first generalization boundary that finds its type
 /// settled or about to generalize, and by type finalization otherwise.
+///
+/// A settled entry stays in the list, so an entry's index names it.
 pending_literals: std.ArrayListUnmanaged(PendingLiteral) = .empty,
 /// The literal patterns of the pattern being checked whose conversion is
 /// deferred (`deferPatternLiteralConversion`), until that pattern has been
@@ -1716,10 +1748,13 @@ pending_pattern_literals: std.ArrayListUnmanaged(PendingPatternLiteral) = .empty
 /// against (`Scratch.determined_literals`), one run per unification in
 /// progress.
 determined_literal_vars: std.ArrayListUnmanaged(Var) = .empty,
-/// How many leading `pending_literals` have already been found still
-/// undetermined. The rest were introduced since, and it is zero when a
-/// unification inside a probe has determined a deferred literal's type.
+/// How many leading `pending_literals` have been looked at. The rest were
+/// introduced since; of the others, `flex_waiters` holds each unsettled one.
 pending_literals_scanned: usize = 0,
+/// How many leading `pending_literals` are all settled.
+pending_literals_settled: usize = 0,
+/// The pending literals and requirement copies whose type is a variable.
+flex_waiters: FlexWaiters = .{},
 /// The use that instantiated each literal-conversion constraint copied out of
 /// a generalized scheme, keyed by the copy's own callable var. A copy's
 /// provenance names the literal inside the reusable definition, so a failure
@@ -1823,25 +1858,18 @@ pending_tuple_accesses: std.ArrayListUnmanaged(PendingTupleAccess) = .empty,
 /// retired by the settled sweep in `resolvePendingTupleAccesses`, since a
 /// boundary runs while enclosing expression frames still hold the subtree.
 rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
-/// Scratch for the ambiguity judgment: the pinnable set (every resolved var
-/// some caller can still pin) of one judgment event. Init-allocated; cleared
-/// and rebuilt per event.
-pinnable_vars: collections.EpochBitSet(Var, .unlisted),
-/// Scratch for the ambiguity judgment: vars reachable from the parameters of
-/// the lambdas the judged definition checked (rebuilt per judgment event).
-/// They pin only a dispatch on a value of the receiver's type, never an
-/// instantiated `where` contract (`judgeAmbiguityCandidate`).
-lambda_param_pinnable: collections.EpochBitSet(Var, .unlisted),
+/// Scratch for the ambiguity judgment: the interfaces of the scheme roots one
+/// judgment event covers (`askAmbiguityPins`).
+ambiguity_interfaces: std.ArrayListUnmanaged(Var) = .empty,
+/// Debug-only: what each kind of `PendingChoices.Pinned` pins in the event,
+/// found by walking every type it names, to check the index against.
+debug_pinned_vars: if (builtin.mode == .debug) std.EnumArray(PendingChoices.Pinned, collections.DenseMapUnmanaged(Var, void)) else void = if (builtin.mode == .debug) .initFill(.empty) else {},
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
 reported_dispatch_vars: collections.DenseMap(Var, void),
 /// Scratch for the ambiguity verdict apply: the re-validated creation-verdict
 /// receiver vars the node walk flags expressions against.
 ambiguity_verdict_vars: collections.DenseMap(Var, void),
-/// Scratch for the ambiguity judgment: vars an outside caller can pin through
-/// the judged scheme's complete interface, including expected result types
-/// (rebuilt per judgment event).
-external_pinnable: collections.EpochBitSet(Var, .insertion),
 /// Per-event traversal memo keyed by both reachable var and opaque receiver.
 /// Different receiver exclusions cannot share visitation state, while repeated
 /// requirements with the same receiver can reuse the completed walk.
@@ -1878,12 +1906,6 @@ literal_defaulting_reaches: std.AutoHashMapUnmanaged(LiteralReach, void) = .empt
 /// The gathered literals that wait this round.
 literal_defaulting_waiting: collections.DenseMap(Var, void),
 literal_defaulting_footprint: collections.EpochBitSet(Var, .insertion),
-/// The round's pending use copies of scheme requirements, chained per
-/// still-flex receiver root (`indexPendingRequirementCopies`). A copy is
-/// detached from its receiver's descriptor, so this index is how defaulting
-/// counts it among that receiver's requirements.
-literal_defaulting_receiver_copies: std.ArrayListUnmanaged(ReceiverCopy) = .empty,
-literal_defaulting_receiver_copy_heads: collections.DenseMap(Var, u32),
 literal_defaulting_receiver_worklist: std.ArrayListUnmanaged(Var) = .empty,
 /// The receivers whose pending use copies `collectReceiverCopyFootprint` has
 /// added to the current footprint.
@@ -2168,6 +2190,14 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .synthetic_binding_schemes = .keyed,
     .binding_scheme_classification_stack = .scratch,
     .settled_static_dispatch_constraint_fns = .keyed,
+    .scheme_requirement_holders = .keyed,
+    .scheme_requirement_holder_links = .keyed,
+    .unretired_requirement_fns = .keyed,
+    .retired_rejection_changes = .keyed,
+    .rejected_dispatch_derived = .keyed,
+    .nested_schemes = .frame_partitioned,
+    .scratch_retiring_schemes = .scratch,
+    .test_scheme_retirement_visits = .scratch,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
     .waiting_context_epoch = .keyed,
@@ -2297,11 +2327,16 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .instantiation_dispatchers = .keyed,
     .instantiation_dispatchers_checked = .keyed,
     .pending_scheme_requirement_dispatchers = .boundary,
+    .pending_scheme_requirements_enqueued = .boundary,
+    .pending_scheme_requirements_waiting = .boundary,
     .ambiguity_candidates = .boundary,
     .ambiguity_candidate_by_key = .keyed,
     .ambiguity_candidate_journal = .frame_partitioned,
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
+    .test_reachable_visits = .scratch,
+    .test_pending_requirement_visits = .scratch,
+    .test_pending_literal_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_choices = .keyed,
     .debug_decided_vars = .scratch,
@@ -2444,6 +2479,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_literals = .settled,
     .pending_pattern_literals = .scratch,
     .pending_literals_scanned = .settled,
+    .pending_literals_settled = .settled,
+    .flex_waiters = .keyed,
     .determined_literal_vars = .settled,
     .instantiated_literal_conversion_uses = .keyed,
     .open_numeral_literals = .settled,
@@ -2467,11 +2504,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .undetermined_type_reported = .keyed,
     .pending_tuple_accesses = .boundary,
     .rejected_tuple_accesses = .settled,
-    .pinnable_vars = .scratch,
-    .lambda_param_pinnable = .scratch,
+    .ambiguity_interfaces = .scratch,
+    .debug_pinned_vars = .scratch,
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
-    .external_pinnable = .scratch,
     .scheme_relation_reachability = .scratch,
     .scheme_relation_reachable_vars = .scratch,
     .boundary_reachable_vars = .scratch,
@@ -2482,8 +2518,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .literal_defaulting_reaches = .scratch,
     .literal_defaulting_waiting = .scratch,
     .literal_defaulting_footprint = .scratch,
-    .literal_defaulting_receiver_copies = .scratch,
-    .literal_defaulting_receiver_copy_heads = .scratch,
     .literal_defaulting_receiver_worklist = .scratch,
     .literal_defaulting_joined_receivers = .scratch,
     .alt_pattern_baseline = .scratch,
@@ -5310,8 +5344,6 @@ fn initAssumePrepared(
         .retired_operand_sequences = collections.DenseMap(CIR.Expr.Idx, RetiredOperandSequence).init(gpa),
         .binder_source_exprs = collections.DenseMap(CIR.Pattern.Idx, CIR.Expr.Idx).init(gpa),
         .has_can_diagnostics = if (cir.store.scratch) |scratch| scratch.diagnostics.top() > 0 else false,
-        .pinnable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
-        .lambda_param_pinnable = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .use_instance_by_fn_var = collections.DenseMap(Var, u32).init(gpa),
         .own_dispatch_exprs = collections.DenseMap(Var, CIR.Expr.Idx).init(gpa),
         .callee_use_calls = collections.DenseMap(CIR.Expr.Idx, CIR.Expr.Idx).init(gpa),
@@ -5325,7 +5357,6 @@ fn initAssumePrepared(
         .closed_walk_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
-        .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
         .scheme_relation_reachability = std.AutoHashMap(SchemeReachabilityVisit, void).init(gpa),
         .scheme_relation_reachable_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
@@ -5334,7 +5365,6 @@ fn initAssumePrepared(
         .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .literal_defaulting_waiting = collections.DenseMap(Var, void).init(gpa),
         .literal_defaulting_footprint = collections.EpochBitSet(Var, .insertion).init(gpa),
-        .literal_defaulting_receiver_copy_heads = collections.DenseMap(Var, u32).init(gpa),
         .literal_defaulting_joined_receivers = collections.DenseMap(Var, void).init(gpa),
         .alt_pattern_baseline = std.AutoHashMap(u32, MatchAltBaselineEntry).init(gpa),
         .alt_pattern_current = std.AutoHashMap(u32, CIR.Pattern.Idx).init(gpa),
@@ -5367,6 +5397,8 @@ pub fn deinit(self: *Self) void {
         scheme.indexed_vars.deinit(self.gpa);
         scheme.dispatch_requirements.deinit(self.gpa);
     }
+    for (self.nested_schemes.items) |*schemes| schemes.deinit(self.gpa);
+    if (builtin.mode == .debug) for (&self.debug_pinned_vars.values) |*vars| vars.deinit(self.gpa);
     var position_values = self.nominal_positions.valueIterator();
     while (position_values.next()) |positions| if (positions.*) |items| self.gpa.free(items);
     var known_value_iter = self.hoist_known_values.iterator();
@@ -6706,7 +6738,12 @@ fn rootsIncludeProvidedDef(self: *Self, roots: []const BoundaryRoot) bool {
 /// "Solver-Mutating Rewrites").
 fn pushGeneralizationScope(self: *Self, env: *Env, region: Region, values: []const CIR.Expr.Idx) Allocator.Error!void {
     try env.var_pool.pushRank();
-    if (env.var_pool.generalizesInnermostScope()) return;
+    if (env.var_pool.generalizesInnermostScope()) {
+        return env.enterScope(self.gpa, .{
+            .ambiguity_candidates = self.ambiguity_candidates.items.len,
+            .pending_literals = self.pending_literals.items.len,
+        });
+    }
     for (values) |value| try self.markErroneousValueExpr(value);
     if (self.generalization_nesting_limit_region == null) try self.reportGeneralizationNestingLimit(region);
 }
@@ -9267,6 +9304,9 @@ const Env = struct {
     var_pool: VarPool,
     /// Pattern-created tag tails, indexed only at ranks with work to do.
     parameter_rows: std.AutoHashMapUnmanaged(Rank, std.ArrayList(Var)) = .empty,
+    /// By rank, what the checker had recorded when the generalization scope at
+    /// that rank was entered. What it had cannot belong to that scope.
+    scope_starts: std.ArrayListUnmanaged(ScopeStart) = .empty,
     /// Deferred static dispatch constraints - accumulated during type checking,
     /// then solved for at the end
     deferred_static_dispatch_constraints: DeferredConstraintCheck.SafeList,
@@ -9304,6 +9344,25 @@ const Env = struct {
         next: collections.OptionalU32,
     };
 
+    /// Lengths of the checker's lists.
+    const ScopeStart = struct {
+        ambiguity_candidates: usize = 0,
+        pending_literals: usize = 0,
+    };
+
+    fn enterScope(self: *Env, gpa: std.mem.Allocator, start: ScopeStart) Allocator.Error!void {
+        const index = @backingInt(self.rank());
+        if (index >= self.scope_starts.items.len) try self.scope_starts.appendNTimes(gpa, .{}, index + 1 - self.scope_starts.items.len);
+        self.scope_starts.items[index] = start;
+    }
+
+    /// Where the innermost generalization scope begins. A rank no scope was
+    /// entered at begins with the checker's lists.
+    fn scopeStart(self: *const Env) ScopeStart {
+        const index = @backingInt(self.rank());
+        return if (index < self.scope_starts.items.len) self.scope_starts.items[index] else .{};
+    }
+
     fn init(
         gpa: std.mem.Allocator,
         at: Rank,
@@ -9322,6 +9381,7 @@ const Env = struct {
         var rows = self.parameter_rows.valueIterator();
         while (rows.next()) |batch| batch.deinit(gpa);
         self.parameter_rows.deinit(gpa);
+        self.scope_starts.deinit(gpa);
         self.var_pool.deinit();
         self.deferred_static_dispatch_constraints.deinit(gpa);
         self.clean_index.deinit(gpa);
@@ -9351,6 +9411,7 @@ const Env = struct {
         var rows = self.parameter_rows.valueIterator();
         while (rows.next()) |batch| batch.deinit(self.var_pool.allocator);
         self.parameter_rows.clearRetainingCapacity();
+        self.scope_starts.clearRetainingCapacity();
         self.var_pool.current_rank = to;
         self.var_pool.clearRetainingCapacity();
         try self.var_pool.ensureRanksThrough(to);
@@ -9445,15 +9506,13 @@ fn finishUnify(self: *Self, result: unifier.Result, b: Var, env: *Env, owner: De
     // A deferred literal whose type this unification determined is decided
     // here, in the context this unification ran in and against the variable
     // its conversion constraint would have been deferred on. Inside a probe
-    // it waits for the next dispatch pass, which then looks at every pending
-    // literal.
+    // it waits for the next dispatch pass.
     const determined_top = self.determined_literal_vars.items.len;
     defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
     const determined_literals = self.unify_scratch.determined_literals.items();
     if (determined_literals.len != 0) try self.determined_literal_vars.appendSlice(self.gpa, determined_literals);
     try self.adoptUnifyScratch(env, b, owner);
     if (self.determined_literal_vars.items.len != determined_top) {
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(env, .introduced, determined_top);
     }
 
@@ -16720,6 +16779,9 @@ const PendingLiteral = struct {
     node: CIR.Node.Idx,
     kind: Kind,
     expect_slot: ?ExpectEffectSlotId,
+    settled: bool = false,
+    /// `flex_waiters` holds it.
+    waiting: bool = false,
 
     const Kind = enum { numeral, quote };
 };
@@ -16917,11 +16979,11 @@ fn settlePendingPatternLiterals(self: *Self, env: *Env) Allocator.Error!void {
 
 const PendingLiteralScope = enum {
     /// A unification that determined a deferred literal's type, or a
-    /// dispatch pass: the literals whose type has settled, among those not
-    /// yet found undetermined.
+    /// dispatch pass: the literals whose type has settled.
     introduced,
-    /// A generalization boundary: a literal whose type is still undetermined
-    /// below the boundary's rank belongs to an enclosing scope and waits.
+    /// A generalization boundary: those, and the literals its scope introduced
+    /// whose type is still undetermined, unless it is so below the boundary's
+    /// rank, which makes it an enclosing scope's.
     boundary,
     /// Type finalization, and any judgment that reads every requirement:
     /// nothing waits.
@@ -16946,14 +17008,27 @@ fn settlePendingLiterals(self: *Self, env: *Env, scope: PendingLiteralScope) All
 /// related to that variable, as its constraint would have been deferred on
 /// it, so a rejection can show where the type was determined.
 fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, determined_top: usize) Allocator.Error!void {
-    const first: usize = switch (scope) {
-        .introduced => self.pending_literals_scanned,
-        .boundary, .all => 0,
-    };
-    if (first == self.pending_literals.items.len) return;
+    const count = self.pending_literals.items.len;
+    if (self.pending_literals_settled == count) return;
     // A probe's rollback would discard a constraint created here while its
-    // literal had already left the list.
+    // literal had already been settled.
     if (self.probe_depth != 0 or self.commit_probe_active) return;
+
+    // The literals to look at, in the order they were introduced: the ones
+    // whose variable changed, and every one from `first` on.
+    var due: std.ArrayListUnmanaged(u32) = .empty;
+    defer due.deinit(self.gpa);
+    try self.flex_waiters.take(self.gpa, self.types, .literal, &due);
+    for (due.items) |index| self.pending_literals.items[index].waiting = false;
+    const scanned = self.pending_literals_scanned;
+    self.pending_literals_scanned = count;
+    const first: usize = switch (scope) {
+        .introduced => scanned,
+        .boundary => @max(self.pending_literals_settled, @min(scanned, env.scopeStart().pending_literals)),
+        .all => self.pending_literals_settled,
+    };
+    while (due.items.len != 0 and due.items[due.items.len - 1] >= first) due.items.len -= 1;
+    if (due.items.len == 0 and first == count) return;
 
     // The conversions this pass creates, by the type they convert to.
     // Literals of one type state one requirement, as literals that share a
@@ -16962,10 +17037,11 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
     defer conversions.deinit(self.gpa);
 
     const rank = env.rank();
-    var kept: usize = first;
-    var index: usize = first;
-    while (index < self.pending_literals.items.len) : (index += 1) {
+    for (0..due.items.len + count - first) |step| {
+        const index = if (step < due.items.len) due.items[step] else first + step - due.items.len;
+        if (builtin.is_test) self.test_pending_literal_visits += 1;
         const pending = self.pending_literals.items[index];
+        if (pending.settled) continue;
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(@backingInt(pending.node)));
         const occurrence_var: Var = ModuleEnv.varFrom(expr_idx);
         const region = self.cir.store.getExprRegion(expr_idx);
@@ -16978,11 +17054,16 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
                     .all => false,
                 };
                 if (waits) {
-                    self.pending_literals.items[kept] = pending;
-                    kept += 1;
+                    if (pending.waiting) continue;
+                    try self.flex_waiters.wait(self.gpa, self.types, .literal, @intCast(index), resolved.var_);
+                    self.pending_literals.items[index].waiting = true;
                     continue;
                 }
             },
+            .err, .structure, .rigid, .alias, .field_presence => {},
+        }
+        self.pending_literals.items[index].settled = true;
+        switch (resolved.desc.content) {
             // The value is erroneous; finalization seals the literal as a
             // checked error.
             .err => continue,
@@ -16997,7 +17078,7 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
                 },
                 .record, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
             },
-            .rigid, .alias, .field_presence => {},
+            .flex, .rigid, .alias, .field_presence => {},
         }
 
         const enclosing_slot = self.current_expect_effect_slot;
@@ -17026,14 +17107,27 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
             };
         }
     }
-    self.pending_literals.shrinkRetainingCapacity(kept);
-    self.pending_literals_scanned = kept;
+    while (self.pending_literals_settled < self.pending_literals.items.len and
+        self.pending_literals.items[self.pending_literals_settled].settled) self.pending_literals_settled += 1;
+    if (builtin.mode == .debug) self.debugAssertLiteralsWait();
 
     for (conversions.values()) |conversion| {
         if (conversion.determined_against) |determined_var| {
             _ = try self.unify(conversion.constrained_var, determined_var, env);
         } else {
             _ = try self.unify(conversion.occurrence_var, conversion.constrained_var, env);
+        }
+    }
+}
+
+/// Debug-only: each literal no pass has to look at waits for its variable.
+fn debugAssertLiteralsWait(self: *const Self) void {
+    for (self.pending_literals.items[self.pending_literals_settled..self.pending_literals_scanned]) |pending| {
+        if (pending.settled or !pending.waiting) continue;
+        const occurrence_var: Var = ModuleEnv.varFrom(@as(CIR.Expr.Idx, @fromBackingInt(@backingInt(pending.node))));
+        switch (self.types.resolveThroughAliases(occurrence_var).desc.content) {
+            .flex => {},
+            .err, .structure, .rigid, .alias, .field_presence => base.invariant("a pending literal waits for a variable that is decided", .{}),
         }
     }
 }
@@ -20628,15 +20722,13 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
     }
 }
 
-/// Build the two pinnable sets for one ambiguity-judgment event into
-/// `self.external_pinnable` and `self.pinnable_vars`.
+/// Ask, for one ambiguity-judgment event, what can still pin a receiver
+/// (`receiverIsPinned`):
 ///
-/// `external_pinnable` holds every resolved var reachable through the complete
-/// interface of the given scheme roots—the vars a future caller can still pin
-/// by choosing arguments or by supplying an expected result type.
-/// `pinnable_vars` additionally includes:
-///
-/// - Everything reachable through a still-open literal's constraint
+/// - A future caller, by choosing arguments or by supplying an expected result
+///   type: everything reachable through the complete interface of the scheme
+///   roots in `ambiguity_interfaces`.
+/// - A still-open literal: everything reachable through its constraint
 ///   signatures. Open literals are never dead ends: defaulting resolves them,
 ///   the deferred dispatch fires, and the resolved method's signature pins
 ///   every var in the constraint fn—return position included. Without this,
@@ -20645,30 +20737,83 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
 ///   reported as undetermined. Generalized entries are deliberately NOT skipped: a
 ///   generalized literal stays open and resolves per instantiation, which is
 ///   exactly why its chain is pinnable.
-///
-/// Everything reachable from the given lambda parameter spans (recorded as
-/// each lambda was checked—explicit upstream data) goes to the separate
-/// `lambda_param_pinnable`. A dispatch on a value of the receiver's type
-/// hidden inside a function value runs only once a call supplies that value,
-/// so those parameters can still pin it; an instantiated `where` contract can
-/// run on the type alone, so they never pin it (`judgeAmbiguityCandidate`).
+/// - An argument of a lambda: everything reachable from the lambda's
+///   parameters (recorded as each lambda was checked—explicit upstream data).
+///   A dispatch on a value of the receiver's type hidden inside a function
+///   value runs only once a call supplies that value, so those parameters can
+///   still pin it; an instantiated `where` contract can run on the type alone,
+///   so they never pin it (`judgeAmbiguityCandidate`).
 ///
 /// At a generalization event the inputs are the generalizing definition's own
 /// scheme root, open literals, and lambdas (`*_def_start` cursors); at the
 /// end-of-check residual judgment they are every top-level callable def and the
 /// full recorded lists. Non-generalized values have already been evaluated and
 /// cannot gain a new owner from a later use.
-fn beginAmbiguityPinnableSets(self: *Self) void {
-    self.external_pinnable.clearRetainingCapacity();
+///
+/// The answers come from what reaches the receiver, not from what the literals
+/// and lambdas reach, so an event costs nothing for each one the definition
+/// has (design.md "Ambiguity Judgment Asks What Reaches A Receiver").
+fn askAmbiguityPins(self: *Self, first_literal: usize, first_lambda: usize) Allocator.Error!void {
+    try self.pending_choices.askPins(self, self.ambiguity_interfaces.items, first_literal, first_lambda);
+    if (builtin.mode == .debug) {
+        const visits = self.test_reachable_visits;
+        defer self.test_reachable_visits = visits;
+        try self.debugWalkPins(first_literal, first_lambda);
+    }
+}
+
+/// Whether `by` can still pin the receiver `var_`, or, unless `by` is a
+/// lambda's argument, a requirement relation of the judged schemes reaches it.
+fn receiverIsPinned(self: *Self, var_: Var, by: PendingChoices.Pinned) Allocator.Error!bool {
+    const pinned = try self.pending_choices.pins(self, var_, by);
+    if (builtin.mode == .debug) {
+        const walked = self.debug_pinned_vars.getPtrConst(by).contains(self.types.resolveVar(var_).var_);
+        if (pinned != walked) base.invariant("the index and a walk disagree on what pins a receiver", .{});
+    }
+    return pinned or (by != .lambda_param and self.scheme_relation_reachable_vars.contains(self.types.resolveVar(var_).var_));
+}
+
+/// Collect what `askAmbiguityPins` asks about by walking every type it names.
+fn debugWalkPins(self: *Self, first_literal: usize, first_lambda: usize) Allocator.Error!void {
+    for (std.enums.values(PendingChoices.Pinned)) |by| {
+        var reached = self.reach_sets.acquire();
+        defer self.reach_sets.release(&reached);
+        if (by != .lambda_param) {
+            for (self.ambiguity_interfaces.items) |interface| try self.collectReachableVars(interface, &reached);
+        }
+        if (by == .interface_or_literal) {
+            for (self.open_literal_vars.items[first_literal..]) |literal_var| {
+                if (self.varLiteralKind(literal_var) != null) try self.collectReachableVars(literal_var, &reached);
+            }
+        }
+        if (by == .lambda_param) {
+            for (self.checked_lambda_params.items[first_lambda..]) |params| {
+                for (self.lambdaParamPatterns(params)) |param| try self.collectReachableVars(ModuleEnv.varFrom(param), &reached);
+            }
+        }
+        const vars = self.debug_pinned_vars.getPtr(by);
+        vars.clearRetainingCapacity();
+        var iter = reached.constKeyIterator();
+        while (iter.next()) |var_| try vars.put(self.gpa, var_, {});
+    }
+}
+
+pub fn lambdaParamPatterns(self: *const Self, params: CIR.Pattern.Span) []const CIR.Pattern.Idx {
+    return self.cir.store.slicePatterns(params);
+}
+
+/// Start an ambiguity-judgment event for the scheme roots `addAmbiguityRoot`
+/// adds.
+fn beginAmbiguityJudgment(self: *Self) void {
+    self.ambiguity_interfaces.clearRetainingCapacity();
     self.scheme_relation_reachability.clearRetainingCapacity();
     self.scheme_relation_reachable_vars.clearRetainingCapacity();
 }
 
-/// Add one scheme root's complete interface closure to `external_pinnable`
-/// (plain walk) and its requirement relations to the receiver-excluded overlay.
-/// See `finishAmbiguityPinnableSets`.
-fn addAmbiguityPinnableRoot(self: *Self, interface_root: Var, scheme_root: Var) std.mem.Allocator.Error!void {
-    try self.collectReachableVars(interface_root, &self.external_pinnable);
+/// Add one scheme root: its interface, and its requirement relations to the
+/// receiver-excluded overlay.
+fn addAmbiguityRoot(self: *Self, interface_root: Var, scheme_root: Var) std.mem.Allocator.Error!void {
+    try self.ambiguity_interfaces.append(self.gpa, interface_root);
     try self.addSchemeRequirementRelationsToReachableSet(scheme_root);
 }
 
@@ -20691,43 +20836,6 @@ fn addSchemeRequirementRelationsToReachableSet(
             receiver_root,
             &self.scheme_relation_reachable_vars,
         );
-    }
-}
-
-/// Complete the event's pinnable sets after every scheme root has been added.
-fn finishAmbiguityPinnableSets(
-    self: *Self,
-    open_literal_vars: []const Var,
-    lambda_param_spans: []const CIR.Pattern.Span,
-) std.mem.Allocator.Error!void {
-    self.pinnable_vars.clearRetainingCapacity();
-    var external_iter = self.external_pinnable.keyIterator();
-    while (external_iter.next()) |var_| {
-        try self.pinnable_vars.insert(var_.*);
-    }
-
-    for (open_literal_vars) |literal_var| {
-        const resolved = self.types.resolveVar(literal_var);
-        if (resolved.desc.content != .flex) continue;
-        if (self.varLiteralKind(resolved.var_) == null) continue;
-        try self.collectReachableVars(resolved.var_, &self.pinnable_vars);
-    }
-
-    self.lambda_param_pinnable.clearRetainingCapacity();
-    for (lambda_param_spans) |arg_span| {
-        for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
-            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
-        }
-    }
-
-    // The receiver-excluded relation walks contribute pinnable vars too. Merge
-    // them last, after every plain walk into either set has completed, so no
-    // plain walk can early-return on a receiver-pruned entry and drop part of
-    // its own closure.
-    var relation_iter = self.scheme_relation_reachable_vars.keyIterator();
-    while (relation_iter.next()) |var_| {
-        try self.external_pinnable.insert(var_.*);
-        try self.pinnable_vars.insert(var_.*);
     }
 }
 
@@ -22104,19 +22212,19 @@ fn selectAmbiguityConstraint(
 
 /// Judge one candidate whose receiver has frozen (generalized, or settled at
 /// the end-of-check residual pass): if the origin policy selects a reportable
-/// constraint and the receiver resolves into neither pinnable set the event
-/// built, no caller can ever pin it—record a verdict for the batch apply.
+/// constraint and nothing the event asked about pins the receiver
+/// (`askAmbiguityPins`), no caller can ever pin it—record a verdict for the batch apply.
 ///
 /// An instantiated `where`-clause with an IN-MODULE dispatch use is judged
-/// against the stricter `external_pinnable` set: the method is dispatched on
+/// against the interface alone: the method is dispatched on
 /// this receiver here, so this call must satisfy the copied contract now.
 /// Variables exported through the enclosing scheme's arguments or result still
 /// count, but lambda parameters local to the already-instantiated call do not
 /// (issue 9657: a receiver pinned to a type that lacks the method). Everything
-/// else uses the broader set: the scheme interface, open literals and the
-/// requirement relations.
+/// else counts the scheme interface, open literals and the requirement
+/// relations.
 ///
-/// Lambda parameters (`lambda_param_pinnable`) pin only a dispatch on a value
+/// Lambda parameters pin only a dispatch on a value
 /// of the receiver's type: that value exists only once a caller supplies one.
 /// They never pin an instantiated `where` contract the scheme's body requires
 /// (the body-forced hole, issue 9644). That body can dispatch on the type
@@ -22181,9 +22289,9 @@ fn judgeAmbiguityCandidate(
     if (!candidate.requires_current_resolution and
         only_where_clause_contracts and
         !use_is_called and
-        !self.lambda_param_pinnable.contains(resolved_var) and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
+        !try self.receiverIsPinned(resolved_var, .lambda_param) and
         try self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
     {
         return;
@@ -22192,13 +22300,13 @@ fn judgeAmbiguityCandidate(
     const contract = selection != null and selection.?.is_instantiated_where_clause;
     const pinnable = if (candidate.requires_current_resolution or
         (contract and selection.?.where_dispatch_use != null))
-        self.external_pinnable.contains(resolved_var)
-    else if (self.pinnable_vars.contains(resolved_var))
+        try self.receiverIsPinned(resolved_var, .interface)
+    else if (try self.receiverIsPinned(resolved_var, .interface_or_literal))
         true
     else if (contract)
         false
     else
-        self.lambda_param_pinnable.contains(resolved_var);
+        try self.receiverIsPinned(resolved_var, .lambda_param);
     if (pinnable) return;
 
     // An unpinned scheme instantiation with a default is not ambiguous. Its
@@ -22353,8 +22461,8 @@ fn receiverIsInstantiatedArgument(
 /// literals. A candidate left non-generalized may still be pinned by later
 /// defs or the final constraint fixpoint, so it stays on the worklist for the
 /// end-of-check residual judgment.
-fn judgeAmbiguityCandidatesAtGeneralization(self: *Self, root: BoundaryRoot) Allocator.Error!void {
-    try self.judgeAmbiguityCandidatesAtGeneralizationMultiRoot(&.{root});
+fn judgeAmbiguityCandidatesAtGeneralization(self: *Self, root: BoundaryRoot, env: *const Env) Allocator.Error!void {
+    try self.judgeAmbiguityCandidatesAtGeneralizationMultiRoot(&.{root}, env);
 }
 
 /// `judgeAmbiguityCandidatesAtGeneralization` for a whole binding group: the
@@ -22362,6 +22470,7 @@ fn judgeAmbiguityCandidatesAtGeneralization(self: *Self, root: BoundaryRoot) All
 fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
     self: *Self,
     roots: []const BoundaryRoot,
+    env: *const Env,
 ) Allocator.Error!void {
     // A judged candidate stays judged, so the leading ones are passed once
     // for all of this def's later events.
@@ -22370,8 +22479,18 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
     {
         self.ambiguity_candidates_def_start += 1;
     }
-    var sets_built = false;
-    for (self.ambiguity_candidates.items[self.ambiguity_candidates_def_start..]) |*candidate| {
+    // A receiver recorded before this scope was entered is an enclosing one's.
+    const start = @max(self.ambiguity_candidates_def_start, env.scopeStart().ambiguity_candidates);
+    if (builtin.mode == .debug) {
+        for (self.ambiguity_candidates.items[self.ambiguity_candidates_def_start..start]) |candidate| {
+            if (candidate.judged) continue;
+            const receiver = self.types.resolveVar(candidate.var_).desc;
+            const constraints = contentConstraintRange(receiver.content) orelse continue;
+            if (constraints.len() != 0 and receiver.rank == .generalized) base.invariant("a boundary quantified a receiver of an enclosing scope", .{});
+        }
+    }
+    var asked = false;
+    for (self.ambiguity_candidates.items[start..]) |*candidate| {
         if (builtin.is_test) self.test_ambiguity_candidate_visits += 1;
         if (candidate.judged) continue;
         const resolved = self.types.resolveVar(candidate.var_);
@@ -22389,16 +22508,13 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
         if (resolved.desc.rank != .generalized) continue;
 
         candidate.judged = true;
-        if (!sets_built) {
-            self.beginAmbiguityPinnableSets();
+        if (!asked) {
+            self.beginAmbiguityJudgment();
             for (roots) |root| {
-                try self.addAmbiguityPinnableRoot(root.interface, root.owner);
+                try self.addAmbiguityRoot(root.interface, root.owner);
             }
-            try self.finishAmbiguityPinnableSets(
-                self.open_literal_vars.items[self.open_literal_vars_def_start..],
-                self.checked_lambda_params.items[self.checked_lambda_params_def_start..],
-            );
-            sets_built = true;
+            try self.askAmbiguityPins(self.open_literal_vars_def_start, self.checked_lambda_params_def_start);
+            asked = true;
         }
         try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
     }
@@ -22431,18 +22547,15 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
         return;
     }
 
-    self.beginAmbiguityPinnableSets();
+    self.beginAmbiguityJudgment();
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
         const def_var = ModuleEnv.varFrom(def_idx);
         if (self.types.varResolvesToFunction(def_var)) {
-            try self.addAmbiguityPinnableRoot(def_var, def_var);
+            try self.addAmbiguityRoot(def_var, def_var);
         }
     }
-    try self.finishAmbiguityPinnableSets(
-        self.open_literal_vars.items,
-        self.checked_lambda_params.items,
-    );
+    try self.askAmbiguityPins(0, 0);
 
     for (self.ambiguity_candidates.items[start..end]) |*candidate| {
         if (candidate.judged) continue;
@@ -22916,7 +23029,7 @@ fn checkInstantiatedStaticDispatchConstraints(
             (default_phase == .ordinary or
                 (materializations_checked == self.default_materializations.items.len and
                     compatibility_dispatchers_checked == self.instantiation_dispatchers.items.len)) and
-            !self.anyPendingSchemeRequirementNewlyGrounded())
+            !try self.waitForRequirementReceivers())
         {
             try self.retractUndecidedDefaultRecords(materialization_records_start);
             return;
@@ -22924,18 +23037,27 @@ fn checkInstantiatedStaticDispatchConstraints(
     }
 }
 
-/// Whether any explicit scheme requirement still waiting in the compact
-/// pending index was grounded by this round's drain without yet taking its
-/// one deferred-queue transition. Such an entry means another round can make
-/// progress even though no new dispatcher entry was appended.
-fn anyPendingSchemeRequirementNewlyGrounded(self: *Self) bool {
-    for (self.pending_scheme_requirement_dispatchers.items) |pending_idx| {
-        const pending = self.instantiation_dispatchers.items[pending_idx];
+/// Bring what `flex_waiters` holds of the pending explicit scheme requirements
+/// up to date, and return whether the receiver of one is grounded that has not
+/// taken its one deferred-queue transition. Such an entry means another drain
+/// can make progress even though no new dispatcher entry was appended.
+fn waitForRequirementReceivers(self: *Self) Allocator.Error!bool {
+    var due: std.ArrayListUnmanaged(u32) = .empty;
+    defer due.deinit(self.gpa);
+    try self.takeDueSchemeRequirements(&due);
+    var grounded = false;
+    for (due.items) |dispatcher_idx| {
+        const pending = self.instantiation_dispatchers.items[dispatcher_idx];
         if (pending.deferred_enqueued) continue;
-        if (self.types.resolveVar(pending.dispatcher_var).desc.content == .flex) continue;
-        return true;
+        if (self.types.resolveVar(pending.dispatcher_var).desc.content == .flex) {
+            try self.flex_waiters.wait(self.gpa, self.types, .requirement, dispatcher_idx, pending.dispatcher_var);
+        } else {
+            // The next drain takes it.
+            try self.flex_waiters.keepReady(self.gpa, .requirement, dispatcher_idx);
+            grounded = true;
+        }
     }
-    return false;
+    return grounded;
 }
 
 /// Apply the `.creation` ambiguity verdicts: for each unpinnable receiver
@@ -23074,6 +23196,7 @@ fn collectReachableVarsExcluding(
             if (resolved.isRootedAt(excluded)) continue;
         } else if (out.contains(resolved.var_)) continue;
         try out.insert(resolved.var_);
+        if (builtin.is_test) self.test_reachable_visits += 1;
 
         // Visit children in order: push them, then reverse the run.
         const start = pending.items.len;
@@ -26860,7 +26983,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
     try self.retireNonGeneralizedTypeSchemes(member_roots);
     try self.retireStructurallyPublishedTypeSchemeRequirements(member_roots, env);
     try self.activateSchemeDeferredCodecConstraints(member_roots, env);
-    try self.judgeAmbiguityCandidatesAtGeneralizationMultiRoot(member_roots);
+    try self.judgeAmbiguityCandidatesAtGeneralizationMultiRoot(member_roots, env);
     env.var_pool.popRank();
 }
 
@@ -27189,6 +27312,7 @@ fn popGroupFrame(self: *Self, group_index: u32) Allocator.Error!void {
     try self.logGroupFrameChange(self.group_stack.items.len - 1, self.group_stack.items[self.group_stack.items.len - 1].group_index);
     const frame = self.group_stack.pop().?;
     _ = self.group_frame_positions.remove(frame.group_index);
+    self.forgetNestedSchemes(frame.group_index);
 }
 
 fn clearGroupFrames(self: *Self) void {
@@ -35920,7 +36044,7 @@ const ExprCheckFrame = struct {
         // dispatch-constrained receivers now, while the judgment is a
         // local question about one scheme (see
         // `judgeAmbiguityCandidatesAtGeneralization`).
-        try checker.judgeAmbiguityCandidatesAtGeneralization(.{ .owner = self.expr_var_raw, .interface = self.expr_var });
+        try checker.judgeAmbiguityCandidatesAtGeneralization(.{ .owner = self.expr_var_raw, .interface = self.expr_var }, env);
     }
 };
 
@@ -38928,7 +39052,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                     .owner = decl_pattern_var,
                     .interface = decl_pattern_var,
                 }}, env);
-                try self.judgeAmbiguityCandidatesAtGeneralization(.{ .owner = decl_pattern_var, .interface = decl_pattern_var });
+                try self.judgeAmbiguityCandidatesAtGeneralization(.{ .owner = decl_pattern_var, .interface = decl_pattern_var }, env);
                 env.var_pool.popRank();
                 self.active_scheme_root = decl.saved_active_scheme_root;
             }
@@ -43704,10 +43828,7 @@ fn choiceDecides(self: *Self, var_: Var) Allocator.Error!bool {
     const decided = try self.pending_choices.decides(self, var_);
     if (builtin.mode == .debug) {
         const walked = self.debug_decided_vars.contains(self.types.resolveVar(var_).var_);
-        // A type error can cut a type off from what it reached, which the
-        // index does not follow.
-        std.debug.assert(decided == walked or (decided and
-            (self.pending_choices.met_error or self.has_can_diagnostics or self.problems.problems.items.len != 0)));
+        if (decided != walked) base.invariant("the index and a walk disagree on whether a method choice decides a variable", .{});
     }
     return decided;
 }
@@ -46246,7 +46367,7 @@ fn copyImportedBindingSchemeCodecRequirements(
         constraint.provenance = .{};
 
         if (self.typeSchemeHasRequirement(scheme_idx, receiver_var, constraint)) continue;
-        try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, .{
+        try self.addSchemeRequirement(scheme_idx, .{
             .receiver_var = receiver_var,
             .constraint = constraint,
             .deferred_generated_codec = true,
@@ -48807,7 +48928,6 @@ fn probeYes(self: *Self, probe: *Probe) Allocator.Error!void {
         defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
         try self.determined_literal_vars.appendSlice(self.gpa, self.probe_determined_literals.items);
         self.probe_determined_literals.clearRetainingCapacity();
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(env, .introduced, determined_top);
     }
     try self.registerProbeLinks();
@@ -48898,7 +49018,6 @@ fn instantiatingProbeYes(self: *Self, probing: *InstantiatingProbe) Allocator.Er
         defer self.determined_literal_vars.shrinkRetainingCapacity(determined_top);
         try self.determined_literal_vars.appendSlice(self.gpa, self.probe_determined_literals.items);
         self.probe_determined_literals.clearRetainingCapacity();
-        self.pending_literals_scanned = 0;
         try self.settlePendingLiteralsAt(probing.probe.env.?, .introduced, determined_top);
     }
     self.commit_probe_active = false;
@@ -51149,7 +51268,8 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         for (self.literal_defaulting_open_roots.items) |root| {
             try self.recordDefaultDecidedVar(root, .chosen);
         }
-        const has_receiver_copies = try self.indexPendingRequirementCopies();
+        const has_receiver_copies = self.pending_scheme_requirement_dispatchers.items.len != 0;
+        if (has_receiver_copies) _ = try self.waitForRequirementReceivers();
         for (self.literal_defaulting_open_roots.items) |root| {
             const constraint_range = self.types.resolveVar(root).desc.content.flex.constraints;
             const own_requirements = self.rangeHasNonLiteralConstraint(constraint_range);
@@ -51223,44 +51343,31 @@ fn commitGatheredLiteral(
     }
 }
 
-/// One pending use copy of a scheme requirement, linked to the next copy that
-/// shares its receiver.
-const ReceiverCopy = struct {
-    constraints: StaticDispatchConstraint.SafeList.Range,
-    next: collections.OptionalU32,
+/// The pending use copies of scheme requirements whose still-flex receiver is
+/// `root`. See design.md's "Pending Requirement Copies In Literal Defaulting".
+fn receiverCopies(self: *const Self, root: Var) ReceiverCopies {
+    return .{ .checker = self, .waiting = self.flex_waiters.waitingFor(self.types, .requirement, root) };
+}
+
+const ReceiverCopies = struct {
+    checker: *const Self,
+    waiting: FlexWaiters.Iterator,
+
+    /// The requirements of the next copy that holds more than a literal's
+    /// conversion.
+    fn next(self: *ReceiverCopies) ?StaticDispatchConstraint.SafeList.Range {
+        while (self.waiting.next()) |dispatcher_idx| {
+            const dispatcher = self.checker.instantiation_dispatchers.items[dispatcher_idx];
+            if (dispatcher.deferred_enqueued) continue;
+            if (self.checker.rangeHasNonLiteralConstraint(dispatcher.constraints)) return dispatcher.constraints;
+        }
+        return null;
+    }
 };
 
-/// Index the pending use copies of scheme requirements by their still-flex
-/// receiver root for this round, returning whether there are any. See
-/// design.md's "Pending Requirement Copies In Literal Defaulting".
-fn indexPendingRequirementCopies(self: *Self) std.mem.Allocator.Error!bool {
-    self.literal_defaulting_receiver_copies.clearRetainingCapacity();
-    self.literal_defaulting_receiver_copy_heads.clearRetainingCapacity();
-    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
-        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
-        if (dispatcher.deferred_enqueued) continue;
-        const receiver = self.types.resolveVar(dispatcher.dispatcher_var);
-        if (receiver.desc.content != .flex) continue;
-        if (!self.rangeHasNonLiteralConstraint(dispatcher.constraints)) continue;
-        const copy_idx: u32 = @intCast(self.literal_defaulting_receiver_copies.items.len);
-        const gop = try self.literal_defaulting_receiver_copy_heads.getOrPut(receiver.var_);
-        try self.literal_defaulting_receiver_copies.append(self.gpa, .{
-            .constraints = dispatcher.constraints,
-            .next = if (gop.found_existing) .some(gop.value_ptr.*) else .none,
-        });
-        gop.value_ptr.* = copy_idx;
-    }
-    return self.literal_defaulting_receiver_copies.items.len != 0;
-}
-
-/// Whether this round indexed a pending use copy whose receiver is `root`.
 fn literalHasReceiverCopies(self: *const Self, root: Var) bool {
-    return self.literal_defaulting_receiver_copy_heads.contains(root);
-}
-
-/// The first pending use copy this round indexed under receiver `root`.
-fn firstReceiverCopy(self: *const Self, root: Var) collections.OptionalU32 {
-    return if (self.literal_defaulting_receiver_copy_heads.get(root)) |head| .some(head) else .none;
+    var copies = self.receiverCopies(root);
+    return copies.next() != null;
 }
 
 /// Add to `literal_defaulting_footprint` the callables of the pending use
@@ -51277,11 +51384,9 @@ fn collectReceiverCopyFootprint(self: *Self, root: Var) std.mem.Allocator.Error!
         while (fp_iter.next()) |fp_var| try self.queueReceiverCopies(fp_var.*);
         if (self.literal_defaulting_receiver_worklist.items.len == 0) return;
         while (self.literal_defaulting_receiver_worklist.pop()) |receiver| {
-            var copy = self.firstReceiverCopy(receiver);
-            while (copy.get()) |copy_idx| {
-                const entry = self.literal_defaulting_receiver_copies.items[copy_idx];
-                copy = entry.next;
-                for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+            var copies = self.receiverCopies(receiver);
+            while (copies.next()) |constraints| {
+                for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
                     if (constraint.origin == .from_literal) continue;
                     try self.collectReachableVars(constraint.fn_var, &self.literal_defaulting_footprint);
                 }
@@ -51290,8 +51395,8 @@ fn collectReceiverCopyFootprint(self: *Self, root: Var) std.mem.Allocator.Error!
     }
 }
 
-/// Queue `receiver` for `collectReceiverCopyFootprint` when this round indexed
-/// a pending use copy on it that the footprint does not hold yet.
+/// Queue `receiver` for `collectReceiverCopyFootprint` when a
+/// pending use copy on it is not in the footprint yet.
 fn queueReceiverCopies(self: *Self, receiver: Var) std.mem.Allocator.Error!void {
     if (!self.literalHasReceiverCopies(receiver)) return;
     const joined = try self.literal_defaulting_joined_receivers.getOrPut(receiver);
@@ -51302,11 +51407,9 @@ fn queueReceiverCopies(self: *Self, receiver: Var) std.mem.Allocator.Error!void 
 /// Whether `fn_var` is the callable of a pending use copy whose receiver is
 /// `receiver`.
 fn isReceiverCopyCallable(self: *Self, receiver: Var, fn_var: Var) bool {
-    var copy = self.firstReceiverCopy(receiver);
-    while (copy.get()) |copy_idx| {
-        const entry = self.literal_defaulting_receiver_copies.items[copy_idx];
-        copy = entry.next;
-        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+    var copies = self.receiverCopies(receiver);
+    while (copies.next()) |constraints| {
+        for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
             if (self.types.callableHasRoot(constraint.fn_var, fn_var)) return true;
         }
     }
@@ -51364,11 +51467,9 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
 
     const constraints = resolved.desc.content.flex.constraints;
     try self.collectConstraintSignatureReachable(constraints, &self.boundary_leak_vars);
-    var copy = self.firstReceiverCopy(resolved.var_);
-    while (copy.get()) |copy_idx| {
-        const entry = self.literal_defaulting_receiver_copies.items[copy_idx];
-        copy = entry.next;
-        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+    var copies = self.receiverCopies(resolved.var_);
+    while (copies.next()) |copied| {
+        for (self.types.sliceStaticDispatchConstraints(copied)) |constraint| {
             if (constraint.origin == .from_literal) continue;
             try self.collectReachableVars(constraint.fn_var, &self.boundary_leak_vars);
         }
@@ -51471,7 +51572,73 @@ fn ensureTypeScheme(self: *Self, root_var: Var, capture_rank: Rank) Allocator.Er
     });
     errdefer _ = self.type_schemes.pop();
     try self.type_schemes.items[scheme_idx].indexed_vars.append(self.gpa, root_var);
+    try self.noteNestedScheme(.{ .root_var = root_var, .group = self.currentGroupIndex() }, capture_rank);
     return scheme_idx;
+}
+
+/// A scheme a boundary around it may retire
+/// (`retireStructurallyPublishedTypeSchemeRequirements`), and the group that
+/// was being checked when it was captured.
+const NestedScheme = struct { root_var: Var, group: ?u32 };
+
+fn noteNestedScheme(self: *Self, scheme: NestedScheme, capture_rank: Rank) Allocator.Error!void {
+    const index = @backingInt(capture_rank);
+    if (index >= self.nested_schemes.items.len) try self.nested_schemes.appendNTimes(self.gpa, .empty, index + 1 - self.nested_schemes.items.len);
+    try self.nested_schemes.items[index].append(self.gpa, scheme);
+}
+
+/// Take the innermost scheme of the current group captured at a rank past
+/// `boundary_rank` that was not taken yet. The schemes of a group are together
+/// at the end of each rank's list until the group's frame closes.
+fn takeNestedScheme(self: *Self, boundary_rank: Rank) ?NestedScheme {
+    const group = self.currentGroupIndex();
+    var index = self.nested_schemes.items.len;
+    while (index > @as(usize, @backingInt(boundary_rank)) + 1) {
+        index -= 1;
+        const schemes = &self.nested_schemes.items[index];
+        const last = schemes.getLastOrNull() orelse continue;
+        if (!std.meta.eql(last.group, group)) continue;
+        return schemes.pop();
+    }
+    return null;
+}
+
+/// The group is done: no boundary of its own is left to retire a scheme it
+/// captured.
+fn forgetNestedSchemes(self: *Self, group: u32) void {
+    for (self.nested_schemes.items) |*schemes| {
+        while (schemes.getLastOrNull()) |last| {
+            if (!std.meta.eql(last.group, @as(?u32, group))) break;
+            schemes.items.len -= 1;
+        }
+    }
+}
+
+/// A scheme recorded as holding a requirement, linked to the next one holding
+/// a requirement of the same callable.
+const SchemeRequirementHolder = struct { scheme_root: Var, next: collections.OptionalU32 };
+
+fn addSchemeRequirement(self: *Self, scheme_idx: usize, requirement: SchemeDispatchRequirement) Allocator.Error!void {
+    const scheme = &self.type_schemes.items[scheme_idx];
+    try scheme.dispatch_requirements.append(self.gpa, requirement);
+    const fn_var = requirement.constraint.fn_var;
+    try self.noteSchemeRequirementHolder(scheme.root_var, fn_var);
+    if (self.settled_static_dispatch_constraint_fns.contains(fn_var) or self.staticDispatchConstraintIsInactive(requirement.constraint)) {
+        try self.unretired_requirement_fns.append(self.gpa, fn_var);
+    }
+}
+
+fn noteSchemeRequirementHolder(self: *Self, scheme_root: Var, fn_var: Var) Allocator.Error!void {
+    const link = try collections.nextBiasedId(self.scheme_requirement_holder_links.items.len);
+    const holders = try self.scheme_requirement_holders.getOrPutValue(self.gpa, fn_var, .none);
+    try self.scheme_requirement_holder_links.append(self.gpa, .{ .scheme_root = scheme_root, .next = holders.value_ptr.* });
+    holders.value_ptr.* = .some(link);
+}
+
+/// Record that the relation of the callable `fn_var` was consumed.
+fn settleStaticDispatchFn(self: *Self, fn_var: Var) Allocator.Error!void {
+    if ((try self.settled_static_dispatch_constraint_fns.getOrPut(self.gpa, fn_var)).found_existing) return;
+    if (self.scheme_requirement_holders.contains(fn_var)) try self.unretired_requirement_fns.append(self.gpa, fn_var);
 }
 
 /// Register another stable source var that names an existing side-table
@@ -52001,7 +52168,7 @@ test "issue 11350 singleton dispatch requirements need no deduplication scratch"
             if (side_table_case == 1) _ = try checker.ensureTypeScheme(root, .generalized);
             if (side_table_case == 2) {
                 const scheme_idx = checker.typeSchemeIndexForRoot(root).?;
-                try checker.type_schemes.items[scheme_idx].dispatch_requirements.append(gpa, .{
+                try checker.addSchemeRequirement(scheme_idx, .{
                     .receiver_var = root,
                     .constraint = constraint,
                     .deferred_generated_codec = false,
@@ -52678,46 +52845,111 @@ fn unifyEquivalentGeneralizedCallables(self: *Self, retained_fn_var: Var, duplic
 /// Retire side-table requirements only after their exact deferred callable was
 /// consumed or rejected. A receiver becoming concrete, rigid, aliased, or
 /// erroneous is not by itself evidence that this relation was visited.
+///
+/// Only a scheme holding a callable that settled since the last retirement, or
+/// that it got settled, has such a requirement. A rejection reaches other
+/// callables through the classes it joins and the dispatches derived from it,
+/// so after one every scheme is looked at.
 fn retireResolvedTypeSchemeRequirements(self: *Self) Allocator.Error!void {
-    var scheme_idx: usize = 0;
-    while (scheme_idx < self.type_schemes.items.len) {
+    const rejection_changes = self.types.staticDispatchRejectionChanges();
+    const rejected = self.cir.rejected_static_dispatches.items().len != 0 and
+        (rejection_changes != self.retired_rejection_changes or self.rejected_dispatch_derived);
+    self.retired_rejection_changes = rejection_changes;
+    self.rejected_dispatch_derived = false;
+
+    const retiring = &self.scratch_retiring_schemes;
+    retiring.clearRetainingCapacity();
+    if (rejected) {
+        try retiring.ensureUnusedCapacity(self.gpa, self.type_schemes.items.len);
+        for (0..self.type_schemes.items.len) |scheme_idx| retiring.appendAssumeCapacity(@intCast(scheme_idx));
+    } else for (self.unretired_requirement_fns.items) |fn_var| {
+        var holder = self.scheme_requirement_holders.get(fn_var) orelse .none;
+        while (holder.get()) |link| {
+            holder = self.scheme_requirement_holder_links.items[link].next;
+            const scheme_idx = self.typeSchemeIndexForRoot(self.scheme_requirement_holder_links.items[link].scheme_root) orelse continue;
+            try retiring.append(self.gpa, @intCast(scheme_idx));
+        }
+    }
+    self.unretired_requirement_fns.clearRetainingCapacity();
+
+    var schemes: RetiringSchemes = .init(retiring);
+    while (schemes.next()) |scheme_idx| {
         const scheme = &self.type_schemes.items[scheme_idx];
         std.debug.assert(self.type_scheme_by_var.get(scheme.root_var) == @as(?u32, @intCast(scheme_idx)));
 
         var write: usize = 0;
         for (scheme.dispatch_requirements.items) |requirement| {
-            // A successfully validated generated codec still belongs to the
-            // scheme: a later instantiation, including one in another module,
-            // can substitute a nested generalized variable and change the
-            // receiver's concrete shape. Checked-module finalization publishes
-            // this relation instead of retiring it as locally settled.
-            if (requirement.deferred_generated_codec and
-                !self.types.varStaticDispatchRejected(requirement.constraint.fn_var))
-            {
+            if (builtin.is_test) self.test_scheme_retirement_visits += 1;
+            const verdict = self.requirementRetirement(requirement);
+            if (verdict == .kept) {
                 scheme.dispatch_requirements.items[write] = requirement;
                 write += 1;
-                continue;
+            } else if (verdict == .settled and scheme.requirements_copied) {
+                try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var);
             }
-            const settled = self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var);
-            const still_pending = !settled and
-                !self.staticDispatchConstraintIsInactive(requirement.constraint);
-            if (!still_pending) {
-                if (settled and scheme.requirements_copied) {
-                    try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var);
-                }
-                continue;
-            }
-            scheme.dispatch_requirements.items[write] = requirement;
-            write += 1;
         }
         scheme.dispatch_requirements.shrinkRetainingCapacity(write);
-        if (write == 0) {
-            self.removeTypeSchemeAt(scheme_idx);
-        } else {
-            scheme_idx += 1;
+        if (write == 0) schemes.remove(self, scheme_idx);
+    }
+    if (builtin.mode == .debug) {
+        for (self.type_schemes.items) |scheme| {
+            for (scheme.dispatch_requirements.items) |requirement| {
+                if (self.requirementRetirement(requirement) != .kept) base.invariant("retirement left a requirement whose relation was consumed or rejected", .{});
+            }
         }
     }
 }
+
+const RequirementRetirement = enum { kept, settled, rejected };
+
+fn requirementRetirement(self: *const Self, requirement: SchemeDispatchRequirement) RequirementRetirement {
+    // A successfully validated generated codec still belongs to the
+    // scheme: a later instantiation, including one in another module,
+    // can substitute a nested generalized variable and change the
+    // receiver's concrete shape. Checked-module finalization publishes
+    // this relation instead of retiring it as locally settled.
+    if (requirement.deferred_generated_codec and
+        !self.types.varStaticDispatchRejected(requirement.constraint.fn_var)) return .kept;
+    if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var)) return .settled;
+    return if (self.staticDispatchConstraintIsInactive(requirement.constraint)) .rejected else .kept;
+}
+
+/// The schemes a retirement looks at, in the order of their indices. Removing
+/// one moves the last scheme to its index, where it is looked at next when it
+/// is among them.
+const RetiringSchemes = struct {
+    indices: []const u32,
+    moved: ?u32 = null,
+
+    fn init(schemes: *std.ArrayListUnmanaged(u32)) RetiringSchemes {
+        std.sort.pdq(u32, schemes.items, {}, std.sort.asc(u32));
+        var write: usize = 0;
+        for (schemes.items) |scheme_idx| {
+            if (write != 0 and schemes.items[write - 1] == scheme_idx) continue;
+            schemes.items[write] = scheme_idx;
+            write += 1;
+        }
+        return .{ .indices = schemes.items[0..write] };
+    }
+
+    fn next(self: *RetiringSchemes) ?u32 {
+        if (self.moved) |scheme_idx| {
+            self.moved = null;
+            return scheme_idx;
+        }
+        if (self.indices.len == 0) return null;
+        defer self.indices = self.indices[1..];
+        return self.indices[0];
+    }
+
+    fn remove(self: *RetiringSchemes, checker: *Self, scheme_idx: u32) void {
+        checker.removeTypeSchemeAt(scheme_idx);
+        const last = checker.type_schemes.items.len;
+        if (scheme_idx == last or self.indices.len == 0 or self.indices[self.indices.len - 1] != last) return;
+        self.indices = self.indices[0 .. self.indices.len - 1];
+        self.moved = scheme_idx;
+    }
+};
 
 /// Whether a requirement's own callable is attached to its published,
 /// generalized receiver, as a copy that replaced its nested template is.
@@ -52777,8 +53009,25 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
     roots: []const BoundaryRoot,
     env: *Env,
 ) Allocator.Error!void {
+    // Only a scheme of this boundary's own roots, or one captured in a scope
+    // nested in it, has a receiver this boundary generalized.
     const boundary_rank = env.rank();
-    if (self.type_schemes.items.len == 0) return;
+    const retiring = &self.scratch_retiring_schemes;
+    retiring.clearRetainingCapacity();
+    for (roots) |root| {
+        for ([_]Var{ root.owner, root.interface }) |root_var| {
+            if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| try retiring.append(self.gpa, @intCast(scheme_idx));
+        }
+    }
+    while (self.takeNestedScheme(boundary_rank)) |nested| {
+        if (self.typeSchemeIndexForRoot(nested.root_var)) |scheme_idx| try retiring.append(self.gpa, @intCast(scheme_idx));
+    }
+    if (builtin.mode == .debug) {
+        const visits = self.test_reachable_visits;
+        defer self.test_reachable_visits = visits;
+        try self.debugAssertSchemesOutsideBoundaryKeep(roots, env, retiring.items);
+    }
+    if (retiring.items.len == 0) return;
 
     var published_vars = self.reach_marks.acquire();
     defer self.reach_marks.release(&published_vars);
@@ -52786,8 +53035,9 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
         try self.collectReachableVars(root.interface, &published_vars);
     }
 
-    var scheme_idx: usize = 0;
-    while (scheme_idx < self.type_schemes.items.len) {
+    var schemes: RetiringSchemes = .init(retiring);
+    while (schemes.next()) |scheme_idx| {
+        if (builtin.is_test) self.test_scheme_retirement_visits += 1;
         const scheme = &self.type_schemes.items[scheme_idx];
         const scheme_root_published = published_vars.contains(self.types.resolveVar(scheme.root_var).var_);
         if (!scheme_root_published and
@@ -52819,13 +53069,14 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
                 if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
             }
-            self.removeTypeSchemeAt(scheme_idx);
+            schemes.remove(self, scheme_idx);
             continue;
         }
-        if (!scheme_root_published) {
-            scheme_idx += 1;
-            continue;
+        // A boundary further out looks at the scheme again.
+        if (@backingInt(scheme.capture_rank) > @backingInt(boundary_rank) and std.meta.eql(scheme.capture_group_index, self.currentGroupIndex())) {
+            try self.noteNestedScheme(.{ .root_var = scheme.root_var, .group = scheme.capture_group_index }, scheme.capture_rank);
         }
+        if (!scheme_root_published) continue;
 
         // The scheme list is re-indexed on every access: the committed
         // unification below appends to the store, and `type_schemes` is
@@ -52857,11 +53108,29 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             write += 1;
         }
         self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
-        if (write == 0) {
-            self.removeTypeSchemeAt(scheme_idx);
-        } else {
-            scheme_idx += 1;
-        }
+        if (write == 0) schemes.remove(self, scheme_idx);
+    }
+}
+
+/// Debug-only: this boundary retires no requirement of a scheme other than
+/// `looked_at`.
+fn debugAssertSchemesOutsideBoundaryKeep(self: *Self, roots: []const BoundaryRoot, env: *const Env, looked_at: []const u32) Allocator.Error!void {
+    var published_vars = self.reach_marks.acquire();
+    defer self.reach_marks.release(&published_vars);
+    for (roots) |root| try self.collectReachableVars(root.interface, &published_vars);
+    for (self.type_schemes.items, 0..) |scheme, scheme_idx| {
+        const among = for (looked_at) |index| {
+            if (index == scheme_idx) break true;
+        } else false;
+        if (among) continue;
+        const retires = if (!published_vars.contains(self.types.resolveVar(scheme.root_var).var_))
+            std.meta.eql(scheme.capture_group_index, self.currentGroupIndex()) and @backingInt(scheme.capture_rank) > @backingInt(env.rank())
+        else for (scheme.dispatch_requirements.items) |requirement| {
+            if (requirement.deferred_generated_codec) continue;
+            if (self.requirementCallableIsAttached(requirement, &published_vars) or
+                self.requirementHasPublishedStructuralOrigin(requirement, &published_vars)) break true;
+        } else false;
+        if (retires) base.invariant("a boundary would retire a scheme captured outside it", .{});
     }
 }
 
@@ -53472,7 +53741,7 @@ fn captureSchemeDispatchRequirements(
                 }
                 break :blk existing_scheme_idx;
             } else try self.ensureTypeScheme(root.owner, rank);
-            try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, .{
+            try self.addSchemeRequirement(scheme_idx, .{
                 .receiver_var = candidate.receiver_var,
                 .constraint = candidate.constraint,
                 .deferred_generated_codec = scheme_codec,
@@ -53587,7 +53856,7 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
             const callable = try held.getOrPut(self.gpa, self.types.resolveVar(item.requirement.constraint.fn_var).var_);
             if (callable.found_existing and
                 self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
-            try self.type_schemes.items[scheme_idx].dispatch_requirements.append(self.gpa, item.requirement);
+            try self.addSchemeRequirement(scheme_idx, item.requirement);
         }
     }
 }
@@ -54045,7 +54314,7 @@ fn quiesceSchemeRequirementsAtBoundary(
             while (boundary_codecs.pop()) |codec| {
                 try self.validateBoundaryCodec(codec, env);
                 _ = self.final_codec_dispatch_constraint_fns.remove(codec.constraint.fn_var);
-                try self.settled_static_dispatch_constraint_fns.put(self.gpa, codec.constraint.fn_var, {});
+                try self.settleStaticDispatchFn(codec.constraint.fn_var);
                 try self.retireResolvedTypeSchemeRequirements();
             }
             try self.checkStaticDispatchConstraints(env, false);
@@ -54114,23 +54383,25 @@ fn checkGroundedSchemeRequirementsAtBoundary(
     }
 }
 
-/// One drain of the compact pending index: every explicit scheme requirement
-/// whose receiver has grounded takes its single deferred-queue transition;
-/// still-flex entries are compacted in place to wait. Returns whether any
-/// entry was enqueued.
+/// One drain of the pending index: every explicit scheme requirement whose
+/// receiver has grounded takes its single deferred-queue transition. Only the
+/// ones that are new or whose receiver changed are looked at. Returns whether
+/// any entry was enqueued.
 fn drainGroundedPendingSchemeRequirementDispatchers(
     self: *Self,
     env: *Env,
 ) Allocator.Error!bool {
+    var due: std.ArrayListUnmanaged(u32) = .empty;
+    defer due.deinit(self.gpa);
+    try self.takeDueSchemeRequirements(&due);
+
     var appended = false;
-    var pending_write: usize = 0;
-    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+    for (due.items) |dispatcher_idx| {
         const dispatcher = &self.instantiation_dispatchers.items[dispatcher_idx];
         std.debug.assert(dispatcher.source == .scheme_requirement);
         if (dispatcher.deferred_enqueued) continue;
         if (self.types.resolveVar(dispatcher.dispatcher_var).desc.content == .flex) {
-            self.pending_scheme_requirement_dispatchers.items[pending_write] = dispatcher_idx;
-            pending_write += 1;
+            try self.flex_waiters.wait(self.gpa, self.types, .requirement, dispatcher_idx, dispatcher.dispatcher_var);
             continue;
         }
 
@@ -54143,10 +54414,39 @@ fn drainGroundedPendingSchemeRequirementDispatchers(
                 .none,
         }, .{ .recorded = dispatcher.owner_group_index.get() });
         dispatcher.deferred_enqueued = true;
+        self.pending_scheme_requirements_enqueued += 1;
         appended = true;
     }
-    self.pending_scheme_requirement_dispatchers.shrinkRetainingCapacity(pending_write);
+    if (self.pending_scheme_requirements_enqueued * 2 > self.pending_scheme_requirement_dispatchers.items.len) {
+        var write: usize = 0;
+        for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+            if (self.instantiation_dispatchers.items[dispatcher_idx].deferred_enqueued) continue;
+            self.pending_scheme_requirement_dispatchers.items[write] = dispatcher_idx;
+            write += 1;
+        }
+        self.pending_scheme_requirement_dispatchers.shrinkRetainingCapacity(write);
+        self.pending_scheme_requirements_enqueued = 0;
+        self.pending_scheme_requirements_waiting = write;
+    }
+    if (builtin.mode == .debug) {
+        for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
+            const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
+            if (!dispatcher.deferred_enqueued and self.types.resolveVar(dispatcher.dispatcher_var).desc.content != .flex)
+                base.invariant("a drain of the pending requirements left one whose receiver is grounded", .{});
+        }
+    }
     return appended;
+}
+
+/// Append the pending requirements a drain has to look at to `due`, in the
+/// order they were recorded: the ones whose receiver changed since the last
+/// one, then the ones recorded since.
+fn takeDueSchemeRequirements(self: *Self, due: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+    try self.flex_waiters.take(self.gpa, self.types, .requirement, due);
+    const pending = self.pending_scheme_requirement_dispatchers.items;
+    try due.appendSlice(self.gpa, pending[self.pending_scheme_requirements_waiting..]);
+    self.pending_scheme_requirements_waiting = pending.len;
+    if (builtin.is_test) self.test_pending_requirement_visits += due.items.len;
 }
 
 /// A creation requirement can outlive the group-local deferred queue when its
@@ -55093,7 +55393,7 @@ fn rowDefaultDischargesConstraint(self: *Self, constraint: StaticDispatchConstra
 
 /// Whether the constraint range carries any obligation besides
 /// literal-conversion provenance: a method the literal's type must have.
-fn rangeHasNonLiteralConstraint(self: *Self, range: StaticDispatchConstraint.SafeList.Range) bool {
+fn rangeHasNonLiteralConstraint(self: *const Self, range: StaticDispatchConstraint.SafeList.Range) bool {
     for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
         if (constraint.origin != .from_literal) return true;
     }
@@ -56962,6 +57262,9 @@ fn recordDispatchDerivations(
             .child_fn_var = constraint.fn_var,
             .parent_fn_var = derived_parent,
         });
+        if (self.types.varStaticDispatchRejected(derived_parent) or self.dispatchDerivationHasRejectedAncestor(derived_parent)) {
+            self.rejected_dispatch_derived = true;
+        }
         // A probe can roll the child back, and its var with it.
         if (self.probe_depth == 0 and !self.commit_probe_active) {
             if (self.use_instance_by_fn_var.get(parent_fn_var)) |use_idx| {
@@ -61463,7 +61766,7 @@ fn recordSettledDeferredDispatchRelation(
         {
             continue;
         }
-        try self.settled_static_dispatch_constraint_fns.put(self.gpa, constraint.fn_var, {});
+        try self.settleStaticDispatchFn(constraint.fn_var);
         try self.waiting_trigger_log.append(self.gpa, WaitingTrigger.fnVar(constraint.fn_var));
         const failure_expr = try self.settled_static_dispatch_failure_exprs.getOrPut(self.gpa, constraint.fn_var);
         if (!failure_expr.found_existing) failure_expr.value_ptr.* = self.recordedFailureExpr(deferred, constraint);
@@ -67465,12 +67768,12 @@ test "finalization re-enqueue identifies relations by callable and measures only
     // A callable minted and settled by an in-drain scheme instantiation is
     // not one of this loop's relations, so it is no reason to re-drive.
     const instantiated_fn_var = try checker.types.fresh();
-    try checker.settled_static_dispatch_constraint_fns.put(checker.gpa, instantiated_fn_var, {});
+    try checker.settleStaticDispatchFn(instantiated_fn_var);
     try std.testing.expectEqual(@as(usize, 0), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));
 
     // Discharging one of the loop's own relations is progress, by settling or
     // by rejection—the two permanent outcomes the measure rides on.
-    try checker.settled_static_dispatch_constraint_fns.put(checker.gpa, stored_fn_var, {});
+    try checker.settleStaticDispatchFn(stored_fn_var);
     try std.testing.expectEqual(@as(usize, 1), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));
     try checker.markStaticDispatchFnRejected(other_stored_fn_var);
     try std.testing.expectEqual(@as(usize, 2), checker.dischargedDispatchRelationCount(&enqueued_fn_vars));

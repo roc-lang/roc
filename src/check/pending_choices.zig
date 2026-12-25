@@ -1,5 +1,7 @@
 //! Which type variables a method choice that is still open can decide
-//! (design.md "Exhaustiveness Waits For Pending Method Choices").
+//! (design.md "Exhaustiveness Waits For Pending Method Choices"), and which
+//! ones a caller, an open literal or an argument of a function can still pin
+//! (design.md "Ambiguity Judgment Asks What Reaches A Receiver").
 //!
 //! A choice decides every variable its method's signature reaches. The index
 //! keeps, for each type class, the choices whose signatures reach it, and
@@ -13,6 +15,7 @@ const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const types_mod = @import("types");
+const ModuleEnv = @import("can").ModuleEnv;
 
 const Allocator = std.mem.Allocator;
 const Store = types_mod.Store;
@@ -22,6 +25,7 @@ const Content = types_mod.Content;
 const ClassIdx = types_mod.store.ClassIdx;
 const Constraints = types_mod.StaticDispatchConstraint.SafeList.Range;
 const OptionalU32 = collections.OptionalU32;
+const literal_defaulting = types_mod.literal_defaulting;
 
 const PendingChoices = @This();
 
@@ -58,6 +62,16 @@ pub fn appendParts(store: *const Store, gpa: Allocator, content: Content, parts:
     }
 }
 
+/// How many of the parts `appendParts` appends first are the arguments of an
+/// alias. An alias is transparent to a caller, so an argument its backing does
+/// not mention is no part of the type for one.
+fn aliasArgCount(store: *const Store, content: Content) usize {
+    return switch (content) {
+        .alias => |alias| store.sliceAliasArgs(alias).len,
+        .flex, .rigid, .structure, .field_presence, .err => 0,
+    };
+}
+
 /// The static-dispatch constraints of a type variable.
 pub fn constraintsOf(content: Content) ?Constraints {
     return switch (content) {
@@ -90,6 +104,8 @@ const Choice = struct {
     source: Source,
     /// The choice was made, or `reissue` gave it another record.
     retired: bool = false,
+    /// It converts a literal.
+    literal: bool = false,
 
     const Source = union(enum) {
         /// The constraint at `position` of the class of `receiver`.
@@ -102,7 +118,20 @@ const Choice = struct {
         copied_receiver: u32,
         /// A generated-codec relation parked for the module's final pass.
         parked,
+        /// No choice of a method: the type of a parameter of the lambda with
+        /// this index (`Check.checked_lambda_params`).
+        lambda_param: u32,
     };
+};
+
+/// What can pin a variable without the scope that is being judged.
+pub const Pinned = enum {
+    /// A caller, through the types the question was asked for.
+    interface,
+    /// A caller, or the default of a literal of the definition.
+    interface_or_literal,
+    /// An argument of a lambda of the definition.
+    lambda_param,
 };
 
 const NodeIdx = enum(u32) { _ };
@@ -116,13 +145,18 @@ const Node = struct {
     content: Content,
     /// The node of the class this one's joined.
     joined: collections.OptionalId(NodeIdx) = .none,
-    /// The choices that reach the class, chained in `reaches`.
-    first_reach: OptionalU32 = .none,
-    last_reach: OptionalU32 = .none,
-    reach_count: u32 = 0,
+    /// The choices that reach the class, and the lambda parameters that do.
+    reached_by: Chain = .{},
+    params: Chain = .{},
+    /// At least one more than the index of every lambda in `params`.
+    params_end: u32 = 0,
     /// The choices on the constraints the class carries, in their order.
     own: std.ArrayListUnmanaged(ChoiceIdx) = .empty,
     constraints: Constraints = .empty(),
+    /// How many of `own` convert a literal, and one more than the index of the
+    /// last literal of the class (`Check.open_literal_vars`).
+    own_literals: u32 = 0,
+    literals_end: u32 = 0,
     /// The checker recorded the class as a receiver (`Check.ambiguity_candidates`).
     receiver: bool = false,
     /// The class changed since its parts were last told of its choices.
@@ -135,6 +169,10 @@ const Node = struct {
     /// The question whose own types reach the class, or name it as a receiver.
     deferred_reach: u32 = 0,
     asked_receiver: u32 = 0,
+    /// The question whose interfaces reach the class (`askPins`), and the
+    /// answers for the class to the last one of each kind of `Pinned`.
+    interface_reach: u32 = 0,
+    pinned: [std.enums.values(Pinned).len]Answer = @splat(.{ .round = 0, .decided = false }),
     /// The last answer for this class for each kind of `Scope`, which holds
     /// while `Answer.round` is that scope's.
     answers: [2]Answer = @splat(.{ .round = 0, .decided = false }),
@@ -142,9 +180,14 @@ const Node = struct {
     const Answer = struct { round: u32, decided: bool };
 };
 
-const Reach = struct { choice: ChoiceIdx, next: OptionalU32 };
-const Step = struct { var_: Var, choice: ChoiceIdx };
-const Join = struct { node: NodeIdx, choice: ChoiceIdx };
+/// A list in `reaches`.
+const Chain = struct { first: OptionalU32 = .none, last: OptionalU32 = .none, count: u32 = 0 };
+
+/// A choice that reaches a class. It does so `directly` unless it reaches the
+/// class through nothing but arguments of aliases.
+const Reach = struct { choice: ChoiceIdx, next: OptionalU32, directly: bool };
+const Step = struct { var_: Var, choice: ChoiceIdx, directly: bool = true };
+const Join = struct { node: NodeIdx, choice: ChoiceIdx, directly: bool };
 const Frame = struct { node: NodeIdx, previous: OptionalU32 = .none, next: OptionalU32 };
 const Member = struct { node: NodeIdx, choice: ChoiceIdx };
 
@@ -152,11 +195,14 @@ nodes: std.ArrayListUnmanaged(Node) = .empty,
 node_by_class: std.ArrayListUnmanaged(collections.OptionalId(NodeIdx)) = .empty,
 choices: std.ArrayListUnmanaged(Choice) = .empty,
 reaches: std.ArrayListUnmanaged(Reach) = .empty,
-members: std.AutoHashMapUnmanaged(Member, void) = .empty,
+/// Where in `reaches` each choice is for each class it reaches.
+members: std.AutoHashMapUnmanaged(Member, u32) = .empty,
 /// How much of the checker's own lists the index has taken in.
 receivers_taken: usize = 0,
 copied_taken: usize = 0,
 parked_taken: usize = 0,
+literals_taken: Taken = .{},
+lambdas_taken: Taken = .{},
 /// The choices whose signatures may be deferred copies nothing has linked yet.
 unlinked: std.ArrayListUnmanaged(ChoiceIdx) = .empty,
 /// Classes a choice still has to be recorded on, with their parts.
@@ -174,9 +220,13 @@ question: u32 = 0,
 question_has_types: bool = false,
 /// The round whose answers `Node.answers` may repeat, for each kind of `Scope`.
 rounds: [2]u32 = @splat(1),
-/// Whether a class that can hold a variable became erroneous. Its parts keep
-/// the choices that reached them through it.
-met_error: bool = false,
+/// The last question about what can pin a variable, and the definition's first
+/// literal and lambda.
+pin_question: u32 = 0,
+first_literal: usize = 0,
+first_lambda: usize = 0,
+/// The names that make a requirement a literal's conversion.
+literal_idents: ?literal_defaulting.LiteralMethodIdents = null,
 /// How many recorded facts the index has read or written.
 test_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
@@ -194,7 +244,38 @@ pub fn deinit(self: *PendingChoices, gpa: Allocator) void {
     self.changed_nodes.deinit(gpa);
     self.frames.deinit(gpa);
     self.parts.deinit(gpa);
+    self.literals_taken.gaps.deinit(gpa);
+    self.lambdas_taken.gaps.deinit(gpa);
 }
+
+/// How much of a list of the checker the index has taken in. A definition
+/// needs only the entries from its own first one on, so the ones before it are
+/// left as a gap until a definition that they belong to asks.
+const Taken = struct {
+    end: usize = 0,
+    gaps: std.ArrayListUnmanaged(Range) = .empty,
+
+    const Range = struct { start: usize, end: usize };
+
+    /// The next entries to take in for a question that needs the ones from
+    /// `start` to `end`, the end of the list.
+    fn next(self: *Taken, gpa: Allocator, start: usize, end: usize) Allocator.Error!?Range {
+        std.debug.assert(self.end <= end);
+        if (self.gaps.getLastOrNull()) |gap| {
+            if (gap.end > start) {
+                const from = @max(gap.start, start);
+                if (from == gap.start) {
+                    self.gaps.items.len -= 1;
+                } else self.gaps.items[self.gaps.items.len - 1].end = from;
+                return .{ .start = from, .end = gap.end };
+            }
+        }
+        if (self.end < start) try self.gaps.append(gpa, .{ .start = self.end, .end = start });
+        const from = @max(self.end, start);
+        self.end = end;
+        return if (from < end) .{ .start = from, .end = end } else null;
+    }
+};
 
 inline fn work(self: *PendingChoices) void {
     if (builtin.is_test) self.test_work += 1;
@@ -250,7 +331,7 @@ fn nodeFor(self: *PendingChoices, gpa: Allocator, store: *Store, var_: Var) Allo
     const idx: NodeIdx = @fromBackingInt(@intCast(self.nodes.items.len));
     try self.nodes.append(gpa, .{ .class = resolved.desc_idx, .content = resolved.desc.content });
     try self.setNodeOfClass(gpa, resolved.desc_idx, .some(idx));
-    try store.trackClass(resolved.desc_idx);
+    try store.trackClass(.method_choices, resolved.desc_idx);
     if (constraintsOf(resolved.desc.content)) |constraints| try self.takeConstraints(gpa, store, idx, constraints);
     return idx;
 }
@@ -275,7 +356,10 @@ fn takeConstraints(self: *PendingChoices, gpa: Allocator, store: *const Store, i
             self.work();
             if (self.choiceAt(node.own.items[kept]).fn_var != now[kept].fn_var) break;
         }
-        for (node.own.items[kept..]) |choice| self.choiceAt(choice).retired = true;
+        for (node.own.items[kept..]) |choice| {
+            self.choiceAt(choice).retired = true;
+            if (self.choiceAt(choice).literal) node.own_literals -= 1;
+        }
         node.own.shrinkRetainingCapacity(kept);
     }
     node.constraints = constraints;
@@ -283,6 +367,10 @@ fn takeConstraints(self: *PendingChoices, gpa: Allocator, store: *const Store, i
         self.work();
         const choice = try self.addChoice(gpa, constraint.fn_var, .{ .constraint = .{ .receiver = idx, .position = @intCast(position) } });
         try self.nodeAt(idx).own.append(gpa, choice);
+        if (literal_defaulting.constraintLiteralKind(self.literal_idents.?, constraint) != null) {
+            self.choiceAt(choice).literal = true;
+            self.nodeAt(idx).own_literals += 1;
+        }
         if (self.nodeAt(idx).receiver) try self.unlinked.append(gpa, choice);
     }
 }
@@ -291,6 +379,7 @@ fn retireOwn(self: *PendingChoices, idx: NodeIdx) void {
     const node = self.nodeAt(idx);
     for (node.own.items) |choice| self.choiceAt(choice).retired = true;
     node.own.clearRetainingCapacity();
+    node.own_literals = 0;
     node.constraints = .empty();
 }
 
@@ -343,11 +432,18 @@ fn keepsParts(old: Content, new: Content) bool {
     };
 }
 
+/// Take in what changed in the types.
+fn updateClasses(self: *PendingChoices, checker: anytype) Allocator.Error!void {
+    if (self.literal_idents == null) self.literal_idents = checker.literalMethodIdents();
+    try self.takeClassEvents(checker.gpa, checker.types);
+    try self.recordReaches(checker.gpa, checker.types);
+}
+
 /// Take in what changed in the types and the module's choices.
 fn update(self: *PendingChoices, checker: anytype) Allocator.Error!void {
     const gpa = checker.gpa;
     const store: *Store = checker.types;
-    try self.takeClassEvents(gpa, store);
+    try self.updateClasses(checker);
     const receivers = checker.ambiguity_candidates.items;
     for (receivers[self.receivers_taken..]) |candidate| {
         self.work();
@@ -385,18 +481,23 @@ pub fn releaseParked(self: *PendingChoices) void {
 }
 
 fn takeClassEvents(self: *PendingChoices, gpa: Allocator, store: *Store) Allocator.Error!void {
-    for (store.classEvents()) |event| {
+    const events = store.classEvents(.method_choices);
+    if (events.len == 0) return;
+    for (events) |event| {
         self.work();
         switch (event) {
             .changed => |class| if (self.nodeOfClass(class)) |node| try self.noteChanged(gpa, node),
+            // What reached the class through that variable no longer does.
+            .left => |class| if (self.nodeOfClass(class)) |node| try self.reissueReaching(gpa, node),
             .merged => |merge| try self.joinNodes(gpa, merge.from, merge.into),
             .freed => |class| if (self.nodeOfClass(class)) |node| {
                 self.retireOwn(node);
+                try self.reissueReaching(gpa, node);
                 try self.setNodeOfClass(gpa, class, .none);
             },
         }
     }
-    store.clearClassEvents();
+    store.clearClassEvents(.method_choices);
     var index: usize = 0;
     while (index < self.changed_nodes.items.len) : (index += 1) {
         const idx = self.changed_nodes.items[index];
@@ -416,6 +517,10 @@ fn noteChanged(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocator.Er
     try self.changed_nodes.append(gpa, idx);
 }
 
+fn reachCount(self: *PendingChoices, idx: NodeIdx) u32 {
+    return self.nodeAt(idx).reached_by.count + self.nodeAt(idx).params.count;
+}
+
 /// The class `from` joined `into`: a choice that reached either reaches both.
 fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassIdx) Allocator.Error!void {
     const from_idx = self.nodeOfClass(from) orelse return;
@@ -425,7 +530,7 @@ fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassI
         try self.setNodeOfClass(gpa, into, .some(from_idx));
         return self.noteChanged(gpa, from_idx);
     };
-    const keeps_into = self.nodeAt(into_idx).reach_count >= self.nodeAt(from_idx).reach_count;
+    const keeps_into = self.reachCount(into_idx) >= self.reachCount(from_idx);
     const kept_idx = if (keeps_into) into_idx else from_idx;
     const gone_idx = if (keeps_into) from_idx else into_idx;
     const kept = self.nodeAt(kept_idx);
@@ -437,6 +542,9 @@ fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassI
         const constraints = kept.constraints;
         kept.constraints = gone.constraints;
         gone.constraints = constraints;
+        const own_literals = kept.own_literals;
+        kept.own_literals = gone.own_literals;
+        gone.own_literals = own_literals;
         for (kept.own.items) |choice| self.choiceAt(choice).source.constraint.receiver = kept_idx;
     }
     self.retireOwn(gone_idx);
@@ -456,15 +564,19 @@ fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassI
     }
     kept.deferred_reach = @max(kept.deferred_reach, gone.deferred_reach);
     kept.asked_receiver = @max(kept.asked_receiver, gone.asked_receiver);
+    kept.interface_reach = @max(kept.interface_reach, gone.interface_reach);
+    kept.literals_end = @max(kept.literals_end, gone.literals_end);
     gone.joined = .some(kept_idx);
     kept.class = into;
     try self.setNodeOfClass(gpa, into, .some(kept_idx));
-    var next = gone.first_reach;
-    while (next.get()) |index| {
-        self.work();
-        const reach = self.reaches.items[index];
-        next = reach.next;
-        if (!self.choiceAt(reach.choice).retired) try self.joins.append(gpa, .{ .node = kept_idx, .choice = reach.choice });
+    for ([_]Chain{ gone.reached_by, gone.params }) |chain| {
+        var next = chain.first;
+        while (next.get()) |index| {
+            self.work();
+            const reach = self.reaches.items[index];
+            next = reach.next;
+            if (!self.choiceAt(reach.choice).retired) try self.joins.append(gpa, .{ .node = kept_idx, .choice = reach.choice, .directly = reach.directly });
+        }
     }
     self.forgetAnswers();
     try self.noteChanged(gpa, kept_idx);
@@ -480,8 +592,8 @@ fn takeContent(self: *PendingChoices, gpa: Allocator, store: *Store, idx: NodeId
         try self.takeConstraints(gpa, store, idx, constraints);
     } else self.retireOwn(idx);
     if (!canHoldVariable(store, content, desc.flags.frozen)) {
-        if (content == .err) self.met_error = true;
-        store.untrackClass(class);
+        try self.reissueReaching(gpa, idx);
+        store.untrackClass(.method_choices, class);
         return self.setNodeOfClass(gpa, class, .none);
     }
 
@@ -495,28 +607,40 @@ fn takeContent(self: *PendingChoices, gpa: Allocator, store: *Store, idx: NodeId
     if (!keeps_parts) return self.reissueReaching(gpa, idx);
     if (!hasParts(content)) return;
 
-    // A part the class already had knows every choice that reaches the class.
-    self.last_mark += 1;
-    const mark = self.last_mark;
-    self.parts.clearRetainingCapacity();
-    try appendParts(store, gpa, old, &self.parts, false);
-    for (self.parts.items) |part| {
-        self.work();
-        if (self.nodeOfClass(store.resolveVar(part).desc_idx)) |part_idx| self.nodeAt(part_idx).mark = mark;
+    // A part the class already had knows every choice that reaches the class,
+    // and that it does so directly unless it was only an alias's argument.
+    const as_argument = self.last_mark + 1;
+    const as_part = self.last_mark + 2;
+    self.last_mark = as_part;
+    for ([_]Content{ old, content }, [_]bool{ true, false }) |parent, known| {
+        self.parts.clearRetainingCapacity();
+        try appendParts(store, gpa, parent, &self.parts, false);
+        const arguments = aliasArgCount(store, parent);
+        for (self.parts.items, 0..) |part, position| {
+            self.work();
+            const directly = position >= arguments;
+            const part_idx = (if (known)
+                self.nodeOfClass(store.resolveVar(part).desc_idx)
+            else
+                try self.nodeFor(gpa, store, part)) orelse continue;
+            const mark = &self.nodeAt(part_idx).mark;
+            if (mark.* == as_part or (mark.* == as_argument and !directly)) continue;
+            mark.* = if (directly) as_part else as_argument;
+            if (!known) try self.tellPart(gpa, idx, part, directly);
+        }
     }
-    self.parts.clearRetainingCapacity();
-    try appendParts(store, gpa, content, &self.parts, false);
-    for (self.parts.items) |part| {
-        self.work();
-        const part_idx = try self.nodeFor(gpa, store, part) orelse continue;
-        if (self.nodeAt(part_idx).mark == mark) continue;
-        self.nodeAt(part_idx).mark = mark;
-        var next = self.nodeAt(idx).first_reach;
+}
+
+/// Tell `part`, a part of the class of `idx`, of every choice that reaches the
+/// class.
+fn tellPart(self: *PendingChoices, gpa: Allocator, idx: NodeIdx, part: Var, directly: bool) Allocator.Error!void {
+    for ([_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).params }) |chain| {
+        var next = chain.first;
         while (next.get()) |index| {
             self.work();
             const reach = self.reaches.items[index];
             next = reach.next;
-            try self.steps.append(gpa, .{ .var_ = part, .choice = reach.choice });
+            try self.steps.append(gpa, .{ .var_ = part, .choice = reach.choice, .directly = directly and reach.directly });
         }
     }
 }
@@ -524,21 +648,25 @@ fn takeContent(self: *PendingChoices, gpa: Allocator, store: *Store, idx: NodeId
 /// The class of `idx` no longer has parts it had, so what the choices that
 /// reach it reach is recorded anew.
 fn reissueReaching(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocator.Error!void {
-    var next = self.nodeAt(idx).first_reach;
-    self.nodeAt(idx).first_reach = .none;
-    self.nodeAt(idx).last_reach = .none;
-    self.nodeAt(idx).reach_count = 0;
-    while (next.get()) |index| {
-        self.work();
-        const reach = self.reaches.items[index];
-        next = reach.next;
-        const old = self.choiceAt(reach.choice).*;
-        if (old.retired) continue;
-        self.choiceAt(reach.choice).retired = true;
-        const new = try self.addChoice(gpa, old.fn_var, old.source);
-        switch (old.source) {
-            .constraint => |constraint| self.nodeAt(self.liveNode(constraint.receiver)).own.items[constraint.position] = new,
-            .copied, .copied_receiver, .parked => {},
+    const chains = [_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).params };
+    self.nodeAt(idx).reached_by = .{};
+    self.nodeAt(idx).params = .{};
+    self.nodeAt(idx).params_end = 0;
+    for (chains) |chain| {
+        var next = chain.first;
+        while (next.get()) |index| {
+            self.work();
+            const reach = self.reaches.items[index];
+            next = reach.next;
+            const old = self.choiceAt(reach.choice).*;
+            if (old.retired) continue;
+            self.choiceAt(reach.choice).retired = true;
+            const new = try self.addChoice(gpa, old.fn_var, old.source);
+            self.choiceAt(new).literal = old.literal;
+            switch (old.source) {
+                .constraint => |constraint| self.nodeAt(self.liveNode(constraint.receiver)).own.items[constraint.position] = new,
+                .copied, .copied_receiver, .parked, .lambda_param => {},
+            }
         }
     }
     self.forgetAnswers();
@@ -549,33 +677,58 @@ fn reissueReaching(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocato
 fn recordReaches(self: *PendingChoices, gpa: Allocator, store: *Store) Allocator.Error!void {
     for (self.joins.items) |join| {
         const idx = self.liveNode(join.node);
-        if (self.indexed(idx)) try self.addReach(gpa, store, idx, join.choice);
+        if (self.indexed(idx) and !self.choiceAt(join.choice).retired) try self.addReach(gpa, store, idx, join.choice, join.directly);
     }
     self.joins.clearRetainingCapacity();
     while (self.steps.pop()) |step| {
         self.work();
         if (self.choiceAt(step.choice).retired) continue;
         const idx = try self.nodeFor(gpa, store, step.var_) orelse continue;
-        try self.addReach(gpa, store, idx, step.choice);
+        try self.addReach(gpa, store, idx, step.choice, step.directly);
     }
 }
 
-fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: NodeIdx, choice: ChoiceIdx) Allocator.Error!void {
-    if ((try self.members.getOrPut(gpa, .{ .node = idx, .choice = choice })).found_existing) return;
-    const index: u32 = @intCast(self.reaches.items.len);
-    try self.reaches.append(gpa, .{ .choice = choice, .next = .none });
-    const node = self.nodeAt(idx);
-    if (node.last_reach.get()) |last| {
-        self.reaches.items[last].next = .some(index);
-    } else node.first_reach = .some(index);
-    node.last_reach = .some(index);
-    node.reach_count += 1;
-    self.forgetAnswers();
+fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: NodeIdx, choice: ChoiceIdx, directly: bool) Allocator.Error!void {
+    const member = try self.members.getOrPut(gpa, .{ .node = idx, .choice = choice });
+    if (member.found_existing) {
+        const reach = &self.reaches.items[member.value_ptr.*];
+        if (reach.directly or !directly) return;
+        reach.directly = true;
+        switch (self.choiceAt(choice).source) {
+            .lambda_param => |lambda| self.nodeAt(idx).params_end = @max(self.nodeAt(idx).params_end, lambda + 1),
+            .constraint, .copied, .copied_receiver, .parked => {},
+        }
+    } else {
+        const index: u32 = @intCast(self.reaches.items.len);
+        member.value_ptr.* = index;
+        try self.reaches.append(gpa, .{ .choice = choice, .next = .none, .directly = directly });
+        const node = self.nodeAt(idx);
+        switch (self.choiceAt(choice).source) {
+            // The lambdas a question asks about are the last ones.
+            .lambda_param => |lambda| {
+                self.reaches.items[index].next = node.params.first;
+                if (node.params.first == .none) node.params.last = .some(index);
+                node.params.first = .some(index);
+                node.params.count += 1;
+                node.params_end = @max(node.params_end, lambda + 1);
+            },
+            .constraint, .copied, .copied_receiver, .parked => {
+                if (node.reached_by.last.get()) |last| {
+                    self.reaches.items[last].next = .some(index);
+                } else node.reached_by.first = .some(index);
+                node.reached_by.last = .some(index);
+                node.reached_by.count += 1;
+                self.forgetAnswers();
+            },
+        }
+    }
+    const content = self.nodeAt(idx).content;
     self.parts.clearRetainingCapacity();
-    try appendParts(store, gpa, node.content, &self.parts, false);
-    for (self.parts.items) |part| {
+    try appendParts(store, gpa, content, &self.parts, false);
+    const arguments = aliasArgCount(store, content);
+    for (self.parts.items, 0..) |part, position| {
         self.work();
-        try self.steps.append(gpa, .{ .var_ = part, .choice = choice });
+        try self.steps.append(gpa, .{ .var_ = part, .choice = choice, .directly = directly and position >= arguments });
     }
 }
 
@@ -619,7 +772,7 @@ pub fn ask(self: *PendingChoices, checker: anytype, scope: Scope, deferred: anyt
 /// Mark every class the types in `parts` reach other than through a
 /// constraint. A receiver reached so is marked only when the checker did not
 /// record it as one whose choice is open.
-fn walkTypes(self: *PendingChoices, gpa: Allocator, store: *Store, comptime field: enum { deferred_reach, asked_receiver }) Allocator.Error!void {
+fn walkTypes(self: *PendingChoices, gpa: Allocator, store: *Store, comptime field: enum { deferred_reach, asked_receiver, interface_reach }) Allocator.Error!void {
     self.last_mark += 1;
     const mark = self.last_mark;
     while (self.parts.pop()) |var_| {
@@ -636,6 +789,13 @@ fn walkTypes(self: *PendingChoices, gpa: Allocator, store: *Store, comptime fiel
             .asked_receiver => if (node.own.items.len != 0 and !(node.receiver and self.scope.includes(self.rankOf(store, idx)))) {
                 node.asked_receiver = self.question;
                 self.question_has_types = true;
+            },
+            .interface_reach => {
+                node.interface_reach = self.pin_question;
+                if (node.content == .alias) {
+                    try self.parts.append(gpa, store.getAliasBackingVar(node.content.alias));
+                    continue;
+                }
             },
         }
         try appendParts(store, gpa, node.content, &self.parts, false);
@@ -658,6 +818,7 @@ fn linkSignatures(self: *PendingChoices, checker: anytype) Allocator.Error!bool 
             .constraint => |constraint| Scope.includes(.any, self.rankOf(checker.types, self.liveNode(constraint.receiver))),
             .copied, .copied_receiver => |index| !checker.instantiation_dispatchers.items[index].deferred_enqueued,
             .parked => true,
+            .lambda_param => unreachable, // `linkSignatures` is given only choices of methods
         };
         if (open and try checker.linkCallableUse(choice.fn_var)) linked_any = true;
     }
@@ -670,7 +831,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
     const gpa = checker.gpa;
     const store: *Store = checker.types;
     // Closing a variable since `ask` can have changed a class.
-    if (store.classEvents().len != 0) try self.update(checker);
+    if (store.classEvents(.method_choices).len != 0) try self.update(checker);
     const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
     if (self.scope == .any and self.nodeAt(start).own.items.len != 0 and self.nodeAt(start).receiver and
         self.scope.includes(self.rankOf(store, start))) return true;
@@ -693,7 +854,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
                 if (node.answers[kind].decided) break :search true;
                 continue;
             }
-            try self.frames.append(gpa, .{ .node = idx, .next = node.first_reach });
+            try self.frames.append(gpa, .{ .node = idx, .next = node.reached_by.first });
             try self.visited.append(gpa, idx);
             if (node.deferred_reach == self.question) break :search true;
         }
@@ -709,12 +870,13 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
         const choice = self.choiceAt(reach.choice);
         switch (choice.source) {
             .constraint, .parked => {},
+            .lambda_param => unreachable, // lambda parameters are in `Node.params`
             .copied, .copied_receiver => |copied| if (checker.instantiation_dispatchers.items[copied].deferred_enqueued) {
                 choice.retired = true;
             },
         }
         if (choice.retired) {
-            self.unlinkReach(frame, index, reach);
+            self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
             continue;
         }
         frame.previous = .some(index);
@@ -736,6 +898,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
                 },
             },
             .copied_receiver, .parked => if (self.scope == .any) break :search true,
+            .lambda_param => unreachable, // lambda parameters are in `Node.params`
         }
     };
     if (decided) {
@@ -746,12 +909,157 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
     return decided;
 }
 
-fn unlinkReach(self: *PendingChoices, frame: *const Frame, index: u32, reach: Reach) void {
-    const node = self.nodeAt(frame.node);
-    if (frame.previous.get()) |previous| {
-        self.reaches.items[previous].next = reach.next;
-    } else node.first_reach = reach.next;
-    if (reach.next == .none) node.last_reach = frame.previous;
-    node.reach_count -= 1;
-    _ = self.members.remove(.{ .node = frame.node, .choice = self.reaches.items[index].choice });
+/// Take `reach`, which follows `previous`, out of `chain`, a list of the class
+/// of `idx`.
+fn unlinkReach(self: *PendingChoices, chain: *Chain, idx: NodeIdx, previous: OptionalU32, reach: Reach) void {
+    if (previous.get()) |before| {
+        self.reaches.items[before].next = reach.next;
+    } else chain.first = reach.next;
+    if (reach.next == .none) chain.last = previous;
+    chain.count -= 1;
+    _ = self.members.remove(.{ .node = idx, .choice = reach.choice });
+}
+
+/// Prepare to ask what can pin a variable that a definition quantifies:
+/// `interfaces` are the types its callers see, and `first_literal` and
+/// `first_lambda` the first of the checker's literals and lambdas that are the
+/// definition's.
+pub fn askPins(self: *PendingChoices, checker: anytype, interfaces: []const Var, first_literal: usize, first_lambda: usize) Allocator.Error!void {
+    std.debug.assert(checker.probe_depth == 0);
+    const gpa = checker.gpa;
+    const store: *Store = checker.types;
+    try self.updateClasses(checker);
+
+    const literals = checker.open_literal_vars.items;
+    while (try self.literals_taken.next(gpa, first_literal, literals.len)) |range| {
+        for (literals[range.start..range.end], range.start..) |literal, index| {
+            self.work();
+            if (store.resolveVar(literal).desc.content != .flex) continue;
+            const node = self.nodeAt((try self.nodeFor(gpa, store, literal)).?); // a variable's class always has a node
+            node.literals_end = @max(node.literals_end, @as(u32, @intCast(index)) + 1);
+        }
+    }
+    const lambdas = checker.checked_lambda_params.items;
+    while (try self.lambdas_taken.next(gpa, first_lambda, lambdas.len)) |range| {
+        for (lambdas[range.start..range.end], range.start..) |params, index| {
+            for (checker.lambdaParamPatterns(params)) |param| {
+                self.work();
+                _ = try self.addChoice(gpa, ModuleEnv.varFrom(param), .{ .lambda_param = @intCast(index) });
+            }
+        }
+    }
+    self.first_literal = first_literal;
+    self.first_lambda = first_lambda;
+    self.pin_question += 1;
+    self.parts.clearRetainingCapacity();
+    try self.parts.appendSlice(gpa, interfaces);
+    try self.walkTypes(gpa, store, .interface_reach);
+    try self.recordReaches(gpa, store);
+}
+
+/// Whether `by` can pin `var_`: its types reach it, through the signatures of
+/// the requirements on the variables they reach.
+pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allocator.Error!bool {
+    const gpa = checker.gpa;
+    const store: *Store = checker.types;
+    std.debug.assert(store.classEvents(.method_choices).len == 0);
+    const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
+
+    const kind = @backingInt(by);
+    self.last_mark += 1;
+    const mark = self.last_mark;
+    self.frames.clearRetainingCapacity();
+    self.visited.clearRetainingCapacity();
+    var entering: ?NodeIdx = start;
+    const pinned = search: while (true) {
+        if (entering) |idx| {
+            entering = null;
+            self.work();
+            const node = self.nodeAt(idx);
+            if (node.mark == mark) continue;
+            node.mark = mark;
+            if (node.pinned[kind].round == self.pin_question) {
+                if (node.pinned[kind].decided) break :search true;
+                continue;
+            }
+            try self.frames.append(gpa, .{ .node = idx, .next = node.reached_by.first });
+            try self.visited.append(gpa, idx);
+            if (self.isPinSource(store, idx, by)) break :search true;
+        }
+        if (self.frames.items.len == 0) break :search false;
+        const frame = &self.frames.items[self.frames.items.len - 1];
+        const index = frame.next.get() orelse {
+            self.frames.items.len -= 1;
+            continue;
+        };
+        self.work();
+        const reach = self.reaches.items[index];
+        frame.next = reach.next;
+        const choice = self.choiceAt(reach.choice);
+        if (choice.retired) {
+            self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
+            continue;
+        }
+        frame.previous = .some(index);
+        switch (choice.source) {
+            .constraint => |constraint| if (reach.directly) {
+                entering = self.liveNode(constraint.receiver);
+            },
+            .copied, .copied_receiver, .parked => {},
+            .lambda_param => unreachable, // lambda parameters are in `Node.params`
+        }
+    };
+    if (pinned) {
+        for (self.frames.items) |frame| self.nodeAt(frame.node).pinned[kind] = .{ .round = self.pin_question, .decided = true };
+    } else {
+        for (self.visited.items) |idx| self.nodeAt(idx).pinned[kind] = .{ .round = self.pin_question, .decided = false };
+    }
+    return pinned;
+}
+
+/// Whether a type `by` pins through reaches the class of `idx` other than
+/// through a requirement.
+fn isPinSource(self: *PendingChoices, store: *const Store, idx: NodeIdx, by: Pinned) bool {
+    const node = self.nodeAt(idx);
+    return switch (by) {
+        .interface => node.interface_reach == self.pin_question,
+        .interface_or_literal => node.interface_reach == self.pin_question or
+            (node.literals_end > self.first_literal and self.isOpenLiteral(store, idx)),
+        .lambda_param => node.params_end > self.first_lambda and self.lambdaReaches(idx),
+    };
+}
+
+fn isOpenLiteral(self: *PendingChoices, store: *const Store, idx: NodeIdx) bool {
+    const node = self.nodeAt(idx);
+    return switch (store.resolveVar(store.classVar(node.class)).desc.content) {
+        .flex => |flex| flex.literal != .none or node.own_literals != 0,
+        .rigid, .alias, .structure, .field_presence, .err => false,
+    };
+}
+
+/// Whether a parameter of one of the definition's lambdas reaches the class of
+/// `idx`.
+fn lambdaReaches(self: *PendingChoices, idx: NodeIdx) bool {
+    const params = &self.nodeAt(idx).params;
+    var params_end: u32 = 0;
+    var previous: OptionalU32 = .none;
+    var next = params.first;
+    while (next.get()) |index| {
+        self.work();
+        const reach = self.reaches.items[index];
+        next = reach.next;
+        const choice = self.choiceAt(reach.choice);
+        if (choice.retired) {
+            self.unlinkReach(params, idx, previous, reach);
+            continue;
+        }
+        previous = .some(index);
+        if (!reach.directly) continue;
+        if (choice.source.lambda_param >= self.first_lambda) return true;
+        params_end = @max(params_end, choice.source.lambda_param + 1);
+    }
+    // Only parameters of lambdas before `params_end` are left. One that comes
+    // to reach the class directly raises it again.
+    self.nodeAt(idx).params_end = params_end;
+    return false;
 }
