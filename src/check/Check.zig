@@ -441,6 +441,10 @@ scratch_record_field_vars: base.Scratch(Var),
 scratch_static_dispatch_constraints: base.Scratch(ScratchStaticDispatchConstraint),
 /// scratch deferred static dispatch constraints
 scratch_deferred_static_dispatch_constraints: base.Scratch(DeferredConstraintCheck),
+/// The relations each running drain holds back because a selection of theirs
+/// may yet match a selected state (`holdDispatchSelection`), a stack like
+/// `scratch_deferred_static_dispatch_constraints`.
+held_dispatch_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
 /// Generated-codec obligations with known structure parked until the module's
 /// finalization point. Their receiver can still gain tags or nominal layers while
 /// later definitions are checked, so validating them earlier would publish a
@@ -2111,6 +2115,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_record_field_vars = .scratch,
     .scratch_static_dispatch_constraints = .scratch,
     .scratch_deferred_static_dispatch_constraints = .scratch,
+    .held_dispatch_selections = .scratch,
     .final_codec_dispatch_constraints = .settled,
     .final_codec_dispatch_constraint_fns = .keyed,
     .scheme_deferred_codec_constraint_fns = .keyed,
@@ -26952,6 +26957,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
 
 fn finishGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Error!CheckActivityStep {
     std.debug.assert(env.rank() == state.base_rank);
+    if (std.debug.runtime_safety) std.debug.assert(!holdsDispatchSelections(env));
     // Invariant B: every dispatch obligation this group discovered was
     // resolved at its boundary.
     std.debug.assert(self.pending_dispatch_targets.items.len ==
@@ -27036,7 +27042,7 @@ fn stepBoundary(self: *Self, state: *BoundaryActivity, input: ?CheckActivityResu
     // pattern=body unifications run after their bodies' dispatch passes,
     // and they can pin a recursive call's result (e.g. #9885's
     // `reverse(rest).append(first)`). Resolve those before generalizing.
-    try self.checkStaticDispatchConstraints(env, false);
+    try self.checkStaticDispatchConstraintsBeforeBoundary(env);
     state.stage = .targets_resolved;
     return .{ .push = .{ .pending_targets = .{} } };
 }
@@ -27086,10 +27092,14 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
     const top = state.top orelse self.currentFramePendingTargetsTop();
     state.top = top;
     if (self.pending_dispatch_targets.items.len <= top) {
-        if (resumed) try self.checkStaticDispatchConstraints(env, false);
-        if (self.pending_dispatch_targets.items.len <= top) {
-            const waiting_target_group = self.waitingDispatchUseTargetGroup() orelse return checkActivityDone(.none);
-            return ensureGroupStep(waiting_target_group, true);
+        if (resumed) try self.checkStaticDispatchConstraintsBeforeBoundary(env);
+        while (self.pending_dispatch_targets.items.len <= top) {
+            if (self.waitingDispatchUseTargetGroup()) |waiting_target_group| return ensureGroupStep(waiting_target_group, true);
+            // Nothing is left to check that could solve the types of the
+            // selections held back, so this pass makes them, and can record
+            // further targets.
+            if (!holdsDispatchSelections(env)) return checkActivityDone(.none);
+            try self.checkStaticDispatchConstraintsBeforeBoundary(env);
         }
     }
     const target_def = self.pending_dispatch_targets.pop().?;
@@ -35810,8 +35820,13 @@ const ExprCheckFrame = struct {
             }
         }
 
-        // Check any accumulated static dispatch constraints
-        try checker.checkStaticDispatchConstraints(env, false);
+        // Check any accumulated static dispatch constraints. An inner lambda
+        // defaults its own literals next, so nothing outlasts its pass.
+        if (self.should_generalize and env.rank() != checker.currentGroupBoundaryRank()) {
+            try checker.checkStaticDispatchConstraints(env, false);
+        } else {
+            try checker.checkStaticDispatchConstraintsBeforeBoundary(env);
+        }
 
         // A frame that does not generalize publishes its annotation's scheme
         // as it stands; a group member's scheme is published by its group's
@@ -40154,7 +40169,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     // the callee's composed `?` row, which may repeat tags its heads list
     // (design.md "Try Return-Row Composition"); relating the result first
     // would split those tags as if the tail could not hold them.
-    if (env.deferred_static_dispatch_constraints.len() > state.deferred_at_start) try self.checkStaticDispatchConstraints(env, false);
+    if (env.deferred_static_dispatch_constraints.len() > state.deferred_at_start) try self.checkStaticDispatchConstraintsBeforeBoundary(env);
 
     // A callee the call shape rejected for being no function (such as a
     // rigid variable, which the rejected owned relation leaves as it was)
@@ -40585,7 +40600,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                     try self.noteHoistDispatchDependency(receiver_var, method_call.method_name, closed.scheme_var);
                     // Relations queued before this call settle here, as they
                     // do when a call's own relation is drained.
-                    try self.checkStaticDispatchConstraints(env, false);
+                    try self.checkStaticDispatchConstraintsBeforeBoundary(env);
                     state.closed = true;
                     state.eager_constraint_fn_var = closed.scheme_var;
                     break :closed;
@@ -40618,7 +40633,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
                     constraint_fn_var,
                     .method_call,
                 );
-                try self.checkStaticDispatchConstraints(env, false);
+                try self.checkStaticDispatchConstraintsBeforeBoundary(env);
                 state.eager_constraint_fn_var = constraint_fn_var;
                 if (arg_expr_idxs.len != 0 and self.cir.store.exprKind(expr_idx) != .e_runtime_error) {
                     try self.seedCallResultFromContext(&frame.nested_expected, state.result_var, env);
@@ -42862,6 +42877,10 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
     // parts decide it, or on a target not yet checked) is a requirement on
     // everything it reaches.
     for (self.scratch_deferred_static_dispatch_constraints.sliceFromStart(0)) |deferred| {
+        try pending.append(self.gpa, deferred.var_);
+        for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
+    }
+    for (self.held_dispatch_selections.items) |deferred| {
         try pending.append(self.gpa, deferred.var_);
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var);
     }
@@ -53862,6 +53881,7 @@ fn dischargedDispatchRelationCount(
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
     for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
+        if (deferred.selection_held) return true;
         if (deferred.waiting_on_target_def or deferred.waiting_on_repeated_state) continue;
         if (deferred.waiting_on_plain_decision and try self.waitsForPlainDecision(deferred.constraints, deferred.var_)) continue;
         if (try self.deferredConstraintWaitsOnDerivedCodec(.parse, deferred)) continue;
@@ -60710,7 +60730,7 @@ fn resolveDispatchTargetMethodVar(
             predeclared_scheme_for_method,
         )) {
             .closed => |method_var| return method_var,
-            .unsolved => if (try self.postponeDispatchSelection(env, repeat_entry.deferred)) return null else true,
+            .unsolved => if (self.holdDispatchSelection(repeat_entry.drain)) return null else true,
             .different => true,
             .unlisted => false,
         };
@@ -60831,7 +60851,7 @@ fn resolveDispatchTargetMethodVar(
         predeclared_scheme_for_method,
     )) {
         .closed => |method_var| return method_var,
-        .unsolved => if (try self.postponeDispatchSelection(env, repeat_entry.deferred)) return null,
+        .unsolved => if (self.holdDispatchSelection(repeat_entry.drain)) return null,
         .different, .unlisted => {},
     }
     try self.restated_target_edges.append(self.gpa, @intCast(self.dispatch_target_instantiations.items.len));
@@ -60855,6 +60875,7 @@ fn resolveDispatchTargetMethodVar(
 const RepeatedStateEntry = struct {
     deferred: DeferredConstraintCheck,
     retained_top: u32,
+    drain: *StaticDispatchDrain,
 };
 
 /// A closed recursive dispatch whose state was still being inferred, judged
@@ -61096,23 +61117,20 @@ fn unlistLastSharedDispatchEdge(self: *Self) void {
     }
 }
 
-/// Put an obligation whose state may yet match a selected one at the end of
-/// the queue, behind the relations that can solve its variables. It is
-/// selected once a whole round of the queue has selected nothing. False when
-/// that round is over. Only the order of selection changes, which decides no
-/// type (design.md "A use's relations settle as one unit").
-fn postponeDispatchSelection(self: *Self, env: *Env, deferred: DeferredConstraintCheck) Allocator.Error!bool {
+/// Hold back an obligation whose state may yet match a selected one, behind
+/// the relations that can solve its variables. False when they have all had
+/// their turn, so the obligation selects its target as it stands. Only the
+/// order of selection changes, which decides no type (design.md "Pending
+/// Dispatch Requirements In Schemes").
+fn holdDispatchSelection(self: *const Self, drain: *StaticDispatchDrain) bool {
     if (self.probe_depth != 0 or self.commit_probe_active) return false;
-    // Zero marks an obligation that was never postponed.
-    const round: u32 = @intCast(self.dispatch_target_instantiations.items.len + 1);
-    if (deferred.postponed_in_round == round) return false;
-    if (env.deferred_static_dispatch_constraints.items().len != 0) {
-        const last = env.deferred_static_dispatch_constraints.items()[env.deferred_static_dispatch_constraints.items().len - 1];
-        if (last.postponed_in_round == round and sameDeferredDispatchRelation(last, deferred)) return true;
+    if (drain.entry_selects_unsolved) {
+        // A released relation makes one such selection, whose own relations
+        // then go before the rest of it.
+        drain.entry_selects_unsolved = false;
+        return false;
     }
-    var postponed = deferred;
-    postponed.postponed_in_round = round;
-    _ = try env.deferred_static_dispatch_constraints.append(self.gpa, postponed);
+    drain.entry_is_held = true;
     return true;
 }
 
@@ -61983,6 +62001,19 @@ fn checkStaticDispatchConstraints(self: *Self, env: *Env, is_numeric_default_pas
     try self.checkStaticDispatchConstraintsFrom(env, is_numeric_default_pass, 0);
 }
 
+/// `checkStaticDispatchConstraints` for a pass whose frame has yet to run its
+/// boundary's `PendingTargetsActivity`, which releases whatever the pass
+/// still holds back.
+fn checkStaticDispatchConstraintsBeforeBoundary(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+    try self.settlePendingLiterals(env, .introduced);
+    var drain = self.beginStaticDispatchDrain(false, 0);
+    if (self.group_stack.items.len != 0) drain.holds = .await_targets;
+    switch (try self.resumeStaticDispatchDrain(env, &drain, .validate)) {
+        .done => {},
+        .stopped => unreachable, // only a queueing drain stops
+    }
+}
+
 /// Drain a dispatch suffix without replaying the enclosing relation. Generated
 /// codec methods must settle their own requirements before closing error rows.
 /// A drain of deferred static-dispatch relations that can stop between two
@@ -61995,6 +62026,19 @@ const StaticDispatchDrain = struct {
     scratch_top: u32,
     settled_relations_before: usize,
     is_numeric_default_pass: bool,
+    /// Whether relations the drain holds back may outlast it, because the
+    /// current frame's boundary is still to come and releases them.
+    holds: DispatchHolding,
+    /// The drain's own part of `held_dispatch_selections`, and the first of
+    /// it that has not been released.
+    held_top: usize,
+    held_next: usize,
+    /// The queue position of the last released relation.
+    released_entry: ?usize = null,
+    /// Whether the relation being processed may still select a target whose
+    /// state isn't solved, and whether it is to be held back.
+    entry_selects_unsolved: bool = false,
+    entry_is_held: bool = false,
     /// The children a stopped relation appended, which inherit its failure
     /// expression again once the derived-parser validations it queued have
     /// appended theirs.
@@ -62002,6 +62046,16 @@ const StaticDispatchDrain = struct {
         start: usize,
         failure_expr: StaticDispatchConstraint.Provenance.OptExprIdx,
     } = null,
+};
+
+/// What a drain does with the relations it holds back once it has nothing
+/// else to process.
+const DispatchHolding = enum {
+    /// Release every one.
+    release_all,
+    /// Keep them while a method the current frame has yet to check can still
+    /// solve their types, and release them otherwise.
+    await_targets,
 };
 
 /// How a drain treats an implicit parser relation it resolves.
@@ -62272,11 +62326,42 @@ fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: u
         .scratch_top = self.scratch_deferred_static_dispatch_constraints.top(),
         .settled_relations_before = self.settled_static_dispatch_constraint_fns.count(),
         .is_numeric_default_pass = is_numeric_default_pass,
+        .holds = .release_all,
+        .held_top = self.held_dispatch_selections.items.len,
+        .held_next = self.held_dispatch_selections.items.len,
     };
+}
+
+/// Queue the drain's longest-held relation again, now that nothing else is
+/// left to process, so it selects its target whether or not its state is
+/// solved. False when none is to be released.
+fn releaseHeldDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!bool {
+    if (drain.held_next == self.held_dispatch_selections.items.len) return false;
+    switch (drain.holds) {
+        .release_all => {},
+        .await_targets => if (self.pending_dispatch_targets.items.len > self.currentFramePendingTargetsTop() or
+            self.waitingDispatchUseTargetGroup() != null) return false,
+    }
+    var released = self.held_dispatch_selections.items[drain.held_next];
+    released.selection_held = false;
+    drain.released_entry = env.deferred_static_dispatch_constraints.items().len;
+    _ = try env.deferred_static_dispatch_constraints.append(self.gpa, released);
+    drain.held_next += 1;
+    return true;
+}
+
+/// Whether a pass before the current boundary left a relation held back in
+/// the queue. The prefixes a drain leaves in place hold none.
+fn holdsDispatchSelections(env: *const Env) bool {
+    for (env.deferred_static_dispatch_constraints.items()[@max(env.clean_len, env.parked_len)..]) |entry| {
+        if (entry.selection_held) return true;
+    }
+    return false;
 }
 
 /// Give back a drain's held receivers without finishing it.
 fn abandonStaticDispatchDrain(self: *Self, drain: *const StaticDispatchDrain) void {
+    self.held_dispatch_selections.shrinkRetainingCapacity(drain.held_top);
     self.scratch_deferred_static_dispatch_constraints.clearFrom(drain.scratch_top);
 }
 
@@ -62389,7 +62474,8 @@ fn resumeStaticDispatchDrain(
             self.settling_use = settling_before;
             continue;
         } else pick: {
-            if (drain.index >= env.deferred_static_dispatch_constraints.items().len) break;
+            if (drain.index >= env.deferred_static_dispatch_constraints.items().len and
+                !try self.releaseHeldDispatchSelection(env, drain)) break;
             const index = drain.index;
             drain.index += 1;
             if (self.use_settled_entries.count() != 0 and self.use_settled_entries.remove(index)) continue;
@@ -62428,6 +62514,8 @@ fn resumeStaticDispatchDrain(
         self.scratch_deferred_static_dispatch_constraints.sliceFromStart(scratch_deferred_top),
     );
     self.scratch_deferred_static_dispatch_constraints.clearFrom(scratch_deferred_top);
+    _ = try env.deferred_static_dispatch_constraints.appendSlice(self.gpa, self.held_dispatch_selections.items[drain.held_next..]);
+    self.held_dispatch_selections.shrinkRetainingCapacity(drain.held_top);
     if (!self.commit_probe_active) {
         try self.extendCleanDeferredPrefix(env, start);
         try self.extendParkedPrefix(env);
@@ -62473,9 +62561,33 @@ inline fn processDeferredDispatchEntry(
         enclosing.clearRetainingCapacity();
         self.enclosing_var_ranks_pool.append(self.gpa, enclosing) catch enclosing.deinit(self.gpa);
     }
+    drain.entry_selects_unsolved = drain.released_entry == entry_index;
+    drain.entry_is_held = false;
+    const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &enclosing);
+    if (drain.entry_is_held) try self.holdDeferredDispatchEntry(env.deferred_static_dispatch_constraints.items()[entry_index], retained_top);
     if (enclosing.items.len != 0) try self.restoreEnclosingVarRanks(enclosing.items, env);
     return outcome;
+}
+
+/// Hold `entry` back as the one live copy of its relations: processing it
+/// again also decides whatever else it was retained for.
+fn holdDeferredDispatchEntry(self: *Self, entry: DeferredConstraintCheck, retained_top: u32) Allocator.Error!void {
+    const scratch = &self.scratch_deferred_static_dispatch_constraints;
+    var kept = retained_top;
+    for (scratch.sliceFromStart(retained_top)) |retained| {
+        if (sameDeferredDispatchRelation(entry, retained)) continue;
+        scratch.items.items[kept] = retained;
+        kept += 1;
+    }
+    scratch.clearFrom(kept);
+    var held = entry;
+    held.selection_held = true;
+    held.retained = .none;
+    held.waiting_on_target_def = false;
+    held.waiting_on_repeated_state = false;
+    held.waiting_on_plain_decision = false;
+    try self.held_dispatch_selections.append(self.gpa, held);
 }
 
 /// Every non-generalized variable reachable from a relation of `entry` whose
@@ -62553,6 +62665,10 @@ inline fn processDeferredDispatchEntryRelations(
     // both attribute a failure to the same use, the entry that reaches
     // the drain second finds it already consumed.
     if (self.deferredRelationsAlreadySettled(deferred_constraint)) return .next;
+    if (deferred_constraint.selection_held) {
+        drain.entry_is_held = true;
+        return .next;
+    }
     if (deferred_constraint.waiting_on_target_def and !self.commit_probe_active and
         (deferred_constraint.waiting_epoch == self.waiting_context_epoch or
             self.waitingObligationUnchanged(deferred_constraint, is_numeric_default_pass)))
@@ -62895,7 +63011,7 @@ inline fn processDeferredDispatchEntryRelations(
                     env,
                     region,
                     failure_expr,
-                    .{ .deferred = deferred_constraint, .retained_top = retained_top },
+                    .{ .deferred = deferred_constraint, .retained_top = retained_top, .drain = drain },
                 )) orelse continue;
 
                 // A `where` requirement's result rows are opened per use, so

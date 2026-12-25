@@ -17697,10 +17697,14 @@ a state. Seven unannotated methods that each call the other six on one value
 have seven states and 42 requirements, and 1,956 paths through them. An edge
 whose counterpart was rejected, or whose types are only equal to another's up
 to renaming, selects its own target. When the two differ only where a variable
-is still unsolved, a relation still on the queue may solve it and make them the
-same, so the edge goes to the end of the queue and selects its target once a
-whole round of the queue has selected nothing. That changes only the order in
-which targets are selected.
+is still unsolved, another relation may solve it and make them the same, so the
+edge is held back (`holdDispatchSelection`). Held edges are released one at a
+time, the longest held first, each once the queue has nothing else to process
+and, before a definition's boundary, once every unchecked method the definition
+dispatches to has been checked. A released edge that still differs selects its
+own target. Every held edge is released before its boundary defaults a literal
+or generalizes, so holding one changes only the order in which targets are
+selected.
 
 An edge that closes this way has the other edge's own evidence, under the same
 substitution, unless that evidence leads back to it. Only the finished
