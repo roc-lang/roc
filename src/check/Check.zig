@@ -6766,6 +6766,7 @@ fn pushGeneralizationScope(self: *Self, env: *Env, region: Region, values: []con
     if (env.var_pool.generalizesInnermostScope()) {
         return env.enterScope(self.gpa, .{
             .ambiguity_candidates = self.ambiguity_candidates.items.len,
+            .nested_template_links = self.nested_template_links.items.len,
             .pending_literals = self.pending_literals.items.len,
         });
     }
@@ -9379,6 +9380,7 @@ const Env = struct {
     const ScopeStart = struct {
         ambiguity_candidates: usize = 0,
         pending_literals: usize = 0,
+        nested_template_links: usize = 0,
     };
 
     fn enterScope(self: *Env, gpa: std.mem.Allocator, start: ScopeStart) Allocator.Error!void {
@@ -52714,7 +52716,7 @@ fn replaceNestedTemplatesAtBoundary(
             }
             replaced = true;
             try self.replaced_templates.append(self.gpa, .{ .template_fn_var = constraint.fn_var, .live_fn_var = live.fn_var });
-            try self.appendTemplatesBetween(template_root.var_, resolved.var_, &live_copies, live.fn_var);
+            try self.appendTemplatesBetween(template_root.var_, resolved.var_, &live_copies, live.fn_var, env.scopeStart().nested_template_links);
             const live_entry = try held.getOrPut(self.types.resolveVar(live.fn_var).var_);
             if (!live_entry.found_existing) try rewritten.append(self.gpa, live);
         }
@@ -52729,8 +52731,10 @@ fn replaceNestedTemplatesAtBoundary(
 const LiveCopies = struct {
     first: std.AutoHashMapUnmanaged(struct { receiver: Var, template: Var }, u32) = .empty,
     members: std.AutoHashMapUnmanaged(struct { receiver: Var, template: Var, copy: Var }, void) = .empty,
-    /// The first of `Check.nested_template_links` that descends from each
-    /// template, and the next one after each link; read once they are needed.
+    /// The first of the scope's `Check.nested_template_links` that descends
+    /// from each template, and the next one after each link; read once they
+    /// are needed. The uses that share a receiver the boundary owns are in its
+    /// scope.
     links: collections.DenseMapUnmanaged(Var, u32) = .empty,
     next_link: std.ArrayListUnmanaged(collections.OptionalU32) = .empty,
     links_read: bool = false,
@@ -52755,8 +52759,9 @@ fn appendTemplatesBetween(
     receiver_root: Var,
     live_copies: *LiveCopies,
     live_fn_var: Var,
+    first_scope_link: usize,
 ) Allocator.Error!void {
-    const all_links = self.nested_template_links.items;
+    const all_links = self.nested_template_links.items[first_scope_link..];
     if (all_links.len == 0) return;
     if (!live_copies.links_read) {
         live_copies.links_read = true;
