@@ -70,8 +70,10 @@ names two floors per architecture: `.default` and the `v1` baseline (see
 `CpuLevel`). The two are separate concerns from the six contexts above, and they
 interact in one place that is easy to get wrong.
 
-The Roc CLI is built for the architecture baseline so that one released binary
-runs on every CPU of its architecture. That makes `builtin.cpu` a statement
+The Roc CLI is built for the architecture baseline, plus the SHA-256
+instructions on arm64 (see `compiler_host` in `mod.zig`), so that one released
+binary runs on every CPU the compiler supports. On an arm64 CPU without those
+instructions, `roc` says so at startup and exits. That makes `builtin.cpu` a statement
 about the **CLI Target**, not about the **CLI Runtime**: it cannot tell you
 whether the machine executing `roc` has AVX2. Only a runtime query can, which is
 what `host_cpu.zig` does.

@@ -479,17 +479,12 @@ fn withRocMacosDeploymentTarget(b: *std.Build, target: ResolvedTarget) ResolvedT
     return b.resolveTargetQuery(roc_target.macos_deployment.query(target.result.cpu.arch));
 }
 
-/// The oldest macOS a released roc runs on. This is Zig's default minimum and
-/// the oldest macOS the nightly tests releases on. Roc-built programs have their own, lower
-/// minimum (`macos_deployment` in src/target/mod.zig).
-const release_macos_min: std.SemanticVersion = .{ .major = 15, .minor = 0, .patch = 0 };
-
 /// Returns the target query for release builds on the current host.
 ///
 /// `-Dtarget` and `-Dcpu` select the release target, so a packager can trade
 /// portability for speed. With neither flag, the defaults are:
 /// - Linux: Uses musl for fully static binaries
-/// - macOS: Targets `release_macos_min` and links no file from the host SDK
+/// - macOS: Targets `compiler_host.macos_min` and links no file from the host SDK
 /// - x86_64 and aarch64: Uses the baseline CPU, so a single released binary
 ///   runs on every CPU of that architecture
 ///
@@ -532,7 +527,7 @@ fn getReleaseTargetQuery(b: *std.Build, target: ResolvedTarget) std.Target.Query
     // version instead.
     if (builtin.target.os.tag == .macos) {
         query.os_tag = .macos;
-        query.os_version_min = .{ .semver = release_macos_min };
+        query.os_version_min = .{ .semver = roc_target.compiler_host.macos_min };
         query.abi = .none;
     }
 
@@ -652,31 +647,15 @@ fn hostToolTarget(b: *std.Build, optimize: OptimizeMode) ResolvedTarget {
     return withSha256Floor(b, b.resolveTargetQuery(query), optimize);
 }
 
-/// Raise an aarch64 compiler target's CPU floor to include the SHA-256
-/// instructions. Type digests are cryptographic SHA-256 (see
-/// `src/base/TypeDigestHasher.zig` for why) and aarch64 computes them in
-/// hardware with no software rounds, so an aarch64 CPU without these
-/// instructions is not a supported host for the compiler. This is the only
-/// feature added above the architecture baseline: the `sha2` crypto extension,
-/// present on all Apple Silicon, Graviton, Ampere and Raspberry Pi 5, absent on
-/// the Cortex-A53/A72 in Raspberry Pi 4 and earlier. A `-Dcpu` that omits the
-/// feature fails to compile `Sha256` rather than silently getting a
-/// slower binary.
-///
-/// x86_64 gets no floor here. Its SHA extension is missing from Intel's
-/// 2015-2020 Skylake through Comet Lake cores, which are every Intel Mac and
-/// still a common Linux and Windows machine, so the binary stays at the
-/// architecture baseline and the rounds are chosen for the CPU it runs on: at
-/// runtime by CPUID on every x86_64 target except macOS (see
-/// `dispatches_at_runtime` in src/base/sha256.zig), and always the
-/// portable rounds on x86_64 macOS (see `uses_software_rounds` there). x86_64
-/// Debug builds carry the extension as a floor, in `withSha256Floor`.
+/// Raise a compiler target's CPU floor to include the instructions the compiler
+/// needs beyond the architecture baseline: SHA-256 on aarch64, and nothing on
+/// other architectures (see `compiler_host.requiredCpuFeatures` in
+/// src/target/mod.zig for why). A `-Dcpu` that omits the feature fails to
+/// compile `Sha256` rather than silently getting a slower binary. x86_64 Debug
+/// builds carry their SHA extension as a floor, in `withSha256Floor`.
 fn addSha256Floor(query: *std.Target.Query) void {
     const arch = query.cpu_arch orelse builtin.target.cpu.arch;
-    switch (roc_target.classifyCpuArch(arch)) {
-        .aarch64 => query.cpu_features_add.addFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .x86_64, .aarch64_be, .arm, .wasm32, .other => {},
-    }
+    query.cpu_features_add.addFeatureSet(roc_target.compiler_host.requiredCpuFeatures(arch));
 }
 
 const TestsSummaryStep = struct {
@@ -2343,6 +2322,7 @@ pub fn build(b: *std.Build) void {
     const run_check_zig_format_step = b.step("run-check-zig-format", "Check formatting of all zig code");
     const run_check_zig_lints_step = b.step("run-check-zig-lints", "Run Zig lints");
     const run_check_source_bidi_step = b.step("run-check-source-bidi", "Reject bidirectional controls in tracked source and paths");
+    const run_check_supported_systems_step = b.step("run-check-supported-systems", "Check that docs/supported-systems.md states the requirements the compiler is built with");
     const run_check_tidy_step = b.step("run-check-tidy", "Run code tidiness checks");
     const run_check_git_lints_step = b.step("run-check-git-lints", "Run Git-backed code checks");
     const run_check_test_asset_coverage_step = b.step("run-check-test-asset-coverage", "Check that every app .roc file in spec-driven test asset dirs has a spec entry");
@@ -2438,7 +2418,7 @@ pub fn build(b: *std.Build) void {
         // which it records in the roc executable as run-path entries.
         if (builtin.target.os.tag == .macos) {
             default_target_query.os_tag = .macos;
-            default_target_query.os_version_min = .{ .semver = release_macos_min };
+            default_target_query.os_version_min = .{ .semver = roc_target.compiler_host.macos_min };
             default_target_query.abi = .none;
         }
 
@@ -2953,6 +2933,22 @@ pub fn build(b: *std.Build) void {
     build_check_tools_step.dependOn(&source_bidi_tests.step);
     run_check_source_bidi_step.dependOn(&b.addRunArtifact(source_bidi_tests).step);
     run_check_source_bidi_step.dependOn(&run_source_bidi.step);
+
+    const supported_systems_root = b.createModule(.{
+        .root_source_file = b.path("ci/check_supported_systems.zig"),
+        .target = hostToolTarget(b, .debug),
+        .optimize = .debug,
+    });
+    supported_systems_root.addImport("roc_target", roc_modules.roc_target);
+    const supported_systems_exe = b.addExecutable(.{ .name = "check-supported-systems", .root_module = supported_systems_root });
+    const install_supported_systems = b.addInstallArtifact(supported_systems_exe, .{});
+    build_check_tools_step.dependOn(&install_supported_systems.step);
+    const run_supported_systems = b.addRunArtifact(supported_systems_exe);
+    run_supported_systems.step.dependOn(&install_supported_systems.step);
+    const supported_systems_tests = b.addTest(.{ .name = "supported-systems-tests", .root_module = supported_systems_root });
+    build_check_tools_step.dependOn(&supported_systems_tests.step);
+    run_check_supported_systems_step.dependOn(&b.addRunArtifact(supported_systems_tests).step);
+    run_check_supported_systems_step.dependOn(&run_supported_systems.step);
 
     const minici_exe = b.addExecutable(.{
         .name = "minici",
