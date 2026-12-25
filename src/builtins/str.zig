@@ -455,7 +455,9 @@ pub const RocStr = extern struct {
     /// Grow for a concatenation that appends bytes to this string. Unlike an
     /// explicit reserve, an append takes at least the next geometric capacity
     /// step so a sequence of multi-byte appends remains amortized-linear.
-    fn reallocateForAppend(
+    /// Inline because an append with room to spare goes through here too, and a
+    /// rendering makes one per piece it writes.
+    inline fn reallocateForAppend(
         self: RocStr,
         new_length: usize,
         update_mode: UpdateMode,
