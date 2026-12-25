@@ -25067,7 +25067,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
 
     if (ptrn_result.isEstablished()) {
         if (self.patternNodeTag(def.pattern) != .pattern_identifier) {
-            try self.bindSchemeAliasDestructs(expr_var, ModuleEnv.nodeIdxFrom(def_idx), env);
+            try self.bindRelatedPatternDestructs(self.declarationDestructScope(expr_var, ModuleEnv.nodeIdxFrom(def_idx)), env);
         }
         const def_region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.pattern));
         const needs_comptime_validation = try self.checkDestructureExhaustiveness(def.pattern, def.expr, expr_var, env, def_region);
@@ -30902,7 +30902,16 @@ fn declareWhereAliasConstraints(
         self.where_alias_substitutions.deinit(self.gpa);
         self.where_alias_substitutions = subs;
     }
-    const receiver_rigid = self.resolvedRigid(resolved.receiver) orelse return;
+    // A declaration whose receiver is erroneous declares no requirements, so
+    // the owner it applies to has none it can satisfy.
+    const receiver_rigid = switch (self.types.resolveVar(resolved.receiver).desc.content) {
+        .rigid => |rigid| rigid,
+        .err => {
+            try self.markErroneous(owner_var);
+            return;
+        },
+        .flex, .alias, .field_presence, .structure => return,
+    };
     try subs.put(self.gpa, receiver_rigid.name, owner_var);
     for (resolved.params, arg_vars) |param_var, arg_var| {
         if (self.resolvedRigid(param_var)) |param_rigid| {
@@ -30913,7 +30922,10 @@ fn declareWhereAliasConstraints(
     // Canonicalization rejects a declaration whose constraints are not all on
     // its receiver, so the receiver carries the whole set. Instantiating one
     // appends to the constraint store, so iterate rather than hold a slice.
+    // A requirement whose method type is erroneous is one no type can meet,
+    // so the owner is erroneous too.
     var constraints = self.types.iterStaticDispatchConstraints(receiver_rigid.constraints);
+    var requirement_erroneous = false;
     while (constraints.next()) |constraint| {
         const instantiated = try self.instantiateWhereAliasConstraint(constraint, &subs, region, env);
         try self.recordDispatchRelationOwner(instantiated.fn_var);
@@ -30923,7 +30935,9 @@ fn declareWhereAliasConstraints(
             .constraint = instantiated,
             .state = .completed,
         });
+        if (try self.varReachesError(instantiated.fn_var)) requirement_erroneous = true;
     }
+    if (requirement_erroneous) try self.markErroneous(owner_var);
 }
 
 /// The arguments a where clause supplies for a where alias's parameters.
@@ -31620,7 +31634,18 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
             return .{ .request = .{ .owners = .{ .where_span = where_alias.where, .ctx = ctx } } };
         },
         .where_owners => {
-            if (input.?.owners) {
+            // A where alias with a requirement no type can meet declares
+            // nothing a signature can apply: its receiver, which local
+            // references read, and its declaration, which importers read, are
+            // both erroneous, so every signature applying it is erroneous too
+            // (`declareWhereAliasConstraints`).
+            const erroneous = input.?.owners or blk: {
+                self.closed_walk_seen.beginTraversal();
+                defer self.closed_walk_seen.endTraversal();
+                break :blk try self.whereSignaturesContainError(where_alias.where);
+            };
+            if (erroneous) {
+                try self.markErroneous(ModuleEnv.varFrom(where_alias.receiver));
                 try self.markErroneous(decl_var);
             } else {
                 _ = try self.unify(decl_var, ModuleEnv.varFrom(where_alias.receiver), env);
@@ -38876,7 +38901,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
 
             if (decl_pattern_result.isEstablished()) {
                 if (decl_pattern_kind != .assign) {
-                    try self.bindSchemeAliasDestructs(decl_expr_var, ModuleEnv.nodeIdxFrom(stmt_idx), env);
+                    try self.bindRelatedPatternDestructs(self.declarationDestructScope(decl_expr_var, ModuleEnv.nodeIdxFrom(stmt_idx)), env);
                 }
                 const needs_comptime_validation = try self.checkDestructureExhaustiveness(decl_stmt.pattern, decl_stmt.expr, decl_expr_var, env, stmt_region);
                 if (needs_comptime_validation) {
@@ -39650,6 +39675,7 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
     // the callee's parameter types, even if dispatch is still pending. Do
     // not close those rows as if the callback were an isolated definition.
     const pattern_ctx: PatternCtx = .{ .row_openness = .open, .inferred_parameter = state.mb_anno_func == null, .failure_owner = ModuleEnv.nodeIdxFrom(task.function_owner) };
+    const destructs_start = self.pending_record_destructs.items.len;
     for (0..arg_count) |i| {
         const pattern_idx = self.cir.store.patternAt(lambda.args, i);
         if (!try self.checkPattern(pattern_idx, pattern_ctx, env)) {
@@ -39747,6 +39773,10 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
             // expectation checking.
         }
     }
+    // The parameters' record patterns are related to the types the
+    // annotation or the position states, so each destructured name whose
+    // field kind that decided has the field's type in the body.
+    try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
 
     // Check the the body of the expr
     // If we have an expected function, use that as the expr's expected type
@@ -41956,6 +41986,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
     const branch_ptrn_idxs = self.cir.store.sliceMatchBranchPatterns(branch.patterns);
 
     state.branch_scope = try self.beginHoistLexicalScope();
+    const destructs_start = self.pending_record_destructs.items.len;
 
     if (state.checking_other_branches) {
         // Still check the other patterns (skip if invalid try to avoid confusing errors)
@@ -41986,6 +42017,7 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             }
             try self.settlePendingPatternLiterals(env);
         }
+        try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
         try self.recordHoistMatchBranchContextualBindings(branch_ptrn_idxs, state.match_hoist_owner);
 
         // Then check the other branch's exprs
@@ -42022,6 +42054,9 @@ fn beginMatchBranch(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         }
         try self.settlePendingPatternLiterals(env);
     }
+    // Each destructured name whose field kind the scrutinee decided has the
+    // field's type in the guard and the branch's value.
+    try self.bindRelatedPatternDestructs(.{ .since = destructs_start }, env);
 
     if (try self.unifyMatchAltPatternBindings(branch_ptrn_idxs, @intCast(branch_cur_index), @intCast(match.branches.span.len), expr_idx, env)) {
         state.had_type_error = true;
@@ -48849,10 +48884,10 @@ fn judgeOptionalFieldAccesses(self: *Self, env: *Env) std.mem.Allocator.Error!vo
 /// and rejects the construct that owns the pattern through
 /// `rejectPatternFailureOwner`.
 ///
-/// A declaration whose value is already a scheme when its pattern meets it
-/// binds the destructures that scheme's row decides right there
-/// (`bindSchemeAliasDestructs`): the pattern is the generalized binding, so
-/// no later commitment point owns it.
+/// A construct that relates a pattern to the value it matches binds the
+/// destructures that relation decides right there
+/// (`bindRelatedPatternDestructs`), so their names have the field's type
+/// while their uses are checked.
 fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     while (true) {
         try self.bindDecidedRecordDestructs(.all, env);
@@ -48897,18 +48932,41 @@ fn judgeRecordDestructBinds(self: *Self, env: *Env) std.mem.Allocator.Error!void
     }
 }
 
-/// Scheme alias destructure binding (design.md "Field Kinds"), run where a
-/// declaration's pattern has just been related to its value `value_var`. A
-/// value that generalized on its own (a value alias) is a scheme before the
-/// pattern meets it, so the pattern is the generalized binding and no later
-/// boundary owns the destructures of the declaration `owner`. Each one whose
-/// kind the scheme's row decides binds here, before any use of its name: the
-/// name's type is then part of the scheme, which a use instantiates as it
-/// does a name a tuple pattern binds. A value that is not a scheme binds
-/// nothing here.
-fn bindSchemeAliasDestructs(self: *Self, value_var: Var, owner: CIR.Node.Idx, env: *Env) std.mem.Allocator.Error!void {
-    if (!self.isBindingSchemeVar(value_var)) return;
-    try self.bindDecidedRecordDestructs(.{ .owned_by = owner }, env);
+/// Related pattern destructure binding (design.md "Field Kinds"), run where
+/// the construct `owner` has just related its pattern to the value the
+/// pattern matches: a declaration's value, a function's parameter types (its
+/// annotation, or the function type its position supplies), or a `match`
+/// scrutinee. Each destructure of that pattern whose kind is now decided
+/// binds here, before any use of its name, exactly as the next commitment
+/// point would bind it: the name then has the field's type while the code
+/// that uses it is checked, as a name a tuple pattern binds does, so a method
+/// called on it is resolved before its arguments are checked. A value that
+/// generalized on its own (a value alias) is a scheme before the pattern
+/// meets it, so the pattern is the generalized binding and the name's type
+/// is part of the scheme, which a use instantiates. A destructure whose kind
+/// is still undetermined keeps waiting for its commitment point.
+///
+/// `scope` names the destructures of that pattern: the declaration that owns
+/// them (`declarationDestructScope`), whose value is checked between its
+/// pattern and the relation, or `.since` the list's length before the
+/// parameters or branch patterns were checked, which are related at once, so
+/// only their own destructures are read.
+fn bindRelatedPatternDestructs(self: *Self, scope: RecordDestructScope, env: *Env) std.mem.Allocator.Error!void {
+    const first: usize = switch (scope) {
+        .all, .owned_by, .scheme_alias_of => 0,
+        .since => |start| start,
+    };
+    std.debug.assert(first <= self.pending_record_destructs.items.len);
+    if (self.pending_record_destructs.items.len == first) return;
+    try self.bindDecidedRecordDestructs(scope, env);
+}
+
+/// The destructures of the declaration `owner`, whose pattern has just met
+/// its value `value_var`: a value that is already a scheme makes them a
+/// scheme alias's.
+fn declarationDestructScope(self: *Self, value_var: Var, owner: CIR.Node.Idx) RecordDestructScope {
+    if (self.isBindingSchemeVar(value_var)) return .{ .scheme_alias_of = owner };
+    return .{ .owned_by = owner };
 }
 
 /// A record literal's kind can belong to an outer scope even though
@@ -48944,6 +49002,19 @@ const RecordDestructScope = union(enum) {
     /// (`PendingRecordDestruct.failure_owner`), nested record patterns
     /// included.
     owned_by: CIR.Node.Idx,
+    /// The destructures of a declaration whose value is already a scheme
+    /// when its pattern meets it (a value alias), selected as `owned_by`
+    /// selects them. The pattern is the generalized binding, so a
+    /// destructure whose kind is still undetermined is prepared for its
+    /// uses: a nested record, tuple or list pattern, which cannot match an
+    /// optional field's `Try`, demands a required field, and a name over a
+    /// generalized field value has each use instantiate that value
+    /// (`instantiatePendingDestruct`).
+    scheme_alias_of: CIR.Node.Idx,
+    /// The destructures queued from this position of the list on: those of
+    /// the patterns a construct has checked since the list had this length,
+    /// when nothing has judged the list in between.
+    since: usize,
 };
 
 /// Bind every pending destructure in `scope` whose field kind is decided,
@@ -48954,15 +49025,19 @@ fn bindDecidedRecordDestructs(self: *Self, scope: RecordDestructScope, env: *Env
     var bound_any = true;
     while (bound_any) {
         bound_any = false;
-        var retained: usize = 0;
-        var index: usize = 0;
+        const first: usize = switch (scope) {
+            .all, .owned_by, .scheme_alias_of => 0,
+            .since => |start| start,
+        };
+        var retained: usize = first;
+        var index: usize = first;
         while (index < self.pending_record_destructs.items.len) : (index += 1) {
             const pending = self.pending_record_destructs.items[index];
             const in_scope = switch (scope) {
-                .all => true,
-                .owned_by => |owner| pending.failure_owner == owner,
+                .all, .since => true,
+                .owned_by, .scheme_alias_of => |owner| pending.failure_owner == owner,
             };
-            if (in_scope and scope == .owned_by and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
+            if (in_scope and scope == .scheme_alias_of and self.types.resolveVar(pending.presence_var).desc.content == .flex) {
                 const pattern: CIR.Pattern.Idx = @fromBackingInt(@backingInt(pending.binder_var));
                 const kind = self.cir.store.patternKind(pattern);
                 if (kind == .record_destructure or kind == .tuple or kind == .list) {
