@@ -48510,7 +48510,7 @@ const Probe = struct {
 /// Every other checker list's length when a probe began, which a discarded
 /// probe leaves unchanged. Debug builds only.
 const ProbeSideLists = if (std.debug.runtime_safety) [probe_side_list_count]usize else void;
-const probe_side_list_count = 37;
+const probe_side_list_count = 38;
 
 fn probeSideLists(self: *Self) ProbeSideLists {
     if (!std.debug.runtime_safety) return {};
