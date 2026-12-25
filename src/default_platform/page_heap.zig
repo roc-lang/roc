@@ -76,8 +76,7 @@ pub fn realloc(old_user: [*]u8, new_length: usize, alignment: usize) ?[*]u8 {
 /// Free an allocation.
 pub fn free(user: [*]u8) void {
     const freed = header(user).*;
-    // An allocated slot's length always has a class.
-    const class = slotClass(freed.raw_len) orelse unreachable;
+    const class = slotClass(freed.raw_len) orelse unreachable; // alloc and realloc only record lengths that have a class
     const slot: *FreeSlot = @ptrCast(@alignCast(user - freed.prefix));
     slot.next = free_lists[class];
     free_lists[class] = slot;
