@@ -58,3 +58,23 @@ expect {
 	props = make_row()
 	Sig.text(props.title) == "Row"
 }
+
+# Several fields and tags the default's type does not list, some with
+# payloads, are all part of the row variable's instance.
+WideRows(r, t) := {
+	record : Sig({ m : U64, ..r }) ?? "Record",
+	tags : Sig([M(U64), N, ..t]) ?? "Tags",
+}
+
+wide_closed : WideRows({ a : Str, x : U8, z : List(U8) }, [A(Str), X, Y(U8, Str), Z])
+wide_closed = {}
+
+make_wide : () -> WideRows(r, t)
+make_wide = || {}
+
+expect Sig.text(wide_closed.record) == "Record" and Sig.text(wide_closed.tags) == "Tags"
+expect {
+	props : WideRows({ a : U8, z : Str }, [B(U8), C, Z(Str)])
+	props = make_wide()
+	Sig.text(props.record) == "Record" and Sig.text(props.tags) == "Tags"
+}

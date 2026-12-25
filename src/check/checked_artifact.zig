@@ -24228,8 +24228,8 @@ const Omissions = struct {
                 const formals = try allocator.alloc(CheckedTypeId, vars.len);
                 defer allocator.free(formals);
                 for (vars, formals) |variable, *out| out.* = try importer.project(variable);
-                break :instance try defaultInstanceSubstitution(allocator, store, formal, field_ty, formals);
-            } else try defaultInstanceSubstitution(allocator, store, scheme.ty, field_ty, vars);
+                break :instance try defaultInstanceSubstitution(allocator, store, names, formal, field_ty, formals);
+            } else try defaultInstanceSubstitution(allocator, store, names, scheme.ty, field_ty, vars);
             {
                 errdefer allocator.free(subst);
                 try collector.composed_substs.append(allocator, subst);
@@ -24303,6 +24303,16 @@ fn flattenCheckedTagUnion(allocator: Allocator, store: *const CheckedTypeStore, 
     };
 }
 
+/// A copy of `tags` that owns each tag's arguments too, for a payload the
+/// store takes over.
+fn dupeCheckedTags(allocator: Allocator, tags: []const CheckedTag) Allocator.Error![]const CheckedTag {
+    const owned = try allocator.alloc(CheckedTag, tags.len);
+    for (owned, tags) |*copy, tag| copy.* = .{ .name = tag.name };
+    errdefer freeOwned(allocator, @as([]const CheckedTag, owned));
+    for (owned, tags) |*copy, tag| copy.args = try allocator.dupe(CheckedTypeId, tag.args);
+    return owned;
+}
+
 /// The instance a construction that omits a defaulted field gives the
 /// default's scheme variables `vars` (design.md "Defaulted Fields"). The
 /// default's type `formal` is its field's type at fresh copies of the
@@ -24313,6 +24323,7 @@ fn flattenCheckedTagUnion(allocator: Allocator, store: *const CheckedTypeStore, 
 fn defaultInstanceSubstitution(
     allocator: Allocator,
     store: *CheckedTypeStore,
+    names: *const canonical.CanonicalNameStore,
     formal: CheckedTypeId,
     actual: CheckedTypeId,
     vars: []const CheckedTypeId,
@@ -24417,15 +24428,24 @@ fn defaultInstanceSubstitution(
                 actual_fields.clearRetainingCapacity();
                 const formal_ext = try flattenCheckedRecord(allocator, store, pair.formal, &formal_fields);
                 const actual_ext = try flattenCheckedRecord(allocator, store, pair.actual, &actual_fields);
-                for (formal_fields.items) |field| {
-                    const index = for (actual_fields.items, 0..) |candidate, index| {
-                        if (candidate.name == field.name) break index;
-                    } else checkedArtifactInvariant("a default's type has a record field its field's type lacks", .{});
-                    try pending.append(allocator, .{ .formal = field.ty, .actual = actual_fields.items[index].ty });
-                    _ = actual_fields.swapRemove(index);
+                std.sort.pdq(CheckedRecordField, formal_fields.items, names, checkedRecordFieldLabelLessThan);
+                std.sort.pdq(CheckedRecordField, actual_fields.items, names, checkedRecordFieldLabelLessThan);
+                var listed: usize = 0;
+                var unlisted: usize = 0;
+                for (actual_fields.items) |field| {
+                    if (listed < formal_fields.items.len and formal_fields.items[listed].name == field.name) {
+                        try pending.append(allocator, .{ .formal = formal_fields.items[listed].ty, .actual = field.ty });
+                        listed += 1;
+                    } else {
+                        actual_fields.items[unlisted] = field;
+                        unlisted += 1;
+                    }
                 }
+                if (listed != formal_fields.items.len) checkedArtifactInvariant("a default's type has a record field its field's type lacks", .{});
+                actual_fields.shrinkRetainingCapacity(unlisted);
                 // The formal row's tail stands for the actual's fields the
-                // formal does not list, then the actual's tail.
+                // formal does not list, in label order, then the actual's
+                // tail.
                 const residual = if (actual_fields.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
                     .fields = try dupeOwned(allocator, @as([]const CheckedRecordField, actual_fields.items)),
                     .ext = actual_ext,
@@ -24437,19 +24457,28 @@ fn defaultInstanceSubstitution(
                 actual_tags.clearRetainingCapacity();
                 const formal_ext = try flattenCheckedTagUnion(allocator, store, pair.formal, &formal_tags);
                 const actual_ext = try flattenCheckedTagUnion(allocator, store, pair.actual, &actual_tags);
-                for (formal_tags.items) |tag| {
-                    const index = for (actual_tags.items, 0..) |candidate, index| {
-                        if (candidate.name == tag.name) break index;
-                    } else checkedArtifactInvariant("a default's type has a tag its field's type lacks", .{});
-                    const actual_tag = actual_tags.items[index];
-                    if (tag.args.len != actual_tag.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a tag's arity", .{});
-                    for (tag.args, actual_tag.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
-                    _ = actual_tags.swapRemove(index);
+                std.sort.pdq(CheckedTag, formal_tags.items, names, checkedTagBuildLabelLessThan);
+                std.sort.pdq(CheckedTag, actual_tags.items, names, checkedTagBuildLabelLessThan);
+                var listed: usize = 0;
+                var unlisted: usize = 0;
+                for (actual_tags.items) |actual_tag| {
+                    if (listed < formal_tags.items.len and formal_tags.items[listed].name == actual_tag.name) {
+                        const args = formal_tags.items[listed].args;
+                        if (args.len != actual_tag.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a tag's arity", .{});
+                        for (args, actual_tag.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                        listed += 1;
+                    } else {
+                        actual_tags.items[unlisted] = actual_tag;
+                        unlisted += 1;
+                    }
                 }
+                if (listed != formal_tags.items.len) checkedArtifactInvariant("a default's type has a tag its field's type lacks", .{});
+                actual_tags.shrinkRetainingCapacity(unlisted);
                 // The formal row's tail stands for the actual's tags the
-                // formal does not list, then the actual's tail.
+                // formal does not list, in label order, then the actual's
+                // tail.
                 const residual = if (actual_tags.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .tag_union = .{
-                    .tags = try dupeOwned(allocator, @as([]const CheckedTag, actual_tags.items)),
+                    .tags = try dupeCheckedTags(allocator, actual_tags.items),
                     .ext = actual_ext,
                 } });
                 try pending.append(allocator, .{ .formal = formal_ext, .actual = residual });
