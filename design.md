@@ -31723,10 +31723,10 @@ together. A call requires the convention when some restoring position is used
 after the call. It retains the unconditional base convention when no position
 requires it, when the call's result has no explicit refinement, or when a row
 names a borrowed position. Dismantle analysis records a field-place receipt
-only under the same refinement and owned-position conditions, so a recorded
-field or root receipt always selects the span. Fixed-point revisits replace or
-clear the whole call-position receipt set before recording a new atomic
-decision.
+only under the same refinement and owned-position conditions, so a field
+receipt of an aggregate used after the refinement, and a root receipt, always
+selects the span. Fixed-point revisits replace or clear the whole call-position
+receipt set before recording a new atomic decision.
 
 Evaluating a call argument binds an owned pure same-value alias of the
 caller's local, so the argument and the local are distinct names for one
@@ -31760,16 +31760,20 @@ requires the field-read binding's only operand read to be that direct call,
 and the read to stand for no reread (Field Takes From Dying Aggregates).
 Dismantle analysis records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
-solver consumes that record together with the exact call-entry state. When the
-aggregate resource is still present as a residual shell, a restituting edge
-refills exactly that field in the root residual mask. When the aggregate
-resource has already ended after its last take, the field-read binding is the
-unit's carrier instead, so the restituting edge restores that standalone
-binding for ordinary path-local release. A structurally ownership-complete
-field or tag-payload read transfers only the root unit; dismantle analysis must
-not record a partial-field receipt for the same call position. Thus absent root,
-empty residual shell, and spent field remain distinct without manufacturing an
-aggregate value after its lifetime.
+solver consumes that record together with the liveness of the aggregate at the
+refinement switch. When some path from the switch still uses the aggregate, its
+resource reaches the switch as a residual shell, and a restituting edge refills
+exactly that field in the root residual mask. When no path does, the aggregate
+ends at or before the switch, for example at the call itself when the call also
+borrows another of its fields. No edge can refill it, and nothing rereads the
+field, so the record supplies no receipt: the field-read binding is the unit's
+carrier, and the argument is an ordinary dying one. It does not select the span
+by itself; when another argument does, the restituting edge restores that
+standalone binding for ordinary path-local release. A structurally
+ownership-complete field or tag-payload read transfers only the root unit;
+dismantle analysis must not record a partial-field receipt for the same call
+position. Thus absent root, empty residual shell, and spent field remain
+distinct without manufacturing an aggregate value after its lifetime.
 
 Each result-refinement switch carries at most one active receipt per call
 argument position. The structured ownership fixed point replaces or clears

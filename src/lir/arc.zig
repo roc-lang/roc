@@ -7702,17 +7702,14 @@ const Inserter = struct {
             } else false;
             const owner = self.unitOf(local);
             const field_receipt = if (call_stmt) |stmt_id|
-                self.fieldRestitutionForEmission(stmt_id, position)
+                try self.fieldRestitutionForEmission(stmt_id, position)
             else
                 null;
             const root_receipt = root_receipts[position];
             const used_after_call = field_receipt != null or root_receipt != null or
                 (local != target and try self.groupUsedInPath(next, local));
             const restored_resource: RestoredResource = if (field_receipt) |receipt|
-                if (owned.contains(receipt.place.root))
-                    .{ .field = receipt.place }
-                else
-                    .{ .unit = owner }
+                .{ .field = receipt.place }
             else if (root_receipt) |root|
                 .{ .unit = root }
             else
@@ -7870,7 +7867,7 @@ const Inserter = struct {
 
             const owner = self.unitOf(local);
             const field_receipt = if (call_stmt) |stmt_id|
-                self.fieldRestitutionForEmission(stmt_id, position)
+                try self.fieldRestitutionForEmission(stmt_id, position)
             else
                 null;
             const root_receipt = if (position < arc_sig.tracked_param_count) root_receipts[position] else null;
@@ -8760,7 +8757,12 @@ const Inserter = struct {
         return .{ .root = holder, .base = view.base - view.holder_base };
     }
 
-    fn fieldRestitutionForEmission(self: *const Inserter, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.FieldRestitutionArg {
+    /// The field place this call argument's unit returns to on the restoring
+    /// edges of the call's refinement switch, when the emission has one. A
+    /// container with no use from that switch on ends at or before it, so no
+    /// edge can refill its field: the argument is then an ordinary one, whose
+    /// binding carries the unit.
+    fn fieldRestitutionForEmission(self: *Inserter, stmt: LIR.CFStmtId, position: usize) ResourceError!?arc_dismantle.FieldRestitutionArg {
         const receipt = self.dismantles.fieldRestitutionArg(stmt, position) orelse return null;
         // An ownership-complete projection transfers the root unit. Treating
         // that same read as a partial field take would publish two receipts
@@ -8773,6 +8775,7 @@ const Inserter = struct {
         // mask a restituting edge refills.
         var resolved = receipt;
         resolved.place.root = self.unitOf(receipt.place.root);
+        if (!try self.groupUsedInPath(receipt.refinement, resolved.place.root)) return null;
         return resolved;
     }
 
@@ -22913,6 +22916,97 @@ test "RC field take restores the exact aggregate field on checked failure withou
             };
         }
         try testing.expect(remaining > 0);
+    }
+}
+
+test "RC field take from a record that dies at a checked call restores nothing into the record" {
+    // The call takes one field of a record and borrows the other, and nothing
+    // reads the record afterwards, so the record ends at the call. The taken
+    // field is an ordinary dying argument: only another argument that a
+    // failure hands back may select the outcome variant.
+    for ([_]bool{ false, true }) |other_restored| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+
+        const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.list_i64,
+        });
+
+        // Success consumes both owned lists; failure leaves both untouched.
+        const callee_list = try f.local(f.list_i64);
+        const callee_choose = try f.local(.i64);
+        const callee_lent = try f.local(f.list_i64);
+        const callee_other = try f.local(f.list_i64);
+        const callee_changed = try f.local(f.list_i64);
+        const callee_other_changed = try f.local(f.list_i64);
+        const callee_result = try f.local(outcome_layout);
+        const callee_success_ret = try f.ret(callee_result);
+        const callee_success_tag = try f.assignTag(callee_result, 1, callee_changed, callee_success_ret);
+        const callee_mutate_other = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = callee_other_changed,
+            .op = .list_reverse,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{callee_other}),
+            .next = callee_success_tag,
+        } }, .test_fixture);
+        const callee_mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = callee_changed,
+            .op = .list_reverse,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{callee_list}),
+            .next = callee_mutate_other,
+        } }, .test_fixture);
+        const callee_failure_ret = try f.ret(callee_result);
+        const callee_failure_tag = try f.assignTag(callee_result, 0, null, callee_failure_ret);
+        const callee_switch = try f.switchStmt(callee_choose, callee_mutate, callee_failure_tag, null);
+        const callee_body = try f.readFirstElement(callee_lent, callee_switch);
+        const callee = try f.addProc(&.{ callee_list, callee_choose, callee_lent, callee_other }, callee_body, outcome_layout);
+
+        const first = try f.local(f.list_i64);
+        const second = try f.local(f.list_i64);
+        const other = try f.local(f.list_i64);
+        const pair = try f.local(f.pair_list);
+        const first_projection = try f.local(f.list_i64);
+        const second_projection = try f.local(f.list_i64);
+        const caller_choose = try f.local(.i64);
+        const call_result = try f.local(outcome_layout);
+        const discriminant = try f.local(.u8);
+        const answer = try f.local(.i64);
+        const caller_ret = try f.ret(answer);
+        const success = try f.assignI64(answer, 1, caller_ret);
+        const failure_done = try f.assignI64(answer, 0, caller_ret);
+        const failure = if (other_restored) try f.readFirstElement(other, failure_done) else failure_done;
+        const refine = try f.switchStmt(discriminant, success, failure, null);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee,
+            .args = try f.span(&.{ first_projection, caller_choose, second_projection, other }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const choose = try f.assignI64(caller_choose, 1, call);
+        const second_read = try f.assignRefField(second_projection, pair, 1, choose);
+        const first_read = try f.assignRefField(first_projection, pair, 0, second_read);
+        const make_pair = try f.assignStruct(pair, &.{ first, second }, first_read);
+        const make_other = try f.assignList(other, &.{}, make_pair);
+        const make_second = try f.assignList(second, &.{}, make_other);
+        const caller_body = try f.assignList(first, &.{}, make_second);
+        _ = try f.addProc(&.{}, caller_body, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        const variants: usize = if (other_restored) 1 else 0;
+        try testing.expectEqual(base_proc_count + variants, f.store.procSpecCount());
+        // Every argument moves its own unit into the call.
+        try testing.expectEqual(@as(usize, 0), f.countRc(first_projection, .incref));
+        try testing.expectEqual(@as(usize, 0), f.countRc(second_projection, .incref));
+        try testing.expectEqual(@as(usize, 0), f.countRc(other, .incref));
+        // The outcome variant hands the taken field back on failure, where
+        // its own binding is released.
+        try testing.expectEqual(variants, f.countRc(first_projection, .decref));
+        try testing.expectEqual(variants, f.countRc(other, .decref));
     }
 }
 
