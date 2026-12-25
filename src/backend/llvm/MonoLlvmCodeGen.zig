@@ -4659,7 +4659,7 @@ pub const MonoLlvmCodeGen = struct {
         .str_static_small_word_caseless_eq = .inline_only,
         .str_concat = .runtime_call,
         .str_append = .runtime_call,
-        .str_contains = .inline_only,
+        .str_contains = .runtime_call,
         .str_trim = .runtime_call,
         .str_trim_start = .runtime_call,
         .str_trim_end = .runtime_call,
@@ -10181,58 +10181,6 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    fn emitFindFirstByte(
-        self: *MonoLlvmCodeGen,
-        bytes: LlvmBuilder.Value,
-        cursor_ptr: LlvmBuilder.Value,
-        limit: LlvmBuilder.Value,
-        byte: LlvmBuilder.Value,
-        found_block: LlvmBuilder.Function.Block.Index,
-        miss_block: LlvmBuilder.Function.Block.Index,
-    ) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const width = self.strMatchScanWidth();
-
-        const decide_block = wip.block(0, "str_find_byte_decide") catch return error.OutOfMemory;
-        const word_loop_block = wip.block(2, "str_find_byte_word") catch return error.OutOfMemory;
-        const word_after_block = wip.block(0, "str_find_byte_word_after") catch return error.OutOfMemory;
-        const tail_block = wip.block(3, "str_find_byte_tail") catch return error.OutOfMemory;
-
-        _ = wip.br(decide_block) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = decide_block };
-        const initial_cursor = try self.loadUsize(cursor_ptr);
-        const initial_count = try self.emitStrMatchCandidateCount(initial_cursor, limit);
-        const initial_tail_pred = try self.emitStrMatchBranchForCandidateCount(initial_count, width, word_loop_block, tail_block, miss_block);
-
-        wip.cursor = .{ .block = word_loop_block };
-        const word_cursor_phi = wip.phi(usize_ty, "str_find_byte_word_cursor") catch return error.OutOfMemory;
-        const word_cursor = word_cursor_phi.toValue();
-        try self.emitStrMatchWordProbeDelimiterValue(bytes, word_cursor, cursor_ptr, byte, width, found_block, word_after_block);
-
-        wip.cursor = .{ .block = word_after_block };
-        const next_word_cursor = wip.bin(.add, word_cursor, builder.intValue(usize_ty, width) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const remaining_count = try self.emitStrMatchCandidateCount(next_word_cursor, limit);
-        const word_tail_pred = try self.emitStrMatchBranchForCandidateCount(remaining_count, width, word_loop_block, tail_block, miss_block);
-
-        word_cursor_phi.finish(&.{ initial_cursor, next_word_cursor }, &.{ decide_block, word_after_block }, wip);
-
-        wip.cursor = .{ .block = tail_block };
-        const tail_cursor_phi = wip.phi(usize_ty, "str_find_byte_tail_cursor") catch return error.OutOfMemory;
-        const tail_cursor = tail_cursor_phi.toValue();
-        const tail_after_probe_block = wip.block(0, "str_find_byte_tail_after_probe") catch return error.OutOfMemory;
-        try self.emitStrMatchProbeDelimiterByteValue(bytes, tail_cursor, cursor_ptr, byte, found_block, tail_after_probe_block);
-
-        wip.cursor = .{ .block = tail_after_probe_block };
-        const next_tail_cursor = wip.bin(.add, tail_cursor, builder.intValue(usize_ty, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const next_tail_count = try self.emitStrMatchCandidateCount(next_tail_cursor, limit);
-        const has_next_tail = wip.icmp(.ne, next_tail_count, builder.intValue(usize_ty, 0) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        _ = wip.brCond(has_next_tail, tail_block, miss_block, .none) catch return error.OutOfMemory;
-
-        tail_cursor_phi.finish(&.{ initial_cursor, next_word_cursor, next_tail_cursor }, &.{ initial_tail_pred, word_tail_pred, tail_after_probe_block }, wip);
-    }
-
     fn emitStoreStrMatchCapture(
         self: *MonoLlvmCodeGen,
         target_ptr: LlvmBuilder.Value,
@@ -11339,51 +11287,18 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitStrBoolJoin(target, true_block, false_block, after_block);
     }
 
+    /// `Str.contains` calls the builtin, whose Two-Way search keeps the work
+    /// linear in the haystack and needle for every input.
     fn emitStrContains(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const haystack = try self.emitStrByteSliceForLocal(GuardedList.at(args, 0));
-        const needle = try self.emitStrByteSliceForLocal(GuardedList.at(args, 1));
-
-        const true_block = wip.block(0, "str_contains_true") catch return error.OutOfMemory;
-        const false_block = wip.block(0, "str_contains_false") catch return error.OutOfMemory;
-        const nonempty_needle_block = wip.block(0, "str_contains_nonempty_needle") catch return error.OutOfMemory;
-        const search_init_block = wip.block(0, "str_contains_search_init") catch return error.OutOfMemory;
-        const scan_block = wip.block(0, "str_contains_scan") catch return error.OutOfMemory;
-        const found_block = wip.block(0, "str_contains_candidate") catch return error.OutOfMemory;
-        const candidate_miss_block = wip.block(0, "str_contains_candidate_miss") catch return error.OutOfMemory;
-        const after_block = wip.block(0, "str_contains_after") catch return error.OutOfMemory;
-
-        const zero = builder.intValue(usize_ty, 0) catch return error.OutOfMemory;
-        const needle_is_empty = wip.icmp(.eq, needle.len, zero, "") catch return error.OutOfMemory;
-        _ = wip.brCond(needle_is_empty, true_block, nonempty_needle_block, .none) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = nonempty_needle_block };
-        const len_ok = wip.icmp(.uge, haystack.len, needle.len, "") catch return error.OutOfMemory;
-        _ = wip.brCond(len_ok, search_init_block, false_block, .then_likely) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = search_init_block };
-        const cursor_ptr = try self.allocEntryBlockSlot(usize_ty, 1, self.targetPointerAlignment(), "str_contains_cursor");
-        try self.storeUsize(cursor_ptr, zero);
-        const limit = wip.bin(.sub, haystack.len, needle.len, "") catch return error.OutOfMemory;
-        const first_byte = wip.load(.normal, .i8, needle.bytes, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-        _ = wip.br(scan_block) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = scan_block };
-        try self.emitFindFirstByte(haystack.bytes, cursor_ptr, limit, first_byte, found_block, false_block);
-
-        wip.cursor = .{ .block = found_block };
-        const found_cursor = try self.loadUsize(cursor_ptr);
-        const candidate = try self.offsetPtrValue(haystack.bytes, found_cursor);
-        try self.emitByteSlicesEqualBranch(candidate, needle.bytes, needle.len, true_block, candidate_miss_block);
-
-        wip.cursor = .{ .block = candidate_miss_block };
-        const next_cursor = wip.bin(.add, try self.loadUsize(cursor_ptr), builder.intValue(usize_ty, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        try self.storeUsize(cursor_ptr, next_cursor);
-        const has_next_candidate = wip.icmp(.ule, next_cursor, limit, "") catch return error.OutOfMemory;
-        _ = wip.brCond(has_next_candidate, scan_block, false_block, .then_likely) catch return error.OutOfMemory;
-
-        try self.emitStrBoolJoin(target, true_block, false_block, after_block);
+        var call_args = try self.rocStrArgs2(GuardedList.at(args, 0), GuardedList.at(args, 1), false);
+        defer call_args.deinit(self.allocator);
+        const result = try self.callBuiltin(
+            LowLevelBuiltins.strOp(.str_contains),
+            .i1,
+            call_args.types.items,
+            call_args.values.items,
+        );
+        try self.storeLocalBool(target, result);
     }
 
     fn emitStrCaselessAsciiEquals(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
