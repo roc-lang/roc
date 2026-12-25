@@ -8599,7 +8599,7 @@ const Lowerer = struct {
             try self.local_types.put(field_locals[i], field.storage_ty);
         }
 
-        const current = if (target_is_zst)
+        var current = if (target_is_zst)
             try self.assignZst(where, target, next)
         else
             try self.result.store.addCFStmt(.{ .assign_struct = .{
@@ -8607,6 +8607,18 @@ const Lowerer = struct {
                 .fields = try self.result.store.addLocalSpan(field_locals),
                 .next = next,
             } }, where.source());
+        // A pointed slot's value is built first, then stored behind the
+        // slot's pointer. A local already held that way is read as it is.
+        for (0..captures.len) |i| {
+            const field = GuardedList.at(fields, i);
+            if (field.storage_ty == field.ty or
+                !self.solved.lifted.getLocal(GuardedList.at(captures, i).local).capture_pointed or
+                self.solved.lifted.getExpr(GuardedList.at(capture_operands, i).value).data == .local) continue;
+            const value = try self.addTemp(field.ty);
+            current = try self.assignTypedBoundary(where, field_locals[i], field.storage_ty, value, field.ty, current);
+            field_locals[i] = value;
+            field_storage_tys[i] = field.ty;
+        }
         const items = try self.allocator.alloc(ChainItem, captures.len);
         for (items, 0..) |*item, position| {
             const i = captures.len - 1 - position;
