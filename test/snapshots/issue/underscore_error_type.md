@@ -31,193 +31,86 @@ quux : BadTuple
 quux = ("hello", 42)
 ~~~
 # EXPECTED
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:1:12:1:13
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:6:17:6:18
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:6:12:6:16
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:11:23:11:24
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:16:16:16:17
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:16:21:16:22
-UNDERSCORE IN TYPE ALIAS - underscore_error_type.md:21:14:21:15
-TYPE MISMATCH - underscore_error_type.md:4:7:4:9
-TYPE MISMATCH - underscore_error_type.md:9:7:9:16
-TYPE MISMATCH - underscore_error_type.md:19:7:19:10
-TYPE MISMATCH - underscore_error_type.md:24:8:24:21
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:1:12:1:13
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:6:17:6:18
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:6:12:6:16
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:11:23:11:24
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:16:16:16:17
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:16:21:16:22
+UNDERSCORE IN NOMINAL TYPE - underscore_error_type.md:21:14:21:15
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 1 12) (end 1 13))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 1 12) (end 1 13) (annotation error) (line-text "BadType := _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 6 17) (end 6 18))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 6 17) (end 6 18) (annotation error) (line-text "BadList := List(_)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 6 12) (end 6 16))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 6 12) (end 6 16) (annotation error) (line-text "BadList := List(_)"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 11 23) (end 11 24))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 11 23) (end 11 24) (annotation error) (line-text "BadRecord := { field: _, other: U32 }"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 16 16) (end 16 17))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 16 16) (end 16 17) (annotation error) (line-text "BadFunction := _ -> _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 16 21) (end 16 22))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 16 21) (end 16 22) (annotation error) (line-text "BadFunction := _ -> _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 21 14) (end 21 15))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_type.md") (start 21 14) (end 21 15) (annotation error) (line-text "BadTuple := (_, U32)"))
 			(line-break)
-			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 4 7) (end 4 9))
-		(headline
-			(reflow "This number is being used where a non-number type is needed."))
-		(document
-			(source-region (file "underscore_error_type.md") (start 4 7) (end 4 9) (annotation error) (line-text "foo = 42"))
-			(line-break)
-			(reflow "Other code expects this to have the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "BadType")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 9 7) (end 9 16))
-		(headline
-			(reflow "This expression is used in an unexpected way."))
-		(document
-			(source-region (file "underscore_error_type.md") (start 9 7) (end 9 16) (annotation error) (line-text "bar = [1, 2, 3]"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "List(a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the annotation says it should be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "BadList")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 19 7) (end 19 10))
-		(headline
-			(reflow "This expression is used in an unexpected way."))
-		(document
-			(source-region (file "underscore_error_type.md") (start 19 7) (end 19 10) (annotation error) (line-text "qux = |x| x"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "a -> a")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the annotation says it should be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "BadFunction")
-			(annotation-end)))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 24 8) (end 24 21))
-		(headline
-			(reflow "This expression is used in an unexpected way."))
-		(document
-			(source-region (file "underscore_error_type.md") (start 24 8) (end 24 21) (annotation error) (line-text "quux = (\"hello\", 42)"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "(a, b)")
-			(line-break)
-			(indent 1)
-			(text "  where [")
-			(line-break)
-			(indent 1)
-			(text "    a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)]),")
-			(line-break)
-			(indent 1)
-			(text "    b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)]),")
-			(line-break)
-			(indent 1)
-			(text "  ]")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the annotation says it should be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "BadTuple")
-			(annotation-end))))
+			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -355,13 +248,7 @@ quux = ("hello", 42)
 			(ty-lookup (name "BadList") (local))))
 	(d-let
 		(p-assign (ident "baz"))
-		(e-record
-			(fields
-				(field (name "field")
-					(e-string
-						(e-literal (string "hi"))))
-				(field (name "other")
-					(e-num (value "5")))))
+		(e-runtime-error (tag "erroneous_value_expr"))
 		(annotation
 			(ty-lookup (name "BadRecord") (local))))
 	(d-let
@@ -376,53 +263,53 @@ quux = ("hello", 42)
 			(ty-lookup (name "BadTuple") (local))))
 	(s-nominal-decl
 		(ty-header (name "BadType"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "BadList"))
 		(ty-apply (name "List") (builtin)
-			(ty-underscore)))
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "BadRecord"))
 		(ty-record
 			(field (field "field")
-				(ty-underscore))
+				(ty-malformed))
 			(field (field "other")
 				(ty-lookup (name "U32") (builtin)))))
 	(s-nominal-decl
 		(ty-header (name "BadFunction"))
 		(ty-fn (effectful false)
-			(ty-underscore)
-			(ty-underscore)))
+			(ty-malformed)
+			(ty-malformed)))
 	(s-nominal-decl
 		(ty-header (name "BadTuple"))
 		(ty-tuple
-			(ty-underscore)
+			(ty-malformed)
 			(ty-lookup (name "U32") (builtin)))))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "BadType"))
-		(patt (type "BadList"))
-		(patt (type "BadRecord"))
-		(patt (type "BadFunction"))
-		(patt (type "BadTuple")))
+		(patt (type "Error"))
+		(patt (type "Error"))
+		(patt (type "Error"))
+		(patt (type "Error"))
+		(patt (type "Error")))
 	(type_decls
-		(nominal (type "BadType")
+		(nominal (type "Error")
 			(ty-header (name "BadType")))
-		(nominal (type "BadList")
+		(nominal (type "Error")
 			(ty-header (name "BadList")))
-		(nominal (type "BadRecord")
+		(nominal (type "Error")
 			(ty-header (name "BadRecord")))
-		(nominal (type "BadFunction")
+		(nominal (type "Error")
 			(ty-header (name "BadFunction")))
-		(nominal (type "BadTuple")
+		(nominal (type "Error")
 			(ty-header (name "BadTuple"))))
 	(expressions
-		(expr (type "BadType"))
-		(expr (type "BadList"))
-		(expr (type "BadRecord"))
-		(expr (type "BadFunction"))
-		(expr (type "BadTuple"))))
+		(expr (type "Error"))
+		(expr (type "Error"))
+		(expr (type "Error"))
+		(expr (type "Error"))
+		(expr (type "Error"))))
 ~~~
