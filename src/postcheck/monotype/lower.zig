@@ -6606,6 +6606,8 @@ const StaticDataSource = union(enum) {
     /// an image of its own (`restoredImagePart`).
     stored_image: Ast.StoredImageStaticData,
     inline_literal: Ast.InlineLiteralStaticData,
+    /// The function a callable compile-time root holds.
+    stored_fn: Ast.StoredFnStaticData,
 
     fn eql(a: StaticDataSource, b: StaticDataSource) bool {
         return switch (a) {
@@ -6613,15 +6615,19 @@ const StaticDataSource = union(enum) {
                 .stored => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and
                     left.node == right.node and
                     left.checked_type == right.checked_type,
-                .stored_image, .inline_literal => false,
+                .stored_image, .inline_literal, .stored_fn => false,
             },
             .stored_image => |left| switch (b) {
                 .stored_image => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.node == right.node,
-                .stored, .inline_literal => false,
+                .stored, .inline_literal, .stored_fn => false,
             },
             .inline_literal => |left| switch (b) {
-                .stored, .stored_image => false,
+                .stored, .stored_image, .stored_fn => false,
                 .inline_literal => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.expr == right.expr,
+            },
+            .stored_fn => |left| switch (b) {
+                .stored, .stored_image, .inline_literal => false,
+                .stored_fn => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.fn_id == right.fn_id,
             },
         };
     }
@@ -9693,7 +9699,7 @@ const Builder = struct {
         const restored = if (view.const_store.imageOf(const_node.id)) |image|
             try ctx.restoredRootImageAtType(view, const_node.id, image, request.checked_type, ret_ty)
         else
-            try ctx.restoreConstValue(view, type_view, const_node.id, ret_ty, request.const_locator, false);
+            try ctx.restoreConstValue(view, type_view, const_node.id, ret_ty, .{ .constant = request.const_locator }, false);
         if (self.comptime_value_reads) try body_draft.recordRestoredRootRead(restored, view.key, root);
         try body_draft.addScopeRoot(restored);
         const draft_end = draft.end(self);
@@ -14480,6 +14486,7 @@ const Builder = struct {
                 } },
                 .stored_image => |image| .{ .stored_image = image },
                 .inline_literal => |literal| .{ .inline_literal = literal },
+                .stored_fn => |stored_fn| .{ .stored_fn = stored_fn },
             },
             .ty = ty,
         };
@@ -14535,6 +14542,19 @@ const Builder = struct {
     ) Allocator.Error!bool {
         var walk = try ConstNodeProperty.init(self, view, .stable_static_data);
         return try ConstNodeProperty.Eval.run(self.allocator, &walk, node);
+    }
+
+    /// Whether a read of the stored function `fn_id` reads static data: when
+    /// it fills a capture slot, and every value filling one has a stable
+    /// static data representation.
+    fn constFnUsesStaticData(self: *Builder, view: ModuleView, fn_id: checked.ConstFnId) Allocator.Error!bool {
+        var fills_slot = false;
+        for (view.const_store.getFn(fn_id).captures) |capture| {
+            if (!constCaptureFillsSlot(capture)) continue;
+            if (!try self.constNodeHasStableStaticDataRepresentation(view, capture.value)) return false;
+            fills_slot = true;
+        }
+        return fills_slot;
     }
 
     /// A property of a stored value that holds when it holds for every node
@@ -14677,20 +14697,16 @@ const Builder = struct {
     }
 
     /// Whether a stored function's capture slot of `node` holds a pointer to
-    /// the value rather than the value: when the value holds,
+    /// the value (design.md "Shared Stored Functions"): when the value holds,
     /// in place, a function with captures that more than one edge of the
     /// store reaches.
-    fn capturePointed(self: *Builder, view: ModuleView, node: checked.ConstNodeId) Allocator.Error!bool {
-        const every_function = if (dev_diagnostics.get(.pointed_captures)) |rule| blk: {
-            if (std.mem.eql(u8, rule, "none")) return false;
-            break :blk std.mem.eql(u8, rule, "all");
-        } else false;
+    fn captureIsPointed(self: *Builder, view: ModuleView, node: checked.ConstNodeId) Allocator.Error!bool {
         const uses = try self.constNodeUses(view);
         const Item = struct { node: checked.ConstNodeId, shared: bool };
         var pending = std.ArrayList(Item).empty;
         defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .node = node, .shared = every_function });
-        const pointed = walk: while (pending.pop()) |item| {
+        try pending.append(self.allocator, .{ .node = node, .shared = false });
+        const holds_shared = walk: while (pending.pop()) |item| {
             const shared = item.shared or uses[@backingInt(item.node)] > 1;
             switch (view.const_store.get(item.node)) {
                 .pending, .image, .crash, .checked_error, .boxy_fn => {},
@@ -14706,7 +14722,7 @@ const Builder = struct {
                 },
             }
         } else false;
-        return pointed and try self.constNodeHasStableStaticDataRepresentation(view, node);
+        return holds_shared and try self.constNodeHasStableStaticDataRepresentation(view, node);
     }
 
     /// Whether static data freezes `node`'s value straight from the store:
@@ -17973,6 +17989,8 @@ const Builder = struct {
         /// The graph node the capture restores at, when it restores at one.
         node: ?NodeId,
         value: DraftExprId,
+        /// Whether the function's slot holds a pointer to the value.
+        pointed: bool,
     };
 
     fn bindConstSourceCaptures(
@@ -17982,7 +18000,7 @@ const Builder = struct {
         fn_view: ModuleView,
         fn_id: checked.ConstFnId,
         fn_value: check.ConstStore.ConstFn,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
         at_graph_nodes: bool,
     ) Allocator.Error!std.ArrayList(RestoredConstSourceCapture) {
         var capture_count: usize = 0;
@@ -18018,7 +18036,6 @@ const Builder = struct {
             const cell = if (node) |capture_node| DraftTypeCell.fromGraphNode(capture_node) else try fn_ctx.draftTypeCell(lowered_ty);
             const local = try fn_ctx.addFreshLocalWithBinderCell(self.symbols.fresh(), cell, binder);
             fn_ctx.draft.locals.items[@backingInt(local)].capture_kind = capture.kind;
-            fn_ctx.draft.locals.items[@backingInt(local)].capture_pointed = try self.capturePointed(store_view, capture.value);
             try fn_ctx.bindLocalName(local, binder);
             const previous = fn_ctx.binders.get(binder);
             try fn_ctx.binders.put(binder, local);
@@ -18032,6 +18049,7 @@ const Builder = struct {
                 .ty = lowered_ty,
                 .node = node,
                 .value = undefined,
+                .pointed = try self.captureIsPointed(store_view, capture.value),
             });
         }
 
@@ -18041,12 +18059,12 @@ const Builder = struct {
             const out_capture = &out.items[out_index];
             const checked_type = checkedBinderType(fn_view, capture.id.binder());
             out_capture.value = if (out_capture.node) |node|
-                if (static_data_const_locator) |const_locator|
-                    try fn_ctx.restoredStaticDataCandidateNodeAtNode(store_view, fn_view, capture.value, node, const_locator, checked_type)
+                if (static_data_owner) |owner|
+                    try fn_ctx.restoredStaticDataCandidateNodeAtNode(store_view, fn_view, capture.value, node, owner, checked_type)
                 else
                     try fn_ctx.restoreConstNodeAtNode(store_view, fn_view, capture.value, node)
-            else if (static_data_const_locator) |const_locator|
-                try fn_ctx.restoredStaticDataCandidateNode(store_view, fn_view, capture.value, out_capture.ty, const_locator, checked_type)
+            else if (static_data_owner) |owner|
+                try fn_ctx.restoredStaticDataCandidateNode(store_view, fn_view, capture.value, out_capture.ty, owner, checked_type)
             else
                 try fn_ctx.restoreConstValue(store_view, fn_view, capture.value, out_capture.ty, null, false);
             out_index += 1;
@@ -18405,8 +18423,8 @@ const DraftLocal = struct {
     /// binding reserved for a top-level compile-time root. Set where the
     /// binding is reserved and carried to the stored closure's captures.
     capture_kind: checked.ConstCaptureKind = .lexical,
-    /// See `Ast.Local.capture_pointed`.
-    capture_pointed: bool = false,
+    /// See `Ast.Local.pointed_slot_of`.
+    pointed_slot_of: ?DraftFnTarget = null,
 };
 
 const DraftTypedLocal = struct {
@@ -19666,7 +19684,7 @@ const ActiveConstNodeAddress = struct {
 
 const MaterializedConstNodeAddress = struct {
     active: ActiveConstNodeAddress,
-    static_data_const_locator: ?checked.ConstLocator,
+    static_data_owner: ?StaticDataOwner,
 };
 
 /// The innermost enclosing ConstStore node binding a restored expression
@@ -21337,9 +21355,34 @@ const CheckedStringLiteral = union(enum) {
 const StaticDataPartRoot = struct {
     module: checked.ModuleId,
     node: checked.ConstNodeId,
-    const_locator: checked.ConstLocator,
+    owner: StaticDataOwner,
     checked_type: checked.CheckedTypeId,
     checked_type_module: checked.ModuleId,
+};
+
+/// What names the stored value a static datum is part of.
+const StaticDataOwner = union(enum) {
+    /// A checked constant.
+    constant: checked.ConstLocator,
+    /// A compile-time root of this module that no constant names, such as a
+    /// callable binding's.
+    root: checked.ModuleId,
+
+    /// The module whose `ConstStore` holds the value.
+    fn module(self: StaticDataOwner) checked.ModuleId {
+        return switch (self) {
+            .constant => |const_locator| checked.constModuleId(const_locator),
+            .root => |id| id,
+        };
+    }
+
+    /// The request for stored node `node` of the value at `checked_type`.
+    fn request(self: StaticDataOwner, node: checked.ConstNodeId, checked_type: checked.CheckedTypeId) Ast.StaticDataValue {
+        return switch (self) {
+            .constant => |const_locator| .{ .stored = .{ .const_locator = const_locator, .node = node, .checked_type = checked_type } },
+            .root => |id| .{ .stored_root = .{ .module = id, .node = node, .checked_type = checked_type } },
+        };
+    }
 };
 
 /// Draft-local static-data identity. Graph types remain qualified by the body
@@ -21354,6 +21397,7 @@ const DraftStaticDataRequestAddress = struct {
         },
         stored_image: Ast.StoredImageStaticData,
         inline_literal: Ast.InlineLiteralStaticData,
+        stored_fn: Ast.StoredFnStaticData,
     },
     ty: DraftTypeCell,
 };
@@ -23089,7 +23133,7 @@ const BodyDraftStore = struct {
                 .ty = sealed_ty,
                 .identity = .init(local.identity.binder(), durable_capture_id, local.identity.checkedCaptureId()),
                 .capture_kind = local.capture_kind,
-                .capture_pointed = local.capture_pointed,
+                .pointed_slot_of = .of(if (local.pointed_slot_of) |function| ids.fnTargetIfRetained(function) else null),
             });
             program.local_names.appendAssumeCapacity(try program.local_name_table.intern(program.allocator, self.sourceText(self.local_names.items[index])));
         }
@@ -24438,6 +24482,15 @@ const FinalIdOffsets = struct {
 
     fn hasFnSlot(self: *const FinalIdOffsets, id: DraftFnId) bool {
         return self.fn_slots.len == 0 or self.fn_slots[@backingInt(id)] != null;
+    }
+
+    /// `fnTarget`, or null for a draft function the commit left out.
+    fn fnTargetIfRetained(self: *const FinalIdOffsets, id: DraftFnTarget) ?Ast.FnId {
+        switch (id) {
+            .draft => |draft| if (!self.hasFnSlot(draft)) return null,
+            .final => {},
+        }
+        return self.fnTarget(id);
     }
 
     fn fnTarget(self: *const FinalIdOffsets, id: DraftFnTarget) Ast.FnId {
@@ -25951,26 +26004,21 @@ const BodyContext = struct {
     /// program id. Ordered commit seals the type and performs global interning.
     fn draftStaticDataRequest(
         self: *BodyContext,
-        const_locator: checked.ConstLocator,
-        node: ?checked.ConstNodeId,
+        owner: StaticDataOwner,
+        node: checked.ConstNodeId,
         checked_type: checked.CheckedTypeId,
         checked_type_module: checked.ModuleId,
         ty: DraftTypeCell,
     ) Allocator.Error!DraftStaticDataId {
-        const const_node = self.builder.constNode(const_locator, node);
         return try self.draftStaticDataRequestAt(.{
             .source = .{ .stored = .{
                 .checked_type_module = checked_type_module,
-                .module = const_node.module.key,
-                .node = const_node.id,
+                .module = owner.module(),
+                .node = node,
                 .checked_type = checked_type,
             } },
             .ty = ty,
-        }, .{ .stored = .{
-            .const_locator = const_locator,
-            .node = node,
-            .checked_type = checked_type,
-        } });
+        }, owner.request(node, checked_type));
     }
 
     /// The draft static data request at `address`, requesting `value`.
@@ -44014,7 +44062,7 @@ const BodyContext = struct {
         const template = view.callable_eval_templates.templates[raw];
         const root = view.compile_time_roots.root(template.root);
         const restored = switch (root.payload) {
-            .fn_value => |fn_id| try self.restoreConstFnAt(view, fn_id, .{ .node = request_fn_node }, null),
+            .fn_value => |fn_id| try self.restoredRootFn(view, fn_id, request_fn_node),
             .const_node => |node| try self.restoreConstNodeAtNode(view, view, node, request_fn_node),
             // A polymorphic binding's use reads its stored instance
             // (`restoredConstantInstance` lists the reads that compute it
@@ -44235,11 +44283,11 @@ const BodyContext = struct {
         node: checked.ConstNodeId,
         representation: ActiveConstNodeRepresentation,
         request_cell: DraftTypeCell,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!?DraftExprId {
         const address = MaterializedConstNodeAddress{
             .active = activeConstNodeAddress(store_view, node, representation),
-            .static_data_const_locator = static_data_const_locator,
+            .static_data_owner = static_data_owner,
         };
         var cursor = self.currentConstRestoreScope().node_indices.get(address);
         while (cursor) |index| {
@@ -44541,13 +44589,13 @@ const BodyContext = struct {
         node: checked.ConstNodeId,
         representation: ActiveConstNodeRepresentation,
         expr: DraftExprId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!void {
         // A leaf restores as a literal: each read builds its own copy.
         if (constNodeRestoresAsLeaf(store_view.const_store.get(node))) return;
         const address = MaterializedConstNodeAddress{
             .active = activeConstNodeAddress(store_view, node, representation),
-            .static_data_const_locator = static_data_const_locator,
+            .static_data_owner = static_data_owner,
         };
         const scope = self.currentConstRestoreScope();
         const index = self.draft.materialized_const_nodes.items.len;
@@ -52714,7 +52762,7 @@ const BodyContext = struct {
                     self.view,
                     stored.node,
                     stored_ty,
-                    const_use.const_ref,
+                    .{ .constant = const_use.const_ref },
                     requested_ty,
                 );
                 try self.draft.recordRestoredRootRead(restored, store_view.key, stored.root);
@@ -52771,7 +52819,7 @@ const BodyContext = struct {
                     self.view,
                     stored.node,
                     stored_node,
-                    const_use.const_ref,
+                    .{ .constant = const_use.const_ref },
                     requested_ty,
                 );
                 try self.draft.recordRestoredRootRead(restored, store_view.key, stored.root);
@@ -52971,7 +53019,7 @@ const BodyContext = struct {
         const root = root_view.compile_time_roots.root(root_id);
         const argument = root.literal_argument orelse Common.invariant("a constant instance read named a root that is no instance");
         const restored = switch (root.payload) {
-            .fn_value => |fn_id| try self.restoreConstFnAt(root_view, fn_id, .{ .node = request_node }, null),
+            .fn_value => |fn_id| try self.restoredRootFn(root_view, fn_id, request_node),
             // The stored value has the representation of the instance's
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
@@ -52981,7 +53029,7 @@ const BodyContext = struct {
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
                 else
-                    try self.restoreConstNodeAtNode(root_view, root_view, node, stored_node);
+                    try self.restoredStaticDataCandidateNodeAtNode(root_view, root_view, node, stored_node, .{ .root = root_view.key }, argument.ty);
             },
             .pending, .unevaluated => {
                 if (!self.builder.comptimeValueReadDeclared(root_view, root_id)) return null;
@@ -53153,14 +53201,14 @@ const BodyContext = struct {
         type_view: ModuleView,
         node: checked.ConstNodeId,
         ty: Type.TypeId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!ConstRestoreStart {
         if (store_view.const_store.imageOf(node)) |image| return .{ .done = try self.restoredImagePart(store_view, node, image, DraftTypeCell.fromSealed(ty)) };
         if (self.isStaticDataPart(store_view, node)) return .{ .done = try self.restoredStaticDataPart(store_view, type_view, node, ty) };
         const value = store_view.const_store.get(node);
         const representation: ActiveConstNodeRepresentation = .{ .sealed = ty };
         const cell = DraftTypeCell.fromSealed(ty);
-        if (try self.materializedConstNodeExpr(store_view, node, representation, cell, static_data_const_locator)) |existing| return .{ .done = existing };
+        if (try self.materializedConstNodeExpr(store_view, node, representation, cell, static_data_owner)) |existing| return .{ .done = existing };
 
         switch (value) {
             .boxy_fn => Common.invariant("a function value a `.boxy` compilation stored reached Monotype"),
@@ -53185,8 +53233,8 @@ const BodyContext = struct {
                 const part_root = self.static_data_part_root;
                 self.static_data_part_root = null;
                 defer self.static_data_part_root = part_root;
-                const lowered = try self.restoreConstFnAt(store_view, fn_id, .{ .sealed = ty }, static_data_const_locator);
-                return .{ .done = try self.finishRestoredConstNode(store_view, node, ty, lowered, static_data_const_locator) };
+                const lowered = try self.restoreConstFnAt(store_view, fn_id, .{ .sealed = ty }, static_data_owner);
+                return .{ .done = try self.finishRestoredConstNode(store_view, node, ty, lowered, static_data_owner) };
             },
             .pending, .list, .box, .tuple, .record, .crash, .checked_error, .tag, .nominal => return .{ .value = value },
         }
@@ -53200,10 +53248,10 @@ const BodyContext = struct {
         ty: Type.TypeId,
         named: Type.TypeId,
         backing_expr: DraftExprId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const materialized = try self.addExpr(.{ .ty = named, .data = .{ .nominal = backing_expr } });
-        try self.cacheMaterializedConstNode(store_view, node, .{ .sealed = ty }, materialized, static_data_const_locator);
+        try self.cacheMaterializedConstNode(store_view, node, .{ .sealed = ty }, materialized, static_data_owner);
         return materialized;
     }
 
@@ -53214,10 +53262,10 @@ const BodyContext = struct {
         node: checked.ConstNodeId,
         ty: Type.TypeId,
         data: BodyExprData,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const lowered = try self.addExpr(.{ .ty = ty, .data = data });
-        return try self.finishRestoredConstNode(store_view, node, ty, lowered, static_data_const_locator);
+        return try self.finishRestoredConstNode(store_view, node, ty, lowered, static_data_owner);
     }
 
     /// Complete a sealed constant node's reserved binding with its lowered
@@ -53228,11 +53276,11 @@ const BodyContext = struct {
         node: checked.ConstNodeId,
         ty: Type.TypeId,
         lowered: DraftExprId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const representation: ActiveConstNodeRepresentation = .{ .sealed = ty };
         const materialized = try self.finishConstNodeBinding(store_view, node, representation, DraftTypeCell.fromSealed(ty), lowered);
-        try self.cacheMaterializedConstNode(store_view, node, representation, materialized, static_data_const_locator);
+        try self.cacheMaterializedConstNode(store_view, node, representation, materialized, static_data_owner);
         return materialized;
     }
 
@@ -53242,14 +53290,14 @@ const BodyContext = struct {
         type_view: ModuleView,
         node: checked.ConstNodeId,
         ty: Type.TypeId,
-        const_locator: checked.ConstLocator,
+        owner: StaticDataOwner,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
         // A closed type is one type wherever it occurs, so every read of the
         // constant at it requests one static datum (design.md "Synthesized
         // Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
-        if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
+        if (!moduleBytesEqual(owner.module().bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         if (self.constRestorationIsClosed() and
@@ -53257,7 +53305,7 @@ const BodyContext = struct {
             try self.builder.constNodeMayUseStaticDataCandidate(store_view, node))
         {
             const id = try self.draftStaticDataRequest(
-                const_locator,
+                owner,
                 node,
                 checked_type,
                 type_view.key,
@@ -53271,9 +53319,9 @@ const BodyContext = struct {
                 .stored
             else runtime: {
                 const previous_part_root = self.static_data_part_root;
-                self.static_data_part_root = staticDataPartRootFor(store_view, node, const_locator, checked_type, type_view.key);
+                self.static_data_part_root = staticDataPartRootFor(store_view, node, owner, checked_type, type_view.key);
                 defer self.static_data_part_root = previous_part_root;
-                break :runtime .{ .runtime = try self.restoreConstValue(store_view, type_view, node, ty, const_locator, true) };
+                break :runtime .{ .runtime = try self.restoreConstValue(store_view, type_view, node, ty, owner, true) };
             };
             const candidate_expr = try self.addExpr(.{ .ty = ty, .data = .{ .static_data_candidate = .{
                 .static_data = id,
@@ -53283,7 +53331,7 @@ const BodyContext = struct {
             try self.cacheStaticDataCandidateExpr(id, ty, candidate_expr);
             return try self.leaveConstRestoreScope(opened, candidate_expr);
         }
-        return try self.restoreConstValue(store_view, type_view, node, ty, const_locator, false);
+        return try self.restoreConstValue(store_view, type_view, node, ty, owner, false);
     }
 
     /// Restore a ConstStore value at `ty` in the enclosing restore's scope,
@@ -53295,13 +53343,13 @@ const BodyContext = struct {
         type_view: ModuleView,
         node: checked.ConstNodeId,
         ty: Type.TypeId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
         own_scope: bool,
     ) Allocator.Error!DraftExprId {
         if (self.builder.constNodeImageLiteral(store_view, node)) |literal| return try self.imageLiteralExpr(store_view, literal, ty);
         const opened = try self.enterConstRestoreScope(own_scope);
         errdefer if (opened) self.dropConstRestoreScope();
-        const restored = try runConstRestore(self, store_view, type_view, node, ty, static_data_const_locator);
+        const restored = try runConstRestore(self, store_view, type_view, node, ty, static_data_owner);
         return try self.leaveConstRestoreScope(opened, restored);
     }
 
@@ -53375,14 +53423,14 @@ const BodyContext = struct {
         type_view: ModuleView,
         node: checked.ConstNodeId,
         request_node: NodeId,
-        const_locator: checked.ConstLocator,
+        owner: StaticDataOwner,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
         // A closed type is one type wherever it occurs, so every read of the
         // constant at it requests one static datum (design.md "Synthesized
         // Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
-        if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
+        if (!moduleBytesEqual(owner.module().bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
         }
         const candidate = self.constRestorationIsClosed() and
@@ -53392,20 +53440,20 @@ const BodyContext = struct {
             .stored
         else runtime: {
             const previous_part_root = self.static_data_part_root;
-            self.static_data_part_root = if (candidate) staticDataPartRootFor(store_view, node, const_locator, checked_type, type_view.key) else null;
+            self.static_data_part_root = if (candidate) staticDataPartRootFor(store_view, node, owner, checked_type, type_view.key) else null;
             defer self.static_data_part_root = previous_part_root;
             break :runtime .{ .runtime = try self.restoreConstNodeAtNodeInScope(
                 store_view,
                 type_view,
                 node,
                 request_node,
-                const_locator,
+                owner,
                 candidate,
             ) };
         };
         if (candidate) {
             const id = try self.draftStaticDataRequest(
-                const_locator,
+                owner,
                 node,
                 checked_type,
                 type_view.key,
@@ -53426,7 +53474,7 @@ const BodyContext = struct {
     fn staticDataPartRootFor(
         store_view: ModuleView,
         node: checked.ConstNodeId,
-        const_locator: checked.ConstLocator,
+        owner: StaticDataOwner,
         checked_type: checked.CheckedTypeId,
         checked_type_module: checked.ModuleId,
     ) ?StaticDataPartRoot {
@@ -53436,7 +53484,7 @@ const BodyContext = struct {
             .tuple, .record, .tag, .nominal => .{
                 .module = store_view.key,
                 .node = node,
-                .const_locator = const_locator,
+                .owner = owner,
                 .checked_type = checked_type,
                 .checked_type_module = checked_type_module,
             },
@@ -53479,7 +53527,7 @@ const BodyContext = struct {
         ty: Type.TypeId,
     ) Allocator.Error!DraftExprId {
         const root = self.static_data_part_root.?;
-        const id = try self.draftStaticDataRequest(root.const_locator, node, root.checked_type, root.checked_type_module, DraftTypeCell.fromSealed(ty));
+        const id = try self.draftStaticDataRequest(root.owner, node, root.checked_type, root.checked_type_module, DraftTypeCell.fromSealed(ty));
         if (try self.materializedStaticDataCandidateExpr(id, ty)) |existing| return existing;
 
         self.static_data_part_root = null;
@@ -53487,7 +53535,7 @@ const BodyContext = struct {
         const value: DraftStaticDataCandidateValue = if (self.builder.storedAsImage(store_view, node))
             .stored
         else
-            .{ .runtime = try self.restoreConstValue(store_view, type_view, node, ty, root.const_locator, true) };
+            .{ .runtime = try self.restoreConstValue(store_view, type_view, node, ty, root.owner, true) };
         const candidate_expr = try self.addExpr(.{ .ty = ty, .data = .{ .static_data_candidate = .{
             .static_data = id,
             .storage = constStaticDataStorage(store_view, node),
@@ -53511,10 +53559,10 @@ const BodyContext = struct {
             if (self.builder.storedAsImage(store_view, node)) {
                 break :value .stored;
             }
-            break :value .{ .runtime = try self.restoreConstNodeAtNodeInScope(store_view, store_view, node, request_node, root.const_locator, true) };
+            break :value .{ .runtime = try self.restoreConstNodeAtNodeInScope(store_view, store_view, node, request_node, root.owner, true) };
         };
         const cell = DraftTypeCell.fromGraphNode(request_node);
-        const id = try self.draftStaticDataRequest(root.const_locator, node, root.checked_type, root.checked_type_module, cell);
+        const id = try self.draftStaticDataRequest(root.owner, node, root.checked_type, root.checked_type_module, cell);
         return try self.addExprWithTypeCell(cell, .{ .static_data_candidate = .{
             .static_data = id,
             .storage = constStaticDataStorage(store_view, node),
@@ -53578,9 +53626,9 @@ const BodyContext = struct {
         type_view: ModuleView,
         root: checked.ConstNodeId,
         root_request_node: NodeId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
-        return try self.restoreConstNodeAtNodeInScope(store_view, type_view, root, root_request_node, static_data_const_locator, false);
+        return try self.restoreConstNodeAtNodeInScope(store_view, type_view, root, root_request_node, static_data_owner, false);
     }
 
     /// `restoreConstValue` restoring at a graph node.
@@ -53590,7 +53638,7 @@ const BodyContext = struct {
         _: ModuleView,
         root: checked.ConstNodeId,
         root_request_node: NodeId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
         own_scope: bool,
     ) Allocator.Error!DraftExprId {
         if (self.builder.constNodeImageLiteral(store_view, root)) |literal| return try self.imageLiteralExprAtNode(store_view, literal, root_request_node);
@@ -53601,7 +53649,7 @@ const BodyContext = struct {
             for (frames.items) |*frame| frame.deinit(self.allocator);
             frames.deinit(self.allocator);
         }
-        var delivered = try self.beginConstAtNode(&frames, store_view, root, root_request_node, static_data_const_locator);
+        var delivered = try self.beginConstAtNode(&frames, store_view, root, root_request_node, static_data_owner);
         while (frames.items.len != 0) {
             const frame = &frames.items[frames.items.len - 1];
             if (delivered) |lowered| try frame.lowered.append(self.allocator, lowered);
@@ -53616,12 +53664,12 @@ const BodyContext = struct {
                     .box, .nominal => frame.single_child_node,
                     .pending, .crash, .checked_error, .list, .tuple, .record, .fn_value => frame.child_nodes[index],
                 };
-                delivered = try self.beginConstAtNode(&frames, store_view, child, child_node, static_data_const_locator);
+                delivered = try self.beginConstAtNode(&frames, store_view, child, child_node, static_data_owner);
                 continue;
             }
             var finished = frames.pop().?;
             defer finished.deinit(self.allocator);
-            delivered = try self.finishConstAtNode(store_view, &finished, static_data_const_locator);
+            delivered = try self.finishConstAtNode(store_view, &finished, static_data_owner);
         }
         return try self.leaveConstRestoreScope(opened, delivered.?);
     }
@@ -53634,14 +53682,14 @@ const BodyContext = struct {
         store_view: ModuleView,
         node: checked.ConstNodeId,
         request_node: NodeId,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!?DraftExprId {
         if (store_view.const_store.imageOf(node)) |image| return try self.restoredImagePart(store_view, node, image, DraftTypeCell.fromGraphNode(request_node));
         if (self.isStaticDataPart(store_view, node)) return try self.restoredStaticDataPartAtNode(store_view, node, request_node);
         const value = store_view.const_store.get(node);
         const representation: ActiveConstNodeRepresentation = .{ .graph = request_node };
         const cell = DraftTypeCell.fromGraphNode(request_node);
-        if (try self.materializedConstNodeExpr(store_view, node, representation, cell, static_data_const_locator)) |existing| return existing;
+        if (try self.materializedConstNodeExpr(store_view, node, representation, cell, static_data_owner)) |existing| return existing;
         if (try self.activeConstNodeBindingExpr(store_view, node, representation, cell)) |active| return active;
 
         try self.reserveConstNodeBinding(store_view, node, representation, cell);
@@ -53655,9 +53703,9 @@ const BodyContext = struct {
                 const part_root = self.static_data_part_root;
                 self.static_data_part_root = null;
                 defer self.static_data_part_root = part_root;
-                const lowered = try self.restoreConstFnAt(store_view, fn_id, .{ .node = request_node }, static_data_const_locator);
+                const lowered = try self.restoreConstFnAt(store_view, fn_id, .{ .node = request_node }, static_data_owner);
                 const materialized = try self.finishConstNodeBinding(store_view, node, representation, cell, lowered);
-                try self.cacheMaterializedConstNode(store_view, node, representation, materialized, static_data_const_locator);
+                try self.cacheMaterializedConstNode(store_view, node, representation, materialized, static_data_owner);
                 return materialized;
             },
             .tag, .record, .tuple => frame.form = .constructor,
@@ -53732,7 +53780,7 @@ const BodyContext = struct {
         if (frame.childCount() == 0) {
             frame_owned = false;
             defer frame.deinit(self.allocator);
-            return try self.finishConstAtNode(store_view, &frame, static_data_const_locator);
+            return try self.finishConstAtNode(store_view, &frame, static_data_owner);
         }
         try frames.append(self.allocator, frame);
         frame_owned = false;
@@ -53745,7 +53793,7 @@ const BodyContext = struct {
         self: *BodyContext,
         store_view: ModuleView,
         frame: *const ConstAtNodeFrame,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const request_node = frame.request_node;
         const lowered_children = frame.lowered.items;
@@ -53804,7 +53852,7 @@ const BodyContext = struct {
         };
         const representation: ActiveConstNodeRepresentation = .{ .graph = request_node };
         const materialized = try self.finishConstNodeBinding(store_view, frame.node, representation, cell, lowered);
-        try self.cacheMaterializedConstNode(store_view, frame.node, representation, materialized, static_data_const_locator);
+        try self.cacheMaterializedConstNode(store_view, frame.node, representation, materialized, static_data_owner);
         return materialized;
     }
 
@@ -54196,14 +54244,14 @@ const BodyContext = struct {
         store_view: ModuleView,
         fn_id: checked.ConstFnId,
         request: ConstFnRequest,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const raw = @backingInt(fn_id);
         if (raw >= store_view.const_store.fns.items().len) Common.invariant("ConstStore function id is out of range");
         const fn_value = store_view.const_store.getFn(@fromBackingInt(@intCast(raw)));
         switch (fn_value.fn_def) {
-            .parser_runtime => return try self.restoreConstCodecRuntimeFn(.parser, store_view, fn_id, fn_value, request, static_data_const_locator),
-            .encoder_for_runtime => return try self.restoreConstCodecRuntimeFn(.encoder, store_view, fn_id, fn_value, request, static_data_const_locator),
+            .parser_runtime => return try self.restoreConstCodecRuntimeFn(.parser, store_view, fn_id, fn_value, request, static_data_owner),
+            .encoder_for_runtime => return try self.restoreConstCodecRuntimeFn(.encoder, store_view, fn_id, fn_value, request, static_data_owner),
             .local_template, .imported_template, .nested, .local_hosted, .imported_hosted, .checked_generated => {},
         }
         if (fn_value.evidence_frames.len == 0 or fn_value.evidence_frame_head == null) {
@@ -54224,7 +54272,7 @@ const BodyContext = struct {
                 .node => try self.builder.constFnDefToMono(fn_value.fn_def),
             },
             request,
-            static_data_const_locator,
+            static_data_owner,
         );
         const request_fn_node = switch (request) {
             .sealed => |ty| try self.activeNodeFromType(ty),
@@ -54242,6 +54290,37 @@ const BodyContext = struct {
             DraftTypeCell.fromGraphNode(request_fn_node),
             .{ .fn_def = .{ .fn_id = restored_fn } },
         );
+    }
+
+    /// The function value a callable compile-time root of `store_view` holds,
+    /// at `request_node`: a function with captures is one static datum, whose
+    /// initializer builds it, and any other is its code alone.
+    fn restoredRootFn(
+        self: *BodyContext,
+        store_view: ModuleView,
+        fn_id: checked.ConstFnId,
+        request_node: NodeId,
+    ) Allocator.Error!DraftExprId {
+        if (!self.constRestorationIsClosed() or !try self.builder.constFnUsesStaticData(store_view, fn_id)) {
+            return try self.restoreConstFnAt(store_view, fn_id, .{ .node = request_node }, null);
+        }
+        const runtime = runtime: {
+            const part_root = self.static_data_part_root;
+            self.static_data_part_root = null;
+            defer self.static_data_part_root = part_root;
+            const opened = try self.enterConstRestoreScope(true);
+            errdefer if (opened) self.dropConstRestoreScope();
+            const restored = try self.restoreConstFnAt(store_view, fn_id, .{ .node = request_node }, .{ .root = store_view.key });
+            break :runtime try self.leaveConstRestoreScope(opened, restored);
+        };
+        const cell = DraftTypeCell.fromGraphNode(request_node);
+        const source: Ast.StoredFnStaticData = .{ .module = store_view.key, .fn_id = fn_id };
+        const id = try self.draftStaticDataRequestAt(.{ .source = .{ .stored_fn = source }, .ty = cell }, .{ .stored_fn = source });
+        return try self.addExprWithTypeCell(cell, .{ .static_data_candidate = .{
+            .static_data = id,
+            .storage = .aggregate,
+            .value = .{ .runtime = runtime },
+        } });
     }
 
     /// Restore a compile-time function value's template into a draft target.
@@ -54334,7 +54413,7 @@ const BodyContext = struct {
         fn_value: check.ConstStore.ConstFn,
         fn_def: Ast.FnDef,
         request: ConstFnRequest,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         // Restoration runs in the restored function's own body, in two
         // steps. First the body establishes the stored owner, the evidence
@@ -54374,7 +54453,7 @@ const BodyContext = struct {
             fn_view,
             fn_id,
             fn_value,
-            static_data_const_locator,
+            static_data_owner,
             switch (request) {
                 .node => true,
                 .sealed => false,
@@ -54423,6 +54502,7 @@ const BodyContext = struct {
         defer self.allocator.free(capture_values);
         for (captures, 0..) |capture, index| {
             capture_values[index] = .{ .id = fn_ctx.captureKey(capture.local), .value = capture.value };
+            if (capture.pointed) fn_ctx.draft.locals.items[@backingInt(capture.local)].pointed_slot_of = restored_fn_id;
         }
 
         return try fn_ctx.addExprWithTypeCell(
@@ -54622,6 +54702,15 @@ const BodyContext = struct {
                 .{ .local = state_local, .ty = state_cell },
             }),
         };
+        const encoding_capture_id = switch (kind) {
+            .parser => parserEncodingCaptureId(),
+            .encoder => encoderForEncodingCaptureId(),
+        };
+        const stored_encoding = constGeneratedCapture(boundary.fn_value, encoding_capture_id) orelse
+            Common.invariant("stored " ++ codec_name ++ " runtime function was missing its encoding capture");
+        if (try self.builder.captureIsPointed(boundary.store_view, stored_encoding.value)) {
+            self.draft.locals.items[@backingInt(boundary.encoding_let.local)].pointed_slot_of = .{ .draft = runtime_fn_id };
+        }
         var codec_expr = try self.addExprWithTypeCell(request_cell, .{ .lambda = .{
             .fn_id = .{ .draft = runtime_fn_id },
             .args = lambda_args,
@@ -54669,7 +54758,7 @@ const BodyContext = struct {
         fn_id: checked.ConstFnId,
         fn_value: check.ConstStore.ConstFn,
         request: ConstFnRequest,
-        static_data_const_locator: ?checked.ConstLocator,
+        static_data_owner: ?StaticDataOwner,
     ) Allocator.Error!DraftExprId {
         const codec_name = switch (kind) {
             .parser => "parser",
@@ -54707,7 +54796,7 @@ const BodyContext = struct {
                 fn_view,
                 fn_id,
                 fn_value,
-                static_data_const_locator,
+                static_data_owner,
                 false,
             ),
         };
@@ -54777,13 +54866,13 @@ const BodyContext = struct {
 
         const encoding_local = try fn_ctx.addLocalWithBinderCell(self.builder.symbols.fresh(), encoding_cell, null);
         fn_ctx.setLocalCaptureId(encoding_local, encoding_capture_id);
-        const encoding_value = if (static_data_const_locator) |const_locator|
+        const encoding_value = if (static_data_owner) |owner|
             try fn_ctx.restoreConstNodeAtNodeWithStaticRoot(
                 store_view,
                 fn_view,
                 stored_encoding.value,
                 encoding_node,
-                const_locator,
+                owner,
             )
         else
             try fn_ctx.restoreConstNodeAtNode(store_view, fn_view, stored_encoding.value, encoding_node);
@@ -76475,24 +76564,24 @@ fn runConstRestore(
     type_view: ModuleView,
     root: checked.ConstNodeId,
     root_ty: Type.TypeId,
-    static_data_const_locator: ?checked.ConstLocator,
+    static_data_owner: ?StaticDataOwner,
 ) Allocator.Error!DraftExprId {
     var frames: std.ArrayListUnmanaged(ConstRestoreFrame) = .empty;
     defer {
         for (frames.items) |*frame| frame.lowered.deinit(restorer.allocator);
         frames.deinit(restorer.allocator);
     }
-    var delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, root, root_ty, static_data_const_locator);
+    var delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, root, root_ty, static_data_owner);
     while (frames.items.len != 0) {
         const frame = &frames.items[frames.items.len - 1];
         if (frame.layer) |layer| {
             if (!frame.started) {
                 frame.started = true;
-                delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, layer.child, layer.backing, static_data_const_locator);
+                delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, layer.child, layer.backing, static_data_owner);
                 continue;
             }
             const finished = frames.pop().?;
-            delivered = try restorer.finishConstRestoreLayer(store_view, type_view, finished.node, finished.ty, layer.named, delivered.?, static_data_const_locator);
+            delivered = try restorer.finishConstRestoreLayer(store_view, type_view, finished.node, finished.ty, layer.named, delivered.?, static_data_owner);
             continue;
         }
         if (delivered) |lowered| try frame.lowered.append(restorer.allocator, lowered);
@@ -76500,13 +76589,13 @@ fn runConstRestore(
         if (frame.lowered.items.len < frame.childCount()) {
             const index = frame.lowered.items.len;
             const child_ty = constRestoreChildType(restorer, frame, index);
-            delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, frame.child(index), child_ty, static_data_const_locator);
+            delivered = try beginConstRestoreNode(restorer, &frames, store_view, type_view, frame.child(index), child_ty, static_data_owner);
             continue;
         }
         var finished = frames.pop().?;
         defer finished.lowered.deinit(restorer.allocator);
         const data = try constRestoreData(restorer, store_view, &finished);
-        delivered = try restorer.finishConstRestoreData(store_view, type_view, finished.node, finished.ty, data, static_data_const_locator);
+        delivered = try restorer.finishConstRestoreData(store_view, type_view, finished.node, finished.ty, data, static_data_owner);
     }
     return delivered.?;
 }
@@ -76520,9 +76609,9 @@ fn beginConstRestoreNode(
     type_view: ModuleView,
     node: checked.ConstNodeId,
     ty: Type.TypeId,
-    static_data_const_locator: ?checked.ConstLocator,
+    static_data_owner: ?StaticDataOwner,
 ) Allocator.Error!?DraftExprId {
-    const value = switch (try restorer.startConstRestore(store_view, type_view, node, ty, static_data_const_locator)) {
+    const value = switch (try restorer.startConstRestore(store_view, type_view, node, ty, static_data_owner)) {
         .done => |expr| return expr,
         .layer => |layer| {
             try frames.append(restorer.allocator, .{ .node = node, .ty = ty, .layer = layer });
@@ -76554,7 +76643,7 @@ fn beginConstRestoreNode(
     }
     if (frame.childCount() == 0) {
         const data = try constRestoreData(restorer, store_view, &frame);
-        return try restorer.finishConstRestoreData(store_view, type_view, node, ty, data, static_data_const_locator);
+        return try restorer.finishConstRestoreData(store_view, type_view, node, ty, data, static_data_owner);
     }
     try frames.append(restorer.allocator, frame);
     return null;

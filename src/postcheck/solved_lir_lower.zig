@@ -601,7 +601,7 @@ const CaptureBinding = struct {
     symbol: Common.Symbol,
     ty: Type.TypeId,
     storage_ty: Type.TypeId,
-    /// Whether the slot holds a pointer to the value (`Local.capture_pointed`).
+    /// Whether the slot holds a pointer to the value (`slotHoldsPointer`).
     pointed: bool,
 };
 
@@ -3425,7 +3425,7 @@ const Lowerer = struct {
                 .symbol = capture.symbol,
                 .ty = field.ty,
                 .storage_ty = field.storage_ty,
-                .pointed = field.storage_ty != field.ty and self.solved.lifted.getLocal(capture.local).capture_pointed,
+                .pointed = field.storage_ty != field.ty and self.slotHoldsPointer(capture.local),
             });
         }
     }
@@ -3532,22 +3532,24 @@ const Lowerer = struct {
         const record_local = switch (capture.source) {
             .record => |local| local,
         };
-        // The record owns the allocation for the whole body, so a read
-        // through the slot's pointer borrows the value.
+        // The record owns the slot's allocation, so a read through the
+        // pointer borrows the value from it (design.md "Shared Stored
+        // Functions").
         if (capture.pointed) {
             const slot_layout = self.localFieldLayout(record_local, field_index);
             const slot_content = self.result.layouts.getLayout(slot_layout);
-            if (slot_content.tag == .box and self.layoutsShareRepresentation(slot_content.getIdx(), self.result.store.getLocal(target).layout_idx)) {
-                const slot = try self.addLocalForLayout(slot_layout);
-                try self.local_types.put(slot, capture.storage_ty);
-                return try self.assignRefRead(
-                    where,
-                    slot,
-                    slot_layout,
-                    LIR.RefOp.field(record_local, field_index),
-                    try self.assignUnaryLowLevel(where, target, .box_unbox_borrowed, slot, next),
-                );
+            if (slot_content.tag != .box or !self.layoutsShareRepresentation(slot_content.getIdx(), self.result.store.getLocal(target).layout_idx)) {
+                Common.invariant("a capture slot holding a pointer was read at another representation than its value's");
             }
+            const slot = try self.addLocalForLayout(slot_layout);
+            try self.local_types.put(slot, capture.storage_ty);
+            return try self.assignRefRead(
+                where,
+                slot,
+                slot_layout,
+                LIR.RefOp.field(record_local, field_index),
+                try self.assignUnaryLowLevel(where, target, .box_unbox_borrowed, slot, next),
+            );
         }
         return try self.assignTypedRefRead(
             where,
@@ -3629,9 +3631,16 @@ const Lowerer = struct {
         return try self.boxedRecursiveSlotTypeOfType(ty);
     }
 
+    /// Whether capture slot `slot`, a function's own local
+    /// (`own_captures.zig`), holds a pointer to a stored function's captured
+    /// value (design.md "Shared Stored Functions").
+    fn slotHoldsPointer(self: *const Lowerer, slot: Lifted.LocalId) bool {
+        return self.solved.lifted.getLocal(slot).pointed_slot_of.get() != null;
+    }
+
     fn captureUsesRecursiveSlotStorage(self: *Lowerer, capture: SolvedType.Capture) bool {
         if (self.recursive_value_locals.contains(capture.local)) return true;
-        if (self.solved.lifted.getLocal(capture.local).capture_pointed) return true;
+        if (self.slotHoldsPointer(capture.local)) return true;
         if (capture.capture_id.get()) |capture_id| {
             if (self.recursive_value_capture_ids.contains(capture_id)) return true;
         }
@@ -5991,6 +6000,7 @@ const Lowerer = struct {
                     .stored_root => |root| .{ root.module, root.node },
                     .stored_image => |image| .{ image.module, image.node },
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
+                    .stored_fn => Common.invariant("a stored list's static data request named a stored function"),
                 };
                 const plan = try self.constPlanOfType(ty);
                 std.debug.assert(self.result.static_data_values.items.len == @backingInt(result_id));
@@ -8632,7 +8642,7 @@ const Lowerer = struct {
         for (0..captures.len) |i| {
             const field = GuardedList.at(fields, i);
             if (field.storage_ty == field.ty or
-                !self.solved.lifted.getLocal(GuardedList.at(captures, i).local).capture_pointed or
+                !self.slotHoldsPointer(GuardedList.at(captures, i).local) or
                 self.solved.lifted.getExpr(GuardedList.at(capture_operands, i).value).data == .local) continue;
             const value = try self.addTemp(field.ty);
             current = try self.assignTypedBoundary(where, field_locals[i], field.storage_ty, value, field.ty, current);

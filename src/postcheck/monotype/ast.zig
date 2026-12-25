@@ -1121,8 +1121,10 @@ pub const Local = struct {
     /// Whether this local, when captured, is a lexical value or a top-level
     /// root's recursive binding; carried to `ConstStore` captures.
     capture_kind: checked.ConstCaptureKind = .lexical,
-    /// Whether a slot that captures this local holds a pointer to its value.
-    capture_pointed: bool = false,
+    /// The stored function whose capture slot for this local holds a pointer
+    /// to the value (design.md "Shared Stored Functions"). Any other function
+    /// that captures the local holds the value itself.
+    pointed_slot_of: collections.OptionalId(FnId) = .none,
 };
 
 /// A local's optional checked identities. `CaptureId` uses every `u32`
@@ -2043,8 +2045,8 @@ pub const RuntimeSchemaRequest = struct {
 pub const StaticDataValue = union(enum) {
     /// A checked constant's stored value, or one stored node of it.
     stored: Common.StaticDataRequest,
-    /// The stored image of a compile-time root that no constant names, such
-    /// as a `literal_argument` root's (design.md "Stored Images").
+    /// A stored node of a compile-time root that no constant names, such as
+    /// a `literal_argument` root's image (design.md "Stored Images").
     stored_root: StoredRootStaticData,
     /// A part holding no function of a stored value holding one, stored as
     /// an image of its own.
@@ -2053,9 +2055,18 @@ pub const StaticDataValue = union(enum) {
     /// (`CompileTimeRootTable.inline_literals`), built by the candidate's
     /// initializer expression.
     inline_literal: InlineLiteralStaticData,
+    /// The stored function a callable compile-time root holds, built by the
+    /// candidate's initializer expression.
+    stored_fn: StoredFnStaticData,
 };
 
-/// The stored image `node` of `module`, at `checked_type` of that module.
+/// The function `fn_id` of `module`'s constant store.
+pub const StoredFnStaticData = struct {
+    module: checked.ModuleId,
+    fn_id: checked.ConstFnId,
+};
+
+/// The stored node `node` of `module`, at `checked_type`.
 pub const StoredRootStaticData = struct {
     module: checked.ModuleId,
     node: checked.ConstNodeId,

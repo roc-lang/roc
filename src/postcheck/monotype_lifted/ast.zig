@@ -1259,9 +1259,18 @@ pub const Program = struct {
         return &self.local_name_table;
     }
 
-    /// Make every slot that captures local `id` hold a pointer to its value.
-    pub fn setCapturePointed(self: *Program, id: LocalId) void {
-        self.locals.getPtrImmediate(@backingInt(id)).capture_pointed = true;
+    /// Set which stored function's slot for local `id` holds a pointer to
+    /// the value (`Local.pointed_slot_of`).
+    pub fn setPointedSlotOf(self: *Program, id: LocalId, function: collections.OptionalId(Mono.FnId)) void {
+        self.locals.getPtrImmediate(@backingInt(id)).pointed_slot_of = function;
+    }
+
+    /// Whether lifted function `id` is a lowering of the stored function
+    /// whose slot for `local` holds a pointer to the value.
+    pub fn slotIsPointed(self: *const Program, id: FnId, local: LocalId) bool {
+        const function = self.getLocal(local).pointed_slot_of.get() orelse return false;
+        const source = self.fnSource(id) orelse return false;
+        return source.frozen_fn.get() == function;
     }
 
     /// Give a suffix local an already interned diagnostic name.

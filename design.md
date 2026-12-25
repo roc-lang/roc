@@ -2969,11 +2969,19 @@ captures again. Recursive dictionary captures likewise become a graph of static
 references, reserved before those references are connected. No runtime
 constructor or patching procedure is generated for a completed value.
 
-The explicit static-root locator is recursive context. Restoration propagates
+The owner of the stored value (`StaticDataOwner`) is recursive context:
+the constant's locator, or for a compile-time root no constant names, such as
+a callable binding's, the module holding the root. Restoration propagates
 it through every transparent and nominal construction layer and into tag,
 record, tuple, box, list, string, and callable captures. A wrapper must not drop
 that context and thereby turn a representation-stable descendant back into a
 runtime construction.
+
+A callable root's stored function that fills a capture slot is a static data
+candidate as a constant is, requested by its module and stored function
+(`StaticDataValue.stored_fn`): every use reads the completed function, whose
+captures its calls read from static data, and none builds it. A stored
+function that fills no slot is its code alone, which has no data to read.
 
 Shared specialization uses an explicit inline-expect mode. It lowers and keeps
 every expect condition, but selects the checker's `without_inline_expects`
@@ -30491,6 +30499,14 @@ generates constraints per statement:
   Every post-ARC statement therefore contains
   the exact concrete operation and effect the backend executes. The variant
   mapping is static low-level-op data, and only ARC may select from it.
+  Neutral LIR contains one variant as an operation of its own:
+  `box_unbox_borrowed`, for a read through a capture slot that holds a
+  pointer ("Shared Stored Functions"). It is not a selection ARC could make
+  either way. A stored function's body never takes a shared value out of its
+  slot, so the read has only the borrowing form, and ARC solves it by that
+  operation's declared effect, as it solves `list_get_unsafe`: the result
+  borrows from the slot, the slot stays live while the result is read, and a
+  use that needs a unit of its own retains one.
   `Box.unbox` is the ownership-transfer case: its neutral operation is solved
   conservatively as consuming so the payload has an ownership place distinct
   from the outer allocation. Emission selects the ARC-only borrowing variant
@@ -36526,6 +36542,45 @@ complete identity and requires one exact target member. These identities are
 positions in one Solved program, which is why an LSS runtime consumer reads
 completed literal roots only from the Solved program that evaluated them,
 continuing that program rather than preparing its own.
+
+#### Shared Stored Functions
+
+A function value holds its captures in place, so a stored function that
+captures another holds a copy of that one's captures too. When a stored value
+names one function on several paths, as each step of a fold that builds a
+record of functions does with the step before, copying it along every path
+makes the size of the value grow with the number of paths, which can double at
+each step.
+
+A restored stored function therefore holds a pointer in a capture slot, rather
+than the value, exactly when the captured value holds in place a function with
+captures that more than one edge of the constant store reaches
+(`Builder.captureIsPointed`). An edge is a part of an aggregate or a filled
+capture slot, and an in-place holding is one through records, tuples, tags and
+nominals: a box or a list has an allocation of its own, which is already one
+static datum however many values name it. The captured value must also have a
+stable static data representation, so what the pointer names is immutable data.
+The rule reads the stored graph alone. It weighs no size and has no limit, and
+a function the store names once keeps its value in place.
+
+The pointer changes where a value is, never its type. Each stored function
+keeps its own type and lambda set, so a call through the slot is as direct as a
+call through a value held in place. The rule has these parts:
+
+- Monotype decides it where it binds a stored function's captures, and records
+  on the captured local the one function whose slot is the pointer
+  (`Local.pointed_slot_of`). Another function that captures the same local,
+  such as a closure the restored body builds at runtime, holds the value: a
+  pointer there would need an allocation. Giving each function capture slots of
+  its own (`own_captures.zig`) keeps the mark on that function's slot alone,
+  and a SpecConstr worker made from the function keeps it on the worker's.
+- Solved-LIR lowering lays the slot out as it lays out the slot of a recursive
+  capture, a box of the captured value (`CaptureSlotStorage.recursive_box`),
+  so static data materialization and the constant store writer already read and
+  write it. The initializer that builds the function builds the captured value
+  and boxes it, at compile time; the frozen box is static data.
+- A read of the slot borrows the value through the pointer
+  (`box_unbox_borrowed`).
 
 ### Runtime Programs Read Stored Values
 

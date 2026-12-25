@@ -1557,9 +1557,12 @@ pub const LowLevel = enum(u16) {
         .crash = byType(.none()),
     };
 
-    /// ARC-only primitive variant whose result may borrow from an argument.
-    /// Neutral LIR keeps the source operation; ARC uses this explicit mapping
-    /// while solving and materializes exactly one of the two operations.
+    /// The variant of this primitive whose result may borrow from an
+    /// argument. Neutral LIR keeps the source operation; ARC uses this
+    /// explicit mapping while solving and materializes exactly one of the two
+    /// operations. Neutral LIR names a variant itself only for a capture slot
+    /// that holds a pointer (design.md "Shared Stored Functions"), and ARC
+    /// solves that read by its own declared effect.
     pub fn arcBorrowedResultVariant(self: LowLevel) ?LowLevel {
         if (self == .list_sublist) return .list_sublist_borrowed;
         if (self == .box_unbox) return .box_unbox_borrowed;

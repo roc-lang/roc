@@ -22,7 +22,18 @@ names = [
 routes : Handler
 routes = List.fold(names, route("home"), |acc, name| or_else(acc, route(name)))
 
+# Constants that are themselves functions sharing captures.
+is_route : Str -> Bool
+is_route = routes.matches
+
+answer : Str -> Str
+answer = List.fold(names, route("home"), |acc, name| or_else(acc, route(name))).run
+
 expect (routes.run)("home") == "home: home"
+
+expect is_route("r5") and !is_route("missing")
+
+expect answer("r17") == "r17: r17"
 
 expect (routes.run)("r17") == "r17: r17"
 
@@ -31,6 +42,8 @@ expect (routes.matches)("r39")
 expect !(routes.matches)("missing")
 
 main! = |args| {
-	echo!((routes.run)(if args.len() > 100 "r1" else "r20"))
+	path = if args.len() > 100 "r1" else "r20"
+	echo!((routes.run)(path))
+	echo!("${answer(path)} ${Str.inspect(is_route(path))}")
 	Ok({})
 }

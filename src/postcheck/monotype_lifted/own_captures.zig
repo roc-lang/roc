@@ -40,6 +40,10 @@ pub fn run(program: *Ast.Program) Allocator.Error!void {
         for (0..captures.len) |slot_index| slots.appendAssumeCapacity(GuardedList.at(captures, slot_index));
         for (slots.items) |*slot| {
             const own = try program.addLocalCopy(slot.local, symbols.fresh());
+            // A closure that captures a stored function's captured local
+            // holds the value itself, so its slot is no pointer.
+            const function: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+            if (!program.slotIsPointed(function, slot.local)) program.setPointedSlotOf(own, .none);
             try renames.put(allocator, slot.local, own);
             slot.local = own;
         }
