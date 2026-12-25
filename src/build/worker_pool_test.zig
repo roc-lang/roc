@@ -22,21 +22,27 @@ test "issue 11653: a crashed or hung worker costs the pool only the spec it was 
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
 }
 
-/// Tests of workers that stay alive across specs, which only the Windows pool has.
-pub const persistent_worker_tests = if (builtin.os.tag == .windows) struct {
-    test "a lost persistent worker is blamed on the part it was running" {
-        const gpa = std.testing.allocator;
-        const result = try std.process.run(gpa, std.testing.io, .{ .argv = &.{ options.fixture_path, "parts" } });
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        errdefer std.debug.print("fixture stderr:\n{s}\n", .{result.stderr});
+test "a lost worker is blamed on the part it was running where workers report parts" {
+    const gpa = std.testing.allocator;
+    const result = try std.process.run(gpa, std.testing.io, .{ .argv = &.{ options.fixture_path, "parts" } });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    errdefer std.debug.print("fixture stderr:\n{s}\n", .{result.stderr});
 
-        try std.testing.expectEqualStrings(
-            \\crashes: crash (pass, fail, pass)
-            \\hangs: timeout (pass, timeout, not_run)
-            \\passes: pass (pass, pass, pass)
-            \\
-        , result.stdout);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    }
-} else struct {};
+    // Only the Windows pool's workers report which part they are running.
+    // Elsewhere each spec runs in a forked child, and losing it says nothing
+    // about its parts.
+    const expected = if (builtin.os.tag == .windows)
+        \\crashes: crash (pass, fail, pass)
+        \\hangs: timeout (pass, timeout, not_run)
+        \\passes: pass (pass, pass, pass)
+        \\
+    else
+        \\crashes: crash (not_run, not_run, not_run)
+        \\hangs: timeout (not_run, not_run, not_run)
+        \\passes: pass (pass, pass, pass)
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, result.stdout);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+}
