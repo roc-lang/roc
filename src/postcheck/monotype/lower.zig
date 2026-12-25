@@ -52865,7 +52865,7 @@ const BodyContext = struct {
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.constantInstanceRootMono(root_view, argument);
+                const root_ty = try self.literalArgumentRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
                 found_root = true;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
@@ -52878,13 +52878,14 @@ const BodyContext = struct {
         };
     }
 
-    /// The Monotype of the type of a polymorphic constant's instance root
-    /// `argument` of `view`. A sealed root's type still names the variables
-    /// no use fixes (design.md "Literal Arguments"); each takes the one type
-    /// Monotype gives an unresolved checked variable, as it does in the
-    /// root's own request and in every reading body's relation freeze. Any
-    /// other root's type is closed.
-    fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
+    /// The Monotype of the type of `literal_argument` root `argument` of
+    /// `view`: a polymorphic constant's instance, or a literal's conversion.
+    /// A sealed root's type still names the variables no use fixes
+    /// (design.md "Literal Arguments"); each takes the one type Monotype
+    /// gives an unresolved checked variable, as it does in the root's own
+    /// request and in every reading body's relation freeze. Any other root's
+    /// type is closed.
+    fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
     }
@@ -52900,7 +52901,7 @@ const BodyContext = struct {
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
             .const_node => |node| blk: {
-                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(root_view, argument)));
+                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(root_view, argument)));
                 try relateRequestComponent(self.graph, request_node, stored_node);
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
@@ -52952,7 +52953,7 @@ const BodyContext = struct {
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(self.view, argument)));
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(self.view, argument)));
         return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
@@ -57175,8 +57176,7 @@ const BodyContext = struct {
         const kind = specializedLiteralKind(site);
         const candidates = self.builder.literalArgumentRootIndex().storedRootsOf(.{ .module = self.view.key.bytes, .node = site.node, .kind = kind });
         if (candidates.len == 0) return null;
-        if (!try self.graph.typeIsResolved(value_node)) return null;
-        const ty = try self.activeTypeFromNode(value_node);
+        const ty = (try self.literalArgumentLookupType(value_node)) orelse return null;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const root = view.compile_time_roots.root(candidate.root);
@@ -57185,8 +57185,9 @@ const BodyContext = struct {
                 .const_node => |stored| stored,
                 .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => Common.invariant("a literal argument root index entry named a root with no stored value"),
             };
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
+            const root_ty = try self.literalArgumentRootMono(view, argument);
             if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(value_node, ty);
             if (@import("builtin").mode == .debug) try self.assertLiteralArgumentValuesAgree(candidates, view, node, ty);
             const restored = if (view.const_store.imageOf(node)) |image| try self.restoredRootImage(view, node, image, argument.ty, value_node) else switch (view.const_store.get(node)) {
                 // The root's conversion failed and the root reported it in
@@ -57316,16 +57317,36 @@ const BodyContext = struct {
         const literal = expr_id.rawNode() orelse Common.invariant("a converted literal had no CIR node");
         const candidates = self.builder.literalArgumentRootIndex().validatingRootsOf(.{ .module = self.view.key.bytes, .node = literal, .kind = kind });
         if (candidates.len == 0) return false;
-        if (!try self.graph.typeIsResolved(node)) return false;
-        const ty = try self.activeTypeFromNode(node);
+        const ty = (try self.literalArgumentLookupType(node)) orelse return false;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const argument = view.compile_time_roots.root(candidate.root).literal_argument orelse
                 Common.invariant("a validating literal argument root index entry named a root that converts no literal");
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
-            if (root_ty == ty or try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) return true;
+            const root_ty = try self.literalArgumentRootMono(view, argument);
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(node, ty);
+            return true;
         }
         return false;
+    }
+
+    /// The type a literal at `node` matches `literal_argument` roots at: its
+    /// resolved type, or, when its only open cells are ones relation freeze
+    /// closes to a default they declare, the type they close to. Each such
+    /// variable is decided (design.md "Decided Variables"), and checking
+    /// sealed a root converting the literal there at the same type. Null
+    /// while other evidence is still open.
+    fn literalArgumentLookupType(self: *BodyContext, node: NodeId) Allocator.Error!?Type.TypeId {
+        if (try self.graph.typeIsResolved(node)) return try self.activeTypeFromNode(node);
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(node)) return try self.graph.specializationChoiceTypeViewForNode(node);
+        return null;
+    }
+
+    /// Give the live cells of `node` the type `ty` a root matched it at
+    /// (`literalArgumentLookupType`), before the literal is read there.
+    fn takeLiteralArgumentLookupType(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
     }
 
     /// Every root converting one literal at one type stores one value.
@@ -57339,7 +57360,7 @@ const BodyContext = struct {
         for (candidates) |candidate| {
             const other_view = &self.builder.moduleViews()[candidate.view];
             const other = other_view.compile_time_roots.root(candidate.root);
-            const other_ty = try self.closedCheckedMonoOf(other_view, other.literal_argument.?.ty);
+            const other_ty = try self.literalArgumentRootMono(other_view, other.literal_argument.?);
             if (other_ty != ty and !try self.typeStore().typeEql(self.nameStore(), other_ty, ty)) continue;
             if (!try view.const_store.graphEql(self.allocator, node, other_view.const_store, other.payload.const_node))
                 Common.invariant("two literal argument roots converting one literal at one type stored different values");
