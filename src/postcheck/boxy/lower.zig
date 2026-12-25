@@ -4013,102 +4013,318 @@ pub const Program = struct {
         return try self.targetRequirements(target, bound);
     }
 
-    /// Fill the scheme variables of `target` that `related` leaves unrelated
-    /// from the requirements of its own evidence parameters.
-    pub fn relateThroughTargetRequirements(self: *Program, target: WorkerId, related: []Related) Allocator.Error!void {
+    /// The evidence parameters behind the dictionary parameters of `target`
+    /// (a template's worker), over its scheme variables.
+    fn targetRequirementParams(self: *Program, allocator: Allocator, target: WorkerId) Allocator.Error![]const static_dispatch.EvidenceParamRecord {
         const target_worker = self.worker(target).*;
-        if (target_worker.dictionary_params.len == 0) return;
+        if (target_worker.dictionary_params.len == 0) return &.{};
         const key = switch (target_worker.key) {
             .template => |key| key,
             .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.module(key.module).view.checked_procedure_templates;
         const all_params = poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params);
-        const params = try self.allocator.alloc(static_dispatch.EvidenceParamRecord, target_worker.dictionary_params.len);
-        defer self.allocator.free(params);
+        const params = try allocator.alloc(static_dispatch.EvidenceParamRecord, target_worker.dictionary_params.len);
         for (target_worker.dictionary_params, params) |param_index, *param| param.* = all_params[param_index];
-        try self.relateThroughRequirements(key.module, target_worker.scheme_vars, params, related);
+        return params;
     }
 
-    /// `relateThroughTargetRequirements`, then each variable still
-    /// unrelated whose seal is its numeric default takes that default, and
-    /// the requirements relate what it determines, until no variable is
-    /// left to default: a literal whose type nothing fixes has its default
-    /// type, as checking defaults it, and a type built from that literal's
-    /// (the `List(b)` that `List.map` returns for a function returning the
-    /// literal) has that default inside it, never a seal of its own.
+    /// Fill the scheme variables of `target` that `related` leaves unrelated
+    /// from the requirements of its own evidence parameters, then from
+    /// numeric defaults: each variable still unrelated whose seal is its
+    /// numeric default takes that default, and the requirements relate what
+    /// it determines, until no variable is left to default: a literal whose
+    /// type nothing fixes has its default type, as checking defaults it, and
+    /// a type built from that literal's (the `List(b)` that `List.map`
+    /// returns for a function returning the literal) has that default inside
+    /// it, never a seal of its own.
     pub fn relateThroughTargetRequirementsDefaulting(self: *Program, target: WorkerId, related: []Related) Allocator.Error!void {
         const target_worker = self.worker(target).*;
-        while (true) {
-            try self.relateThroughTargetRequirements(target, related);
-            var defaulted = false;
-            for (related, target_worker.scheme_vars[0..related.len]) |*slot, variable| {
-                if (slot.* != .none) continue;
-                const numeric = try self.converter().numericDefault(target_worker.module, variable) orelse continue;
-                slot.* = .some(numeric);
-                defaulted = true;
-            }
-            if (!defaulted) return;
-        }
+        var relation = RequirementRelation.init(self);
+        defer relation.deinit();
+        try relation.run(.{
+            .target = target,
+            .module = target_worker.module,
+            .vars = target_worker.scheme_vars,
+            .determinable = target_worker.scheme_vars.len - target_worker.row_nodes.len,
+            .params = try self.targetRequirementParams(relation.allocator(), target),
+        }, related, .numeric_defaults);
     }
 
     /// Fill the variables of `vars` (of `module`) that `related` leaves
     /// unrelated from the requirements `params` (evidence parameters over
-    /// `vars`): a requirement whose dispatcher is determined resolves to a
-    /// method whose own type, related back to the requirement's callable,
-    /// determines the variables that callable names, until no requirement
-    /// determines more.
+    /// `vars`) (`RequirementRelation`).
     pub fn relateThroughRequirements(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, related: []Related) Allocator.Error!void {
-        const count = vars.len;
-        const partial = try self.allocator.alloc(TypeId, count);
-        defer self.allocator.free(partial);
-        const own = try self.allocator.alloc(TypeId, count);
-        defer self.allocator.free(own);
-        for (own, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const own_env: types.Env = .{ .module = module_index, .vars = vars, .bound = own };
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(index)));
-            const env: types.Env = .{ .module = module_index, .vars = vars, .bound = partial };
-            for (params) |param| {
-                const dispatcher = try self.converter().convert(module_index, param.dispatcher_ty, env);
-                if (try self.mentionsPlaceholder(dispatcher)) continue;
-                const callable = try self.converter().convert(module_index, param.callable_ty, env);
-                const method_target = switch (try self.resolveRequirement(.{ .module = module_index, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
-                    .target => |method_target| method_target,
-                    .structural, .crash, .scope_variable, .derived, .callable_eval => continue,
+        var relation = RequirementRelation.init(self);
+        defer relation.deinit();
+        try relation.run(.{
+            .target = null,
+            .module = module_index,
+            .vars = vars,
+            .determinable = vars.len,
+            .params = params,
+        }, related, .none);
+    }
+
+    /// Determines the variables of a scheme from its requirements: a
+    /// requirement whose dispatcher is determined resolves to a method whose
+    /// own type, related back to the requirement's callable, determines the
+    /// variables that callable names, until no requirement determines more.
+    ///
+    /// A variable of the method that the requirement's callable leaves
+    /// undetermined is one the method's own requirements fix, the same way:
+    /// `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns. So the
+    /// relation is over instances: a scheme with the types known of its
+    /// variables when a requirement reached it. Each instance is one entry of
+    /// a table however many requirements reach it, and one that determines
+    /// more requeues the instances that read it. A recursion among methods is
+    /// therefore an instance that reads itself, and the work is bounded by
+    /// the instances rather than by the paths between them. The relation
+    /// stops as soon as the root's variables are determined.
+    const RequirementRelation = struct {
+        program: *Program,
+        arena_state: base.SingleThreadArena,
+        instances: std.ArrayList(Instance) = .empty,
+        by_state: std.HashMapUnmanaged(InstanceId, void, StateContext, std.hash_map.default_max_load_percentage) = .empty,
+        /// The instances whose requirements have yet to be related, the next
+        /// one last.
+        pending: std.ArrayList(InstanceId) = .empty,
+
+        const InstanceId = u32;
+
+        const Scheme = struct {
+            /// The scheme's worker, or null for a generalized-local scope's.
+            target: ?WorkerId,
+            module: ModuleIndex,
+            vars: []const checked.CheckedTypeId,
+            /// How many leading variables a relation can determine; the row
+            /// nodes after them are filled by position (`fillRowNodes`).
+            determinable: usize,
+            params: []const static_dispatch.EvidenceParamRecord,
+        };
+
+        const Instance = struct {
+            scheme: Scheme,
+            /// What was known of the variables when the instance was reached,
+            /// which with the scheme's worker is its identity.
+            entry: []const Related,
+            related: []Related,
+            readers: std.ArrayList(InstanceId) = .empty,
+            queued: bool = false,
+
+            fn determined(self: *const Instance) bool {
+                return allDetermined(self.scheme, self.related);
+            }
+        };
+
+        const Defaults = enum { none, numeric_defaults };
+
+        const State = struct { target: WorkerId, entry: []const Related };
+
+        const StateContext = struct {
+            relation: *const RequirementRelation,
+
+            pub fn hash(self: StateContext, id: InstanceId) u64 {
+                const instance = &self.relation.instances.items[id];
+                return hashState(.{ .target = instance.scheme.target.?, .entry = instance.entry });
+            }
+
+            pub fn eql(_: StateContext, left: InstanceId, right: InstanceId) bool {
+                return left == right;
+            }
+        };
+
+        const StateLookup = struct {
+            relation: *const RequirementRelation,
+
+            pub fn hash(_: StateLookup, state: State) u64 {
+                return hashState(state);
+            }
+
+            pub fn eql(self: StateLookup, state: State, id: InstanceId) bool {
+                const instance = &self.relation.instances.items[id];
+                return instance.scheme.target.? == state.target and std.mem.eql(Related, instance.entry, state.entry);
+            }
+        };
+
+        fn hashState(state: State) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.asBytes(&state.target));
+            hasher.update(std.mem.sliceAsBytes(state.entry));
+            return hasher.final();
+        }
+
+        fn init(program: *Program) RequirementRelation {
+            return .{ .program = program, .arena_state = base.SingleThreadArena.init(program.allocator) };
+        }
+
+        fn deinit(self: *RequirementRelation) void {
+            self.arena_state.deinit();
+        }
+
+        fn allocator(self: *RequirementRelation) Allocator {
+            return self.arena_state.allocator();
+        }
+
+        fn allDetermined(scheme: Scheme, related: []const Related) bool {
+            for (related[0..scheme.determinable]) |ty| if (ty == .none) return false;
+            return true;
+        }
+
+        fn run(self: *RequirementRelation, scheme: Scheme, related: []Related, defaults: Defaults) Allocator.Error!void {
+            if (allDetermined(scheme, related)) return;
+            const root = try self.add(scheme, related);
+            while (true) {
+                while (self.pending.pop()) |id| {
+                    self.instances.items[id].queued = false;
+                    try self.relateInstance(id);
+                    if (self.instances.items[root].determined()) break;
+                }
+                if (self.instances.items[root].determined() or defaults == .none) break;
+                // The scheme's own literals default before those of the
+                // methods it reaches, which may name the same types.
+                if (try self.defaultNumerics(root)) continue;
+                var defaulted = false;
+                for (1..self.instances.items.len) |id| {
+                    if (try self.defaultNumerics(@intCast(id))) defaulted = true;
+                }
+                if (!defaulted) break;
+            }
+            @memcpy(related, self.instances.items[root].related);
+        }
+
+        fn add(self: *RequirementRelation, scheme: Scheme, entry: []const Related) Allocator.Error!InstanceId {
+            const id: InstanceId = @intCast(self.instances.items.len);
+            try self.instances.append(self.allocator(), .{
+                .scheme = scheme,
+                .entry = try self.allocator().dupe(Related, entry),
+                .related = try self.allocator().dupe(Related, entry),
+            });
+            if (scheme.target != null) try self.by_state.putNoClobberContext(self.allocator(), id, {}, .{ .relation = self });
+            try self.enqueue(id);
+            return id;
+        }
+
+        fn enqueue(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
+            const instance = &self.instances.items[id];
+            if (instance.queued) return;
+            instance.queued = true;
+            try self.pending.append(self.allocator(), id);
+        }
+
+        /// Relate `id` again, and every instance that reads it.
+        fn enqueueChanged(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
+            for (self.instances.items[id].readers.items) |reader| try self.enqueue(reader);
+            try self.enqueue(id);
+        }
+
+        /// The instance of `target` reached knowing `entry`, which `reader`
+        /// reads.
+        fn instanceAt(self: *RequirementRelation, target: WorkerId, entry: []const Related, reader: InstanceId) Allocator.Error!InstanceId {
+            const id = self.by_state.getKeyAdapted(State{ .target = target, .entry = entry }, StateLookup{ .relation = self }) orelse blk: {
+                const target_worker = self.program.worker(target).*;
+                break :blk try self.add(.{
+                    .target = target,
+                    .module = target_worker.module,
+                    .vars = target_worker.scheme_vars,
+                    .determinable = target_worker.scheme_vars.len - target_worker.row_nodes.len,
+                    .params = try self.program.targetRequirementParams(self.allocator(), target),
+                }, entry);
+            };
+            const readers = &self.instances.items[id].readers;
+            if (std.mem.indexOfScalar(InstanceId, readers.items, reader) == null) try readers.append(self.allocator(), reader);
+            return id;
+        }
+
+        /// Give each undetermined variable of `id` that has a numeric default
+        /// that default. Returns whether there was one.
+        fn defaultNumerics(self: *RequirementRelation, id: InstanceId) Allocator.Error!bool {
+            const instance = &self.instances.items[id];
+            var defaulted = false;
+            for (instance.related, instance.scheme.vars) |*slot, variable| {
+                if (slot.* != .none) continue;
+                slot.* = .some(try self.program.converter().numericDefault(instance.scheme.module, variable) orelse continue);
+                defaulted = true;
+            }
+            if (defaulted) try self.enqueueChanged(id);
+            return defaulted;
+        }
+
+        /// Relate each requirement of `id` at what is known of its variables.
+        fn relateInstance(self: *RequirementRelation, id: InstanceId) Allocator.Error!void {
+            const program = self.program;
+            const instance = self.instances.items[id];
+            const scheme = instance.scheme;
+            const related = instance.related;
+            const partial = try self.allocator().alloc(TypeId, related.len);
+            for (related, partial, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(index)));
+            const env: types.Env = .{ .module = scheme.module, .vars = scheme.vars, .bound = partial };
+            var changed = false;
+            for (scheme.params) |param| {
+                const dispatcher = try program.converter().convert(scheme.module, param.dispatcher_ty, env);
+                if (try program.mentionsPlaceholder(dispatcher)) continue;
+                const callable = try program.converter().convert(scheme.module, param.callable_ty, env);
+                // A requirement that names no undetermined variable
+                // determines none.
+                if (!try program.mentionsPlaceholder(callable)) continue;
+                const method_target, const method_entry = switch (try program.resolveRequirement(.{ .module = scheme.module, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
+                    .target => |method_target| .{ method_target, method_target },
+                    // The wrapper's value is the method (`DictionaryWalk.visit`).
+                    .callable_eval => |eval| .{ eval.wrapper, eval.entry },
+                    .structural, .crash, .scope_variable, .derived => continue,
                 };
                 // The method's own type at the requirement's callable: its
-                // variables the callable determines take those types, the
+                // variables the callable determines take those types, those
+                // its own requirements determine take what they do, and the
                 // rest stay placeholders.
-                const method_worker = self.worker(method_target).*;
-                const method_formal = try self.store.intern(.{ .function = .{ .args = method_worker.params, .ret = method_worker.ret, .effectful = false } });
+                const method_worker = program.worker(method_target).*;
+                const method_formal = try program.entryFormal(method_entry);
                 var agreements: std.ArrayList([2]TypeId) = .empty;
-                defer agreements.deinit(self.allocator);
-                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
-                defer self.allocator.free(method_related);
+                const method_related = try program.relateVariablesAgreeing(self.allocator(), &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
                 // A method variable the callable names at two positions is
                 // one type, so a placeholder at one of them is the type the
                 // other holds there: `List.map` at the callable
                 // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
-                if (try self.relatePlaceholders(agreements.items, related)) changed = true;
-                const method_bound = try self.allocator.alloc(TypeId, method_related.len);
-                defer self.allocator.free(method_bound);
-                for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(count + index)));
-                const method_ty = try self.substitute(self.allocator, method_formal, method_bound);
-                const back = try self.relateVariablesPartial(self.allocator, &.{.{ try self.converter().convert(module_index, param.callable_ty, own_env), method_ty }}, count);
-                defer self.allocator.free(back);
+                if (try program.relatePlaceholders(agreements.items, related)) changed = true;
+                if (method_worker.dictionary_params.len != 0) try self.relateMethodRequirements(id, method_target, method_related);
+                const method_bound = try self.allocator().alloc(TypeId, method_related.len);
+                for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try program.store.variable(placeholder_base + @as(u32, @intCast(related.len + index)));
+                const method_ty = try program.substitute(self.allocator(), method_formal, method_bound);
+                const own = try self.allocator().alloc(TypeId, related.len);
+                for (own, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
+                const back = try program.relateVariablesPartial(self.allocator(), &.{.{ try program.converter().convert(scheme.module, param.callable_ty, .{ .module = scheme.module, .vars = scheme.vars, .bound = own }), method_ty }}, related.len);
                 for (related, back) |*slot, determined| {
                     if (slot.* != .none) continue;
                     const ty = determined.get() orelse continue;
-                    if (try self.mentionsPlaceholder(ty)) continue;
+                    if (try program.mentionsPlaceholder(ty)) continue;
                     slot.* = .some(ty);
                     changed = true;
                 }
             }
+            if (changed) try self.enqueueChanged(id);
         }
-    }
+
+        /// Fill the variables of `method_target` that `method_related` (its
+        /// relation to the callable of a requirement of `reader`) does not
+        /// determine from the method's own requirements. A type holding a
+        /// placeholder of `reader` is undetermined.
+        fn relateMethodRequirements(self: *RequirementRelation, reader: InstanceId, method_target: WorkerId, method_related: []Related) Allocator.Error!void {
+            const method_worker = self.program.worker(method_target).*;
+            const entry = try self.allocator().dupe(Related, method_related);
+            var undetermined = false;
+            for (entry, 0..) |*slot, index| {
+                if (slot.get()) |ty| if (try self.program.mentionsPlaceholder(ty)) {
+                    slot.* = .none;
+                };
+                if (slot.* == .none and index < method_worker.scheme_vars.len - method_worker.row_nodes.len) undetermined = true;
+            }
+            if (!undetermined) return;
+            const method = try self.instanceAt(method_target, entry, reader);
+            for (method_related, entry, self.instances.items[method].related) |*slot, known, determined| {
+                if (known == .none and determined != .none) slot.* = determined;
+            }
+        }
+    };
 
     /// Fill the variables `related` leaves unrelated from `pairs`, each a
     /// pair of types that are equal: where one side holds a variable's

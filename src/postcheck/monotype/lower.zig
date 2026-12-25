@@ -58512,7 +58512,7 @@ const BodyContext = struct {
                         ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
                         try ctx.?.seedSubstitution(schema, subst);
                     }
-                    try self.relateTargetToConstraint(target, &ctx.?, param);
+                    _ = try self.relateTargetToConstraint(target, &ctx.?, param);
                 },
                 .structural => |structural| if (structural.checked) |checked_structural| {
                     if (ctx == null) {
@@ -59936,11 +59936,34 @@ const BodyContext = struct {
         // The context is created by the first relation.
         var scheme_ctx: ?BodyContext = null;
         defer if (scheme_ctx) |*ctx| ctx.deinit();
+        // A target whose relation leaves its constraint open relates again
+        // once a later relation could have determined more of it: the count
+        // of relations that determined something when it last related, or
+        // `settled`.
+        const settled = std.math.maxInt(u32);
+        const related_at = try self.allocator.alloc(u32, schema.params.len);
+        defer self.allocator.free(related_at);
+        @memset(related_at, settled);
+        var relations: u32 = 0;
         var progress = true;
         while (progress) {
             progress = false;
             for (schema.params, 0..) |param, k| {
-                if (derived[k]) continue;
+                if (derived[k]) {
+                    if (related_at[k] >= relations) continue;
+                    var scratch = self.graph.acquireArena();
+                    defer self.graph.releaseArena(scratch);
+                    const constraint_node = try scheme_ctx.?.instNode(param.callable_ty);
+                    const before = try (try InterfaceConstraints.captureRequest(self.graph, scratch.allocator(), &.{constraint_node})).identityInto(self.graph, scratch.allocator());
+                    const result = try self.relateTargetToConstraint(out[k].target, &scheme_ctx.?, param);
+                    const after = try InterfaceConstraints.captureRequest(self.graph, scratch.allocator(), &.{constraint_node});
+                    if (!try after.identityEql(self.graph, before)) {
+                        relations += 1;
+                        progress = true;
+                    }
+                    related_at[k] = if (result == .open) relations else settled;
+                    continue;
+                }
                 const node = subst[param.slot.get().?].node;
                 if (self.forwardedRequirement(node, schema.view.names, param.method)) |forwarded| switch (forwarded) {
                     // Callable targets are selected again from this scheme's
@@ -59990,7 +60013,8 @@ const BodyContext = struct {
                             );
                             try scheme_ctx.?.seedSubstitution(schema, subst);
                         }
-                        try self.relateTargetToConstraint(target, &scheme_ctx.?, param);
+                        relations += 1;
+                        if (try self.relateTargetToConstraint(target, &scheme_ctx.?, param) == .open) related_at[k] = relations;
                     },
                     .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
                 }
@@ -60186,7 +60210,7 @@ const BodyContext = struct {
         target: *const SpecEvidenceTarget,
         scheme_ctx: *BodyContext,
         param: static_dispatch.EvidenceParamRecord,
-    ) Allocator.Error!void {
+    ) Allocator.Error!TargetRelationResult {
         const constraint_node = try scheme_ctx.instNode(param.callable_ty);
         const root_view = if (target.instantiation) |instantiation| instantiation.view else target.view;
         const root_fn_ty = if (target.instantiation) |instantiation| instantiation.callable_ty else target.target.callable_ty;
@@ -60239,11 +60263,14 @@ const BodyContext = struct {
             .input_digest = interfaceRequestBucket(request.bytes),
         };
         if (try self.findMemoryInterfaceSummary(address, evidence, request)) |found| {
-            switch (found.summary) {
-                .unchanged => {},
-                .constraints => |constraints| try self.graph.unify((try self.instantiateFoundConstraints(found.domain, constraints))[0], constraint_node),
-            }
-            return;
+            const open = switch (found.summary) {
+                .unchanged => input.open_nodes.len != 0,
+                .constraints => |constraints| blk: {
+                    try self.graph.unify((try self.instantiateFoundConstraints(found.domain, constraints))[0], constraint_node);
+                    break :blk constraints.open_nodes.len != 0;
+                },
+            };
+            return if (open) .open else .determined;
         }
         // Relate an independent copy, so unrelated caller state cannot enter
         // the retained result. Open variables remain fresh on each replay.
@@ -60258,8 +60285,24 @@ const BodyContext = struct {
             },
             .checked_error => .checked_error,
         };
-        const target_node = try self.instantiateEvidenceTargetSignature(target, address.family, detached_subst);
-        try self.relateEvidenceTargetRootToRequest(root_view, root_fn_ty, target_node, detached);
+        if (subst.len == 0 and target.instantiation == null and self.methodTargetSchema(.{
+            .view = target.view,
+            .target = target.target,
+            .local_proc_context = target.local_proc_context,
+        }).params.len != 0) {
+            // Nothing recorded the target's substitution, so what its
+            // signature leaves open its own requirements determine.
+            var relation = TargetRequirementRelation.init(self);
+            defer relation.deinit();
+            try relation.run(.{
+                .view = target.view,
+                .target = target.target,
+                .local_proc_context = target.local_proc_context,
+            }, address, request, detached);
+        } else {
+            const target_node = try self.instantiateEvidenceTargetSignature(target, address.family, detached_subst);
+            try self.relateEvidenceTargetRootToRequest(root_view, root_fn_ty, target_node, detached);
+        }
         const constraints = try InterfaceConstraints.capture(self.graph, scratch.allocator(), &.{detached});
         const summary: InterfaceSummary = if (try constraints.identityEql(self.graph, request))
             .unchanged
@@ -60272,7 +60315,227 @@ const BodyContext = struct {
             .summary = summary,
         });
         try self.graph.unify(detached, constraint_node);
+        return if (constraints.open_nodes.len != 0) .open else .determined;
     }
+
+    /// Whether relating a target to its constraint determined every type the
+    /// constraint names. One that did not can determine more once another
+    /// relation determines a type the constraint names.
+    const TargetRelationResult = enum { determined, open };
+
+    /// Relates a method target to the callable of the requirement it
+    /// satisfies together with the requirements of the target's own scheme:
+    /// `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns, which
+    /// its signature alone does not say. Each requirement whose receiver is
+    /// known selects a method, as checking selects it, whose own signature
+    /// and requirements relate to that requirement's callable the same way.
+    ///
+    /// The relation is over instances: a target with the callable a
+    /// requirement reached it at. Each instance is one entry of a table
+    /// however many requirements reach it, and one that determines more
+    /// requeues the instances that read it. A recursion among methods is
+    /// therefore an instance that reads itself, and the work is bounded by
+    /// the instances rather than by the paths between them. The relation
+    /// stops as soon as the root's callable is determined.
+    const TargetRequirementRelation = struct {
+        body: *BodyContext,
+        scratch: base.SingleThreadArena,
+        instances: std.ArrayList(Instance) = .empty,
+        by_address: InterfaceReplayBuckets = .{},
+        /// The instances whose requirements have yet to be related, the next
+        /// one last.
+        pending: std.ArrayList(InstanceId) = .empty,
+
+        const InstanceId = u32;
+
+        const Instance = struct {
+            address: InterfaceReplayAddress,
+            /// The callable the instance was reached at, which with the
+            /// address is its identity.
+            request: InterfaceConstraints.Identity,
+            /// The instance's callable in the graph.
+            callable: NodeId,
+            /// What is determined of the callable, and its identity.
+            determined: InterfaceConstraints,
+            determined_identity: InterfaceConstraints.Identity,
+            schema: SchemeRequirements,
+            /// The context instantiating the target's scheme.
+            ctx: *BodyContext,
+            readers: std.ArrayList(InstanceId) = .empty,
+            queued: bool = false,
+        };
+
+        fn init(body: *BodyContext) TargetRequirementRelation {
+            return .{ .body = body, .scratch = body.graph.acquireArena() };
+        }
+
+        fn deinit(self: *TargetRequirementRelation) void {
+            for (self.instances.items) |instance| instance.ctx.deinit();
+            self.by_address.deinit(self.body.allocator);
+            self.body.graph.releaseArena(self.scratch);
+        }
+
+        /// Relate `lookup`'s target to `callable`, a callable no other cell
+        /// of the graph reaches whose identity is `request`.
+        fn run(
+            self: *TargetRequirementRelation,
+            lookup: MethodLookup,
+            address: InterfaceReplayAddress,
+            request: InterfaceConstraints.Identity,
+            callable: NodeId,
+        ) Allocator.Error!void {
+            const root = try self.add(lookup, address, request, callable);
+            while (self.pending.pop()) |id| {
+                if (self.instances.items[root].determined.open_nodes.len == 0) break;
+                self.instances.items[id].queued = false;
+                try self.relateRequirements(id);
+            } else {
+                // Nothing is left to relate, so every instance is complete.
+                for (self.instances.items[root + 1 ..]) |*instance| try self.publish(instance);
+                return;
+            }
+            for (self.instances.items[root + 1 ..]) |*instance| {
+                if (instance.determined.open_nodes.len == 0) try self.publish(instance);
+            }
+        }
+
+        /// Record a complete instance as the summary `relateTargetToConstraint`
+        /// would compute for the same request.
+        fn publish(self: *TargetRequirementRelation, instance: *const Instance) Allocator.Error!void {
+            _ = try self.body.insertInterfaceSummary(.{
+                .address = instance.address,
+                .evidence = StoredConstFnEvidence.empty(),
+                .request = instance.request,
+                .summary = if (try instance.determined.identityEql(self.body.graph, instance.request))
+                    .unchanged
+                else
+                    .{ .constraints = instance.determined },
+            });
+        }
+
+        fn add(
+            self: *TargetRequirementRelation,
+            lookup: MethodLookup,
+            address: InterfaceReplayAddress,
+            request: InterfaceConstraints.Identity,
+            callable: NodeId,
+        ) Allocator.Error!InstanceId {
+            const body = self.body;
+            const arena = self.scratch.allocator();
+            const id: InstanceId = @intCast(self.instances.items.len);
+            const ctx = try arena.create(BodyContext);
+            ctx.* = try body.methodTargetContext(lookup);
+            {
+                errdefer ctx.deinit();
+                try self.instances.append(arena, .{
+                    .address = address,
+                    .request = request,
+                    .callable = callable,
+                    .determined = undefined,
+                    .determined_identity = request,
+                    .schema = body.methodTargetSchema(lookup),
+                    .ctx = ctx,
+                });
+            }
+            try self.by_address.append(body.allocator, address, id);
+            const signature = try ctx.instNode(lookup.target.callable_ty);
+            try body.relateEvidenceTargetRootToRequest(lookup.view, lookup.target.callable_ty, signature, callable);
+            const determined = try InterfaceConstraints.captureRequest(body.graph, arena, &.{callable});
+            const instance = &self.instances.items[id];
+            instance.determined = determined;
+            instance.determined_identity = try determined.identityInto(body.graph, arena);
+            if (determined.open_nodes.len != 0) try self.enqueue(id);
+            return id;
+        }
+
+        fn enqueue(self: *TargetRequirementRelation, id: InstanceId) Allocator.Error!void {
+            const instance = &self.instances.items[id];
+            if (instance.queued) return;
+            instance.queued = true;
+            try self.pending.append(self.scratch.allocator(), id);
+        }
+
+        /// Relate each requirement of `id` whose receiver is known.
+        fn relateRequirements(self: *TargetRequirementRelation, id: InstanceId) Allocator.Error!void {
+            const instance = self.instances.items[id];
+            const graph = self.body.graph;
+            var changed = false;
+            for (instance.schema.params) |param| {
+                switch (param.source) {
+                    .scheme_callable, .constraint_callable, .use_site_only, .explicit_default => {},
+                    // Its receiver's value, not its receiver, answers the
+                    // requirement, or it has no receiver.
+                    .open_row_value, .row_remainder, .scheme_requirement => continue,
+                }
+                const slot = param.slot.get() orelse Common.invariant("a requirement on a quantified variable names no slot");
+                const receiver = try instance.ctx.instNode(instance.schema.scheme_vars[slot]);
+                const owner = (try self.body.methodOwnerFromNode(receiver)) orelse continue;
+                const found = try self.body.builder.lookupMethodTarget(self.body.nameStore(), owner, instance.schema.view, param.method) orelse continue;
+                const lookup = switch (found) {
+                    .rejected => continue,
+                    .target => |lookup| lookup,
+                };
+                if (lookup.target.kind == .structural) continue;
+                if (try self.relateMethod(id, lookup, try instance.ctx.instNode(param.callable_ty))) changed = true;
+                const callables = instance.schema.view.templates.evidence_param_callables.items()[param.callable_contracts.start..][0..param.callable_contracts.len];
+                for (callables) |callable| {
+                    if (try self.relateMethod(id, lookup, try instance.ctx.instNode(callable))) changed = true;
+                }
+            }
+            if (!changed) return;
+            // What this instance determined can determine more of it.
+            try self.enqueue(id);
+            const determined = try InterfaceConstraints.captureRequest(graph, self.scratch.allocator(), &.{instance.callable});
+            if (try determined.identityEql(graph, instance.determined_identity)) return;
+            const updated = &self.instances.items[id];
+            updated.determined = determined;
+            updated.determined_identity = try determined.identityInto(graph, self.scratch.allocator());
+            for (updated.readers.items) |reader| try self.enqueue(reader);
+        }
+
+        /// Relate the method `lookup` to `callable`, a requirement's callable
+        /// in the scheme of `reader`. Returns whether that determined more of
+        /// the callable.
+        fn relateMethod(self: *TargetRequirementRelation, reader: InstanceId, lookup: MethodLookup, callable: NodeId) Allocator.Error!bool {
+            const body = self.body;
+            const arena = self.scratch.allocator();
+            const input = try InterfaceConstraints.captureRequest(body.graph, arena, &.{callable});
+            if (input.open_nodes.len == 0) return false;
+            const request = try input.identityInto(body.graph, arena);
+            const owner = switch (lookup.target.kind) {
+                .procedure => |procedure| procedure.template,
+                .local_proc => |local| body.localMethodOwnerTemplate(lookup, local),
+                .callable_binding => |binding| callableBindingOwnerTemplate(lookup.view, binding.template),
+                .structural => unreachable, // relateRequirements relates no structural method
+            };
+            const address: InterfaceReplayAddress = .{
+                .kind = if (lookup.target.kind == .local_proc) .local_method_contract else .method_contract,
+                .family = DraftTemplateFamilyAddress.init(owner, try lookup.view.types.rootKey(lookup.target.callable_ty)),
+                .evidence_digest = @splat(0),
+                .input_digest = interfaceRequestBucket(request.bytes),
+            };
+            const answer: NodeId = if (try body.findMemoryInterfaceSummary(address, StoredConstFnEvidence.empty(), request)) |found| switch (found.summary) {
+                .unchanged => return false,
+                .constraints => |constraints| (try body.instantiateFoundConstraints(found.domain, constraints))[0],
+            } else blk: {
+                const id = try self.find(address, request) orelse
+                    try self.add(lookup, address, request, (try input.instantiate(body.graph))[0]);
+                const readers = &self.instances.items[id].readers;
+                if (std.mem.indexOfScalar(InstanceId, readers.items, reader) == null) try readers.append(arena, reader);
+                break :blk (try self.instances.items[id].determined.instantiate(body.graph))[0];
+            };
+            try body.graph.unify(answer, callable);
+            return !try (try InterfaceConstraints.captureRequest(body.graph, arena, &.{callable})).identityEql(body.graph, request);
+        }
+
+        fn find(self: *TargetRequirementRelation, address: InterfaceReplayAddress, request: InterfaceConstraints.Identity) Allocator.Error!?InstanceId {
+            var candidates = self.by_address.get(address);
+            while (candidates.next()) |id| {
+                if (try self.instances.items[id].request.eql(request, self.body.typeStore(), self.body.nameStore())) return id;
+            }
+            return null;
+        }
+    };
 
     /// A checked procedure signature is independent of the request it will
     /// constrain. Snapshot its construction once, then instantiate fresh open
@@ -61832,7 +62095,7 @@ const BodyContext = struct {
                     var contract_param = param;
                     contract_param.callable_ty = callable;
                     contract_param.callable_contracts = .{};
-                    try self.relateTargetToConstraint(&independent_target, target_ctx, contract_param);
+                    _ = try self.relateTargetToConstraint(&independent_target, target_ctx, contract_param);
                 }
             } else if (contracts.len != 0) {
                 if (contracts.len != param.callable_contracts.len) Common.invariant("callable contracts differed from their checked schema");
@@ -61855,7 +62118,7 @@ const BodyContext = struct {
     ) Allocator.Error!void {
         self.builder.count("evidence_contract_relations");
         switch (entry) {
-            .target => |target| try self.relateTargetToConstraint(target, target_ctx, param),
+            .target => |target| _ = try self.relateTargetToConstraint(target, target_ctx, param),
             .structural => |structural| if (structural.checked) |checked_structural| {
                 try self.relateStructuralEvidenceToConstraint(checked_structural, target_ctx, param);
             },
