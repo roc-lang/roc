@@ -122,9 +122,8 @@ const HiddenModules = struct {
                 "module_name",
                 "module_kind",
                 "module_role",
-                "module_identities",
-                "module_identity_displays",
                 "self_module_identity",
+                "content_identity",
                 "checking_dependency",
             }) |field| {
                 std.mem.swap(@FieldType(ModuleEnv, field), &@field(module, field), &@field(self.others[index], field));

@@ -166,6 +166,8 @@ identities: base.SerialStringInterner,
 /// One display identifier per identity. Diagnostics only.
 identity_displays: collections.SafeList(Ident.Idx),
 self_identity: collections.OptionalId(base.ModuleIdentity.Idx),
+/// The declaration a type module's own name denotes.
+main_type: collections.OptionalId(CIR.Statement.Idx) = .none,
 /// Sorted by node, one entry per node.
 roots: Root.SafeList,
 /// The generated-codec relations of the published binding schemes, grouped by
@@ -385,7 +387,7 @@ pub const Serialized = extern struct {
     requirement_identities: collections.SafeList(Var).Serialized,
     requirement_identity_ranges: IdentityRange.SafeList.Serialized,
     self_identity: u32,
-    _padding: u32 = 0,
+    main_type: u32,
 
     pub fn serialize(self: *Serialized, value: *const Self, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
         try self.types.serialize(&value.types, allocator, writer);
@@ -398,7 +400,7 @@ pub const Serialized = extern struct {
         try self.requirement_identities.serialize(&value.requirement_identities, allocator, writer);
         try self.requirement_identity_ranges.serialize(&value.requirement_identity_ranges, allocator, writer);
         self.self_identity = @backingInt(value.self_identity);
-        self._padding = 0;
+        self.main_type = @backingInt(value.main_type);
     }
 
     pub fn deserializeInto(self: *const Serialized, address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Self {
@@ -419,6 +421,7 @@ pub const Serialized = extern struct {
             .requirement_identities = self.requirement_identities.deserializeInto(address),
             .requirement_identity_ranges = self.requirement_identity_ranges.deserializeInto(address),
             .self_identity = @fromBackingInt(self.self_identity),
+            .main_type = @fromBackingInt(self.main_type),
         };
     }
 };

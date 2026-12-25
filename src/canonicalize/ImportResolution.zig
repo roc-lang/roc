@@ -847,7 +847,7 @@ const Resolver = struct {
         available: ResolvedImport.Available,
     ) std.mem.Allocator.Error!?u32 {
         if (available.selected_type_decl) |decl| {
-            return available.module_env.getExposedNodeIndexByStatementIdx(decl);
+            return @backingInt(decl);
         }
         const main_text = self.importPrefix(available).text orelse return null;
         return try self.exposedTypeNode(self.view(available.module_env), .{}, main_text);

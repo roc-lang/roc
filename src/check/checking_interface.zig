@@ -771,6 +771,7 @@ const Publication = struct {
             interface.self_identity = .some(@fromBackingInt(identity));
         }
 
+        if (can.ModuleView.sourceMainType(self.env)) |main_type| interface.main_type = .some(main_type);
         interface.sortTables();
 
         // Importers read each row in one piece, exactly as every reader of a

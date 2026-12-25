@@ -281,12 +281,47 @@ fn importedArtifactsCoverImportedEnvs(
     return true;
 }
 
-/// Build the semantic module-owner closure available while checking a module.
+/// For each module that has published its interface, the modules that
+/// interface's types and aliases name, without the module itself.
+pub const InterfaceOwners = struct {
+    by_module: std.AutoHashMapUnmanaged(*const ModuleEnv, []const *const ModuleEnv) = .empty,
+
+    pub fn deinit(self: *InterfaceOwners, allocator: Allocator) void {
+        var lists = self.by_module.valueIterator();
+        while (lists.next()) |named| allocator.free(named.*);
+        self.by_module.deinit(allocator);
+    }
+
+    /// Record `env`, which was checked with `scope` in reach.
+    pub fn record(self: *InterfaceOwners, allocator: Allocator, env: *const ModuleEnv, scope: []const *const ModuleEnv) Allocator.Error!void {
+        const entry = try self.by_module.getOrPut(allocator, env);
+        if (entry.found_existing) return;
+        errdefer _ = self.by_module.remove(env);
+        var reachable = std.AutoHashMap(base.ModuleIdentity.Hash, *const ModuleEnv).init(allocator);
+        defer reachable.deinit();
+        for (scope) |owner| {
+            const known = try reachable.getOrPut(owner.contentIdentityHash().?.*);
+            if (!known.found_existing) known.value_ptr.* = owner;
+        }
+        const interface = &env.checking_dependency.interface.?;
+        var named = std.ArrayList(*const ModuleEnv).empty;
+        errdefer named.deinit(allocator);
+        for (0..interface.identities.count()) |index| {
+            const hash = interface.identityHash(@fromBackingInt(@intCast(index)));
+            if (base.ModuleIdentity.eql(hash, env.contentIdentityHash().?)) continue;
+            try named.append(allocator, reachable.get(hash.*) orelse
+                base.invariant("module '{s}' published a type of a module it was not checked with", .{env.module_name}));
+        }
+        entry.value_ptr.* = try named.toOwnedSlice(allocator);
+    }
+};
+
+/// The modules a module is checked with: its imports, and every module that
+/// owns a type it can reach through them.
 pub fn buildCheckOwnerEnvs(
     allocator: Allocator,
     imported_envs: []const *ModuleEnv,
-    imported_artifacts: []const CheckedArtifact.PublishImportArtifact,
-    available_artifacts: []const CheckedArtifact.ImportedModuleView,
+    owners: *const InterfaceOwners,
     platform_requirements: ?Check.PlatformRequirementInput,
 ) Allocator.Error![]const *const ModuleEnv {
     var owner_envs = std.ArrayList(*const ModuleEnv).empty;
@@ -303,48 +338,28 @@ pub fn buildCheckOwnerEnvs(
         }
     }
 
-    var available_views = try CheckedArtifact.DependencyViewIndex.init(allocator, &.{}, available_artifacts, &.{});
-    defer available_views.deinit(allocator);
-    var seen_public_dependencies = std.AutoHashMap(CheckedArtifact.CheckedModuleDigest, void).init(allocator);
-    defer seen_public_dependencies.deinit();
-
-    for (imported_artifacts) |*imported_artifact| {
-        try appendCheckOwnerEnvPublicDependencies(
-            allocator,
-            &owner_envs,
-            &available_views,
-            &seen_public_dependencies,
-            &imported_artifact.view,
-        );
+    var pending = std.ArrayList(*const ModuleEnv).empty;
+    defer pending.deinit(allocator);
+    var seen = std.AutoHashMap(*const ModuleEnv, void).init(allocator);
+    defer seen.deinit();
+    var next_import = imported_envs.len;
+    while (next_import > 0) {
+        next_import -= 1;
+        try pending.append(allocator, imported_envs[next_import]);
+    }
+    while (pending.pop()) |env| {
+        if (env.module_role == .builtin or (try seen.getOrPut(env)).found_existing) continue;
+        const named = owners.by_module.get(env) orelse
+            base.invariant("module '{s}' is imported before its interface is published", .{env.module_name});
+        var next = named.len;
+        while (next > 0) {
+            next -= 1;
+            try pending.append(allocator, named[next]);
+        }
+        for (named) |owner| try appendCheckOwnerEnvIfMissing(allocator, &owner_envs, owner);
     }
 
     return try owner_envs.toOwnedSlice(allocator);
-}
-
-fn appendCheckOwnerEnvPublicDependencies(
-    allocator: Allocator,
-    owner_envs: *std.ArrayList(*const ModuleEnv),
-    available_views: *const CheckedArtifact.DependencyViewIndex,
-    seen_public_dependencies: *std.AutoHashMap(CheckedArtifact.CheckedModuleDigest, void),
-    view: *const CheckedArtifact.ImportedModuleView,
-) Allocator.Error!void {
-    for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency_key| {
-        const entry = try seen_public_dependencies.getOrPut(dependency_key);
-        if (entry.found_existing) continue;
-        entry.value_ptr.* = {};
-
-        const dependency = available_views.lookup(dependency_key) orelse {
-            base.invariant("compile.typeCheckModule missing public API dependency artifact for imported module", .{});
-        };
-        try appendCheckOwnerEnvIfMissing(allocator, owner_envs, dependency.module_env);
-        try appendCheckOwnerEnvPublicDependencies(
-            allocator,
-            owner_envs,
-            available_views,
-            seen_public_dependencies,
-            dependency,
-        );
-    }
 }
 
 fn appendCheckOwnerEnvIfMissing(
@@ -445,50 +460,6 @@ pub fn canonicalizeAndTypeCheckModule(
     return checker;
 }
 
-const ImportedTypeModule = struct {
-    source_ident: base.Ident.Idx,
-    statement_idx: can.CIR.Statement.Idx,
-};
-
-/// Return the exact type identity and declaration owned by an imported type
-/// module. The module name is dependency identity and may include a normalized
-/// source path, so it is not a source type name to parse or look up.
-fn importedTypeModule(sibling_env: *const ModuleEnv) ?ImportedTypeModule {
-    // Only type modules store associated functions under qualified names.
-    // Regular modules (deprecated_module, etc.) store them under plain names.
-    const type_ident_in_module = switch (sibling_env.module_kind) {
-        .type_module => |type_ident| type_ident,
-        .default_app,
-        .app,
-        .package,
-        .platform,
-        .hosted,
-        .module,
-        .malformed,
-        => return null,
-    };
-    const type_node_idx = sibling_env.getExposedTypeNodeIndexById(type_ident_in_module) orelse return null;
-    return .{
-        .source_ident = type_ident_in_module,
-        .statement_idx = @fromBackingInt(@intCast(type_node_idx)),
-    };
-}
-
-/// Return the main declaration of a type module, if this is one.
-pub fn resolveMainType(sibling_env: *const ModuleEnv) ?can.CIR.Statement.Idx {
-    return if (importedTypeModule(sibling_env)) |selected| selected.statement_idx else null;
-}
-
-/// Resolve a nested public selection to its exact declaration in this CIR.
-pub fn resolveSelectedType(
-    sibling_env: *const ModuleEnv,
-    qualified_name: []const u8,
-) ?can.CIR.Statement.Idx {
-    const source_ident = sibling_env.common.findIdent(qualified_name) orelse return null;
-    const type_node_idx = sibling_env.getExposedTypeNodeIndexById(source_ident) orelse return null;
-    return @fromBackingInt(@intCast(type_node_idx));
-}
-
 /// Canonicalize one module of a package.
 ///
 /// Canonicalization is a pure function of the module's own source, so this
@@ -521,109 +492,167 @@ pub fn canonicalizeModuleWithSiblings(
     czer.deinit();
 }
 
-/// Standalone type checking function that can be called from other tools (e.g., snapshot tool)
-/// This ensures all tools use the exact same type checking logic as production builds
-///
-/// `check_alloc` owns checker/session data that dies with `TypeCheckOutput.deinit`.
-/// `artifact_alloc` owns any published checked artifact returned in `TypeCheckOutput`.
-pub fn typeCheckModule(
-    check_alloc: Allocator,
-    artifact_alloc: Allocator,
+/// One module's check, which can stop between its bodies and its finish until
+/// every module it imports is completely checked (design.md "Publishing An
+/// Interface Early"). It never moves: its checker refers to it.
+pub const ModuleCheck = struct {
+    allocator: Allocator,
     env: *ModuleEnv,
-    builtin_module_env: *const ModuleEnv,
-    builtin_artifact: CheckedArtifact.ModuleId,
     imported_envs: []const *ModuleEnv,
+    checker: Check,
+    module_envs: std.AutoHashMap(base.Ident.Idx, Can.AutoImportedType),
+    /// How many diagnostics the module had before its imports were resolved,
+    /// all of them already reported.
+    reported_diagnostics: u32,
+    work: CheckingWork = .{},
+    typing_reused: bool = false,
+    /// Time spent on it so far, over every task that worked on it.
+    elapsed_ns: u64 = 0,
+
+    pub const Inputs = struct {
+        env: *ModuleEnv,
+        builtin_module_env: *const ModuleEnv,
+        /// Kept until the check is destroyed.
+        imported_envs: []const *ModuleEnv,
+        /// The modules in reach (`buildCheckOwnerEnvs`), kept until then too.
+        owner_envs: []const *const ModuleEnv,
+        platform_requirements: ?Check.PlatformRequirementInput,
+        validation: Can.Validation,
+        deferred_imports: can.ImportResolution.Imports,
+        missing_public_types: []const []const u8,
+        typing_context: ?*checked_cache_entry.Context,
+        /// Told when the module's importers can start.
+        interface_ready: ?InterfaceReady = null,
+    };
+
+    pub const InterfaceReady = struct {
+        context: *anyopaque,
+        notify: *const fn (*anyopaque) Allocator.Error!void,
+    };
+
+    /// Resolve a module's references into its imports, then check everything
+    /// that reads imports only through their interfaces. The module is
+    /// consumed from the coordinator's environment only by
+    /// `finishModuleCheck`.
+    pub fn start(allocator: Allocator, io: std.Io, inputs: Inputs) TypeCheckModuleError!*ModuleCheck {
+        const env = inputs.env;
+        const builtin_indices = compiled_builtins.builtinIndices(can.CIR);
+        const reported_diagnostics = env.diagnosticCount();
+
+        // Resolve this module's deferred references into its imports before
+        // any checking reads them. The checked-module cache has already been
+        // probed and missed.
+        try can.resolveDeferredImports(env, .{
+            .imports = inputs.deferred_imports,
+            .reachable_envs = inputs.owner_envs,
+            .missing_public_types = inputs.missing_public_types,
+        });
+        const restored = if (inputs.typing_context) |context| try checked_cache_entry.restoreTyping(context, env) else null;
+
+        const self = try allocator.create(ModuleCheck);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .env = env,
+            .imported_envs = inputs.imported_envs,
+            .checker = undefined, // initialized below, at its final address
+            .module_envs = std.AutoHashMap(base.Ident.Idx, Can.AutoImportedType).init(allocator),
+            .reported_diagnostics = reported_diagnostics,
+        };
+        errdefer self.module_envs.deinit();
+        self.checker = try Check.initWithOwnerModules(
+            allocator,
+            &env.types,
+            env,
+            inputs.imported_envs,
+            inputs.owner_envs,
+            &self.module_envs,
+            .{
+                .bool_stmt = builtin_indices.bool_type,
+                .try_stmt = builtin_indices.try_type,
+                .str_stmt = builtin_indices.str_type,
+                .builtin_module = inputs.builtin_module_env,
+                .builtin_indices = builtin_indices,
+            },
+        );
+        errdefer self.checker.deinit();
+        self.checker.platform_requirements = inputs.platform_requirements;
+        self.checker.validation = inputs.validation;
+        self.checker.fixupTypeWriter();
+
+        if (restored) |metadata| {
+            try metadata.install(&self.checker, &inputs.typing_context.?.scope);
+            try env.types.seal();
+            self.work.typing_hits += 1;
+            self.typing_reused = true;
+        } else {
+            const timer = CheckingTimer.start(io);
+            if (try self.checker.checkInterface()) {
+                if (inputs.interface_ready) |observer| try observer.notify(observer.context);
+            }
+            try self.checker.checkBodies(false);
+            self.work.fresh_check_ns = timer.read(io);
+            self.work.fresh_checks += 1;
+        }
+        return self;
+    }
+
+    /// Destroy a check that will not finish, and the import list it holds.
+    pub fn abandon(self: *ModuleCheck) void {
+        self.allocator.free(self.imported_envs);
+        self.destroy();
+    }
+
+    pub fn destroy(self: *ModuleCheck) void {
+        self.checker.deinit();
+        self.destroyShell();
+    }
+
+    /// Release everything but the checker, which has moved out.
+    fn destroyShell(self: *ModuleCheck) void {
+        self.module_envs.deinit();
+        self.allocator.destroy(self);
+    }
+};
+
+/// Finish a module's check and publish its checked artifact, once every module
+/// it imports is completely checked. Consumes `module_check` on success.
+/// `artifact_alloc` owns the published checked artifact.
+pub fn finishModuleCheck(
+    module_check: *ModuleCheck,
+    artifact_alloc: Allocator,
+    builtin_artifact: CheckedArtifact.ModuleId,
     imported_artifacts: []const CheckedArtifact.PublishImportArtifact,
     available_artifacts: []const CheckedArtifact.ImportedModuleView,
-    platform_requirements: ?Check.PlatformRequirementInput,
     platform_requirement_context: ?CheckedArtifact.PlatformRequirementContextKey,
     explicit_roots: []const CheckedArtifact.ExplicitRootRequestInput,
     validation: Can.Validation,
     io: std.Io,
     ctfe_options: eval.CompileTimeFinalization.Options,
-    deferred_imports: can.ImportResolution.Imports,
-    missing_public_types: []const []const u8,
     typing_context: ?*checked_cache_entry.Context,
     detailed_publication_timing: bool,
 ) TypeCheckModuleError!TypeCheckOutput {
-    const builtin_indices = compiled_builtins.builtinIndices(can.CIR);
-
-    const module_builtin_ctx: Check.BuiltinContext = .{
-        .bool_stmt = builtin_indices.bool_type,
-        .try_stmt = builtin_indices.try_type,
-        .str_stmt = builtin_indices.str_type,
-        .builtin_module = builtin_module_env,
-        .builtin_indices = builtin_indices,
-    };
-
-    // Create module_envs map for explicit imported modules used during canonicalization
-    var module_envs_map = std.AutoHashMap(base.Ident.Idx, Can.AutoImportedType).init(check_alloc);
-    errdefer module_envs_map.deinit();
-
-    const owner_envs = if (typing_context) |context| context.owner_envs else try buildCheckOwnerEnvs(
-        check_alloc,
-        imported_envs,
-        imported_artifacts,
-        available_artifacts,
-        platform_requirements,
-    );
-    defer if (typing_context == null) check_alloc.free(owner_envs);
-
-    // Resolve this module's deferred references into its imports before any
-    // checking reads them. The imports have completed and the checked-module
-    // cache has already been probed and missed.
-    try can.resolveDeferredImports(env, .{
-        .imports = deferred_imports,
-        .reachable_envs = owner_envs,
-        .missing_public_types = missing_public_types,
-    });
-
-    const restored = if (typing_context) |context| try checked_cache_entry.restoreTyping(context, env) else null;
-
-    var checker = try Check.initWithOwnerModules(
-        check_alloc,
-        &env.types,
-        env,
-        imported_envs,
-        owner_envs,
-        &module_envs_map,
-        module_builtin_ctx,
-    );
-    checker.platform_requirements = platform_requirements;
-    checker.validation = validation;
-    checker.fixupTypeWriter();
-    errdefer checker.deinit();
-
-    // For app modules with platform requirements, defer finalizing numeric defaults
-    // until after platform requirements are checked, so numeric literals can be
-    // constrained by platform types (e.g., I64) before defaulting to Dec.
-    // TODO: re-enable defer_numeric_defaults once ModuleEnv has the field
-    var work: CheckingWork = .{};
-    if (restored) |metadata| {
-        try metadata.install(&checker, &typing_context.?.scope);
-        try env.types.seal();
-        work.typing_hits += 1;
-    } else {
+    const env = module_check.env;
+    const imported_envs = module_check.imported_envs;
+    const checker = &module_check.checker;
+    if (!module_check.typing_reused) {
         const timer = CheckingTimer.start(io);
-        try checker.checkFile();
-        work.fresh_check_ns = timer.read(io);
-        work.fresh_checks += 1;
+        try checker.finishFile();
+        module_check.work.fresh_check_ns += timer.read(io);
     }
 
     const typing_metadata = if (typing_context) |context|
-        try checked_cache_entry.captureMetadata(artifact_alloc, &checker, &context.scope)
+        try checked_cache_entry.captureMetadata(artifact_alloc, checker, &context.scope)
     else
         null;
     errdefer if (typing_metadata) |metadata| metadata.deinit(artifact_alloc);
 
-    module_envs_map.deinit();
-
     if (!importedArtifactsCoverImportedEnvs(imported_envs, imported_artifacts)) {
-        base.invariant("compile.typeCheckModule received an imported module environment without its checked artifact", .{});
+        base.invariant("compile.finishModuleCheck received an imported module environment without its checked artifact", .{});
     }
 
     const publication_timer = CheckingTimer.start(io);
-    var checked_artifact = try publishCheckedArtifactFromCheckedModule(
+    const checked_artifact = try publishCheckedArtifactFromCheckedModule(
         artifact_alloc,
         env,
         imported_envs,
@@ -639,20 +668,21 @@ pub fn typeCheckModule(
             .ctfe_options = ctfe_options,
             .evaluation_phase = .post_frontend,
             .validation = validation,
-            .timing = if (detailed_publication_timing) &work.publication_steps else null,
+            .timing = if (detailed_publication_timing) &module_check.work.publication_steps else null,
         },
     );
-    errdefer checked_artifact.deinit(artifact_alloc);
-    work.publication_ns = publication_timer.read(io);
-    work.publications += 1;
+    module_check.work.publication_ns = publication_timer.read(io);
+    module_check.work.publications += 1;
 
-    return .{
-        .checking_work = work,
-        .checker = checker,
+    const output = TypeCheckOutput{
+        .checking_work = module_check.work,
+        .checker = checker.*,
         .publication = checked_artifact,
         .typing_metadata = typing_metadata,
-        .typing_reused = restored != null,
+        .typing_reused = module_check.typing_reused,
     };
+    module_check.destroyShell();
+    return output;
 }
 
 /// Publish a checked artifact whose module environment is owned by checked source.

@@ -67,6 +67,23 @@ pub fn exposed(self: Self, name: []const u8) ?collections.ExposedItemTarget {
     return self.env.getExposedTargetById(self.env.common.findIdent(name) orelse return null);
 }
 
+/// The declaration a type module's own name denotes, or null for any other
+/// module.
+pub fn mainType(self: Self) ?CIR.Statement.Idx {
+    return if (self.interface) |interface| interface.main_type.get() else sourceMainType(self.env);
+}
+
+/// `mainType`, read from the module's own syntax. A module's name is its
+/// identity as a dependency and can include a path, so the declaration is
+/// found by the name its source gives it.
+pub fn sourceMainType(env: *const ModuleEnv) ?CIR.Statement.Idx {
+    const name = switch (env.module_kind) {
+        .type_module => |name| name,
+        .default_app, .app, .package, .platform, .hosted, .module, .malformed => return null,
+    };
+    return @fromBackingInt(env.getExposedTypeNodeIndexById(name) orelse return null);
+}
+
 /// The method the type declared at `owner` declares under `name`.
 pub fn method(self: Self, owner: u32, name: []const u8) ?ModuleEnv.MethodBinding {
     if (self.interface) |interface| return interface.method(owner, name);
