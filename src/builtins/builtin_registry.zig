@@ -266,7 +266,8 @@ pub const BuiltinFn = enum {
         /// costs more than the work, but each copy also carries the arguments
         /// of an out-of-line slow path, which a size build does not pay for.
         speed_build,
-        /// Every build. A copy is about as small as a call.
+        /// Every build. On the paths that run it most, with the list already
+        /// proved unique, a copy is about as small as a call.
         every_build,
     };
 

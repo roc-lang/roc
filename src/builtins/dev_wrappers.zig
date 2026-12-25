@@ -977,7 +977,7 @@ pub fn roc_builtins_list_replace(out: *RocList, list_bytes: ?[*]u8, list_len: us
         const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
         out.* = @call(.always_inline, listReplace, .{ l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, out_element, &copy_fallback, roc_ops });
     } else {
-        out.* = @call(.always_inline, listReplace, .{ l, alignment, index, element, element_width, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), out_element, &copy_fallback, roc_ops });
+        out.* = @call(.always_inline, listReplace, .{ l, alignment, index, element, element_width, false, null, &rcNone, null, &rcNone, out_element, &copy_fallback, roc_ops });
     }
 }
 
@@ -991,7 +991,7 @@ pub fn roc_builtins_list_set(out: *RocList, list_bytes: ?[*]u8, list_len: usize,
         const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
         out.* = @call(.always_inline, listSet, .{ l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops });
     } else {
-        out.* = @call(.always_inline, listSet, .{ l, alignment, index, element, element_width, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), update_mode, &copy_fallback, roc_ops });
+        out.* = @call(.always_inline, listSet, .{ l, alignment, index, element, element_width, false, null, &rcNone, null, &rcNone, update_mode, &copy_fallback, roc_ops });
     }
 }
 
@@ -1005,7 +1005,7 @@ pub fn roc_builtins_list_swap(out: *RocList, list_bytes: ?[*]u8, list_len: usize
         const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
         out.* = @call(.always_inline, listSwap, .{ l, alignment, element_width, index_1, index_2, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops });
     } else {
-        out.* = @call(.always_inline, listSwap, .{ l, alignment, element_width, index_1, index_2, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), update_mode, &copy_fallback, roc_ops });
+        out.* = @call(.always_inline, listSwap, .{ l, alignment, element_width, index_1, index_2, false, null, &rcNone, null, &rcNone, update_mode, &copy_fallback, roc_ops });
     }
 }
 
