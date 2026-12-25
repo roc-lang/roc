@@ -11653,7 +11653,7 @@ const KeptFieldShape = enum {
     sound,
     /// The container also releases the field it gave up.
     releases_given_up,
-    /// The kept field is supplied twice.
+    /// The kept field is supplied twice and released once.
     supplied_twice,
     /// The kept field is retained through an ordinary read.
     unstamped,
@@ -11702,7 +11702,7 @@ fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedErro
         .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
         .supplied_twice => {
             try testing.expectError(error.Certification, f.certify());
-            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
+            try testing.expect(std.mem.find(u8, f.diag.message(), "left stored units unspent") != null);
         },
     }
 }
@@ -11715,7 +11715,7 @@ test "certify rejects a whole-move site whose container also releases the field 
     try keptFieldSite(.releases_given_up);
 }
 
-test "certify rejects a field supplied twice to one dismantling unit" {
+test "certify rejects a field supplied twice and released once" {
     try keptFieldSite(.supplied_twice);
 }
 
