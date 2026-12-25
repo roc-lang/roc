@@ -310,9 +310,9 @@ NO CHANGE
 								(p-assign (ident "state")))))))
 			(e-tuple
 				(elems
-					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 449)
+					(e-dispatch-call (method "to_u8_wrap") (constraint-fn-var 454)
 						(receiver
-							(e-dispatch-call (method "rem_by") (constraint-fn-var 448)
+							(e-dispatch-call (method "rem_by") (constraint-fn-var 453)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "state"))))
@@ -322,7 +322,7 @@ NO CHANGE
 					(e-record
 						(fields
 							(field (name "state")
-								(e-dispatch-call (method "plus") (constraint-fn-var 450)
+								(e-dispatch-call (method "plus") (constraint-fn-var 455)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "state"))))
@@ -342,7 +342,7 @@ NO CHANGE
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 454)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 448)
 							(receiver
 								(e-field-access
 									(receiver
@@ -358,7 +358,7 @@ NO CHANGE
 				(if-else
 					(e-tag (name "Ok")
 						(args
-							(e-dispatch-call (method "u8") (constraint-fn-var 457)
+							(e-dispatch-call (method "u8") (constraint-fn-var 451)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "seed"))))
@@ -400,7 +400,7 @@ NO CHANGE
 							(e-record
 								(fields
 									(field (name "state")
-										(e-dispatch-call (method "plus") (constraint-fn-var 451)
+										(e-dispatch-call (method "plus") (constraint-fn-var 456)
 											(receiver
 												(e-lookup-local
 													(p-assign (ident "state"))))
@@ -443,7 +443,7 @@ NO CHANGE
 					(e-if
 						(if-branches
 							(if-branch
-								(e-dispatch-call (method "is_gt") (constraint-fn-var 454)
+								(e-dispatch-call (method "is_gt") (constraint-fn-var 448)
 									(receiver
 										(e-call (constraint-fn-var 502)
 											(e-lookup-external
