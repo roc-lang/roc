@@ -157,6 +157,15 @@ pub const Child = struct {
     }
 };
 
+/// Record which signals Roc inherited as ignored, as `nohup` arranges. Call
+/// this when Roc starts: LLVM's own handlers replace ignored signals too.
+pub fn recordInherited() void {
+    if (comptime is_windows) return;
+    for (handled_signals, &state.inherited_ignored) |signal, *ignored| {
+        ignored.* = dispositionOf(signal) == posix.SIG.IGN;
+    }
+}
+
 /// Whether a signal arrived while a child was registered.
 pub fn received(signal: posix.SIG) bool {
     if (comptime is_windows) return false;
@@ -191,7 +200,9 @@ const State = struct {
     /// Signals that arrived during a spawn, to act on once it finishes.
     held_back: [handled_signals.len]bool = @splat(false),
     received: [handled_signals.len]bool = @splat(false),
-    /// What each signal that the handler stands in for did before.
+    /// The signals that were already ignored when Roc started.
+    inherited_ignored: [handled_signals.len]bool = @splat(false),
+    /// What each signal did before children were registered, unless unchanged.
     replaced: [handled_signals.len]?posix.Sigaction = @splat(null),
     /// The process the registry belongs to.
     owner: if (is_windows) void else posix.pid_t = if (is_windows) {} else 0,
@@ -249,9 +260,9 @@ fn dispositionOf(signal: posix.SIG) ?posix.Sigaction.handler_fn {
     return current.handler.handler;
 }
 
-/// Handle the signals, except one that is ignored (e.g. by `nohup`), which
-/// stays ignored in Roc and in its children. Starting a program resets a
-/// handled signal to its default action.
+/// Handle the signals, except one that is ignored now or was when Roc started
+/// (e.g. by `nohup`), which is ignored in Roc and in its children. Starting a
+/// program resets a handled signal to its default action.
 ///
 /// LLVM may have installed handlers of its own, which delete the files it has
 /// not finished writing. Roc never runs LLVM while a child is registered, so
@@ -259,14 +270,19 @@ fn dispositionOf(signal: posix.SIG) ?posix.Sigaction.handler_fn {
 fn claimSignals() void {
     if (comptime is_windows) return;
     state.owner = std.c.getpid();
-    for (handled_signals, &state.replaced) |signal, *replaced| {
+    for (handled_signals, state.inherited_ignored, &state.replaced) |signal, inherited_ignored, *replaced| {
         if (dispositionOf(signal) == posix.SIG.IGN) continue;
-        var previous: posix.Sigaction = undefined;
-        posix.sigaction(signal, &.{
+        const action: posix.Sigaction = if (inherited_ignored) .{
+            .handler = .{ .handler = posix.SIG.IGN },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        } else .{
             .handler = .{ .sigaction = &handleSignal },
             .mask = posix.sigemptyset(),
             .flags = posix.SA.RESTART | posix.SA.SIGINFO,
-        }, &previous);
+        };
+        var previous: posix.Sigaction = undefined;
+        posix.sigaction(signal, &action, &previous);
         replaced.* = previous;
     }
 }
@@ -400,6 +416,28 @@ test "signals do what they did before once no child is registered" {
     var missing: Child = .{ .kind = .compiler };
     try std.testing.expectError(error.FileNotFound, spawnForTest(&missing, &.{"/nonexistent/program"}));
     try std.testing.expectEqual(posix.SIG.DFL, dispositionOf(.TERM));
+}
+
+test "a signal inherited as ignored is ignored while a child runs, whatever replaced it since" {
+    if (comptime is_windows) return error.SkipZigTest;
+
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    const default: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+    var original: posix.Sigaction = undefined;
+    posix.sigaction(.HUP, &ignore, &original);
+    defer {
+        posix.sigaction(.HUP, &original, null);
+        recordInherited();
+    }
+    recordInherited();
+    posix.sigaction(.HUP, &default, null);
+
+    var app: Child = .{ .kind = .app };
+    var process = try spawnForTest(&app, &.{"true"});
+    try std.testing.expect(dispositionOf(.HUP) == posix.SIG.IGN);
+    _ = try app.wait(&process, std.testing.io);
+    app.release();
+    try std.testing.expect(dispositionOf(.HUP) == posix.SIG.DFL);
 }
 
 test "terminating a child ends it" {

@@ -1169,6 +1169,9 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
     // does not, the process keeps the default crash behavior, as worker threads do.
     _ = base.stack_overflow.installForCurrentThread();
 
+    // Must come before anything runs LLVM.
+    child_signals.recordInherited();
+
     var gpa_tracy: tracy.TracyAllocator(null) = undefined;
     var gpa, const is_safe = gpa: {
         // Debug builds use the leak-checking debug allocator; -Ddebug-gpa forces it
