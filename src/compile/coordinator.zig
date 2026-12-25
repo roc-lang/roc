@@ -3793,7 +3793,11 @@ pub const Coordinator = struct {
         if (has_workers) {
             _ = self.inflight.fetchAdd(1, .monotonic);
         }
-        self.task_channel.sendGrowable(task) catch |err| switch (err) {
+        // A check that only has to finish holds its whole checker until it
+        // does, so it goes ahead of every check that has not started.
+        const finishes_check = task == .type_check and task.type_check.part == .finish;
+        const sent = if (finishes_check) self.task_channel.sendGrowableFirst(task) else self.task_channel.sendGrowable(task);
+        sent catch |err| switch (err) {
             error.Closed => {
                 if (has_workers) {
                     _ = self.inflight.fetchSub(1, .monotonic);
