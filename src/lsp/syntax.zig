@@ -29,7 +29,6 @@ const doc_comments = @import("doc_comments.zig");
 const rename_rules = @import("rename.zig");
 const code_action = @import("code_action.zig");
 const source_symbols = @import("source_symbols.zig");
-const TypeNames = @import("type_names.zig").TypeNames;
 
 const BuildEnv = compile.BuildEnv;
 const CacheManager = compile.CacheManager;
@@ -2517,9 +2516,9 @@ pub const SyntaxChecker = struct {
     /// parameter list.
     fn annotationInsertion(
         self: *SyntaxChecker,
+        build: *DocumentBuild,
         module_env: *ModuleEnv,
         binding: cir_queries.UnannotatedBinding,
-        type_names: *TypeNames,
         type_writer: *types.TypeWriter,
         eol: []const u8,
     ) Allocator.Error!?AnnotationEdit {
@@ -2537,6 +2536,7 @@ pub const SyntaxChecker = struct {
         // under it is the name to write the annotation for.
         const name = module_env.common.source[binding.region.start.offset..binding.region.end.offset];
 
+        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
         var place = type_names.at(binding.region.start.offset);
         const annotation = type_writer.writeAnnotation(ModuleEnv.varFrom(binding.pattern), place.annotationSource()) catch |err| switch (err) {
             // The writer writes only to memory.
@@ -2616,7 +2616,6 @@ pub const SyntaxChecker = struct {
         defer type_writer.deinit();
         var annotation_writer = try module_env.initTypeWriter();
         defer annotation_writer.deinit();
-        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
 
         for (bindings.items) |binding| {
             type_writer.reset();
@@ -2634,7 +2633,7 @@ pub const SyntaxChecker = struct {
             // an annotation written above anything else lands where it does
             // not belong, in a lambda's parameter list most of all.
             const edit = if (binding.is_declaration)
-                try self.annotationInsertion(module_env, binding, type_names, &annotation_writer, eol)
+                try self.annotationInsertion(&build, module_env, binding, &annotation_writer, eol)
             else
                 null;
             errdefer if (edit) |unused| self.allocator.free(unused.new_text);
@@ -2774,7 +2773,6 @@ pub const SyntaxChecker = struct {
 
         var type_writer = try module_env.initTypeWriter();
         defer type_writer.deinit();
-        const type_names = try build.handle.typeNames(module_env, build.absolute_path);
 
         for (bindings.items) |target| {
             // A lambda parameter and a destructured field are bindings too,
@@ -2782,7 +2780,7 @@ pub const SyntaxChecker = struct {
             // above what that line declares.
             if (!target.is_declaration) continue;
 
-            const edit = try self.annotationInsertion(module_env, target, type_names, &type_writer, eol) orelse continue;
+            const edit = try self.annotationInsertion(build, module_env, target, &type_writer, eol) orelse continue;
             errdefer self.allocator.free(edit.new_text);
 
             const name = module_env.common.source[target.region.start.offset..target.region.end.offset];

@@ -117,6 +117,12 @@ fn typeVariables() integration_spec.SpecError!void {
         \\    }
         \\}
         \\
+        \\same : _a -> _a
+        \\same = |x| {
+        \\    again = x
+        \\    again
+        \\}
+        \\
         \\wrap = |x| {
         \\    list = [x]
         \\    only = x
@@ -126,12 +132,14 @@ fn typeVariables() integration_spec.SpecError!void {
         \\expect uniq([1.U8, 1]) == 1
         \\expect swap(1.U8, 2.U8) == (2, 1)
         \\expect show(1.U8) == "1"
+        \\expect same(1.U8) == 1
         \\expect wrap(1.U8) == [1]
         \\
     ++ main_source, &.{
         .{ .line = "uniq = ", .annotation = "List(item) -> U64 where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]" },
         .{ .line = "swap = ", .annotation = "b, c -> (c, b)" },
         .{ .line = "    both = ", .annotation = "List(a)" },
+        .{ .line = "    again = ", .annotation = "_a" },
         .{ .line = "wrap = ", .annotation = "item -> List(item)" },
         // `wrap` has no annotation to introduce a name for its variable.
         .{ .line = "    list = ", .annotation = "List(_)" },

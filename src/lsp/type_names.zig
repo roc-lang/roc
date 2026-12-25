@@ -15,8 +15,6 @@ const parse = @import("parse");
 const types = @import("types");
 const compile = @import("compile");
 const module_lookup = @import("module_lookup.zig");
-const CirVisitor = @import("cir_visitor.zig").CirVisitor;
-const VisitAction = @import("cir_visitor.zig").VisitAction;
 
 const Allocator = std.mem.Allocator;
 const CIR = can.CIR;
@@ -101,13 +99,13 @@ pub const TypeNames = struct {
             }
         }
 
-        var walk = ImportWalk{ .names = self, .decls = &import_decls };
-        var visitor = CirVisitor(ImportWalk).init(&walk, .{ .visit_stmt_pre = ImportWalk.statement });
-        for (env.store.sliceDefs(env.all_defs)) |def_idx| {
-            visitor.walkExpr(&env.store, env.store.getDef(def_idx).expr);
+        // Imports are top-level statements.
+        for (env.store.sliceStatements(env.all_statements)) |stmt_idx| {
+            const stmt = env.store.getSourceStatement(stmt_idx);
+            if (stmt != .s_import) continue;
+            const decl_idx = import_decls.get(.of(env.store.getStatementRegion(stmt_idx))) orelse continue;
+            try self.addImport(decl_idx, stmt_idx, stmt.s_import);
         }
-        visitor.walkModule(&env.store, env.all_statements);
-        if (walk.oom) |err| return err;
         return self;
     }
 
@@ -115,23 +113,6 @@ pub const TypeNames = struct {
         self.arena.deinit();
         gpa.destroy(self);
     }
-
-    const ImportWalk = struct {
-        names: *TypeNames,
-        decls: *const std.AutoHashMapUnmanaged(RegionKey, DeclIndex.DeclIdx),
-        oom: ?Allocator.Error = null,
-
-        fn statement(self: *ImportWalk, stmt_idx: CIR.Statement.Idx, stmt: CIR.Statement) VisitAction {
-            if (stmt != .s_import) return .continue_traversal;
-            const region = self.names.env.store.getStatementRegion(stmt_idx);
-            const decl_idx = self.decls.get(.of(region)) orelse return .continue_traversal;
-            self.names.addImport(decl_idx, stmt_idx, stmt.s_import) catch |err| {
-                self.oom = err;
-                return .stop;
-            };
-            return .continue_traversal;
-        }
-    };
 
     fn addImport(self: *TypeNames, decl: DeclIndex.DeclIdx, statement: CIR.Statement.Idx, import: @FieldType(CIR.Statement, "s_import")) Allocator.Error!void {
         const arena = self.arena.allocator();
@@ -332,7 +313,7 @@ pub const TypeNames = struct {
         var scratch: std.ArrayList(u8) = .empty;
 
         for (imports.items) |import| {
-            const exposes = self.env.store.getStatement(import.statement).s_import.exposes;
+            const exposes = self.env.store.getSourceStatement(import.statement).s_import.exposes;
             for (self.env.store.sliceExposedItems(exposes)) |item_idx| {
                 const item = self.env.store.getExposedItem(item_idx);
                 if (item.target != decl.statement) continue;
