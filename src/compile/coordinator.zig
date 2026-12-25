@@ -7398,6 +7398,21 @@ pub const Coordinator = struct {
         return self.getExternalEnv(pkg.name, import_name);
     }
 
+    /// What `mod`'s import named `import_name` selected, as canonicalization
+    /// was told it. Null when that import did not resolve to a checked module.
+    pub fn importedTarget(self: *Coordinator, pkg: *PackageState, mod: *const ModuleState, import_name: []const u8) ?can.ImportResolution.ResolvedImport.Available {
+        const env = self.importedModuleEnv(pkg, mod, import_name) orelse return null;
+        for (mod.external_imports.items) |edge| {
+            if (!std.mem.eql(u8, edge.import_name, import_name)) continue;
+            return switch ((edge.target orelse return null).public_target.selection) {
+                .type_decl => |statement| .{ .module_env = env, .selected_type_decl = statement },
+                .whole_module => .{ .module_env = env },
+                .missing_nested_type, .unresolved_nested_type => null,
+            };
+        }
+        return .{ .module_env = env };
+    }
+
     fn localImportModuleId(mod: *const ModuleState, import_name: []const u8) ?ModuleId {
         for (mod.imports.items) |edge| {
             if (std.mem.eql(u8, edge.import_name, import_name)) return edge.module_id;

@@ -3124,6 +3124,18 @@ pub const BuildEnv = struct {
         return null;
     }
 
+    /// What the module at `importer_path` imports as `import_name`.
+    pub fn importedTarget(self: *BuildEnv, importer_path: []const u8, import_name: []const u8) ?can.ImportResolution.ResolvedImport.Available {
+        const coord = self.coordinator orelse return null;
+        var packages = coord.packages.valueIterator();
+        while (packages.next()) |pkg| {
+            for (pkg.*.modules.items) |*mod| {
+                if (std.mem.eql(u8, mod.path, importer_path)) return coord.importedTarget(pkg.*, mod, import_name);
+            }
+        }
+        return null;
+    }
+
     pub fn findModuleByPath(self: *BuildEnv, path: []const u8) ?*coordinator_mod.ModuleState {
         const coord = self.coordinator orelse return null;
         var pkg_it = coord.packages.iterator();

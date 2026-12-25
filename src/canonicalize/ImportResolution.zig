@@ -911,11 +911,7 @@ const Resolver = struct {
         self: *Resolver,
         available: ResolvedImport.Available,
     ) std.mem.Allocator.Error!?u32 {
-        if (available.selected_type_decl) |decl| {
-            return available.module_env.getExposedNodeIndexByStatementIdx(decl);
-        }
-        const main_text = importPrefix(available).text orelse return null;
-        return try self.exposedTypeNode(available.module_env, .{}, main_text);
+        return importedTypeNode(self.env.gpa, &self.scratch, available, null);
     }
 
     /// Read an `import "path" as name` file and bind its contents, recording
@@ -1271,6 +1267,25 @@ fn declPrefix(other: *const ModuleEnv, node_idx: u32) ?[]const u8 {
 pub fn hostedTarget(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), env: *const ModuleEnv, path: []const u8) std.mem.Allocator.Error!?u32 {
     const target = try lookupExposed(gpa, scratch, env, .{}, path) orelse return null;
     return target.valueDefNode();
+}
+
+/// The type declaration a source name reaches through an import: the one the
+/// import's own name denotes when `path` is null, and otherwise the one a
+/// dotted `path` written after that name denotes in the imported module.
+pub fn importedTypeNode(
+    gpa: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    available: ResolvedImport.Available,
+    path: ?[]const u8,
+) std.mem.Allocator.Error!?u32 {
+    const prefix = importPrefix(available);
+    const target = if (path) |nested|
+        try lookupExposed(gpa, scratch, available.module_env, prefix, nested)
+    else if (available.selected_type_decl) |decl|
+        return available.module_env.getExposedNodeIndexByStatementIdx(decl)
+    else
+        try lookupExposed(gpa, scratch, available.module_env, .{}, prefix.text orelse return null);
+    return (target orelse return null).typeDeclNode();
 }
 
 fn lookupExposed(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), other: *const ModuleEnv, prefix: Prefix, path: []const u8) std.mem.Allocator.Error!?collections.ExposedItemTarget {

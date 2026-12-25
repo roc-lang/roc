@@ -40,6 +40,21 @@ pub const FROM_NUMERAL_METHOD_NAME = "from_numeral";
 /// Method name a type provides to be built from a quoted literal
 pub const FROM_QUOTE_METHOD_NAME = "from_quote";
 
+/// The words reserved everywhere in a Roc file, none of which can be a name.
+/// The tokenizer's keyword table covers exactly these.
+pub const reserved_words = [_][]const u8{
+    "and",  "as", "break",  "crash", "dbg",   "else", "expect", "expect!", "exposing", "for",
+    "for!", "if", "import", "in",    "match", "or",   "return", "var",     "where",    "while",
+};
+
+/// Whether identifier text is a word the language reserves.
+pub fn isReservedWord(text: []const u8) bool {
+    for (reserved_words) |word| {
+        if (textEql(word, text)) return true;
+    }
+    return false;
+}
+
 /// Compare two identifier texts exactly.
 pub fn textEql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);

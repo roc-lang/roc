@@ -12,6 +12,8 @@ const types_mod = @import("types.zig");
 const import_mapping_mod = @import("import_mapping.zig");
 
 const TypesStore = @import("store.zig").Store;
+const ResolvedVarDesc = @import("store.zig").ResolvedVarDesc;
+const ModuleIdentity = base.ModuleIdentity;
 const Allocator = std.mem.Allocator;
 const Var = types_mod.Var;
 const Content = types_mod.Content;
@@ -130,8 +132,31 @@ visible_identifier_count: ?u32 = null,
 test_constraint_comparisons: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 /// Rendering and occurrence-counting visits, including requirement collection.
 test_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+/// Set while rendering a type as an annotation a program can contain
+/// (`writeAnnotation`), rather than as text for a reader.
+annotation_source: ?AnnotationSource = null,
 /// The allocator used to create owned fields
 gpa: std.mem.Allocator,
+
+/// The declaration of a nominal type or type alias.
+pub const TypeDecl = struct {
+    /// The declaring module, in the rendered type store's identity table.
+    origin_module: ModuleIdentity.Idx,
+    /// The declaration's statement in that module.
+    statement: u32,
+};
+
+/// What the source around an annotation lets it say.
+pub const AnnotationSource = struct {
+    ctx: *anyopaque,
+    /// The text that names a declaration there, or null when none does. The
+    /// text outlives the rendering.
+    typeName: *const fn (ctx: *anyopaque, decl: TypeDecl) std.mem.Allocator.Error!?[]const u8,
+    /// Whether every generalized variable of the type is one the annotated
+    /// definition quantifies. Inside a function body it may instead belong to
+    /// a definition around it, and an annotation cannot name that one.
+    quantifies: bool,
+};
 
 /// Resolves a defaulted field identity to source text for display.
 pub const DefaultSourceFn = *const fn (ctx: *const anyopaque, id: types_mod.DefaultId) ?[]const u8;
@@ -508,6 +533,175 @@ pub fn writeIntoAtPolarity(self: *TypeWriter, into: *std.array_list.Managed(u8),
     }
 }
 
+/// Renders the type a definition was inferred to have as an annotation for
+/// that definition, or returns null when an annotation could say nothing.
+///
+/// Writing the annotation must change nothing about the program. A part that
+/// the source cannot spell, or that says less when it is written than it does
+/// when it is inferred, is therefore written `_`, which leaves exactly that
+/// part to inference (`annotationCanSay`).
+pub fn writeAnnotation(self: *TypeWriter, var_: Var, source: AnnotationSource) error{ OutOfMemory, WriteFailed }!?[]const u8 {
+    self.annotation_source = source;
+    defer self.annotation_source = null;
+    try self.write(var_, .one_line);
+    const text = self.get();
+    return if (std.mem.eql(u8, text, "_")) null else text;
+}
+
+/// Whether an annotation written where `source` describes can state this node
+/// of a type and mean exactly what inference found. The node's children are
+/// asked for themselves.
+fn annotationCanSay(self: *TypeWriter, source: AnnotationSource, resolved: ResolvedVarDesc, root_var: Var) std.mem.Allocator.Error!bool {
+    // An annotation cannot refer back to a type it is in the middle of.
+    if (self.hasSeenVar(resolved.var_)) return false;
+    const flags = resolved.desc.flags;
+    switch (resolved.desc.content) {
+        .err, .field_presence => return false,
+        // Only an enclosing annotation introduces a rigid variable, and its
+        // names are in scope in the body it annotates. One without a name is
+        // that annotation's anonymous `..`.
+        .rigid => |rigid| return isSourceName(self.getIdent(rigid.name)),
+        .flex => |flex| {
+            if (!source.quantifies or resolved.desc.rank != .generalized) return false;
+            // The rest of a record or tag union is spelled only as that
+            // row's `..`, and the row it ends is left to inference.
+            if (flags.requires_record_row or flags.requires_tag_row or self.holdsOpenRowValue(resolved.var_)) return false;
+            // A literal's own requirement is not on its type yet.
+            return flex.literal == .none;
+        },
+        .alias => |alias| {
+            const statement = alias.source_decl.toOptional() orelse return false;
+            return try source.typeName(source.ctx, .{ .origin_module = alias.origin_module, .statement = statement }) != null;
+        },
+        .structure => |flat| switch (flat) {
+            .nominal_type => |nominal| return try source.typeName(source.ctx, .{ .origin_module = nominal.origin_module, .statement = nominal.statement() }) != null,
+            .tuple, .fn_pure, .fn_effectful => return true,
+            .fn_unbound => |func| return self.annotationCanSayEffect(func, resolved.var_, root_var),
+            // Written out, a record or tag union is plain: no use can make it
+            // a nominal type any more (design.md "Uncommitted Record Tails").
+            .empty_record, .empty_tag_union => return self.types.rowLift(resolved) == .committed,
+            .record => |record| {
+                if (self.types.rowLift(resolved) != .committed) return false;
+                return self.annotationCanSayRecordRow(record);
+            },
+            .tag_union => |tag_union| {
+                if (self.types.rowLift(resolved) != .committed) return false;
+                return self.annotationCanSayTagRow(source, tag_union, root_var);
+            },
+        },
+    }
+}
+
+/// Whether an annotation can write the arrow of a function whose effect
+/// follows from its dependencies. Each arrow decides the effect, so it can be
+/// written only where no use still chooses it.
+fn annotationCanSayEffect(self: *TypeWriter, func: Func, var_: Var, root_var: Var) std.mem.Allocator.Error!bool {
+    if (try self.effects.resolve(self.types, var_) != .unresolved) return true;
+    if (self.isPureMethodRequirement(func, var_)) return true;
+    const deps = self.types.sliceVars(func.effect_deps);
+    if (deps.len == 0) {
+        // A function defined with no dependency performs no effect. One the
+        // definition was handed has none either, and is its caller's choice.
+        return self.polarity == .pos and try self.countVarOccurrences(var_, root_var) <= 1;
+    }
+    for (deps) |dep| {
+        if (try self.effects.resolve(self.types, dep) == .pure) continue;
+        const resolved = self.types.resolveVar(dep);
+        switch (resolved.desc.content) {
+            .structure => |flat| switch (flat) {
+                .fn_unbound => |method| if (!self.isPureMethodRequirement(method, resolved.var_)) return false,
+                .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => return false,
+            },
+            .flex, .rigid, .alias, .field_presence, .err => return false,
+        }
+    }
+    return true;
+}
+
+/// Whether `method_var` is the type of a method required of a variable in its
+/// own signature, under a name without the `!` that an effectful function's
+/// name has to end in.
+fn isPureMethodRequirement(self: *const TypeWriter, func: Func, method_var: Var) bool {
+    for (self.types.sliceVars(func.args)) |arg| {
+        if (self.requiresPureMethod(arg, method_var)) return true;
+    }
+    return self.requiresPureMethod(func.ret, method_var);
+}
+
+fn requiresPureMethod(self: *const TypeWriter, dispatcher: Var, method_var: Var) bool {
+    const constraints = switch (self.types.resolveVar(dispatcher).desc.content) {
+        .flex => |flex| flex.constraints,
+        .rigid => |rigid| rigid.constraints,
+        .alias, .structure, .field_presence, .err => return false,
+    };
+    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
+        if (self.types.resolveVar(constraint.fn_var).var_ != method_var) continue;
+        if (!std.mem.endsWith(u8, self.getIdent(constraint.fn_name), "!")) return true;
+    }
+    return false;
+}
+
+/// Whether a committed record row can be written in full: it is closed, and
+/// no field has a default, which only a nominal type's declaration can give.
+fn annotationCanSayRecordRow(self: *TypeWriter, record: Record) bool {
+    var row = record;
+    while (true) {
+        for (self.types.getRecordFieldsSlice(row.fields).items(.presence)) |presence| {
+            const presence_var = presence.presenceVar() orelse continue;
+            switch (self.types.resolveVar(presence_var).desc.content) {
+                .field_presence => |kind| switch (kind) {
+                    .required, .optional => {},
+                    .defaulted => return false,
+                },
+                .flex, .rigid, .alias, .structure, .err => return false,
+            }
+        }
+        var ext = self.types.resolveVar(row.ext).desc.content;
+        while (ext == .alias) ext = self.types.resolveVar(self.types.getAliasBackingVar(ext.alias)).desc.content;
+        switch (ext) {
+            .structure => |flat| switch (flat) {
+                .empty_record => return true,
+                .record => |next| row = next,
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union, .empty_tag_union => return false,
+            },
+            .flex, .rigid, .alias, .field_presence, .err => return false,
+        }
+    }
+}
+
+/// Whether a committed tag row's end can be written: it is closed, or it is
+/// open and nothing else in the type shares or constrains what it is open to.
+fn annotationCanSayTagRow(self: *TypeWriter, source: AnnotationSource, tag_union: TagUnion, root_var: Var) std.mem.Allocator.Error!bool {
+    var ext_var = tag_union.ext;
+    while (true) {
+        const ext = self.types.resolveVar(ext_var);
+        switch (ext.desc.content) {
+            .alias => |alias| ext_var = self.types.getAliasBackingVar(alias),
+            .structure => |flat| switch (flat) {
+                .empty_tag_union => return true,
+                .tag_union => |next| ext_var = next.ext,
+                .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return false,
+            },
+            .flex => |flex| {
+                if (flex.constraints.len() > 0 or try self.countVarOccurrences(ext.var_, root_var) > 1) return false;
+                // An output position is open without saying so. An input
+                // position says `..`, which the definition must quantify.
+                return switch (self.polarity) {
+                    .pos => true,
+                    .neg => source.quantifies and ext.desc.rank == .generalized,
+                };
+            },
+            .rigid, .field_presence, .err => return false,
+        }
+    }
+}
+
+/// Whether a variable's name is one the source wrote, rather than one the
+/// compiler made for a variable the source left anonymous.
+fn isSourceName(name: []const u8) bool {
+    return name.len > 0 and name[0] != '#';
+}
+
 /// Writes `method_var`, a method type `receiver` is required to have, with a
 /// where clause for every requirement it mentions except `receiver`'s own.
 pub fn writeMethodType(self: *TypeWriter, method_var: Var, receiver: Var) error{ OutOfMemory, WriteFailed }!void {
@@ -778,6 +972,13 @@ fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeCon
         return true;
     }
 
+    if (self.annotation_source) |source| {
+        if (!try self.annotationCanSay(source, resolved, root_var)) {
+            try writer.writeAll("_");
+            return true;
+        }
+    }
+
     // Check if resolution returned an error descriptor - bail immediately
     if (resolved.desc.content == .err) {
         try writer.writeAll("Error");
@@ -827,6 +1028,12 @@ fn writeContentHead(
             return false;
         },
         .rigid => |rigid| {
+            // The annotation that introduces the variable states what it
+            // requires, so an annotation below it only names it.
+            if (self.annotation_source != null) {
+                try writer.writeAll(self.getIdent(rigid.name));
+                return false;
+            }
             try self.writeFlexVarName(writer, var_, context, root_var);
 
             // Useful in debugging to see if a var is rigid or not
@@ -872,7 +1079,12 @@ fn writeVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, root_var: Var) err
 /// Write an alias type's name, and push the frame for its arguments when it
 /// has any.
 fn startAlias(self: *TypeWriter, writer: *ByteWrite, alias: Alias) error{ OutOfMemory, WriteFailed }!bool {
-    try writer.writeAll(self.getDisplayName(alias.ident.ident_idx));
+    if (self.annotation_source) |source| {
+        // Null was answered before this node was reached.
+        try writer.writeAll((try source.typeName(source.ctx, .{ .origin_module = alias.origin_module, .statement = alias.source_decl.statement })).?);
+    } else {
+        try writer.writeAll(self.getDisplayName(alias.ident.ident_idx));
+    }
     // An alias stores its backing var as the first element of its span, so
     // its arguments are the span with that element dropped.
     var args = alias.vars.nonempty;
@@ -925,7 +1137,12 @@ fn startTuple(self: *TypeWriter, writer: *ByteWrite, tuple: Tuple) error{ OutOfM
 /// Write a nominal type's name, and push the frame for its arguments when it
 /// has any.
 fn startNominalType(self: *TypeWriter, writer: *ByteWrite, nominal_type: NominalType) error{ OutOfMemory, WriteFailed }!bool {
-    try writer.writeAll(self.getDisplayName(nominal_type.ident.ident_idx));
+    if (self.annotation_source) |source| {
+        // Null was answered before this node was reached.
+        try writer.writeAll((try source.typeName(source.ctx, .{ .origin_module = nominal_type.origin_module, .statement = nominal_type.statement() })).?);
+    } else {
+        try writer.writeAll(self.getDisplayName(nominal_type.ident.ident_idx));
+    }
     const args = self.displayedNominalArgs(nominal_type);
     if (args.len() == 0) return false;
     try writer.writeAll("(");
@@ -1534,8 +1751,11 @@ pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, contex
         );
         return;
     }
+    // A variable that is written once is marked with an underscore. One with a
+    // requirement is written again in the `where` clause, which accepts no
+    // such name.
     const singleton = resolved.desc.content == .flex and
-        (try self.countVarOccurrences(resolved_var, root_var)) <= 1 and !self.holdsOpenRowValue(resolved_var);
+        (try self.countVarOccurrences(resolved_var, root_var)) <= 1 and !self.showsRequirement(resolved_var, resolved.desc.content.flex);
     const source_id: ?Ident.Idx = switch (resolved.desc.content) {
         .flex => |flex| flex.name,
         .rigid => |rigid| rigid.name,
@@ -1543,6 +1763,7 @@ pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, contex
     };
     const start = self.flex_var_names.items.len;
     var preferred = if (source_id) |id| self.getIdent(id) else "";
+    if (!singleton and resolved.desc.content == .flex) preferred = withoutUnderscore(preferred);
     while (true) {
         var aw = collections_mod.managedWriter(&self.flex_var_names);
         if (singleton and !std.mem.startsWith(u8, preferred, "_")) try aw.writer.writeAll("_");
@@ -1560,6 +1781,25 @@ pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, contex
         self.flex_var_names.shrinkRetainingCapacity(start);
         preferred = "";
     }
+}
+
+/// Whether this rendering's `where` clause has a requirement on `flex`.
+fn showsRequirement(self: *const TypeWriter, resolved_var: Var, flex: types_mod.Flex) bool {
+    if (self.omitted_dispatcher == resolved_var) return false;
+    for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
+        if (!(self.omit_literal_conversion_constraints and constraint.origin == .from_literal)) return true;
+    }
+    return false;
+}
+
+/// The name a variable goes by where it is written more than once: a source
+/// name loses the underscore that marks it as written once. What is left may
+/// be no name at all (`_1`, `_if`), and then the variable has none.
+fn withoutUnderscore(name: []const u8) []const u8 {
+    const bare = std.mem.trimStart(u8, name, "_");
+    if (bare.len == name.len) return name;
+    if (bare.len == 0 or !std.ascii.isLower(bare[0]) or base.Ident.isReservedWord(bare)) return "";
+    return bare;
 }
 
 /// Count how many times a variable appears in a type. One walk of `root_var`
@@ -2188,7 +2428,7 @@ test "TypeWriter renders a where clause for the constraints it collects" {
         .flex = types_mod.Flex.init().withConstraints(constraints),
     });
 
-    try env.expectRender(constrained, "_a where [_a.plus : {} -> {}]");
+    try env.expectRender(constrained, "a where [a.plus : {} -> {}]");
 }
 
 // A row whose extension chain returns to a row it already collected has
