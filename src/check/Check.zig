@@ -1434,6 +1434,8 @@ pending_replay_scheme_use: ?u32 = null,
 /// Unsettled root edges whose instantiation resolved nested requirements:
 /// the only edges whose settling can make a binding replayable.
 dispatch_replay_candidates: collections.DenseMapUnmanaged(Var, u32) = .empty,
+/// The walk `TypeWalk` reuses.
+type_walk: TypeWalk = .{},
 scratch_replay_shape: std.ArrayListUnmanaged(u8) = .empty,
 scratch_replay_shape_vars: collections.DenseMapUnmanaged(Var, u32) = .empty,
 /// Replay sources whose whole nested requirement tree has settled.
@@ -2350,6 +2352,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_replay_shape_hash = .lexical,
     .pending_replay_scheme_use = .lexical,
     .dispatch_replay_candidates = .keyed,
+    .type_walk = .scratch,
     .scratch_replay_shape = .scratch,
     .scratch_replay_shape_vars = .scratch,
     .dispatch_replay_ready = .keyed,
@@ -5828,29 +5831,25 @@ fn markCandidatesHoldingLocalTypes(self: *Self) Allocator.Error!void {
     if (self.local_type_contexts.count() == 0) return;
     const gpa = self.gpa;
     const self_module = self.cir.selfModuleIdentity();
-    var stack: std.ArrayList(Var) = .empty;
-    defer stack.deinit(gpa);
-    var visited: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer visited.deinit(gpa);
+    const walk = &self.type_walk;
     var candidates = self.local_procedure_candidates.iterator();
     while (candidates.next()) |entry| {
         if (entry.value_ptr.contextual) continue;
         const pattern = entry.key_ptr.*;
         const depth = self.local_pattern_candidate_depths.get(pattern) orelse 0;
-        stack.clearRetainingCapacity();
-        visited.clearRetainingCapacity();
-        try stack.append(gpa, ModuleEnv.varFrom(pattern));
-        while (stack.pop()) |pending| {
+        walk.begin();
+        try walk.stack.append(gpa, ModuleEnv.varFrom(pattern));
+        while (walk.stack.pop()) |pending| {
             const resolved = self.types.resolveVar(pending);
-            if ((try visited.getOrPut(gpa, resolved.var_)).found_existing) continue;
+            if (!try walk.firstVisit(gpa, resolved.var_)) continue;
             if (localNominalDecl(self_module, resolved.desc.content)) |decl| {
                 if ((self.local_type_contexts.get(decl) orelse no_context_depth) <= depth) {
                     entry.value_ptr.contextual = true;
                     break;
                 }
             }
-            try self.appendRequirementCallables(resolved.desc.content, &stack);
-            try self.appendTypeChildren(resolved.desc.content, &stack);
+            try self.appendRequirementCallables(resolved.desc.content, &walk.stack);
+            try self.appendTypeChildren(resolved.desc.content, &walk.stack);
         }
     }
 }
@@ -5890,15 +5889,43 @@ fn markCandidatesSharingVariables(self: *Self, search: *SharedVariableSearch, di
     try search.markContextual(dispatch_refs);
 }
 
-/// Finds the candidates that hold a type variable of an enclosing function
-/// their own types do not reach, for `markCandidatesSharingVariables`.
-const SharedVariableSearch = struct {
-    checker: *Self,
+/// The storage of one walk over the types reachable from a root, reused by
+/// every such walk; a walk ends before another begins.
+const TypeWalk = struct {
     stack: std.ArrayList(Var) = .empty,
     /// The walk that last visited each type node, so one map serves many
     /// walks without being cleared between them.
     visited_by: collections.DenseMapUnmanaged(Var, u32) = .empty,
     walks: u32 = 0,
+
+    pub fn deinit(walk: *TypeWalk, gpa: Allocator) void {
+        walk.stack.deinit(gpa);
+        walk.visited_by.deinit(gpa);
+    }
+
+    fn begin(walk: *TypeWalk) void {
+        walk.walks += 1;
+        walk.stack.clearRetainingCapacity();
+    }
+
+    /// Whether this is the current walk's first visit of a type node.
+    fn firstVisit(walk: *TypeWalk, gpa: Allocator, root: Var) Allocator.Error!bool {
+        const visit = try walk.visited_by.getOrPut(gpa, root);
+        if (visit.found_existing and visit.value_ptr.* == walk.walks) return false;
+        visit.value_ptr.* = walk.walks;
+        return true;
+    }
+
+    /// Whether the current walk visited a type node.
+    fn visited(walk: *const TypeWalk, root: Var) bool {
+        return walk.visited_by.get(root) == walk.walks;
+    }
+};
+
+/// Finds the candidates that hold a type variable of an enclosing function
+/// their own types do not reach, for `markCandidatesSharingVariables`.
+const SharedVariableSearch = struct {
+    checker: *Self,
     /// The quantified variables of each judged `SharedVariables`, as ranges.
     quantified: std.ArrayList(Var) = .empty,
     judged: std.AutoHashMapUnmanaged(SharedVariables, Quantified) = .empty,
@@ -5927,8 +5954,6 @@ const SharedVariableSearch = struct {
 
     fn deinit(search: *SharedVariableSearch) void {
         const gpa = search.checker.gpa;
-        search.stack.deinit(gpa);
-        search.visited_by.deinit(gpa);
         search.quantified.deinit(gpa);
         search.judged.deinit(gpa);
         search.judged_uses.deinit(gpa);
@@ -5968,7 +5993,7 @@ const SharedVariableSearch = struct {
         const checker = search.checker;
         if (search.judged.get(shared)) |known| return known;
         const start: u32 = @intCast(search.quantified.items.len);
-        search.beginWalk();
+        checker.type_walk.begin();
         switch (shared) {
             .inferring => |type_var| if (checker.holeSharedVars(type_var)) |holes| {
                 for (holes) |hole| try search.collectQuantified(hole);
@@ -5991,30 +6016,17 @@ const SharedVariableSearch = struct {
         return quantified;
     }
 
-    fn beginWalk(search: *SharedVariableSearch) void {
-        search.walks += 1;
-        search.stack.clearRetainingCapacity();
-    }
-
-    /// Whether this is the current walk's first visit of a type node.
-    fn firstVisit(search: *SharedVariableSearch, root: Var) Allocator.Error!bool {
-        const visit = try search.visited_by.getOrPut(search.checker.gpa, root);
-        if (visit.found_existing and visit.value_ptr.* == search.walks) return false;
-        visit.value_ptr.* = search.walks;
-        return true;
-    }
-
     /// Add the quantified variables a type is built from to `quantified`.
     fn collectQuantified(search: *SharedVariableSearch, root: Var) Allocator.Error!void {
         const checker = search.checker;
-        try search.stack.append(checker.gpa, root);
-        while (search.stack.pop()) |pending| {
+        try checker.type_walk.stack.append(checker.gpa, root);
+        while (checker.type_walk.stack.pop()) |pending| {
             const resolved = checker.types.resolveVar(pending);
-            if (!try search.firstVisit(resolved.var_)) continue;
+            if (!try checker.type_walk.firstVisit(checker.gpa, resolved.var_)) continue;
             if (resolved.desc.rank == .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) {
                 try search.quantified.append(checker.gpa, resolved.var_);
             }
-            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+            try checker.appendTypeChildren(resolved.desc.content, &checker.type_walk.stack);
         }
     }
 
@@ -6022,16 +6034,16 @@ const SharedVariableSearch = struct {
     /// is part of the type, or of a requirement on one of its variables.
     fn reachesQuantified(search: *SharedVariableSearch, root: Var, quantified: Quantified) Allocator.Error!bool {
         const checker = search.checker;
-        search.beginWalk();
-        try search.stack.append(checker.gpa, root);
-        while (search.stack.pop()) |pending| {
+        checker.type_walk.begin();
+        try checker.type_walk.stack.append(checker.gpa, root);
+        while (checker.type_walk.stack.pop()) |pending| {
             const resolved = checker.types.resolveVar(pending);
-            if (!try search.firstVisit(resolved.var_)) continue;
-            try checker.appendRequirementCallables(resolved.desc.content, &search.stack);
-            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+            if (!try checker.type_walk.firstVisit(checker.gpa, resolved.var_)) continue;
+            try checker.appendRequirementCallables(resolved.desc.content, &checker.type_walk.stack);
+            try checker.appendTypeChildren(resolved.desc.content, &checker.type_walk.stack);
         }
         for (search.quantified.items[quantified.start..][0..quantified.len]) |variable| {
-            if (search.visited_by.get(variable) != search.walks) return false;
+            if (!checker.type_walk.visited(variable)) return false;
         }
         return true;
     }
@@ -6076,28 +6088,28 @@ const SharedVariableSearch = struct {
         const checker = search.checker;
         const gpa = checker.gpa;
         const self_module = checker.cir.selfModuleIdentity();
-        search.beginWalk();
+        checker.type_walk.begin();
         for (0..checker.cir.all_defs.span.len) |def_offset| {
             const def = checker.cir.store.getDef(checker.cir.store.defAt(checker.cir.all_defs, def_offset));
-            try search.stack.append(gpa, ModuleEnv.varFrom(def.pattern));
+            try checker.type_walk.stack.append(gpa, ModuleEnv.varFrom(def.pattern));
         }
         var seen: collections.DenseMapUnmanaged(CIR.Statement.Idx, void) = .empty;
         defer seen.deinit(gpa);
-        while (search.stack.pop()) |pending| {
+        while (checker.type_walk.stack.pop()) |pending| {
             const resolved = checker.types.resolveVar(pending);
-            if (!try search.firstVisit(resolved.var_)) continue;
-            try checker.appendTypeChildren(resolved.desc.content, &search.stack);
+            if (!try checker.type_walk.firstVisit(checker.gpa, resolved.var_)) continue;
+            try checker.appendTypeChildren(resolved.desc.content, &checker.type_walk.stack);
             const decl = localNominalDecl(self_module, resolved.desc.content) orelse continue;
             if (try checker.isModuleTypeDecl(decl)) continue;
             if ((try seen.getOrPut(gpa, decl)).found_existing) continue;
             if (checker.types.lookupNominalDecl(resolved.desc.content.structure.nominal_type)) |decl_idx| {
-                try search.stack.append(gpa, checker.types.getNominalDecl(decl_idx).backing);
+                try checker.type_walk.stack.append(gpa, checker.types.getNominalDecl(decl_idx).backing);
             }
             for (checker.cir.method_defs.entries.items()) |entry| {
                 if (entry.key.owner != decl) continue;
                 const method = (try checker.localProcedureTargetPattern(checker.cir, entry.value)) orelse continue;
                 try exposed.put(gpa, method, {});
-                try search.stack.append(gpa, ModuleEnv.varFrom(method));
+                try checker.type_walk.stack.append(gpa, ModuleEnv.varFrom(method));
             }
         }
     }
@@ -8147,20 +8159,18 @@ fn localFunctionOuterVars(self: *Self, binding: CIR.Pattern.Idx) Allocator.Error
     // The variables a probe makes do not outlive it.
     std.debug.assert(self.probe_depth == 0);
     if (self.local_function_outer_var_ranges.get(binding)) |known| return known;
-    var stack: std.ArrayList(Var) = .empty;
-    defer stack.deinit(self.gpa);
-    var visited: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer visited.deinit(self.gpa);
+    const walk = &self.type_walk;
+    walk.begin();
     const start: u32 = @intCast(self.local_function_outer_vars.items.len);
-    try stack.append(self.gpa, ModuleEnv.varFrom(binding));
-    while (stack.pop()) |pending| {
+    try walk.stack.append(self.gpa, ModuleEnv.varFrom(binding));
+    while (walk.stack.pop()) |pending| {
         const resolved = self.types.resolveVar(pending);
-        if ((try visited.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        if (!try walk.firstVisit(self.gpa, resolved.var_)) continue;
         if (resolved.desc.rank != .generalized and canonical_type_keys.isIdentityVariable(resolved.desc)) {
             try self.local_function_outer_vars.append(self.gpa, resolved.var_);
         }
-        try self.appendRequirementCallables(resolved.desc.content, &stack);
-        try self.appendTypeChildren(resolved.desc.content, &stack);
+        try self.appendRequirementCallables(resolved.desc.content, &walk.stack);
+        try self.appendTypeChildren(resolved.desc.content, &walk.stack);
     }
     const found: OuterVars = .{ .start = start, .len = @intCast(self.local_function_outer_vars.items.len - start) };
     try self.local_function_outer_var_ranges.put(self.gpa, binding, found);
