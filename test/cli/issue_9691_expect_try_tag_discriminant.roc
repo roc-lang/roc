@@ -9,8 +9,8 @@ g = |x| {
     to_int = |f| { (f * 1e6).to_i64_try() }
 
     match to_int(x) {
-        Ok(_) => Bool.True
-        Err(_) => Bool.False
+        Ok(_) => True
+        Err(_) => False
     }
 }
 

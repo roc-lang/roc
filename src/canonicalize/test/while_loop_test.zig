@@ -283,7 +283,7 @@ test "break inside if makes while True breakable_loop" {
     const source =
         \\{
         \\    while True {
-        \\        if Bool.True {
+        \\        if True {
         \\            break
         \\        }
         \\    }
@@ -394,7 +394,7 @@ test "expect inside while True does not suppress infinite loop warning" {
     const source =
         \\{
         \\    while True {
-        \\        expect Bool.True
+        \\        expect True
         \\    }
         \\}
     ;

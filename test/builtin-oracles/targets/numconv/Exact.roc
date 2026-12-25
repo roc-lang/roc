@@ -40,7 +40,7 @@ Exact :: {}.{
 
 	## Bits of the canonical quiet NaN that `to_bits` reports.
 	nan : Fmt -> U64
-	nan = |fmt| infinity(Bool.False, fmt).bitwise_or((1.U64).shl_wrap(fmt.frac - 1))
+	nan = |fmt| infinity(False, fmt).bitwise_or((1.U64).shl_wrap(fmt.frac - 1))
 
 	bit_length : U128 -> U8
 	bit_length = |x| {

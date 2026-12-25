@@ -125,8 +125,8 @@ check_with! = |w, input, div_try!, div_ceil_try!| {
 			div_floor_by: call!(q.floor.fits, "div_floor_by", |x, y| x.div_floor_by(y)),
 			div_ceil_by: call!(q.ceil.fits, "div_ceil_by", |x, y| x.div_ceil_by(y)),
 			div_ceil_try: div_ceil_try!(a, b),
-			rem_by: call!(Bool.True, "rem_by", |x, y| x.rem_by(y)),
-			mod_by: call!(Bool.True, "mod_by", |x, y| x.mod_by(y)),
+			rem_by: call!(True, "rem_by", |x, y| x.rem_by(y)),
+			mod_by: call!(True, "mod_by", |x, y| x.mod_by(y)),
 			is_multiple_of: IntModel.none!("is_multiple_of", || a.is_multiple_of(b)),
 		}
 	}
@@ -142,7 +142,7 @@ check_with! = |w, input, div_try!, div_ceil_try!| {
 			witness!(judge(w, am, bm, { ..got, div_try: Value((w.of)(model.zero)) }), "div_try", "mutant:division by zero yields zero")
 			if (model.same)(am, model.zero) {
 				Star.mark!("${name} zero is a multiple of zero")
-				witness!(judge(w, am, bm, { ..got, is_multiple_of: Bool.False }), "is_multiple_of", "mutant:zero is not a multiple of zero")
+				witness!(judge(w, am, bm, { ..got, is_multiple_of: False }), "is_multiple_of", "mutant:zero is not a multiple of zero")
 			}
 		}
 		Ok(q) => {
@@ -169,7 +169,7 @@ check_with! = |w, input, div_try!, div_ceil_try!| {
 			low_limb = (model.bit_and)(q.rem, (model.sub)((model.power)(64), model.one).value)
 			if model.bits == 128 and inexact and (model.same)(low_limb, model.zero) {
 				Star.mark!("${name} remainder above the low limb")
-				witness!(judge(w, am, bm, { ..got, is_multiple_of: Bool.True }), "is_multiple_of", "mutant:multiple tested on the low limb")
+				witness!(judge(w, am, bm, { ..got, is_multiple_of: True }), "is_multiple_of", "mutant:multiple tested on the low limb")
 			}
 			if !inexact and (model.compare)((model.abs_diff)(bm, model.zero), model.one) == Greater {
 				Star.mark!("${name} exact division")

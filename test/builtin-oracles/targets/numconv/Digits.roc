@@ -84,7 +84,7 @@ Digits :: {}.{
 	judge_float = |want, got, fmt| match want {
 		Err(_) => if (got == Err(OutOfRange)) Correct else WrongValue
 		Ok(x) => {
-			largest = Exact.infinity(Bool.False, fmt) - 1
+			largest = Exact.infinity(False, fmt) - 1
 			top = match Exact.classify(largest, fmt) {
 				Num(f) => FloatText.interval(f, fmt)
 				_ => crash "the largest finite float is finite"

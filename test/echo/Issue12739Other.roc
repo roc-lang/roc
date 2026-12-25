@@ -3,5 +3,5 @@ Issue12739Other :: {}.{
 	render = |_x| "custom"
 
 	same : a, a -> Bool
-	same = |_a, _b| Bool.False
+	same = |_a, _b| False
 }

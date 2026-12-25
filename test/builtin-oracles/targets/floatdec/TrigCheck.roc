@@ -146,7 +146,7 @@ TrigCheck :: {}.{
 			WrongAsin
 		} else if !meets(format, slack.acos, e.acos, o.acos) {
 			WrongAcos
-		} else if !(mirrored(format, o.sin, o.sin_neg, Bool.True) and mirrored(format, o.cos, o.cos_neg, Bool.False) and mirrored(format, o.tan, o.tan_neg, Bool.True) and mirrored(format, o.asin, o.asin_neg, Bool.True)) {
+		} else if !(mirrored(format, o.sin, o.sin_neg, True) and mirrored(format, o.cos, o.cos_neg, False) and mirrored(format, o.tan, o.tan_neg, True) and mirrored(format, o.asin, o.asin_neg, True)) {
 			WrongSymmetry
 		} else {
 			Correct

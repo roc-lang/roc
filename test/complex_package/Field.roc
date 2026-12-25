@@ -19,7 +19,7 @@ Field := {
 	required = |field|
 		{
 			..field,
-			is_required: Bool.True,
+			is_required: True,
 			validators: field.validators.append(Validator.not_empty(field.name)),
 		}
 
@@ -58,23 +58,23 @@ Field := {
 # Tests
 
 expect {
-	f = Field.required({ name: "email", value: "test@example.com", is_required: Bool.False, validators: [] })
+	f = Field.required({ name: "email", value: "test@example.com", is_required: False, validators: [] })
 	Field.validate(f) == Ok("test@example.com")
 }
 
 expect {
-	f = Field.required({ name: "email", value: "  ", is_required: Bool.False, validators: [] })
+	f = Field.required({ name: "email", value: "  ", is_required: False, validators: [] })
 	Field.validate(f) == Err("email must not be empty")
 }
 
 expect {
-	f = { name: "note", value: "", is_required: Bool.False, validators: [] }
+	f = { name: "note", value: "", is_required: False, validators: [] }
 	Field.validate(f) == Ok("")
 }
 
 expect {
-	f1 = Field.required({ name: "name", value: "Alice", is_required: Bool.False, validators: [] })
-	f2 = Field.required({ name: "email", value: "", is_required: Bool.False, validators: [] })
+	f1 = Field.required({ name: "name", value: "Alice", is_required: False, validators: [] })
+	f2 = Field.required({ name: "email", value: "", is_required: False, validators: [] })
 	r1 = Field.validate(f1)
 	r2 = Field.validate(f2)
 	r1 == Ok("Alice") and r2 == Err("email must not be empty")

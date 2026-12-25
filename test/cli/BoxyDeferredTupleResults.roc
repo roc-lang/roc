@@ -17,7 +17,7 @@ scan_match = |j, used|
 scan_match_check : Bool, U64, List(U64) -> (Bool, List(U64))
 scan_match_check = |already, j, used|
 	if !already {
-		(Bool.True, List.concat(used, [j]))
+		(True, List.concat(used, [j]))
 	} else {
 		scan_match(j + 1, used)
 	}
@@ -52,7 +52,7 @@ expect {
 	}
 	g = step(|s| (Node(10, 0), s))
 	_ = g(0)
-	Bool.True
+	True
 }
 
 main! = |_args| Ok({})

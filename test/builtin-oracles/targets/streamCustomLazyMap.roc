@@ -70,10 +70,10 @@ drive! = |stream, limit| {
 				$rest = rest
 			}
 			Skip(_) => crash "mapped custom stream produced a skip"
-			Done => return { values: $values, done: Bool.True }
+			Done => return { values: $values, done: True }
 		}
 	}
-	{ values: $values, done: Bool.False }
+	{ values: $values, done: False }
 }
 
 check! : Case => {}
@@ -97,7 +97,7 @@ check! = |case| {
 			Star.forbidden!("transform")
 			source = PullStream.source({ items, hint })
 			indexed = Stream.map(source, |v| "${v.index.to_str()}:${v.value}")
-			mapped = wrap(indexed, layers, known, Bool.True)
+			mapped = wrap(indexed, layers, known, True)
 			if Stream.len_if_known(source) != hint or Stream.len_if_known(mapped) != hint {
 				crash "map changed the size hint"
 			}
@@ -137,7 +137,7 @@ check! = |case| {
 		Star.mark!("mutant:skip map")
 	}
 	if done {
-		if judge(expected, { values: expected.values, done: Bool.False }, 0, 0) != WrongEnd {
+		if judge(expected, { values: expected.values, done: False }, 0, 0) != WrongEnd {
 			crash "missing end of stream went undetected"
 		}
 		Star.mark!("mutant:missing Done")
@@ -158,13 +158,13 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 	examples: [
-		("empty", [], 0.U8, 1.U8, Bool.True),
-		("zero demand", PullTrace.sample, 3, 0, Bool.True),
-		("one pull", PullTrace.sample, 1, 1, Bool.False),
-		("short circuit", PullTrace.sample, 2, 3, Bool.True),
-		("exact demand", PullTrace.sample, 3, 5, Bool.False),
-		("drive to Done", PullTrace.sample, 3, 255, Bool.True),
-		("wide elements", List.repeat(Str.repeat("🦆", 64), 80), 3, 81, Bool.False),
+		("empty", [], 0.U8, 1.U8, True),
+		("zero demand", PullTrace.sample, 3, 0, True),
+		("one pull", PullTrace.sample, 1, 1, False),
+		("short circuit", PullTrace.sample, 2, 3, True),
+		("exact demand", PullTrace.sample, 3, 5, False),
+		("drive to Done", PullTrace.sample, 3, 255, True),
+		("wide elements", List.repeat(Str.repeat("🦆", 64), 80), 3, 81, False),
 	].map(|(name, items, layers, pulls, known)| Fuzz.example({ name, revision: "1", make: || { items, layers, pulls, known } })),
 }).with_goals(["build", "drive", "advance", "transform", "unpulled", "mutant:extra pull", "mutant:skip map", "mutant:missing Done"])
 
@@ -175,7 +175,7 @@ target = Star.suite([
 		cases: PullTrace.sizes,
 		setup!: |n| {
 			source = PullStream.untraced({ items: List.repeat("abc", n), hint: Ok(n) })
-			wrap(Stream.map(source, |v| v.value), 3, Bool.True, Bool.False)
+			wrap(Stream.map(source, |v| v.value), 3, True, False)
 		},
 		run!: Stream.collect!,
 		max_growth: Linear,

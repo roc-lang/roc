@@ -9,7 +9,7 @@ choose : Bool -> Bool
 choose = |value| {
 	var $pending = value
 	while $pending and value {
-		$pending = Bool.False
+		$pending = False
 	}
 	$pending
 }

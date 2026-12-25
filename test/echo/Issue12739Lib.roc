@@ -9,5 +9,5 @@ Issue12739Lib :: {}.{
 	plain = |_x| "plain"
 
 	same : a, a -> Bool
-	same = |_a, _b| Bool.False
+	same = |_a, _b| False
 }

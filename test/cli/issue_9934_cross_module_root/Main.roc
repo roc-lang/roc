@@ -8,7 +8,7 @@ import Clock
 
 expect {
 	_clock = Clock.create({ hour: 8, minute: 30 })
-	Bool.True
+	True
 }
 
 main! = |_args| Ok({})

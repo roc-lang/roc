@@ -8,7 +8,7 @@ describe = |n| Verbose(n)
 
 main! = |_| {
 	echo!("before")
-	if Bool.True and describe(1) { echo!("details") } else { {} }
+	if True and describe(1) { echo!("details") } else { {} }
 	echo!(Str.inspect(describe(2)))
 	Ok({})
 }

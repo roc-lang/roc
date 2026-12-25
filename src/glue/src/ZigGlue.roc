@@ -358,7 +358,7 @@ is_sized_integer_name_zig = |name| {
 	bytes = Str.to_utf8(name)
 	match List.first(bytes) {
 		Ok(first) => (first == 'u' or first == 'i') and List.len(bytes) > 1 and List.all(List.drop_first(bytes, 1), |byte| byte >= '0' and byte <= '9')
-		Err(_) => Bool.False
+		Err(_) => False
 	}
 }
 
@@ -2022,55 +2022,55 @@ generate_tag_payload_refcount_branch = |type_table, duplicate_names, preferred_n
 decref_stmt_uses_roc_host_for_type_id : TypeTable, U64 -> Bool
 decref_stmt_uses_roc_host_for_type_id = |type_table, type_id| {
 	if type_table.is_zero_sized(type_id) {
-		return Bool.False
+		return False
 	}
 
 	type_repr = type_table.get(type_id)
 	match type_repr {
-		RocStr => Bool.True
-		RocList(_) => Bool.True
-		RocBox(_) => Bool.True
-		RocErasedCallable(_) => Bool.True
+		RocStr => True
+		RocList(_) => True
+		RocBox(_) => True
+		RocErasedCallable(_) => True
 		RocRecord(rec) => rec.name != ""
 		RocTagUnion(tu) =>
 			match type_table.single_variant_payload(type_id, tu) {
 				SinglePayload(payload_id) => decref_stmt_uses_roc_host_for_type_id(type_table, payload_id)
-				SinglePayloadStruct(_) => Bool.True
-				SingleNoPayload => Bool.False
+				SinglePayloadStruct(_) => True
+				SingleNoPayload => False
 				NotSingleVariant => tu.name != ""
 			}
-		_ => Bool.False
+		_ => False
 	}
 }
 
 incref_stmt_uses_amount_for_type_id : TypeTable, U64 -> Bool
 incref_stmt_uses_amount_for_type_id = |type_table, type_id| {
 	if type_table.is_zero_sized(type_id) {
-		return Bool.False
+		return False
 	}
 
 	type_repr = type_table.get(type_id)
 	match type_repr {
-		RocStr => Bool.True
-		RocList(_) => Bool.True
-		RocBox(_) => Bool.True
-		RocErasedCallable(_) => Bool.True
+		RocStr => True
+		RocList(_) => True
+		RocBox(_) => True
+		RocErasedCallable(_) => True
 		RocRecord(rec) => rec.name != ""
 		RocTagUnion(tu) =>
 			match type_table.single_variant_payload(type_id, tu) {
 				SinglePayload(payload_id) => incref_stmt_uses_amount_for_type_id(type_table, payload_id)
-				SinglePayloadStruct(_) => Bool.True
-				SingleNoPayload => Bool.False
+				SinglePayloadStruct(_) => True
+				SingleNoPayload => False
 				NotSingleVariant => tu.name != ""
 			}
-		_ => Bool.False
+		_ => False
 	}
 }
 
 tag_payload_refcount_uses_param : TypeTable, TagVariant, Str -> Bool
 tag_payload_refcount_uses_param = |type_table, tag, mode| {
 	if List.is_empty(tag.payload) {
-		return Bool.False
+		return False
 	}
 
 	List.any(
@@ -2103,8 +2103,8 @@ generate_tag_union_refcount_helpers = |type_table, duplicate_names, preferred_na
 	roc_released = is_roc_released(type_table, type_id)
 	var $decref_branches = ""
 	var $incref_branches = ""
-	var $decref_uses_param = Bool.False
-	var $incref_uses_param = Bool.False
+	var $decref_uses_param = False
+	var $incref_uses_param = False
 	abi_tags = (type_table.layout(type_id)).tag_layouts()
 	var $tag_index = 0
 	for tag in tu.tags {

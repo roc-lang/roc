@@ -184,7 +184,7 @@ test "members resolve through both spellings of a Str problem alias" {
         \\}
         \\
         \\from_bytes = match Str.from_utf8([255]) {
-        \\    Ok(_) => Bool.False
+        \\    Ok(_) => False
         \\    Err(BadUtf8({ problem, index: _ })) => problem == Utf8Problem.InvalidStartByte
         \\}
     );

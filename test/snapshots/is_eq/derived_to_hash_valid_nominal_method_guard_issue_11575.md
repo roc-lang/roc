@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool
-    is_eq = |_, _y| Bool.True
+    is_eq = |_, _y| True
     to_hash : Nullable(a), Hasher -> Hasher
     to_hash = |_, hasher| hasher
 }
@@ -25,7 +25,7 @@ NIL
 ~~~zig
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperIdent,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,Underscore,Comma,LowerIdent,OpBar,LowerIdent,
 CloseCurly,
@@ -65,7 +65,7 @@ EndOfFile,
 						(args
 							(p-underscore)
 							(p-ident (raw "_y")))
-						(e-tag (raw "Bool.True"))))
+						(e-tag (raw "True"))))
 				(s-type-anno (name "to_hash")
 					(ty-fn
 						(ty-apply
@@ -108,7 +108,7 @@ EndOfFile,
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
 	is_eq : Nullable(a), Nullable(a) -> Bool
-	is_eq = |_, _y| Bool.True
+	is_eq = |_, _y| True
 	to_hash : Nullable(a), Hasher -> Hasher
 	to_hash = |_, hasher| hasher
 }
@@ -127,9 +127,7 @@ y = Dict.empty().insert(k, 99)
 			(args
 				(p-underscore)
 				(p-assign (ident "_y")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "Nullable") (local)
@@ -167,9 +165,9 @@ y = Dict.empty().insert(k, 99)
 						(ty-lookup (name "Str") (builtin)))))))
 	(d-let
 		(p-assign (ident "y"))
-		(e-dispatch-call (method "insert") (constraint-fn-var 281)
+		(e-dispatch-call (method "insert") (constraint-fn-var 279)
 			(receiver
-				(e-call (constraint-fn-var 279)
+				(e-call (constraint-fn-var 277)
 					(e-lookup-external
 						(builtin))))
 			(args

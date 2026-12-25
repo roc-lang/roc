@@ -1,8 +1,8 @@
 # A flag loop whose exit reads the flag only through two value joins: `pair`
 # holds the flag in one arm, and `seen` reads its first field in one arm. The
-# loop ends with the flag set, so each function returns `Bool.True`. Threading
-# the `$done = Bool.True` edge straight to the exit would skip that write and
-# return the flag's stale `Bool.False`.
+# loop ends with the flag set, so each function returns `True`. Threading
+# the `$done = True` edge straight to the exit would skip that write and
+# return the flag's stale `False`.
 
 Step : [Done, Next(U64)]
 
@@ -12,30 +12,30 @@ step = |left| if left == 0 { Done } else { Next(left - 1) }
 flag_in_bool_pair : U64 -> Bool
 flag_in_bool_pair = |n| {
 	var $state = n
-	var $done = Bool.False
+	var $done = False
 	while !$done {
 		match step($state) {
-			Done => { $done = Bool.True }
+			Done => { $done = True }
 			Next(next) => { $state = next }
 		}
 	}
 	pair = if $state == 7 { (Bool.False, Bool.False) } else { ($done, Bool.False) }
-	seen = if $state == 7 { Bool.False } else { pair.0 }
+	seen = if $state == 7 { False } else { pair.0 }
 	seen
 }
 
 flag_beside_state : U64 -> Bool
 flag_beside_state = |n| {
 	var $state = n
-	var $done = Bool.False
+	var $done = False
 	while !$done {
 		match step($state) {
-			Done => { $done = Bool.True }
+			Done => { $done = True }
 			Next(next) => { $state = next }
 		}
 	}
-	pair = if $state == 7 { (Bool.False, $state) } else { ($done, $state) }
-	seen = if $state == 7 { Bool.False } else { pair.0 }
+	pair = if $state == 7 { (False, $state) } else { ($done, $state) }
+	seen = if $state == 7 { False } else { pair.0 }
 	seen
 }
 

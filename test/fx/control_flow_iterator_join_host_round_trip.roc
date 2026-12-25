@@ -102,8 +102,8 @@ match_tuple! = |use| {
 	state = take!()
 	digits(
 		match (use, state.its) {
-			(Bool.True, [first, ..]) => first
-			(Bool.False, _) => [9.U8].iter()
+			(True, [first, ..]) => first
+			(False, _) => [9.U8].iter()
 			_ => state.items
 		},
 	)
@@ -458,14 +458,14 @@ nominal_across_functions! = |use| {
 
 report! : Str, (Bool => U64) => {}
 report! = |name, run!| {
-	seed!(Bool.True)
-	full_use = run!(Bool.True)
-	seed!(Bool.True)
-	full_skip = run!(Bool.False)
-	seed!(Bool.False)
-	empty_use = run!(Bool.True)
-	seed!(Bool.False)
-	empty_skip = run!(Bool.False)
+	seed!(True)
+	full_use = run!(True)
+	seed!(True)
+	full_skip = run!(False)
+	seed!(False)
+	empty_use = run!(True)
+	seed!(False)
+	empty_skip = run!(False)
 	Stdout.line!("${name}: ${full_use.to_str()} ${full_skip.to_str()} ${empty_use.to_str()} ${empty_skip.to_str()}")
 }
 

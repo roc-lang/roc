@@ -13,8 +13,8 @@ append_if = |list, item|
 append_match : List(U64), U64 -> Try(List(U64), U64)
 append_match = |list, item|
 	match list.len() > 1000000000 {
-		Bool.True => Err(item)
-		Bool.False => {
+		True => Err(item)
+		False => {
 			Ok(list.append(item))
 		}
 	}

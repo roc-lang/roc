@@ -41,17 +41,17 @@ FloatConv :: {}.{
 		1 => {
 			if input.k >= 128 {
 				# `2^k + (delta - 2) * 2^(k - 2)`, beyond the reach of U128.
-				Exact.round(input.neg, (input.delta + 2).to_u128(), (input.k - 2).to_i64(), Bool.False, fmt)
+				Exact.round(input.neg, (input.delta + 2).to_u128(), (input.k - 2).to_i64(), False, fmt)
 			} else if input.k >= 100 {
 				# The quarter is far below the last bit; it only breaks ties.
 				Exact.round(input.neg, near(input.k, input.delta), 0, input.quarter != 0, fmt)
 			} else {
-				Exact.round(input.neg, near(input.k, input.delta).shl_wrap(2).plus_wrap(input.quarter.to_u128()), -2, Bool.False, fmt)
+				Exact.round(input.neg, near(input.k, input.delta).shl_wrap(2).plus_wrap(input.quarter.to_u128()), -2, False, fmt)
 			}
 		}
-		2 => Exact.round(input.neg, (input.raw % 4096).to_u128(), 0 - (input.k % 14).to_i64(), Bool.False, fmt)
+		2 => Exact.round(input.neg, (input.raw % 4096).to_u128(), 0 - (input.k % 14).to_i64(), False, fmt)
 		_ => {
-			half = Exact.round(input.neg, near(input.k % 64, input.delta).shl_wrap(1) + 1, -1, Bool.False, fmt)
+			half = Exact.round(input.neg, near(input.k % 64, input.delta).shl_wrap(1) + 1, -1, False, fmt)
 			# One step toward zero; zero itself stays.
 			if (half.bitwise_and(Exact.low_mask(fmt.total - 1)) == 0) half else half - 1
 		}
@@ -64,7 +64,7 @@ FloatConv :: {}.{
 	f64 = |input| F64.from_bits(bits(input, Exact.f64))
 
 	raw : U64 -> Input
-	raw = |b| { mode: 0, raw: b, k: 0, delta: 0, quarter: 0, neg: Bool.False }
+	raw = |b| { mode: 0, raw: b, k: 0, delta: 0, quarter: 0, neg: False }
 
 	edge : Bool, U8, U8, U8 -> Input
 	edge = |neg, k, delta, quarter| { mode: 1, raw: 0, k, delta, quarter, neg }
@@ -85,27 +85,27 @@ FloatConv :: {}.{
 			("negative infinity", raw(0xFFF0_0000_FF80_0000)),
 			("largest finite", raw(0x7FEF_FFFF_7F7F_FFFF)),
 			("smallest subnormal", raw(0x0000_0000_0000_0001)),
-			("half", edge(Bool.False, 1, 0, 2)),
-			("minus half", edge(Bool.True, 1, 0, 2)),
-			("one and a half", edge(Bool.False, 0, 2, 2)),
-			("minus two and a half", edge(Bool.True, 1, 2, 2)),
-			("just below a half", below_half(Bool.False, 0, 1)),
-			("just above minus a half", below_half(Bool.True, 0, 1)),
-			("odd integer at the F64 precision limit", edge(Bool.False, 52, 3, 0)),
-			("odd integer at the F32 precision limit", edge(Bool.False, 23, 3, 0)),
-			("past 2^128", edge(Bool.False, 130, 0, 3)),
+			("half", edge(False, 1, 0, 2)),
+			("minus half", edge(True, 1, 0, 2)),
+			("one and a half", edge(False, 0, 2, 2)),
+			("minus two and a half", edge(True, 1, 2, 2)),
+			("just below a half", below_half(False, 0, 1)),
+			("just above minus a half", below_half(True, 0, 1)),
+			("odd integer at the F64 precision limit", edge(False, 52, 3, 0)),
+			("odd integer at the F32 precision limit", edge(False, 23, 3, 0)),
+			("past 2^128", edge(False, 130, 0, 3)),
 		]
 		var $named = specials
 		for k in [7, 8, 15, 16, 31, 32, 63, 64, 127, 128] {
 			label = "2^${k.to_str()}"
 			$named = $named.concat([
-				("below ${label}", edge(Bool.False, k, 1, 2)),
-				(label, edge(Bool.False, k, 2, 0)),
-				("-${label}", edge(Bool.True, k, 2, 0)),
-				("beyond -${label}", edge(Bool.True, k, 3, 0)),
+				("below ${label}", edge(False, k, 1, 2)),
+				(label, edge(False, k, 2, 0)),
+				("-${label}", edge(True, k, 2, 0)),
+				("beyond -${label}", edge(True, k, 3, 0)),
 			])
 			if k < 100 {
-				$named = $named.append(("-${label} - 1/2", edge(Bool.True, k, 2, 2)))
+				$named = $named.append(("-${label} - 1/2", edge(True, k, 2, 2)))
 			}
 		}
 		$named.map(|(name, input)| Fuzz.example({ name, revision: "1", make: || input }))
@@ -132,12 +132,12 @@ FloatConv :: {}.{
 				fraction = if (s >= 64) m != 0 else m.bitwise_and((1.U128).shl_wrap(s.to_u8_wrap()) - 1) != 0
 				half = s <= 64 and m.shr_zf_wrap((s - 1).to_u8_wrap()).bitwise_and(1) == 1
 				up = match mode {
-					Trunc => Bool.False
+					Trunc => False
 					Floor => f.neg and fraction
 					Ceil => !f.neg and fraction
 					Round => half
 				}
-				Whole({ value: Wide.value(f.neg, if (up) kept + 1 else kept), big: Bool.False })
+				Whole({ value: Wide.value(f.neg, if (up) kept + 1 else kept), big: False })
 			}
 		}
 	}
@@ -217,10 +217,10 @@ FloatConv :: {}.{
 					fits = !x.big and Wide.fits(x.value, o.dest)
 					Star.mark!(
 						match (o.kind, fits) {
-							(Try, Bool.True) => "${label} ok"
-							(Try, Bool.False) => "${label} out of range"
-							(Wrap, Bool.True) => "${label} preserved"
-							(Wrap, Bool.False) => "${label} wrapped"
+							(Try, True) => "${label} ok"
+							(Try, False) => "${label} out of range"
+							(Wrap, True) => "${label} preserved"
+							(Wrap, False) => "${label} wrapped"
 						},
 					)
 					# Rounding in the other direction from the mode's.
@@ -255,7 +255,7 @@ FloatConv :: {}.{
 								naive = if f.e < 0 and f.e >= -64 {
 									# The float sum rounds the half into the last kept bit.
 									s = (0 - f.e).to_u8_wrap()
-									summed = Exact.round(f.neg, m + (1.U128).shl_wrap(s - 1), f.e, Bool.False, o.fmt)
+									summed = Exact.round(f.neg, m + (1.U128).shl_wrap(s - 1), f.e, False, o.fmt)
 									match whole(summed, o.fmt, Trunc) {
 										Whole(z) => if (!z.big and Wide.fits(z.value, o.dest)) Ok(z.value) else Err(OutOfRange)
 										NonFinite => Err(OutOfRange)

@@ -29,7 +29,7 @@ show = |r| match r { Ok(n) => "Ok(${n.to_str()})", Err(BadNum) => "BadNum", Err(
 show2 : Try(U64, [BadNum, Zero]) -> Str
 show2 = |r| match r { Ok(n) => "Ok(${n.to_str()})", Err(BadNum) => "BadNum", Err(Zero) => "Zero" }
 
-expect show(use(Bool.True)) == "Empty"
-expect show(use(Bool.False)) == "BadNum"
+expect show(use(True)) == "Empty"
+expect show(use(False)) == "BadNum"
 expect show2(infer(closed_arg)) == "BadNum"
 expect show2(infer(Ok(0))) == "Zero"

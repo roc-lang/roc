@@ -12,7 +12,7 @@ pub const tests = [_]TestCase{
         \\    parsed = Json.parse("[\"first\",\"second\",\"first\"]")
         \\    match parsed {
         \\        Ok(set) => set.to_list() == ["first", "second"] and Json.to_str(set) == "[\"first\",\"second\"]"
-        \\        Err(_) => Bool.False
+        \\        Err(_) => False
         \\    }
         \\}
         ,

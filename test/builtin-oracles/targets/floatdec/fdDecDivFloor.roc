@@ -57,8 +57,8 @@ test! = |input| {
 	b = Dec.from_attos(y)
 	expected = DecModel.whole_quotient(x, y, Floor)
 	runs = match (DecModel.quotient(x, y), expected) {
-		(Ok(_), Ok(_)) => Bool.True
-		_ => Bool.False
+		(Ok(_), Ok(_)) => True
+		_ => False
 	}
 	if !runs {
 		_ = Star.measure!("floor skipped", || a)

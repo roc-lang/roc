@@ -142,7 +142,7 @@ PowRef :: {}.{
 	exact_power = |base, n| {
 		var $result = HighFloat.one
 		var $count = 0
-		var $exact = Bool.True
+		var $exact = True
 		while $count < n and $exact {
 			(product, kept) = HighFloat.mul_exact($result, base)
 			$result = product

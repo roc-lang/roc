@@ -344,7 +344,7 @@ pub const tests = [_]TestCase{
         \\    walk = |iter, limit| {
         \\        var $rest = iter
         \\        var $n = 0.U64
-        \\        var $going = Bool.True
+        \\        var $going = True
         \\        while $going and $n < limit {
         \\            match Iter.next($rest) {
         \\                One({ item: _, rest }) => {
@@ -355,7 +355,7 @@ pub const tests = [_]TestCase{
         \\                    $rest = rest
         \\                }
         \\                Done => {
-        \\                    $going = Bool.False
+        \\                    $going = False
         \\                }
         \\            }
         \\        }
@@ -375,7 +375,7 @@ pub const tests = [_]TestCase{
         \\    walk = |iter, limit| {
         \\        var $rest = iter
         \\        var $n = 0.U64
-        \\        var $going = Bool.True
+        \\        var $going = True
         \\        while $going and $n < limit {
         \\            match Iter.next($rest) {
         \\                One({ item: _, rest }) => {
@@ -386,7 +386,7 @@ pub const tests = [_]TestCase{
         \\                    $rest = rest
         \\                }
         \\                Done => {
-        \\                    $going = Bool.False
+        \\                    $going = False
         \\                }
         \\            }
         \\        }
@@ -406,7 +406,7 @@ pub const tests = [_]TestCase{
         \\    walk = |iter, limit| {
         \\        var $rest = iter
         \\        var $n = 0.U64
-        \\        var $going = Bool.True
+        \\        var $going = True
         \\        while $going and $n < limit {
         \\            match Iter.next($rest) {
         \\                One({ item: _, rest }) => {
@@ -417,7 +417,7 @@ pub const tests = [_]TestCase{
         \\                    $rest = rest
         \\                }
         \\                Done => {
-        \\                    $going = Bool.False
+        \\                    $going = False
         \\                }
         \\            }
         \\        }

@@ -26,18 +26,18 @@ FloatText :: {}.{
 		var $digits = 0.U128
 		var $count = 0.U64
 		var $scale = 0.I64
-		var $seen_point = Bool.False
-		var $seen_digit = Bool.False
+		var $seen_point = False
+		var $seen_digit = False
 		while $i < bytes.len() and bytes.get($i) != Ok('e') {
 			c = bytes.get($i) ?? 0
 			if c == '.' and !$seen_point {
-				$seen_point = Bool.True
+				$seen_point = True
 			} else {
 				d = match digit(c) {
 					Ok(value) => value
 					Err(_) => return Err(Malformed)
 				}
-				$seen_digit = Bool.True
+				$seen_digit = True
 				if $digits != 0 or d != 0 {
 					$count = $count + 1
 				}
@@ -91,7 +91,7 @@ FloatText :: {}.{
 	## The one accepted spelling of a decimal.
 	render : Decimal -> List(U8)
 	render = |x| {
-		ds = Wide.text(Wide.value(Bool.False, x.digits))
+		ds = Wide.text(Wide.value(False, x.digits))
 		n = ds.len().to_i64_wrap()
 		point = x.exp + n
 		sign = if (x.neg) ['-'] else []

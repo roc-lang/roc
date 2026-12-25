@@ -15,8 +15,8 @@ von = |n|
 main! = |_args| {
     ok = List.keep_if(["streicheln"], |n|
         match von(n) {
-            Ok(_) => Bool.True
-            Err(_) => Bool.False
+            Ok(_) => True
+            Err(_) => False
         })
     echo!("${(List.len(ok)).to_str()}")
     Ok({})

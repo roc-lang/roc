@@ -90,7 +90,7 @@ Widened := { value : I8, signed : Bool }.{
 ## Whether the set of fillers and `a` finds `b`, at every table size.
 found! : Str, a, a, List(a) => Bool where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
 found! = |label, a, b, fillers| {
-	var $all = Bool.True
+	var $all = True
 	for n in sizes {
 		set = Set.from_list(fillers.keep_if(|f| f != a).take_first(n).append(a))
 		# The label exists before the baseline is read.
@@ -192,7 +192,7 @@ ints! = |input| {
 	narrow = r.to_i8_wrap()
 	Star.mark!(if (narrow < 0) "negative integers" else "nonnegative integers")
 	if narrow < 0 {
-		caught!("mutant:width-dependent hash", Widened.{ value: narrow, signed: Bool.True }, Widened.{ value: Wide.to_i8(Wide.from_pattern(p, Wide.i8)), signed: Bool.False })
+		caught!("mutant:width-dependent hash", Widened.{ value: narrow, signed: True }, Widened.{ value: Wide.to_i8(Wide.from_pattern(p, Wide.i8)), signed: False })
 	}
 }
 

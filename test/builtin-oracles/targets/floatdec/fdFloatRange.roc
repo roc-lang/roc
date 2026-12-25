@@ -66,7 +66,7 @@ members = |zero, lower, upper, step, bound, cap| {
 	} else {
 		var $out = []
 		var $item = lower
-		var $going = Bool.True
+		var $going = True
 		while $going and $out.len() < cap {
 			within = match bound {
 				Exclusive => $item < upper
@@ -78,10 +78,10 @@ members = |zero, lower, upper, step, bound, cap| {
 				if next > $item {
 					$item = next
 				} else {
-					$going = Bool.False
+					$going = False
 				}
 			} else {
-				$going = Bool.False
+				$going = False
 			}
 		}
 		$out
@@ -99,7 +99,7 @@ exact : List(U64), Try(U64, [Unknown]) -> Bool
 exact = |expected, claim|
 	match claim {
 		Ok(n) => expected.len() < limit and n == expected.len()
-		Err(Unknown) => Bool.True
+		Err(Unknown) => True
 	}
 
 ## Members are compared by their bits (NaN never appears: a NaN bound
@@ -316,24 +316,24 @@ sample = |double, lower, step, count, offset, shape|
 property = Fuzz.target_with!({
 	examples: [
 		# 0.1 three times: 0, 0.1, 0.2 below the third sum 0.30000000000000004.
-		Fuzz.example({ name: "exclusive-on-sum", revision: "1", make: || sample(Bool.True, 0, 0x3fb999999999999a, 3, 0, 0) }),
-		Fuzz.example({ name: "inclusive-on-sum", revision: "1", make: || sample(Bool.True, 0, 0x3fb999999999999a, 3, 0, 1) }),
-		Fuzz.example({ name: "single-inclusive-on-sum", revision: "1", make: || sample(Bool.False, 0, 0x3dcccccd, 3, 0, 3) }),
+		Fuzz.example({ name: "exclusive-on-sum", revision: "1", make: || sample(True, 0, 0x3fb999999999999a, 3, 0, 0) }),
+		Fuzz.example({ name: "inclusive-on-sum", revision: "1", make: || sample(True, 0, 0x3fb999999999999a, 3, 0, 1) }),
+		Fuzz.example({ name: "single-inclusive-on-sum", revision: "1", make: || sample(False, 0, 0x3dcccccd, 3, 0, 3) }),
 		# 2^53 + 1 rounds back to 2^53: one member, then the sum stalls.
-		Fuzz.example({ name: "stalled-sum", revision: "1", make: || sample(Bool.True, 0x4340000000000000, 0x3ff0000000000000, 5, 0, 1) }),
-		Fuzz.example({ name: "single-stalled-sum", revision: "1", make: || sample(Bool.False, 0x4b800000, 0x3f800000, 5, 0, 1) }),
-		Fuzz.example({ name: "float-from", revision: "1", make: || sample(Bool.True, 0, 0x3ff0000000000000, 3, 0, 4) }),
-		Fuzz.example({ name: "zero-step", revision: "1", make: || sample(Bool.True, 0, 0, 3, 3, 1) }),
-		Fuzz.example({ name: "nan-step", revision: "1", make: || sample(Bool.True, 0, 0x7ff8000000000000, 3, 3, 1) }),
-		Fuzz.example({ name: "default-step", revision: "1", make: || sample(Bool.True, 0xc000000000000000, 0x3ff0000000000000, 4, 1, 0) }),
-		Fuzz.example({ name: "direct-exclusive-on-sum", revision: "1", make: || sample(Bool.True, 0, 0x3fb999999999999a, 3, 0, 2) }),
-		Fuzz.example({ name: "direct-known-empty", revision: "1", make: || sample(Bool.True, 0x3ff0000000000000, 0x3ff0000000000000, 0, 0, 2) }),
-		Fuzz.example({ name: "single-exclusive-on-sum", revision: "1", make: || sample(Bool.False, 0, 0x3dcccccd, 3, 0, 0) }),
-		Fuzz.example({ name: "single-inclusive-to", revision: "1", make: || sample(Bool.False, 0, 0x3dcccccd, 3, 0, 1) }),
-		Fuzz.example({ name: "single-direct-exclusive", revision: "1", make: || sample(Bool.False, 0, 0x3dcccccd, 3, 0, 2) }),
-		Fuzz.example({ name: "single-float-from", revision: "1", make: || sample(Bool.False, 0, 0x3f800000, 3, 0, 4) }),
-		Fuzz.example({ name: "single-direct-known-empty", revision: "1", make: || sample(Bool.False, 0x3f800000, 0x3f800000, 0, 0, 2) }),
-		Fuzz.example({ name: "infinite-upper", revision: "1", make: || sample(Bool.True, 0x7fe0000000000000, 0x7fe0000000000000, 0, 4, 1) }),
+		Fuzz.example({ name: "stalled-sum", revision: "1", make: || sample(True, 0x4340000000000000, 0x3ff0000000000000, 5, 0, 1) }),
+		Fuzz.example({ name: "single-stalled-sum", revision: "1", make: || sample(False, 0x4b800000, 0x3f800000, 5, 0, 1) }),
+		Fuzz.example({ name: "float-from", revision: "1", make: || sample(True, 0, 0x3ff0000000000000, 3, 0, 4) }),
+		Fuzz.example({ name: "zero-step", revision: "1", make: || sample(True, 0, 0, 3, 3, 1) }),
+		Fuzz.example({ name: "nan-step", revision: "1", make: || sample(True, 0, 0x7ff8000000000000, 3, 3, 1) }),
+		Fuzz.example({ name: "default-step", revision: "1", make: || sample(True, 0xc000000000000000, 0x3ff0000000000000, 4, 1, 0) }),
+		Fuzz.example({ name: "direct-exclusive-on-sum", revision: "1", make: || sample(True, 0, 0x3fb999999999999a, 3, 0, 2) }),
+		Fuzz.example({ name: "direct-known-empty", revision: "1", make: || sample(True, 0x3ff0000000000000, 0x3ff0000000000000, 0, 0, 2) }),
+		Fuzz.example({ name: "single-exclusive-on-sum", revision: "1", make: || sample(False, 0, 0x3dcccccd, 3, 0, 0) }),
+		Fuzz.example({ name: "single-inclusive-to", revision: "1", make: || sample(False, 0, 0x3dcccccd, 3, 0, 1) }),
+		Fuzz.example({ name: "single-direct-exclusive", revision: "1", make: || sample(False, 0, 0x3dcccccd, 3, 0, 2) }),
+		Fuzz.example({ name: "single-float-from", revision: "1", make: || sample(False, 0, 0x3f800000, 3, 0, 4) }),
+		Fuzz.example({ name: "single-direct-known-empty", revision: "1", make: || sample(False, 0x3f800000, 0x3f800000, 0, 0, 2) }),
+		Fuzz.example({ name: "infinite-upper", revision: "1", make: || sample(True, 0x7fe0000000000000, 0x7fe0000000000000, 0, 4, 1) }),
 	],
 	name: "fdFloatRange",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),

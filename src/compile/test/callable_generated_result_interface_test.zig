@@ -75,7 +75,7 @@ test "callable result interface: a boxed function returns a record, a tag, and a
         \\    record = Box.unbox(Box.box(|| { it: [1.U8, 2].iter(), count: 3.U64 }))()
         \\    tagged = Box.unbox(Box.box(|ok| if ok { Ok([2.U8, 3].iter()) } else { Err(7.U64) }))
         \\    nested = Box.unbox(Box.box(|| || [4.U8, 5].iter()))
-        \\    from_tag = match tagged(Bool.True) {
+        \\    from_tag = match tagged(True) {
         \\        Ok(it) => digits(it)
         \\        Err(code) => code
         \\    }

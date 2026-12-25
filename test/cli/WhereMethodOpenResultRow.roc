@@ -65,8 +65,8 @@ show = |parsed| match parsed {
 }
 
 expect exact(Narrow.N) == "fine narrow"
-expect widened(Narrow.N, Bool.False) == Fine("narrow")
-expect widened(Narrow.N, Bool.True) == Skipped
+expect widened(Narrow.N, False) == Fine("narrow")
+expect widened(Narrow.N, True) == Skipped
 expect bare(Narrow.N) == "fine narrow"
 expect bare(Wide.W(3)) == "fine wide 3"
 expect bare(Wide.W(0)) == "bad number"

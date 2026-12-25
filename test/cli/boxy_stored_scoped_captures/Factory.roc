@@ -9,7 +9,7 @@ Factory := [].{
     make = |value| {
         Local := [Local(a)].{
             is_eq : Local, Local -> Bool
-            is_eq = |_, _| Bool.False
+            is_eq = |_, _| False
         }
         capture(Local.Local(value))
     }

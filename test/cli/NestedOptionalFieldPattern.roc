@@ -32,8 +32,8 @@ deeper = |r| {
 heap = "hi there, a heap-sized string"
 
 expect two_step({ outer: { n: heap } }) == nested({ outer: { n: heap } })
-expect (match nested({ outer: { n: heap } }) { Ok(s) => s == heap, Err(MissingField) => Bool.False })
-expect (match nested({ outer: {} }) { Ok(_) => Bool.False, Err(MissingField) => Bool.True })
-expect (match in_parameter({ outer: { k: 3 } }) { (Err(MissingField), 3) => Bool.True, _ => Bool.False })
+expect (match nested({ outer: { n: heap } }) { Ok(s) => s == heap, Err(MissingField) => False })
+expect (match nested({ outer: {} }) { Ok(_) => False, Err(MissingField) => True })
+expect (match in_parameter({ outer: { k: 3 } }) { (Err(MissingField), 3) => True, _ => False })
 expect deeper({ a: { b: { c: 4 }, d: 5 } }) == 9
 expect deeper({ a: { b: {}, d: 5 } }) == 5

@@ -1,6 +1,6 @@
 //! Thread a jump that carries a known tag straight to the arm it selects.
 //!
-//! A loop written with a flag (`$done = Bool.True`) ends an iteration by
+//! A loop written with a flag (`$done = True`) ends an iteration by
 //! jumping to a merge join with a literal tag for the flag and the unchanged
 //! loop state for everything else. The merge join forwards its parameters to
 //! the loop header, whose body switches on the flag (or on `bool_not` of it,
@@ -1251,8 +1251,8 @@ fn addFlagLoop(
             // each arm of a switch on `$state` defines before jumping to it.
             // With `branch_alias_done` the first arm binds `alias` to a
             // literal and the default arm to `$done`; with
-            // `branch_tuples_done` the arms build `(Bool.False, $done)` and
-            // `($done, Bool.False)` and the body reads field 0, which is
+            // `branch_tuples_done` the arms build `(False, $done)` and
+            // `($done, False)` and the body reads field 0, which is
             // `$done` on the default arm's path. The pass reads no layouts, so
             // the tuple's local takes any.
             const alias = try local(store, .bool);
@@ -1268,7 +1268,7 @@ fn addFlagLoop(
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
             else struct_first: {
-                // `Bool.False` as a tuple field.
+                // `False` as a tuple field.
                 const false_first = try local(store, .bool);
                 const build = try store.addCFStmt(.{ .assign_struct = .{
                     .target = alias,
@@ -1288,7 +1288,7 @@ fn addFlagLoop(
                     .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
                 } }, .test_fixture)
             else struct_default: {
-                // `Bool.False` as a tuple field.
+                // `False` as a tuple field.
                 const false_default = try local(store, .bool);
                 const build = try store.addCFStmt(.{ .assign_struct = .{
                     .target = alias,

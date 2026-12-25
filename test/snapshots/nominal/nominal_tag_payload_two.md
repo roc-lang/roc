@@ -12,8 +12,8 @@ ok = |a| MyTry.Ok(a)
 
 is_ok : MyTry(_ok, _err) -> Bool
 is_ok = |result| match result {
-    MyTry.Ok(_) => Bool.True
-    MyTry.Err(_) => Bool.False
+    MyTry.Ok(_) => True
+    MyTry.Err(_) => False
 }
 ~~~
 # EXPECTED
@@ -27,8 +27,8 @@ LowerIdent,OpColon,LowerIdent,OpArrow,UpperIdent,NoSpaceOpenRound,LowerIdent,Com
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,NamedUnderscore,Comma,NamedUnderscore,CloseRound,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
-UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
+UpperIdent,NoSpaceDotUpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
 CloseCurly,
 EndOfFile,
 ~~~
@@ -83,11 +83,11 @@ EndOfFile,
 						(branch
 							(p-tag (raw ".Ok")
 								(p-underscore))
-							(e-tag (raw "Bool.True")))
+							(e-tag (raw "True")))
 						(branch
 							(p-tag (raw ".Err")
 								(p-underscore))
-							(e-tag (raw "Bool.False")))))))))
+							(e-tag (raw "False")))))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -98,8 +98,8 @@ ok = |a| MyTry.Ok(a)
 
 is_ok : MyTry(_ok, _err) -> Bool
 is_ok = |result| match result {
-	MyTry.Ok(_) => Bool.True
-	MyTry.Err(_) => Bool.False
+	MyTry.Ok(_) => True
+	MyTry.Err(_) => False
 }
 ~~~
 # CANONICALIZE
@@ -138,18 +138,14 @@ is_ok = |result| match result {
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))
+								(e-tag (name "True"))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "False")))))))))
+								(e-tag (name "False"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "MyTry") (local)

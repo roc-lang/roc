@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 id = |x| x
 
-picked = if Bool.True id else id
+picked = if True id else id
 
 main = (picked(1), picked("a"))
 ~~~
@@ -18,7 +18,7 @@ NIL
 # TOKENS
 ~~~zig
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,LowerIdent,
-LowerIdent,OpAssign,KwIf,UpperIdent,NoSpaceDotUpperIdent,LowerIdent,KwElse,LowerIdent,
+LowerIdent,OpAssign,KwIf,UpperIdent,LowerIdent,KwElse,LowerIdent,
 LowerIdent,OpAssign,OpenRound,LowerIdent,NoSpaceOpenRound,Int,CloseRound,Comma,LowerIdent,NoSpaceOpenRound,StringStart,StringPart,StringEnd,CloseRound,CloseRound,
 EndOfFile,
 ~~~
@@ -36,7 +36,7 @@ EndOfFile,
 		(s-decl
 			(p-ident (raw "picked"))
 			(e-if-then-else
-				(e-tag (raw "Bool.True"))
+				(e-tag (raw "True"))
 				(e-ident (raw "id"))
 				(e-ident (raw "id"))))
 		(s-decl
@@ -54,7 +54,7 @@ EndOfFile,
 ~~~roc
 id = |x| x
 
-picked = if (Bool.True) id else id
+picked = if (True) id else id
 
 main = (picked(1), picked("a"))
 ~~~
@@ -73,9 +73,7 @@ main = (picked(1), picked("a"))
 		(e-if
 			(if-branches
 				(if-branch
-					(e-nominal-external
-						(builtin)
-						(e-tag (name "True")))
+					(e-tag (name "True"))
 					(e-lookup-local
 						(p-assign (ident "id")))))
 			(if-else
@@ -85,11 +83,11 @@ main = (picked(1), picked("a"))
 		(p-assign (ident "main"))
 		(e-tuple
 			(elems
-				(e-call (constraint-fn-var 235)
+				(e-call (constraint-fn-var 232)
 					(e-lookup-local
 						(p-assign (ident "picked")))
 					(e-num (value "1")))
-				(e-call (constraint-fn-var 238)
+				(e-call (constraint-fn-var 235)
 					(e-lookup-local
 						(p-assign (ident "picked")))
 					(e-string

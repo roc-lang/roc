@@ -21,14 +21,14 @@ Shout := Str.{
 
 numeral_matches : Hundred -> Bool
 numeral_matches = |value| match value {
-	5 => Bool.True
-	_ => Bool.False
+	5 => True
+	_ => False
 }
 
 quote_matches : Shout -> Bool
 quote_matches = |value| match value {
-	"a" => Bool.True
-	_ => Bool.False
+	"a" => True
+	_ => False
 }
 
 expect numeral_matches(Hundred.(100))
@@ -93,5 +93,5 @@ expect {
 			Tagged.({ id, .. }) => id
 		}
 	)
-	Bool.True
+	True
 }

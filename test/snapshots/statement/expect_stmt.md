@@ -5,7 +5,7 @@ type=statement
 ~~~
 # SOURCE
 ~~~roc
-expect Bool.True
+expect True
 ~~~
 # EXPECTED
 NIL
@@ -13,13 +13,13 @@ NIL
 NIL
 # TOKENS
 ~~~zig
-KwExpect,UpperIdent,NoSpaceDotUpperIdent,
+KwExpect,UpperIdent,
 EndOfFile,
 ~~~
 # PARSE
 ~~~clojure
 (s-expect
-	(e-tag (raw "Bool.True")))
+	(e-tag (raw "True")))
 ~~~
 # FORMATTED
 ~~~roc
@@ -29,9 +29,7 @@ NO CHANGE
 ~~~clojure
 (can-ir
 	(s-expect
-		(e-nominal-external
-			(builtin)
-			(e-tag (name "True")))))
+		(e-tag (name "True"))))
 ~~~
 # TYPES
 ~~~clojure

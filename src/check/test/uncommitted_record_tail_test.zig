@@ -315,7 +315,7 @@ test "a literal joined with a use's record keeps the use's restriction" {
         \\make = |n| { a: n }
         \\pick = |c| if c make(1.U8) else { a: 2 }
         \\x : { a : U8, b ?: U8 }
-        \\x = pick(Bool.True)
+        \\x = pick(True)
     , .added_field, false);
 }
 

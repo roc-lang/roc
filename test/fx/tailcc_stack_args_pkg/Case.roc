@@ -58,7 +58,7 @@ apply_scalar = |source, profile, limits, operation, _title_contextual, accumulat
 		Failed(CoordinateOverflow({ at: { byte_offset: byte_start, scalar_offset: accumulator.input_scalars } }))
 	} else {
 		mapping = select_case_mapping(source, profile, operation, scalar, byte_end, props)
-		apply_scalar_with_mapping(limits, accumulator, scalar, byte_start, byte_end, mapping.value, Bool.False)
+		apply_scalar_with_mapping(limits, accumulator, scalar, byte_start, byte_end, mapping.value, False)
 	}
 }
 

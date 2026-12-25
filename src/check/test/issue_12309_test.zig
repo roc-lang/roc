@@ -51,7 +51,7 @@ test "issue 12309: opaque over Str in a tag payload is missing encoder_for" {
 test "issue 12309: opaque over Bool in a record field is missing encoder_for" {
     const source =
         \\W :: Bool
-        \\out = Json.to_str({ v: W.(Bool.True) })
+        \\out = Json.to_str({ v: W.(True) })
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
@@ -71,7 +71,7 @@ test "issue 12309: derived encoder_for over Str in a record field is accepted" {
 test "issue 12309: derived encoder_for over Bool in a record field is accepted" {
     const source =
         \\Flag :: Bool.{ encoder_for : _ }
-        \\out = Json.to_str({ v: Flag.(Bool.True) })
+        \\out = Json.to_str({ v: Flag.(True) })
     ;
     var env = try TestEnv.init("Test", source);
     defer env.deinit();

@@ -238,7 +238,7 @@ TryProbe :: {}.{
 	build = |pick, sa, sb| if (pick.ok) Ok((sa.make)(pick.spec)) else Err((sb.make)(pick.spec))
 
 	model : Pick, Shape(a), Shape(b) -> (Bool, List(Str))
-	model = |pick, sa, sb| if (pick.ok) (Bool.True, (sa.ref)(pick.spec)) else (Bool.False, (sb.ref)(pick.spec))
+	model = |pick, sa, sb| if (pick.ok) (True, (sa.ref)(pick.spec)) else (False, (sb.ref)(pick.spec))
 
 	owned : Pick, Shape(a), Shape(b) -> U64
 	owned = |pick, sa, sb| if (pick.ok) (sa.owned)(pick.spec) else (sb.owned)(pick.spec)
@@ -246,8 +246,8 @@ TryProbe :: {}.{
 	flat_try : Try(x, y), (x -> List(Str)), (y -> List(Str)) -> (Bool, List(Str))
 	flat_try = |t, fx, fy|
 		match t {
-			Ok(x) => (Bool.True, fx(x))
-			Err(y) => (Bool.False, fy(y))
+			Ok(x) => (True, fx(x))
+			Err(y) => (False, fy(y))
 		}
 
 	out_flat : Out(a), (a -> List(Str)) -> List(Str)
@@ -290,17 +290,17 @@ TryProbe :: {}.{
 	## 30, 31, 27 and 39 make heap words; 3, 5 and 23 inline ones; 0 an empty one.
 	cases : List((Str, Case))
 	cases = [
-		("ok unique heap", { first: choose(Bool.True, [30, 31]), second: choose(Bool.True, [27]), fallback: [39], keep: Bool.False, go_ok: Bool.True, same: Bool.False, shared: Bool.False, salt: 1 }),
-		("err unique heap", { first: choose(Bool.False, [30, 3]), second: choose(Bool.True, [27]), fallback: [39, 39], keep: Bool.False, go_ok: Bool.False, same: Bool.False, shared: Bool.False, salt: 2 }),
-		("ok shared kept", { first: choose(Bool.True, [24, 25, 26]), second: choose(Bool.True, [27, 1]), fallback: [5], keep: Bool.True, go_ok: Bool.False, same: Bool.False, shared: Bool.True, salt: 3 }),
-		("err shared kept", { first: choose(Bool.False, [24, 65]), second: choose(Bool.False, [28]), fallback: [], keep: Bool.True, go_ok: Bool.True, same: Bool.False, shared: Bool.True, salt: 4 }),
-		("both err first wins", { first: choose(Bool.False, [25]), second: choose(Bool.False, [26]), fallback: [30], keep: Bool.False, go_ok: Bool.False, same: Bool.False, shared: Bool.False, salt: 5 }),
-		("equal pair", { first: choose(Bool.True, [33, 2, 34]), second: choose(Bool.True, []), fallback: [30], keep: Bool.True, go_ok: Bool.True, same: Bool.True, shared: Bool.False, salt: 6 }),
-		("variant differs", { first: choose(Bool.True, [33, 2]), second: choose(Bool.False, []), fallback: [30], keep: Bool.False, go_ok: Bool.True, same: Bool.True, shared: Bool.True, salt: 7 }),
-		("empty payloads", { first: choose(Bool.True, []), second: choose(Bool.False, []), fallback: [], keep: Bool.False, go_ok: Bool.False, same: Bool.False, shared: Bool.False, salt: 0 }),
-		("empty error", { first: choose(Bool.False, []), second: choose(Bool.True, []), fallback: [7], keep: Bool.True, go_ok: Bool.True, same: Bool.False, shared: Bool.True, salt: 3 }),
-		("inline only", { first: choose(Bool.False, [3, 5, 23]), second: choose(Bool.True, [0]), fallback: [3], keep: Bool.True, go_ok: Bool.True, same: Bool.False, shared: Bool.False, salt: 255 }),
-		("inner err", { first: choose(Bool.True, [30, 0, 31, 1, 39]), second: choose(Bool.False, [32]), fallback: [24], keep: Bool.False, go_ok: Bool.False, same: Bool.False, shared: Bool.True, salt: 8 }),
+		("ok unique heap", { first: choose(True, [30, 31]), second: choose(True, [27]), fallback: [39], keep: False, go_ok: True, same: False, shared: False, salt: 1 }),
+		("err unique heap", { first: choose(False, [30, 3]), second: choose(True, [27]), fallback: [39, 39], keep: False, go_ok: False, same: False, shared: False, salt: 2 }),
+		("ok shared kept", { first: choose(True, [24, 25, 26]), second: choose(True, [27, 1]), fallback: [5], keep: True, go_ok: False, same: False, shared: True, salt: 3 }),
+		("err shared kept", { first: choose(False, [24, 65]), second: choose(False, [28]), fallback: [], keep: True, go_ok: True, same: False, shared: True, salt: 4 }),
+		("both err first wins", { first: choose(False, [25]), second: choose(False, [26]), fallback: [30], keep: False, go_ok: False, same: False, shared: False, salt: 5 }),
+		("equal pair", { first: choose(True, [33, 2, 34]), second: choose(True, []), fallback: [30], keep: True, go_ok: True, same: True, shared: False, salt: 6 }),
+		("variant differs", { first: choose(True, [33, 2]), second: choose(False, []), fallback: [30], keep: False, go_ok: True, same: True, shared: True, salt: 7 }),
+		("empty payloads", { first: choose(True, []), second: choose(False, []), fallback: [], keep: False, go_ok: False, same: False, shared: False, salt: 0 }),
+		("empty error", { first: choose(False, []), second: choose(True, []), fallback: [7], keep: True, go_ok: True, same: False, shared: True, salt: 3 }),
+		("inline only", { first: choose(False, [3, 5, 23]), second: choose(True, [0]), fallback: [3], keep: True, go_ok: True, same: False, shared: False, salt: 255 }),
+		("inner err", { first: choose(True, [30, 0, 31, 1, 39]), second: choose(False, [32]), fallback: [24], keep: False, go_ok: False, same: False, shared: True, salt: 8 }),
 	]
 
 }

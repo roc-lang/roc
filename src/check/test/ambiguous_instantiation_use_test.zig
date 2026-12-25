@@ -15,7 +15,7 @@ const apply_with_where_clause =
 test "an undetermined where-clause receiver retires its use and keeps the shared body" {
     const source = apply_with_where_clause ++
         \\shown : Str
-        \\shown = if (Bool.False) (apply(crash "boom")) else ("ok")
+        \\shown = if (False) (apply(crash "boom")) else ("ok")
         \\
         \\five = apply(5.U8)
     ;

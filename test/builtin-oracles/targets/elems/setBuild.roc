@@ -336,11 +336,11 @@ check_shape! : Shape(item), Input => {}
 check_shape! = |shape, { keys, form, removal }| {
 	balanced!("from_list", || from_list_statement!(shape, keys, form, removal))
 	k = keys.first() ?? 3
-	balanced!("single", || single_statement!(shape, k, Bool.False))
-	balanced!("single shared", || single_statement!(shape, k, Bool.True))
+	balanced!("single", || single_statement!(shape, k, False))
+	balanced!("single shared", || single_statement!(shape, k, True))
 	balanced!("empty", || empty_statement!(shape, keys.len()))
-	balanced!("clear", || clear_statement!(shape, keys, Bool.False))
-	balanced!("clear shared", || clear_statement!(shape, keys, Bool.True))
+	balanced!("clear", || clear_statement!(shape, keys, False))
+	balanced!("clear shared", || clear_statement!(shape, keys, True))
 }
 
 check! : Input => {}

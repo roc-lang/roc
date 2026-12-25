@@ -1167,8 +1167,8 @@ test "issue 10461 SpecConstr preserves nested loop back-edge arities" {
         \\main : Bool -> U64
         \\main = |flag| {
         \\    outer_limit = match flag {
-        \\        Bool.True => 2
-        \\        Bool.False => 3
+        \\        True => 2
+        \\        False => 3
         \\    }
         \\    run({ inner_limit: 1 }, outer_limit)
         \\}
@@ -3415,7 +3415,7 @@ test "differently ordered source record rows produce normalized monotype rows" {
         \\choose = |flag| if flag { b: 2, a: 1 } else { a: 3, b: 4 }
         \\
         \\main : { a : U64, b : U64 }
-        \\main = choose(Bool.True)
+        \\main = choose(True)
     ;
 
     var resources = try helpers.parseProgram(allocator, .module, source, &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
@@ -8843,7 +8843,7 @@ const shared_iterator_operation_cases = [_]SharedIteratorOperationCase{
     \\main = || {
     \\    var $rest = [1.U64, 2, 3].iter().map(|x| x + 1)
     \\    var $sum = 0.U64
-    \\    while Bool.True {
+    \\    while True {
     \\        match Iter.next($rest) {
     \\            Done => {
     \\                break
@@ -8865,7 +8865,7 @@ const shared_iterator_operation_cases = [_]SharedIteratorOperationCase{
     \\main = || {
     \\    var $rest = [1.U64, 2, 3].iter().stream().map(|x| x + 1)
     \\    var $sum = 0.U64
-    \\    while Bool.True {
+    \\    while True {
     \\        match Stream.next!($rest) {
     \\            Done => {
     \\                break
@@ -11028,7 +11028,7 @@ test "issue 12625: a construction forwarding a parameter crosses its composed re
         \\    Err(tag)
         \\}
         \\
-        \\main = (fail(Bool.True, Missing), fail(Bool.False, Missing), fail(Bool.True, Named("owned payload longer than an inline string")))
+        \\main = (fail(True, Missing), fail(False, Missing), fail(True, Named("owned payload longer than an inline string")))
         \\
     ;
     var compiled = try helpers.compileInspectedProgramForTargetWithBuiltin(
@@ -11644,7 +11644,7 @@ test "issue 10317 loop-carried reassignment keeps root arg count" {
         \\main = {
         \\    var $x = 0
         \\    var $y = 0
-        \\    for flag in [Bool.False] {
+        \\    for flag in [False] {
         \\        $y = if flag {
         \\            $x = 1
         \\            0
@@ -11675,7 +11675,7 @@ test "iterdiff: issue 10317 branch-reassigned carry agrees across inline modes" 
         \\main = {
         \\    var $x = 0
         \\    var $y = 0
-        \\    for flag in [Bool.False, Bool.True, Bool.False] {
+        \\    for flag in [False, True, False] {
         \\        $y = if flag {
         \\            $x = $x + 1
         \\            $x
@@ -11849,7 +11849,7 @@ test "iterdiff: conditional effect producer stays conditional across inline mode
         \\}
         \\
         \\main : U64
-        \\main = pick(Bool.True) + pick(Bool.False)
+        \\main = pick(True) + pick(False)
     );
 }
 
@@ -11864,13 +11864,13 @@ test "issue 10253 optimized tail recursion preserves the previous scalar argumen
         \\    if prev_len != 0 {
         \\        prev_len
         \\    } else {
-        \\        go(pos + 1, heads2, cur, Bool.False)
+        \\        go(pos + 1, heads2, cur, False)
         \\    }
         \\}
         \\
         \\main : U64 -> {}
         \\main = |zero| {
-        \\    dbg go(zero + 1, [], 0, Bool.False)
+        \\    dbg go(zero + 1, [], 0, False)
         \\    {}
         \\}
     ,
@@ -15599,7 +15599,7 @@ fn myIterDecl(comptime kind: []const u8, comptime advance: fn (comptime []const 
         \\    fold = |iterator, init, step| {
         \\        var $state = init
         \\        var $rest = iterator
-        \\        while Bool.True {
+        \\        while True {
         \\
     ++ "            match " ++ advance("$rest") ++ " {\n" ++
         \\                Done => break
@@ -16144,7 +16144,7 @@ test "MyIter lambda sets: two chains in one record" {
             \\    pair = { a: MyIter.from_list([1.I64, 2]).map(add_offset), b: MyIter.from_list([3.I64, 4]).keep_if(|x| x > 3) }
             \\    var $sum = pair.a.fold(0, |acc, x| acc + x)
             \\    var $rest = pair.b
-            \\    while Bool.True {
+            \\    while True {
             \\        match ($rest.step)() {
             \\            Done => break
             \\            Skip({ rest }) => {

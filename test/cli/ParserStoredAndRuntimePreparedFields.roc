@@ -186,7 +186,7 @@ expect {
 }
 
 expect {
-	result = parse_runtime_from_flag(Bool.True, KebabFooName)?
+	result = parse_runtime_from_flag(True, KebabFooName)?
 
 	result.foo_bar == "foo-kebab"
 }
@@ -203,8 +203,8 @@ underscores_to_dashes = |text|
 is_missing : Try(Str, [Missing]) -> Bool
 is_missing = |value|
 	match value {
-		Ok(_) => Bool.False
-		Err(Missing) => Bool.True
+		Ok(_) => False
+		Err(Missing) => True
 	}
 
 shape_is : { foo_bar : Str, maybe_token : Try(Str, [Missing]) }, Str -> Bool
@@ -212,5 +212,5 @@ shape_is = |shape, expected_foo|
 	if shape.foo_bar == expected_foo {
 		is_missing(shape.maybe_token)
 	} else {
-		Bool.False
+		False
 	}

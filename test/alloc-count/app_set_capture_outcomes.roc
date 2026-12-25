@@ -32,10 +32,10 @@ run! : Str => Str
 run! = |input| {
 	old = "${input}${input}"
 	new = "${old}${input}"
-	unique_hit = probe!(old, new, 0, Bool.False)
-	unique_miss = probe!(old, new, 4096, Bool.False)
-	shared_hit = probe!(old, new, 0, Bool.True)
-	shared_miss = probe!(old, new, 4096, Bool.True)
+	unique_hit = probe!(old, new, 0, False)
+	unique_miss = probe!(old, new, 4096, False)
+	shared_hit = probe!(old, new, 0, True)
+	shared_miss = probe!(old, new, 4096, True)
 	# The shared success must copy the list; its header size is the
 	# target's, not part of this test's contract.
 	copied = if (shared_hit >= 4096) "copied" else "not copied"

@@ -2069,7 +2069,7 @@ test "a remainder bounds its divisor only where the remainder ran" {
     // divisor can still be zero after the map: `n == 0` stays beside the
     // loops' own exit tests, which the control without it counts alone.
     const skipped = try ruleCounts("calc : List(U64) -> Bool\ncalc = |xs| {\n    n = xs.len()\n    _ys = xs.map(|i| i % n)\n    n == 0\n}\n", "calc(List.map(_args, Str.count_utf8_bytes))", "num_rem_by");
-    const exits_only = try ruleCounts("calc : List(U64) -> Bool\ncalc = |xs| {\n    n = xs.len()\n    _ys = xs.map(|i| i % n)\n    Bool.False\n}\n", "calc(List.map(_args, Str.count_utf8_bytes))", "num_rem_by");
+    const exits_only = try ruleCounts("calc : List(U64) -> Bool\ncalc = |xs| {\n    n = xs.len()\n    _ys = xs.map(|i| i % n)\n    False\n}\n", "calc(List.map(_args, Str.count_utf8_bytes))", "num_rem_by");
     try std.testing.expectEqual(exits_only.is_eq + 1, skipped.is_eq);
     // Every path to the test runs the remainder, so its divisor is nonzero
     // there even past a merge.

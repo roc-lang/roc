@@ -22,9 +22,9 @@ withdraw = |db, closed, amount|
 		if amount > 100 { Err(Insufficient) } else { Ok(amount) }
 	})
 
-expect withdraw(Shapes.Db, Bool.False, 5) == Ok(5)
-expect withdraw(Shapes.Db, Bool.True, 5) == Err(Closed)
-expect withdraw(Shapes.Db, Bool.False, 500) == Err(Insufficient)
+expect withdraw(Shapes.Db, False, 5) == Ok(5)
+expect withdraw(Shapes.Db, True, 5) == Err(Closed)
+expect withdraw(Shapes.Db, False, 500) == Err(Insufficient)
 
 through_where : d, Bool -> Try(Str, [Closed]) where [d.transaction : d, (() -> Try(Str, [Closed])) -> Try(Str, [Closed])]
 through_where = |db, closed| {
@@ -37,8 +37,8 @@ through_where = |db, closed| {
 	}
 }
 
-expect through_where(Shapes.Db, Bool.False) == Ok("doneagain")
-expect through_where(Shapes.Db, Bool.True) == Err(Closed)
+expect through_where(Shapes.Db, False) == Ok("doneagain")
+expect through_where(Shapes.Db, True) == Err(Closed)
 
 through_inferred : Shapes, Bool -> (Try(Str, [Closed]), Try(U64, [Closed]))
 through_inferred = |db, closed| {
@@ -48,25 +48,25 @@ through_inferred = |db, closed| {
 }
 
 expect {
-	(text, number) = through_inferred(Shapes.Db, Bool.True)
+	(text, number) = through_inferred(Shapes.Db, True)
 	text == Err(Closed) and number == Err(Closed)
 }
 
 expect {
-	(text, number) = through_inferred(Shapes.Db, Bool.False)
+	(text, number) = through_inferred(Shapes.Db, False)
 	text == Ok("done") and number == Ok(5)
 }
 
 closing : Bool -> (() -> Try(Str, [Closed]))
 closing = |closed| || if closed { Err(Closed) } else { Ok("done") }
 
-expect Shapes.Db.tx(closing(Bool.False)) == Ok("done")
-expect Shapes.Db.tx(closing(Bool.True)) == Err(Closed)
-expect Shapes.tx(Shapes.Db, closing(Bool.True)) == Err(Closed)
-expect Shapes.Db.tx_again(closing(Bool.True)) == Err(Closed)
-expect Shapes.tx_again(Shapes.Db, closing(Bool.False)) == Ok("done")
-expect Shapes.Db.narrow(closing(Bool.True)) == Err(Closed)
+expect Shapes.Db.tx(closing(False)) == Ok("done")
+expect Shapes.Db.tx(closing(True)) == Err(Closed)
+expect Shapes.tx(Shapes.Db, closing(True)) == Err(Closed)
+expect Shapes.Db.tx_again(closing(True)) == Err(Closed)
+expect Shapes.tx_again(Shapes.Db, closing(False)) == Ok("done")
+expect Shapes.Db.narrow(closing(True)) == Err(Closed)
 failing : Bool -> (() -> Try(U64, [Other]))
 failing = |fail| || if fail { Err(Other) } else { Ok(1) }
 
-expect Shapes.Db.tx(failing(Bool.True)) == Err(Other)
+expect Shapes.Db.tx(failing(True)) == Err(Other)

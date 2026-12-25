@@ -115,8 +115,8 @@ FloatArith :: {}.{
 	same_try = |f, actual, expected|
 		match (actual, expected) {
 			(Ok(x), Ok(y)) => same(f, x, y)
-			(Err(_), Err(_)) => Bool.True
-			_ => Bool.False
+			(Err(_), Err(_)) => True
+			_ => False
 		}
 
 	## Compare in a fixed order, so a fault in one operation names it.
@@ -200,8 +200,8 @@ FloatArith :: {}.{
 	## the judge must reject on this exact input.
 	cases : Format -> List(Case)
 	cases = |f| {
-		pos = Bool.False
-		neg = Bool.True
+		pos = False
+		neg = True
 		one = num(f, pos, 0, 0, 0)
 		two = num(f, pos, 1, 0, 0)
 		three = num(f, pos, 1, 1, 1)
@@ -264,14 +264,14 @@ FloatArith :: {}.{
 	## model itself on a few inputs.
 	goldens : Format -> List((Str, U64, U64))
 	goldens = |f| {
-		one = num(f, Bool.False, 0, 0, 0)
-		two = num(f, Bool.False, 1, 0, 0)
-		three = num(f, Bool.False, 1, 1, 1)
-		ten = num(f, Bool.False, 3, 1, 2)
+		one = num(f, False, 0, 0, 0)
+		two = num(f, False, 1, 0, 0)
+		three = num(f, False, 1, 1, 1)
+		ten = num(f, False, 3, 1, 2)
 		tenth = SoftFloat.div(f, one, ten)
-		fifth = SoftFloat.div(f, one, num(f, Bool.False, 2, 1, 2))
-		highest = SoftFloat.make(f, Bool.False, SoftFloat.max_biased(f) - 1, SoftFloat.mant_mask(f))
-		seventh = SoftFloat.div(f, one, num(f, Bool.False, 2, 3, 2))
+		fifth = SoftFloat.div(f, one, num(f, False, 2, 1, 2))
+		highest = SoftFloat.make(f, False, SoftFloat.max_biased(f) - 1, SoftFloat.mant_mask(f))
+		seventh = SoftFloat.div(f, one, num(f, False, 2, 3, 2))
 		if f.mant == 52 {
 			[
 				("0.1 + 0.2", SoftFloat.add(f, tenth, fifth), 0x3FD3333333333334),

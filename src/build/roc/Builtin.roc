@@ -2475,15 +2475,15 @@ Builtin :: [].{
 
 		## Check if the given [Str] starts with a value.
 		## ```roc
-		## expect "ABC".starts_with("A") == Bool.True
-		## expect "ABC".starts_with("X") == Bool.False
+		## expect "ABC".starts_with("A") == True
+		## expect "ABC".starts_with("X") == False
 		## ```
 		starts_with : Str, Str -> Bool
 
 		## Check if the given [Str] ends with a value.
 		## ```roc
-		## expect "ABC".ends_with("C") == Bool.True
-		## expect "ABC".ends_with("X") == Bool.False
+		## expect "ABC".ends_with("C") == True
+		## expect "ABC".ends_with("X") == False
 		## ```
 		ends_with : Str, Str -> Bool
 
@@ -3370,7 +3370,7 @@ Builtin :: [].{
 		## ```
 		single : item -> Iter(item)
 		single = |item| {
-			# The post-item empty state is a `pending = Bool.False` value of this
+			# The post-item empty state is a `pending = False` value of this
 			# same iterator rather than the distinct `Iter.empty` type, so the
 			# `rest` a consumer holds by value keeps one monomorphic type.
 			make = |pending|
@@ -3383,14 +3383,14 @@ Builtin :: [].{
 					step: {
 						||
 							if pending {
-								One({ item, rest: make(Bool.False) })
+								One({ item, rest: make(False) })
 							} else {
 								Done
 							}
 					},
 				}
 
-			make(Bool.True)
+			make(True)
 		}
 
 		## Returns an iterator that yields the given item first, followed by
@@ -3486,9 +3486,9 @@ Builtin :: [].{
 						||
 							if pending_last {
 								match Iter.next(current) {
-									Done => One({ item: last, rest: make(current, Bool.False) })
-									Skip({ rest }) => Skip({ rest: make(rest, Bool.True) })
-									One({ item, rest }) => One({ item, rest: make(rest, Bool.True) })
+									Done => One({ item: last, rest: make(current, False) })
+									Skip({ rest }) => Skip({ rest: make(rest, True) })
+									One({ item, rest }) => One({ item, rest: make(rest, True) })
 								}
 							} else {
 								Done
@@ -3496,7 +3496,7 @@ Builtin :: [].{
 					},
 				}
 
-			make(iterator, Bool.True)
+			make(iterator, True)
 		}
 
 		next : Iter(item) -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]
@@ -3995,7 +3995,7 @@ Builtin :: [].{
 		with_index : Stream(a) -> Stream((U64, a))
 		with_index = |source| stream_with_index(source, 0)
 
-		## Returns a stream of only the items for which `predicate!` returns `Bool.True`.
+		## Returns a stream of only the items for which `predicate!` returns `True`.
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		keep_if : Stream(a), (a => Bool) -> Stream(a)
 		keep_if = |source, predicate!|
@@ -4016,7 +4016,7 @@ Builtin :: [].{
 				},
 			}
 
-		## Returns a stream without the items for which `predicate!` returns `Bool.True`.
+		## Returns a stream without the items for which `predicate!` returns `True`.
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		drop_if : Stream(a), (a => Bool) -> Stream(a)
 		drop_if = |source, predicate!|
@@ -4152,7 +4152,7 @@ Builtin :: [].{
 			}
 			var $list = List.with_capacity(cap)
 			var $rest = source
-			while Bool.True {
+			while True {
 				match Stream.next!($rest) {
 					Done => {
 						break
@@ -4316,7 +4316,7 @@ Builtin :: [].{
 			var $list = List.with_capacity(cap)
 			var $rest = iterator
 
-			while Bool.True {
+			while True {
 				match Iter.next($rest) {
 					Done => {
 						break
@@ -4934,7 +4934,7 @@ Builtin :: [].{
 		## ```roc
 		## expect [1, 2, 3].map(|num| num + 1) == [2, 3, 4]
 		##
-		## expect ["", "a", "bc"].map(Str.is_empty) == [Bool.True, Bool.False, Bool.False]
+		## expect ["", "a", "bc"].map(Str.is_empty) == [True, False, False]
 		## ```
 		map : List(a), (a -> b) -> List(b)
 		map = |list, transform| {
@@ -5057,7 +5057,7 @@ Builtin :: [].{
 		}
 
 		## Run the given function on each item of a list, and return all the
-		## items for which the function returned `Bool.True`.
+		## items for which the function returned `True`.
 		## ```roc
 		## [1.I64, 2, 3, 4].keep_if(|num| num > 2)
 		## ```
@@ -5133,7 +5133,7 @@ Builtin :: [].{
 		}
 
 		## Run the given function on each item of a list, and return all the
-		## items for which the function returned `Bool.False`.
+		## items for which the function returned `False`.
 		## ```roc
 		## [1.I64, 2, 3, 4].drop_if(|num| num > 2)
 		## ```
@@ -5145,10 +5145,10 @@ Builtin :: [].{
 		drop_if = |list, predicate| List.keep_if(list, |item| !predicate(item))
 
 		## Return the items before the first one for which the given function
-		## returns `Bool.True`, or the whole list if it never does.
+		## returns `True`, or the whole list if it never does.
 		##
 		## The function isn't called on any item after that one, so those items are
-		## dropped even if it would have returned `Bool.False` for them. Use
+		## dropped even if it would have returned `False` for them. Use
 		## [List.drop_if] to test every item instead.
 		## ```roc
 		## expect [1, 2, 3].keep_until(|item| item == 2) == [1]
@@ -5171,10 +5171,10 @@ Builtin :: [].{
 		}
 
 		## Return the items before the first one for which the given function
-		## returns `Bool.False`, or the whole list if it never does.
+		## returns `False`, or the whole list if it never does.
 		##
 		## The function isn't called on any item after that one, so those items are
-		## dropped even if it would have returned `Bool.True` for them. Use
+		## dropped even if it would have returned `True` for them. Use
 		## [List.keep_if] to test every item instead.
 		## ```roc
 		## expect [1, 2, 3].keep_while(|item| item == 1) == [1]
@@ -5303,7 +5303,7 @@ Builtin :: [].{
 		}
 
 		## Run the given function on each item of a list, and return the
-		## number of items for which the function returned `Bool.True`.
+		## number of items for which the function returned `True`.
 		## ```roc
 		## expect [1, -2, -3].count_if(I64.is_negative) == 2
 		## expect [1, 2, 3].count_if(|num| num > 1) == 2
@@ -5327,7 +5327,7 @@ Builtin :: [].{
 		## The entries are in the order each item first appears in the list. When
 		## several items are equal, the first of them becomes the key.
 		##
-		## To count only the items for which a function returns `Bool.True`,
+		## To count only the items for which a function returns `True`,
 		## use [List.count_if].
 		## ```roc
 		## expect ["a", "b", "a", "c", "a"].tally() == Dict.from_list([("a", 3), ("b", 1), ("c", 1)])
@@ -5389,7 +5389,7 @@ Builtin :: [].{
 		}
 
 		## Like [List.keep_if], but the predicate can fail. Runs a `Try`-returning
-		## predicate on each item, keeping the ones it maps to `Ok(Bool.True)`.
+		## predicate on each item, keeping the ones it maps to `Ok(True)`.
 		## Stops at the first `Err` and returns it.
 		## ```roc
 		## expect [1.I64, 2, 3].keep_if_try(|n| Ok(n > 1)) == Ok([2, 3])
@@ -5683,27 +5683,27 @@ Builtin :: [].{
 			$state
 		}
 
-		## Returns `Bool.True` if the first list starts with the second list.
+		## Returns `True` if the first list starts with the second list.
 		##
-		## If the second list is empty, this always returns `Bool.True`; every list
+		## If the second list is empty, this always returns `True`; every list
 		## is considered to "start with" an empty list.
 		##
-		## If the first list is empty, this only returns `Bool.True` if the second list is empty.
+		## If the first list is empty, this only returns `True` if the second list is empty.
 		starts_with : List(a), List(a) -> Bool where [a.is_eq : a, a -> Bool]
 		starts_with = |list, prefix|
 			prefix == List.take_first(list, List.len(prefix))
 
-		## Returns `Bool.True` if the first list ends with the second list.
+		## Returns `True` if the first list ends with the second list.
 		##
-		## If the second list is empty, this always returns `Bool.True`; every list
+		## If the second list is empty, this always returns `True`; every list
 		## is considered to "end with" an empty list.
 		##
-		## If the first list is empty, this only returns `Bool.True` if the second list is empty.
+		## If the first list is empty, this only returns `True` if the second list is empty.
 		ends_with : List(a), List(a) -> Bool where [a.is_eq : a, a -> Bool]
 		ends_with = |list, suffix|
 			suffix == List.take_last(list, List.len(suffix))
 
-		## Run the given predicate on each item of the list, returning `Bool.True` if
+		## Run the given predicate on each item of the list, returning `True` if
 		## any of the items satisfy it.
 		## ```roc
 		## expect [1, 2, 3].any(|n| n % 2 == 0)
@@ -5723,7 +5723,7 @@ Builtin :: [].{
 			False
 		}
 
-		## Returns `Bool.True` if the list contains an item equal to the given value.
+		## Returns `True` if the list contains an item equal to the given value.
 		## ```roc
 		## expect [1, 2, 3].contains(2)
 		##
@@ -5734,7 +5734,7 @@ Builtin :: [].{
 			List.any(list, |x| x == elt)
 		}
 
-		## Run the given predicate on each item of the list, returning `Bool.True` if
+		## Run the given predicate on each item of the list, returning `True` if
 		## all of the items satisfy it.
 		## ```roc
 		## expect [2, 4, 6].all(|n| n % 2 == 0)
@@ -6227,25 +6227,25 @@ Builtin :: [].{
 		parser_for : _
 		encoder_for : _
 
-		## Returns `Bool.False` when given `Bool.True`, and vice versa. This is
+		## Returns `False` when given `True`, and vice versa. This is
 		## equivalent to the logic [NOT](https://en.wikipedia.org/wiki/Negation)
 		## gate. The operator `!` can also be used as shorthand for `Bool.not`.
 		## ```roc
-		## expect Bool.not(Bool.False) == Bool.True
-		## expect !Bool.False == Bool.True
+		## expect Bool.not(False) == True
+		## expect !False == True
 		## ```
 		not : Bool -> Bool
 
-		## Returns `Bool.True` if the two booleans are the same, and `Bool.False` if they are different.
+		## Returns `True` if the two booleans are the same, and `False` if they are different.
 		is_eq : Bool, Bool -> Bool
 		is_eq = |a, b| match a {
-			Bool.True => match b {
-				Bool.True => Bool.True
-				Bool.False => Bool.False
+			True => match b {
+				True => True
+				False => False
 			}
-			Bool.False => match b {
-				Bool.True => Bool.False
-				Bool.False => Bool.True
+			False => match b {
+				True => False
+				False => True
 			}
 		}
 
@@ -6286,7 +6286,7 @@ Builtin :: [].{
 		parser_for : _
 		encoder_for : _
 
-		## Returns `Bool.True` if the result indicates a success, else returns `Bool.False`.
+		## Returns `True` if the result indicates a success, else returns `False`.
 		## ```roc
 		## expect Try.Ok(5).is_ok()
 		## ```
@@ -6296,7 +6296,7 @@ Builtin :: [].{
 			Err(_) => False
 		}
 
-		## Returns `Bool.True` if the result indicates a failure, else returns `Bool.False`.
+		## Returns `True` if the result indicates a failure, else returns `False`.
 		## ```roc
 		## expect Try.Err("uh oh").is_err()
 		## ```
@@ -6594,7 +6594,7 @@ Builtin :: [].{
 			Ok(a) => a
 		}
 
-		## Returns `Bool.True` if the two `Try` values are the same variant (`Ok` or `Err`) and their contents are pairwise equal. Otherwise, returns `Bool.False`.
+		## Returns `True` if the two `Try` values are the same variant (`Ok` or `Err`) and their contents are pairwise equal. Otherwise, returns `False`.
 		is_eq : Try(ok, err), Try(ok, err) -> Bool
 			where [
 				ok.is_eq : ok, ok -> Bool,
@@ -7022,7 +7022,7 @@ Builtin :: [].{
 				Err(Unknown) => Dict.empty()
 			}
 			var $rest = iterator
-			while Bool.True {
+			while True {
 				match Iter.next($rest) {
 					Done => {
 						break
@@ -7142,7 +7142,7 @@ Builtin :: [].{
 
 		## Run the given function on each key-value pair of a dictionary, and
 		## return a dictionary with just the pairs for which the function
-		## returned `Bool.True`.
+		## returned `True`.
 		## ```roc
 		## expect Dict.empty()
 		##            .insert("Alice", 17.U64)
@@ -7174,7 +7174,7 @@ Builtin :: [].{
 
 		## Run the given function on each key-value pair of a dictionary, and
 		## return a dictionary with just the pairs for which the function
-		## returned `Bool.False`.
+		## returned `False`.
 		## ```roc
 		## expect Dict.empty()
 		##            .insert("Alice", 17.U64)
@@ -7338,13 +7338,13 @@ Builtin :: [].{
 		## - `Err(Missing)` to remove the key (or leave it absent).
 		## ```roc
 		## alter = |possible_value| match possible_value {
-		## 	Err(Missing) => Ok(Bool.False)
-		## 	Ok(value) => if (value) Err(Missing) else Ok(Bool.True)
+		## 	Err(Missing) => Ok(False)
+		## 	Ok(value) => if (value) Err(Missing) else Ok(True)
 		## }
 		##
 		## expect Dict.is_eq(
 		## 	Dict.update(Dict.empty(), "a", alter),
-		## 	Dict.single("a", Bool.False),
+		## 	Dict.single("a", False),
 		## )
 		## ```
 		update : Dict(k, v), k, (Try(v, [Missing]) -> Try(v, [Missing])) -> Dict(k, v)
@@ -7392,7 +7392,7 @@ Builtin :: [].{
 		parser_for : _
 		encoder_for : _
 
-		## Returns `Bool.True` if the two sets contain the same values, and `Bool.False` otherwise.
+		## Returns `True` if the two sets contain the same values, and `False` otherwise.
 		is_eq : Set(a), Set(a) -> Bool
 			where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
 		is_eq = |Set.(a), Set.(b)| Dict.is_eq(a, b)
@@ -7502,7 +7502,7 @@ Builtin :: [].{
 		from_list = |list| List.fold(list, Set.with_capacity(List.len(list)), |set, item| Set.insert(set, item))
 
 		## Run the given function on each item in the `Set`, and return
-		## a `Set` with just the items for which the function returned `Bool.True`.
+		## a `Set` with just the items for which the function returned `True`.
 		## ```roc
 		## expect Set.from_list([1, 2, 3, 4]).keep_if(|num| num > 2) == Set.from_list([3, 4])
 		## ```
@@ -7511,7 +7511,7 @@ Builtin :: [].{
 		keep_if = |Set.(dict), predicate| Set.(Dict.keep_if(dict, |(item, _)| predicate(item)))
 
 		## Run the given function on each item in the `Set`, and return
-		## a `Set` with just the items for which the function returned `Bool.False`.
+		## a `Set` with just the items for which the function returned `False`.
 		## ```roc
 		## expect Set.from_list([1, 2, 3, 4]).drop_if(|num| num > 2) == Set.from_list([1, 2])
 		## ```
@@ -7802,7 +7802,7 @@ Builtin :: [].{
 			## ```
 			to_str : U8 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect U8.is_zero(0)
 			##
@@ -7811,7 +7811,7 @@ Builtin :: [].{
 			is_zero : U8 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect U8.is_eq(3, 3)
 			##
@@ -7823,7 +7823,7 @@ Builtin :: [].{
 			to_hash : U8, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_u8(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect U8.is_gt(5, 3)
 			##
@@ -7832,7 +7832,7 @@ Builtin :: [].{
 
 			is_gt : U8, U8 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect U8.is_gte(3, 3)
 			##
@@ -7840,7 +7840,7 @@ Builtin :: [].{
 			## ```
 			is_gte : U8, U8 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect U8.is_lt(3, 5)
 			##
@@ -7848,7 +7848,7 @@ Builtin :: [].{
 			## ```
 			is_lt : U8, U8 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect U8.is_lte(3, 3)
 			##
@@ -7867,7 +7867,7 @@ Builtin :: [].{
 			order_relative_to : U8, U8 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(u8_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect U8.is_even(4)
 			##
@@ -7876,7 +7876,7 @@ Builtin :: [].{
 			is_even : U8 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect U8.is_odd(5)
 			##
@@ -7885,8 +7885,8 @@ Builtin :: [].{
 			is_odd : U8 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect U8.is_multiple_of(12, 3)
 			##
@@ -7931,7 +7931,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : U8, U8 -> U8
 
-			## Return `Bool.True` if adding these values would overflow a [U8].
+			## Return `True` if adding these values would overflow a [U8].
 			plus_overflows : U8, U8 -> Bool
 
 			## Add two [U8] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -7983,7 +7983,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : U8, U8 -> U8
 
-			## Return `Bool.True` if subtracting these values would overflow a [U8].
+			## Return `True` if subtracting these values would overflow a [U8].
 			minus_overflows : U8, U8 -> Bool
 
 			## Subtract the second [U8] from the first, returning `Err(Overflow)`
@@ -8012,7 +8012,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : U8, U8 -> U8
 
-			## Return `Bool.True` if multiplying these values would overflow a [U8].
+			## Return `True` if multiplying these values would overflow a [U8].
 			times_overflows : U8, U8 -> Bool
 
 			## Multiply two [U8] values, returning `Err(Overflow)` instead of
@@ -8538,7 +8538,7 @@ Builtin :: [].{
 			## ```
 			to_str : I8 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect I8.is_zero(0)
 			##
@@ -8547,7 +8547,7 @@ Builtin :: [].{
 			is_zero : I8 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0`.
+			## Returns `True` if the value is less than `0`.
 			## ```roc
 			## expect I8.is_negative(-3)
 			##
@@ -8556,7 +8556,7 @@ Builtin :: [].{
 			is_negative : I8 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0`.
+			## Returns `True` if the value is greater than `0`.
 			## ```roc
 			## expect I8.is_positive(3)
 			##
@@ -8565,7 +8565,7 @@ Builtin :: [].{
 			is_positive : I8 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect I8.is_eq(3, 3)
 			##
@@ -8577,7 +8577,7 @@ Builtin :: [].{
 			to_hash : I8, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_i8(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect I8.is_gt(5, 3)
 			##
@@ -8585,7 +8585,7 @@ Builtin :: [].{
 			## ```
 			is_gt : I8, I8 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect I8.is_gte(3, 3)
 			##
@@ -8593,7 +8593,7 @@ Builtin :: [].{
 			## ```
 			is_gte : I8, I8 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect I8.is_lt(3, 5)
 			##
@@ -8601,7 +8601,7 @@ Builtin :: [].{
 			## ```
 			is_lt : I8, I8 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect I8.is_lte(3, 3)
 			##
@@ -8620,7 +8620,7 @@ Builtin :: [].{
 			order_relative_to : I8, I8 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(i8_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect I8.is_even(4)
 			##
@@ -8629,7 +8629,7 @@ Builtin :: [].{
 			is_even : I8 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect I8.is_odd(5)
 			##
@@ -8638,8 +8638,8 @@ Builtin :: [].{
 			is_odd : I8 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect I8.is_multiple_of(12, 3)
 			##
@@ -8707,7 +8707,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : I8, I8 -> I8
 
-			## Return `Bool.True` if adding these values would overflow an [I8].
+			## Return `True` if adding these values would overflow an [I8].
 			plus_overflows : I8, I8 -> Bool
 
 			## Add two [I8] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -8768,7 +8768,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : I8, I8 -> I8
 
-			## Return `Bool.True` if subtracting these values would overflow an [I8].
+			## Return `True` if subtracting these values would overflow an [I8].
 			minus_overflows : I8, I8 -> Bool
 
 			## Subtract the second [I8] from the first, returning `Err(Overflow)`
@@ -8799,7 +8799,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : I8, I8 -> I8
 
-			## Return `Bool.True` if multiplying these values would overflow an [I8].
+			## Return `True` if multiplying these values would overflow an [I8].
 			times_overflows : I8, I8 -> Bool
 
 			## Multiply two [I8] values, returning `Err(Overflow)` instead of
@@ -9462,7 +9462,7 @@ Builtin :: [].{
 			## ```
 			to_str : U16 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect U16.is_zero(0)
 			##
@@ -9471,7 +9471,7 @@ Builtin :: [].{
 			is_zero : U16 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect U16.is_eq(3, 3)
 			##
@@ -9483,7 +9483,7 @@ Builtin :: [].{
 			to_hash : U16, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_u16(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect U16.is_gt(5, 3)
 			##
@@ -9491,7 +9491,7 @@ Builtin :: [].{
 			## ```
 			is_gt : U16, U16 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect U16.is_gte(3, 3)
 			##
@@ -9499,7 +9499,7 @@ Builtin :: [].{
 			## ```
 			is_gte : U16, U16 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect U16.is_lt(3, 5)
 			##
@@ -9507,7 +9507,7 @@ Builtin :: [].{
 			## ```
 			is_lt : U16, U16 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect U16.is_lte(3, 3)
 			##
@@ -9526,7 +9526,7 @@ Builtin :: [].{
 			order_relative_to : U16, U16 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(u16_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect U16.is_even(4)
 			##
@@ -9535,7 +9535,7 @@ Builtin :: [].{
 			is_even : U16 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect U16.is_odd(5)
 			##
@@ -9544,8 +9544,8 @@ Builtin :: [].{
 			is_odd : U16 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect U16.is_multiple_of(12, 3)
 			##
@@ -9590,7 +9590,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : U16, U16 -> U16
 
-			## Return `Bool.True` if adding these values would overflow a [U16].
+			## Return `True` if adding these values would overflow a [U16].
 			plus_overflows : U16, U16 -> Bool
 
 			## Add two [U16] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -9642,7 +9642,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : U16, U16 -> U16
 
-			## Return `Bool.True` if subtracting these values would overflow a [U16].
+			## Return `True` if subtracting these values would overflow a [U16].
 			minus_overflows : U16, U16 -> Bool
 
 			## Subtract the second [U16] from the first, returning `Err(Overflow)`
@@ -9671,7 +9671,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : U16, U16 -> U16
 
-			## Return `Bool.True` if multiplying these values would overflow a [U16].
+			## Return `True` if multiplying these values would overflow a [U16].
 			times_overflows : U16, U16 -> Bool
 
 			## Multiply two [U16] values, returning `Err(Overflow)` instead of
@@ -10255,7 +10255,7 @@ Builtin :: [].{
 			## ```
 			to_str : I16 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect I16.is_zero(0)
 			##
@@ -10264,7 +10264,7 @@ Builtin :: [].{
 			is_zero : I16 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0`.
+			## Returns `True` if the value is less than `0`.
 			## ```roc
 			## expect I16.is_negative(-3)
 			##
@@ -10273,7 +10273,7 @@ Builtin :: [].{
 			is_negative : I16 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0`.
+			## Returns `True` if the value is greater than `0`.
 			## ```roc
 			## expect I16.is_positive(3)
 			##
@@ -10282,7 +10282,7 @@ Builtin :: [].{
 			is_positive : I16 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect I16.is_eq(3, 3)
 			##
@@ -10294,7 +10294,7 @@ Builtin :: [].{
 			to_hash : I16, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_i16(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect I16.is_gt(5, 3)
 			##
@@ -10302,7 +10302,7 @@ Builtin :: [].{
 			## ```
 			is_gt : I16, I16 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect I16.is_gte(3, 3)
 			##
@@ -10310,7 +10310,7 @@ Builtin :: [].{
 			## ```
 			is_gte : I16, I16 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect I16.is_lt(3, 5)
 			##
@@ -10318,7 +10318,7 @@ Builtin :: [].{
 			## ```
 			is_lt : I16, I16 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect I16.is_lte(3, 3)
 			##
@@ -10337,7 +10337,7 @@ Builtin :: [].{
 			order_relative_to : I16, I16 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(i16_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect I16.is_even(4)
 			##
@@ -10346,7 +10346,7 @@ Builtin :: [].{
 			is_even : I16 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect I16.is_odd(5)
 			##
@@ -10355,8 +10355,8 @@ Builtin :: [].{
 			is_odd : I16 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect I16.is_multiple_of(12, 3)
 			##
@@ -10424,7 +10424,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : I16, I16 -> I16
 
-			## Return `Bool.True` if adding these values would overflow an [I16].
+			## Return `True` if adding these values would overflow an [I16].
 			plus_overflows : I16, I16 -> Bool
 
 			## Add two [I16] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -10485,7 +10485,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : I16, I16 -> I16
 
-			## Return `Bool.True` if subtracting these values would overflow an [I16].
+			## Return `True` if subtracting these values would overflow an [I16].
 			minus_overflows : I16, I16 -> Bool
 
 			## Subtract the second [I16] from the first, returning `Err(Overflow)`
@@ -10516,7 +10516,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : I16, I16 -> I16
 
-			## Return `Bool.True` if multiplying these values would overflow an [I16].
+			## Return `True` if multiplying these values would overflow an [I16].
 			times_overflows : I16, I16 -> Bool
 
 			## Multiply two [I16] values, returning `Err(Overflow)` instead of
@@ -11218,7 +11218,7 @@ Builtin :: [].{
 			## ```
 			to_str : U32 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect U32.is_zero(0)
 			##
@@ -11227,7 +11227,7 @@ Builtin :: [].{
 			is_zero : U32 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect U32.is_eq(3, 3)
 			##
@@ -11239,7 +11239,7 @@ Builtin :: [].{
 			to_hash : U32, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_u32(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect U32.is_gt(5, 3)
 			##
@@ -11247,7 +11247,7 @@ Builtin :: [].{
 			## ```
 			is_gt : U32, U32 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect U32.is_gte(3, 3)
 			##
@@ -11255,7 +11255,7 @@ Builtin :: [].{
 			## ```
 			is_gte : U32, U32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect U32.is_lt(3, 5)
 			##
@@ -11263,7 +11263,7 @@ Builtin :: [].{
 			## ```
 			is_lt : U32, U32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect U32.is_lte(3, 3)
 			##
@@ -11282,7 +11282,7 @@ Builtin :: [].{
 			order_relative_to : U32, U32 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(u32_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect U32.is_even(4)
 			##
@@ -11291,7 +11291,7 @@ Builtin :: [].{
 			is_even : U32 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect U32.is_odd(5)
 			##
@@ -11300,8 +11300,8 @@ Builtin :: [].{
 			is_odd : U32 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect U32.is_multiple_of(12, 3)
 			##
@@ -11346,7 +11346,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : U32, U32 -> U32
 
-			## Return `Bool.True` if adding these values would overflow a [U32].
+			## Return `True` if adding these values would overflow a [U32].
 			plus_overflows : U32, U32 -> Bool
 
 			## Add two [U32] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -11398,7 +11398,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : U32, U32 -> U32
 
-			## Return `Bool.True` if subtracting these values would overflow a [U32].
+			## Return `True` if subtracting these values would overflow a [U32].
 			minus_overflows : U32, U32 -> Bool
 
 			## Subtract the second [U32] from the first, returning `Err(Overflow)`
@@ -11427,7 +11427,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : U32, U32 -> U32
 
-			## Return `Bool.True` if multiplying these values would overflow a [U32].
+			## Return `True` if multiplying these values would overflow a [U32].
 			times_overflows : U32, U32 -> Bool
 
 			## Multiply two [U32] values, returning `Err(Overflow)` instead of
@@ -12045,7 +12045,7 @@ Builtin :: [].{
 			## ```
 			to_str : I32 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect I32.is_zero(0)
 			##
@@ -12054,7 +12054,7 @@ Builtin :: [].{
 			is_zero : I32 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0`.
+			## Returns `True` if the value is less than `0`.
 			## ```roc
 			## expect I32.is_negative(-3)
 			##
@@ -12063,7 +12063,7 @@ Builtin :: [].{
 			is_negative : I32 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0`.
+			## Returns `True` if the value is greater than `0`.
 			## ```roc
 			## expect I32.is_positive(3)
 			##
@@ -12072,7 +12072,7 @@ Builtin :: [].{
 			is_positive : I32 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect I32.is_eq(3, 3)
 			##
@@ -12084,7 +12084,7 @@ Builtin :: [].{
 			to_hash : I32, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_i32(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect I32.is_gt(5, 3)
 			##
@@ -12092,7 +12092,7 @@ Builtin :: [].{
 			## ```
 			is_gt : I32, I32 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect I32.is_gte(3, 3)
 			##
@@ -12100,7 +12100,7 @@ Builtin :: [].{
 			## ```
 			is_gte : I32, I32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect I32.is_lt(3, 5)
 			##
@@ -12108,7 +12108,7 @@ Builtin :: [].{
 			## ```
 			is_lt : I32, I32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect I32.is_lte(3, 3)
 			##
@@ -12127,7 +12127,7 @@ Builtin :: [].{
 			order_relative_to : I32, I32 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(i32_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect I32.is_even(4)
 			##
@@ -12136,7 +12136,7 @@ Builtin :: [].{
 			is_even : I32 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect I32.is_odd(5)
 			##
@@ -12145,8 +12145,8 @@ Builtin :: [].{
 			is_odd : I32 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect I32.is_multiple_of(12, 3)
 			##
@@ -12214,7 +12214,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : I32, I32 -> I32
 
-			## Return `Bool.True` if adding these values would overflow an [I32].
+			## Return `True` if adding these values would overflow an [I32].
 			plus_overflows : I32, I32 -> Bool
 
 			## Add two [I32] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -12275,7 +12275,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : I32, I32 -> I32
 
-			## Return `Bool.True` if subtracting these values would overflow an [I32].
+			## Return `True` if subtracting these values would overflow an [I32].
 			minus_overflows : I32, I32 -> Bool
 
 			## Subtract the second [I32] from the first, returning `Err(Overflow)`
@@ -12306,7 +12306,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : I32, I32 -> I32
 
-			## Return `Bool.True` if multiplying these values would overflow an [I32].
+			## Return `True` if multiplying these values would overflow an [I32].
 			times_overflows : I32, I32 -> Bool
 
 			## Multiply two [I32] values, returning `Err(Overflow)` instead of
@@ -13026,7 +13026,7 @@ Builtin :: [].{
 			## ```
 			to_str : U64 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect U64.is_zero(0)
 			##
@@ -13035,7 +13035,7 @@ Builtin :: [].{
 			is_zero : U64 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect U64.is_eq(3, 3)
 			##
@@ -13047,7 +13047,7 @@ Builtin :: [].{
 			to_hash : U64, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_u64(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect U64.is_gt(5, 3)
 			##
@@ -13055,7 +13055,7 @@ Builtin :: [].{
 			## ```
 			is_gt : U64, U64 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect U64.is_gte(3, 3)
 			##
@@ -13063,7 +13063,7 @@ Builtin :: [].{
 			## ```
 			is_gte : U64, U64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect U64.is_lt(3, 5)
 			##
@@ -13071,7 +13071,7 @@ Builtin :: [].{
 			## ```
 			is_lt : U64, U64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect U64.is_lte(3, 3)
 			##
@@ -13090,7 +13090,7 @@ Builtin :: [].{
 			order_relative_to : U64, U64 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(u64_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect U64.is_even(4)
 			##
@@ -13099,7 +13099,7 @@ Builtin :: [].{
 			is_even : U64 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect U64.is_odd(5)
 			##
@@ -13108,8 +13108,8 @@ Builtin :: [].{
 			is_odd : U64 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect U64.is_multiple_of(12, 3)
 			##
@@ -13154,7 +13154,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : U64, U64 -> U64
 
-			## Return `Bool.True` if adding these values would overflow a [U64].
+			## Return `True` if adding these values would overflow a [U64].
 			plus_overflows : U64, U64 -> Bool
 
 			## Add two [U64] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -13206,7 +13206,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : U64, U64 -> U64
 
-			## Return `Bool.True` if subtracting these values would overflow a [U64].
+			## Return `True` if subtracting these values would overflow a [U64].
 			minus_overflows : U64, U64 -> Bool
 
 			## Subtract the second [U64] from the first, returning `Err(Overflow)`
@@ -13235,7 +13235,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : U64, U64 -> U64
 
-			## Return `Bool.True` if multiplying these values would overflow a [U64].
+			## Return `True` if multiplying these values would overflow a [U64].
 			times_overflows : U64, U64 -> Bool
 
 			## Multiply two [U64] values, returning `Err(Overflow)` instead of
@@ -13917,7 +13917,7 @@ Builtin :: [].{
 			## ```
 			to_str : I64 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect I64.is_zero(0)
 			##
@@ -13926,7 +13926,7 @@ Builtin :: [].{
 			is_zero : I64 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0`.
+			## Returns `True` if the value is less than `0`.
 			## ```roc
 			## expect I64.is_negative(-3)
 			##
@@ -13935,7 +13935,7 @@ Builtin :: [].{
 			is_negative : I64 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0`.
+			## Returns `True` if the value is greater than `0`.
 			## ```roc
 			## expect I64.is_positive(3)
 			##
@@ -13944,7 +13944,7 @@ Builtin :: [].{
 			is_positive : I64 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect I64.is_eq(3, 3)
 			##
@@ -13956,7 +13956,7 @@ Builtin :: [].{
 			to_hash : I64, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_i64(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect I64.is_gt(5, 3)
 			##
@@ -13964,7 +13964,7 @@ Builtin :: [].{
 			## ```
 			is_gt : I64, I64 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect I64.is_gte(3, 3)
 			##
@@ -13972,7 +13972,7 @@ Builtin :: [].{
 			## ```
 			is_gte : I64, I64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect I64.is_lt(3, 5)
 			##
@@ -13980,7 +13980,7 @@ Builtin :: [].{
 			## ```
 			is_lt : I64, I64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect I64.is_lte(3, 3)
 			##
@@ -13999,7 +13999,7 @@ Builtin :: [].{
 			order_relative_to : I64, I64 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(i64_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect I64.is_even(4)
 			##
@@ -14008,7 +14008,7 @@ Builtin :: [].{
 			is_even : I64 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect I64.is_odd(5)
 			##
@@ -14017,8 +14017,8 @@ Builtin :: [].{
 			is_odd : I64 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect I64.is_multiple_of(12, 3)
 			##
@@ -14087,7 +14087,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : I64, I64 -> I64
 
-			## Return `Bool.True` if adding these values would overflow an [I64].
+			## Return `True` if adding these values would overflow an [I64].
 			plus_overflows : I64, I64 -> Bool
 
 			## Add two [I64] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -14148,7 +14148,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : I64, I64 -> I64
 
-			## Return `Bool.True` if subtracting these values would overflow an [I64].
+			## Return `True` if subtracting these values would overflow an [I64].
 			minus_overflows : I64, I64 -> Bool
 
 			## Subtract the second [I64] from the first, returning `Err(Overflow)`
@@ -14179,7 +14179,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : I64, I64 -> I64
 
-			## Return `Bool.True` if multiplying these values would overflow an [I64].
+			## Return `True` if multiplying these values would overflow an [I64].
 			times_overflows : I64, I64 -> Bool
 
 			## Multiply two [I64] values, returning `Err(Overflow)` instead of
@@ -14916,7 +14916,7 @@ Builtin :: [].{
 			## ```
 			to_str : U128 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect U128.is_zero(0)
 			##
@@ -14925,7 +14925,7 @@ Builtin :: [].{
 			is_zero : U128 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect U128.is_eq(3, 3)
 			##
@@ -14937,7 +14937,7 @@ Builtin :: [].{
 			to_hash : U128, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_u128(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect U128.is_gt(5, 3)
 			##
@@ -14945,7 +14945,7 @@ Builtin :: [].{
 			## ```
 			is_gt : U128, U128 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect U128.is_gte(3, 3)
 			##
@@ -14953,7 +14953,7 @@ Builtin :: [].{
 			## ```
 			is_gte : U128, U128 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect U128.is_lt(3, 5)
 			##
@@ -14961,7 +14961,7 @@ Builtin :: [].{
 			## ```
 			is_lt : U128, U128 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect U128.is_lte(3, 3)
 			##
@@ -14980,7 +14980,7 @@ Builtin :: [].{
 			order_relative_to : U128, U128 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(u128_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect U128.is_even(4)
 			##
@@ -14989,7 +14989,7 @@ Builtin :: [].{
 			is_even : U128 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect U128.is_odd(5)
 			##
@@ -14998,8 +14998,8 @@ Builtin :: [].{
 			is_odd : U128 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect U128.is_multiple_of(12, 3)
 			##
@@ -15044,7 +15044,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : U128, U128 -> U128
 
-			## Return `Bool.True` if adding these values would overflow a [U128].
+			## Return `True` if adding these values would overflow a [U128].
 			plus_overflows : U128, U128 -> Bool
 
 			## Add two [U128] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -15096,7 +15096,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : U128, U128 -> U128
 
-			## Return `Bool.True` if subtracting these values would overflow a [U128].
+			## Return `True` if subtracting these values would overflow a [U128].
 			minus_overflows : U128, U128 -> Bool
 
 			## Subtract the second [U128] from the first, returning `Err(Overflow)`
@@ -15125,7 +15125,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : U128, U128 -> U128
 
-			## Return `Bool.True` if multiplying these values would overflow a [U128].
+			## Return `True` if multiplying these values would overflow a [U128].
 			times_overflows : U128, U128 -> Bool
 
 			## Multiply two [U128] values, returning `Err(Overflow)` instead of
@@ -15822,7 +15822,7 @@ Builtin :: [].{
 			## ```
 			to_str : I128 -> Str
 
-			## Returns `Bool.True` if the value is `0`.
+			## Returns `True` if the value is `0`.
 			## ```roc
 			## expect I128.is_zero(0)
 			##
@@ -15831,7 +15831,7 @@ Builtin :: [].{
 			is_zero : I128 -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0`.
+			## Returns `True` if the value is less than `0`.
 			## ```roc
 			## expect I128.is_negative(-3)
 			##
@@ -15840,7 +15840,7 @@ Builtin :: [].{
 			is_negative : I128 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0`.
+			## Returns `True` if the value is greater than `0`.
 			## ```roc
 			## expect I128.is_positive(3)
 			##
@@ -15849,7 +15849,7 @@ Builtin :: [].{
 			is_positive : I128 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect I128.is_eq(3, 3)
 			##
@@ -15861,7 +15861,7 @@ Builtin :: [].{
 			to_hash : I128, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_i128(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect I128.is_gt(5, 3)
 			##
@@ -15869,7 +15869,7 @@ Builtin :: [].{
 			## ```
 			is_gt : I128, I128 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect I128.is_gte(3, 3)
 			##
@@ -15877,7 +15877,7 @@ Builtin :: [].{
 			## ```
 			is_gte : I128, I128 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect I128.is_lt(3, 5)
 			##
@@ -15885,7 +15885,7 @@ Builtin :: [].{
 			## ```
 			is_lt : I128, I128 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect I128.is_lte(3, 3)
 			##
@@ -15904,7 +15904,7 @@ Builtin :: [].{
 			order_relative_to : I128, I128 -> [Before, Same, After]
 			order_relative_to = |a, b| order_from_raw(i128_order_raw(a, b))
 
-			## Returns `Bool.True` if the value is evenly divisible by `2`.
+			## Returns `True` if the value is evenly divisible by `2`.
 			## ```roc
 			## expect I128.is_even(4)
 			##
@@ -15913,7 +15913,7 @@ Builtin :: [].{
 			is_even : I128 -> Bool
 			is_even = |value| integer_is_even(0, 2, value)
 
-			## Returns `Bool.True` if the value is not evenly divisible by `2`.
+			## Returns `True` if the value is not evenly divisible by `2`.
 			## ```roc
 			## expect I128.is_odd(5)
 			##
@@ -15922,8 +15922,8 @@ Builtin :: [].{
 			is_odd : I128 -> Bool
 			is_odd = |value| integer_is_odd(0, 2, value)
 
-			## Returns `Bool.True` if the first value is a multiple of the second.
-			## A zero divisor returns `Bool.True` only when the first value is also zero.
+			## Returns `True` if the first value is a multiple of the second.
+			## A zero divisor returns `True` only when the first value is also zero.
 			## ```roc
 			## expect I128.is_multiple_of(12, 3)
 			##
@@ -15993,7 +15993,7 @@ Builtin :: [].{
 			## ```
 			plus_wrap : I128, I128 -> I128
 
-			## Return `Bool.True` if adding these values would overflow an [I128].
+			## Return `True` if adding these values would overflow an [I128].
 			plus_overflows : I128, I128 -> Bool
 
 			## Add two [I128] values, returning `Err(Overflow)` instead of crashing or wrapping
@@ -16054,7 +16054,7 @@ Builtin :: [].{
 			## ```
 			minus_wrap : I128, I128 -> I128
 
-			## Return `Bool.True` if subtracting these values would overflow an [I128].
+			## Return `True` if subtracting these values would overflow an [I128].
 			minus_overflows : I128, I128 -> Bool
 
 			## Subtract the second [I128] from the first, returning `Err(Overflow)`
@@ -16085,7 +16085,7 @@ Builtin :: [].{
 			## ```
 			times_wrap : I128, I128 -> I128
 
-			## Return `Bool.True` if multiplying these values would overflow an [I128].
+			## Return `True` if multiplying these values would overflow an [I128].
 			times_overflows : I128, I128 -> Bool
 
 			## Multiply two [I128] values, returning `Err(Overflow)` instead of
@@ -16892,7 +16892,7 @@ Builtin :: [].{
 			## ```
 			to_str : Dec -> Str
 
-			## Returns `Bool.True` if the value is `0.0`.
+			## Returns `True` if the value is `0.0`.
 			## ```roc
 			## expect Dec.is_zero(0.0)
 			##
@@ -16901,7 +16901,7 @@ Builtin :: [].{
 			is_zero : Dec -> Bool
 			is_zero = |self| self == 0
 
-			## Returns `Bool.True` if the value is less than `0.0`.
+			## Returns `True` if the value is less than `0.0`.
 			## ```roc
 			## expect Dec.is_negative(-0.1)
 			##
@@ -16910,7 +16910,7 @@ Builtin :: [].{
 			is_negative : Dec -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0.0`.
+			## Returns `True` if the value is greater than `0.0`.
 			## ```roc
 			## expect Dec.is_positive(0.1)
 			##
@@ -16919,7 +16919,7 @@ Builtin :: [].{
 			is_positive : Dec -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the two values are equal.
+			## Returns `True` if the two values are equal.
 			## ```roc
 			## expect Dec.is_eq(3.5, 3.5)
 			##
@@ -16931,7 +16931,7 @@ Builtin :: [].{
 			to_hash : Dec, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_dec(hasher, num)
 
-			## Returns `Bool.True` if the first value is greater than the second.
+			## Returns `True` if the first value is greater than the second.
 			## ```roc
 			## expect Dec.is_gt(5.0, 3.0)
 			##
@@ -16939,7 +16939,7 @@ Builtin :: [].{
 			## ```
 			is_gt : Dec, Dec -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to the second.
+			## Returns `True` if the first value is greater than or equal to the second.
 			## ```roc
 			## expect Dec.is_gte(3.0, 3.0)
 			##
@@ -16947,7 +16947,7 @@ Builtin :: [].{
 			## ```
 			is_gte : Dec, Dec -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
+			## Returns `True` if the first value is less than the second.
 			## ```roc
 			## expect Dec.is_lt(3.0, 5.0)
 			##
@@ -16955,7 +16955,7 @@ Builtin :: [].{
 			## ```
 			is_lt : Dec, Dec -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the second.
+			## Returns `True` if the first value is less than or equal to the second.
 			## ```roc
 			## expect Dec.is_lte(3.0, 3.0)
 			##
@@ -18200,7 +18200,7 @@ Builtin :: [].{
 			## ```
 			from_bits : U32 -> F32
 
-			## Returns `Bool.True` if the value is `NaN`.
+			## Returns `True` if the value is `NaN`.
 			## ```roc
 			## expect F32.is_nan(F32.nan)
 			##
@@ -18209,7 +18209,7 @@ Builtin :: [].{
 			is_nan : F32 -> Bool
 			is_nan = |self| !F32.is_float_eq(self, self)
 
-			## Returns `Bool.True` if the value is positive or negative infinity.
+			## Returns `True` if the value is positive or negative infinity.
 			## ```roc
 			## expect F32.is_infinite(F32.infinity)
 			##
@@ -18225,7 +18225,7 @@ Builtin :: [].{
 					F32.is_float_eq(self, F32.negate(F32.infinity))
 				}
 
-			## Returns `Bool.True` if the value is neither `NaN` nor infinity.
+			## Returns `True` if the value is neither `NaN` nor infinity.
 			## ```roc
 			## expect F32.is_finite(1.0)
 			##
@@ -18241,8 +18241,8 @@ Builtin :: [].{
 					!F32.is_infinite(self)
 				}
 
-			## Returns `Bool.True` if the value is `0.0`. Both positive and
-			## negative zero return `Bool.True`.
+			## Returns `True` if the value is `0.0`. Both positive and
+			## negative zero return `True`.
 			## ```roc
 			## expect F32.is_zero(0.0)
 			##
@@ -18255,7 +18255,7 @@ Builtin :: [].{
 				False
 			}
 
-			## Returns `Bool.True` if two [F32] values compare equal using the
+			## Returns `True` if two [F32] values compare equal using the
 			## IEEE 754 `==` operation. `NaN` does not compare equal to itself.
 			## ```roc
 			## expect F32.is_float_eq(1.5, 1.5)
@@ -18306,7 +18306,7 @@ Builtin :: [].{
 			to_hash : F32, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_f32(hasher, num)
 
-			## Returns `Bool.True` if the value is less than `0.0`.
+			## Returns `True` if the value is less than `0.0`.
 			## ```roc
 			## expect F32.is_negative(-0.5)
 			##
@@ -18315,7 +18315,7 @@ Builtin :: [].{
 			is_negative : F32 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0.0`.
+			## Returns `True` if the value is greater than `0.0`.
 			## ```roc
 			## expect F32.is_positive(0.5)
 			##
@@ -18324,8 +18324,8 @@ Builtin :: [].{
 			is_positive : F32 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the first value is greater than the second.
-			## Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is greater than the second.
+			## Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F32.is_gt(5.0, 3.0)
 			##
@@ -18333,8 +18333,8 @@ Builtin :: [].{
 			## ```
 			is_gt : F32, F32 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to
-			## the second. Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is greater than or equal to
+			## the second. Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F32.is_gte(3.0, 3.0)
 			##
@@ -18342,8 +18342,8 @@ Builtin :: [].{
 			## ```
 			is_gte : F32, F32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
-			## Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is less than the second.
+			## Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F32.is_lt(3.0, 5.0)
 			##
@@ -18351,8 +18351,8 @@ Builtin :: [].{
 			## ```
 			is_lt : F32, F32 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the
-			## second. Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is less than or equal to the
+			## second. Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F32.is_lte(3.0, 3.0)
 			##
@@ -19244,7 +19244,7 @@ Builtin :: [].{
 			## ```
 			from_bits : U64 -> F64
 
-			## Returns `Bool.True` if the value is `NaN`.
+			## Returns `True` if the value is `NaN`.
 			## ```roc
 			## expect F64.is_nan(F64.nan)
 			##
@@ -19253,7 +19253,7 @@ Builtin :: [].{
 			is_nan : F64 -> Bool
 			is_nan = |self| !F64.is_float_eq(self, self)
 
-			## Returns `Bool.True` if the value is positive or negative infinity.
+			## Returns `True` if the value is positive or negative infinity.
 			## ```roc
 			## expect F64.is_infinite(F64.infinity)
 			##
@@ -19269,7 +19269,7 @@ Builtin :: [].{
 					F64.is_float_eq(self, F64.negate(F64.infinity))
 				}
 
-			## Returns `Bool.True` if the value is neither `NaN` nor infinity.
+			## Returns `True` if the value is neither `NaN` nor infinity.
 			## ```roc
 			## expect F64.is_finite(1.0)
 			##
@@ -19285,8 +19285,8 @@ Builtin :: [].{
 					!F64.is_infinite(self)
 				}
 
-			## Returns `Bool.True` if the value is `0.0`. Both positive and
-			## negative zero return `Bool.True`.
+			## Returns `True` if the value is `0.0`. Both positive and
+			## negative zero return `True`.
 			## ```roc
 			## expect F64.is_zero(0.0)
 			##
@@ -19299,7 +19299,7 @@ Builtin :: [].{
 				False
 			}
 
-			## Returns `Bool.True` if two [F64] values compare equal using the
+			## Returns `True` if two [F64] values compare equal using the
 			## IEEE 754 `==` operation. `NaN` does not compare equal to itself.
 			## ```roc
 			## expect F64.is_float_eq(1.5, 1.5)
@@ -19350,7 +19350,7 @@ Builtin :: [].{
 			to_hash : F64, Hasher -> Hasher
 			to_hash = |num, hasher| Hasher.write_f64(hasher, num)
 
-			## Returns `Bool.True` if the value is less than `0.0`.
+			## Returns `True` if the value is less than `0.0`.
 			## ```roc
 			## expect F64.is_negative(-0.5)
 			##
@@ -19359,7 +19359,7 @@ Builtin :: [].{
 			is_negative : F64 -> Bool
 			is_negative = |self| self < 0
 
-			## Returns `Bool.True` if the value is greater than `0.0`.
+			## Returns `True` if the value is greater than `0.0`.
 			## ```roc
 			## expect F64.is_positive(0.5)
 			##
@@ -19368,8 +19368,8 @@ Builtin :: [].{
 			is_positive : F64 -> Bool
 			is_positive = |self| self > 0
 
-			## Returns `Bool.True` if the first value is greater than the second.
-			## Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is greater than the second.
+			## Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F64.is_gt(5.0, 3.0)
 			##
@@ -19377,8 +19377,8 @@ Builtin :: [].{
 			## ```
 			is_gt : F64, F64 -> Bool
 
-			## Returns `Bool.True` if the first value is greater than or equal to
-			## the second. Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is greater than or equal to
+			## the second. Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F64.is_gte(3.0, 3.0)
 			##
@@ -19386,8 +19386,8 @@ Builtin :: [].{
 			## ```
 			is_gte : F64, F64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than the second.
-			## Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is less than the second.
+			## Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F64.is_lt(3.0, 5.0)
 			##
@@ -19395,8 +19395,8 @@ Builtin :: [].{
 			## ```
 			is_lt : F64, F64 -> Bool
 
-			## Returns `Bool.True` if the first value is less than or equal to the
-			## second. Comparisons involving `NaN` always return `Bool.False`.
+			## Returns `True` if the first value is less than or equal to the
+			## second. Comparisons involving `NaN` always return `False`.
 			## ```roc
 			## expect F64.is_lte(3.0, 3.0)
 			##
@@ -20262,7 +20262,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [U8x16.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -20501,12 +20501,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : U8x16 -> U16
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : U8x16 -> Bool
 			any_lanes_set = |vector| U8x16.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : U8x16 -> Bool
 			all_lanes_set = |vector| U8x16.to_bitmask(vector) == 65535
@@ -20870,7 +20870,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [I8x16.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -21132,12 +21132,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : I8x16 -> U16
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : I8x16 -> Bool
 			any_lanes_set = |vector| I8x16.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : I8x16 -> Bool
 			all_lanes_set = |vector| I8x16.to_bitmask(vector) == 65535
@@ -21435,7 +21435,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [U16x8.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -21690,12 +21690,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : U16x8 -> U8
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : U16x8 -> Bool
 			any_lanes_set = |vector| U16x8.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : U16x8 -> Bool
 			all_lanes_set = |vector| U16x8.to_bitmask(vector) == 255
@@ -22005,7 +22005,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [I16x8.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -22304,12 +22304,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : I16x8 -> U8
 
-			## Returns `Bool.True` if any lane's sign bit is set (any lane is
+			## Returns `True` if any lane's sign bit is set (any lane is
 			## negative). On comparison masks: "did any lane match?"
 			any_lanes_set : I16x8 -> Bool
 			any_lanes_set = |vector| I16x8.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's sign bit is set (every lane
+			## Returns `True` if every lane's sign bit is set (every lane
 			## is negative). On comparison masks: "did all lanes match?"
 			all_lanes_set : I16x8 -> Bool
 			all_lanes_set = |vector| I16x8.to_bitmask(vector) == 255
@@ -22632,7 +22632,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [U32x4.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -22868,12 +22868,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : U32x4 -> U8
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : U32x4 -> Bool
 			any_lanes_set = |vector| U32x4.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : U32x4 -> Bool
 			all_lanes_set = |vector| U32x4.to_bitmask(vector) == 15
@@ -23152,7 +23152,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [I32x4.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -23417,12 +23417,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : I32x4 -> U8
 
-			## Returns `Bool.True` if any lane's sign bit is set (any lane is
+			## Returns `True` if any lane's sign bit is set (any lane is
 			## negative, or on a comparison mask, "did any lane match?").
 			any_lanes_set : I32x4 -> Bool
 			any_lanes_set = |vector| I32x4.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's sign bit is set (every lane
+			## Returns `True` if every lane's sign bit is set (every lane
 			## is negative, or on a comparison mask, "did all lanes match?").
 			all_lanes_set : I32x4 -> Bool
 			all_lanes_set = |vector| I32x4.to_bitmask(vector) == 15
@@ -23712,7 +23712,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [U64x2.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -23880,12 +23880,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : U64x2 -> U8
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : U64x2 -> Bool
 			any_lanes_set = |vector| U64x2.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : U64x2 -> Bool
 			all_lanes_set = |vector| U64x2.to_bitmask(vector) == 3
@@ -24148,7 +24148,7 @@ Builtin :: [].{
 				$out
 			}
 
-			## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+			## Returns `True` if all 128 bits of the two vectors are equal.
 			## (For a per-lane comparison producing a mask, see [I64x2.eq_lanes].)
 			##
 			## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -24365,12 +24365,12 @@ Builtin :: [].{
 			## ```
 			to_bitmask : I64x2 -> U8
 
-			## Returns `Bool.True` if any lane's most significant bit is set.
+			## Returns `True` if any lane's most significant bit is set.
 			## On comparison masks: "did any lane match?"
 			any_lanes_set : I64x2 -> Bool
 			any_lanes_set = |vector| I64x2.to_bitmask(vector) != 0
 
-			## Returns `Bool.True` if every lane's most significant bit is set.
+			## Returns `True` if every lane's most significant bit is set.
 			## On comparison masks: "did all lanes match?"
 			all_lanes_set : I64x2 -> Bool
 			all_lanes_set = |vector| I64x2.to_bitmask(vector) == 3

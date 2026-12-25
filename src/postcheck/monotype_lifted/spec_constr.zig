@@ -124,7 +124,7 @@
 //!     var $list = List.with_capacity(cap)
 //!     var $rest = mapped_stream
 //!
-//!     while Bool.True {
+//!     while True {
 //!         match $rest.step!() {
 //!             Done => break
 //!             Skip({ rest }) => {
@@ -158,7 +158,7 @@
 //!     var $current = 0.I64
 //!     var $last = 15.I64
 //!
-//!     while Bool.True {
+//!     while True {
 //!         if $current > $last {
 //!             break
 //!         }

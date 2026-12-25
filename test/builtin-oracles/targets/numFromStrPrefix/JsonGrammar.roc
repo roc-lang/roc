@@ -22,14 +22,14 @@ JsonGrammar :: {}.{
 		at = |i| NumText.at(bytes, i)
 		start = if (at(0) == '-') 1 else 0
 		if start == 1 and family == UnsignedInt {
-			return Bool.False
+			return False
 		}
 		int_end = if at(start) == '0' and start < n {
 			start + 1
 		} else if at(start) >= '1' and at(start) <= '9' {
 			digits_end(bytes, start)
 		} else {
-			return Bool.False
+			return False
 		}
 		if family != Number {
 			return int_end == n
@@ -37,7 +37,7 @@ JsonGrammar :: {}.{
 		frac_end = if at(int_end) == '.' and int_end < n {
 			e = digits_end(bytes, int_end + 1)
 			if e == int_end + 1 {
-				return Bool.False
+				return False
 			}
 			e
 		} else {
@@ -47,7 +47,7 @@ JsonGrammar :: {}.{
 			sign = if (at(frac_end + 1) == '+' or at(frac_end + 1) == '-') 1 else 0
 			e = digits_end(bytes, frac_end + 1 + sign)
 			if e == frac_end + 1 + sign {
-				return Bool.False
+				return False
 			}
 			e
 		} else {

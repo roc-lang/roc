@@ -125,7 +125,7 @@ test! = |input| {
 }
 
 raw : U64, U64 -> IntConv.Input
-raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, neg: Bool.False }
+raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, neg: False }
 
 target = Fuzz.target_with!({
 	name: "convIntToStr",

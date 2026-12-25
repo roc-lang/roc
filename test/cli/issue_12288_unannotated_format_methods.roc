@@ -18,10 +18,10 @@ T : [A, B]
 
 expect {
 	_ = R.parser_for(F.F)
-	Bool.True
+	True
 }
 
 expect {
 	_ = T.parser_for(F.F)
-	Bool.True
+	True
 }

@@ -82,7 +82,7 @@ truncated = |v, fmt| {
 	length = Exact.bit_length(v.mag)
 	keep = fmt.frac + 1
 	m = if (length > keep) v.mag.bitwise_and(U128.highest.shl_wrap(length - keep)) else v.mag
-	Exact.round(v.neg, m, 0, Bool.False, fmt)
+	Exact.round(v.neg, m, 0, False, fmt)
 }
 
 ## Exactly halfway between two neighbours of the format.
@@ -91,7 +91,7 @@ tie = |v, fmt| {
 	length = Exact.bit_length(v.mag)
 	keep = fmt.frac + 1
 	if length <= keep {
-		Bool.False
+		False
 	} else {
 		dropped = length - keep
 		v.mag.bitwise_and((1.U128).shl_wrap(dropped) - 1) == (1.U128).shl_wrap(dropped - 1)
@@ -125,26 +125,26 @@ test! = |input| {
 	Probe.baseline!("integer to float", before)
 	for o in observe(value) {
 		v = Wide.from_pattern(p, o.src)
-		expected = Exact.round(v.neg, v.mag, 0, Bool.False, o.fmt)
+		expected = Exact.round(v.neg, v.mag, 0, False, o.fmt)
 		if o.bits != expected {
 			crash "${o.name}(${Wide.show(v)}) returned bits ${o.bits.to_str()}, expected ${expected.to_str()}"
 		}
 		exact = Exact.bit_length(v.mag) <= o.fmt.frac + 1
 		Star.mark!(if (exact) "${o.name} exact" else "${o.name} rounded")
-		if o.bits == Exact.infinity(Bool.False, o.fmt) {
+		if o.bits == Exact.infinity(False, o.fmt) {
 			Star.mark!("${o.name} overflow")
 			# Saturating to the largest finite value instead of infinity.
-			kill!("mutant:saturate", o, expected, Exact.infinity(Bool.False, o.fmt) - 1)
+			kill!("mutant:saturate", o, expected, Exact.infinity(False, o.fmt) - 1)
 		}
 		if tie(v, o.fmt) {
 			Star.mark!("${o.fmt.name} tie")
-			kill!("mutant:ties away", o, expected, Exact.round(v.neg, v.mag + 1, 0, Bool.False, o.fmt))
+			kill!("mutant:ties away", o, expected, Exact.round(v.neg, v.mag + 1, 0, False, o.fmt))
 		}
 		kill!("mutant:truncate", o, expected, truncated(v, o.fmt))
 		if o.fmt == Exact.f32 {
 			# Rounding through F64 first rounds twice.
-			through = match Exact.classify(Exact.round(v.neg, v.mag, 0, Bool.False, Exact.f64), Exact.f64) {
-				Num(f) => Exact.round(f.neg, U64.to_u128(f.m), f.e, Bool.False, Exact.f32)
+			through = match Exact.classify(Exact.round(v.neg, v.mag, 0, False, Exact.f64), Exact.f64) {
+				Num(f) => Exact.round(f.neg, U64.to_u128(f.m), f.e, False, Exact.f32)
 				_ => expected
 			}
 			kill!("mutant:double rounding", o, expected, through)
@@ -158,15 +158,15 @@ edge : Bool, U8, U8 -> IntConv.Input
 edge = |neg, k, delta| IntConv.edge(neg, k, delta)
 
 raw : U64, U64 -> IntConv.Input
-raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, neg: Bool.False }
+raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, neg: False }
 
 target = Fuzz.target_with!({
 	name: "convIntToFloat",
 	generator: IntConv.generator,
 	examples: [
-		Fuzz.example({ name: "zero", revision: "1", make: || IntConv.smallest(Bool.False, 0) }),
-		Fuzz.example({ name: "minus one", revision: "1", make: || IntConv.smallest(Bool.True, 1) }),
-		Fuzz.example({ name: "F32 exact limit", revision: "1", make: || edge(Bool.False, 24, 2) }),
+		Fuzz.example({ name: "zero", revision: "1", make: || IntConv.smallest(False, 0) }),
+		Fuzz.example({ name: "minus one", revision: "1", make: || IntConv.smallest(True, 1) }),
+		Fuzz.example({ name: "F32 exact limit", revision: "1", make: || edge(False, 24, 2) }),
 		Fuzz.example({ name: "F32 tie to even below", revision: "1", make: || raw(0, 0x0100_0001) }),
 		Fuzz.example({ name: "F32 tie to even above", revision: "1", make: || raw(0, 0x0100_0003) }),
 		Fuzz.example({ name: "F64 tie to even below", revision: "1", make: || raw(0, 0x0020_0000_0000_0001) }),

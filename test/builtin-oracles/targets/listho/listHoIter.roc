@@ -28,7 +28,7 @@ walk = |iterator, expected| {
 	n = expected.len()
 	var $rest = iterator
 	var $k = 0
-	while Bool.True {
+	while True {
 		if Iter.len_if_known($rest) != Ok(n - $k) {
 			return WrongHint($k)
 		}

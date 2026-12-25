@@ -151,7 +151,7 @@ homogeneous_vector_member_count = |type_table, type_id|
 						homogeneous_vector_member_count(type_table, field.type_id)
 					}
 					if member == 0 {
-						$homogeneous = Bool.False
+						$homogeneous = False
 					} else if $total + member > 4 {
 						$total = 5
 					} else {
@@ -188,7 +188,7 @@ homogeneous_vector_field_count = |type_table, fields| {
 				homogeneous_vector_member_count(type_table, field.type_id)
 			}
 			if member == 0 {
-				$homogeneous = Bool.False
+				$homogeneous = False
 			} else if $total + member > 4 {
 				$total = 5
 			} else {
@@ -489,7 +489,7 @@ is_implementation_name_c = |name| {
 		bytes = Str.to_utf8(name)
 		match List.get(bytes, 1) {
 			Ok(second) => List.first(bytes) == Ok('_') and (second == '_' or (second >= 'A' and second <= 'Z'))
-			Err(_) => Bool.False
+			Err(_) => False
 		}
 	}
 
@@ -659,8 +659,8 @@ declares_tag_union_struct_c = |type_table, type_id, tu|
 	match type_table.single_variant_payload(type_id, tu) {
 		SinglePayloadStruct(_) => tu.name != ""
 		NotSingleVariant => tu.name != "" and type_table.layout(type_id).tag_union_has_payload()
-		SinglePayload(_) => Bool.False
-		SingleNoPayload => Bool.False
+		SinglePayload(_) => False
+		SingleNoPayload => False
 	}
 
 ## Whether the generated header declares the tag union at `type_id` as an
@@ -670,9 +670,9 @@ declares_tag_union_enum_c : TypeTable, U64, TagUnionRepr -> Bool
 declares_tag_union_enum_c = |type_table, type_id, tu|
 	match type_table.single_variant_payload(type_id, tu) {
 		NotSingleVariant => tu.name != "" and !type_table.layout(type_id).tag_union_has_payload()
-		SinglePayloadStruct(_) => Bool.False
-		SinglePayload(_) => Bool.False
-		SingleNoPayload => Bool.False
+		SinglePayloadStruct(_) => False
+		SinglePayload(_) => False
+		SingleNoPayload => False
 	}
 
 ## What the generated header declares for each named host type when the Roc
@@ -1072,14 +1072,14 @@ generate_c_header = |hosted_functions, type_table, provides_list, duplicate_name
 generate_defines : List(HostedFunctionInfo), List(Str) -> Str
 generate_defines = |hosted_functions, renamed| {
 	var $defines = ""
-	var $first = Bool.True
+	var $first = True
 	for func in hosted_functions {
 		upper_name = hosted_upper_ident_c(renamed, func)
 		if !$first {
 			$defines = Str.concat($defines, "\n")
 		}
 		$defines = Str.concat($defines, "#define HOSTED_IDX_${upper_name} ${U64.to_str(func.index)}")
-		$first = Bool.False
+		$first = False
 	}
 
 	$defines
@@ -1710,7 +1710,7 @@ generate_provided_symbol_decls = |provides_list, type_table, duplicate_records, 
 generate_hosted_fn_fields : List(HostedFunctionInfo), List(Str) -> Str
 generate_hosted_fn_fields = |hosted_functions, renamed| {
 	var $fields = ""
-	var $first = Bool.True
+	var $first = True
 
 	for f in hosted_functions {
 		field_name = hosted_field_ident_c(renamed, f)
@@ -1719,7 +1719,7 @@ generate_hosted_fn_fields = |hosted_functions, renamed| {
 			$fields = Str.concat($fields, "\n")
 		}
 		$fields = Str.concat($fields, "    HostedFn ${field_name};  /* index ${U64.to_str(f.index)}, C name: ${c_func_name} */")
-		$first = Bool.False
+		$first = False
 	}
 
 	$fields

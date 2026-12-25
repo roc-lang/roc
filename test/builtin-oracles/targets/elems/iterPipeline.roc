@@ -174,7 +174,7 @@ extreme_ref = |codes, better, last_tie| {
 	var $i = 0
 	for c in codes {
 		take = match $best {
-			Err(_) => Bool.True
+			Err(_) => True
 			Ok(_) => better(c, $best_code) or (last_tie and c == $best_code)
 		}
 		if take {
@@ -216,10 +216,10 @@ check_words! = |shape, case, pipeline| {
 		|| {
 			low = Star.measure!("min", || words.min())
 			high = Star.measure!("max", || words.max())
-			if low.value.map_ok(IterModel.word_text) != extreme_ref(wanted, |a, b| a < b, Bool.False) {
+			if low.value.map_ok(IterModel.word_text) != extreme_ref(wanted, |a, b| a < b, False) {
 				crash "Iter.min did not return the first smallest item"
 			}
-			if high.value.map_ok(IterModel.word_text) != extreme_ref(wanted, |a, b| a > b, Bool.False) {
+			if high.value.map_ok(IterModel.word_text) != extreme_ref(wanted, |a, b| a > b, False) {
 				crash "Iter.max did not return the first largest item"
 			}
 			expect_budget!("min", case, low.stats)
@@ -232,8 +232,8 @@ check_words! = |shape, case, pipeline| {
 		}
 		Star.mark!("mutant:seeded sum")
 	}
-	if extreme_ref(wanted, |a, b| a < b, Bool.True) != extreme_ref(wanted, |a, b| a < b, Bool.False) {
-		if words.min().map_ok(IterModel.word_text) == extreme_ref(wanted, |a, b| a < b, Bool.True) {
+	if extreme_ref(wanted, |a, b| a < b, True) != extreme_ref(wanted, |a, b| a < b, False) {
+		if words.min().map_ok(IterModel.word_text) == extreme_ref(wanted, |a, b| a < b, True) {
 			crash "a minimum that keeps the last tie went undetected"
 		}
 		Star.mark!("mutant:last tie")
@@ -247,7 +247,7 @@ walk! = |shape, case, pipeline| {
 	limit = case.stop.to_u64()
 	var $rest = pipeline
 	var $got = []
-	var $finished = Bool.False
+	var $finished = False
 	while !$finished and $got.len() < limit {
 		if $got.len() > wanted.len() {
 			crash "Iter.next yielded more items than the reference"
@@ -266,7 +266,7 @@ walk! = |shape, case, pipeline| {
 				$rest = rest
 			}
 			Done => {
-				$finished = Bool.True
+				$finished = True
 			}
 		}
 	}
@@ -472,17 +472,17 @@ test! = |case| {
 
 extra_cases : List((Str, Case))
 extra_cases = [
-	("ties", { codes: [5, 2, 9, 2, 9, 5], source: Listed, stages: [Lift], stop: 3, nested: Bool.False }),
-	("prepend to heap", { codes: [1, 2, 3], source: Listed, stages: [Prepend(9), Index], stop: 2, nested: Bool.False }),
-	("oks alone", { codes: IterModel.heap, source: Exact, stages: [KeepOks(1), Map(2)], stop: 4, nested: Bool.True }),
-	("errs alone", { codes: IterModel.heap, source: Spare, stages: [KeepErrs(0)], stop: 40, nested: Bool.False }),
-	("leading skip", { codes: [0, 1, 2], source: Listed, stages: [Keep(0)], stop: 1, nested: Bool.False }),
-	("join map", { codes: IterModel.heap, source: Shared, stages: [JoinMap(1, Bool.False), Index], stop: 7, nested: Bool.False }),
-	("join map unknown", { codes: IterModel.heap, source: Exact, stages: [Keep(0), JoinMap(2, Bool.True), Take(9)], stop: 5, nested: Bool.True }),
-	("join map to nothing", { codes: [0, 3, 6, 9], source: Listed, stages: [JoinMap(0, Bool.False), Append(4)], stop: 2, nested: Bool.False }),
-	("join map of empty", { codes: [], source: Empty, stages: [JoinMap(1, Bool.True), Prepend(4)], stop: 2, nested: Bool.True }),
-	("join map twice", { codes: IterModel.heap, source: Unknown, stages: [JoinMap(1, Bool.False), JoinMap(2, Bool.True), DropFirst(3)], stop: 20, nested: Bool.False }),
-	("nested ties", { codes: [9, 1, 9, 1], source: Exact, stages: [Map(0)], stop: 9, nested: Bool.True }),
+	("ties", { codes: [5, 2, 9, 2, 9, 5], source: Listed, stages: [Lift], stop: 3, nested: False }),
+	("prepend to heap", { codes: [1, 2, 3], source: Listed, stages: [Prepend(9), Index], stop: 2, nested: False }),
+	("oks alone", { codes: IterModel.heap, source: Exact, stages: [KeepOks(1), Map(2)], stop: 4, nested: True }),
+	("errs alone", { codes: IterModel.heap, source: Spare, stages: [KeepErrs(0)], stop: 40, nested: False }),
+	("leading skip", { codes: [0, 1, 2], source: Listed, stages: [Keep(0)], stop: 1, nested: False }),
+	("join map", { codes: IterModel.heap, source: Shared, stages: [JoinMap(1, False), Index], stop: 7, nested: False }),
+	("join map unknown", { codes: IterModel.heap, source: Exact, stages: [Keep(0), JoinMap(2, True), Take(9)], stop: 5, nested: True }),
+	("join map to nothing", { codes: [0, 3, 6, 9], source: Listed, stages: [JoinMap(0, False), Append(4)], stop: 2, nested: False }),
+	("join map of empty", { codes: [], source: Empty, stages: [JoinMap(1, True), Prepend(4)], stop: 2, nested: True }),
+	("join map twice", { codes: IterModel.heap, source: Unknown, stages: [JoinMap(1, False), JoinMap(2, True), DropFirst(3)], stop: 20, nested: False }),
+	("nested ties", { codes: [9, 1, 9, 1], source: Exact, stages: [Map(0)], stop: 9, nested: True }),
 ]
 
 property = Fuzz.target_with!({

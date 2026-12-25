@@ -16,7 +16,7 @@ same_tag = |a, b| {
 	equals_a(b)
 }
 
-expect same({ id: "i", name: "x" }, { id: "i", name: "x" }) == Bool.True
-expect same({ id: "i", name: "x" }, { id: "i", name: "y" }) == Bool.False
-expect same_tag(B("q"), B("q")) == Bool.True
-expect same_tag(B("q"), A("q")) == Bool.False
+expect same({ id: "i", name: "x" }, { id: "i", name: "x" }) == True
+expect same({ id: "i", name: "x" }, { id: "i", name: "y" }) == False
+expect same_tag(B("q"), B("q")) == True
+expect same_tag(B("q"), A("q")) == False

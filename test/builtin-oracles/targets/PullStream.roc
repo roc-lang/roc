@@ -19,10 +19,10 @@ PullStream :: {}.{
 	)
 
 	source : PullTrace.Case -> Stream(PullTrace.Item)
-	source = |case| make(case, Bool.True)
+	source = |case| make(case, True)
 
 	untraced : PullTrace.Case -> Stream(PullTrace.Item)
-	untraced = |case| make(case, Bool.False)
+	untraced = |case| make(case, False)
 
 	collect! : PullTrace.Case => List(PullTrace.Item)
 	collect! = |case| {
@@ -43,7 +43,7 @@ PullStream :: {}.{
 	walk! = |case| {
 		var $rest = source(case)
 		var $pulled = 0.U64
-		while Bool.True {
+		while True {
 			PullTrace.check_hint!(case.hint, $pulled, Stream.len_if_known($rest))
 			step = Star.measure!(
 				"step",

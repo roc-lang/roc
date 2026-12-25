@@ -28,10 +28,10 @@ Job := [Pending].{
 run : a, Bool -> Try(U64, [BadNum, Empty]) where [a.parse : a -> Try(U64, [BadNum])]
 run = |x, empty| if empty Err(Empty) else Ok(x.parse()?)
 
-expect use(Err(BadNum), Bool.False) == Err(BadNum)
-expect use2(Ok(3), Bool.False) == Ok(3)
-expect use3(Err(BadNum), Bool.False) == Err(BadNum)
-expect match describe(Job.Pending) { Ok(Some("cv")) => Bool.True, _ => Bool.False }
+expect use(Err(BadNum), False) == Err(BadNum)
+expect use2(Ok(3), False) == Ok(3)
+expect use3(Err(BadNum), False) == Err(BadNum)
+expect match describe(Job.Pending) { Ok(Some("cv")) => True, _ => False }
 
 use_ok : Try([A, B], Str), Bool -> Try([A, B, C], Str)
 use_ok = |t, b| if b Ok(C) else t.map_ok(|v| match v { A => A, B => B })
@@ -50,16 +50,16 @@ Num := [Num(U64)].{
     parse = |Num(n)| if n == 0 Err(BadNum) else Ok(n)
 }
 
-expect use(Ok(1), Bool.True) == Err(Empty)
-expect use2(Err(BadNum), Bool.False) == Err(BadNum)
-expect use3(Ok(2), Bool.False) == Ok(2)
-expect use_ok(Ok(A), Bool.False) == Ok(A)
-expect use_ok(Ok(B), Bool.True) == Ok(C)
-expect use_ok2(Err("x"), Bool.False) == Err("x")
-expect use_ok2(Ok(B), Bool.False) == Ok(B)
-expect use_build(Err(BadNum), Bool.False) == Err(BadNum)
-expect use_build(Ok(5), Bool.False) == Ok(5)
-expect use_build(Ok(5), Bool.True) == Err(Empty)
-expect run(Num.Num(0), Bool.False) == Err(BadNum)
-expect run(Num.Num(6), Bool.False) == Ok(6)
-expect run(Num.Num(6), Bool.True) == Err(Empty)
+expect use(Ok(1), True) == Err(Empty)
+expect use2(Err(BadNum), False) == Err(BadNum)
+expect use3(Ok(2), False) == Ok(2)
+expect use_ok(Ok(A), False) == Ok(A)
+expect use_ok(Ok(B), True) == Ok(C)
+expect use_ok2(Err("x"), False) == Err("x")
+expect use_ok2(Ok(B), False) == Ok(B)
+expect use_build(Err(BadNum), False) == Err(BadNum)
+expect use_build(Ok(5), False) == Ok(5)
+expect use_build(Ok(5), True) == Err(Empty)
+expect run(Num.Num(0), False) == Err(BadNum)
+expect run(Num.Num(6), False) == Ok(6)
+expect run(Num.Num(6), True) == Err(Empty)

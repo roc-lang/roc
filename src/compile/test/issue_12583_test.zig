@@ -47,13 +47,13 @@ fn app(comptime false_arg: []const u8, comptime true_arg: []const u8) []const u8
     \\    } else {
     \\        old = s.name
     \\        s1 = { ..s, name: id, on: on }
-    \\        s2 = if old.is_empty() s1 else step_now(s1, old, Flag(Bool.False))
-    \\        if id.is_empty() s2 else step_now(s2, id, Flag(Bool.True))
+    \\        s2 = if old.is_empty() s1 else step_now(s1, old, Flag(False))
+    \\        if id.is_empty() s2 else step_now(s2, id, Flag(True))
     \\    }
     \\
     \\main! = |args| {
     \\    n = args.len()
-    \\    s0 = { xs: [n, n + 1, n + 2], name: "", on: Bool.False, items: ["f0", "f1", "f2"] }
+    \\    s0 = { xs: [n, n + 1, n + 2], name: "", on: False, items: ["f0", "f1", "f2"] }
     \\    s1 = select(s0, "f0", 
     ++ false_arg ++ ")\n    s2 = select(s1, \"f1\", " ++ true_arg ++
         ")\n    s3 = select(s2, \"f2\", " ++ false_arg ++
@@ -72,7 +72,7 @@ fn app(comptime false_arg: []const u8, comptime true_arg: []const u8) []const u8
     ;
 }
 
-const literal_bool_app = app("Bool.False", "Bool.True");
+const literal_bool_app = app("False", "True");
 const computed_bool_app = app("n > 99", "n < 99");
 
 /// Lower the app with the post-check settings `roc build` uses at its

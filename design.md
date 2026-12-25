@@ -13326,7 +13326,7 @@ the tag producers.
 
 Known-tag jump threading runs in the same phase, after fusion, and handles a
 tag that reaches its match through joins with other parameters. A flag loop
-(`$done = Bool.True`) ends an iteration by jumping to a merge join with a
+(`$done = True`) ends an iteration by jumping to a merge join with a
 literal tag for the flag and the unchanged loop state for the rest; the merge
 join forwards to the loop header, whose body switches on the flag and jumps to
 the exit. The edge is rewritten to jump straight to the selected exit, which
@@ -13355,7 +13355,7 @@ consumes it, and a list in it is copied each iteration. The rewrite is exact:
   deeper valid exit. A literal with the
   `bool` layout is such a tag, with its value as the discriminant: lowering
   writes a payload-free two-variant union as that byte, which is how a
-  compile-time-known `Bool.True` reaches the edge;
+  compile-time-known `True` reaches the edge;
 - that exit join (or, for an arm, its switch) lexically encloses the edge,
   so the new jump is in scope;
 - nothing the exit executes, following its jumps into join bodies, reads a
@@ -31825,7 +31825,7 @@ back: the callee's restituting and releasing returns of that parameter both do
 nothing, and the caller has nothing to restore. Such a position is excluded
 from every caller-side requirement below, and the debug certifier records it
 as a unitless receipt whose restoration does nothing. Thus
-`List.set(bits, i, Bool.True) ?? bits` through the generic `List.set` worker
+`List.set(bits, i, True) ?? bits` through the generic `List.set` worker
 admits the outcome convention exactly as a refcounted item does, while a
 refcounted item argument still needs its own receipt.
 
@@ -37175,7 +37175,7 @@ expect that holds it:
     dbg (
     <input>
     )
-    Bool.True
+    True
     }
 
 A statement input is the body without the `dbg`. The expect's final `dbg` is

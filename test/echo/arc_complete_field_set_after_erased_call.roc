@@ -9,8 +9,8 @@ update_at = |s, i, f| { ..s, open: s.open.set(i, f(1)) ?? s.open }
 
 main! = |_args| {
 	inc = |x| x + 1
-	hit = update_at({ open: [1, 2], done: Bool.False }, 0, inc)
-	miss = update_at({ open: [1, 2], done: Bool.True }, 5, inc)
+	hit = update_at({ open: [1, 2], done: False }, 0, inc)
+	miss = update_at({ open: [1, 2], done: True }, 5, inc)
 	echo!("${Str.inspect(hit.open)} ${Str.inspect(miss.open)}")
 	Ok({})
 }

@@ -20,13 +20,13 @@ Mode := [Off, Invalid, On].{
 
 choose : Bool -> Bool
 choose = |c| {
-	fallback = Bool.False
-	if c fallback else if c Off else if c fallback else Bool.True
+	fallback = False
+	if c fallback else if c Off else if c fallback else True
 }
 
 main! = |_| {
 	echo!("before")
-	echo!(Str.inspect(choose(Bool.True)))
+	echo!(Str.inspect(choose(True)))
 	echo!(Str.inspect(Mode.current))
 	Ok({})
 }

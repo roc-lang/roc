@@ -339,7 +339,7 @@ Animal := [Dog(Str), Cat(Str)].{
 	is_eq = |a, b| match (a, b) {
 		(Dog(name1), Dog(name2)) => name1 == name2
 		(Cat(name1), Cat(name2)) => name1 == name2
-		_ => Bool.False
+		_ => False
 	}
 }
 
@@ -408,7 +408,7 @@ main! = |_args| {
 	echo!("Hello, world! (using alias)\n")
 
 	echo!("${Str.inspect(number_operators(10, 5))}\n")
-	print!(boolean_operators(Bool.True, Bool.False))
+	print!(boolean_operators(True, False))
 
 	# `.` (Static Dispatch) allows you to call methods that are defined on the type,
 	# like Str.concat below, or Animal.is_eq above
@@ -491,7 +491,7 @@ main! = |_args| {
 	cat = Cat("Whiskers")
 	print!(dog == cat)
 
-	print!(early_return(Bool.False))
+	print!(early_return(False))
 
 	print!(stringify(12345))
 

@@ -117,8 +117,8 @@ build! = |shape, shared, case| {
 
 is_custom : Case -> Bool
 is_custom = |case| match case.source {
-	Exact | Unknown => Bool.True
-	_ => Bool.False
+	Exact | Unknown => True
+	_ => False
 }
 
 ## The exact number of advances and callback calls a consumer with this
@@ -183,7 +183,7 @@ walk! = |shape, case, stream| {
 			expect_effects!(counts)
 			var $rest = stream
 			var $got = []
-			var $finished = Bool.False
+			var $finished = False
 			while !$finished and $got.len() < limit {
 				if $got.len() > wanted.len() {
 					crash "Stream.next! yielded more items than the reference"
@@ -201,7 +201,7 @@ walk! = |shape, case, stream| {
 						$rest = rest
 					}
 					Done => {
-						$finished = Bool.True
+						$finished = True
 					}
 				}
 			}
@@ -425,22 +425,22 @@ generator = {
 
 cases : List((Str, Case))
 cases = [
-	("empty", { codes: [], source: Listed, stages: [], stop: 0, nested: Bool.False }),
-	("empty custom", { codes: [], source: Exact, stages: [Map(1)], stop: 2, nested: Bool.True }),
-	("single", { codes: [], source: Single(4), stages: [MapBang(2), Lift, Index], stop: 1, nested: Bool.False }),
-	("take zero", { codes: IterModel.heap, source: Unknown, stages: [Map(3), Take(0), Map(4)], stop: 3, nested: Bool.False }),
-	("take stops pulling", { codes: IterModel.heap, source: Exact, stages: [Keep(1), Take(3), MapBang(5)], stop: 9, nested: Bool.True }),
-	("take everything", { codes: [1, 2, 3], source: Unknown, stages: [Take(3), Map(1)], stop: 9, nested: Bool.False }),
-	("take more", { codes: [1, 2, 3], source: Exact, stages: [Take(12)], stop: 3, nested: Bool.False }),
-	("drop beyond", { codes: [1, 2, 3], source: Shared, stages: [DropFirst(12), Map(0)], stop: 2, nested: Bool.True }),
-	("drop then take", { codes: IterModel.heap, source: Unknown, stages: [Drop(2), DropFirst(2), Take(4), Index], stop: 2, nested: Bool.False }),
-	("all filtered", { codes: [0, 3, 6, 9], source: Exact, stages: [Keep(0), MapBang(1)], stop: 5, nested: Bool.False }),
-	("abandoned heap", { codes: IterModel.heap, source: Exact, stages: [Map(8), Index, Lift], stop: 7, nested: Bool.True }),
-	("shared lift", { codes: IterModel.heap, source: Shared, stages: [Lift, Drop(0), Take(12)], stop: 40, nested: Bool.False }),
-	("sliced", { codes: IterModel.heap, source: Sliced, stages: [Keep(2), MapBang(1)], stop: 40, nested: Bool.True }),
-	("spare capacity", { codes: IterModel.heap, source: Spare, stages: [Take(5)], stop: 2, nested: Bool.False }),
-	("empty source", { codes: [5], source: Empty, stages: [Keep(1)], stop: 1, nested: Bool.True }),
-	("listed heap", { codes: [4, 8, 15, 16, 23, 42], source: Listed, stages: [Map(6), DropFirst(1)], stop: 3, nested: Bool.False }),
+	("empty", { codes: [], source: Listed, stages: [], stop: 0, nested: False }),
+	("empty custom", { codes: [], source: Exact, stages: [Map(1)], stop: 2, nested: True }),
+	("single", { codes: [], source: Single(4), stages: [MapBang(2), Lift, Index], stop: 1, nested: False }),
+	("take zero", { codes: IterModel.heap, source: Unknown, stages: [Map(3), Take(0), Map(4)], stop: 3, nested: False }),
+	("take stops pulling", { codes: IterModel.heap, source: Exact, stages: [Keep(1), Take(3), MapBang(5)], stop: 9, nested: True }),
+	("take everything", { codes: [1, 2, 3], source: Unknown, stages: [Take(3), Map(1)], stop: 9, nested: False }),
+	("take more", { codes: [1, 2, 3], source: Exact, stages: [Take(12)], stop: 3, nested: False }),
+	("drop beyond", { codes: [1, 2, 3], source: Shared, stages: [DropFirst(12), Map(0)], stop: 2, nested: True }),
+	("drop then take", { codes: IterModel.heap, source: Unknown, stages: [Drop(2), DropFirst(2), Take(4), Index], stop: 2, nested: False }),
+	("all filtered", { codes: [0, 3, 6, 9], source: Exact, stages: [Keep(0), MapBang(1)], stop: 5, nested: False }),
+	("abandoned heap", { codes: IterModel.heap, source: Exact, stages: [Map(8), Index, Lift], stop: 7, nested: True }),
+	("shared lift", { codes: IterModel.heap, source: Shared, stages: [Lift, Drop(0), Take(12)], stop: 40, nested: False }),
+	("sliced", { codes: IterModel.heap, source: Sliced, stages: [Keep(2), MapBang(1)], stop: 40, nested: True }),
+	("spare capacity", { codes: IterModel.heap, source: Spare, stages: [Take(5)], stop: 2, nested: False }),
+	("empty source", { codes: [5], source: Empty, stages: [Keep(1)], stop: 1, nested: True }),
+	("listed heap", { codes: [4, 8, 15, 16, 23, 42], source: Listed, stages: [Map(6), DropFirst(1)], stop: 3, nested: False }),
 ]
 
 property = Fuzz.target_with!({

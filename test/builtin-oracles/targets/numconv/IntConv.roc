@@ -70,20 +70,20 @@ IntConv :: {}.{
 	examples : Wide.Type, List(Obs) -> List(Fuzz.Example(Input))
 	examples = |src, obs| {
 		var $named = [
-			("zero", smallest(Bool.False, 0)),
-			("one", smallest(Bool.False, 1)),
-			("minus one", smallest(Bool.True, 1)),
-			("source maximum", edge(Bool.False, if (src.signed) src.width - 1 else src.width, 1)),
-			("source minimum", if (src.signed) edge(Bool.True, src.width - 1, 2) else smallest(Bool.False, 0)),
+			("zero", smallest(False, 0)),
+			("one", smallest(False, 1)),
+			("minus one", smallest(True, 1)),
+			("source maximum", edge(False, if (src.signed) src.width - 1 else src.width, 1)),
+			("source minimum", if (src.signed) edge(True, src.width - 1, 2) else smallest(False, 0)),
 		]
 		for t in Wide.types {
 			if obs.any(|o| o.dest.name == t.name) {
 				w = if (t.signed) t.width - 1 else t.width
 				$named = $named.concat([
-					("${t.name} maximum", edge(Bool.False, w, 1)),
-					("${t.name} maximum + 1", edge(Bool.False, w, 2)),
-					("${t.name} minimum - 1", if (t.signed) edge(Bool.True, w, 3) else smallest(Bool.True, 1)),
-					("${t.name} minimum", if (t.signed) edge(Bool.True, w, 2) else smallest(Bool.False, 0)),
+					("${t.name} maximum", edge(False, w, 1)),
+					("${t.name} maximum + 1", edge(False, w, 2)),
+					("${t.name} minimum - 1", if (t.signed) edge(True, w, 3) else smallest(True, 1)),
+					("${t.name} minimum", if (t.signed) edge(True, w, 2) else smallest(False, 0)),
 				])
 			}
 		}

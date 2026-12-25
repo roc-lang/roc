@@ -8,10 +8,10 @@ MethodsOnOpenRows :: [].{}
 
 Tagged := { id : U64 }.{
 	is_eq : Tagged, Tagged -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	foo : Tagged, Tagged -> Bool
-	foo = |_, _| Bool.True
+	foo = |_, _| True
 
 	to_inspect : Tagged -> Str
 	to_inspect = |t| Str.concat("tagged ", t.id.to_str())
@@ -32,10 +32,10 @@ padded = Padded.{ id: 5 }
 
 Light := [Red, Green].{
 	is_eq : Light, Light -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	foo : Light, Light -> Bool
-	foo = |_, _| Bool.True
+	foo = |_, _| True
 }
 
 one : Tagged

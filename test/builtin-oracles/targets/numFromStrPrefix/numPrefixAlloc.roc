@@ -255,7 +255,7 @@ check_type! = |label, case, ops| {
 		crash "${label}: rest of a dropped Str is ${Str.inspect(str_rest)}"
 	}
 	input = shaped_list(case)
-	if chain(input, ops, Bool.False) != chain(input, ops, Bool.True) {
+	if chain(input, ops, False) != chain(input, ops, True) {
 		crash "${label}: a chain over rest slices differs from the same chain over fresh copies"
 	}
 	s = shaped_str(case)

@@ -25,7 +25,7 @@ Mode : [Real, KeysOnly, Ordered]
 
 Probe(k, v) := { salt : U64, mode : Mode, dict : Dict(k, v) }.{
 	is_eq : Probe(k, v), Probe(k, v) -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	## `KeysOnly` and `Ordered` are realistic defects: a hash of the keys
 	## alone, and a hash of the entries in iteration order.
@@ -117,12 +117,12 @@ check! = |shape, input, parse| {
 	reversed = DictModel.build(shape, DictModel.rev(permuted), 40)
 	churned = DictModel.build(shape, model, 0).insert((shape.key)(40), (shape.value)(1)).remove((shape.key)(40))
 	for (other, history) in [(reversed, "reordered"), (churned, "churned")] {
-		if judge(Bool.True, agreements(decoded, other, Real)) != Consistent {
+		if judge(True, agreements(decoded, other, Real)) != Consistent {
 			crash "Dict.to_hash (${shape.name}) depends on ${history} history"
 		}
 	}
 	if n > 1 and DictModel.rev(permuted) != model {
-		if judge(Bool.True, agreements(decoded, reversed, Ordered)) != Split {
+		if judge(True, agreements(decoded, reversed, Ordered)) != Split {
 			crash "an order-dependent hash went undetected"
 		}
 		Star.mark!("mutant:order-dependent hash")
@@ -133,11 +133,11 @@ check! = |shape, input, parse| {
 			moved = DictModel.build(shape, DictModel.remove(model, k).append((40, v)), 0)
 			fewer = DictModel.build(shape, DictModel.remove(model, k), 0)
 			for (other, change) in [(stale, "value"), (moved, "key"), (fewer, "entry")] {
-				if judge(Bool.False, agreements(decoded, other, Real)) != Consistent {
+				if judge(False, agreements(decoded, other, Real)) != Consistent {
 					crash "Dict.to_hash (${shape.name}) ignored a changed ${change}"
 				}
 			}
-			if judge(Bool.False, agreements(decoded, stale, KeysOnly)) != Colliding {
+			if judge(False, agreements(decoded, stale, KeysOnly)) != Colliding {
 				crash "a hash that ignores values went undetected"
 			}
 			Star.mark!("mutant:hash ignores values")

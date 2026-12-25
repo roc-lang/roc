@@ -8,5 +8,5 @@ main! = || {
 
 expect! {
     Stdout.line!("never runs")
-    Bool.True
+    True
 }

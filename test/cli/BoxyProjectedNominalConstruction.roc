@@ -15,8 +15,8 @@ expect {
     value : Choice(Choice(U64))
     value = Choice.Value(Choice.Empty)
     match value {
-        Choice.Value(Choice.Empty) => Bool.True
-        _ => Bool.False
+        Choice.Value(Choice.Empty) => True
+        _ => False
     }
 }
 

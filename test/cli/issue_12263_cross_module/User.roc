@@ -10,7 +10,7 @@ User := [U].{
 	aliased = |db, closed| db.tx(|| if closed { Err(Closed) } else { Ok("b") })
 }
 
-expect User.direct(Store.Db, Bool.False) == Ok("a")
-expect User.direct(Store.Db, Bool.True) == Err(Closed)
-expect User.aliased(Store.Db, Bool.False) == Ok("b")
-expect User.aliased(Store.Db, Bool.True) == Err(Closed)
+expect User.direct(Store.Db, False) == Ok("a")
+expect User.direct(Store.Db, True) == Err(Closed)
+expect User.aliased(Store.Db, False) == Ok("b")
+expect User.aliased(Store.Db, True) == Err(Closed)

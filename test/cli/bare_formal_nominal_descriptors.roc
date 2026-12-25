@@ -6,7 +6,7 @@ C(a) := a.{
 	to_inspect : C(a) -> Str
 	to_inspect = |_c| "C!"
 	is_eq : C(a), C(a) -> Bool
-	is_eq = |_x, _y| Bool.False
+	is_eq = |_x, _y| False
 	encoder_for : _
 }
 

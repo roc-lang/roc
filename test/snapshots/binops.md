@@ -18,8 +18,8 @@ type=expr
     4 == 2,
     4 != 2,
     4 // 2,
-    Bool.True and Bool.False,
-    Bool.False or Bool.True,
+    True and False,
+    False or True,
     None ?? 0,
 )
 ~~~
@@ -78,8 +78,8 @@ Int,OpGreaterThanOrEq,Int,Comma,
 Int,OpEquals,Int,Comma,
 Int,OpNotEquals,Int,Comma,
 Int,OpDoubleSlash,Int,Comma,
-UpperIdent,NoSpaceDotUpperIdent,OpAnd,UpperIdent,NoSpaceDotUpperIdent,Comma,
-UpperIdent,NoSpaceDotUpperIdent,OpOr,UpperIdent,NoSpaceDotUpperIdent,Comma,
+UpperIdent,OpAnd,UpperIdent,Comma,
+UpperIdent,OpOr,UpperIdent,Comma,
 UpperIdent,OpDoubleQuestion,Int,Comma,
 CloseRound,
 EndOfFile,
@@ -124,11 +124,11 @@ EndOfFile,
 		(e-int (raw "4"))
 		(e-int (raw "2")))
 	(e-binop (op "and")
-		(e-tag (raw "Bool.True"))
-		(e-tag (raw "Bool.False")))
+		(e-tag (raw "True"))
+		(e-tag (raw "False")))
 	(e-binop (op "or")
-		(e-tag (raw "Bool.False"))
-		(e-tag (raw "Bool.True")))
+		(e-tag (raw "False"))
+		(e-tag (raw "True")))
 	(e-binop (op "??")
 		(e-tag (raw "None"))
 		(e-int (raw "0"))))
@@ -148,8 +148,8 @@ EndOfFile,
 	4 == 2,
 	4 != 2,
 	4 // 2,
-	Bool.True and Bool.False,
-	Bool.False or Bool.True,
+	True and False,
+	False or True,
 	None ?? 0,
 )
 ~~~
@@ -157,47 +157,47 @@ EndOfFile,
 ~~~clojure
 (e-tuple
 	(elems
-		(e-dispatch-call (method "plus") (constraint-fn-var 275)
+		(e-dispatch-call (method "plus") (constraint-fn-var 271)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "minus") (constraint-fn-var 277)
+		(e-dispatch-call (method "minus") (constraint-fn-var 273)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "times") (constraint-fn-var 279)
+		(e-dispatch-call (method "times") (constraint-fn-var 275)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "div_by") (constraint-fn-var 281)
+		(e-dispatch-call (method "div_by") (constraint-fn-var 277)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "rem_by") (constraint-fn-var 283)
+		(e-dispatch-call (method "rem_by") (constraint-fn-var 279)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_lt") (constraint-fn-var 286)
+		(e-dispatch-call (method "is_lt") (constraint-fn-var 282)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_gt") (constraint-fn-var 289)
+		(e-dispatch-call (method "is_gt") (constraint-fn-var 285)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_lte") (constraint-fn-var 292)
+		(e-dispatch-call (method "is_lte") (constraint-fn-var 288)
 			(receiver
 				(e-num (value "4")))
 			(args
 				(e-num (value "2"))))
-		(e-dispatch-call (method "is_gte") (constraint-fn-var 295)
+		(e-dispatch-call (method "is_gte") (constraint-fn-var 291)
 			(receiver
 				(e-num (value "4")))
 			(args
@@ -212,7 +212,7 @@ EndOfFile,
 				(e-num (value "4")))
 			(rhs
 				(e-num (value "2"))))
-		(e-dispatch-call (method "div_trunc_by") (constraint-fn-var 303)
+		(e-dispatch-call (method "div_trunc_by") (constraint-fn-var 299)
 			(receiver
 				(e-num (value "4")))
 			(args
@@ -220,12 +220,8 @@ EndOfFile,
 		(e-if
 			(if-branches
 				(if-branch
-					(e-nominal-external
-						(builtin)
-						(e-tag (name "True")))
-					(e-nominal-external
-						(builtin)
-						(e-tag (name "False")))))
+					(e-tag (name "True"))
+					(e-tag (name "False"))))
 			(if-else
 				(e-nominal-external
 					(builtin)
@@ -233,16 +229,12 @@ EndOfFile,
 		(e-if
 			(if-branches
 				(if-branch
-					(e-nominal-external
-						(builtin)
-						(e-tag (name "False")))
+					(e-tag (name "False"))
 					(e-nominal-external
 						(builtin)
 						(e-tag (name "True")))))
 			(if-else
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "True")))))
+				(e-tag (name "True"))))
 		(e-match
 			(match
 				(cond

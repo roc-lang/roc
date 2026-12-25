@@ -39,7 +39,7 @@ check! = |case| {
 	}
 	var $rest = source(case)
 	var $pulled = 0.U64
-	while Bool.True {
+	while True {
 		PullTrace.check_hint!(case.hint, $pulled, Iter.len_if_known($rest))
 		match Iter.next($rest) {
 			One({ item, rest }) => {

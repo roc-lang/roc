@@ -467,7 +467,7 @@ ListMut :: {}.{
 	valid_shape : Shape -> Bool
 	valid_shape = |shape| match shape {
 		Slice(k) | SharedSlice(k) => k > 0
-		_ => Bool.True
+		_ => True
 	}
 
 	require : Fault, Str, Star.Stats -> {}

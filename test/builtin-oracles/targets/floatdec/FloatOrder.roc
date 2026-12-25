@@ -256,50 +256,50 @@ FloatOrder :: {}.{
 		quiet = boundary(fmt, 4)
 		if a == zero and b == minus_zero {
 			Star.mark!("signed zeros")
-			mutant!("mutant:float-eq-by-bits", fmt, a, b, { ..o, is_float_eq: Bool.False }, hashes, WrongFloatEq)
-			mutant!("mutant:eq-by-bits", fmt, a, b, { ..o, is_eq: Bool.False }, hashes, WrongEq)
+			mutant!("mutant:float-eq-by-bits", fmt, a, b, { ..o, is_float_eq: False }, hashes, WrongFloatEq)
+			mutant!("mutant:eq-by-bits", fmt, a, b, { ..o, is_eq: False }, hashes, WrongEq)
 			mutant!("mutant:max-returns-first-on-tie", fmt, a, b, { ..o, max: a }, hashes, WrongMax)
 			mutant!("mutant:hash-sign-of-zero", fmt, a, b, o, Different, WrongHash)
-			mutant!("mutant:gt-by-signed-bits", fmt, a, b, { ..o, is_gt: Bool.True }, hashes, WrongGt)
+			mutant!("mutant:gt-by-signed-bits", fmt, a, b, { ..o, is_gt: True }, hashes, WrongGt)
 		}
 		if a == minus_zero and b == zero {
 			Star.mark!("negative zero")
-			mutant!("mutant:negative-by-sign-bit", fmt, a, b, { ..o, is_negative: Bool.True }, hashes, WrongNegative)
-			mutant!("mutant:zero-by-bits", fmt, a, b, { ..o, is_zero: Bool.False }, hashes, WrongZero)
+			mutant!("mutant:negative-by-sign-bit", fmt, a, b, { ..o, is_negative: True }, hashes, WrongNegative)
+			mutant!("mutant:zero-by-bits", fmt, a, b, { ..o, is_zero: False }, hashes, WrongZero)
 			mutant!("mutant:min-returns-first-on-tie", fmt, a, b, { ..o, min: a }, hashes, WrongMin)
 		}
 		if class(fmt, a) == Nan and b == one {
 			Star.mark!("NaN first")
-			mutant!("mutant:nan-equals-anything", fmt, a, b, { ..o, is_gte: Bool.True }, hashes, WrongGte)
+			mutant!("mutant:nan-equals-anything", fmt, a, b, { ..o, is_gte: True }, hashes, WrongGte)
 			mutant!("mutant:max-propagates-first-nan", fmt, a, b, { ..o, max: quiet }, hashes, WrongMax)
-			mutant!("mutant:nan-is-finite", fmt, a, b, { ..o, is_finite: Bool.True }, hashes, WrongFinite)
-			mutant!("mutant:nan-is-positive", fmt, a, b, { ..o, is_positive: Bool.True }, hashes, WrongPositive)
+			mutant!("mutant:nan-is-finite", fmt, a, b, { ..o, is_finite: True }, hashes, WrongFinite)
+			mutant!("mutant:nan-is-positive", fmt, a, b, { ..o, is_positive: True }, hashes, WrongPositive)
 		}
 		if a == one and class(fmt, b) == Nan {
 			Star.mark!("NaN second")
 			mutant!("mutant:max-ignores-second-nan", fmt, a, b, { ..o, max: one }, hashes, WrongMax)
 			mutant!("mutant:min-ignores-second-nan", fmt, a, b, { ..o, min: one }, hashes, WrongMin)
-			mutant!("mutant:nan-lte", fmt, a, b, { ..o, is_lte: Bool.True }, hashes, WrongLte)
+			mutant!("mutant:nan-lte", fmt, a, b, { ..o, is_lte: True }, hashes, WrongLte)
 		}
 		# A signalling NaN against a quiet one.
 		if a == exponent_mask(fmt).bitwise_or(1) and b == quiet {
 			Star.mark!("NaN payloads")
 			mutant!("mutant:hash-nan-payload", fmt, a, b, o, Different, WrongHash)
-			mutant!("mutant:nan-reflexive", fmt, a, b, { ..o, is_eq: Bool.True }, hashes, WrongEq)
+			mutant!("mutant:nan-reflexive", fmt, a, b, { ..o, is_eq: True }, hashes, WrongEq)
 			mutant!("mutant:nan-check-quiet-bit", fmt, a, b, { ..o, is_nan: class(fmt, a) == Nan and a.bitwise_and((1.U64).shl_wrap(fmt.fraction - 1)) != 0 }, hashes, WrongNan)
 		}
 		if a == exponent_mask(fmt) and b == exponent_mask(fmt) - 1 {
 			Star.mark!("infinity above highest")
-			mutant!("mutant:infinite-is-finite", fmt, a, b, { ..o, is_finite: Bool.True }, hashes, WrongFinite)
-			mutant!("mutant:lt-signed-mantissa", fmt, a, b, { ..o, is_lt: Bool.True }, hashes, WrongLt)
+			mutant!("mutant:infinite-is-finite", fmt, a, b, { ..o, is_finite: True }, hashes, WrongFinite)
+			mutant!("mutant:lt-signed-mantissa", fmt, a, b, { ..o, is_lt: True }, hashes, WrongLt)
 		}
 		if a == sign_bit(fmt).bitwise_or(exponent_mask(fmt)) {
 			Star.mark!("negative infinity")
-			mutant!("mutant:infinite-checks-positive-only", fmt, a, b, { ..o, is_infinite: Bool.False }, hashes, WrongInfinite)
+			mutant!("mutant:infinite-checks-positive-only", fmt, a, b, { ..o, is_infinite: False }, hashes, WrongInfinite)
 		}
 		if a == 1 and b == zero {
 			Star.mark!("least subnormal")
-			mutant!("mutant:subnormal-flushed", fmt, a, b, { ..o, is_zero: Bool.True }, hashes, WrongZero)
+			mutant!("mutant:subnormal-flushed", fmt, a, b, { ..o, is_zero: True }, hashes, WrongZero)
 			mutant!("mutant:hash-flushes-subnormal", fmt, a, b, o, Equal, WrongHash)
 		}
 		if judge(fmt, a, b, o, hashes, 1) != Allocated {
@@ -320,7 +320,7 @@ FloatOrder :: {}.{
 		bias = one_bits(fmt.exponent.to_u64() - 1)
 		e = bits.bitwise_and(exponent_mask(fmt)).shr_zf_wrap(fmt.fraction)
 		if class(fmt, bits) != Normal or negative(fmt, bits) or e < bias or e > bias + 2 {
-			Bool.False
+			False
 		} else {
 			m = bits.bitwise_and(fraction_mask(fmt)).bitwise_or(fraction_mask(fmt) + 1).to_u128()
 			s = (fmt.fraction.to_u64() - (e - bias)).to_u8_wrap()

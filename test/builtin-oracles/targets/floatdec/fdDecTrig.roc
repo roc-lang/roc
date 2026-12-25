@@ -166,12 +166,12 @@ judge = |x, y, r, o, allocations| {
 			exact = Dec.to_attos(t) == q
 			accurate = match r.tan {
 				Ok(expected) => !inside or near(t, expected, tan_bound(expected))
-				Err(Pole) => Bool.True
+				Err(Pole) => True
 			}
 			exact and accurate
 		}
-		(Err(Skipped), Err(_)) => Bool.True
-		_ => Bool.False
+		(Err(Skipped), Err(_)) => True
+		_ => False
 	}
 	endpoint = y == one or y == 0 - one
 	asin_ok = if (endpoint) Dec.to_attos(o.asin) == r.asin else near(o.asin, r.asin, inverse_tolerance)
@@ -253,8 +253,8 @@ witness! = |x, y, r, o| {
 fits : Try(I128, _) -> Bool
 fits = |t|
 	match t {
-		Ok(_) => Bool.True
-		Err(_) => Bool.False
+		Ok(_) => True
+		Err(_) => False
 	}
 
 ## Within the accuracy domain sin, cos, tan, asin and acos must match the

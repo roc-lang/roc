@@ -27,25 +27,25 @@ total_swapped : Handle(c, U64), Val(In(c), List(Str)) -> U64
 total_swapped = |handle, rows| count_swapped(rows, handle.lift().lift())
 
 same : a, a -> Bool
-same = |_x, _y| Bool.True
+same = |_x, _y| True
 
 bare : U8, Str -> Bool
 bare = |n, s| same(n, s)
 
 third : a, b, a -> Bool
-third = |_x, _y, _z| Bool.True
+third = |_x, _y, _z| True
 
 skips_middle : U8, Str -> Bool
 skips_middle = |n, s| third(n, s, s)
 
 fixed_first : U8, a, a -> Bool
-fixed_first = |_x, _y, _z| Bool.True
+fixed_first = |_x, _y, _z| True
 
 skips_first : U8, Str -> Bool
 skips_first = |n, s| fixed_first(n, n, [s])
 
 needs_str : a, Str -> Bool
-needs_str = |_x, _y| Bool.True
+needs_str = |_x, _y| True
 
 wrong_by_itself : U8 -> Bool
 wrong_by_itself = |n| needs_str(n, n)
@@ -496,19 +496,19 @@ LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,LowerIdent,NoSpaceOp
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,Comma,UpperIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseRound,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,CloseRound,
 LowerIdent,OpColon,LowerIdent,Comma,LowerIdent,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,CloseRound,
 LowerIdent,OpColon,LowerIdent,Comma,LowerIdent,Comma,LowerIdent,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,Comma,LowerIdent,CloseRound,
 LowerIdent,OpColon,UpperIdent,Comma,LowerIdent,Comma,LowerIdent,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,Comma,OpenSquare,LowerIdent,CloseSquare,CloseRound,
 LowerIdent,OpColon,LowerIdent,Comma,UpperIdent,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,NamedUnderscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,CloseRound,
 LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,
@@ -691,7 +691,7 @@ EndOfFile,
 				(args
 					(p-ident (raw "_x"))
 					(p-ident (raw "_y")))
-				(e-tag (raw "Bool.True"))))
+				(e-tag (raw "True"))))
 		(s-type-anno (name "bare")
 			(ty-fn
 				(ty (name "U8"))
@@ -720,7 +720,7 @@ EndOfFile,
 					(p-ident (raw "_x"))
 					(p-ident (raw "_y"))
 					(p-ident (raw "_z")))
-				(e-tag (raw "Bool.True"))))
+				(e-tag (raw "True"))))
 		(s-type-anno (name "skips_middle")
 			(ty-fn
 				(ty (name "U8"))
@@ -750,7 +750,7 @@ EndOfFile,
 					(p-ident (raw "_x"))
 					(p-ident (raw "_y"))
 					(p-ident (raw "_z")))
-				(e-tag (raw "Bool.True"))))
+				(e-tag (raw "True"))))
 		(s-type-anno (name "skips_first")
 			(ty-fn
 				(ty (name "U8"))
@@ -779,7 +779,7 @@ EndOfFile,
 				(args
 					(p-ident (raw "_x"))
 					(p-ident (raw "_y")))
-				(e-tag (raw "Bool.True"))))
+				(e-tag (raw "True"))))
 		(s-type-anno (name "wrong_by_itself")
 			(ty-fn
 				(ty (name "U8"))
@@ -847,7 +847,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "_handle"))
 				(p-applied-tag))
-			(e-dispatch-call (method "len") (constraint-fn-var 476)
+			(e-dispatch-call (method "len") (constraint-fn-var 472)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "rows"))))
@@ -868,7 +868,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "rows"))
 				(p-assign (ident "handle")))
-			(e-call (constraint-fn-var 487)
+			(e-call (constraint-fn-var 483)
 				(e-lookup-local
 					(p-assign (ident "count")))
 				(e-lookup-local
@@ -927,9 +927,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "_x"))
 				(p-assign (ident "_y")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))
@@ -954,9 +952,7 @@ NO CHANGE
 				(p-assign (ident "_x"))
 				(p-assign (ident "_y"))
 				(p-assign (ident "_z")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))
@@ -982,9 +978,7 @@ NO CHANGE
 				(p-assign (ident "_x"))
 				(p-assign (ident "_y"))
 				(p-assign (ident "_z")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "U8") (builtin))
@@ -1009,9 +1003,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "_x"))
 				(p-assign (ident "_y")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "a"))

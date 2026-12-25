@@ -70,7 +70,7 @@ TypeTable := { entries : List(TypeInfo) }.{
 	is_zero_sized = |table, type_id| {
 		info = table.type_info(type_id)
 		match info.repr {
-			RocUnknown(_) => Bool.False
+			RocUnknown(_) => False
 			_ => info.layout.size32 == 0 and info.layout.size64 == 0
 		}
 	}
@@ -78,9 +78,9 @@ TypeTable := { entries : List(TypeInfo) }.{
 	is_refcounted : TypeTable, U64 -> Bool
 	is_refcounted = |table, type_id|
 		match table.rc_plan(type_id) {
-			RcNoop => Bool.False
-			RcRefcounted => Bool.True
-			RcRocReleased => Bool.True
+			RcNoop => False
+			RcRefcounted => True
+			RcRocReleased => True
 		}
 
 	## True when a host that owns a value of this type cannot release it: the
@@ -88,19 +88,19 @@ TypeTable := { entries : List(TypeInfo) }.{
 	is_roc_released : TypeTable, U64 -> Bool
 	is_roc_released = |table, type_id|
 		match table.rc_plan(type_id) {
-			RcNoop => Bool.False
-			RcRefcounted => Bool.False
-			RcRocReleased => Bool.True
+			RcNoop => False
+			RcRefcounted => False
+			RcRocReleased => True
 		}
 
 	repr_is_refcounted : TypeTable, TypeRepr -> Bool
 	repr_is_refcounted = |_table, type_repr|
 		match type_repr {
-			RocStr => Bool.True
-			RocBox(_) => Bool.True
-			RocList(_) => Bool.True
-			RocErasedCallable(_) => Bool.True
-			_ => Bool.False
+			RocStr => True
+			RocBox(_) => True
+			RocList(_) => True
+			RocErasedCallable(_) => True
+			_ => False
 		}
 
 	## Classify the tag union at row `type_id`, whose repr is `tu`.
@@ -141,13 +141,13 @@ TypeTable := { entries : List(TypeInfo) }.{
 	declares_tag_union : TypeTable, U64, TagUnionRepr -> Bool
 	declares_tag_union = |table, type_id, tu|
 		if tu.name == "" {
-			Bool.False
+			False
 		} else {
 			match table.single_variant_payload(type_id, tu) {
-				SinglePayloadStruct(_) => Bool.True
-				NotSingleVariant => Bool.True
-				SinglePayload(_) => Bool.False
-				SingleNoPayload => Bool.False
+				SinglePayloadStruct(_) => True
+				NotSingleVariant => True
+				SinglePayload(_) => False
+				SingleNoPayload => False
 			}
 		}
 
@@ -183,16 +183,16 @@ TypeTable := { entries : List(TypeInfo) }.{
 			RocTagUnion(tu) =>
 				match table.single_variant_payload(type_id, tu) {
 					SinglePayload(payload_id) => table.is_anonymous_record(payload_id)
-					_ => Bool.False
+					_ => False
 				}
-			_ => Bool.False
+			_ => False
 		}
 
 	is_named_multi_tag_union : TypeRepr -> Bool
 	is_named_multi_tag_union = |type_repr|
 		match type_repr {
 			RocTagUnion(tu) => List.len(tu.tags) >= 2 and tu.name != ""
-			_ => Bool.False
+			_ => False
 		}
 
 	## Id of the first row describing the same host type as `type_id`; see
@@ -310,7 +310,7 @@ multi_payload_info = |name, second_payload_id, payload_size, shape_id| {
 		alignment32: 4,
 		size64: payload_size,
 		alignment64: 8,
-		contains_refcounted: Bool.True,
+		contains_refcounted: True,
 		details: AbiTagUnion({
 			discriminant_offset32: 0,
 			discriminant_offset64: 0,
@@ -346,24 +346,24 @@ sample_table = TypeTable.from_list([
 	sample_info(RocU8, 0),
 	ref_info(RocStr, 1),
 	ref_info(RocList(0), 2),
-	ref_info(RocRecord({ name: "Pair", anonymous: Bool.False, fields: [{ name: "left", type_id: 1, is_padding: Bool.False }] }), 3),
+	ref_info(RocRecord({ name: "Pair", anonymous: False, fields: [{ name: "left", type_id: 1, is_padding: False }] }), 3),
 	ref_info(RocTagUnion({ name: "Wrapped", tags: [{ name: "Wrapped", payload: [3] }] }), 4),
 	ref_info(RocTagUnion({ name: "Try", tags: [{ name: "Err", payload: [1] }, { name: "Ok", payload: [0] }] }), 5),
 	ref_info(RocTagUnion({ name: "Try", tags: [{ name: "Err", payload: [2] }, { name: "Ok", payload: [0] }] }), 6),
 	multi_payload_info("Stepped", 0, 32, 7),
 	multi_payload_info("Stepped", 1, 48, 8),
 	multi_payload_info("Hollow", 0, 0, 9),
-	{ repr: RocUnknown("model"), layout: { size32: 0, alignment32: 1, size64: 0, alignment64: 1, contains_refcounted: Bool.False, details: AbiBuiltin }, rc: RcNoop, shape_id: 10 },
+	{ repr: RocUnknown("model"), layout: { size32: 0, alignment32: 1, size64: 0, alignment64: 1, contains_refcounted: False, details: AbiBuiltin }, rc: RcNoop, shape_id: 10 },
 ])
 
 ## A sized value is not zero-sized.
-expect sample_table.is_zero_sized(0) == Bool.False
+expect sample_table.is_zero_sized(0) == False
 
 ## A union whose payloads occupy no storage is zero-sized.
 expect sample_table.is_zero_sized(9)
 
 ## An opaque heap target carries no size and is not zero-sized.
-expect sample_table.is_zero_sized(10) == Bool.False
+expect sample_table.is_zero_sized(10) == False
 
 ## Checks the sample `TypeTable.is_refcounted` behavior.
 expect sample_table.is_refcounted(1)
@@ -375,7 +375,7 @@ expect sample_table.is_refcounted(2)
 expect sample_table.is_refcounted(3)
 
 ## Checks the sample `TypeTable.is_anonymous_record` behavior.
-expect sample_table.is_anonymous_record(4) == Bool.False
+expect sample_table.is_anonymous_record(4) == False
 
 ## Checks the sample `TypeTable.duplicate_tag_union_names` behavior.
 expect sample_table.duplicate_tag_union_names() == ["Try", "Stepped"]
@@ -384,28 +384,28 @@ expect sample_table.duplicate_tag_union_names() == ["Try", "Stepped"]
 expect
 	match sample_single_variant(4) {
 		SinglePayload(payload_id) => payload_id == 3
-		_ => Bool.False
+		_ => False
 	}
 
 ## A one-variant union with several payloads is a struct of all of them.
 expect
 	match sample_single_variant(7) {
 		SinglePayloadStruct(tag_layout) => tag_layout.payload == [3, 0]
-		_ => Bool.False
+		_ => False
 	}
 
 ## Several payloads that occupy no storage leave nothing for the host to hold.
 expect
 	match sample_single_variant(9) {
-		SingleNoPayload => Bool.True
-		_ => Bool.False
+		SingleNoPayload => True
+		_ => False
 	}
 
 ## A one-variant union with several payloads is not its first payload's record.
 expect
 	match sample_table.record_layout(7) {
-		NotRecord => Bool.True
-		RecordFound(_) => Bool.False
+		NotRecord => True
+		RecordFound(_) => False
 	}
 
 ## Checks `TypeTable.is_named_multi_tag_union` for this representative case.

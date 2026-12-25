@@ -6,8 +6,8 @@ Pairs := [P].{}
 pair : Bool -> (Try(Str, [Closed]), Try(Str, [Closed]))
 pair = |closed| if closed { (Err(Closed), Ok("b")) } else { (Ok("a"), Ok("b")) }
 
-expect pair(Bool.False) == (Ok("a"), Ok("b"))
-expect pair(Bool.True) == (Err(Closed), Ok("b"))
-expect pair(Bool.True) != (Ok("a"), Ok("b"))
-expect pair(Bool.False) != (Ok("a"), Ok("c"))
-expect Str.inspect(pair(Bool.True)) == Str.inspect((Err(Closed), Ok("b")))
+expect pair(False) == (Ok("a"), Ok("b"))
+expect pair(True) == (Err(Closed), Ok("b"))
+expect pair(True) != (Ok("a"), Ok("b"))
+expect pair(False) != (Ok("a"), Ok("c"))
+expect Str.inspect(pair(True)) == Str.inspect((Err(Closed), Ok("b")))

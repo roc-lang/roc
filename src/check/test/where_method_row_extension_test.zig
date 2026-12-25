@@ -63,7 +63,7 @@ test "a where-method's result row without `..` bounds an implementation by its t
         \\run : a, Bool -> [BadNum, Fine, Empty] where [a.parse : a -> [BadNum, Fine]]
         \\run = |x, b| if b Empty else x.parse()
         \\
-        \\narrow = run(Narrow.N, Bool.False)
+        \\narrow = run(Narrow.N, False)
     , &.{});
     // A type whose method returns another tag is rejected at the call.
     try expectProblems(

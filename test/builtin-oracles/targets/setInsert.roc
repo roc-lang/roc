@@ -57,12 +57,12 @@ Shape(item) : { make : U8 -> item, token : item -> U8, width : U64 }
 observe! : Set(item), Shape(item), List(U8), U64, Star.Stats => {}
 	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 observe! = |set, shape, expected, n, stats| {
-	var $membership_ok = Bool.True
+	var $membership_ok = True
 	for i in (0.U64).until(256) {
 		key = i.to_u8_wrap()
 		member = (shape.make)(key)
 		if set.contains(member) != expected.contains(key) or set.subscript(member) != expected.contains(key) {
-			$membership_ok = Bool.False
+			$membership_ok = False
 		}
 	}
 	got = set.to_list().map(shape.token)
@@ -73,28 +73,28 @@ observe! = |set, shape, expected, n, stats| {
 	if reason != Correct {
 		crash "byte set ${Str.inspect(reason)}: expected ${Str.inspect(expected)}, got ${Str.inspect(got)}, stats ${Str.inspect(stats)}"
 	}
-	if judge(expected, got, len, empty, Bool.False, n, 0, 0, width) != WrongPresence {
+	if judge(expected, got, len, empty, False, n, 0, 0, width) != WrongPresence {
 		crash "corrupted membership went undetected"
 	}
 	Star.mark!("mutant:incorrect membership")
 	if len > 1 {
-		if judge(expected, got.rev(), len, empty, Bool.True, n, 0, 0, width) != WrongOrder {
+		if judge(expected, got.rev(), len, empty, True, n, 0, 0, width) != WrongOrder {
 			crash "reversed insertion order went undetected"
 		}
 		Star.mark!("mutant:reverse order")
 	}
 	if len > 0 and len < n {
-		if judge(expected, got, n, empty, Bool.True, n, 0, 0, width) != WrongLength {
+		if judge(expected, got, n, empty, True, n, 0, 0, width) != WrongLength {
 			crash "counting duplicate keys went undetected"
 		}
 		Star.mark!("mutant:duplicate count")
 	}
 	if len == 256 {
-		if judge(expected, got, len, empty, Bool.True, n, n, 0, width) != ExcessAllocs {
+		if judge(expected, got, len, empty, True, n, n, 0, width) != ExcessAllocs {
 			crash "allocating on every insert went undetected"
 		}
 		Star.mark!("mutant:allocate every insert")
-		if judge(expected, got, len, empty, Bool.True, n, 0, 16 * n * n, width) != ExcessBytes {
+		if judge(expected, got, len, empty, True, n, 0, 16 * n * n, width) != ExcessBytes {
 			crash "copying both backing arrays on each insert went undetected"
 		}
 		Star.mark!("mutant:copy every insert")

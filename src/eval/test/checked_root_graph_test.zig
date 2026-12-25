@@ -398,7 +398,7 @@ test "checked dependency summaries preserve function-valued constant reads" {
         \\sub = |n| base - n
         \\choose : Bool -> (I64 -> I64)
         \\choose = |pick_add| if pick_add add else sub
-        \\chosen = choose(Bool.True)
+        \\chosen = choose(True)
         \\first = chosen(1.I64)
         \\second = chosen(2.I64)
     , &.{});

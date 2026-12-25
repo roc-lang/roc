@@ -23,6 +23,6 @@ expect {
 	parsed = (List.parser_for(Format.Default))({})
 	match parsed {
 		Ok({ value, rest: _ }) => value == [7.U8, 7]
-		Err(_) => Bool.False
+		Err(_) => False
 	}
 }

@@ -28,7 +28,7 @@ test! = |case| {
 	}
 	bytes = Utf.case16_bytes(case)
 	Wide.check!(Wide.utf16, bytes)
-	for little in [Bool.True, Bool.False] {
+	for little in [True, False] {
 		decoded = Utf.decode16(bytes, little)
 		Utf.position!(decoded.problem, 2, bytes.len())
 		if decoded.problem == NoProblem and decoded.bytes.len() > 23 {

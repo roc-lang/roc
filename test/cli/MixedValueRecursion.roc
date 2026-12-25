@@ -7,7 +7,7 @@ MixedValueRecursion :: [].{}
 is_even : U64 -> Bool
 is_even = {
 	z = 0
-	|n| if n == z { Bool.True } else { match is_odd(n - 1) { Yes => Bool.True, No => Bool.False } }
+	|n| if n == z { True } else { match is_odd(n - 1) { Yes => True, No => False } }
 }
 
 is_odd : U64 -> [Yes, No]

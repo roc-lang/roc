@@ -18775,7 +18775,7 @@ fn renderReplResults(
             } else {
                 // An `expect` statement the input ran, whose condition was
                 // false. The expect that holds the input itself ends in
-                // `Bool.True`.
+                // `True`.
                 const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
                 try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
             }

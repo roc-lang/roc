@@ -59,8 +59,8 @@ closed_cb = |n| describe(run_cb(|{}| Source.{ n }.read()))
 
 main! = |_args| {
 	echo!(Str.join_with([0, 1, 5, 6, 7].map(|n| direct(Source.{ n })), " "))
-	echo!(Str.join_with([0, 2, 5, 6, 7].map(|n| either(Bool.False, Source.{ n })), " "))
-	echo!(Str.join_with([0, 3, 5, 7].map(|n| either(Bool.True, Source.{ n })), " "))
+	echo!(Str.join_with([0, 2, 5, 6, 7].map(|n| either(False, Source.{ n })), " "))
+	echo!(Str.join_with([0, 3, 5, 7].map(|n| either(True, Source.{ n })), " "))
 	echo!(Str.join_with([0, 1, 5, 6, 7].map(|n| closed_arg(Source.{ n })), " "))
 	echo!(Str.join_with([0, 4, 5, 6, 7].map(closed_cb), " "))
 	Ok({})

@@ -43,7 +43,7 @@ username_round_trips : Str -> Bool
 username_round_trips = |json|
 	match Json.parse(json) {
 		Ok(name) => Str.is_eq(u_to_str(name), json)
-		Err(_) => Bool.False
+		Err(_) => False
 	}
 
 expect username_round_trips("\"a heap allocated username value\"")

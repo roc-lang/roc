@@ -22,7 +22,7 @@ const app_body =
     \\    p : Props,
     \\}.{
     \\    props : () -> Props
-    \\    props = || { f0: 0, f1: 0, f2: A, f3: A, f4: 0, f5: 0, f6: 0, f7: 16, f8: "", f9: "", f10: Bool.False }
+    \\    props = || { f0: 0, f1: 0, f2: A, f3: A, f4: 0, f5: 0, f6: 0, f7: 16, f8: "", f9: "", f10: False }
     \\
     \\    branch : List(Tree) -> Tree
     \\    branch = |ks| { tag: Branch, kids: ks, p: Tree.props() }

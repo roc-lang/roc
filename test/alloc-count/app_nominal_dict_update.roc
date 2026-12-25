@@ -10,7 +10,7 @@ Bag :: { rows : Dict(U64, Str), seen : Dict(U64, Bool) }.{
                 { rows, seen } = bag
                 next_seen = seen.update(key, |found| match found {
                         Ok(first) => Ok(first)
-                        Err(Missing) => Ok(Bool.True)
+                        Err(Missing) => Ok(True)
                 })
                 { rows: rows.insert(key, row), seen: next_seen }
         }

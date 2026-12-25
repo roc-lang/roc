@@ -50,7 +50,7 @@ dbg_keyword = || {
 
 main! = |_args| {
 	echo!("${Str.inspect(Operators.number_operators(10, 5))}\n")
-	print!(Operators.boolean_operators(Bool.True, Bool.False))
+	print!(Operators.boolean_operators(True, False))
 	print!("Three" |> Strings.my_concat(" Four"))
 
 	echo!("${Matching.simple_match(Red)}\n")
@@ -102,7 +102,7 @@ main! = |_args| {
 	print!(dog == cat)
 	print!(dog.describe())
 
-	print!(Operators.early_return(Bool.False))
+	print!(Operators.early_return(False))
 	print!(Operators.stringify(12345))
 	print!(Matching.multi_payload_tag(Foo(42, "hello")))
 	print!(Matching.color_to_str(Blue))

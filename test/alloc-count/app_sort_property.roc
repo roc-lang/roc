@@ -64,14 +64,14 @@ check_stable_sorted = |sorted, len| {
 	if List.len(sorted) != len {
 		return Err("length ${List.len(sorted).to_str()} != ${len.to_str()}")
 	}
-	var $seen = List.repeat(Bool.False, len)
+	var $seen = List.repeat(False, len)
 	var $index = 0
 	while $index < len {
 		(key, original) = list_pair(sorted, $index)
 		if original >= len or list_bool($seen, original) {
 			return Err("index ${original.to_str()} missing or repeated")
 		}
-		$seen = List.set($seen, original, Bool.True) ?? $seen
+		$seen = List.set($seen, original, True) ?? $seen
 		if $index > 0 {
 			(prev_key, prev_original) = list_pair(sorted, $index - 1)
 			if prev_key > key {
@@ -90,7 +90,7 @@ list_pair : List((U64, U64)), U64 -> (U64, U64)
 list_pair = |list, index| List.get(list, index) ?? (0, 0)
 
 list_bool : List(Bool), U64 -> Bool
-list_bool = |list, index| List.get(list, index) ?? Bool.True
+list_bool = |list, index| List.get(list, index) ?? True
 
 pairs_from_keys : List(U64) -> List((U64, U64))
 pairs_from_keys = |keys| List.map_with_index(keys, |key, index| (key, index))
@@ -138,7 +138,7 @@ compare_strs = |left, right| {
 is_permutation : List((U64, U64)), List((U64, U64)) -> Bool
 is_permutation = |result, input| {
 	if List.len(result) != List.len(input) {
-		return Bool.False
+		return False
 	}
 	sorted_result = List.sort_with(result, compare_pairs_fully)
 	sorted_input = List.sort_with(input, compare_pairs_fully)

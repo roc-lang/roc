@@ -20,7 +20,7 @@ test "issue 13011 - a widening use inside a generalized function widens its own 
         \\
         \\one = |value| [theme.v, preference(value)]
         \\
-        \\seven = one(Bool.True).append(Other)
+        \\seven = one(True).append(Other)
         \\
         \\four : [Light, Dark] -> Str
         \\four = |t| match t {

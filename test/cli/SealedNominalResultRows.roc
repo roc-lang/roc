@@ -56,14 +56,14 @@ via_try = |text, other| show_try(if other Err(Other(7)) else parse_try(text))
 via_outcome : Str, Bool -> Str
 via_outcome = |text, other| show_outcome(if other Outcome.Bad(Other(7)) else parse_outcome(text))
 
-expect via_try("", Bool.False) == "empty"
-expect via_try("abcdef", Bool.False) == "too long abcdef"
-expect via_try("ab", Bool.False) == "ok ab"
-expect via_try("ab", Bool.True) == "other 7"
-expect via_outcome("", Bool.False) == "empty"
-expect via_outcome("abcdef", Bool.False) == "too long abcdef"
-expect via_outcome("ab", Bool.False) == "ok ab"
-expect via_outcome("ab", Bool.True) == "other 7"
+expect via_try("", False) == "empty"
+expect via_try("abcdef", False) == "too long abcdef"
+expect via_try("ab", False) == "ok ab"
+expect via_try("ab", True) == "other 7"
+expect via_outcome("", False) == "empty"
+expect via_outcome("abcdef", False) == "too long abcdef"
+expect via_outcome("ab", False) == "ok ab"
+expect via_outcome("ab", True) == "other 7"
 
 show_shape : SealedNominalShape(Str, [Empty, TooLong(Str), Other(U64)]) -> Str
 show_shape = |r| match r {
@@ -76,10 +76,10 @@ show_shape = |r| match r {
 via_shape : Str, Bool -> Str
 via_shape = |text, other| show_shape(if other SealedNominalShape.Bad(Other(7)) else parse_shape(text))
 
-expect via_shape("", Bool.False) == "empty"
-expect via_shape("abcdef", Bool.False) == "too long abcdef"
-expect via_shape("ab", Bool.False) == "ok ab"
-expect via_shape("ab", Bool.True) == "other 7"
+expect via_shape("", False) == "empty"
+expect via_shape("abcdef", False) == "too long abcdef"
+expect via_shape("ab", False) == "ok ab"
+expect via_shape("ab", True) == "other 7"
 
 # The ok row widens the same way.
 
@@ -99,12 +99,12 @@ show_pick_outcome = |r| match r {
     Bad(e) => "err ${e}"
 }
 
-expect show_pick_try(if Bool.False Ok(Long("x")) else pick_try("hi")) == "short hi"
-expect show_pick_try(if Bool.False Ok(Long("x")) else pick_try("")) == "blank"
-expect show_pick_try(if Bool.False Ok(Long("x")) else pick_try("!")) == "err bang"
-expect show_pick_outcome(if Bool.False Outcome.Good(Long("x")) else pick_outcome("hi")) == "short hi"
-expect show_pick_outcome(if Bool.False Outcome.Good(Long("x")) else pick_outcome("")) == "blank"
-expect show_pick_outcome(if Bool.False Outcome.Good(Long("x")) else pick_outcome("!")) == "err bang"
+expect show_pick_try(if False Ok(Long("x")) else pick_try("hi")) == "short hi"
+expect show_pick_try(if False Ok(Long("x")) else pick_try("")) == "blank"
+expect show_pick_try(if False Ok(Long("x")) else pick_try("!")) == "err bang"
+expect show_pick_outcome(if False Outcome.Good(Long("x")) else pick_outcome("hi")) == "short hi"
+expect show_pick_outcome(if False Outcome.Good(Long("x")) else pick_outcome("")) == "blank"
+expect show_pick_outcome(if False Outcome.Good(Long("x")) else pick_outcome("!")) == "err bang"
 
 # A row a declaration hands on to `Try`.
 
@@ -114,10 +114,10 @@ show_wrapped = |w| match w {
     Bare => "bare"
 }
 
-expect show_wrapped(if Bool.False Wrapped.Wrapped(Err(Other(1))) else wrap("")) == "wrapped empty"
-expect show_wrapped(if Bool.False Wrapped.Wrapped(Err(Other(1))) else wrap("abcdef")) == "wrapped too long abcdef"
-expect show_wrapped(if Bool.False Wrapped.Wrapped(Err(Other(1))) else wrap("bare")) == "bare"
-expect show_wrapped(if Bool.True Wrapped.Wrapped(Err(Other(1))) else wrap("bare")) == "wrapped other 1"
+expect show_wrapped(if False Wrapped.Wrapped(Err(Other(1))) else wrap("")) == "wrapped empty"
+expect show_wrapped(if False Wrapped.Wrapped(Err(Other(1))) else wrap("abcdef")) == "wrapped too long abcdef"
+expect show_wrapped(if False Wrapped.Wrapped(Err(Other(1))) else wrap("bare")) == "bare"
+expect show_wrapped(if True Wrapped.Wrapped(Err(Other(1))) else wrap("bare")) == "wrapped other 1"
 
 # A caller whose own row is a type variable re-tags the result by name.
 

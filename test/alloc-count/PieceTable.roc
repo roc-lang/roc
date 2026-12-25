@@ -11,7 +11,7 @@ PieceTable := { original : List(U8), added : List(U8), pieces : List(Piece) }.{
 		var $offset = 0
 		var $index = 0
 		var $result = List.with_capacity(pieces.len() + 2)
-		var $done = Bool.False
+		var $done = False
 		while $index < pieces.len() {
 			piece = pieces.get($index) ?? new_piece
 			if !$done and at >= $offset and at <= $offset + piece.len {
@@ -23,7 +23,7 @@ PieceTable := { original : List(U8), added : List(U8), pieces : List(Piece) }.{
 				if piece.len - split > 0 {
 					$result = $result.append({ ..piece, start: piece.start + split, len: piece.len - split })
 				}
-				$done = Bool.True
+				$done = True
 			} else {
 				$result = $result.append(piece)
 			}

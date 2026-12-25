@@ -12,7 +12,7 @@ f = |val| {
 
 expect {
 	match f(Err(NoMatch)) {
-		Ok(Err(Unset)) => Bool.True
-		_ => Bool.False
+		Ok(Err(Unset)) => True
+		_ => False
 	}
 }

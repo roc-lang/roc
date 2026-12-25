@@ -28,7 +28,7 @@ Cli(a) := { value : a, help : Str }.{
 main! = || {
 	p1 = Cli.option({ long: "name", default: "world" })
 	p2 = Cli.option({ long: "count", default: "1" })
-	p3 = Cli.flag({ long: "verbose", default: Bool.False })
+	p3 = Cli.flag({ long: "verbose", default: False })
 	_ = Cli.run(
 		Cli.map2(p1, Cli.map2(p2, p3, |b, c| { b, c }), |a, bc| { a, b: bc.b, c: bc.c }),
 	)

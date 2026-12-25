@@ -38,8 +38,8 @@ Format := [Default].{
 		match state {
 			Present(_) => {
 				has_foo = match find_any_field(fields, "foo") {
-					Ok(_) => Bool.True
-					Err(NotFound) => Bool.False
+					Ok(_) => True
+					Err(NotFound) => False
 				}
 				expected_longest = if has_foo {
 					3

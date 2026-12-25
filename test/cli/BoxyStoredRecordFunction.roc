@@ -5,7 +5,7 @@ BoxyStoredRecordFunction := {}
 c : { f : () -> {} }
 c = { f: || {} }
 
-expect (|_| Bool.True)(c)
+expect (|_| True)(c)
 
 shout : { exclaim : Str -> Str, name : Str }
 shout = { exclaim: |s| Str.concat(s, "!"), name: "shout" }

@@ -8,7 +8,7 @@ import BoxyDemandedOverridesDep
 # below reaches an override only through the path its comment names.
 Token := [Token(U64)].{
 	is_eq : Token, Token -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	to_hash : Token, Hasher -> Hasher
 	to_hash = |_, hasher| "custom-token".to_hash(hasher)

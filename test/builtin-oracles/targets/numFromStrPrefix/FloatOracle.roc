@@ -25,10 +25,10 @@ FloatOracle :: {}.{
 		exponent = NumText.exponent(bytes, mantissa.end, if (hex) 'p' else 'e')
 		var $digits = []
 		var $point = 0.I64
-		var $fraction = Bool.False
+		var $fraction = False
 		for c in bytes.sublist({ start, len: mantissa.end - start }) {
 			if c == '.' {
-				$fraction = Bool.True
+				$fraction = True
 			} else if c != '_' {
 				d = NumText.digit_value(c).to_u8_wrap()
 				if hex {

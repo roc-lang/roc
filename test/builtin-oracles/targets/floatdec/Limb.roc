@@ -88,7 +88,7 @@ Limb :: {}.{
 		var $quotient = zero
 		var $remainder = 0.U128
 		var $index = 255.U8
-		var $more = Bool.True
+		var $more = True
 		while $more {
 			carry = $remainder >= 0x8000_0000_0000_0000_0000_0000_0000_0000
 			doubled = $remainder.shl_wrap(1).bitwise_or(bit(n, $index))
@@ -100,7 +100,7 @@ Limb :: {}.{
 				$remainder = doubled
 			}
 			if $index == 0 {
-				$more = Bool.False
+				$more = False
 			} else {
 				$index = $index - 1
 			}

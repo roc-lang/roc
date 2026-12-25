@@ -29,7 +29,7 @@ main! = || {
 	parser = {
 		name: Cli.option({ long: "name", default: "world" }),
 		count: Cli.option({ long: "count", default: "1" }),
-		verbose: Cli.flag({ long: "verbose", default: Bool.False }),
+		verbose: Cli.flag({ long: "verbose", default: False }),
 	}.Cli
 	config = parser.run()
 	Stdout.line!(

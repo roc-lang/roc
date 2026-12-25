@@ -12,8 +12,8 @@ myTry = Ok("success")
 
 isOk : MyTry(ok, err) -> Bool
 isOk = |result| match result {
-    Ok(_) => Bool.True
-    Err(_) => Bool.False
+    Ok(_) => True
+    Err(_) => False
 }
 ~~~
 # EXPECTED
@@ -27,8 +27,8 @@ LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,UpperIdent,Comma,UpperIdent,Close
 LowerIdent,OpAssign,UpperIdent,NoSpaceOpenRound,StringStart,StringPart,StringEnd,CloseRound,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,Comma,LowerIdent,CloseRound,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
-UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
+UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
 CloseCurly,
 EndOfFile,
 ~~~
@@ -79,11 +79,11 @@ EndOfFile,
 						(branch
 							(p-tag (raw "Ok")
 								(p-underscore))
-							(e-tag (raw "Bool.True")))
+							(e-tag (raw "True")))
 						(branch
 							(p-tag (raw "Err")
 								(p-underscore))
-							(e-tag (raw "Bool.False")))))))))
+							(e-tag (raw "False")))))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -94,8 +94,8 @@ myTry = Ok("success")
 
 isOk : MyTry(ok, err) -> Bool
 isOk = |result| match result {
-	Ok(_) => Bool.True
-	Err(_) => Bool.False
+	Ok(_) => True
+	Err(_) => False
 }
 ~~~
 # CANONICALIZE
@@ -127,17 +127,13 @@ isOk = |result| match result {
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))
+								(e-tag (name "True"))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "False")))))))))
+								(e-tag (name "False"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "MyTry") (local)

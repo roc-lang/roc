@@ -24,7 +24,7 @@ TrigRef :: {}.{
 	constants : () -> Constants
 	constants = || {
 		half_pi_bits = BigNat.shr(BigNat.pi(fraction + 20, limbs), 21)
-		half_pi = from_nat(Bool.False, half_pi_bits, 0 - fraction.to_i32_wrap())
+		half_pi = from_nat(False, half_pi_bits, 0 - fraction.to_i32_wrap())
 		{ half_pi_bits, half_pi, pi: HighFloat.scale(half_pi, 1) }
 	}
 
@@ -46,7 +46,7 @@ TrigRef :: {}.{
 		var $remainder = BigNat.zeros(limbs)
 		var $quadrant = 0
 		var $quotient_bits = 0
-		var $more = Bool.True
+		var $more = True
 		while $more {
 			incoming = if ($index >= shift and $index - shift < 64) m.shr_zf_wrap(($index - shift).to_u8_wrap()).bitwise_and(1) else 0
 			doubled = BigNat.shl1($remainder, incoming)
@@ -61,7 +61,7 @@ TrigRef :: {}.{
 				$quadrant = ($quadrant * 2) % 4
 			}
 			if $index == 0 {
-				$more = Bool.False
+				$more = False
 			} else {
 				$index = $index - 1
 			}
@@ -69,9 +69,9 @@ TrigRef :: {}.{
 		error = HighFloat.power_of_two($quotient_bits.to_i32_wrap() + 2 - fraction.to_i32_wrap())
 		exp = 0 - fraction.to_i32_wrap()
 		if BigNat.gte(BigNat.shl1($remainder, 0), half_pi_bits) {
-			{ r: from_nat(Bool.True, BigNat.sub(half_pi_bits, $remainder), exp), error, quadrant: ($quadrant + 1) % 4 }
+			{ r: from_nat(True, BigNat.sub(half_pi_bits, $remainder), exp), error, quadrant: ($quadrant + 1) % 4 }
 		} else {
-			{ r: from_nat(Bool.False, $remainder, exp), error, quadrant: $quadrant }
+			{ r: from_nat(False, $remainder, exp), error, quadrant: $quadrant }
 		}
 	}
 
@@ -141,7 +141,7 @@ TrigRef :: {}.{
 		{ negative, reduced } = argument(k, format, bits)
 		s = approx(sin_series(reduced.r), reduced.error)
 		c = approx(cos_series(reduced.r), reduced.error)
-		minus = |a| signed(Bool.True, a)
+		minus = |a| signed(True, a)
 		(sine, cosine) = match reduced.quadrant {
 			0 => (s, c)
 			1 => (c, minus(s))

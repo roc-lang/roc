@@ -5,4 +5,4 @@ check = |run| {
 	Bool.True
 }
 
-expect check(Bool.False)
+expect check(False)

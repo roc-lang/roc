@@ -238,8 +238,8 @@ judge = |expected, actual, allocations|
 				diff = if (a >= v) Limb.magnitude(a.minus_wrap(v)) else Limb.magnitude(v.minus_wrap(a))
 				diff <= tolerance and a.minus_wrap(v) != I128.lowest
 			}
-			(Crash, Err(Skipped)) => Bool.True
-			_ => Bool.False
+			(Crash, Err(Skipped)) => True
+			_ => False
 		}
 		if (ok) Correct else WrongPow
 	}

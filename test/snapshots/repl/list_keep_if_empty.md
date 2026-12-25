@@ -5,7 +5,7 @@ type=repl
 ~~~
 # SOURCE
 ~~~roc
-» List.keep_if([1, 2, 3], |_| Bool.False)
+» List.keep_if([1, 2, 3], |_| False)
 ~~~
 # OUTPUT
 []

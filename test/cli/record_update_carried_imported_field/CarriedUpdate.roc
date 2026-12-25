@@ -7,16 +7,16 @@ import Node
 CarriedUpdate :: [].{}
 
 make : {} -> Node
-make = |_| Node.TypeName({ flag: Bool.False, text: "x" })
+make = |_| Node.TypeName({ flag: False, text: "x" })
 
 set_flag : {} -> Node
 set_flag = |_| {
 	var $result = make({})
-	$result = Node.TypeName({ ..Node.type_name_of($result), flag: Bool.True })
+	$result = Node.TypeName({ ..Node.type_name_of($result), flag: True })
 	$result
 }
 
 expect {
 	updated = Node.type_name_of(set_flag({}))
-	updated.flag == Bool.True and updated.text == "x"
+	updated.flag == True and updated.text == "x"
 }

@@ -10,7 +10,7 @@ make : () -> (Rows -> Str)
 make = || |r| "computed ${r.n.to_str()}"
 
 same : () -> (Rows, Rows -> Bool)
-same = || |_a, _b| Bool.False
+same = || |_a, _b| False
 
 render = make()
 

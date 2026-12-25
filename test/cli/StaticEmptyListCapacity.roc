@@ -35,7 +35,7 @@ expect computed_nonempty.more.prepend("b") == ["b", "c"]
 expect in_tuple.1.prepend("b") == ["b"]
 expect match in_tag.inner {
 	Some(l) => l.prepend("b") == ["b"]
-	None => Bool.False
+	None => False
 }
 expect match in_nominal {
 	{ items, .. } => items.prepend("b") == ["b"]

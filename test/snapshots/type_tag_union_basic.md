@@ -18,8 +18,8 @@ is_ok_ret_unqualified_bool = |result| match result {
 
 is_ok_ret_bool : [Ok2(_ok2), Err2(_err2)] -> Bool
 is_ok_ret_bool = |result| match result {
-    Ok2(_) => Bool.True
-    Err2(_) => Bool.False
+    Ok2(_) => True
+    Err2(_) => False
 }
 
 main! = |_| {}
@@ -40,8 +40,8 @@ UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
 CloseCurly,
 LowerIdent,OpColon,OpenSquare,UpperIdent,NoSpaceOpenRound,NamedUnderscore,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,NamedUnderscore,CloseRound,CloseSquare,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
-UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
+UpperIdent,NoSpaceOpenRound,Underscore,CloseRound,OpFatArrow,UpperIdent,
 CloseCurly,
 LowerIdent,OpAssign,OpBar,Underscore,OpBar,OpenCurly,CloseCurly,
 EndOfFile,
@@ -126,11 +126,11 @@ EndOfFile,
 						(branch
 							(p-tag (raw "Ok2")
 								(p-underscore))
-							(e-tag (raw "Bool.True")))
+							(e-tag (raw "True")))
 						(branch
 							(p-tag (raw "Err2")
 								(p-underscore))
-							(e-tag (raw "Bool.False")))))))
+							(e-tag (raw "False")))))))
 		(s-decl
 			(p-ident (raw "main!"))
 			(e-lambda
@@ -153,8 +153,8 @@ is_ok_ret_unqualified_bool = |result| match result {
 
 is_ok_ret_bool : [Ok2(_ok2), Err2(_err2)] -> Bool
 is_ok_ret_bool = |result| match result {
-	Ok2(_) => Bool.True
-	Err2(_) => Bool.False
+	Ok2(_) => True
+	Err2(_) => False
 }
 
 main! = |_| {}
@@ -223,17 +223,13 @@ main! = |_| {}
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))
+								(e-tag (name "True"))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "False")))))))))
+								(e-tag (name "False"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-tag-union

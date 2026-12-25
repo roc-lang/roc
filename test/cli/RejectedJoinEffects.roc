@@ -9,4 +9,4 @@ run = |b| {
     v.len()
 }
 
-expect run(Bool.True) == 1
+expect run(True) == 1

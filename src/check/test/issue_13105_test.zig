@@ -27,7 +27,7 @@ test "issue 13105: a where clause produces a tag through a generic helper" {
         \\    r = describe("")
         \\    match r {
         \\        Err(m) => m == "gone"
-        \\        Ok(_) => Bool.False
+        \\        Ok(_) => False
         \\    }
         \\}
     );

@@ -3,9 +3,9 @@
 N := { n : U64 }.{
 	pred = |x| N.{ n: x.n - 1 }
 	is_even : N -> Bool
-	is_even = |x| if x.n == 0 Bool.True else x.pred().is_odd()
+	is_even = |x| if x.n == 0 True else x.pred().is_odd()
 	is_odd : N -> Bool
-	is_odd = |x| if x.n == 0 Bool.False else x.pred().is_even()
+	is_odd = |x| if x.n == 0 False else x.pred().is_even()
 }
 
 main! = |_args| {

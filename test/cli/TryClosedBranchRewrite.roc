@@ -19,5 +19,5 @@ dispatch = |fetch, path|
 f : Str -> Try(Str, [FetchFailed(Str)])
 f = |k| if k == "x" Err(FetchFailed(k)) else Ok(k)
 
-expect match dispatch(f, "a") { Err(FetchFailed(_)) => Bool.True, _ => Bool.False }
-expect match dispatch(f, "b") { Ok("y") => Bool.True, _ => Bool.False }
+expect match dispatch(f, "a") { Err(FetchFailed(_)) => True, _ => False }
+expect match dispatch(f, "b") { Ok("y") => True, _ => False }

@@ -261,8 +261,8 @@ IterModel :: {}.{
 	known : Case -> Bool
 	known = |case| {
 		start = match case.source {
-			Unknown => Bool.False
-			_ => Bool.True
+			Unknown => False
+			_ => True
 		}
 		inputs = layers(case)
 		var $known = start
@@ -270,7 +270,7 @@ IterModel :: {}.{
 		for stage in case.stages {
 			input = inputs.get($i) ?? crash "layer"
 			$known = match stage {
-				Keep(_) | Drop(_) | KeepOks(_) | KeepErrs(_) => Bool.False
+				Keep(_) | Drop(_) | KeepOks(_) | KeepErrs(_) => False
 				Take(n) => $known or n == 0
 				StepBy(s) => $known or s == 0
 				Concat(_, unknown) => $known and !unknown
@@ -306,8 +306,8 @@ IterModel :: {}.{
 				Drop(t) => !selected(x, t)
 				KeepOks(t) | KeepErrs(t) => {
 					is_ok = match sorted(x, t) {
-						Ok(_) => Bool.True
-						Err(_) => Bool.False
+						Ok(_) => True
+						Err(_) => False
 					}
 					match stage {
 						KeepOks(_) => is_ok
@@ -315,7 +315,7 @@ IterModel :: {}.{
 					}
 				}
 				StepBy(s) => s > 0 and $i % s.to_u64() == 0
-				_ => Bool.True
+				_ => True
 			}
 			if keep {
 				$out = $out.append($i)
@@ -520,7 +520,7 @@ IterModel :: {}.{
 				Concat(more, _) => more.len() <= 6
 				Take(n) | DropFirst(n) => n <= 12
 				StepBy(s) => s <= 4
-				_ => Bool.True
+				_ => True
 			},
 		)
 
@@ -539,10 +539,10 @@ IterModel :: {}.{
 		StepBy(_) => "step by"
 		Prepend(_) => "prepended"
 		Append(_) => "append"
-		Concat(_, Bool.True) => "concat unknown"
-		Concat(_, Bool.False) => "concat"
-		JoinMap(_, Bool.True) => "join map unknown"
-		JoinMap(_, Bool.False) => "join map"
+		Concat(_, True) => "concat unknown"
+		Concat(_, False) => "concat"
+		JoinMap(_, True) => "join map unknown"
+		JoinMap(_, False) => "join map"
 		Lift => "lift"
 	}
 
@@ -564,22 +564,22 @@ IterModel :: {}.{
 	## Named boundaries shared by both pipeline targets.
 	cases : List((Str, Case))
 	cases = [
-		("empty", { codes: [], source: Listed, stages: [], stop: 0, nested: Bool.False }),
-		("empty unknown", { codes: [], source: Unknown, stages: [Map(1)], stop: 1, nested: Bool.True }),
-		("single", { codes: [], source: Single(9), stages: [Index, Lift], stop: 1, nested: Bool.False }),
-		("take zero", { codes: heap, source: Unknown, stages: [Take(0)], stop: 3, nested: Bool.False }),
-		("take beyond", { codes: [1, 2, 3], source: Exact, stages: [Take(12), Map(4)], stop: 2, nested: Bool.True }),
-		("take exact", { codes: [1, 2, 3], source: Unknown, stages: [Map(2), Take(3)], stop: 9, nested: Bool.False }),
-		("drop beyond", { codes: [1, 2, 3], source: Shared, stages: [DropFirst(12)], stop: 1, nested: Bool.False }),
-		("step zero", { codes: heap, source: Shared, stages: [StepBy(0), Append(5)], stop: 4, nested: Bool.True }),
-		("step stride", { codes: heap, source: Exact, stages: [DropFirst(1), StepBy(3), Index], stop: 5, nested: Bool.False }),
-		("all filtered", { codes: [0, 3, 6, 9], source: Listed, stages: [Keep(0), Prepend(7)], stop: 2, nested: Bool.False }),
-		("oks and errs", { codes: heap, source: Shared, stages: [KeepOks(0), Index, KeepErrs(1)], stop: 6, nested: Bool.True }),
-		("concat unknown", { codes: [4, 5], source: Exact, stages: [Concat([6, 7, 8], Bool.True), Take(4)], stop: 9, nested: Bool.False }),
-		("bracketed empty", { codes: [], source: Empty, stages: [Prepend(1), Append(2), Concat([], Bool.False)], stop: 9, nested: Bool.True }),
-		("every stage", { codes: heap, source: Shared, stages: [Map(3), Keep(1), Index, Drop(2), Take(9), StepBy(2), Lift, Concat([1, 2], Bool.False)], stop: 4, nested: Bool.False }),
-		("abandoned heap", { codes: heap, source: Unknown, stages: [Map(8), Index], stop: 7, nested: Bool.True }),
-		("sliced heap", { codes: heap, source: Sliced, stages: [Drop(1), Index], stop: 40, nested: Bool.True }),
-		("spare capacity", { codes: heap, source: Spare, stages: [Take(9), Map(2)], stop: 3, nested: Bool.False }),
+		("empty", { codes: [], source: Listed, stages: [], stop: 0, nested: False }),
+		("empty unknown", { codes: [], source: Unknown, stages: [Map(1)], stop: 1, nested: True }),
+		("single", { codes: [], source: Single(9), stages: [Index, Lift], stop: 1, nested: False }),
+		("take zero", { codes: heap, source: Unknown, stages: [Take(0)], stop: 3, nested: False }),
+		("take beyond", { codes: [1, 2, 3], source: Exact, stages: [Take(12), Map(4)], stop: 2, nested: True }),
+		("take exact", { codes: [1, 2, 3], source: Unknown, stages: [Map(2), Take(3)], stop: 9, nested: False }),
+		("drop beyond", { codes: [1, 2, 3], source: Shared, stages: [DropFirst(12)], stop: 1, nested: False }),
+		("step zero", { codes: heap, source: Shared, stages: [StepBy(0), Append(5)], stop: 4, nested: True }),
+		("step stride", { codes: heap, source: Exact, stages: [DropFirst(1), StepBy(3), Index], stop: 5, nested: False }),
+		("all filtered", { codes: [0, 3, 6, 9], source: Listed, stages: [Keep(0), Prepend(7)], stop: 2, nested: False }),
+		("oks and errs", { codes: heap, source: Shared, stages: [KeepOks(0), Index, KeepErrs(1)], stop: 6, nested: True }),
+		("concat unknown", { codes: [4, 5], source: Exact, stages: [Concat([6, 7, 8], True), Take(4)], stop: 9, nested: False }),
+		("bracketed empty", { codes: [], source: Empty, stages: [Prepend(1), Append(2), Concat([], False)], stop: 9, nested: True }),
+		("every stage", { codes: heap, source: Shared, stages: [Map(3), Keep(1), Index, Drop(2), Take(9), StepBy(2), Lift, Concat([1, 2], False)], stop: 4, nested: False }),
+		("abandoned heap", { codes: heap, source: Unknown, stages: [Map(8), Index], stop: 7, nested: True }),
+		("sliced heap", { codes: heap, source: Sliced, stages: [Drop(1), Index], stop: 40, nested: True }),
+		("spare capacity", { codes: heap, source: Spare, stages: [Take(9), Map(2)], stop: 3, nested: False }),
 	]
 }

@@ -56,16 +56,16 @@ Issue13011StoreWrites := [App].{
 }
 
 ## Starting with the other member.
-expect Issue13011StoreWrites.start(Bool.True).read(Issue13011StoreWrites.cells.theme) == Dark
+expect Issue13011StoreWrites.start(True).read(Issue13011StoreWrites.cells.theme) == Dark
 
 ## Reading another cell and both members after writes.
 expect {
 	before = Issue13011StoreWrites.store
-	updated = before.after(Issue13011StoreWrites.sized(20)).after(Issue13011StoreWrites.media_changed(Matches(Bool.True)))
+	updated = before.after(Issue13011StoreWrites.sized(20)).after(Issue13011StoreWrites.media_changed(Matches(True)))
 	actual = {
 		count: updated.read(Issue13011StoreWrites.cells.count),
 		theme: updated.read(Issue13011StoreWrites.cells.theme),
-		light: updated.after(Issue13011StoreWrites.media_changed(Matches(Bool.False))).read(Issue13011StoreWrites.cells.theme),
+		light: updated.after(Issue13011StoreWrites.media_changed(Matches(False))).read(Issue13011StoreWrites.cells.theme),
 	}
 	actual == { count: 20, theme: Dark, light: Light }
 }

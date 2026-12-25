@@ -196,7 +196,7 @@ test! = |input| {
 				kill!("mutant:big endian", want, o.got, Ok(Wide.from_pattern(reversed(p, o.width), o.dest)))
 				if o.dest.signed and v.neg {
 					Star.mark!("${label} negative")
-					kill!("mutant:zero extended", want, o.got, Ok(Wide.from_pattern(p, { name: "unsigned", width: o.dest.width, signed: Bool.False })))
+					kill!("mutant:zero extended", want, o.got, Ok(Wide.from_pattern(p, { name: "unsigned", width: o.dest.width, signed: False })))
 				}
 				if o.index + o.width == len {
 					kill!("mutant:last window rejected", want, o.got, Err(OutOfBounds))

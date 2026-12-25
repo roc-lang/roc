@@ -35,7 +35,7 @@ Tok := { id : U8, payload : List(Str) }.{
 ## ignores the incoming hasher state.
 Probe := { mode : U8, set : Set(Tok), salt : U64 }.{
 	is_eq : Probe, Probe -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	to_hash : Probe, Hasher -> Hasher
 	to_hash = |probe, hasher| {
@@ -143,13 +143,13 @@ check! = |{ ids, rotation, extra, replacement }| {
 
 	# Equality against the model: equal sets, a set with one member
 	# replaced, and a set with one more member.
-	check_eq!("equal", a, b, Bool.True)
-	check_eq!("reflexive", a, a, Bool.True)
+	check_eq!("equal", a, b, True)
+	check_eq!("reflexive", a, a, True)
 	missing_extra = !members.contains(extra) and extra < 64
 	larger = if (missing_extra) a.insert(tok(extra)) else a
 	if missing_extra {
-		check_eq!("one more", a, larger, Bool.False)
-		check_eq!("one fewer", larger, a, Bool.False)
+		check_eq!("one more", a, larger, False)
+		check_eq!("one fewer", larger, a, False)
 		Star.mark!("different length")
 	}
 	# The replacement hashes differently from the member it replaces (twins
@@ -163,8 +163,8 @@ check! = |{ ids, rotation, extra, replacement }| {
 		Err(_) => a
 	}
 	if changed.len() == a.len() and ids_of(changed) != members {
-		check_eq!("one replaced", a, changed, Bool.False)
-		check_eq!("one replaced reversed", changed, a, Bool.False)
+		check_eq!("one replaced", a, changed, False)
+		check_eq!("one replaced reversed", changed, a, False)
 		Star.mark!("same length, different member")
 	}
 

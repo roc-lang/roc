@@ -73,13 +73,13 @@ shown = |r| match r { Ok(n) => "Ok(${n.to_str()})", Err(BadNum) => "BadNum", Err
 expect show(load(Src.S("miss"))) == "NotFound"
 expect show(load(Src.S(""))) == "Other"
 expect show(load(Src.S("a"))) == "Ok(a)"
-expect showw(mapped(Bool.True)) == "Empty"
-expect showw(mapped(Bool.False)) == "Wrapped"
-expect match nested([Err(BadNum)]) { Err(BadNum) => Bool.True, _ => Bool.False }
-expect match nested([Ok(0)]) { Err(Empty) => Bool.True, _ => Bool.False }
+expect showw(mapped(True)) == "Empty"
+expect showw(mapped(False)) == "Wrapped"
+expect match nested([Err(BadNum)]) { Err(BadNum) => True, _ => False }
+expect match nested([Ok(0)]) { Err(Empty) => True, _ => False }
 expect shown(field({ f: Err(BadNum) })) == "BadNum"
 expect shown(field({ f: Ok(0) })) == "Empty"
 expect shown(pattern(Wrap(Err(BadNum)))) == "BadNum"
 expect shown(pattern(Wrap(Ok(3)))) == "Ok(3)"
-expect match optional({ count: 1 }) { Err(MissingField) => Bool.True, _ => Bool.False }
-expect match optional({ count: 1, label: "" }) { Err(Empty) => Bool.True, _ => Bool.False }
+expect match optional({ count: 1 }) { Err(MissingField) => True, _ => False }
+expect match optional({ count: 1, label: "" }) { Err(Empty) => True, _ => False }

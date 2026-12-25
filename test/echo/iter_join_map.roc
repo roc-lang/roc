@@ -34,7 +34,7 @@ expect [1.U64, 2].iter().concat([3, 4, 5].iter()).len_if_known() == Ok(5)
 expect match [1.U64].iter().concat([2, 3, 4].iter()).drop_first(2).next() {
 	One({ item, rest }) => item == 3 and rest.len_if_known() == Ok(1)
 	Skip({ rest }) => rest.len_if_known() == Ok(2)
-	Done => Bool.False
+	Done => False
 }
 
 # A concat chain of runtime depth yields every item in order.

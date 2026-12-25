@@ -84,7 +84,7 @@ valid = |input|
 	input.initial.len() <= 48 and input.capacity <= 80 and input.ops.len() <= 24 and input.ops.all(
 		|op| match op {
 			Reserve(c) => c <= 80
-			_ => Bool.True
+			_ => True
 		},
 	)
 
@@ -96,12 +96,12 @@ model_find = |m, k|
 
 model_insert : Model, U8, U8 -> Model
 model_insert = |m, k, v| {
-	var $found = Bool.False
+	var $found = False
 	var $out = []
 	for (mk, mv) in m {
 		if mk % 32 == k % 32 {
 			$out = $out.append((k, v))
-			$found = Bool.True
+			$found = True
 		} else {
 			$out = $out.append((mk, mv))
 		}
@@ -350,9 +350,9 @@ property = Fuzz.target_with!({
 	name: "dictCollisions",
 	generator,
 	examples: [
-		example("empty", { initial: [], capacity: 0, shared: Bool.False, ops: [Insert(1, 2), Remove(1), Clear] }),
-		example("overwrite and remove chain", { initial: chain, capacity: 0, shared: Bool.False, ops: [Insert(33, 99), Remove(0), Remove(16), Update(35, 77), Reserve(64), Release] }),
-		example("shared chain", { initial: chain, capacity: 40, shared: Bool.True, ops: [Insert(64, 5), Remove(32), Update(33, 8), KeepBelow(16), DropBelow(4), Clear, Insert(7, 42)] }),
+		example("empty", { initial: [], capacity: 0, shared: False, ops: [Insert(1, 2), Remove(1), Clear] }),
+		example("overwrite and remove chain", { initial: chain, capacity: 0, shared: False, ops: [Insert(33, 99), Remove(0), Remove(16), Update(35, 77), Reserve(64), Release] }),
+		example("shared chain", { initial: chain, capacity: 40, shared: True, ops: [Insert(64, 5), Remove(32), Update(33, 8), KeepBelow(16), DropBelow(4), Clear, Insert(7, 42)] }),
 	],
 	test!,
 	show: Str.inspect,

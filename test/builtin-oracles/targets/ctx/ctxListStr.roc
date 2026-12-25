@@ -136,11 +136,11 @@ expected = |op, items, knob| {
 			for k in (0.U64).until(n) {
 				entry = at(k)
 				var $placed = []
-				var $done = Bool.False
+				var $done = False
 				for existing in $out {
 					if !$done and entry.len() < existing.len() {
 						$placed = $placed.append(entry)
-						$done = Bool.True
+						$done = True
 					}
 					$placed = $placed.append(existing)
 				}
@@ -173,8 +173,8 @@ own = |op, n|
 grows : Op -> Bool
 grows = |op|
 	match op {
-		Append | Prepend | BorrowAcross => Bool.True
-		_ => Bool.False
+		Append | Prepend | BorrowAcross => True
+		_ => False
 	}
 
 writes : Op -> Bool
@@ -182,8 +182,8 @@ writes = |op|
 	match op {
 		# A copy is within the borrow limitation's ceiling, so a leaked alias
 		# would go unseen there; its witnesses use the other writes.
-		Set | Append | Update | Map | Prepend => Bool.True
-		_ => Bool.False
+		Set | Append | Update | Map | Prepend => True
+		_ => False
 	}
 
 build : Verdict.Shape, List(U8) -> List(Str)

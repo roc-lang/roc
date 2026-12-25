@@ -190,7 +190,7 @@ expect {
 
 expect {
 	f : (Str, Light)
-	f = pick(Bool.True)
+	f = pick(True)
 	f.0 == "a light"
 }
 

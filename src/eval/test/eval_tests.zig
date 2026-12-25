@@ -3704,7 +3704,7 @@ const core_tests = [_]TestCase{
         .source =
         \\{
         \\    x = Ok(1)
-        \\    y = if Bool.False Ok(1) else Err(1)
+        \\    y = if False Ok(1) else Err(1)
         \\    x == y
         \\}
         ,
@@ -3730,7 +3730,7 @@ const core_tests = [_]TestCase{
         .source =
         \\{
         \\    x = Red
-        \\    y = if Bool.True Red else if Bool.True Green else Blue
+        \\    y = if True Red else if True Green else Blue
         \\    x == y
         \\}
         ,
@@ -3741,7 +3741,7 @@ const core_tests = [_]TestCase{
         .source =
         \\{
         \\    x = Red
-        \\    y = if Bool.False Red else Green
+        \\    y = if False Red else Green
         \\    x == y
         \\}
         ,
@@ -6476,7 +6476,7 @@ const core_tests = [_]TestCase{
         \\    $sum
         \\}
         \\
-        \\main = (sum_it([1, 2, 3], 4, Bool.True), sum_it([1, 2, 3], 4, Bool.False))
+        \\main = (sum_it([1, 2, 3], 4, True), sum_it([1, 2, 3], 4, False))
         ,
         .expected = .{ .inspect_str = "(6, 6)" },
     },
@@ -6560,7 +6560,7 @@ const core_tests = [_]TestCase{
         \\    $sum
         \\}
         \\
-        \\main = (sum_it([1, 2, 3], 4, Bool.True), sum_it([1, 2, 3], 4, Bool.False))
+        \\main = (sum_it([1, 2, 3], 4, True), sum_it([1, 2, 3], 4, False))
         ,
         .expected = .{ .inspect_str = "(6, 6)" },
     },
@@ -6889,7 +6889,7 @@ const core_tests = [_]TestCase{
         .source =
         \\match Iter.next(Iter.keep_if([1.I64, 2].iter(), |item| item > 1)) {
         \\    Skip({ rest }) => Iter.fold(rest, 0.I64, |acc, item| acc + item) == 2
-        \\    _ => Bool.False
+        \\    _ => False
         \\}
         ,
         .expected = .{ .inspect_str = "True" },

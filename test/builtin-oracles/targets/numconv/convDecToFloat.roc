@@ -31,7 +31,7 @@ divide = |neg, mag, fmt| {
 
 ## Round the attos to the format first, then divide: two roundings.
 twice : Bool, U128, Exact.Fmt -> U64
-twice = |neg, mag, fmt| match Exact.classify(Exact.round(Bool.False, mag, 0, Bool.False, fmt), fmt) {
+twice = |neg, mag, fmt| match Exact.classify(Exact.round(False, mag, 0, False, fmt), fmt) {
 	Num(f) if f.e >= 0 => divide(neg, f.m.to_u128().shl_wrap(f.e.to_u8_wrap()), fmt)
 	_ => divide(neg, mag, fmt)
 }
@@ -47,7 +47,7 @@ truncated = |neg, mag, fmt| {
 	length = Exact.bit_length(q)
 	keep = fmt.frac + 1
 	cut = if (length > keep) q.bitwise_and(U128.highest.shl_wrap(length - keep)) else q
-	Exact.round(neg, cut, 0 - shift.to_i64(), Bool.False, fmt)
+	Exact.round(neg, cut, 0 - shift.to_i64(), False, fmt)
 }
 
 kill! : Str, Str, U64, U64, U64 => {}
@@ -92,7 +92,7 @@ test! = |input| {
 	kill!("mutant:double rounding", "Dec.to_f64", got64, want64, twice(a.neg, a.mag, Exact.f64))
 	kill!("mutant:double rounding", "Dec.to_f32_wrap", got32, want32, twice(a.neg, a.mag, Exact.f32))
 	through = match Exact.classify(want64, Exact.f64) {
-		Num(f) => Exact.round(f.neg, f.m.to_u128(), f.e, Bool.False, Exact.f32)
+		Num(f) => Exact.round(f.neg, f.m.to_u128(), f.e, False, Exact.f32)
 		_ => want32
 	}
 	kill!("mutant:through F64", "Dec.to_f32_wrap", got32, want32, through)

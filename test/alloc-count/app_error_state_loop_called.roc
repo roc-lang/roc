@@ -23,7 +23,7 @@ consume = |list, item| {
 error_state_read_always : U64 -> U64
 error_state_read_always = |n| {
 	var $list = []
-	var $failed = Bool.False
+	var $failed = False
 	var $index = 0
 	while $index < n and !$failed {
 		match consume($list, $index) {
@@ -31,7 +31,7 @@ error_state_read_always = |n| {
 				$list = next
 			}
 			Err(TooLong) => {
-				$failed = Bool.True
+				$failed = True
 			}
 		}
 		$index = $index + 1
@@ -42,7 +42,7 @@ error_state_read_always = |n| {
 error_state_read_on_success : U64 -> U64
 error_state_read_on_success = |n| {
 	var $list = []
-	var $failed = Bool.False
+	var $failed = False
 	var $index = 0
 	while $index < n and !$failed {
 		match consume($list, $index) {
@@ -50,7 +50,7 @@ error_state_read_on_success = |n| {
 				$list = next
 			}
 			Err(TooLong) => {
-				$failed = Bool.True
+				$failed = True
 			}
 		}
 		$index = $index + 1

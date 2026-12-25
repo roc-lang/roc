@@ -5,17 +5,17 @@ type=expr
 ~~~
 # SOURCE
 ~~~roc
-if Bool.True Ok(0) else Err(1)
+if True Ok(0) else Err(1)
 ~~~
 # EXPECTED
-UNCONDITIONAL CONDITION - if_then_else_simple_tag.md:1:4:1:13
+UNCONDITIONAL CONDITION - if_then_else_simple_tag.md:1:4:1:8
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity warning)
 		(title "Unconditional Condition")
-		(region (start 1 4) (end 1 13))
+		(region (start 1 4) (end 1 8))
 		(headline
 			(reflow "This")
 			(reflow " ")
@@ -25,17 +25,17 @@ UNCONDITIONAL CONDITION - if_then_else_simple_tag.md:1:4:1:13
 			(reflow " ")
 			(reflow "this conditional will always make the same choice."))
 		(document
-			(source-region (file "if_then_else_simple_tag.md") (start 1 4) (end 1 13) (annotation warning) (line-text "if Bool.True Ok(0) else Err(1)")))))
+			(source-region (file "if_then_else_simple_tag.md") (start 1 4) (end 1 8) (annotation warning) (line-text "if True Ok(0) else Err(1)")))))
 ~~~
 # TOKENS
 ~~~zig
-KwIf,UpperIdent,NoSpaceDotUpperIdent,UpperIdent,NoSpaceOpenRound,Int,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,Int,CloseRound,
+KwIf,UpperIdent,UpperIdent,NoSpaceOpenRound,Int,CloseRound,KwElse,UpperIdent,NoSpaceOpenRound,Int,CloseRound,
 EndOfFile,
 ~~~
 # PARSE
 ~~~clojure
 (e-if-then-else
-	(e-tag (raw "Bool.True"))
+	(e-tag (raw "True"))
 	(e-apply
 		(e-tag (raw "Ok"))
 		(e-int (raw "0")))
@@ -45,16 +45,14 @@ EndOfFile,
 ~~~
 # FORMATTED
 ~~~roc
-if (Bool.True) Ok(0) else Err(1)
+if (True) Ok(0) else Err(1)
 ~~~
 # CANONICALIZE
 ~~~clojure
 (e-if
 	(if-branches
 		(if-branch
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True")))
+			(e-tag (name "True"))
 			(e-tag (name "Ok")
 				(args
 					(e-num (value "0"))))))

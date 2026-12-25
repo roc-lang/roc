@@ -8,6 +8,6 @@ expect {
 	got = if List.len(items) > 3 { Ok({ value: "x", rest: items }) } else { Err(0) }
 	match got {
 		Ok({ value, rest }) => value == "x" and List.len(rest) == 4
-		Err(_) => Bool.False
+		Err(_) => False
 	}
 }

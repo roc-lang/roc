@@ -29,7 +29,7 @@ take : Iter(t), U64 -> List(t)
 take = |iter, limit| {
 	var $rest = iter
 	var $items = []
-	var $going = Bool.True
+	var $going = True
 	while $going and $items.len() < limit {
 		match Iter.next($rest) {
 			One({ item, rest }) => {
@@ -40,7 +40,7 @@ take = |iter, limit| {
 				$rest = rest
 			}
 			Done => {
-				$going = Bool.False
+				$going = False
 			}
 		}
 	}
@@ -52,7 +52,7 @@ walk : Iter(t), U64 -> U64
 walk = |iter, limit| {
 	var $rest = iter
 	var $n = 0.U64
-	var $going = Bool.True
+	var $going = True
 	while $going and $n < limit {
 		match Iter.next($rest) {
 			One({ item: _, rest }) => {
@@ -63,7 +63,7 @@ walk = |iter, limit| {
 				$rest = rest
 			}
 			Done => {
-				$going = Bool.False
+				$going = False
 			}
 		}
 	}
@@ -83,7 +83,7 @@ expected = |model, lower, upper, step, inclusive, direction|
 				To => lower
 				From => p.last
 			}
-			var $going = Bool.True
+			var $going = True
 			while $going and $items.len() < cap {
 				$items = $items.append($current)
 				next = match direction {
@@ -95,7 +95,7 @@ expected = |model, lower, upper, step, inclusive, direction|
 					From => (model.compare)(next.value, lower) == Less
 				}
 				if !next.fits or beyond {
-					$going = Bool.False
+					$going = False
 				} else {
 					$current = next.value
 				}
@@ -160,8 +160,8 @@ check! = |w, input| {
 			crash "${name} ${label} from ${(model.show)(lower_m)} to ${(model.show)(upper_m)} step ${(model.show)(step_m)}: wrong ${Str.inspect(problems)}; got ${Str.inspect(seen)}, expected ${Str.inspect(want.items.map(of))} of ${Str.inspect(want.count)}"
 		}
 	}
-	unit_inclusive = expected(model, lower_m, upper_m, one, Bool.True, To)
-	unit_exclusive = expected(model, lower_m, upper_m, one, Bool.False, To)
+	unit_inclusive = expected(model, lower_m, upper_m, one, True, To)
+	unit_exclusive = expected(model, lower_m, upper_m, one, False, To)
 	stepped = |inclusive, direction| expected(model, lower_m, upper_m, step_m, inclusive, direction)
 
 	# Iter.len_if_known reports every length that fits a U64 exactly, as
@@ -186,7 +186,7 @@ check! = |w, input| {
 	plain_exclusive = lower.range_exclusive_to(upper)
 	verify!("range_exclusive_to", unit_exclusive, observe!("range_exclusive_to", plain_exclusive.iter()), unit_exclusive.count)
 
-	for (inclusive, direction, label) in [(Bool.True, To, "inclusive to"), (Bool.False, To, "exclusive to"), (Bool.True, From, "inclusive from"), (Bool.False, From, "exclusive from")] {
+	for (inclusive, direction, label) in [(True, To, "inclusive to"), (False, To, "exclusive to"), (True, From, "inclusive from"), (False, From, "exclusive from")] {
 		range = match direction {
 			To => if (inclusive) lower.range_inclusive_to(upper) else lower.range_exclusive_to(upper)
 			From => if (inclusive) upper.range_inclusive_from(lower) else upper.range_exclusive_from(lower)

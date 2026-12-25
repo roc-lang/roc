@@ -12,21 +12,21 @@ Lanes :: {}.{
 	Kind : { bits : U64, signed : Bool }
 
 	u8 : Kind
-	u8 = { bits: 8, signed: Bool.False }
+	u8 = { bits: 8, signed: False }
 	i8 : Kind
-	i8 = { bits: 8, signed: Bool.True }
+	i8 = { bits: 8, signed: True }
 	u16 : Kind
-	u16 = { bits: 16, signed: Bool.False }
+	u16 = { bits: 16, signed: False }
 	i16 : Kind
-	i16 = { bits: 16, signed: Bool.True }
+	i16 = { bits: 16, signed: True }
 	u32 : Kind
-	u32 = { bits: 32, signed: Bool.False }
+	u32 = { bits: 32, signed: False }
 	i32 : Kind
-	i32 = { bits: 32, signed: Bool.True }
+	i32 = { bits: 32, signed: True }
 	u64 : Kind
-	u64 = { bits: 64, signed: Bool.False }
+	u64 = { bits: 64, signed: False }
 	i64 : Kind
-	i64 = { bits: 64, signed: Bool.True }
+	i64 = { bits: 64, signed: True }
 
 	## The same width with the other signedness.
 	flip : Kind -> Kind
@@ -136,13 +136,13 @@ Lanes :: {}.{
 	inspect : Str, List(I128) -> Str
 	inspect = |name, lanes| {
 		var $out = "${name}("
-		var $first = Bool.True
+		var $first = True
 		for lane in lanes {
 			if !$first {
 				$out = "${$out}, "
 			}
 			$out = "${$out}${lane.to_str()}"
-			$first = Bool.False
+			$first = False
 		}
 		"${$out})"
 	}

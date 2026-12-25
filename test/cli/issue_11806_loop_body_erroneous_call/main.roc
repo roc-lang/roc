@@ -13,7 +13,7 @@ main! = |_args| {
 		echo!("a")
 		echo!(nope)
 	}
-	while Bool.True {
+	while True {
 		echo!(nope)
 	}
 	Ok({})

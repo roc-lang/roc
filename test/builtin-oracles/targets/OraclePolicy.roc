@@ -9,18 +9,18 @@ OraclePolicy :: {}.{
 
 	## True only for `--opt=speed` with LSS specialization.
 	enforce_lss_budgets : Bool
-	enforce_lss_budgets = Bool.True
+	enforce_lss_budgets = True
 
 	## Matches `lowering_policy.listInPlaceMapForOpt`: False under `--opt=dev`
 	## with LSS (`--specialize=yes`), True otherwise.
 	in_place_list_map : Bool
-	in_place_list_map = Bool.True
+	in_place_list_map = True
 
 	## Matches `lowering_policy.currentRuntimeSpecializationStrategy == .boxy`:
 	## True under `--specialize=no` and under `--opt=dev` / `--opt=size` unless
 	## `--specialize=yes` is explicitly given.
 	boxy_closures : Bool
-	boxy_closures = Bool.False
+	boxy_closures = False
 
 	## Matches `lowering_policy.devCapturePrefix`: 16 bytes for `--opt=dev`, 0 otherwise.
 	dev_capture_prefix : U64
@@ -59,7 +59,7 @@ OraclePolicy :: {}.{
 
 	## True when `in_place_list_map` holds, or when the operation is not `List.map`.
 	allows_in_place : Bool -> Bool
-	allows_in_place = |_| Bool.True
+	allows_in_place = |_| True
 
 	## Select between the `.boxy` value and the `.lss` value.
 	when_boxy : a, a -> a

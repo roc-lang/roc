@@ -41,7 +41,7 @@ SoftFloat :: {}.{
 	}
 
 	nan : Format -> U64
-	nan = |f| make(f, Bool.False, max_biased(f), (1.U64).shl_wrap(f.mant - 1))
+	nan = |f| make(f, False, max_biased(f), (1.U64).shl_wrap(f.mant - 1))
 
 	inf : Format, Bool -> U64
 	inf = |f, negative| make(f, negative, max_biased(f), 0)
@@ -73,7 +73,7 @@ SoftFloat :: {}.{
 		match decode(f, bits) {
 			Finite(n, _, _) => n
 			Inf(n) => n
-			_ => Bool.False
+			_ => False
 		}
 
 	bit_length : U128 -> I64
@@ -172,7 +172,7 @@ SoftFloat :: {}.{
 					round(f, t, yb - xa, base)
 				} else {
 					# Exact cancellation is +0 when rounding to nearest.
-					zero(f, Bool.False)
+					zero(f, False)
 				}
 			}
 		}
@@ -254,15 +254,15 @@ SoftFloat :: {}.{
 		match decode(f, x) {
 			Nan => nan(f)
 			Zero(s) => zero(f, s)
-			Inf(s) => if (s) nan(f) else inf(f, Bool.False)
-			Finite(Bool.True, _, _) => nan(f)
+			Inf(s) => if (s) nan(f) else inf(f, False)
+			Finite(True, _, _) => nan(f)
 			Finite(_, a, e) => {
 				k0 = 115 - bit_length(a)
 				k = if ((e - k0) % 2 == 0) k0 else k0 + 1
 				radicand = a.shl_wrap(k.to_u8_wrap())
 				root = isqrt(radicand)
 				sticky = if (root * root != radicand) 1 else 0
-				round(f, Bool.False, root.shl_wrap(1).bitwise_or(sticky), (e - k) // 2 - 1)
+				round(f, False, root.shl_wrap(1).bitwise_or(sticky), (e - k) // 2 - 1)
 			}
 		}
 

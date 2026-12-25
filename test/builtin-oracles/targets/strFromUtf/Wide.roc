@@ -438,7 +438,7 @@ Wide :: {}.{
 		parent = pad.concat(bytes).concat(trap)
 		parent_snapshot = Utf.copy(parent)
 		view = parent.sublist({ start: pad.len(), len: bytes.len() })
-		for little in [Bool.True, Bool.False] {
+		for little in [True, False] {
 			strict_decode = strict_of(ops, little)
 			lossy_decode = lossy_of(ops, little)
 			expected = (ops.decode)(bytes, little)
@@ -477,8 +477,8 @@ Wide :: {}.{
 	check! : Ops(e, eb, p), List(U8) => {}
 	check! = |ops, bytes| {
 		snapshot = Utf.copy(bytes)
-		check_order!(ops, bytes, Bool.True)
-		check_order!(ops, bytes, Bool.False)
+		check_order!(ops, bytes, True)
+		check_order!(ops, bytes, False)
 		check_bom!(ops, bytes)
 		check_view!(ops, bytes)
 		Star.expect_no_leaks!(|| sizes(ops, bytes))

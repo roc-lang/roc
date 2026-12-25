@@ -5443,6 +5443,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "record-update binop chain keeps dispatch evidence", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/RecordUpdateBinop.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a compile-time constant reaches a recursive tag payload", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/RecursiveTagComptimePayload.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (6) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "compile-time finalization invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc test lowers optional and defaulted record fields", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/BoxyOptionalRecordFields.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (14) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    // Roc code usually writes `True` and `False`; the qualified tags are the same
+    // values and patterns.
+    .{ .id = 0, .suite = .subcommands, .name = "roc test accepts Bool.True and Bool.False as values and patterns (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/QualifiedBoolTags.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test accepts Bool.True and Bool.False as values and patterns (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/QualifiedBoolTags.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (12) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
     // A use that lifts a function's anonymous result into a nominal type owns
     // that lift: the function's type and its other uses keep the anonymous type.
     .{ .id = 0, .suite = .subcommands, .name = "roc test keeps a use that lifts a result into a nominal type from changing other uses (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/LiftedUseLeavesOtherUses.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }}, .not_contains = &no_panic_or_invariant_needles } } },
@@ -22974,7 +22978,7 @@ fn customRocTestSkipsUrlDependencyExpects(
         \\# These belong to whoever published this package. If `roc test` ever runs
         \\# them the case fails on the test count and on the failure itself.
         \\expect Greeting.greet("Roc") == "Hello, Roc!"
-        \\expect Bool.False
+        \\expect False
         \\
     )) |failure| return failure;
 

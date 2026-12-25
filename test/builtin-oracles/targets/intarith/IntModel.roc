@@ -354,7 +354,7 @@ IntModel :: {}.{
 				Ok(count) => {
 					var $acc = one
 					var $i = 0.U64
-					var $fits = Bool.True
+					var $fits = True
 					while $i < count and $fits {
 						step = mul($acc, base)
 						$acc = step.value
@@ -528,7 +528,7 @@ IntModel :: {}.{
 		exact = |v|
 			if v.negative and (v.huge or !limbs_is_zero(v.magnitude)) {
 				fits = signed and !v.huge and !limbs_less(lowest_magnitude, v.magnitude)
-				{ value: limbs_negate(v.magnitude), fits, above: Bool.False }
+				{ value: limbs_negate(v.magnitude), fits, above: False }
 			} else {
 				fits = !v.huge and !limbs_less(highest, v.magnitude)
 				{ value: v.magnitude, fits, above: !fits }
@@ -540,10 +540,10 @@ IntModel :: {}.{
 				{ negative: x.negative, magnitude: m, huge: carry }
 			} else if limbs_less(x.magnitude, y.magnitude) {
 				(m, _) = limbs_sub(y.magnitude, x.magnitude)
-				{ negative: y.negative, magnitude: m, huge: Bool.False }
+				{ negative: y.negative, magnitude: m, huge: False }
 			} else {
 				(m, _) = limbs_sub(x.magnitude, y.magnitude)
-				{ negative: x.negative, magnitude: m, huge: Bool.False }
+				{ negative: x.negative, magnitude: m, huge: False }
 			}
 		flip = |v| { ..v, negative: !v.negative }
 		compare = |x, y| {
@@ -573,8 +573,8 @@ IntModel :: {}.{
 				a = decompose(x)
 				b = decompose(y)
 				(q, r) = limbs_divmod(a.magnitude, b.magnitude)
-				quotient = { negative: a.negative != b.negative, magnitude: q, huge: Bool.False }
-				remainder = { negative: a.negative, magnitude: r, huge: Bool.False }
+				quotient = { negative: a.negative != b.negative, magnitude: q, huge: False }
+				remainder = { negative: a.negative, magnitude: r, huge: False }
 				rem = exact(remainder).value
 				inexact = !limbs_is_zero(r)
 				if inexact and a.negative != b.negative {
@@ -775,34 +775,34 @@ IntModel :: {}.{
 	# The ten widths.
 
 	u8 : Width(U8, U8, I128)
-	u8 = { model: narrow("U8", 8, Bool.False), of: I128.to_u8_wrap, of_u: I128.to_u8_wrap }
+	u8 = { model: narrow("U8", 8, False), of: I128.to_u8_wrap, of_u: I128.to_u8_wrap }
 
 	i8 : Width(I8, U8, I128)
-	i8 = { model: narrow("I8", 8, Bool.True), of: I128.to_i8_wrap, of_u: I128.to_u8_wrap }
+	i8 = { model: narrow("I8", 8, True), of: I128.to_i8_wrap, of_u: I128.to_u8_wrap }
 
 	u16 : Width(U16, U16, I128)
-	u16 = { model: narrow("U16", 16, Bool.False), of: I128.to_u16_wrap, of_u: I128.to_u16_wrap }
+	u16 = { model: narrow("U16", 16, False), of: I128.to_u16_wrap, of_u: I128.to_u16_wrap }
 
 	i16 : Width(I16, U16, I128)
-	i16 = { model: narrow("I16", 16, Bool.True), of: I128.to_i16_wrap, of_u: I128.to_u16_wrap }
+	i16 = { model: narrow("I16", 16, True), of: I128.to_i16_wrap, of_u: I128.to_u16_wrap }
 
 	u32 : Width(U32, U32, I128)
-	u32 = { model: narrow("U32", 32, Bool.False), of: I128.to_u32_wrap, of_u: I128.to_u32_wrap }
+	u32 = { model: narrow("U32", 32, False), of: I128.to_u32_wrap, of_u: I128.to_u32_wrap }
 
 	i32 : Width(I32, U32, I128)
-	i32 = { model: narrow("I32", 32, Bool.True), of: I128.to_i32_wrap, of_u: I128.to_u32_wrap }
+	i32 = { model: narrow("I32", 32, True), of: I128.to_i32_wrap, of_u: I128.to_u32_wrap }
 
 	u64 : Width(U64, U64, I128)
-	u64 = { model: narrow("U64", 64, Bool.False), of: I128.to_u64_wrap, of_u: I128.to_u64_wrap }
+	u64 = { model: narrow("U64", 64, False), of: I128.to_u64_wrap, of_u: I128.to_u64_wrap }
 
 	i64 : Width(I64, U64, I128)
-	i64 = { model: narrow("I64", 64, Bool.True), of: I128.to_i64_wrap, of_u: I128.to_u64_wrap }
+	i64 = { model: narrow("I64", 64, True), of: I128.to_i64_wrap, of_u: I128.to_u64_wrap }
 
 	u128 : Width(U128, U128, Limbs)
-	u128 = { model: wide("U128", Bool.False), of: u128_of, of_u: u128_of }
+	u128 = { model: wide("U128", False), of: u128_of, of_u: u128_of }
 
 	i128 : Width(I128, U128, Limbs)
-	i128 = { model: wide("I128", Bool.True), of: i128_of, of_u: u128_of }
+	i128 = { model: wide("I128", True), of: i128_of, of_u: u128_of }
 
 	names : List(Str)
 	names = ["U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "U128", "I128"]

@@ -29,10 +29,10 @@ flag : ({ items : List(U64), left : U64 } -> Step), U64 -> U64
 flag = |step, n| {
     var $state = { items: [], left: n }
     var $steps = 0
-    var $done = Bool.False
+    var $done = False
     while !$done {
         match step($state) {
-            Done => { $done = Bool.True }
+            Done => { $done = True }
             Next(next) => {
                 $state = next
                 $steps = $steps + 1
@@ -46,7 +46,7 @@ flag_return : ({ items : List(U64), left : U64 } -> Step), U64 -> U64
 flag_return = |step, n| {
     var $state = { items: [], left: n }
     var $steps = 0
-    while Bool.True {
+    while True {
         match step($state) {
             Done => { return $steps }
             Next(next) => {

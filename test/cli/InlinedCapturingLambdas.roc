@@ -10,8 +10,8 @@ grow = |xs, flag| {
     if flag extended else List.concat(extended, xs)
 }
 
-expect grow([1, 2], Bool.True) == [1, 2, 9]
-expect grow([1, 2], Bool.False) == [1, 2, 1, 2]
+expect grow([1, 2], True) == [1, 2, 9]
+expect grow([1, 2], False) == [1, 2, 1, 2]
 
 # A function value built inside the lambda captures the lambda's own captures.
 scaled : List(U64), U64, U64 -> List(U64)

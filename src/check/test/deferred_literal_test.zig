@@ -241,14 +241,14 @@ test "a literal pattern matched against a custom number type gets its conversion
         \\    from_numeral = |_| Ok(Marker)
         \\
         \\    is_eq : Marker, Marker -> Bool
-        \\    is_eq = |_, _| Bool.True
+        \\    is_eq = |_, _| True
         \\}
         \\
         \\is_one : Marker -> Bool
         \\is_one = |marker|
         \\    match marker {
-        \\        1 => Bool.True
-        \\        _ => Bool.False
+        \\        1 => True
+        \\        _ => False
         \\    }
     );
     defer env.deinit();
@@ -265,8 +265,8 @@ test "a literal pattern that does not fit the builtin type it is matched against
         \\big : U8 -> Bool
         \\big = |n|
         \\    match n {
-        \\        300 => Bool.True
-        \\        _ => Bool.False
+        \\        300 => True
+        \\        _ => False
         \\    }
     );
     defer env.deinit();
@@ -278,8 +278,8 @@ test "a number literal pattern matched against Str is an error" {
         \\odd : Str -> Bool
         \\odd = |word|
         \\    match word {
-        \\        0 => Bool.True
-        \\        _ => Bool.False
+        \\        0 => True
+        \\        _ => False
         \\    }
     );
     defer env.deinit();

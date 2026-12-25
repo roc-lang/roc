@@ -348,8 +348,8 @@ pub const tests = [_]TestCase{
         \\parity : U64 -> (Bool, Bool)
         \\parity = |k| {
         \\    { even, odd } = {
-        \\        even: |x| if x == 0 Bool.True else odd(x - 1),
-        \\        odd: |x| if x == 0 Bool.False else even(x - 1),
+        \\        even: |x| if x == 0 True else odd(x - 1),
+        \\        odd: |x| if x == 0 False else even(x - 1),
         \\    }
         \\    (even(k), odd(k))
         \\}
@@ -1393,8 +1393,8 @@ pub const tests = [_]TestCase{
         \\
         \\expect {
         \\    match Parser.parse_partial(Parser.chomp_until('\n'), []) {
-        \\        Ok(_) => Bool.False
-        \\        Err(ParsingFailure(_)) => Bool.True
+        \\        Ok(_) => False
+        \\        Err(ParsingFailure(_)) => True
         \\    }
         \\}
         \\
@@ -1542,7 +1542,7 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\bar : U8 -> Bool
-        \\bar = |_c| Bool.True
+        \\bar = |_c| True
         \\
         \\main = [0].all(bar)
         ,
@@ -1553,7 +1553,7 @@ pub const tests = [_]TestCase{
         .source_kind = .module,
         .source =
         \\bar : U8 -> Bool
-        \\bar = |_c| Bool.True
+        \\bar = |_c| True
         \\
         \\main = [0].any(bar)
         ,
@@ -1962,7 +1962,7 @@ pub const tests = [_]TestCase{
         \\main = {
         \\    var $x = 0
         \\    var $y = 0
-        \\    for flag in [Bool.False] {
+        \\    for flag in [False] {
         \\        $y = if flag {
         \\            $x = 1
         \\            0
@@ -2300,7 +2300,7 @@ pub const tests = [_]TestCase{
         \\main : Str
         \\main = {
         \\    wrapped : Wrap(Bool)
-        \\    wrapped = W(Bool.True)
+        \\    wrapped = W(True)
         \\    Json.to_str({ r: wrapped })
         \\}
         ,
@@ -4498,7 +4498,7 @@ pub const tests = [_]TestCase{
         \\}
         \\
         \\main : Str
-        \\main = Json.to_str(Wrap.W(Bool.True))
+        \\main = Json.to_str(Wrap.W(True))
         ,
         .expected = .{ .inspect_str = "\"true\"" },
     },

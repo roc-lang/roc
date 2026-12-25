@@ -13,7 +13,7 @@ Codes := { items : List(Bool) }.{
 }
 
 main! = |_args| {
-	dbg Grid.({ grid: [[Bool.True, Bool.False], [Bool.False, Bool.True]] })
-	echo!(Str.inspect(Codes.({ items: [Bool.True] })))
+	dbg Grid.({ grid: [[True, False], [False, True]] })
+	echo!(Str.inspect(Codes.({ items: [True] })))
 	Ok({})
 }

@@ -78,10 +78,10 @@ test! = |original| {
 	if original.count_utf8_bytes() > 4096 {
 		return Fuzz.reject
 	}
-	round_trip!(Wide.utf16, original, Bool.True)
-	round_trip!(Wide.utf16, original, Bool.False)
-	round_trip!(Wide.utf32, original, Bool.True)
-	round_trip!(Wide.utf32, original, Bool.False)
+	round_trip!(Wide.utf16, original, True)
+	round_trip!(Wide.utf16, original, False)
+	round_trip!(Wide.utf32, original, True)
+	round_trip!(Wide.utf32, original, False)
 	scalars = Utf.scalars(original)
 	if scalars.is_empty() {
 		Star.mark!("empty")

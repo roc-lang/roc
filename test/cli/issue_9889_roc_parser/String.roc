@@ -186,7 +186,7 @@ String :: {}.{
 	any_codeunit : Parser(Utf8, U8)
 	any_codeunit = codeunit_satisfies(
 		|_| {
-			Bool.True
+			True
 		},
 	)
 	expect any_codeunit |> parse_str("a") == Ok('a')
@@ -276,8 +276,8 @@ String :: {}.{
 	##     .map(|x| { x == "true" })
 	## }
 	##
-	## expect bool_parser |> parse_str("true") == Ok(Bool.True)
-	## expect bool_parser |> parse_str("false") == Ok(Bool.False)
+	## expect bool_parser |> parse_str("true") == Ok(True)
+	## expect bool_parser |> parse_str("false") == Ok(False)
 	## expect (bool_parser |> parse_str("not a bool")).is_err()
 	## ```
 	one_of : List(Parser(Utf8, a)) -> Parser(Utf8, a)
@@ -489,6 +489,6 @@ bool_parser =
 			},
 		)
 
-expect String.parse_str(bool_parser, "true") == Ok(Bool.True)
-expect String.parse_str(bool_parser, "false") == Ok(Bool.False)
+expect String.parse_str(bool_parser, "true") == Ok(True)
+expect String.parse_str(bool_parser, "false") == Ok(False)
 expect String.parse_str(bool_parser, "not a bool").is_err()

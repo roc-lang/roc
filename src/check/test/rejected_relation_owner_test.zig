@@ -177,7 +177,7 @@ test "a non-Bool right operand of and retires the operator and leaves its callee
         \\describe : U64 -> [Verbose(U64)]
         \\describe = |n| Verbose(n)
         \\
-        \\f = |x| Bool.True and describe(x)
+        \\f = |x| True and describe(x)
         \\
         \\g = |n| describe(n)
     ;
@@ -188,9 +188,9 @@ test "a non-Bool right operand of and retires the operator and leaves its callee
         \\**Type Mismatch**
         \\I'm having trouble with this bool operation.
         \\```roc
-        \\f = |x| Bool.True and describe(x)
+        \\f = |x| True and describe(x)
         \\```
-        \\                      ^^^^^^^^^^^
+        \\                 ^^^^^^^^^^^
         \\
         \\Both sides of `and` must be `Bool` values, but the right side is:
         \\
@@ -208,7 +208,7 @@ test "a non-Bool right operand of and retires the operator and leaves its callee
 
 test "a non-Bool left operand of or retires the operator" {
     const source =
-        \\f = |_| Verbose or Bool.False
+        \\f = |_| Verbose or False
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();

@@ -1689,7 +1689,7 @@ SimdDifferential := [].{
 			check_all(a, b, c, a.to_u8_wrap(), bytes)
 			$i = $i + 1
 		}
-		Bool.True
+		True
 	}
 
 }

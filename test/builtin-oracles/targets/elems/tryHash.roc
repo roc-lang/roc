@@ -53,7 +53,7 @@ compose = |mode, value, h|
 
 Flat := { mode : U8, salt : U64, value : Try(Str, Str) }.{
 	is_eq : Flat, Flat -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	to_hash : Flat, Hasher -> Hasher
 	to_hash = |k, h| compose(k.mode, k.value, Hasher.write_u64(h, k.salt))
@@ -61,7 +61,7 @@ Flat := { mode : U8, salt : U64, value : Try(Str, Str) }.{
 
 Deep := { mode : U8, salt : U64, value : Try(List(List(Str)), Try(List(Str), Str)) }.{
 	is_eq : Deep, Deep -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	to_hash : Deep, Hasher -> Hasher
 	to_hash = |k, h| compose(k.mode, k.value, Hasher.write_u64(h, k.salt))
@@ -191,12 +191,12 @@ test! = |c| {
 
 cases : List((Str, Case))
 cases = [
-	("empty ok", { ok: Bool.True, spec: [], other: [], base: 0 }),
-	("empty err", { ok: Bool.False, spec: [], other: [1], base: 18446744073709551615 }),
-	("inline ok", { ok: Bool.True, spec: [3, 5], other: [5, 3], base: 77 }),
-	("heap err nested", { ok: Bool.False, spec: [30, 31, 1], other: [], base: 12345 }),
-	("heap err flat", { ok: Bool.False, spec: [24, 39], other: [24], base: 1 }),
-	("heap ok", { ok: Bool.True, spec: [39, 0, 24, 2, 25], other: [], base: 9 }),
+	("empty ok", { ok: True, spec: [], other: [], base: 0 }),
+	("empty err", { ok: False, spec: [], other: [1], base: 18446744073709551615 }),
+	("inline ok", { ok: True, spec: [3, 5], other: [5, 3], base: 77 }),
+	("heap err nested", { ok: False, spec: [30, 31, 1], other: [], base: 12345 }),
+	("heap err flat", { ok: False, spec: [24, 39], other: [24], base: 1 }),
+	("heap ok", { ok: True, spec: [39, 0, 24, 2, 25], other: [], base: 9 }),
 ]
 
 property = Fuzz.target_with!({

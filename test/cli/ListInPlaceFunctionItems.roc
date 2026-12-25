@@ -36,7 +36,7 @@ expect {
     updated = List.update(functions, 0, |function| make(function("value")))
     match updated {
         Ok(list) => List.map(list, |function| function("!")) == ["first:value!", "second:!"]
-        Err(_) => Bool.False
+        Err(_) => False
     }
 }
 
@@ -45,6 +45,6 @@ expect {
     kept = List.map(functions, |function| function)
     match List.first(kept) {
         Ok(function) => function("value") == "kept:value"
-        Err(_) => Bool.False
+        Err(_) => False
     }
 }

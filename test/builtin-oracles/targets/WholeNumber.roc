@@ -69,8 +69,8 @@ WholeNumber :: {}.{
 		}
 		match token.value {
 			Scaled(_, 0) => Accepted("0")
-			Scaled(Bool.True, m) if m <= 170141183460469231731687303715884105728 => Accepted("-${m.to_str()}")
-			Scaled(Bool.False, m) if m <= 170141183460469231731687303715884105727 => Accepted(m.to_str())
+			Scaled(True, m) if m <= 170141183460469231731687303715884105728 => Accepted("-${m.to_str()}")
+			Scaled(False, m) if m <= 170141183460469231731687303715884105727 => Accepted(m.to_str())
 			_ => Range
 		}
 	}

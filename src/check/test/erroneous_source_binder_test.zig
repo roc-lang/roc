@@ -73,13 +73,13 @@ test "error recovery: a valid sibling or annotation still supplies a receiver" {
 
 test "error recovery: short circuit warnings respect the evaluated operand" {
     const cases = .{
-        .{ "if unknown and Bool.True 1 else 0", false },
-        .{ "if unknown or Bool.False 1 else 0", false },
-        .{ "if Bool.True and unknown 1 else 0", false },
-        .{ "if Bool.False or unknown 1 else 0", false },
-        .{ "if Bool.False and unknown 1 else 0", true },
-        .{ "if Bool.True or unknown 1 else 0", true },
-        .{ "{ b = unknown and Bool.True\n if b 1 else 0 }", false },
+        .{ "if unknown and True 1 else 0", false },
+        .{ "if unknown or False 1 else 0", false },
+        .{ "if True and unknown 1 else 0", false },
+        .{ "if False or unknown 1 else 0", false },
+        .{ "if False and unknown 1 else 0", true },
+        .{ "if True or unknown 1 else 0", true },
+        .{ "{ b = unknown and True\n if b 1 else 0 }", false },
     };
     inline for (cases) |case| {
         var env = try TestEnv.init("Test", "choose = || " ++ case[0]);

@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool
-    is_eq = |_, _y| Bool.True
+    is_eq = |_, _y| True
     to_hash : Nullable(a), Hasher -> Hasher where [a.frob : a, Hasher -> Hasher]
     to_hash = |x, hasher| match x {
         NotNull(v) => v.frob(hasher)
@@ -72,7 +72,7 @@ MISSING METHOD - derived_to_hash_nominal_component_issue_11575.md:14:5:14:31
 ~~~zig
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperIdent,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,OpArrow,UpperIdent,KwWhere,OpenSquare,LowerIdent,NoSpaceDotLowerIdent,OpColon,LowerIdent,Comma,UpperIdent,OpArrow,UpperIdent,CloseSquare,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
@@ -115,7 +115,7 @@ EndOfFile,
 						(args
 							(p-underscore)
 							(p-ident (raw "_y")))
-						(e-tag (raw "Bool.True"))))
+						(e-tag (raw "True"))))
 				(s-type-anno (name "to_hash")
 					(ty-fn
 						(ty-apply
@@ -177,7 +177,7 @@ EndOfFile,
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
 	is_eq : Nullable(a), Nullable(a) -> Bool
-	is_eq = |_, _y| Bool.True
+	is_eq = |_, _y| True
 	to_hash : Nullable(a), Hasher -> Hasher where [a.frob : a, Hasher -> Hasher]
 	to_hash = |x, hasher| match x {
 		NotNull(v) => v.frob(hasher)
@@ -199,9 +199,7 @@ y = Dict.empty().insert(k, 99)
 			(args
 				(p-underscore)
 				(p-assign (ident "_y")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "Nullable") (local)
@@ -226,7 +224,7 @@ y = Dict.empty().insert(k, 99)
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "frob") (constraint-fn-var 286)
+								(e-dispatch-call (method "frob") (constraint-fn-var 284)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "v"))))
@@ -269,7 +267,7 @@ y = Dict.empty().insert(k, 99)
 	(d-let
 		(p-assign (ident "y"))
 		(e-runtime-error (tag "erroneous_value_expr")
-			(e-call (constraint-fn-var 299)
+			(e-call (constraint-fn-var 297)
 				(e-lookup-external
 					(builtin)))
 			(e-lookup-local

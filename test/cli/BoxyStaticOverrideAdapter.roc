@@ -9,10 +9,10 @@ Pair(a) := { v : a }.{
 	is_eq = |x, y|
 		match x.v.split_first(",") {
 			Ok(_) => match y.v.split_first(",") {
-				Ok(_) => Bool.True
-				Err(_) => Bool.False
+				Ok(_) => True
+				Err(_) => False
 			}
-			Err(_) => Bool.False
+			Err(_) => False
 		}
 }
 

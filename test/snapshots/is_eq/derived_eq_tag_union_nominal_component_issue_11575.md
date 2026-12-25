@@ -9,7 +9,7 @@ Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool where [a.frob : a -> Bool]
     is_eq = |x, _y| match x {
         NotNull(v) => v.frob()
-        Null => Bool.True
+        Null => True
     }
 }
 
@@ -94,7 +94,7 @@ UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperI
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,KwWhere,OpenSquare,LowerIdent,NoSpaceDotLowerIdent,OpColon,LowerIdent,OpArrow,UpperIdent,CloseSquare,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,NamedUnderscore,OpBar,KwMatch,LowerIdent,OpenCurly,
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,
-UpperIdent,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 CloseCurly,
 LowerIdent,OpColon,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseRound,Comma,UpperIdent,CloseSquare,
@@ -150,7 +150,7 @@ EndOfFile,
 										(args)))
 								(branch
 									(p-tag (raw "Null"))
-									(e-tag (raw "Bool.True")))))))))
+									(e-tag (raw "True")))))))))
 		(s-type-anno (name "x")
 			(ty-tag-union
 				(tags
@@ -180,7 +180,7 @@ Nullable(a) := [Null, NotNull(a)].{
 	is_eq : Nullable(a), Nullable(a) -> Bool where [a.frob : a -> Bool]
 	is_eq = |x, _y| match x {
 		NotNull(v) => v.frob()
-		Null => Bool.True
+		Null => True
 	}
 }
 
@@ -209,7 +209,7 @@ y = x == x
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "frob") (constraint-fn-var 268)
+								(e-dispatch-call (method "frob") (constraint-fn-var 267)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "v"))))
@@ -219,9 +219,7 @@ y = x == x
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))))))
+								(e-tag (name "True"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "Nullable") (local)

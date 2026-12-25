@@ -213,16 +213,16 @@ def needs_policy_staging(opt, specialize):
 
 def render_oracle_policy(opt, specialize):
     policy = oracle_policy(opt, specialize)
-    roc_bool = lambda b: "Bool.True" if b else "Bool.False"
+    roc_bool = lambda b: "True" if b else "False"
     strict = policy["enforce_lss_budgets"]
     measured = "|count| count" if strict else "|_| 0"
-    lss_violated = "|failed| failed" if strict else "|_| Bool.False"
-    lss_ok = "|ok| ok" if strict else "|_| Bool.True"
+    lss_violated = "|failed| failed" if strict else "|_| False"
+    lss_ok = "|ok| ok" if strict else "|_| True"
     when_lss = "|strict, _| strict" if strict else "|_, relaxed| relaxed"
     check_lss_pure = "|action| action({})" if strict else "|_| {}"
     check_lss = "|action!| action!({})" if strict else "|_| {}"
     branch_lss = "|strict!, _| strict!({})" if strict else "|_, relaxed!| relaxed!({})"
-    allows_in_place = "|_| Bool.True" if policy["in_place_list_map"] else "|non_map| non_map"
+    allows_in_place = "|_| True" if policy["in_place_list_map"] else "|non_map| non_map"
     when_boxy = "|boxy, _| boxy" if policy["boxy_closures"] else "|_, non_boxy| non_boxy"
     check_non_boxy = "|_| {}" if policy["boxy_closures"] else "|action!| action!({})"
     return (

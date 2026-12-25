@@ -15,7 +15,7 @@ make_value = |s| (VAtom(s), Ok)
 expect {
     result = Value.parse("hello")
     match result {
-        Ok(VAtom("hello")) => Bool.True
-        _ => Bool.False
+        Ok(VAtom("hello")) => True
+        _ => False
     }
 }

@@ -127,7 +127,7 @@ check_with! = |w, input, pow_try!| {
 		Star.mark!("${name} times reaches highest")
 	} else if model.signed and (model.same)(product.value, model.lowest) {
 		Star.mark!("${name} times reaches lowest")
-		witness!(judge(w, am, bm, em, { ..got, times_overflows: Bool.True }), "times_overflows", "mutant:product overflows at lowest")
+		witness!(judge(w, am, bm, em, { ..got, times_overflows: True }), "times_overflows", "mutant:product overflows at lowest")
 	}
 	witness!(judge(w, am, bm, em, { ..got, times_overflows: !got.times_overflows }), "times_overflows", "mutant:product overflow flag inverted")
 

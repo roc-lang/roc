@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 Task := [Task].{
 	run! : Task => Bool
-	run! = |_| Bool.True
+	run! = |_| True
 }
 
 expect {
@@ -44,7 +44,7 @@ EFFECTFUL EXPECT - effectful_dispatch_in_expect.md:6:1:9:2
 ~~~zig
 UpperIdent,OpColonEqual,OpenSquare,UpperIdent,CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,OpFatArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,Underscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,Underscore,OpBar,UpperIdent,
 CloseCurly,
 KwExpect,OpenCurly,
 LowerIdent,OpAssign,UpperIdent,NoSpaceDotUpperIdent,
@@ -73,7 +73,7 @@ EndOfFile,
 					(e-lambda
 						(args
 							(p-underscore))
-						(e-tag (raw "Bool.True"))))))
+						(e-tag (raw "True"))))))
 		(s-expect
 			(e-block
 				(statements
@@ -97,9 +97,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-underscore))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful true)
 				(ty-lookup (name "Task") (local))

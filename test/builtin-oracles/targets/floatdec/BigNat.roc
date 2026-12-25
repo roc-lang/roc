@@ -40,15 +40,15 @@ BigNat :: {}.{
 	gte : Nat, Nat -> Bool
 	gte = |a, b| {
 		var $index = a.len()
-		var $answer = Bool.True
-		var $decided = Bool.False
+		var $answer = True
+		var $decided = False
 		while $index > 0 and !$decided {
 			$index = $index - 1
 			x = a.get($index) ?? 0
 			y = b.get($index) ?? 0
 			if x != y {
 				$answer = x > y
-				$decided = Bool.True
+				$decided = True
 			}
 		}
 		$answer

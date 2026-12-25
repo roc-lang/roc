@@ -28,14 +28,14 @@ never_equal : a -> Bool
 never_equal = |x| {
 	Local := [Local(a)].{
 		is_eq : Local, Local -> Bool
-		is_eq = |_, _| Bool.False
+		is_eq = |_, _| False
 	}
 	value = Local.Local(x)
 	[value] == [value]
 }
 
-expect never_equal(5.U64) == Bool.False
-expect never_equal("hi") == Bool.False
+expect never_equal(5.U64) == False
+expect never_equal("hi") == False
 
 # A closed type's method that names the body's type variable is a local
 # procedure too, so the closed type's descriptor is a word of the body's type
@@ -53,4 +53,4 @@ closed_never_equal = |_x| {
 	[value] == [value]
 }
 
-expect closed_never_equal(5.U64) == Bool.False
+expect closed_never_equal(5.U64) == False

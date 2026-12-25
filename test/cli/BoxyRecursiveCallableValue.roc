@@ -17,13 +17,13 @@ expect count(0) == 0
 is_even : U64 -> Bool
 is_even = {
 	z = 0
-	|n| if n == z { Bool.True } else { is_odd(n - 1) }
+	|n| if n == z { True } else { is_odd(n - 1) }
 }
 
 is_odd : U64 -> Bool
 is_odd = {
 	z = 0
-	|n| if n == z { Bool.False } else { is_even(n - 1) }
+	|n| if n == z { False } else { is_even(n - 1) }
 }
 
 expect is_even(4)

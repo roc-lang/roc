@@ -48,7 +48,7 @@ fn expectNoTryEqOrHash(store: *const lir.LirStore, _: *const layout.Store) harne
 const token_decl =
     \\Token := [Token(U64)].{
     \\    is_eq : Token, Token -> Bool
-    \\    is_eq = |_, _| Bool.True
+    \\    is_eq = |_, _| True
     \\    to_hash : Token, Hasher -> Hasher
     \\    to_hash = |_, hasher| "TOKEN_HASH".to_hash(hasher)
     \\    to_inspect : Token -> Str

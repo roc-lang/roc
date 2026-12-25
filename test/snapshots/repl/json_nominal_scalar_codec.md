@@ -12,7 +12,7 @@ type=repl
 » Age := I64.{ encoder_for : _ }
 » Json.to_str(Age.(42))
 » Flag := Bool.{ encoder_for : _ }
-» Json.to_str(Flag.(Bool.True))
+» Json.to_str(Flag.(True))
 » Price := Dec.{ encoder_for : _ }
 » Json.to_str(Price.(19.95))
 » Token := Str.{ parser_for : _ }

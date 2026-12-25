@@ -172,7 +172,7 @@ apply! = |shape, state, step|
 			key = (shape.key)(n)
 			value = (shape.value)(size)
 			{
-				dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)),
+				dict: DictProbe.written!("insert", True, state.dict, |d| Dict.insert(d, key, value)),
 				model: model_put(state.model, n, size),
 				aliases: state.aliases,
 			}
@@ -180,7 +180,7 @@ apply! = |shape, state, step|
 		Drop(n) => {
 			key = (shape.key)(n)
 			{
-				dict: DictProbe.written!("remove", Bool.False, state.dict, |d| Dict.remove(d, key)),
+				dict: DictProbe.written!("remove", False, state.dict, |d| Dict.remove(d, key)),
 				model: List.drop_if(state.model, |(k, _)| k == n),
 				aliases: state.aliases,
 			}

@@ -94,7 +94,7 @@ DecFixed :: {}.{
 	}
 
 	ln2 : I128
-	ln2 = 2 * odd_series(div(one, 3 * one), Bool.False)
+	ln2 = 2 * odd_series(div(one, 3 * one), False)
 
 	## sin and cos of |r| <= pi/4 by their Taylor series.
 	sin_cos_reduced : I128 -> { sin : I128, cos : I128 }
@@ -133,9 +133,9 @@ DecFixed :: {}.{
 		k0 = if (Limb.lte(mul_wide(quarter_turn, estimate), numerator)) estimate else estimate - 1
 		rest = Limb.sub(numerator, mul_wide(quarter_turn, k0))
 		if Limb.lte(Limb.shl(rest, 1), quarter_turn) {
-			{ quadrant: k0 % 4, r: sign(Bool.False, Limb.div(rest, scale).quotient.lo) }
+			{ quadrant: k0 % 4, r: sign(False, Limb.div(rest, scale).quotient.lo) }
 		} else {
-			{ quadrant: (k0 + 1) % 4, r: sign(Bool.True, Limb.div(Limb.sub(quarter_turn, rest), scale).quotient.lo) }
+			{ quadrant: (k0 + 1) % 4, r: sign(True, Limb.div(Limb.sub(quarter_turn, rest), scale).quotient.lo) }
 		}
 	}
 
@@ -158,7 +158,7 @@ DecFixed :: {}.{
 	atan : I128 -> I128
 	atan = |t| {
 		halve = |u| div(u, one + sqrt(one + mul(u, u)))
-		4 * odd_series(halve(halve(t)), Bool.True)
+		4 * odd_series(halve(halve(t)), True)
 	}
 
 	## asin of a count of attos in [-10^18, 10^18].
@@ -190,7 +190,7 @@ DecFixed :: {}.{
 		down = length - 121
 		u = Limb.shr(q, down).lo.to_i128_wrap()
 		j = down.to_i128() - up.to_i128()
-		j * ln2 + 2 * odd_series(div(u - one, u + one), Bool.False)
+		j * ln2 + 2 * odd_series(div(u - one, u + one), False)
 	}
 
 	## exp of a fixed-point value, as a count of attos, or `Err(Overflow)`

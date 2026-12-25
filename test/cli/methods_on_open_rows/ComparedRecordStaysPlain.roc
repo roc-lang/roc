@@ -6,7 +6,7 @@ ComparedRecordStaysPlain :: [].{}
 
 Tagged := { id : U64 }.{
 	is_eq : Tagged, Tagged -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 }
 
 one : Tagged

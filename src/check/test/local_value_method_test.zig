@@ -43,7 +43,7 @@ test "calling a method computed in the enclosing function body is reported" {
 test "equality through a method computed in the enclosing function body is reported" {
     try expectLocalValueMethod(
         \\same : () -> ({ count : U64 }, { count : U64 } -> Bool)
-        \\same = || |_a, _b| Bool.False
+        \\same = || |_a, _b| False
         \\
         \\run = |n| {
         \\    Counter := { count : U64 }.{

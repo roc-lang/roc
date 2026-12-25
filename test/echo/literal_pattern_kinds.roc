@@ -51,9 +51,9 @@ Level := [Low, High].{
 	is_eq : Level, Level -> Bool
 	is_eq = |a, b|
 		match (a, b) {
-			(Low, Low) => Bool.True
-			(High, High) => Bool.True
-			_ => Bool.False
+			(Low, Low) => True
+			(High, High) => True
+			_ => False
 		}
 }
 

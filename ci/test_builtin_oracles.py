@@ -133,11 +133,11 @@ class PolicyStagingTests(unittest.TestCase):
         self.in_repo_policy = (
             "OraclePolicy :: {}.{\n"
             "\tenforce_lss_budgets : Bool\n"
-            "\tenforce_lss_budgets = Bool.True\n"
+            "\tenforce_lss_budgets = True\n"
             "\tin_place_list_map : Bool\n"
-            "\tin_place_list_map = Bool.True\n"
+            "\tin_place_list_map = True\n"
             "\tboxy_closures : Bool\n"
-            "\tboxy_closures = Bool.False\n"
+            "\tboxy_closures = False\n"
             "\tdev_capture_prefix : U64\n"
             "\tdev_capture_prefix = 0\n"
             "\tmeasured_allocations : U64 -> U64\n"
@@ -206,27 +206,27 @@ class PolicyStagingTests(unittest.TestCase):
     def test_dev_and_size_and_boxy_stage_oracle_policy(self):
         for opt, spec, expected_lines in [
             ("dev", "yes", [
-                "enforce_lss_budgets = Bool.False",
-                "in_place_list_map = Bool.False",
-                "boxy_closures = Bool.False",
+                "enforce_lss_budgets = False",
+                "in_place_list_map = False",
+                "boxy_closures = False",
                 "dev_capture_prefix = 16",
             ]),
             ("dev", None, [
-                "enforce_lss_budgets = Bool.False",
-                "in_place_list_map = Bool.True",
-                "boxy_closures = Bool.True",
+                "enforce_lss_budgets = False",
+                "in_place_list_map = True",
+                "boxy_closures = True",
                 "dev_capture_prefix = 16",
             ]),
             ("speed", "no", [
-                "enforce_lss_budgets = Bool.False",
-                "in_place_list_map = Bool.True",
-                "boxy_closures = Bool.True",
+                "enforce_lss_budgets = False",
+                "in_place_list_map = True",
+                "boxy_closures = True",
                 "dev_capture_prefix = 0",
             ]),
             ("size", None, [
-                "enforce_lss_budgets = Bool.False",
-                "in_place_list_map = Bool.True",
-                "boxy_closures = Bool.True",
+                "enforce_lss_budgets = False",
+                "in_place_list_map = True",
+                "boxy_closures = True",
                 "dev_capture_prefix = 0",
             ]),
         ]:

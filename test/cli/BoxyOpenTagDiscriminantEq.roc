@@ -7,11 +7,11 @@ g = |x| x != B
 h : [A, B, C(U8)] -> Bool
 h = |x| x == C(3) or x == A
 
-expect f(A) == Bool.False
+expect f(A) == False
 expect f(B)
 expect g(A)
-expect g(B) == Bool.False
+expect g(B) == False
 expect h(C(3))
 expect h(A)
-expect h(B) == Bool.False
-expect f(C("x")) == Bool.False
+expect h(B) == False
+expect f(C("x")) == False

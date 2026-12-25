@@ -26,7 +26,7 @@ expect {
 	view = box(|_status| style, [])
 
 	match view.collect() {
-		[Open(_, []), Close] => Bool.True
-		_ => Bool.False
+		[Open(_, []), Close] => True
+		_ => False
 	}
 }

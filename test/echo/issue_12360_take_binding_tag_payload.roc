@@ -72,5 +72,5 @@ expect {
 		_ = Gen.run(gen, $i)
 		$i = $i + 1
 	}
-	Bool.True
+	True
 }

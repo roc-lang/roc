@@ -93,8 +93,8 @@ copy = |op|
 grows : Op -> Bool
 grows = |op|
 	match op {
-		SetItem | Upper | Swap => Bool.False
-		_ => Bool.True
+		SetItem | Upper | Swap => False
+		_ => True
 	}
 
 build : Verdict.Shape, List(U64) -> Rec

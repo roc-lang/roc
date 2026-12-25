@@ -56,7 +56,7 @@ judge = |expected, actual, table_ok| {
 table_works : Set(item), List(U8), (U8 -> item), (item -> U8) -> Bool
 	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 table_works = |set, expected, make, token| {
-	lookups = (0.U64).until(64).iter().map(U64.to_u8_wrap).fold(Bool.True, |ok, k| ok and set.contains(make(k)) == expected.contains(k))
+	lookups = (0.U64).until(64).iter().map(U64.to_u8_wrap).fold(True, |ok, k| ok and set.contains(make(k)) == expected.contains(k))
 	absent = (0.U64).until(64).iter().map(U64.to_u8_wrap).fold(200, |found, k| if (found == 200 and !expected.contains(k)) k else found)
 	grown = set.insert(make(absent))
 	inserted = absent == 200 or (grown.contains(make(absent)) and grown.to_list().map(token) == expected.append(absent))
@@ -65,7 +65,7 @@ table_works = |set, expected, make, token| {
 			smaller = set.remove(make(k))
 			!smaller.contains(make(k)) and smaller.len() + 1 == expected.len()
 		}
-		Err(_) => Bool.True
+		Err(_) => True
 	}
 	lookups and inserted and removed
 }
@@ -79,17 +79,17 @@ check_set! = |label, set, expected, make, token| {
 		crash "decoded ${label}: ${Str.inspect(verdict)}, members ${Str.inspect(actual)}, expected ${Str.inspect(expected)}"
 	}
 	if expected.len() > 1 {
-		if judge(expected, actual.rev(), Bool.True) != WrongOrder {
+		if judge(expected, actual.rev(), True) != WrongOrder {
 			crash "a reversed decoding went undetected"
 		}
 		Star.mark!("mutant:reversed decoding")
 	}
 	if !expected.is_empty() {
-		if judge(expected, actual.drop_first(1), Bool.True) != WrongMembers {
+		if judge(expected, actual.drop_first(1), True) != WrongMembers {
 			crash "a dropped member went undetected"
 		}
 		Star.mark!("mutant:dropped member")
-		if judge(expected, actual, Bool.False) != BrokenTable {
+		if judge(expected, actual, False) != BrokenTable {
 			crash "a broken bucket table went undetected"
 		}
 		Star.mark!("mutant:broken table")

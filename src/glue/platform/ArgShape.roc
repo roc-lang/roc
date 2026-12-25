@@ -119,7 +119,7 @@ ArgShape := { table : TypeTable }.{
 				}
 			}
 		} else {
-			Bool.False
+			False
 		}
 	}
 }

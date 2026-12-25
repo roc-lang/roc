@@ -70,45 +70,45 @@ zeros = |n| Str.from_utf8(List.repeat('0', n)) ?? ""
 
 rows : List(Row)
 rows = [
-	{ name: "0", lit: 0, neg: Bool.False, whole: "0", fraction: "" },
-	{ name: "255", lit: 255, neg: Bool.False, whole: "255", fraction: "" },
-	{ name: "256", lit: 256, neg: Bool.False, whole: "256", fraction: "" },
-	{ name: "356.5170", lit: 356.5170, neg: Bool.False, whole: "356", fraction: "5170" },
-	{ name: "1.0", lit: 1.0, neg: Bool.False, whole: "1", fraction: "0" },
-	{ name: "0.25", lit: 0.25, neg: Bool.False, whole: "0", fraction: "25" },
-	{ name: "1_000", lit: 1_000, neg: Bool.False, whole: "1000", fraction: "" },
-	{ name: "0xff", lit: 0xff, neg: Bool.False, whole: "255", fraction: "" },
-	{ name: "1e3", lit: 1e3, neg: Bool.False, whole: "1000", fraction: "" },
-	{ name: "1.5e-2", lit: 1.5e-2, neg: Bool.False, whole: "0", fraction: "015" },
-	{ name: "-128", lit: -128, neg: Bool.True, whole: "128", fraction: "" },
-	{ name: "-129", lit: -129, neg: Bool.True, whole: "129", fraction: "" },
-	{ name: "127", lit: 127, neg: Bool.False, whole: "127", fraction: "" },
-	{ name: "65535", lit: 65535, neg: Bool.False, whole: "65535", fraction: "" },
-	{ name: "65536", lit: 65536, neg: Bool.False, whole: "65536", fraction: "" },
-	{ name: "-32769", lit: -32769, neg: Bool.True, whole: "32769", fraction: "" },
-	{ name: "-2147483648", lit: -2147483648, neg: Bool.True, whole: "2147483648", fraction: "" },
-	{ name: "4294967296", lit: 4294967296, neg: Bool.False, whole: "4294967296", fraction: "" },
-	{ name: "9223372036854775807", lit: 9223372036854775807, neg: Bool.False, whole: "9223372036854775807", fraction: "" },
-	{ name: "-9223372036854775808", lit: -9223372036854775808, neg: Bool.True, whole: "9223372036854775808", fraction: "" },
-	{ name: "18446744073709551616", lit: 18446744073709551616, neg: Bool.False, whole: "18446744073709551616", fraction: "" },
-	{ name: "U128 maximum", lit: 340282366920938463463374607431768211455, neg: Bool.False, whole: "340282366920938463463374607431768211455", fraction: "" },
-	{ name: "2^128", lit: 340282366920938463463374607431768211456, neg: Bool.False, whole: "340282366920938463463374607431768211456", fraction: "" },
-	{ name: "I128 minimum", lit: -170141183460469231731687303715884105728, neg: Bool.True, whole: "170141183460469231731687303715884105728", fraction: "" },
-	{ name: "Dec highest", lit: 170141183460469231731.687303715884105727, neg: Bool.False, whole: "170141183460469231731", fraction: "687303715884105727" },
-	{ name: "Dec lowest", lit: -170141183460469231731.687303715884105728, neg: Bool.True, whole: "170141183460469231731", fraction: "687303715884105728" },
-	{ name: "past Dec highest", lit: 170141183460469231731.687303715884105728, neg: Bool.False, whole: "170141183460469231731", fraction: "687303715884105728" },
-	{ name: "one atto", lit: 0.000000000000000001, neg: Bool.False, whole: "0", fraction: "000000000000000001" },
-	{ name: "a tenth of an atto", lit: 0.0000000000000000001, neg: Bool.False, whole: "0", fraction: "0000000000000000001" },
-	{ name: "-0.0", lit: -0.0, neg: Bool.True, whole: "0", fraction: "0" },
-	{ name: "-1.5", lit: -1.5, neg: Bool.True, whole: "1", fraction: "5" },
-	{ name: "0.1", lit: 0.1, neg: Bool.False, whole: "0", fraction: "1" },
-	{ name: "2^53 + 1", lit: 9007199254740993, neg: Bool.False, whole: "9007199254740993", fraction: "" },
-	{ name: "F32 overflow threshold", lit: 340282356779733661637539395458142568448, neg: Bool.False, whole: "340282356779733661637539395458142568448", fraction: "" },
-	{ name: "below the F32 overflow threshold", lit: 340282356779733661637539395458142568447, neg: Bool.False, whole: "340282356779733661637539395458142568447", fraction: "" },
-	{ name: "1e309", lit: 1e309, neg: Bool.False, whole: "1${zeros(309)}", fraction: "" },
-	{ name: "-1e-400", lit: -1e-400, neg: Bool.True, whole: "0", fraction: "${zeros(399)}1" },
-	{ name: "3e-324", lit: 3e-324, neg: Bool.False, whole: "0", fraction: "${zeros(323)}3" },
-	{ name: "long fraction", lit: 123456789012345678901234567890.123456789, neg: Bool.False, whole: "123456789012345678901234567890", fraction: "123456789" },
+	{ name: "0", lit: 0, neg: False, whole: "0", fraction: "" },
+	{ name: "255", lit: 255, neg: False, whole: "255", fraction: "" },
+	{ name: "256", lit: 256, neg: False, whole: "256", fraction: "" },
+	{ name: "356.5170", lit: 356.5170, neg: False, whole: "356", fraction: "5170" },
+	{ name: "1.0", lit: 1.0, neg: False, whole: "1", fraction: "0" },
+	{ name: "0.25", lit: 0.25, neg: False, whole: "0", fraction: "25" },
+	{ name: "1_000", lit: 1_000, neg: False, whole: "1000", fraction: "" },
+	{ name: "0xff", lit: 0xff, neg: False, whole: "255", fraction: "" },
+	{ name: "1e3", lit: 1e3, neg: False, whole: "1000", fraction: "" },
+	{ name: "1.5e-2", lit: 1.5e-2, neg: False, whole: "0", fraction: "015" },
+	{ name: "-128", lit: -128, neg: True, whole: "128", fraction: "" },
+	{ name: "-129", lit: -129, neg: True, whole: "129", fraction: "" },
+	{ name: "127", lit: 127, neg: False, whole: "127", fraction: "" },
+	{ name: "65535", lit: 65535, neg: False, whole: "65535", fraction: "" },
+	{ name: "65536", lit: 65536, neg: False, whole: "65536", fraction: "" },
+	{ name: "-32769", lit: -32769, neg: True, whole: "32769", fraction: "" },
+	{ name: "-2147483648", lit: -2147483648, neg: True, whole: "2147483648", fraction: "" },
+	{ name: "4294967296", lit: 4294967296, neg: False, whole: "4294967296", fraction: "" },
+	{ name: "9223372036854775807", lit: 9223372036854775807, neg: False, whole: "9223372036854775807", fraction: "" },
+	{ name: "-9223372036854775808", lit: -9223372036854775808, neg: True, whole: "9223372036854775808", fraction: "" },
+	{ name: "18446744073709551616", lit: 18446744073709551616, neg: False, whole: "18446744073709551616", fraction: "" },
+	{ name: "U128 maximum", lit: 340282366920938463463374607431768211455, neg: False, whole: "340282366920938463463374607431768211455", fraction: "" },
+	{ name: "2^128", lit: 340282366920938463463374607431768211456, neg: False, whole: "340282366920938463463374607431768211456", fraction: "" },
+	{ name: "I128 minimum", lit: -170141183460469231731687303715884105728, neg: True, whole: "170141183460469231731687303715884105728", fraction: "" },
+	{ name: "Dec highest", lit: 170141183460469231731.687303715884105727, neg: False, whole: "170141183460469231731", fraction: "687303715884105727" },
+	{ name: "Dec lowest", lit: -170141183460469231731.687303715884105728, neg: True, whole: "170141183460469231731", fraction: "687303715884105728" },
+	{ name: "past Dec highest", lit: 170141183460469231731.687303715884105728, neg: False, whole: "170141183460469231731", fraction: "687303715884105728" },
+	{ name: "one atto", lit: 0.000000000000000001, neg: False, whole: "0", fraction: "000000000000000001" },
+	{ name: "a tenth of an atto", lit: 0.0000000000000000001, neg: False, whole: "0", fraction: "0000000000000000001" },
+	{ name: "-0.0", lit: -0.0, neg: True, whole: "0", fraction: "0" },
+	{ name: "-1.5", lit: -1.5, neg: True, whole: "1", fraction: "5" },
+	{ name: "0.1", lit: 0.1, neg: False, whole: "0", fraction: "1" },
+	{ name: "2^53 + 1", lit: 9007199254740993, neg: False, whole: "9007199254740993", fraction: "" },
+	{ name: "F32 overflow threshold", lit: 340282356779733661637539395458142568448, neg: False, whole: "340282356779733661637539395458142568448", fraction: "" },
+	{ name: "below the F32 overflow threshold", lit: 340282356779733661637539395458142568447, neg: False, whole: "340282356779733661637539395458142568447", fraction: "" },
+	{ name: "1e309", lit: 1e309, neg: False, whole: "1${zeros(309)}", fraction: "" },
+	{ name: "-1e-400", lit: -1e-400, neg: True, whole: "0", fraction: "${zeros(399)}1" },
+	{ name: "3e-324", lit: 3e-324, neg: False, whole: "0", fraction: "${zeros(323)}3" },
+	{ name: "long fraction", lit: 123456789012345678901234567890.123456789, neg: False, whole: "123456789012345678901234567890", fraction: "123456789" },
 ]
 
 digits_of : Str -> List(U8)
@@ -224,7 +224,7 @@ test! = |index| {
 				_ => {}
 			}
 			if row.neg and !t.signed and want == Err(OutOfRange) {
-				kill!("mutant:sign ignored", want, observed, whole_number.map_ok(|v| Wide.value(Bool.False, v)).map_err(|_| OutOfRange))
+				kill!("mutant:sign ignored", want, observed, whole_number.map_ok(|v| Wide.value(False, v)).map_err(|_| OutOfRange))
 			}
 		}
 	}
@@ -244,7 +244,7 @@ test! = |index| {
 		(Exact.f64, l.f64.map_ok(|f| f.to_bits()).map_err(|_| OutOfRange)),
 	]
 	for (fmt, got) in floats {
-		sign = Exact.sign_bit(Bool.True, fmt)
+		sign = Exact.sign_bit(True, fmt)
 		magnitude_bits = got.map_ok(|b| b.bitwise_and(sign.bitwise_not()))
 		verdict = Digits.judge_float(Ok(x), magnitude_bits, fmt)
 		if verdict != Correct {
@@ -268,7 +268,7 @@ test! = |index| {
 			}
 			Err(_) => {
 				Star.mark!("${fmt.name} overflow")
-				if Digits.judge_float(Ok(x), Ok(Exact.infinity(Bool.False, fmt)), fmt) == Correct {
+				if Digits.judge_float(Ok(x), Ok(Exact.infinity(False, fmt)), fmt) == Correct {
 					crash "mutant:overflow is infinity went undetected"
 				}
 				Star.mark!("mutant:overflow is infinity")

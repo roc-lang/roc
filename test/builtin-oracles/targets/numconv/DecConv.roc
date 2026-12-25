@@ -60,35 +60,35 @@ DecConv :: {}.{
 	small = |neg, n, fraction| { mode: 2, hi: 0, lo: n, k: 0, delta: 0, fraction, neg }
 
 	raw : U64, U64 -> Input
-	raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, fraction: 0, neg: Bool.False }
+	raw = |hi, lo| { mode: 0, hi, lo, k: 0, delta: 0, fraction: 0, neg: False }
 
 	## Specials, halves, and both sides of every integer width's edges.
 	examples : List(Fuzz.Example(Input))
 	examples = {
 		var $named = [
-			("zero", small(Bool.False, 0, 0)),
-			("one atto", small(Bool.False, 0, 1)),
-			("minus one atto", small(Bool.True, 0, 1)),
-			("half", small(Bool.False, 0, 3)),
-			("minus half", small(Bool.True, 0, 3)),
-			("just below a half", small(Bool.False, 0, 2)),
-			("just above minus a half", small(Bool.True, 0, 2)),
-			("minus one and a half", small(Bool.True, 1, 3)),
-			("two and a half", small(Bool.False, 2, 3)),
-			("almost one", small(Bool.False, 0, 5)),
-			("almost minus one", small(Bool.True, 0, 5)),
+			("zero", small(False, 0, 0)),
+			("one atto", small(False, 0, 1)),
+			("minus one atto", small(True, 0, 1)),
+			("half", small(False, 0, 3)),
+			("minus half", small(True, 0, 3)),
+			("just below a half", small(False, 0, 2)),
+			("just above minus a half", small(True, 0, 2)),
+			("minus one and a half", small(True, 1, 3)),
+			("two and a half", small(False, 2, 3)),
+			("almost one", small(False, 0, 5)),
+			("almost minus one", small(True, 0, 5)),
 			("Dec.highest", raw(0x7FFF_FFFF_FFFF_FFFF, U64.highest)),
 			("Dec.lowest", raw(0x8000_0000_0000_0000, 0)),
 		]
 		for k in [7, 8, 15, 16, 31, 32, 63, 64] {
 			label = "2^${k.to_str()}"
 			$named = $named.concat([
-				("below ${label}", edge(Bool.False, k, 1, 5)),
-				(label, edge(Bool.False, k, 2, 0)),
-				("half below ${label}", edge(Bool.False, k, 1, 3)),
-				("-${label}", edge(Bool.True, k, 2, 0)),
-				("beyond -${label}", edge(Bool.True, k, 2, 1)),
-				("half beyond -${label}", edge(Bool.True, k, 2, 3)),
+				("below ${label}", edge(False, k, 1, 5)),
+				(label, edge(False, k, 2, 0)),
+				("half below ${label}", edge(False, k, 1, 3)),
+				("-${label}", edge(True, k, 2, 0)),
+				("beyond -${label}", edge(True, k, 2, 1)),
+				("half beyond -${label}", edge(True, k, 2, 3)),
 			])
 		}
 		$named.map(|(name, input)| Fuzz.example({ name, revision: "1", make: || input }))
@@ -101,7 +101,7 @@ DecConv :: {}.{
 		q = a.mag // scale
 		r = a.mag % scale
 		up = match mode {
-			Trunc => Bool.False
+			Trunc => False
 			Floor => a.neg and r != 0
 			Ceil => !a.neg and r != 0
 			Round => r >= scale // 2
@@ -141,7 +141,7 @@ DecConv :: {}.{
 	## The Dec as text, from its attos alone.
 	show : Wide.Value -> Str
 	show = |a| {
-		digits = Wide.text(Wide.value(Bool.False, a.mag))
+		digits = Wide.text(Wide.value(False, a.mag))
 		padded = List.repeat('0', 19 - U64.min(19, digits.len())).concat(digits)
 		cut = padded.len() - 18
 		sign = if (a.neg) "-" else ""

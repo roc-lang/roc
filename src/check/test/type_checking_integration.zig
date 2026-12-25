@@ -4634,9 +4634,29 @@ test "check type - bool qualified" {
     try checkTypesModule(source, .{ .pass = .last_def }, "Bool");
 }
 
+test "check type - qualified bool patterns infer Bool" {
+    const source =
+        \\to_u64 = |value| match value {
+        \\    Bool.True => 1.U64
+        \\    Bool.False => 0
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "Bool -> U64");
+}
+
+test "check type - qualified and bare bool tags mix in one match" {
+    const source =
+        \\flip = |value| match value {
+        \\    Bool.True => False
+        \\    False => Bool.True
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "Bool -> Bool");
+}
+
 test "check type - bool lambda" {
     const source =
-        \\x = (|y| !y)(Bool.True)
+        \\x = (|y| !y)(True)
     ;
     try checkTypesModule(source, .{ .pass = .last_def }, "Bool");
 }
@@ -5036,7 +5056,7 @@ test "check type - match alternative binders reject incompatible types" {
 
 test "check type - unary not" {
     const source =
-        \\x = !Bool.True
+        \\x = !True
     ;
     try checkTypesModule(source, .{ .pass = .last_def }, "Bool");
 }
@@ -9382,7 +9402,7 @@ test "check type - mutually recursive functions - annotated" {
         \\is_even : U64 -> Bool
         \\is_even = |n| {
         \\  if n == 0.U64 {
-        \\    Bool.True
+        \\    True
         \\  } else {
         \\    is_odd(n - 1.U64)
         \\  }
@@ -9390,7 +9410,7 @@ test "check type - mutually recursive functions - annotated" {
         \\is_odd : U64 -> Bool
         \\is_odd = |n| {
         \\  if n == 0.U64 {
-        \\    Bool.False
+        \\    False
         \\  } else {
         \\    is_even(n - 1.U64)
         \\  }
@@ -9895,7 +9915,7 @@ test "check type - polymorphic recursion through a literal requirement is reject
         \\    is_eq : Poly(a), Poly(a) -> Bool
         \\    is_eq = |left, right| match (left, right) {
         \\        (Quoted(x), Quoted(y)) => x == y
-        \\        _ => Bool.False
+        \\        _ => False
         \\    }
         \\}
         \\walk : U64, a -> U64 where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)]), a.is_eq : a, a -> Bool]
@@ -9929,7 +9949,7 @@ test "check type - issue 11740 custom literal requirements in polymorphic recurs
         \\    is_eq : Poly(a), Poly(a) -> Bool
         \\    is_eq = |left, right| match (left, right) {
         \\        (Quoted(x), Quoted(y)) => x == y
-        \\        _ => Bool.False
+        \\        _ => False
         \\    }
         \\}
         \\walk : U64, a -> U64 where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)]), a.is_eq : a, a -> Bool]
@@ -10997,7 +11017,7 @@ test "check type - value rows - an importer instantiates a constant's quantified
         \\
         \\e = Boom
         \\
-        \\choice = if Bool.True e else A
+        \\choice = if True e else A
     ;
     var lib_env = try TestEnv.init("Lib", source_lib);
     defer lib_env.deinit();
@@ -16118,10 +16138,10 @@ test "check type - row subsumption - a method call widens a forwarded closed res
 const open_row_tagged_decls =
     \\Tagged := { id : U64 }.{
     \\    is_eq : Tagged, Tagged -> Bool
-    \\    is_eq = |_, _| Bool.True
+    \\    is_eq = |_, _| True
     \\
     \\    foo : Tagged, Tagged -> Bool
-    \\    foo = |_, _| Bool.True
+    \\    foo = |_, _| True
     \\}
     \\
     \\Plain := { id : U64 }

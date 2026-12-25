@@ -126,11 +126,11 @@ expected = |op, items, knob| {
 			for k in (0.U64).until(n) {
 				item = at(k)
 				var $placed = []
-				var $done = Bool.False
+				var $done = False
 				for existing in $out {
 					if !$done and item < existing {
 						$placed = $placed.append(item)
-						$done = Bool.True
+						$done = True
 					}
 					$placed = $placed.append(existing)
 				}
@@ -157,16 +157,16 @@ own = |op, n|
 writes : Op -> Bool
 writes = |op|
 	match op {
-		Set | Append | Map | Update | Prepend | Replace | ReserveAppend => Bool.True
-		_ => Bool.False
+		Set | Append | Map | Update | Prepend | Replace | ReserveAppend => True
+		_ => False
 	}
 
 ## Whether the operation adds an item and may grow a list without room.
 grows : Op -> Bool
 grows = |op|
 	match op {
-		Append | ReserveAppend | Prepend => Bool.True
-		_ => Bool.False
+		Append | ReserveAppend | Prepend => True
+		_ => False
 	}
 
 ## Build the items one append at a time into a fresh list of the requested

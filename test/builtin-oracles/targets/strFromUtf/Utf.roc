@@ -172,9 +172,9 @@ Utf :: {}.{
 		b0 = byte(bytes, 0)
 		b1 = byte(bytes, 1)
 		if b0 == 0xFF and b1 == 0xFE {
-			HasBom(Bool.True, decode16_from(bytes, 2, Bool.True))
+			HasBom(True, decode16_from(bytes, 2, True))
 		} else if b0 == 0xFE and b1 == 0xFF {
-			HasBom(Bool.False, decode16_from(bytes, 2, Bool.False))
+			HasBom(False, decode16_from(bytes, 2, False))
 		} else {
 			MissingBom
 		}
@@ -184,10 +184,10 @@ Utf :: {}.{
 	bom32 = |bytes| {
 		if bytes.len() < 4 {
 			MissingBom
-		} else if read32(bytes, 0, Bool.True) == 0xFEFF {
-			HasBom(Bool.True, decode32_from(bytes, 4, Bool.True))
-		} else if read32(bytes, 0, Bool.False) == 0xFEFF {
-			HasBom(Bool.False, decode32_from(bytes, 4, Bool.False))
+		} else if read32(bytes, 0, True) == 0xFEFF {
+			HasBom(True, decode32_from(bytes, 4, True))
+		} else if read32(bytes, 0, False) == 0xFEFF {
+			HasBom(False, decode32_from(bytes, 4, False))
 		} else {
 			MissingBom
 		}

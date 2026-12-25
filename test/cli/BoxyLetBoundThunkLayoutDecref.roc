@@ -45,13 +45,13 @@ ignoring_widget = |props| {
 
 expect {
     n : Node(CtxA)
-    n = widget({ flag: Bool.True, label: "hi" })
+    n = widget({ flag: True, label: "hi" })
     eval(n, { text: "world" }) == "world:hi"
 }
 
 expect {
     n : Node(CtxB)
-    n = widget({ flag: Bool.False, label: "hi" })
+    n = widget({ flag: False, label: "hi" })
     eval(n, { num: 7 }) == "7:hi"
 }
 

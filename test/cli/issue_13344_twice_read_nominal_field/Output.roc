@@ -72,7 +72,7 @@ request_for : Output.Format -> Output.Request
 request_for = |wanted| Output.Request.{ mode: "plan", directory: "dir", format: wanted }
 
 sample_receipt : Output.Receipt
-sample_receipt = { ok: Bool.True, roots: ["project", "dns"], logs: "/o" }
+sample_receipt = { ok: True, roots: ["project", "dns"], logs: "/o" }
 
 ran : Output.Format -> Output
 ran = |wanted| Output.new(Output.Outcome.Ran(request_for(wanted), "d/day2.json", ["a", "b"], sample_receipt))

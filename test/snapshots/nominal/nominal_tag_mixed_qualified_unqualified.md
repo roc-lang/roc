@@ -9,9 +9,9 @@ Color := [Red, Green, Blue]
 
 isRed : Color -> Bool
 isRed = |color| match color {
-    Red => Bool.True
-    Color.Green => Bool.False
-    Blue => Bool.False
+    Red => True
+    Color.Green => False
+    Blue => False
 }
 ~~~
 # EXPECTED
@@ -23,9 +23,9 @@ NIL
 UpperIdent,OpColonEqual,OpenSquare,UpperIdent,Comma,UpperIdent,Comma,UpperIdent,CloseSquare,
 LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,KwMatch,LowerIdent,OpenCurly,
-UpperIdent,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
-UpperIdent,NoSpaceDotUpperIdent,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
-UpperIdent,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,OpFatArrow,UpperIdent,
+UpperIdent,NoSpaceDotUpperIdent,OpFatArrow,UpperIdent,
+UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 EndOfFile,
 ~~~
@@ -56,13 +56,13 @@ EndOfFile,
 					(branches
 						(branch
 							(p-tag (raw "Red"))
-							(e-tag (raw "Bool.True")))
+							(e-tag (raw "True")))
 						(branch
 							(p-tag (raw ".Green"))
-							(e-tag (raw "Bool.False")))
+							(e-tag (raw "False")))
 						(branch
 							(p-tag (raw "Blue"))
-							(e-tag (raw "Bool.False")))))))))
+							(e-tag (raw "False")))))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -70,9 +70,9 @@ Color := [Red, Green, Blue]
 
 isRed : Color -> Bool
 isRed = |color| match color {
-	Red => Bool.True
-	Color.Green => Bool.False
-	Blue => Bool.False
+	Red => True
+	Color.Green => False
+	Blue => False
 }
 ~~~
 # CANONICALIZE
@@ -94,26 +94,20 @@ isRed = |color| match color {
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))
+								(e-tag (name "True"))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
 									(p-nominal
 										(p-applied-tag))))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "False")))))
+								(e-tag (name "False"))))
 						(branch
 							(patterns
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "False")))))))))
+								(e-tag (name "False"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-lookup (name "Color") (local))

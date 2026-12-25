@@ -12,5 +12,5 @@ Bar(msg) := [
 
 expect
     match Bar.Node("a", []).map(|s| s) {
-        Node(_, _) => Bool.True
+        Node(_, _) => True
     }

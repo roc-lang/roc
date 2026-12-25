@@ -9,7 +9,7 @@ Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool where [a.is_eq : a, a -> Bool]
     is_eq = |x, _y| match x {
         NotNull(v) => v == v
-        Null => Bool.True
+        Null => True
     }
 }
 
@@ -55,7 +55,7 @@ UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperI
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,KwWhere,OpenSquare,LowerIdent,NoSpaceDotLowerIdent,OpColon,LowerIdent,Comma,LowerIdent,OpArrow,UpperIdent,CloseSquare,
 LowerIdent,OpAssign,OpBar,LowerIdent,Comma,NamedUnderscore,OpBar,KwMatch,LowerIdent,OpenCurly,
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpFatArrow,LowerIdent,OpEquals,LowerIdent,
-UpperIdent,OpFatArrow,UpperIdent,NoSpaceDotUpperIdent,
+UpperIdent,OpFatArrow,UpperIdent,
 CloseCurly,
 CloseCurly,
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenCurly,LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseCurly,Dot,OpenCurly,
@@ -114,7 +114,7 @@ EndOfFile,
 										(e-ident (raw "v"))))
 								(branch
 									(p-tag (raw "Null"))
-									(e-tag (raw "Bool.True")))))))))
+									(e-tag (raw "True")))))))))
 		(s-type-decl
 			(header (name "Wrap")
 				(args
@@ -151,7 +151,7 @@ Nullable(a) := [Null, NotNull(a)].{
 	is_eq : Nullable(a), Nullable(a) -> Bool where [a.is_eq : a, a -> Bool]
 	is_eq = |x, _y| match x {
 		NotNull(v) => v == v
-		Null => Bool.True
+		Null => True
 	}
 }
 
@@ -196,9 +196,7 @@ y = x == x
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "True")))))))))
+								(e-tag (name "True"))))))))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "Nullable") (local)

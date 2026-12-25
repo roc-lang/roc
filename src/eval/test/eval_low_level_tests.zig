@@ -7612,7 +7612,7 @@ pub const tests = [_]TestCase{
         \\g = |y| id(x + y)
         \\g_boxed = Box.box(g)
         \\g_unboxed = Box.unbox(g_boxed)
-        \\choice = if Bool.True A else B
+        \\choice = if True A else B
         \\match choice {
         \\    A => g_unboxed(2)
         \\    B => g(2)
@@ -7642,7 +7642,7 @@ pub const tests = [_]TestCase{
         \\    } else {
         \\        Box.box(|x| x + 10)
         \\    }
-        \\add = Box.unbox(choose_boxed(Bool.True))
+        \\add = Box.unbox(choose_boxed(True))
         \\add(41)
         \\}
         ,
@@ -7694,7 +7694,7 @@ pub const tests = [_]TestCase{
         \\{
         \\make = |n| |x| x + n
         \\boxed = Box.box(make(6))
-        \\tagged = if Bool.True Ok(boxed) else Err(boxed)
+        \\tagged = if True Ok(boxed) else Err(boxed)
         \\f = Box.unbox(match tagged {
         \\    Ok(value) => value
         \\    Err(value) => value
@@ -7785,7 +7785,7 @@ pub const tests = [_]TestCase{
         \\}
         \\
         \\main : I64
-        \\main = choose(Bool.True)(41) + choose(Bool.False)(41)
+        \\main = choose(True)(41) + choose(False)(41)
         ,
         .expected = .{ .inspect_str = "93" },
     },
@@ -7986,7 +7986,7 @@ pub const tests = [_]TestCase{
         .source =
         \\{
         \\record = { f: |x| x + 1 }
-        \\tagged = if Bool.True Apply(record.f) else Keep(|x| x + 10)
+        \\tagged = if True Apply(record.f) else Keep(|x| x + 10)
         \\list = [record.f, |x| x + 100]
         \\first = match List.first(list) {
         \\    Ok(f) => f

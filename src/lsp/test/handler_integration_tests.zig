@@ -5839,7 +5839,7 @@ pub fn codeActionsGenerateExpectTest() integration_spec.SpecError!void {
         \\greet = |name| name
         \\
         \\tally : List(U8), U64 -> {{ total: U64, seen: Bool }}
-        \\tally = |bytes, start| {{ total: start + List.len(bytes), seen: Bool.True }}
+        \\tally = |bytes, start| {{ total: start + List.len(bytes), seen: True }}
         \\
         \\main = greet("roc")
     , .{platform_path});
@@ -5887,7 +5887,7 @@ pub fn codeActionsGenerateExpectTest() integration_spec.SpecError!void {
     try expectInsertionAt(
         tally_edit,
         6,
-        74,
+        69,
         "\n\n## TODO Replace these placeholder values with a case worth checking.\nexpect tally([], 0) == { seen: Bool.True, total: 0 }",
     );
 }

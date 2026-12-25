@@ -7,18 +7,18 @@ LiteralReceivers :: [].{}
 
 Expr := [Leaf(Str), Next(Expr)].{
 	is_eq : Expr, Expr -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	foo : Expr, Expr -> Bool
-	foo = |_, _| Bool.True
+	foo = |_, _| True
 }
 
 Tagged := { id : U64 }.{
 	is_eq : Tagged, Tagged -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	foo : Tagged, Tagged -> Bool
-	foo = |_, _| Bool.True
+	foo = |_, _| True
 }
 
 e : Expr

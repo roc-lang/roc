@@ -385,7 +385,7 @@ test "issue 13298: a polymorphic constant function is returned at an annotation'
     // `k`'s variable carries no requirement, so `k` is polymorphic: `f`
     // returns `k` at its own `b`, and `g` uses it at `U64`.
     try expectAccepted(
-        \\k = if Bool.True |x| x else |x| x
+        \\k = if True |x| x else |x| x
         \\f : {} -> (b -> b)
         \\f = |_| k
         \\g : U64 -> U64
@@ -408,7 +408,7 @@ test "issue 13298: returning a weak local function cannot bind it to the annotat
 
 test "issue 13298: a polymorphic constant record returns its callback at an annotation rigid" {
     try expectAccepted(
-        \\k = if Bool.True { next: |x| x } else { next: |x| x }
+        \\k = if True { next: |x| x } else { next: |x| x }
         \\f : {} -> { next: b -> b }
         \\f = |_| k
         \\g : U64 -> U64

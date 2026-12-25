@@ -31,7 +31,7 @@ Wide :: {}.{
 	types = [u8, i8, u16, i16, u32, i32, u64, i64, u128, i128]
 
 	zero : Value
-	zero = { neg: Bool.False, mag: 0 }
+	zero = { neg: False, mag: 0 }
 
 	## Zero is never negative, so structural equality is value equality.
 	value : Bool, U128 -> Value
@@ -64,17 +64,17 @@ Wide :: {}.{
 	from_pattern = |p, t| {
 		b = p.bitwise_and(mask(t.width))
 		if t.signed and bit(b, t.width - 1) {
-			value(Bool.True, (0.U128).minus_wrap(b).bitwise_and(mask(t.width)))
+			value(True, (0.U128).minus_wrap(b).bitwise_and(mask(t.width)))
 		} else {
-			value(Bool.False, b)
+			value(False, b)
 		}
 	}
 
 	max : Type -> Value
-	max = |t| value(Bool.False, mask(if (t.signed) t.width - 1 else t.width))
+	max = |t| value(False, mask(if (t.signed) t.width - 1 else t.width))
 
 	min : Type -> Value
-	min = |t| if (t.signed) value(Bool.True, (1.U128).shl_wrap(t.width - 1)) else zero
+	min = |t| if (t.signed) value(True, (1.U128).shl_wrap(t.width - 1)) else zero
 
 	fits : Value, Type -> Bool
 	fits = |v, t|

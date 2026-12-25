@@ -56,12 +56,12 @@ TypeNamePlan := { table : TypeTable }.{
 
 		lookup : PreferredNames, U64 -> { found : Bool, name : Str }
 		lookup = |names, type_id| {
-			var $found = Bool.False
+			var $found = False
 			var $name = ""
 
 			for entry in names.entries {
 				if !$found and entry.type_id == type_id {
-					$found = Bool.True
+					$found = True
 					$name = entry.name
 				}
 			}
@@ -166,8 +166,8 @@ TypeNamePlan := { table : TypeTable }.{
 		# Sorted by identifier, the members that share one are neighbors.
 		var $sharing = []
 		var $previous = { name: "", ident: "", ident_bytes: [] }
-		var $previous_shares = Bool.False
-		var $first = Bool.True
+		var $previous_shares = False
+		var $first = True
 		for member in List.sort_with($members, |left, right| compare_bytes(left.ident_bytes, right.ident_bytes)) {
 			shares = !$first and member.ident == $previous.ident and member.name != $previous.name
 			if shares {
@@ -178,11 +178,11 @@ TypeNamePlan := { table : TypeTable }.{
 			}
 			$previous_shares = shares or ($previous_shares and !$first and member.ident == $previous.ident)
 			$previous = member
-			$first = Bool.False
+			$first = False
 		}
 
 		if List.is_empty($sharing) {
-			return MemberIdents.{ idents: $idents, ranked: Bool.False }
+			return MemberIdents.{ idents: $idents, ranked: False }
 		}
 
 		var $taken = $idents
@@ -201,7 +201,7 @@ TypeNamePlan := { table : TypeTable }.{
 			$settled = $settled.append(ranked_ident($ranked, member.name, member.ident))
 		}
 
-		MemberIdents.{ idents: $settled, ranked: Bool.True }
+		MemberIdents.{ idents: $settled, ranked: True }
 	}
 
 	## The identifier `ranked` settled for the member `name`, or `plain` when
@@ -272,7 +272,7 @@ TypeNamePlan := { table : TypeTable }.{
 	disambiguated = |reserved, shared_names, declared_for| {
 		var $reserved_claims = []
 		for name in reserved {
-			$reserved_claims = $reserved_claims.append({ name, bytes: Str.to_utf8(name), roc_name: "", id: 0, reserved: Bool.True })
+			$reserved_claims = $reserved_claims.append({ name, bytes: Str.to_utf8(name), roc_name: "", id: 0, reserved: True })
 		}
 
 		disambiguated_from($reserved_claims, shared_names, declared_for)
@@ -287,14 +287,14 @@ TypeNamePlan := { table : TypeTable }.{
 		var $claims = reserved_claims
 		for declared in declared_for(renamed_so_far) {
 			for name in declared.names {
-				$claims = $claims.append({ name, bytes: Str.to_utf8(name), roc_name: declared.roc_name, id: declared.id, reserved: Bool.False })
+				$claims = $claims.append({ name, bytes: Str.to_utf8(name), roc_name: declared.roc_name, id: declared.id, reserved: False })
 			}
 		}
 
 		var $colliding = []
 		var $unresolved = ""
-		var $previous = { name: "", bytes: [], roc_name: "", id: 0, reserved: Bool.True }
-		var $first = Bool.True
+		var $previous = { name: "", bytes: [], roc_name: "", id: 0, reserved: True }
+		var $first = True
 
 		# Sorted by name, the claims of one name are neighbors, and every claim
 		# of a name with two claimants has a neighbor from another claimant.
@@ -323,7 +323,7 @@ TypeNamePlan := { table : TypeTable }.{
 				}
 			}
 			$previous = claim
-			$first = Bool.False
+			$first = False
 		}
 
 		if !List.is_empty($colliding) {

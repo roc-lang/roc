@@ -2,10 +2,10 @@
 # constructs a record, so the imported entry still needs the carry ABI.
 Issue13340Parity :: [].{
 	is_even : a, U64 -> Bool
-	is_even = |x, n| if n == 0 Bool.True else Issue13340Parity.is_odd(x, n - 1)
+	is_even = |x, n| if n == 0 True else Issue13340Parity.is_odd(x, n - 1)
 
 	is_odd : a, U64 -> Bool
-	is_odd = |x, n| if n == 0 Bool.False else Issue13340Parity.is_even(x, n - 1)
+	is_odd = |x, n| if n == 0 False else Issue13340Parity.is_even(x, n - 1)
 
 	wide_even : a, U64, U64, U64, U64, U64, U64, U64, U64, U64 -> U64
 	wide_even = |x, n, b, c, d, e, f, g, h, i|

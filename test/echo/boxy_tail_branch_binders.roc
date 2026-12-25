@@ -21,20 +21,20 @@ select = |out_0, count_0, limit, stored| {
 	var $out = out_0
 	var $count = count_0
 	match stored {
-		Bool.True => {
+		True => {
 			while $count < limit {
 				$out = List.append($out, 1)
 				$count = $count + 1
 			}
 			$out
 		}
-		Bool.False => List.append($out, $count.to_u8_wrap())
+		False => List.append($out, $count.to_u8_wrap())
 	}
 }
 
 main! = |args| {
 	n = List.len(args) + 1
 	seed = List.repeat(9, n)
-	echo!("${Str.inspect(flush(seed, 0, 3, Bool.True))} ${Str.inspect(flush(seed, 5, 3, Bool.False))} ${Str.inspect(select(seed, 0, 4, Bool.True))} ${Str.inspect(select(seed, 5, 3, Bool.False))}")
+	echo!("${Str.inspect(flush(seed, 0, 3, True))} ${Str.inspect(flush(seed, 5, 3, False))} ${Str.inspect(select(seed, 0, 4, True))} ${Str.inspect(select(seed, 5, 3, False))}")
 	Ok({})
 }

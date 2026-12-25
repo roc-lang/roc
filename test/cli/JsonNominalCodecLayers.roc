@@ -58,7 +58,7 @@ Label :: Tagged.{
 
 expect Json.to_str({ token: Secret.("hunter2") }) == "{\"token\":\"***\"}"
 expect Json.to_str((Secret.("a"), [Secret.("b")])) == "[\"***\",[\"***\"]]"
-expect Json.to_str({ name: Username.("ada"), on: Flag.(Bool.True) }) == "{\"name\":\"ada\",\"on\":true}"
+expect Json.to_str({ name: Username.("ada"), on: Flag.(True) }) == "{\"name\":\"ada\",\"on\":true}"
 expect Json.to_str(Account.(Login.(Username.("ada")))) == "\"ada\""
 expect Json.to_str({ accounts: [Account.(Login.(Username.("ada")))] }) == "{\"accounts\":[\"ada\"]}"
 expect Json.to_str({ at: Location.(Point.({ x: 1, y: 2 })) }) == "{\"at\":{\"x\":1,\"y\":2}}"

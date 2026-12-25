@@ -540,7 +540,7 @@ Ctx :: {}.{
 	peek! = |v, env, strays, k!| {
 		same = match lift(v, env.knob) {
 			Ok(seen) => seen == seen
-			Err(Stop) => Bool.False
+			Err(Stop) => False
 		}
 		settled = settle!(env, strays)
 		if !same {
@@ -683,7 +683,7 @@ Ctx :: {}.{
 	break! = |v, env, strays, k!| {
 		var $state = v
 		var $i = 0
-		while Bool.True {
+		while True {
 			if $i >= env.knob % 5 {
 				break
 			}
@@ -736,8 +736,8 @@ Ctx :: {}.{
 	is_held : Try(s, [Stop]) -> Bool
 	is_held = |found|
 		match found {
-			Ok(_) => Bool.True
-			Err(Stop) => Bool.False
+			Ok(_) => True
+			Err(Stop) => False
 		}
 
 	## Second references to the value returned in `Ok` from a branching

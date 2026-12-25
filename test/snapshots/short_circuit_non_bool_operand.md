@@ -8,14 +8,14 @@ type=snippet
 describe : U64 -> [Verbose(U64)]
 describe = |n| Verbose(n)
 
-both = |x| Bool.True and describe(x)
+both = |x| True and describe(x)
 
-either = |_| Quiet or Bool.False
+either = |_| Quiet or False
 
 again = |n| describe(n)
 ~~~
 # EXPECTED
-TYPE MISMATCH - short_circuit_non_bool_operand.md:4:26:4:37
+TYPE MISMATCH - short_circuit_non_bool_operand.md:4:21:4:32
 TYPE MISMATCH - short_circuit_non_bool_operand.md:6:14:6:19
 # PROBLEMS
 ~~~clojure
@@ -23,11 +23,11 @@ TYPE MISMATCH - short_circuit_non_bool_operand.md:6:14:6:19
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 4 26) (end 4 37))
+		(region (start 4 21) (end 4 32))
 		(headline
 			(reflow "I'm having trouble with this bool operation."))
 		(document
-			(source-region (file "short_circuit_non_bool_operand.md") (start 4 26) (end 4 37) (annotation error) (line-text "both = |x| Bool.True and describe(x)"))
+			(source-region (file "short_circuit_non_bool_operand.md") (start 4 21) (end 4 32) (annotation error) (line-text "both = |x| True and describe(x)"))
 			(line-break)
 			(reflow "Both sides of")
 			(reflow " ")
@@ -60,7 +60,7 @@ TYPE MISMATCH - short_circuit_non_bool_operand.md:6:14:6:19
 		(headline
 			(reflow "I'm having trouble with this bool operation."))
 		(document
-			(source-region (file "short_circuit_non_bool_operand.md") (start 6 14) (end 6 19) (annotation error) (line-text "either = |_| Quiet or Bool.False"))
+			(source-region (file "short_circuit_non_bool_operand.md") (start 6 14) (end 6 19) (annotation error) (line-text "either = |_| Quiet or False"))
 			(line-break)
 			(reflow "Both sides of")
 			(reflow " ")
@@ -91,8 +91,8 @@ TYPE MISMATCH - short_circuit_non_bool_operand.md:6:14:6:19
 ~~~zig
 LowerIdent,OpColon,UpperIdent,OpArrow,OpenSquare,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseSquare,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
-LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceDotUpperIdent,OpAnd,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
-LowerIdent,OpAssign,OpBar,Underscore,OpBar,UpperIdent,OpOr,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,UpperIdent,OpAnd,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
+LowerIdent,OpAssign,OpBar,Underscore,OpBar,UpperIdent,OpOr,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,LowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
 EndOfFile,
 ~~~
@@ -123,7 +123,7 @@ EndOfFile,
 				(args
 					(p-ident (raw "x")))
 				(e-binop (op "and")
-					(e-tag (raw "Bool.True"))
+					(e-tag (raw "True"))
 					(e-apply
 						(e-ident (raw "describe"))
 						(e-ident (raw "x"))))))
@@ -134,7 +134,7 @@ EndOfFile,
 					(p-underscore))
 				(e-binop (op "or")
 					(e-tag (raw "Quiet"))
-					(e-tag (raw "Bool.False")))))
+					(e-tag (raw "False")))))
 		(s-decl
 			(p-ident (raw "again"))
 			(e-lambda
@@ -183,7 +183,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 267)
+			(e-call (constraint-fn-var 263)
 				(e-lookup-local
 					(p-assign (ident "describe")))
 				(e-lookup-local

@@ -29,7 +29,7 @@ const repro_module =
     \\            s
     \\        }
     \\    })
-    \\    Bool.True
+    \\    True
     \\}
     \\
 ;

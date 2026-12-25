@@ -25,7 +25,7 @@ step_list_of_strs = |xs, item|
 			same = elem == (next.get(next.len() - 1) ?? "")
 			(next, same)
 		}
-		[] => (xs, Bool.False)
+		[] => (xs, False)
 	}
 
 run! : Str => Str

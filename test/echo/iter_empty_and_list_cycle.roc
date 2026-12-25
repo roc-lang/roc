@@ -6,8 +6,8 @@ empty_number_iter = || Iter.empty()
 
 expect
 	match empty_number_iter().next() {
-		Done => Bool.True
-		_ => Bool.False
+		Done => True
+		_ => False
 	}
 
 expect empty_number_iter().len_if_known() == Ok(0)
@@ -109,7 +109,7 @@ expect {
 expect
 	match [10.I64, 20].cycle().next() {
 		One({ item, rest }) => item == 10 and rest.len_if_known() == Err(Unknown)
-		_ => Bool.False
+		_ => False
 	}
 
 expect empty_number_iter().first() == Err(IterWasEmpty)

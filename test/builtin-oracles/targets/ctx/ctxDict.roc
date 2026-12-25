@@ -88,15 +88,15 @@ expected = |op, entries, knob| {
 matches : Dict(Str, List(Str)), Model -> Bool
 matches = |dict, entries| {
 	if dict.len() != entries.len() {
-		return Bool.False
+		return False
 	}
 	for (kb, vb) in entries {
 		match dict.get(Str.from_utf8(kb) ?? "") {
 			Ok(found) if found.map(|text| text.to_utf8()) == vb => {}
-			_ => return Bool.False
+			_ => return False
 		}
 	}
-	Bool.True
+	True
 }
 
 ## Whether the operation adds an entry: a new key, or any key of an empty

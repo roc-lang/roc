@@ -127,16 +127,16 @@ expected = |op, bytes, knob| {
 writes : Op -> Bool
 writes = |op|
 	match op {
-		Concat | ReserveConcat | Upper | Lower => Bool.True
-		_ => Bool.False
+		Concat | ReserveConcat | Upper | Lower => True
+		_ => False
 	}
 
 ## Whether the operation adds bytes and may grow a string without room.
 grows : Op -> Bool
 grows = |op|
 	match op {
-		Concat | ReserveConcat => Bool.True
-		_ => Bool.False
+		Concat | ReserveConcat => True
+		_ => False
 	}
 
 build : Verdict.Shape, List(U8) -> Str

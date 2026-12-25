@@ -11,7 +11,7 @@ Model :: {}.{
 			|op| match op {
 				Reserve(capacity) => capacity <= 100
 				Union(items) | Intersection(items) | Difference(items) | FromIter(items, _) => items.len() <= 32
-				_ => Bool.True
+				_ => True
 			},
 		)
 
@@ -59,16 +59,16 @@ Model :: {}.{
 
 	examples : List((Str, Input))
 	examples = [
-		("empty", { initial: [], capacity: 0, stop: 0, shared: Bool.False, ops: [] }),
-		("first representative", { initial: [1, 33, 2, 3], capacity: 0, stop: 0, shared: Bool.True, ops: [Insert(65), Remove(34), Remove(34), Insert(34)] }),
-		("reserve and release", { initial: [31, 1], capacity: 3, stop: 1, shared: Bool.False, ops: [Reserve(100), Insert(2), Release, Clear, Release, Insert(7)] }),
-		("backing aliases", { initial: keys, capacity: 100, stop: 16, shared: Bool.True, ops: [Remove(0), Remove(16), Remove(31), Reserve(99), Clear, Release] }),
-		("algebra", { initial: [1, 2, 3, 4], capacity: 0, stop: 2, shared: Bool.True, ops: [Union([33, 5, 5, 7]), Intersection([34, 3, 4, 7, 8]), Difference([35, 9]), Keep(4), Drop(7)] }),
-		("transform", { initial: keys, capacity: 0, stop: 32, shared: Bool.False, ops: [Map(7), JoinMap(1), JoinMap(255), Map(0)] }),
-		("iterator skips", { initial: [], capacity: 0, stop: 1, shared: Bool.True, ops: [FromIter([31, 1, 9, 2, 34, 30, 3], 4), FromIter([1, 2], 0), FromIter(keys, 32)] }),
-		("long cluster", { initial: keys.concat(keys.rev()), capacity: 0, stop: 35, shared: Bool.True, ops: keys.map(|k| Remove(k + 32)) }),
-		("operand order", { initial: [1, 2, 3, 4], capacity: 0, stop: 0, shared: Bool.False, ops: [Intersection([36, 3, 34, 9])] }),
-		("cutoff boundaries", { initial: keys, capacity: 0, stop: 3, shared: Bool.True, ops: [Drop(32), Keep(32), FromIter([4, 36, 5, 3], 4), Drop(0)] }),
+		("empty", { initial: [], capacity: 0, stop: 0, shared: False, ops: [] }),
+		("first representative", { initial: [1, 33, 2, 3], capacity: 0, stop: 0, shared: True, ops: [Insert(65), Remove(34), Remove(34), Insert(34)] }),
+		("reserve and release", { initial: [31, 1], capacity: 3, stop: 1, shared: False, ops: [Reserve(100), Insert(2), Release, Clear, Release, Insert(7)] }),
+		("backing aliases", { initial: keys, capacity: 100, stop: 16, shared: True, ops: [Remove(0), Remove(16), Remove(31), Reserve(99), Clear, Release] }),
+		("algebra", { initial: [1, 2, 3, 4], capacity: 0, stop: 2, shared: True, ops: [Union([33, 5, 5, 7]), Intersection([34, 3, 4, 7, 8]), Difference([35, 9]), Keep(4), Drop(7)] }),
+		("transform", { initial: keys, capacity: 0, stop: 32, shared: False, ops: [Map(7), JoinMap(1), JoinMap(255), Map(0)] }),
+		("iterator skips", { initial: [], capacity: 0, stop: 1, shared: True, ops: [FromIter([31, 1, 9, 2, 34, 30, 3], 4), FromIter([1, 2], 0), FromIter(keys, 32)] }),
+		("long cluster", { initial: keys.concat(keys.rev()), capacity: 0, stop: 35, shared: True, ops: keys.map(|k| Remove(k + 32)) }),
+		("operand order", { initial: [1, 2, 3, 4], capacity: 0, stop: 0, shared: False, ops: [Intersection([36, 3, 34, 9])] }),
+		("cutoff boundaries", { initial: keys, capacity: 0, stop: 3, shared: True, ops: [Drop(32), Keep(32), FromIter([4, 36, 5, 3], 4), Drop(0)] }),
 	]
 
 	label : Op -> Str
@@ -352,14 +352,14 @@ Model :: {}.{
 		values = input.initial.map(make)
 		first = measure!("initialize", || values.fold(initial, Set.insert))
 		n = values.len()
-		require_budget(resource(n, input.capacity, first.allocs, first.bytes, Bool.False) != Correct, "initial Set exceeded its allocation or byte budget")
+		require_budget(resource(n, input.capacity, first.allocs, first.bytes, False) != Correct, "initial Set exceeded its allocation or byte budget")
 		start = if (input.shared) first.value else Set.empty()
 		start_capacity = start.capacity()
 		var $set = first.value
 		var $model = from_list(input.initial)
 		verify!($set, $model, make, token, canonical, input.stop, mark!)
 		if n == 64 {
-			if resource(n, input.capacity, n, 32 * n * n, Bool.False) != OverBudget {
+			if resource(n, input.capacity, n, 32 * n * n, False) != OverBudget {
 				crash "repeated array copying went undetected"
 			}
 			mark!("mutant:repeated copying")
@@ -379,7 +379,7 @@ Model :: {}.{
 			no_change = match op {
 				Insert(k) => contains(before_model, k)
 				Remove(k) => !contains(before_model, k)
-				_ => Bool.False
+				_ => False
 			}
 			require_budget(resource(work, before_capacity, observed.allocs, observed.bytes, no_change) != Correct, "Set.${label(op)}: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes for ${work.to_str()} work items")
 			$set = observed.value
@@ -515,7 +515,7 @@ Model :: {}.{
 	replay! : OwnershipJudge, List(U8), Op, (U8 -> item), (U8 -> item), (item -> U8), (item -> U8), (U8 -> U8), U64, (Str, (() -> Set(item)) => Cost(item)), (() => U64), (Str => {}) => {}
 		where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 	replay! = |judge_ownership, model, op, make, fresh, raw, token, canonical, stop, measure!, live!, mark!| {
-		for shared in [Bool.False, Bool.True] {
+		for shared in [False, True] {
 			base = live!()
 			match op {
 				Insert(k) | Remove(k) => replay_point!(judge_ownership, model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!)
@@ -538,8 +538,8 @@ Model :: {}.{
 	replay_point! = |judge_ownership, model, op, k, shared, make, fresh, token, canonical, stop, measure!, live!, mark!| {
 		present = contains(model, k)
 		removing = match op {
-			Remove(_) => Bool.True
-			_ => Bool.False
+			Remove(_) => True
+			_ => False
 		}
 		member_cost = match model.find_first(|r| r % 32 == k % 32) {
 			Ok(r) => item_cost!(r, fresh, token, canonical, live!)

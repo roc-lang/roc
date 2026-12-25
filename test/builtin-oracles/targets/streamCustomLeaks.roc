@@ -227,13 +227,13 @@ test! = |case| PullTrace.exercise!(case.items, || check!(case))
 
 property = Fuzz.target_with!({
 	examples: [
-		("empty", [], 0.U8, 0.U8, Bool.True),
-		("abandon before first pull", PullTrace.sample, 0, 0, Bool.False),
-		("one step", PullTrace.sample, 1, 1, Bool.True),
-		("midstream failure", PullTrace.sample, 3, 3, Bool.False),
-		("error at end", PullTrace.sample, 5, 5, Bool.True),
-		("no error", PullTrace.sample, 12, 8, Bool.False),
-		("growing state", List.repeat(Str.repeat("🦆", 64), 80), 255, 255, Bool.True),
+		("empty", [], 0.U8, 0.U8, True),
+		("abandon before first pull", PullTrace.sample, 0, 0, False),
+		("one step", PullTrace.sample, 1, 1, True),
+		("midstream failure", PullTrace.sample, 3, 3, False),
+		("error at end", PullTrace.sample, 5, 5, True),
+		("no error", PullTrace.sample, 12, 8, False),
+		("growing state", List.repeat(Str.repeat("🦆", 64), 80), 255, 255, True),
 	].map(|(name, items, pulls, fail_at, known)| Fuzz.example({ name, revision: "1", make: || { items, pulls, fail_at, known } })),
 	name: "streamCustomLeaks",
 	generator: case_gen,

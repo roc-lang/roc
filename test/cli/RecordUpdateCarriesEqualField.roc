@@ -39,5 +39,5 @@ expect
 			[Meters.from_f64(3.0), Meters.zero].all(
 				|height| point.at_height(height).to_point() == { ..sample, height },
 			)
-		Err(Behind) => Bool.False
+		Err(Behind) => False
 	}

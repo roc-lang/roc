@@ -24,7 +24,7 @@ Cli(a) := { value : a, help : Str }.{
 
 main! = || {
 	p2 = Cli.option({ long: "count", default: "1" })
-	p3 = Cli.flag({ long: "verbose", default: Bool.False })
+	p3 = Cli.flag({ long: "verbose", default: False })
 	inner = Cli.map2(p2, p3, |b, c| { b, c })
 	_ = Str.concat(inner.help, "  --name <value>")
 	Stdout.line!("done")

@@ -36,7 +36,7 @@ PhantomFieldNamesFormat(f) := [Default(f)].{
         match state {
             Present(_) => {
                 ok = match format {
-                    Default(_bound) => Bool.True
+                    Default(_bound) => True
                 }
                 if ok {
                     match List.from_iter(fields.iter()).first() {

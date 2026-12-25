@@ -8,7 +8,7 @@ Foo := [Foo].{
 
 Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool
-    is_eq = |_, _y| Bool.True
+    is_eq = |_, _y| True
     to_hash : Nullable(a), Hasher -> Hasher where [a.frob : a, Hasher -> Hasher]
     to_hash = |x, hasher| match x {
         NotNull(v) => v.frob(hasher)

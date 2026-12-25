@@ -69,12 +69,12 @@ RocName := { raw : Str }.{
 		parts = Str.split_on(name.raw, ".")
 
 		var $result = ""
-		var $first = Bool.True
+		var $first = True
 		for part in parts {
 			cleaned = replace_all(part, "!", "")
 			if $first {
 				$result = Str.concat($result, lowercase_first(cleaned))
-				$first = Bool.False
+				$first = False
 			} else {
 				$result = Str.concat($result, capitalize_first(cleaned))
 			}
@@ -178,14 +178,14 @@ RocName := { raw : Str }.{
 	strip_leading_underscores = |s| {
 		bytes = Str.to_utf8(s)
 		var $drop_count = 0
-		var $done = Bool.False
+		var $done = False
 
 		for byte in bytes {
 			if !$done {
 				if byte == '_' {
 					$drop_count = $drop_count + 1
 				} else {
-					$done = Bool.True
+					$done = True
 				}
 			}
 		}
@@ -197,7 +197,7 @@ RocName := { raw : Str }.{
 	lower_snake_ascii = |s| {
 		bytes = Str.to_utf8(s)
 		var $output = []
-		var $prev_was_lower = Bool.False
+		var $prev_was_lower = False
 
 		for byte in bytes {
 			is_upper = byte >= 'A' and byte <= 'Z'
@@ -219,7 +219,7 @@ RocName := { raw : Str }.{
 	screaming_snake_ascii = |s| {
 		bytes = Str.to_utf8(s)
 		var $output = []
-		var $prev_was_lower = Bool.False
+		var $prev_was_lower = False
 
 		for byte in bytes {
 			is_upper = byte >= 'A' and byte <= 'Z'

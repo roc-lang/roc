@@ -136,13 +136,13 @@ check! = |w, input| {
 	order = (model.compare)(am, bm)
 	if order == Equal {
 		Star.mark!("${name} equal operands")
-		witness!(judge(w, am, bm, { ..got, is_lt: Bool.True }), "is_lt", "mutant:strict comparison accepts equality")
-		witness!(judge(w, am, bm, { ..got, is_gte: Bool.False }), "is_gte", "mutant:non-strict comparison rejects equality")
+		witness!(judge(w, am, bm, { ..got, is_lt: True }), "is_lt", "mutant:strict comparison accepts equality")
+		witness!(judge(w, am, bm, { ..got, is_gte: False }), "is_gte", "mutant:non-strict comparison rejects equality")
 	} else {
 		reversed = if (got.order == Before) After else Before
 		witness!(judge(w, am, bm, { ..got, order: reversed }), "order_relative_to", "mutant:order reversed")
 		witness!(judge(w, am, bm, { ..got, min: got.max }), "min", "mutant:min returns the larger")
-		witness!(judge(w, am, bm, { ..got, is_eq: Bool.True }), "is_eq", "mutant:equality ignores high bits")
+		witness!(judge(w, am, bm, { ..got, is_eq: True }), "is_eq", "mutant:equality ignores high bits")
 	}
 	sa = (model.sign)(am)
 	sb = (model.sign)(bm)
@@ -156,22 +156,22 @@ check! = |w, input| {
 	}
 	if (model.same)(am, model.zero) {
 		Star.mark!("${name} zero")
-		witness!(judge(w, am, bm, { ..got, is_zero: Bool.False }), "is_zero", "mutant:zero is not zero")
+		witness!(judge(w, am, bm, { ..got, is_zero: False }), "is_zero", "mutant:zero is not zero")
 	}
 	if (model.odd)(am) and sa == Negative {
 		Star.mark!("${name} negative odd")
 		# `rem_by(2) == 1` misses negative odd numbers, whose remainder is -1.
-		witness!(judge(w, am, bm, { ..got, is_odd: Bool.False, is_even: Bool.True }), "is_odd", "mutant:odd tested as remainder one")
+		witness!(judge(w, am, bm, { ..got, is_odd: False, is_even: True }), "is_odd", "mutant:odd tested as remainder one")
 	}
 	witness!(judge(w, am, bm, { ..got, is_even: got.is_odd }), "is_even", "mutant:even is odd")
 	magnitude_bits = |x| (model.bit_and)(x, model.highest)
 	if model.signed and order != Equal and (model.same)(magnitude_bits(am), magnitude_bits(bm)) {
 		Star.mark!("${name} differ only in the sign bit")
-		witness!(judge(w, am, bm, { ..got, is_eq: Bool.True }), "is_eq", "mutant:equality ignores the sign bit")
+		witness!(judge(w, am, bm, { ..got, is_eq: True }), "is_eq", "mutant:equality ignores the sign bit")
 	}
 	if model.bits == 128 and !(model.same)(am, model.zero) and (model.same)((model.shr_zf)(am, 64), model.zero) {
 		Star.mark!("${name} nonzero within the low limb")
-		witness!(judge(w, am, bm, { ..got, is_zero: Bool.True }), "is_zero", "mutant:zero tested on the high limb")
+		witness!(judge(w, am, bm, { ..got, is_zero: True }), "is_zero", "mutant:zero tested on the high limb")
 	}
 
 	# Hashing: equal values from different computations meet in a Dict.
@@ -229,12 +229,12 @@ check_signed! = |w, input| {
 	}
 	if sign == Zero {
 		Star.mark!("${model.name} sign of zero")
-		if judge_sign(Bool.True, negative) {
+		if judge_sign(True, negative) {
 			crash "zero reported positive went undetected"
 		}
 		Star.mark!("mutant:zero is positive")
 	}
-	if sign == Negative and judge_sign(positive, Bool.False) {
+	if sign == Negative and judge_sign(positive, False) {
 		crash "a missed negative went undetected"
 	}
 	if sign == Negative {

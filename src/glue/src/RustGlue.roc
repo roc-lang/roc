@@ -2756,7 +2756,7 @@ generate_tag_union_structs_rust = |type_table, duplicate_names, preferred_names|
 							doc = "/// Payloads of the only variant of ${tu.name}, which stores no discriminant.\n"
 							$structs = Str.concat(
 								$structs,
-								generate_record_struct_decl_rust(doc, struct_name, type_table, duplicate_names, preferred_names, tag_layout.payload_fields, Bool.False, type_info.layout),
+								generate_record_struct_decl_rust(doc, struct_name, type_table, duplicate_names, preferred_names, tag_layout.payload_fields, False, type_info.layout),
 							)
 						}
 					}
@@ -3392,7 +3392,7 @@ generate_tag_union_refcount_helpers_rust = |type_table, duplicate_names, preferr
 	roc_released = is_roc_released(type_table, type_id)
 	var $decref_branches = ""
 	var $incref_branches = ""
-	var $decref_moves_payload = Bool.False
+	var $decref_moves_payload = False
 	abi_tags = (type_table.layout(type_id)).tag_layouts()
 	var $tag_index = 0
 	for tag in tu.tags {

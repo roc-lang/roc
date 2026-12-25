@@ -55,7 +55,7 @@ functions = [plus_seven, make(11.U64)]
 expect Box.unbox(boxed).count == 3
 expect Box.unbox(boxed).values == table
 expect plus_seven(5) == 12
-expect match List.get(functions, 1) { Ok(f) => f(2) == 13 Err(_) => Bool.False }
+expect match List.get(functions, 1) { Ok(f) => f(2) == 13 Err(_) => False }
 expect {
 	changed = table.append({ bytes: [10, 11], kind: 4 })
 	changed.len() == 4 and table.len() == 3
@@ -63,7 +63,7 @@ expect {
 expect {
 	match flat.set(0, 99) {
 		Ok(changed) => changed == [99, 2, 3] and flat == [1, 2, 3]
-		Err(_) => Bool.False
+		Err(_) => False
 	}
 }
 

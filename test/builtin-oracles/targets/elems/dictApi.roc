@@ -124,7 +124,7 @@ valid = |input|
 			InsertAll(pairs) | KeepShared(pairs) | FromList(pairs, _) | FromIter(pairs, _) => pairs.len() <= 32 and pairs.all(|(k, _)| k < 32)
 			RemoveAll(keys) => keys.len() <= 32 and keys.all(|k| k < 32)
 			Insert(k, _) | Remove(k) | Update(k, _) | Single(k, _) => k < 32
-			_ => Bool.True
+			_ => True
 		},
 	) and input.initial.all(|(k, _)| k < 32)
 
@@ -333,7 +333,7 @@ unchanged = |m, op|
 	match op {
 		Remove(k) => !DictModel.present(m, k)
 		Update(k, Erase) | Update(k, Bump) => !DictModel.present(m, k)
-		_ => Bool.False
+		_ => False
 	}
 
 verify! : DictModel.Shape(k, v), Dict(k, v), DictModel.Model, U8 => {}
@@ -642,8 +642,8 @@ run! = |shape, input| {
 		# shared table may allocate to detach.
 		tables = Star.measure!("calibrate copy", || typed(shape, before_model.len() + 1)).stats.requested_bytes
 		owned = { key: owned_key, value: owned_value, tables }
-		isolated!(shape, before_model, op, Bool.False, owned)
-		isolated!(shape, before_model, op, Bool.True, owned)
+		isolated!(shape, before_model, op, False, owned)
+		isolated!(shape, before_model, op, True, owned)
 		if no_change {
 			if cost(work, before_capacity, { ..observed.stats, allocs: 1 }, no_change) != Copied {
 				crash "a copy on an unchanged result went undetected"
@@ -709,20 +709,20 @@ all_keys = key_space.map(|k| (k, k.plus_wrap(100)))
 
 cases : List((Str, Input))
 cases = [
-	("empty", { initial: [], shared: Bool.False, stop: 0, ops: [] }),
-	("single", { initial: [], shared: Bool.True, stop: 1, ops: [Single(7, 200), Insert(7, 255), Remove(7), Empty] }),
-	("overwrite chain", { initial: [(1, 1), (2, 2)], shared: Bool.False, stop: 0, ops: [Insert(1, 9), Insert(1, 10), Insert(3, 3), Insert(2, 0)] }),
-	("swap remove", { initial: [(1, 1), (2, 2), (3, 3), (4, 4)], shared: Bool.True, stop: 2, ops: [Remove(2), Remove(4), Remove(9), Remove(1), Remove(3)] }),
-	("update present", { initial: [(1, 1), (2, 2), (3, 3)], shared: Bool.False, stop: 1, ops: [Update(1, Put(50)), Update(2, Bump), Update(3, Default(9)), Update(1, Erase)] }),
-	("update absent", { initial: [(1, 1)], shared: Bool.True, stop: 0, ops: [Update(5, Put(50)), Update(6, Bump), Update(7, Default(9)), Update(8, Erase)] }),
-	("update wraps", { initial: [(0, 255)], shared: Bool.False, stop: 0, ops: [Update(0, Bump), Update(0, Bump)] }),
-	("algebra", { initial: [(1, 1), (2, 2), (3, 3), (4, 4)], shared: Bool.True, stop: 3, ops: [InsertAll([(1, 9), (5, 5), (5, 6)]), KeepShared([(5, 6), (2, 2), (1, 9), (7, 7), (3, 0)]), RemoveAll([9, 1, 1]), InsertAll([(6, 6), (7, 7)]), RemoveAll([5, 5, 9]), InsertAll([]), KeepShared([])] }),
-	("transform", { initial: spread, shared: Bool.False, stop: 31, ops: [KeepIfGe(64), DropIfGe(200), MapAdd(1), JoinMap(1), JoinMap(0), KeepIfGe(128), MapAdd(255)] }),
-	("capacity", { initial: [(1, 1), (2, 2), (3, 3)], shared: Bool.True, stop: 0, ops: [Reserve(4), Reserve(0), Reserve(255), Clear, Release, WithCapacity(0), WithCapacity(7), WithCapacity(205), WithCapacity(255), Insert(2, 2), Release] }),
-	("from list storage", { initial: [], shared: Bool.False, stop: 2, ops: [FromList([(1, 1), (2, 2), (1, 3)], 0), FromList([(1, 1), (2, 2), (1, 3)], 1), FromList([(3, 1), (2, 2), (3, 3)], 2), FromList([(4, 1), (4, 2)], 3), FromList([], 1)] }),
-	("from iter skips", { initial: [(9, 9)], shared: Bool.True, stop: 1, ops: [FromIter([(31, 1), (1, 9), (9, 2), (2, 34), (1, 7), (30, 3)], 4), FromIter([(1, 2)], 0), FromIter(all_keys, 32)] }),
-	("full table", { initial: all_keys, shared: Bool.True, stop: 16, ops: key_space.map(|k| Remove(31 - k)) }),
-	("grow from full", { initial: all_keys, shared: Bool.False, stop: 5, ops: [Release, Insert(0, 1), Update(31, Put(1)), Remove(0), Insert(0, 0)] }),
+	("empty", { initial: [], shared: False, stop: 0, ops: [] }),
+	("single", { initial: [], shared: True, stop: 1, ops: [Single(7, 200), Insert(7, 255), Remove(7), Empty] }),
+	("overwrite chain", { initial: [(1, 1), (2, 2)], shared: False, stop: 0, ops: [Insert(1, 9), Insert(1, 10), Insert(3, 3), Insert(2, 0)] }),
+	("swap remove", { initial: [(1, 1), (2, 2), (3, 3), (4, 4)], shared: True, stop: 2, ops: [Remove(2), Remove(4), Remove(9), Remove(1), Remove(3)] }),
+	("update present", { initial: [(1, 1), (2, 2), (3, 3)], shared: False, stop: 1, ops: [Update(1, Put(50)), Update(2, Bump), Update(3, Default(9)), Update(1, Erase)] }),
+	("update absent", { initial: [(1, 1)], shared: True, stop: 0, ops: [Update(5, Put(50)), Update(6, Bump), Update(7, Default(9)), Update(8, Erase)] }),
+	("update wraps", { initial: [(0, 255)], shared: False, stop: 0, ops: [Update(0, Bump), Update(0, Bump)] }),
+	("algebra", { initial: [(1, 1), (2, 2), (3, 3), (4, 4)], shared: True, stop: 3, ops: [InsertAll([(1, 9), (5, 5), (5, 6)]), KeepShared([(5, 6), (2, 2), (1, 9), (7, 7), (3, 0)]), RemoveAll([9, 1, 1]), InsertAll([(6, 6), (7, 7)]), RemoveAll([5, 5, 9]), InsertAll([]), KeepShared([])] }),
+	("transform", { initial: spread, shared: False, stop: 31, ops: [KeepIfGe(64), DropIfGe(200), MapAdd(1), JoinMap(1), JoinMap(0), KeepIfGe(128), MapAdd(255)] }),
+	("capacity", { initial: [(1, 1), (2, 2), (3, 3)], shared: True, stop: 0, ops: [Reserve(4), Reserve(0), Reserve(255), Clear, Release, WithCapacity(0), WithCapacity(7), WithCapacity(205), WithCapacity(255), Insert(2, 2), Release] }),
+	("from list storage", { initial: [], shared: False, stop: 2, ops: [FromList([(1, 1), (2, 2), (1, 3)], 0), FromList([(1, 1), (2, 2), (1, 3)], 1), FromList([(3, 1), (2, 2), (3, 3)], 2), FromList([(4, 1), (4, 2)], 3), FromList([], 1)] }),
+	("from iter skips", { initial: [(9, 9)], shared: True, stop: 1, ops: [FromIter([(31, 1), (1, 9), (9, 2), (2, 34), (1, 7), (30, 3)], 4), FromIter([(1, 2)], 0), FromIter(all_keys, 32)] }),
+	("full table", { initial: all_keys, shared: True, stop: 16, ops: key_space.map(|k| Remove(31 - k)) }),
+	("grow from full", { initial: all_keys, shared: False, stop: 5, ops: [Release, Insert(0, 1), Update(31, Put(1)), Remove(0), Insert(0, 0)] }),
 ]
 
 property = Fuzz.target_with!({

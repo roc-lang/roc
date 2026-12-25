@@ -6,7 +6,7 @@ approx_eq = |x, y| {
 
     match (to_int(x), to_int(y)) {
         (Ok(xi), Ok(yi)) => (xi == yi)
-        _ => Bool.False
+        _ => False
     }
 }
 

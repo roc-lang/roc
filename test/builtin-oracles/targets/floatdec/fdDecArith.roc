@@ -80,8 +80,8 @@ Observed : {
 fits : Try(I128, _) -> Bool
 fits = |result|
 	match result {
-		Ok(_) => Bool.True
-		Err(_) => Bool.False
+		Ok(_) => True
+		Err(_) => False
 	}
 
 ## Only the builtins run here; every guard was decided by the model first.
@@ -126,16 +126,16 @@ same : Try(Dec, _), Try(I128, _) -> Bool
 same = |actual, expected|
 	match (actual, expected) {
 		(Ok(value), Ok(attos)) => Dec.to_attos(value) == attos
-		(Err(_), Err(_)) => Bool.True
-		_ => Bool.False
+		(Err(_), Err(_)) => True
+		_ => False
 	}
 
 checked : Try(Dec, [Overflow]), Try(I128, [Overflow]) -> Bool
 checked = |actual, expected|
 	match (actual, expected) {
 		(Ok(value), Ok(attos)) => Dec.to_attos(value) == attos
-		(Err(Overflow), Err(Overflow)) => Bool.True
-		_ => Bool.False
+		(Err(Overflow), Err(Overflow)) => True
+		_ => False
 	}
 
 ## Compare every observation with the model, in a fixed order so a fault in

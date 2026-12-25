@@ -163,8 +163,8 @@ witness! = |x, y, o, hashes| {
 	b = Dec.from_attos(y)
 	if x == y and x == 5 * DecModel.scale_i {
 		Star.mark!("equal")
-		mutant!("mutant:gt-includes-equal", x, y, { ..o, is_gt: Bool.True }, hashes, WrongGt)
-		mutant!("mutant:lte-excludes-equal", x, y, { ..o, is_lte: Bool.False }, hashes, WrongLte)
+		mutant!("mutant:gt-includes-equal", x, y, { ..o, is_gt: True }, hashes, WrongGt)
+		mutant!("mutant:lte-excludes-equal", x, y, { ..o, is_lte: False }, hashes, WrongLte)
 		mutant!("mutant:hash-salted-by-address", x, y, o, Different, WrongHash)
 	}
 	if x == DecModel.scale_i and y == 2 * DecModel.scale_i {
@@ -176,20 +176,20 @@ witness! = |x, y, o, hashes| {
 	# Unsigned comparison of the attos would put the lowest value last.
 	if x == I128.lowest and y == 1 {
 		Star.mark!("lowest below one atto")
-		mutant!("mutant:unsigned-compare", x, y, { ..o, is_lt: Bool.False }, hashes, WrongLt)
-		mutant!("mutant:negative-by-high-bit-clear", x, y, { ..o, is_negative: Bool.False }, hashes, WrongNegative)
+		mutant!("mutant:unsigned-compare", x, y, { ..o, is_lt: False }, hashes, WrongLt)
+		mutant!("mutant:negative-by-high-bit-clear", x, y, { ..o, is_negative: False }, hashes, WrongNegative)
 	}
 	# Two values that differ only in their low 64 bits.
 	if x == 0 and y == 1 {
 		Star.mark!("low word only")
-		mutant!("mutant:compare-high-word", x, y, { ..o, is_eq: Bool.True }, hashes, WrongEq)
+		mutant!("mutant:compare-high-word", x, y, { ..o, is_eq: True }, hashes, WrongEq)
 		mutant!("mutant:hash-high-word", x, y, o, Equal, WrongHash)
-		mutant!("mutant:zero-within-an-atto", x, y, { ..o, is_zero: Bool.False }, hashes, WrongZero)
-		mutant!("mutant:gte-inverted", x, y, { ..o, is_gte: Bool.True }, hashes, WrongGte)
+		mutant!("mutant:zero-within-an-atto", x, y, { ..o, is_zero: False }, hashes, WrongZero)
+		mutant!("mutant:gte-inverted", x, y, { ..o, is_gte: True }, hashes, WrongGte)
 	}
 	if x == 1 and y == 0 {
 		Star.mark!("one atto")
-		mutant!("mutant:positive-misses-an-atto", x, y, { ..o, is_positive: Bool.False }, hashes, WrongPositive)
+		mutant!("mutant:positive-misses-an-atto", x, y, { ..o, is_positive: False }, hashes, WrongPositive)
 	}
 	if judge(x, y, o, hashes, 1) != Allocated {
 		crash "a heap allocation went undetected"

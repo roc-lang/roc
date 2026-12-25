@@ -79,7 +79,7 @@ judge_signs : IntModel.Width(t, u, m), m, Signs(t) -> List(Str)
 judge_signs = |w, am, got| {
 	model = w.model
 	opposite = (model.sub)(model.zero, am)
-	magnitude = if ((model.sign)(am) == Negative) opposite else { value: am, fits: Bool.True, above: Bool.False }
+	magnitude = if ((model.sign)(am) == Negative) opposite else { value: am, fits: True, above: False }
 	[
 		("negate", got.negate == crashing(w, opposite)),
 		("abs", got.abs == crashing(w, magnitude)),
@@ -147,7 +147,7 @@ check! = |w, input| {
 		witness!(judge(w, am, bm, { ..got, plus_saturated: (w.of)(wrong_way) }), "plus_saturated", "mutant:saturate toward the wrong bound")
 	} else if (model.same)(sum.value, model.highest) {
 		Star.mark!("${name} plus reaches highest")
-		witness!(judge(w, am, bm, { ..got, plus_overflows: Bool.True, plus_try: Err(Overflow) }), "plus_try", "mutant:overflow one early at highest")
+		witness!(judge(w, am, bm, { ..got, plus_overflows: True, plus_try: Err(Overflow) }), "plus_try", "mutant:overflow one early at highest")
 	}
 	if !diff.fits {
 		Star.mark!("${name} minus overflows ${if (diff.above) "above" else "below"}")
@@ -155,13 +155,13 @@ check! = |w, input| {
 		witness!(judge(w, am, bm, { ..got, minus_try: Ok(got.minus_wrap) }), "minus_try", "mutant:minus try ignores overflow")
 	} else if (model.same)(diff.value, model.lowest) {
 		Star.mark!("${name} minus reaches lowest")
-		witness!(judge(w, am, bm, { ..got, minus_overflows: Bool.True }), "minus_overflows", "mutant:minus overflows one early at lowest")
+		witness!(judge(w, am, bm, { ..got, minus_overflows: True }), "minus_overflows", "mutant:minus overflows one early at lowest")
 	}
 	witness!(judge(w, am, bm, { ..got, plus_overflows: !got.plus_overflows }), "plus_overflows", "mutant:overflow flag inverted")
 	if model.signed and sum.fits and (model.sign)(am) == Negative and (model.sign)(bm) == Negative {
 		Star.mark!("${name} negatives sum without overflow")
 		# Two negatives always carry out of the top bit as unsigned values.
-		witness!(judge(w, am, bm, { ..got, plus_overflows: Bool.True }), "plus_overflows", "mutant:signed overflow from the unsigned carry")
+		witness!(judge(w, am, bm, { ..got, plus_overflows: True }), "plus_overflows", "mutant:signed overflow from the unsigned carry")
 	}
 	swapped = (model.sub)(bm, am)
 	if !(model.same)(swapped.value, diff.value) {

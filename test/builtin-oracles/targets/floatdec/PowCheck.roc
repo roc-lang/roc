@@ -62,9 +62,9 @@ PowCheck :: {}.{
 		match input.base_mode {
 			0 => input.base_raw.bitwise_and(HighFloat.width_mask(format))
 			1 => step(format, one, n)
-			2 => with_exponent(format, input.base_raw, Bool.False, in_range(input.fraction, format.bias - 6, format.bias + 6))
+			2 => with_exponent(format, input.base_raw, False, in_range(input.fraction, format.bias - 6, format.bias + 6))
 			3 => float(format, HighFloat.power_of_two(n.to_i32_wrap()))
-			4 => with_exponent(format, input.base_raw, Bool.True, in_range(input.fraction, format.bias - 6, format.bias + 6))
+			4 => with_exponent(format, input.base_raw, True, in_range(input.fraction, format.bias - 6, format.bias + 6))
 			5 => float(format, HighFloat.from_i64(n))
 			_ => extreme(format, n)
 		}
@@ -131,7 +131,7 @@ PowCheck :: {}.{
 		parity = PowRef.parity(format, y)
 		mirror_ok =
 			if HighFloat.is_nan(format, x) or parity == NotInteger {
-				Bool.True
+				True
 			} else if HighFloat.is_nan(format, o.pow) {
 				HighFloat.is_nan(format, o.mirrored)
 			} else {

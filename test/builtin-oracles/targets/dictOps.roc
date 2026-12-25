@@ -108,8 +108,8 @@ model_get = |model, key|
 model_contains : List((U8, U8)), U8 -> Bool
 model_contains = |model, key|
 	match model_get(model, key) {
-		Ok(_) => Bool.True
-		Err(_) => Bool.False
+		Ok(_) => True
+		Err(_) => False
 	}
 
 model_insert : List((U8, U8)), U8, U8 -> List((U8, U8))
@@ -146,7 +146,7 @@ model_keep_shared = |model, pairs| {
 		|(k, v)|
 			match model_get(other, k) {
 				Ok(ov) => ov == v
-				Err(_) => Bool.False
+				Err(_) => False
 			},
 	)
 }
@@ -280,11 +280,11 @@ apply_op! = |shape, state, op|
 		Insert(k, v) => {
 			key = key_of(shape, k)
 			value = (shape.value)(v)
-			{ dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)), model: model_insert(state.model, k, v), snapshots: state.snapshots }
+			{ dict: DictProbe.written!("insert", True, state.dict, |d| Dict.insert(d, key, value)), model: model_insert(state.model, k, v), snapshots: state.snapshots }
 		}
 		Remove(k) => {
 			key = key_of(shape, k)
-			{ dict: DictProbe.written!("remove", Bool.False, state.dict, |d| Dict.remove(d, key)), model: model_remove(state.model, k), snapshots: state.snapshots }
+			{ dict: DictProbe.written!("remove", False, state.dict, |d| Dict.remove(d, key)), model: model_remove(state.model, k), snapshots: state.snapshots }
 		}
 		Clear => { dict: DictProbe.cleared!(state.dict), model: [], snapshots: state.snapshots }
 		KeepIfGe(t) => {

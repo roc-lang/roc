@@ -49,4 +49,4 @@ expect describe_open(Wide.W(3)) == "ok 3"
 expect show(forward_open(Wide.W(12))) == "12 is too big"
 expect show(forward_open(Wide.W(0))) == "bad number"
 expect show(forward_open(Wide.W(4))) == "ok 4"
-expect match forward_open(Narrow.N) { Err(BadNum) => Bool.True, Ok(_) => Bool.False }
+expect match forward_open(Narrow.N) { Err(BadNum) => True, Ok(_) => False }

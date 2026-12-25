@@ -32,7 +32,7 @@ test "issue 13736: list field set whose Err path reads the only refcounted field
             \\update = |m, s| { a: m.a.set(0, s) ?? m.a, b: s.is_empty() }
             \\
             \\main! = |args| {
-            \\    r = update({ a: ["a"], b: Bool.False }, args.len().to_str())
+            \\    r = update({ a: ["a"], b: False }, args.len().to_str())
             \\    echo!("${r.a.first() ?? "?"}\n")
             \\    Ok({})
             \\}

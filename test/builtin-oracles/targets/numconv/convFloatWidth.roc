@@ -52,7 +52,7 @@ f64_bits = |input| {
 		1 => {
 			b = input.raw.bitwise_and(0x7F7F_FFFF)
 			mid = match Exact.classify(b, Exact.f32) {
-				Num(f) => Exact.round(Bool.False, f.m.to_u128() * 2 + 1, f.e - 1, Bool.False, Exact.f64)
+				Num(f) => Exact.round(False, f.m.to_u128() * 2 + 1, f.e - 1, False, Exact.f64)
 				_ => 0
 			}
 			sign.bitwise_or(step(mid, input.delta))
@@ -96,7 +96,7 @@ narrow : U64, Exact.Fmt, Exact.Fmt -> Bits
 narrow = |b, fmt, out| match Exact.classify(b, fmt) {
 	Nan => Value(Exact.nan(out))
 	Inf(neg) => Value(Exact.infinity(neg, out))
-	Num(f) => Value(Exact.round(f.neg, f.m.to_u128(), f.e, Bool.False, out))
+	Num(f) => Value(Exact.round(f.neg, f.m.to_u128(), f.e, False, out))
 }
 
 f32_max : U64
@@ -105,7 +105,7 @@ f32_max = 0x47EF_FFFF_E000_0000
 fits_f32 : U64 -> Bool
 fits_f32 = |b| match Exact.classify(b, Exact.f64) {
 	Num(_) => b.bitwise_and(0x7FFF_FFFF_FFFF_FFFF) <= f32_max
-	_ => Bool.False
+	_ => False
 }
 
 canonical : U64, Exact.Fmt -> U64
@@ -221,7 +221,7 @@ test! = |input| {
 			# Truncating the significand instead of rounding to nearest.
 			length = Exact.bit_length(f.m.to_u128())
 			cut = if (length > 24) f.m.to_u128().bitwise_and(U128.highest.shl_wrap(length - 24)) else f.m.to_u128()
-			kill!("mutant:narrow truncates", narrowed, Value(Exact.round(f.neg, cut, f.e, Bool.False, Exact.f32)))
+			kill!("mutant:narrow truncates", narrowed, Value(Exact.round(f.neg, cut, f.e, False, Exact.f32)))
 			magnitude = match want {
 				Value(w) => w.bitwise_and(0x7FFF_FFFF)
 				Failed => 0

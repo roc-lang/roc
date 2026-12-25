@@ -13,5 +13,5 @@ R : {}
 
 expect {
 	_ = R.parser_for(F.F)
-	Bool.True
+	True
 }

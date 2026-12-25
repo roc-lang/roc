@@ -41,7 +41,7 @@ eq_ref = |x, y| if (x) (if (y) 1 else 0) else (if (y) 0 else 1)
 
 Key := { mode : U8, salt : U64, value : Bool }.{
 	is_eq : Key, Key -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	## Mode 0 hashes with the function under test, mode 1 with the
 	## documented primitive, and mode 2 is a defective hash that ignores
@@ -66,7 +66,7 @@ salts : Case -> List(U64)
 salts = |c| List.repeat(0.U64, 64).map_with_index(|_, i| i * 977 + c.lead.to_u64())
 
 collisions : Case, U8 -> U64
-collisions = |c, mode| salts(c).count_if(|s| agree(mode, mode, s, Bool.True, Bool.False))
+collisions = |c, mode| salts(c).count_if(|s| agree(mode, mode, s, True, False))
 
 check_logic! : Case => {}
 check_logic! = |c| {
@@ -131,8 +131,8 @@ Fmt := { tag : Str }.{
 	decode_bool : Fmt, List(U8) -> (Try(Bool, [Unrecognized]), List(U8))
 	decode_bool = |_, src|
 		match src {
-			[84, .. as rest] => (Ok(Bool.True), rest)
-			[70, .. as rest] => (Ok(Bool.False), rest)
+			[84, .. as rest] => (Ok(True), rest)
+			[70, .. as rest] => (Ok(False), rest)
 			_ => (Err(Unrecognized), src)
 		}
 }
@@ -261,13 +261,13 @@ test! = |c| {
 
 cases : List((Str, Case))
 cases = [
-	("false false", { a: Bool.False, b: Bool.False, tag: [], lead: 0, tail: [], shared: Bool.False }),
-	("false true", { a: Bool.False, b: Bool.True, tag: [3], lead: 1, tail: [70], shared: Bool.True }),
-	("true false", { a: Bool.True, b: Bool.False, tag: [23], lead: 2, tail: [1, 2], shared: Bool.False }),
-	("true true", { a: Bool.True, b: Bool.True, tag: [24], lead: 3, tail: [84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84], shared: Bool.True }),
-	("heap tag unique", { a: Bool.True, b: Bool.False, tag: [39, 30], lead: 4, tail: [0], shared: Bool.False }),
-	("empty source", { a: Bool.False, b: Bool.True, tag: [22], lead: 255, tail: [], shared: Bool.True }),
-	("unrecognized lead", { a: Bool.True, b: Bool.True, tag: [1], lead: 5, tail: [84], shared: Bool.False }),
+	("false false", { a: False, b: False, tag: [], lead: 0, tail: [], shared: False }),
+	("false true", { a: False, b: True, tag: [3], lead: 1, tail: [70], shared: True }),
+	("true false", { a: True, b: False, tag: [23], lead: 2, tail: [1, 2], shared: False }),
+	("true true", { a: True, b: True, tag: [24], lead: 3, tail: [84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84], shared: True }),
+	("heap tag unique", { a: True, b: False, tag: [39, 30], lead: 4, tail: [0], shared: False }),
+	("empty source", { a: False, b: True, tag: [22], lead: 255, tail: [], shared: True }),
+	("unrecognized lead", { a: True, b: True, tag: [1], lead: 5, tail: [84], shared: False }),
 ]
 
 target = Fuzz.target_with!({

@@ -142,7 +142,7 @@ test! = |input| {
 	for (t, got) in int_results(r) {
 		want = match want_int {
 			Ok(x) => match Digits.whole_value(x) {
-				Ok(v) if Wide.fits(Wide.value(Bool.False, v), t) => Ok(Wide.value(Bool.False, v))
+				Ok(v) if Wide.fits(Wide.value(False, v), t) => Ok(Wide.value(False, v))
 				_ => Err(OutOfRange)
 			}
 			Err(_) => Err(OutOfRange)
@@ -254,7 +254,7 @@ test! = |input| {
 			}
 			(Ok(_), Err(_)) => {
 				Star.mark!("${fmt.name} overflow")
-				kill_float!("mutant:overflow is infinity", want, fmt, got, Ok(Exact.infinity(Bool.False, fmt)))
+				kill_float!("mutant:overflow is infinity", want, fmt, got, Ok(Exact.infinity(False, fmt)))
 			}
 			_ => {}
 		}

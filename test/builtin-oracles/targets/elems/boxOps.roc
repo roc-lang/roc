@@ -93,13 +93,13 @@ check_nested! = |c, shape|
 			before_box = Star.live_alloc_count!()
 			outer = Star.measure!("box box", || Box.box(Box.box(x)))
 			after_box = Star.live_alloc_count!()
-			TryProbe.verify!("box box ${shape.name}", Bool.True, { before: before_box, after: after_box, stats: outer.stats }, 2, 0)
+			TryProbe.verify!("box box ${shape.name}", True, { before: before_box, after: after_box, stats: outer.stats }, 2, 0)
 			boxed = outer.value
 			held = if (c.shared) Ok(boxed) else Err({})
 			before = Star.live_alloc_count!()
 			inner = Star.measure!("unbox outer", || Box.unbox(boxed))
 			after = Star.live_alloc_count!()
-			TryProbe.verify!("unbox outer ${shape.name}", Bool.True, { before, after, stats: inner.stats }, 0, own(c, 1))
+			TryProbe.verify!("unbox outer ${shape.name}", True, { before, after, stats: inner.stats }, 0, own(c, 1))
 			middle = inner.value
 			before_inner = Star.live_alloc_count!()
 			v = Star.measure!("unbox inner", || Box.unbox(middle))
@@ -122,7 +122,7 @@ check_scalar! = |c|
 			before = Star.live_alloc_count!()
 			b = Star.measure!("box U64", || Box.box(n))
 			after = Star.live_alloc_count!()
-			TryProbe.verify!("box U64", Bool.True, { before, after, stats: b.stats }, 1, 0)
+			TryProbe.verify!("box U64", True, { before, after, stats: b.stats }, 1, 0)
 			boxed = b.value
 			before_unbox = Star.live_alloc_count!()
 			u = Star.measure!("unbox U64", || Box.unbox(boxed))
@@ -146,7 +146,7 @@ check_empty! = |_c|
 			if blocks > 1 or b.stats.reallocs != 0 {
 				crash "Box.box({}) allocated ${blocks.to_str()} blocks (at most one)"
 			}
-			TryProbe.verify!("box {}", Bool.True, { before, after, stats: b.stats }, blocks, 0)
+			TryProbe.verify!("box {}", True, { before, after, stats: b.stats }, blocks, 0)
 			boxed = b.value
 			before_unbox = Star.live_alloc_count!()
 			u = Star.measure!("unbox {}", || Box.unbox(boxed))
@@ -214,12 +214,12 @@ test! = |c| {
 
 cases : List((Str, Case))
 cases = [
-	("empty unique", { spec: [], shared: Bool.False, scalar: 0 }),
-	("empty shared", { spec: [], shared: Bool.True, scalar: 18446744073709551615 }),
-	("inline unique", { spec: [3, 5, 23], shared: Bool.False, scalar: 1 }),
-	("heap unique", { spec: [24, 39, 30], shared: Bool.False, scalar: 7 }),
-	("heap shared", { spec: [24, 0, 39, 2, 64], shared: Bool.True, scalar: 9223372036854775808 }),
-	("single heap word shared", { spec: [63], shared: Bool.True, scalar: 42 }),
+	("empty unique", { spec: [], shared: False, scalar: 0 }),
+	("empty shared", { spec: [], shared: True, scalar: 18446744073709551615 }),
+	("inline unique", { spec: [3, 5, 23], shared: False, scalar: 1 }),
+	("heap unique", { spec: [24, 39, 30], shared: False, scalar: 7 }),
+	("heap shared", { spec: [24, 0, 39, 2, 64], shared: True, scalar: 9223372036854775808 }),
+	("single heap word shared", { spec: [63], shared: True, scalar: 42 }),
 ]
 
 property = Fuzz.target_with!({
@@ -268,7 +268,7 @@ walk_chain : Chain -> U64
 walk_chain = |chain| {
 	var $cur = chain
 	var $sum = 0.U64
-	while Bool.True {
+	while True {
 		match $cur {
 			Nil => break
 			Cons(v, rest) => {

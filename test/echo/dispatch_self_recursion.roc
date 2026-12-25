@@ -3,7 +3,7 @@
 N := { n : U64 }.{
 	pred = |x| N.{ n: x.n - 1 }
 	f : N -> Bool
-	f = |x| if x.n == 0 Bool.True else x.pred().f()
+	f = |x| if x.n == 0 True else x.pred().f()
 }
 
 main! = |_args| {

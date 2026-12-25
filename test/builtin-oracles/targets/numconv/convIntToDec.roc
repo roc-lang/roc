@@ -43,16 +43,16 @@ Obs : { name : Str, src : Wide.Type, fallible : Bool, got : Try(Wide.Value, [Out
 
 observe : _ -> List(Obs)
 observe = |r| [
-	{ name: "U8.to_dec", src: Wide.u8, fallible: Bool.False, got: Ok(attos(r.u8)) },
-	{ name: "I8.to_dec", src: Wide.i8, fallible: Bool.False, got: Ok(attos(r.i8)) },
-	{ name: "U16.to_dec", src: Wide.u16, fallible: Bool.False, got: Ok(attos(r.u16)) },
-	{ name: "I16.to_dec", src: Wide.i16, fallible: Bool.False, got: Ok(attos(r.i16)) },
-	{ name: "U32.to_dec", src: Wide.u32, fallible: Bool.False, got: Ok(attos(r.u32)) },
-	{ name: "I32.to_dec", src: Wide.i32, fallible: Bool.False, got: Ok(attos(r.i32)) },
-	{ name: "U64.to_dec", src: Wide.u64, fallible: Bool.False, got: Ok(attos(r.u64)) },
-	{ name: "I64.to_dec", src: Wide.i64, fallible: Bool.False, got: Ok(attos(r.i64)) },
-	{ name: "U128.to_dec_try", src: Wide.u128, fallible: Bool.True, got: r.u128.map_ok(attos) },
-	{ name: "I128.to_dec_try", src: Wide.i128, fallible: Bool.True, got: r.i128.map_ok(attos) },
+	{ name: "U8.to_dec", src: Wide.u8, fallible: False, got: Ok(attos(r.u8)) },
+	{ name: "I8.to_dec", src: Wide.i8, fallible: False, got: Ok(attos(r.i8)) },
+	{ name: "U16.to_dec", src: Wide.u16, fallible: False, got: Ok(attos(r.u16)) },
+	{ name: "I16.to_dec", src: Wide.i16, fallible: False, got: Ok(attos(r.i16)) },
+	{ name: "U32.to_dec", src: Wide.u32, fallible: False, got: Ok(attos(r.u32)) },
+	{ name: "I32.to_dec", src: Wide.i32, fallible: False, got: Ok(attos(r.i32)) },
+	{ name: "U64.to_dec", src: Wide.u64, fallible: False, got: Ok(attos(r.u64)) },
+	{ name: "I64.to_dec", src: Wide.i64, fallible: False, got: Ok(attos(r.i64)) },
+	{ name: "U128.to_dec_try", src: Wide.u128, fallible: True, got: r.u128.map_ok(attos) },
+	{ name: "I128.to_dec_try", src: Wide.i128, fallible: True, got: r.i128.map_ok(attos) },
 ]
 
 shape : List(Obs)
@@ -124,9 +124,9 @@ largest : Bool, U64 -> IntConv.Input
 largest = |neg, extra| {
 	# 170141183460469231731 is 9 * 2^64 + 4120486797083267187.
 	if neg {
-		{ mode: 0, hi: 0xFFFF_FFFF_FFFF_FFF6, lo: 14326257276626284429 - extra, k: 0, delta: 0, neg: Bool.False }
+		{ mode: 0, hi: 0xFFFF_FFFF_FFFF_FFF6, lo: 14326257276626284429 - extra, k: 0, delta: 0, neg: False }
 	} else {
-		{ mode: 0, hi: 9, lo: 4120486797083267187 + extra, k: 0, delta: 0, neg: Bool.False }
+		{ mode: 0, hi: 9, lo: 4120486797083267187 + extra, k: 0, delta: 0, neg: False }
 	}
 }
 
@@ -134,10 +134,10 @@ target = Fuzz.target_with!({
 	name: "convIntToDec",
 	generator: IntConv.generator,
 	examples: IntConv.examples(Wide.i128, Wide.types.map(|t| IntConv.exact("edges", t, Wide.zero))).concat([
-		Fuzz.example({ name: "largest whole Dec", revision: "1", make: || largest(Bool.False, 0) }),
-		Fuzz.example({ name: "beyond the largest whole Dec", revision: "1", make: || largest(Bool.False, 1) }),
-		Fuzz.example({ name: "most negative whole Dec", revision: "1", make: || largest(Bool.True, 0) }),
-		Fuzz.example({ name: "beyond the most negative whole Dec", revision: "1", make: || largest(Bool.True, 1) }),
+		Fuzz.example({ name: "largest whole Dec", revision: "1", make: || largest(False, 0) }),
+		Fuzz.example({ name: "beyond the largest whole Dec", revision: "1", make: || largest(False, 1) }),
+		Fuzz.example({ name: "most negative whole Dec", revision: "1", make: || largest(True, 0) }),
+		Fuzz.example({ name: "beyond the most negative whole Dec", revision: "1", make: || largest(True, 1) }),
 	]),
 	test!,
 	show: |input| Str.inspect(input),

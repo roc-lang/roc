@@ -254,7 +254,7 @@ test "issue 11923: a root whose structural equality reaches an erroneous is_eq r
         \\    is_eq : Thing, Thing -> Bool
         \\    is_eq = |_, _| {
         \\        crash YYYYY
-        \\        Bool.True
+        \\        True
         \\    }
         \\}
         \\thing : Thing
@@ -407,7 +407,7 @@ test "issue 11923: a root reaching an erroneous is_eq through a record element o
         \\    is_eq : Thing, Thing -> Bool
         \\    is_eq = |_, _| {
         \\        crash YYYYY
-        \\        Bool.True
+        \\        True
         \\    }
         \\}
         \\thing : Thing
@@ -423,7 +423,7 @@ test "issue 11923: a root reaching an erroneous is_eq through a tuple element of
         \\    is_eq : Thing, Thing -> Bool
         \\    is_eq = |_, _| {
         \\        crash YYYYY
-        \\        Bool.True
+        \\        True
         \\    }
         \\}
         \\thing : Thing
@@ -439,7 +439,7 @@ test "issue 11923: a root reaching an erroneous is_eq through record equality re
         \\    is_eq : Thing, Thing -> Bool
         \\    is_eq = |_, _| {
         \\        crash YYYYY
-        \\        Bool.True
+        \\        True
         \\    }
         \\}
         \\thing : Thing
@@ -453,7 +453,7 @@ test "issue 11923: a root reaching an erroneous to_hash through a record key rep
     try expectRecovery(
         \\Thing := [Thing].{
         \\    is_eq : Thing, Thing -> Bool
-        \\    is_eq = |_, _| Bool.True
+        \\    is_eq = |_, _| True
         \\    to_hash : Thing, Hasher -> Hasher
         \\    to_hash = |_, h| {
         \\        crash YYYYY

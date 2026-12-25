@@ -22,6 +22,6 @@ expect {
 	r = describe("")
 	match r {
 		Err(m) => m == "gone"
-		Ok(_) => Bool.False
+		Ok(_) => False
 	}
 }

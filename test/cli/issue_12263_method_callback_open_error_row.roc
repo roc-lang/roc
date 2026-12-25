@@ -11,5 +11,5 @@ run : Method, Bool -> Try(Str, [Closed])
 run = |db, closed|
 	db.transaction(|| if closed { Err(Closed) } else { Ok("done") })
 
-expect run(Method.Db, Bool.False) == Ok("done")
-expect run(Method.Db, Bool.True) == Err(Closed)
+expect run(Method.Db, False) == Ok("done")
+expect run(Method.Db, True) == Err(Closed)

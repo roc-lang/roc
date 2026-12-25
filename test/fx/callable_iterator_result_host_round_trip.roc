@@ -494,8 +494,8 @@ iterator_of_records_mapped! = |use| {
 
 report! : Str, (Bool => U64) => {}
 report! = |name, run!| {
-	used = run!(Bool.True)
-	skipped = run!(Bool.False)
+	used = run!(True)
+	skipped = run!(False)
 	Stdout.line!("${name}: ${used.to_str()} ${skipped.to_str()}")
 }
 

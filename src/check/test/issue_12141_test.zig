@@ -36,7 +36,7 @@ test "issue 12141: a queued comparison resolved inside a later lambda stays with
         \\
         \\expect {
         \\    _y = |_| List.append(xs, [Empty])
-        \\    Bool.True
+        \\    True
         \\}
     ;
     var test_env = try TestEnv.init("Test", source);

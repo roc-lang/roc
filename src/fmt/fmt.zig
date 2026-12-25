@@ -7791,7 +7791,7 @@ test "issue 10517: fallible pipe chain stays flat after formatting" {
         \\        .read()?
         \\        |> expect_value(5)
         \\
-        \\    Bool.True
+        \\    True
         \\}
         \\
         \\main! = |_| { Ok({}) }
@@ -7815,7 +7815,7 @@ test "issue 10517: fallible pipe chain stays flat after formatting" {
             "\t\t.read()?\n" ++
             "\t\t|> expect_value(5)\n" ++
             "\n" ++
-            "\tBool.True\n" ++
+            "\tTrue\n" ++
             "}\n" ++
             "\n" ++
             "main! = |_| {\n" ++

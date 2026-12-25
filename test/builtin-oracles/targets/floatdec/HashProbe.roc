@@ -7,7 +7,7 @@
 HashProbe :: {}.{
 	Probe(a) := { value : a, salt : U64, hash : (a, Hasher -> Hasher) }.{
 		is_eq : Probe(a), Probe(a) -> Bool
-		is_eq = |_, _| Bool.True
+		is_eq = |_, _| True
 
 		to_hash : Probe(a), Hasher -> Hasher
 		to_hash = |probe, hasher| (probe.hash)(probe.value, Hasher.write_u64(hasher, probe.salt))

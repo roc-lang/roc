@@ -36,7 +36,7 @@ step = |b, delta, fmt| {
 		3 => magnitude + 1
 		_ => magnitude + 2
 	}
-	b.bitwise_and(Exact.sign_bit(Bool.True, fmt)).bitwise_or(moved)
+	b.bitwise_and(Exact.sign_bit(True, fmt)).bitwise_or(moved)
 }
 
 bits : Input, Exact.Fmt -> U64
@@ -46,7 +46,7 @@ bits = |input, fmt| {
 		0 => input.raw.bitwise_and(Exact.low_mask(fmt.total))
 		1 => {
 			start = if input.k >= 21 {
-				Exact.round(neg, pow10(input.k - 21), 0, Bool.False, fmt)
+				Exact.round(neg, pow10(input.k - 21), 0, False, fmt)
 			} else {
 				# 2^127 / 10^j, with the remainder as the sticky bit.
 				d = pow10(21 - input.k)
@@ -60,7 +60,7 @@ bits = |input, fmt| {
 			start = Exact.sign_bit(neg, fmt).bitwise_or(field.shl_wrap(fmt.frac))
 			step(start, input.delta, fmt)
 		}
-		_ => step(Exact.round(neg, (input.raw % 1_048_576).to_u128(), 0 - (input.k % 24).to_i64(), Bool.False, fmt), input.delta, fmt)
+		_ => step(Exact.round(neg, (input.raw % 1_048_576).to_u128(), 0 - (input.k % 24).to_i64(), False, fmt), input.delta, fmt)
 	}
 }
 

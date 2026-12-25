@@ -13,8 +13,8 @@ import Wide
 ## to 23 bytes are inline strings; longer ones allocate one buffer.
 text : Wide.Value -> List(U8)
 text = |a| {
-	whole = Wide.text(Wide.value(Bool.False, a.mag // DecConv.scale))
-	fraction = Wide.text(Wide.value(Bool.False, a.mag % DecConv.scale))
+	whole = Wide.text(Wide.value(False, a.mag // DecConv.scale))
+	fraction = Wide.text(Wide.value(False, a.mag % DecConv.scale))
 	padded = List.repeat('0', 18 - fraction.len()).concat(fraction)
 	var $end = padded.len()
 	while $end > 1 and padded.get($end - 1) == Ok('0') {

@@ -19,14 +19,14 @@ HighFloat :: {}.{
 	binary32 = { precision: 24, bias: 127, sign_bit: 0x8000_0000, infinity: 0x7F80_0000 }
 
 	zero : Hp
-	zero = { negative: Bool.False, mant: 0, exp: 0 }
+	zero = { negative: False, mant: 0, exp: 0 }
 
 	## The significand of 1.
 	unit : U128
 	unit = 0x4000_0000_0000_0000_0000_0000_0000_0000
 
 	one : Hp
-	one = { negative: Bool.False, mant: unit, exp: -126 }
+	one = { negative: False, mant: unit, exp: -126 }
 
 	length : Limb.Wide -> I32
 	length = |w|
@@ -58,7 +58,7 @@ HighFloat :: {}.{
 	exact = |w| {
 		bits = length(w)
 		if bits <= 127 {
-			Bool.True
+			True
 		} else {
 			shift = (bits - 127).to_u8_wrap()
 			Limb.shl(Limb.shr(w, shift), shift) == w
@@ -66,7 +66,7 @@ HighFloat :: {}.{
 	}
 
 	from_u128 : U128 -> Hp
-	from_u128 = |n| normal(Bool.False, Limb.from(n), 0)
+	from_u128 = |n| normal(False, Limb.from(n), 0)
 
 	from_i64 : I64 -> Hp
 	from_i64 = |n| {
@@ -81,7 +81,7 @@ HighFloat :: {}.{
 	negate = |a| if (a.mant == 0) a else { ..a, negative: !a.negative }
 
 	abs : Hp -> Hp
-	abs = |a| { ..a, negative: Bool.False }
+	abs = |a| { ..a, negative: False }
 
 	## Multiply by 2^n.
 	scale : Hp, I32 -> Hp
@@ -99,7 +99,7 @@ HighFloat :: {}.{
 	mul_exact : Hp, Hp -> (Hp, Bool)
 	mul_exact = |a, b|
 		if a.mant == 0 or b.mant == 0 {
-			(zero, Bool.True)
+			(zero, True)
 		} else {
 			product = Limb.mul(a.mant, b.mant)
 			(normal(a.negative != b.negative, product, a.exp + b.exp), exact(product))
@@ -111,7 +111,7 @@ HighFloat :: {}.{
 		if a.mant == 0 {
 			b.mant != 0
 		} else if b.mant == 0 {
-			Bool.False
+			False
 		} else {
 			a.exp < b.exp or (a.exp == b.exp and a.mant < b.mant)
 		}
@@ -160,7 +160,7 @@ HighFloat :: {}.{
 			wide = { hi: a.mant, lo: 0 }
 			exp = a.exp - 128
 			(radicand, even) = if (exp % 2 == 0) (wide, exp) else (Limb.shr(wide, 1), exp + 1)
-			normal(Bool.False, Limb.from(Limb.isqrt(radicand)), even // 2)
+			normal(False, Limb.from(Limb.isqrt(radicand)), even // 2)
 		}
 
 	## The largest integer not above `a`, for |a| < 2^62.
@@ -273,9 +273,9 @@ HighFloat :: {}.{
 
 	## The error bound `|value| * 2^-bits`.
 	relative : Hp, I32 -> Hp
-	relative = |value, bits| if (value.mant == 0) zero else { negative: Bool.False, mant: unit, exp: value.exp + 1 - bits }
+	relative = |value, bits| if (value.mant == 0) zero else { negative: False, mant: unit, exp: value.exp + 1 - bits }
 
 	## 2^n as a value.
 	power_of_two : I32 -> Hp
-	power_of_two = |n| { negative: Bool.False, mant: unit, exp: n - 126 }
+	power_of_two = |n| { negative: False, mant: unit, exp: n - 126 }
 }

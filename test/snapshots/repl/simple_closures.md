@@ -7,7 +7,7 @@ type=repl
 ~~~roc
 » (|s| s)("Test")
 » (|x| x)(42)
-» (|x| !x)(Bool.True)
+» (|x| !x)(True)
 ~~~
 # OUTPUT
 "Test"

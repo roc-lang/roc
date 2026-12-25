@@ -64,7 +64,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarU8x16.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -281,12 +281,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarU8x16 -> U16
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 8).to_u16_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarU8x16 -> Bool
 		any_lanes_set = |vector| ScalarU8x16.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarU8x16 -> Bool
 		all_lanes_set = |vector| ScalarU8x16.to_bitmask(vector) == 65535
@@ -728,7 +728,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarI8x16.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -953,12 +953,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarI8x16 -> U16
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 8).to_u16_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarI8x16 -> Bool
 		any_lanes_set = |vector| ScalarI8x16.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarI8x16 -> Bool
 		all_lanes_set = |vector| ScalarI8x16.to_bitmask(vector) == 65535
@@ -1295,7 +1295,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarU16x8.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -1530,12 +1530,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarU16x8 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 16).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarU16x8 -> Bool
 		any_lanes_set = |vector| ScalarU16x8.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarU16x8 -> Bool
 		all_lanes_set = |vector| ScalarU16x8.to_bitmask(vector) == 255
@@ -1900,7 +1900,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarI16x8.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -2177,12 +2177,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarI16x8 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 16).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's sign bit is set (any lane is
+		## Returns `True` if any lane's sign bit is set (any lane is
 		## negative). On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarI16x8 -> Bool
 		any_lanes_set = |vector| ScalarI16x8.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's sign bit is set (every lane
+		## Returns `True` if every lane's sign bit is set (every lane
 		## is negative). On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarI16x8 -> Bool
 		all_lanes_set = |vector| ScalarI16x8.to_bitmask(vector) == 255
@@ -2574,7 +2574,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarU32x4.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -2804,12 +2804,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarU32x4 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 32).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarU32x4 -> Bool
 		any_lanes_set = |vector| ScalarU32x4.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarU32x4 -> Bool
 		all_lanes_set = |vector| ScalarU32x4.to_bitmask(vector) == 15
@@ -3108,7 +3108,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarI32x4.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -3351,12 +3351,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarI32x4 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 32).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's sign bit is set (any lane is
+		## Returns `True` if any lane's sign bit is set (any lane is
 		## negative, or on a comparison mask, "did any lane match?").
 		any_lanes_set : ScalarI32x4 -> Bool
 		any_lanes_set = |vector| ScalarI32x4.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's sign bit is set (every lane
+		## Returns `True` if every lane's sign bit is set (every lane
 		## is negative, or on a comparison mask, "did all lanes match?").
 		all_lanes_set : ScalarI32x4 -> Bool
 		all_lanes_set = |vector| ScalarI32x4.to_bitmask(vector) == 15
@@ -3680,7 +3680,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarU64x2.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -3819,12 +3819,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarU64x2 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 64).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarU64x2 -> Bool
 		any_lanes_set = |vector| ScalarU64x2.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarU64x2 -> Bool
 		all_lanes_set = |vector| ScalarU64x2.to_bitmask(vector) == 3
@@ -4103,7 +4103,7 @@ SimdOracle := [].{
 			$out
 		}
 
-		## Returns `Bool.True` if all 128 bits of the two vectors are equal.
+		## Returns `True` if all 128 bits of the two vectors are equal.
 		## (For a per-lane comparison producing a mask, see [ScalarI64x2.eq_lanes].)
 		##
 		## Lowers to `pxor` + `ptest` on x86-64, `cmeq` + `uminv` on AArch64
@@ -4279,12 +4279,12 @@ SimdOracle := [].{
 		to_bitmask : ScalarI64x2 -> U8
 		to_bitmask = |vector| simd128_bitmask(vector.to_u128_bits(), 64).to_u8_wrap()
 
-		## Returns `Bool.True` if any lane's most significant bit is set.
+		## Returns `True` if any lane's most significant bit is set.
 		## On comparison masks: "did any lane match?"
 		any_lanes_set : ScalarI64x2 -> Bool
 		any_lanes_set = |vector| ScalarI64x2.to_bitmask(vector) != 0
 
-		## Returns `Bool.True` if every lane's most significant bit is set.
+		## Returns `True` if every lane's most significant bit is set.
 		## On comparison masks: "did all lanes match?"
 		all_lanes_set : ScalarI64x2 -> Bool
 		all_lanes_set = |vector| ScalarI64x2.to_bitmask(vector) == 3
@@ -4713,14 +4713,14 @@ simd128_append_bytes = |bits, bytes| {
 simd128_inspect : Str, List(Str) -> Str
 simd128_inspect = |type_name, lane_strs| {
 	var $out = Str.concat(type_name, "(")
-	var $first = Bool.True
+	var $first = True
 	for lane_str in lane_strs {
 		$out = if $first {
 			Str.concat($out, lane_str)
 		} else {
 			Str.concat($out, Str.concat(", ", lane_str))
 		}
-		$first = Bool.False
+		$first = False
 	}
 	Str.concat($out, ")")
 }

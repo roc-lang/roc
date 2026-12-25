@@ -21,4 +21,4 @@ optional_later = |s| {
 	inner({})
 }
 
-expect (match optional_later({ step: || B }) { Ok(step) => step() == B, Err(MissingField) => Bool.False })
+expect (match optional_later({ step: || B }) { Ok(step) => step() == B, Err(MissingField) => False })

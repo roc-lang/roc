@@ -281,7 +281,7 @@ NumText :: {}.{
 	## 1_000_000.
 	exponent : List(U8), U64, U8 -> { end : U64, negative : Bool, magnitude : U64 }
 	exponent = |bytes, start, marker| {
-		absent = { end: start, negative: Bool.False, magnitude: 0 }
+		absent = { end: start, negative: False, magnitude: 0 }
 		b = at(bytes, start)
 		if b != marker and b != marker - 0x20 {
 			return absent
@@ -369,8 +369,8 @@ NumText :: {}.{
 			match token.value {
 				NoInteger => OutOfRange
 				Magnitude(_, 0) => Value("0")
-				Magnitude(Bool.True, m) => if (m <= negative_max) Value("-".concat(m.to_str())) else OutOfRange
-				Magnitude(Bool.False, m) => if (m <= positive_max) Value(m.to_str()) else OutOfRange
+				Magnitude(True, m) => if (m <= negative_max) Value("-".concat(m.to_str())) else OutOfRange
+				Magnitude(False, m) => if (m <= positive_max) Value(m.to_str()) else OutOfRange
 			}
 		}
 
@@ -383,16 +383,16 @@ NumText :: {}.{
 		n = bytes.len()
 		var $i = start
 		var $digits = 0
-		var $point = Bool.False
+		var $point = False
 		var $int_digits = 0
 		var $frac_zeros = 0
-		var $nonzero = Bool.False
+		var $nonzero = False
 		while $i < n {
 			b = at(bytes, $i)
 			if is_radix_digit(b, radix) {
 				$digits = $digits + 1
 				if b != '0' {
-					$nonzero = Bool.True
+					$nonzero = True
 				}
 				if !$point and $nonzero {
 					$int_digits = $int_digits + 1
@@ -404,7 +404,7 @@ NumText :: {}.{
 			} else if b == '_' and $i > start and is_radix_digit(at(bytes, $i - 1), radix) and $i + 1 < n and is_radix_digit(at(bytes, $i + 1), radix) {
 				$i = $i + 1
 			} else if b == '.' and !$point {
-				$point = Bool.True
+				$point = True
 				$i = $i + 1
 			} else {
 				break
@@ -426,14 +426,14 @@ NumText :: {}.{
 			if m.end > s + 2 {
 				exp = exponent(bytes, m.end, 'p')
 				order = if (m.nonzero) 4 * m.int_digits + signed_exponent(exp) else zero_order
-				return { len: exp.end, special: Bool.False, hex: Bool.True, order }
+				return { len: exp.end, special: False, hex: True, order }
 			}
 		}
 		m = mantissa(bytes, s, 10)
 		if m.end > s {
 			exp = exponent(bytes, m.end, 'e')
 			order = if (m.nonzero) m.int_digits - m.frac_zeros + signed_exponent(exp) else zero_order
-			return { len: exp.end, special: Bool.False, hex: Bool.False, order }
+			return { len: exp.end, special: False, hex: False, order }
 		}
 		rest = bytes.drop_first(s).map(|b| if (b >= 'A' and b <= 'Z') b + 0x20 else b)
 		len = if rest.starts_with("infinity".to_utf8()) {
@@ -445,7 +445,7 @@ NumText :: {}.{
 		} else {
 			0
 		}
-		{ len: if (len == 0) 0 else s + len, special: Bool.True, hex: Bool.False, order: 0 }
+		{ len: if (len == 0) 0 else s + len, special: True, hex: False, order: 0 }
 	}
 
 	## Longest Dec token: sign, decimal mantissa, optional `e` exponent. The

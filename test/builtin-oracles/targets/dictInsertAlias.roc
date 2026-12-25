@@ -126,7 +126,7 @@ apply! = |shape, state, step|
 			key = (shape.key)(k)
 			value = (shape.value)(v)
 			{
-				dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)),
+				dict: DictProbe.written!("insert", True, state.dict, |d| Dict.insert(d, key, value)),
 				model: model_put(state.model, k, v),
 				aliases: state.aliases,
 			}

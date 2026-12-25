@@ -368,6 +368,6 @@ test "a where-method's direct result row still opens per use" {
         \\report : a, Bool -> [Up, Down, Unknown] where [a.status : a -> [Up, Down]]
         \\report = |x, c| if c x.status() else Unknown
         \\
-        \\reported = report(Status.S, Bool.True)
+        \\reported = report(Status.S, True)
     );
 }

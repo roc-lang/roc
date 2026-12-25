@@ -8,12 +8,12 @@ import pf.Host
 # `Bool` argument carries no refcounted state, unlike the list it is written
 # into.
 set_true : List(Bool), U64 -> List(Bool)
-set_true = |bits, index| List.set(bits, index, Bool.True) ?? bits
+set_true = |bits, index| List.set(bits, index, True) ?? bits
 
 run! : Str => Str
 run! = |input| {
 	n = Str.count_utf8_bytes(input) * 2
-	var $bits = List.repeat(Bool.False, n)
+	var $bits = List.repeat(False, n)
 
 	before = Host.alloc_count!()
 	var $i = 0
@@ -24,7 +24,7 @@ run! = |input| {
 	allocs = Host.alloc_count!() - before
 
 	# A list still read after the write must be copied, not changed.
-	shared = List.repeat(Bool.False, n)
+	shared = List.repeat(False, n)
 	changed = set_true(shared, 0)
 	expect List.count_if(shared, |bit| bit) == 0
 	expect List.count_if(changed, |bit| bit) == 1

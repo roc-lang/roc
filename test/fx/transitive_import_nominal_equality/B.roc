@@ -1,7 +1,7 @@
 B :: [].{
     Thing := [Thing(I64)].{
         is_eq : Thing, Thing -> Bool
-        is_eq = |_, _| Bool.True
+        is_eq = |_, _| True
     }
 
     a : Thing

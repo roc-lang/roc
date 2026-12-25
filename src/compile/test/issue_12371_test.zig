@@ -14,7 +14,7 @@ test "issue 12371: filtering a list then mapping it with the enclosing function 
         \\    match tree {
         \\        Leaf(text) => Leaf(text)
         \\        Node(children) =>
-        \\            if children.keep_if(|_| Bool.True).is_empty() {
+        \\            if children.keep_if(|_| True).is_empty() {
         \\                Node([])
         \\            } else {
         \\                Node(children.map(walk))

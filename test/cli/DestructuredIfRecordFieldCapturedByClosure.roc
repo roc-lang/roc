@@ -29,9 +29,9 @@ page_branch : Str -> Str
 page_branch = |input| {
 	{ flag, rec } =
 		if input == "" {
-			{ flag: Bool.False, rec: make("") }
+			{ flag: False, rec: make("") }
 		} else {
-			{ flag: Bool.True, rec: make(input) }
+			{ flag: True, rec: make(input) }
 		}
 	out = suffixed(rec)
 	if flag {

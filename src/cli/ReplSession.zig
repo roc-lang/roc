@@ -1544,12 +1544,12 @@ fn sessionSourceOffset(self: *const ReplSession) usize {
 /// input's value as its last `dbg`, the one way a value leaves a program on
 /// any host.
 fn expressionExpect(self: *ReplSession, keyword: []const u8, expr: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(self.allocator, "{s} {{\ndbg (\n{s}\n)\nBool.True\n}}\n", .{ keyword, expr });
+    return std.fmt.allocPrint(self.allocator, "{s} {{\ndbg (\n{s}\n)\nTrue\n}}\n", .{ keyword, expr });
 }
 
 /// The top-level expect that holds a statement input, which has no value.
 fn statementExpect(self: *ReplSession, keyword: []const u8, statement: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(self.allocator, "{s} {{\n{s}\nBool.True\n}}\n", .{ keyword, statement });
+    return std.fmt.allocPrint(self.allocator, "{s} {{\n{s}\nTrue\n}}\n", .{ keyword, statement });
 }
 
 fn runProgram(self: *ReplSession, program: ProgramRunner.Program) ReplStepError!ProgramRunner.Outcome {
@@ -3076,7 +3076,7 @@ test "Repl - list operations contains" {
 test "Repl - list operations filters" {
     try expectAllNative("List.drop_if([1, 2, 3, 4, 5], |x| x > 2)", "[1.0, 2.0]");
     try expectAllNative("List.keep_if([1, 2, 3, 4, 5], |x| x > 2)", "[3.0, 4.0, 5.0]");
-    try expectAllNative("List.keep_if([1, 2, 3], |_| Bool.False)", "[]");
+    try expectAllNative("List.keep_if([1, 2, 3], |_| False)", "[]");
 }
 
 test "Repl - list operations fold_rev" {

@@ -103,7 +103,7 @@ fn expectSameImageBothWays(header: []const u8, annotation: []const u8, literal: 
 }
 
 test "a list of Bools holds one byte per item both ways" {
-    try expectSameImageBothWays("module [values]", "List(Bool)", "[Bool.True, Bool.False, Bool.False, Bool.True]", "\x01\x00\x00\x01");
+    try expectSameImageBothWays("module [values]", "List(Bool)", "[True, False, False, True]", "\x01\x00\x00\x01");
 }
 
 test "a list of tags without payloads holds each tag's index in name order both ways" {
@@ -122,7 +122,7 @@ test "a list of records holding tags without payloads is the same image both way
     try expectSameImageBothWays(
         "module [values]",
         "List({ on : Bool, count : U16, color : [Red, Green, Blue] })",
-        "[{ on: Bool.True, count: 258, color: Green }, { on: Bool.False, count: 7, color: Blue }]",
+        "[{ on: True, count: 258, color: Green }, { on: False, count: 7, color: Blue }]",
         null,
     );
 }

@@ -11,4 +11,4 @@ f = |n| {
 
 expect f(1) == 1
 
-expect Bool.True
+expect True

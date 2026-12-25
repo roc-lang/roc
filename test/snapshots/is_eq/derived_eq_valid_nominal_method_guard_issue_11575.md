@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
     is_eq : Nullable(a), Nullable(a) -> Bool
-    is_eq = |_, _y| Bool.True
+    is_eq = |_, _y| True
 }
 
 x : { n : Nullable(Str) }
@@ -23,7 +23,7 @@ NIL
 ~~~zig
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperIdent,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseSquare,Dot,OpenCurly,
 LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpArrow,UpperIdent,
-LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,NoSpaceDotUpperIdent,
+LowerIdent,OpAssign,OpBar,Underscore,Comma,NamedUnderscore,OpBar,UpperIdent,
 CloseCurly,
 LowerIdent,OpColon,OpenCurly,LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,UpperIdent,CloseRound,CloseCurly,
 LowerIdent,OpAssign,OpenCurly,LowerIdent,OpColon,UpperIdent,NoSpaceOpenRound,StringStart,StringPart,StringEnd,CloseRound,CloseCurly,
@@ -61,7 +61,7 @@ EndOfFile,
 						(args
 							(p-underscore)
 							(p-ident (raw "_y")))
-						(e-tag (raw "Bool.True"))))))
+						(e-tag (raw "True"))))))
 		(s-type-anno (name "x")
 			(ty-record
 				(anno-record-field (name "n")
@@ -86,7 +86,7 @@ EndOfFile,
 ~~~roc
 Nullable(a) := [Null, NotNull(a)].{
 	is_eq : Nullable(a), Nullable(a) -> Bool
-	is_eq = |_, _y| Bool.True
+	is_eq = |_, _y| True
 }
 
 x : { n : Nullable(Str) }
@@ -103,9 +103,7 @@ y = x == x
 			(args
 				(p-underscore)
 				(p-assign (ident "_y")))
-			(e-nominal-external
-				(builtin)
-				(e-tag (name "True"))))
+			(e-tag (name "True")))
 		(annotation
 			(ty-fn (effectful false)
 				(ty-apply (name "Nullable") (local)

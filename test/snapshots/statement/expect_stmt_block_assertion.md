@@ -7,7 +7,7 @@ type=snippet
 ~~~roc
 foo : Bool -> Bool
 foo = |a| {
-    expect a == Bool.True
+    expect a == True
     a
 }
 ~~~
@@ -19,7 +19,7 @@ NIL
 ~~~zig
 LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
-KwExpect,LowerIdent,OpEquals,UpperIdent,NoSpaceDotUpperIdent,
+KwExpect,LowerIdent,OpEquals,UpperIdent,
 LowerIdent,
 CloseCurly,
 EndOfFile,
@@ -43,14 +43,14 @@ EndOfFile,
 						(s-expect
 							(e-binop (op "==")
 								(e-ident (raw "a"))
-								(e-tag (raw "Bool.True"))))
+								(e-tag (raw "True"))))
 						(e-ident (raw "a"))))))))
 ~~~
 # FORMATTED
 ~~~roc
 foo : Bool -> Bool
 foo = |a| {
-	expect a == Bool.True
+	expect a == True
 	a
 }
 ~~~
@@ -69,9 +69,7 @@ foo = |a| {
 							(e-lookup-local
 								(p-assign (ident "a"))))
 						(rhs
-							(e-nominal-external
-								(builtin)
-								(e-tag (name "True"))))))
+							(e-tag (name "True")))))
 				(e-lookup-local
 					(p-assign (ident "a")))))
 		(annotation
