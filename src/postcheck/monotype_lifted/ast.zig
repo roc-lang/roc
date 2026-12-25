@@ -1259,6 +1259,11 @@ pub const Program = struct {
         return &self.local_name_table;
     }
 
+    /// Make every slot that captures local `id` hold a pointer to its value.
+    pub fn setCapturePointed(self: *Program, id: LocalId) void {
+        self.locals.getPtrImmediate(@backingInt(id)).capture_pointed = true;
+    }
+
     /// Give a suffix local an already interned diagnostic name.
     pub fn setLocalNameId(self: *Program, id: LocalId, name: Mono.LocalNameId) void {
         self.local_names.set(self.ownedIndex("local_names", @backingInt(id)), name);

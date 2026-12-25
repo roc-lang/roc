@@ -1121,6 +1121,8 @@ pub const Local = struct {
     /// Whether this local, when captured, is a lexical value or a top-level
     /// root's recursive binding; carried to `ConstStore` captures.
     capture_kind: checked.ConstCaptureKind = .lexical,
+    /// Whether a slot that captures this local holds a pointer to its value.
+    capture_pointed: bool = false,
 };
 
 /// A local's optional checked identities. `CaptureId` uses every `u32`
@@ -2047,9 +2049,6 @@ pub const StaticDataValue = union(enum) {
     /// A part holding no function of a stored value holding one, stored as
     /// an image of its own.
     stored_image: StoredImageStaticData,
-    /// The value a stored function's capture slot points to, in an
-    /// allocation of its own.
-    stored_capture: StoredCaptureStaticData,
     /// A value-form expression its body keeps
     /// (`CompileTimeRootTable.inline_literals`), built by the candidate's
     /// initializer expression.
@@ -2065,13 +2064,6 @@ pub const StoredRootStaticData = struct {
 
 /// The image node `node` of `module`'s constant store.
 pub const StoredImageStaticData = struct {
-    module: checked.ModuleId,
-    node: checked.ConstNodeId,
-};
-
-/// The stored value `node` of `module`'s constant store that a stored
-/// function's capture names.
-pub const StoredCaptureStaticData = struct {
     module: checked.ModuleId,
     node: checked.ConstNodeId,
 };

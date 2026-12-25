@@ -6605,8 +6605,6 @@ const StaticDataSource = union(enum) {
     /// A part holding no function of a stored value holding one, stored as
     /// an image of its own (`restoredImagePart`).
     stored_image: Ast.StoredImageStaticData,
-    /// The allocation a pointed capture names (`capturePointed`).
-    stored_capture: Ast.StoredCaptureStaticData,
     inline_literal: Ast.InlineLiteralStaticData,
 
     fn eql(a: StaticDataSource, b: StaticDataSource) bool {
@@ -6615,18 +6613,14 @@ const StaticDataSource = union(enum) {
                 .stored => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and
                     left.node == right.node and
                     left.checked_type == right.checked_type,
-                .stored_image, .stored_capture, .inline_literal => false,
-            },
-            .stored_capture => |left| switch (b) {
-                .stored_capture => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.node == right.node,
-                .stored, .stored_image, .inline_literal => false,
+                .stored_image, .inline_literal => false,
             },
             .stored_image => |left| switch (b) {
                 .stored_image => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.node == right.node,
-                .stored, .stored_capture, .inline_literal => false,
+                .stored, .inline_literal => false,
             },
             .inline_literal => |left| switch (b) {
-                .stored, .stored_image, .stored_capture => false,
+                .stored, .stored_image => false,
                 .inline_literal => |right| moduleBytesEqual(left.module.bytes, right.module.bytes) and left.expr == right.expr,
             },
         };
@@ -14485,7 +14479,6 @@ const Builder = struct {
                     .checked_type = root.checked_type,
                 } },
                 .stored_image => |image| .{ .stored_image = image },
-                .stored_capture => |capture| .{ .stored_capture = capture },
                 .inline_literal => |literal| .{ .inline_literal = literal },
             },
             .ty = ty,
@@ -14683,14 +14676,11 @@ const Builder = struct {
         return uses;
     }
 
-    /// Whether a stored function's capture of `node` holds a pointer to the
-    /// value in read-only data, rather than the value: when the value holds,
+    /// Whether a stored function's capture slot of `node` holds a pointer to
+    /// the value rather than the value: when the value holds,
     /// in place, a function with captures that more than one edge of the
     /// store reaches.
     fn capturePointed(self: *Builder, view: ModuleView, node: checked.ConstNodeId) Allocator.Error!bool {
-        // A program that evaluates constants stores their functions, slot by
-        // slot. It is never a runtime program.
-        if ((self.borrowed_comptime_roots orelse &self.declared_comptime_roots).count() != 0) return false;
         const every_function = if (dev_diagnostics.get(.pointed_captures)) |rule| blk: {
             if (std.mem.eql(u8, rule, "none")) return false;
             break :blk std.mem.eql(u8, rule, "all");
@@ -15233,27 +15223,6 @@ const Builder = struct {
         recursive_reference: bool,
         codec_contract_selection: CodecContractSelection,
     ) Allocator.Error!DraftFnTarget {
-        return try self.lowerDraftNestedReadingCaptures(source_ctx, request_owner, expr_id, nested, source_fn_ty, source_fn_key, raw_request_fn_node, capture_entry_guards, requested_evidence, owned_scope, recursive_reference, codec_contract_selection, &.{});
-    }
-
-    /// `lowerDraftNestedFromContext` of a function whose body first reads each
-    /// of `captures` that a slot holds a pointer to.
-    fn lowerDraftNestedReadingCaptures(
-        self: *Builder,
-        source_ctx: *BodyContext,
-        request_owner: DraftOwner,
-        expr_id: ExprSite,
-        nested: Ast.NestedFn,
-        source_fn_ty: checked.CheckedTypeId,
-        source_fn_key: names.TypeDigest,
-        raw_request_fn_node: NodeId,
-        capture_entry_guards: []const NodeId,
-        requested_evidence: EvidenceChain,
-        owned_scope: ?checked.DispatchScopeId,
-        recursive_reference: bool,
-        codec_contract_selection: CodecContractSelection,
-        captures: []const RestoredConstSourceCapture,
-    ) Allocator.Error!DraftFnTarget {
         var draft = switch (try self.beginDraftNested(
             source_ctx,
             request_owner,
@@ -15272,17 +15241,7 @@ const Builder = struct {
             .lowering => |lowering| lowering,
         };
         defer self.releaseDraftNested(&draft);
-        var lowered = try draft.nested_ctx.lowerNestedFunctionAtNode(expr_id, draft.request_fn_node, draft.capture_entry_guards);
-        for (captures) |capture| {
-            const pointer = capture.pointer orelse continue;
-            const cell = if (capture.node) |node| DraftTypeCell.fromGraphNode(node) else try draft.nested_ctx.draftTypeCell(capture.ty);
-            const slot = try draft.nested_ctx.addExprWithTypeCell(pointer.cell, .{ .local = pointer.local });
-            const value = try draft.nested_ctx.addExprWithTypeCell(cell, .{ .low_level = .{
-                .op = .box_unbox,
-                .args = try draft.nested_ctx.addExprSpan(&.{slot}),
-            } });
-            lowered.body = try draft.nested_ctx.wrapLetAtTypeCell(capture.local, cell, value, lowered.body, lowered.ret);
-        }
+        const lowered = try draft.nested_ctx.lowerNestedFunctionAtNode(expr_id, draft.request_fn_node, draft.capture_entry_guards);
         return try self.finishDraftNested(source_ctx, &draft, lowered);
     }
 
@@ -18014,11 +17973,6 @@ const Builder = struct {
         /// The graph node the capture restores at, when it restores at one.
         node: ?NodeId,
         value: DraftExprId,
-        /// The capture slot, when it holds a pointer to the value: `local`
-        /// then names the value the function's body reads through it.
-        pointer: ?Pointer = null,
-
-        const Pointer = struct { local: DraftLocalId, cell: DraftTypeCell };
     };
 
     fn bindConstSourceCaptures(
@@ -18030,7 +17984,6 @@ const Builder = struct {
         fn_value: check.ConstStore.ConstFn,
         static_data_const_locator: ?checked.ConstLocator,
         at_graph_nodes: bool,
-        slots: enum { values, values_or_pointers },
     ) Allocator.Error!std.ArrayList(RestoredConstSourceCapture) {
         var capture_count: usize = 0;
         for (fn_value.captures) |capture| {
@@ -18065,15 +18018,7 @@ const Builder = struct {
             const cell = if (node) |capture_node| DraftTypeCell.fromGraphNode(capture_node) else try fn_ctx.draftTypeCell(lowered_ty);
             const local = try fn_ctx.addFreshLocalWithBinderCell(self.symbols.fresh(), cell, binder);
             fn_ctx.draft.locals.items[@backingInt(local)].capture_kind = capture.kind;
-            const pointer: ?RestoredConstSourceCapture.Pointer = if (slots == .values_or_pointers and try self.capturePointed(store_view, capture.value)) blk: {
-                const pointer_cell = if (node) |capture_node|
-                    DraftTypeCell.fromGraphNode(try fn_ctx.graph.newNode(.{ .box = capture_node }))
-                else
-                    try fn_ctx.draftTypeCell(try fn_ctx.typeStore().add(.{ .box = lowered_ty }));
-                const pointer_local = try fn_ctx.addFreshLocalWithBinderCell(self.symbols.fresh(), pointer_cell, binder);
-                fn_ctx.draft.locals.items[@backingInt(pointer_local)].capture_kind = capture.kind;
-                break :blk .{ .local = pointer_local, .cell = pointer_cell };
-            } else null;
+            fn_ctx.draft.locals.items[@backingInt(local)].capture_pointed = try self.capturePointed(store_view, capture.value);
             try fn_ctx.bindLocalName(local, binder);
             const previous = fn_ctx.binders.get(binder);
             try fn_ctx.binders.put(binder, local);
@@ -18087,7 +18032,6 @@ const Builder = struct {
                 .ty = lowered_ty,
                 .node = node,
                 .value = undefined,
-                .pointer = pointer,
             });
         }
 
@@ -18096,9 +18040,7 @@ const Builder = struct {
             if (!capture.id.isCanonical() or !constCaptureFillsSlot(capture)) continue;
             const out_capture = &out.items[out_index];
             const checked_type = checkedBinderType(fn_view, capture.id.binder());
-            out_capture.value = if (out_capture.pointer) |pointer|
-                try fn_ctx.restoredPointedCapture(store_view, fn_view, capture.value, out_capture, pointer.cell)
-            else if (out_capture.node) |node|
+            out_capture.value = if (out_capture.node) |node|
                 if (static_data_const_locator) |const_locator|
                     try fn_ctx.restoredStaticDataCandidateNodeAtNode(store_view, fn_view, capture.value, node, const_locator, checked_type)
                 else
@@ -18463,6 +18405,8 @@ const DraftLocal = struct {
     /// binding reserved for a top-level compile-time root. Set where the
     /// binding is reserved and carried to the stored closure's captures.
     capture_kind: checked.ConstCaptureKind = .lexical,
+    /// See `Ast.Local.capture_pointed`.
+    capture_pointed: bool = false,
 };
 
 const DraftTypedLocal = struct {
@@ -21409,7 +21353,6 @@ const DraftStaticDataRequestAddress = struct {
             checked_type_module: checked.ModuleId,
         },
         stored_image: Ast.StoredImageStaticData,
-        stored_capture: Ast.StoredCaptureStaticData,
         inline_literal: Ast.InlineLiteralStaticData,
     },
     ty: DraftTypeCell,
@@ -23146,6 +23089,7 @@ const BodyDraftStore = struct {
                 .ty = sealed_ty,
                 .identity = .init(local.identity.binder(), durable_capture_id, local.identity.checkedCaptureId()),
                 .capture_kind = local.capture_kind,
+                .capture_pointed = local.capture_pointed,
             });
             program.local_names.appendAssumeCapacity(try program.local_name_table.intern(program.allocator, self.sourceText(self.local_names.items[index])));
         }
@@ -53549,52 +53493,6 @@ const BodyContext = struct {
         return candidate_expr;
     }
 
-    /// The read-only allocation holding `node`'s value that a capture slot
-    /// typed `cell` points to: one static datum per stored node and type.
-    fn restoredPointedCapture(
-        self: *BodyContext,
-        store_view: ModuleView,
-        type_view: ModuleView,
-        node: checked.ConstNodeId,
-        capture: *const Builder.RestoredConstSourceCapture,
-        cell: DraftTypeCell,
-    ) Allocator.Error!DraftExprId {
-        const source: Ast.StoredCaptureStaticData = .{ .module = store_view.key, .node = node };
-        const id = try self.draftStaticDataRequestAt(.{
-            .source = .{ .stored_capture = source },
-            .ty = cell,
-        }, .{ .stored_capture = source });
-        const sealed_ty = switch (cell) {
-            .sealed => |ty| ty,
-            .graph_node => null,
-        };
-        // A restore already open here built this allocation if it reads it
-        // again.
-        const opened = try self.enterConstRestoreScope(false);
-        errdefer if (opened) self.dropConstRestoreScope();
-        if (sealed_ty) |ty| {
-            if (try self.materializedStaticDataCandidateExpr(id, ty)) |existing| return try self.leaveConstRestoreScope(opened, existing);
-        }
-        const part_root = self.static_data_part_root;
-        self.static_data_part_root = null;
-        defer self.static_data_part_root = part_root;
-        const value = if (capture.node) |request_node|
-            try self.restoreConstNodeAtNodeInScope(store_view, type_view, node, request_node, null, true)
-        else
-            try self.restoreConstValue(store_view, type_view, node, capture.ty, null, true);
-        const allocation = try self.addExprWithTypeCell(cell, .{ .low_level = .{
-            .op = .box_box,
-            .args = try self.addExprSpan(&.{value}),
-        } });
-        const candidate = try self.addExprWithTypeCell(cell, .{ .static_data_candidate = .{
-            .static_data = id,
-            .storage = .aggregate,
-            .value = .{ .runtime = allocation },
-        } });
-        if (sealed_ty) |ty| try self.cacheStaticDataCandidateExpr(id, ty, candidate);
-        return try self.leaveConstRestoreScope(opened, candidate);
-    }
-
     /// `restoredStaticDataPart` restoring at a graph node.
     fn restoredStaticDataPartAtNode(
         self: *BodyContext,
@@ -54477,7 +54375,6 @@ const BodyContext = struct {
                 .node => true,
                 .sealed => false,
             },
-            .values_or_pointers,
         );
         defer self.builder.releaseConstSourceCaptures(&fn_ctx, &bound_captures);
         const captures = bound_captures.items;
@@ -54494,16 +54391,13 @@ const BodyContext = struct {
         const capture_entry_guards = try self.allocator.alloc(NodeId, captures.len);
         defer self.allocator.free(capture_entry_guards);
         for (captures, capture_entry_guards) |capture, *node|
-            node.* = if (capture.pointer) |pointer|
-                try pointer.cell.toGraphNode(self.graph)
-            else
-                capture.node orelse try fn_ctx.activeNodeFromType(capture.ty);
+            node.* = capture.node orelse try fn_ctx.activeNodeFromType(capture.ty);
         const restored_fn_id = switch (lambda_expr.data) {
             .lambda => restored: {
                 const restored_owner_scope = try fn_ctx.enterRestoredConstFnOwner();
                 defer restored_owner_scope.leave();
                 try fn_ctx.restoreConstFnOwner(store_view, fn_value);
-                break :restored try self.builder.lowerDraftNestedReadingCaptures(
+                break :restored try self.builder.lowerDraftNestedFromContext(
                     &fn_ctx,
                     restored_owner_scope.previous,
                     lambda_expr_id,
@@ -54516,7 +54410,6 @@ const BodyContext = struct {
                     null,
                     false,
                     .inherit,
-                    captures,
                 );
             },
             .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => Common.invariant("stored capturing function did not reference a checked lambda"),
@@ -54525,8 +54418,7 @@ const BodyContext = struct {
         const capture_values = try self.allocator.alloc(DraftFnDefCapture, captures.len);
         defer self.allocator.free(capture_values);
         for (captures, 0..) |capture, index| {
-            const slot = if (capture.pointer) |pointer| pointer.local else capture.local;
-            capture_values[index] = .{ .id = fn_ctx.captureKey(slot), .value = capture.value };
+            capture_values[index] = .{ .id = fn_ctx.captureKey(capture.local), .value = capture.value };
         }
 
         return try fn_ctx.addExprWithTypeCell(
@@ -54813,7 +54705,6 @@ const BodyContext = struct {
                 fn_value,
                 static_data_const_locator,
                 false,
-                .values,
             ),
         };
         defer self.builder.releaseConstSourceCaptures(&fn_ctx, &source_captures);

@@ -11504,6 +11504,7 @@ const Cloner = struct {
                 source_local.identity.checkedCaptureId(),
                 source_local.capture_kind,
             );
+            if (source_local.capture_pointed) self.pass.program.setCapturePointed(local);
             worker_captures[index] = .{ .local = local, .ty = capture_ty };
             const local_expr = try self.addExpr(.{
                 .ty = capture_ty,

@@ -3611,6 +3611,7 @@ const Lowerer = struct {
 
     fn captureUsesRecursiveSlotStorage(self: *Lowerer, capture: SolvedType.Capture) bool {
         if (self.recursive_value_locals.contains(capture.local)) return true;
+        if (self.solved.lifted.getLocal(capture.local).capture_pointed) return true;
         if (capture.capture_id.get()) |capture_id| {
             if (self.recursive_value_capture_ids.contains(capture_id)) return true;
         }
@@ -5969,7 +5970,6 @@ const Lowerer = struct {
                     .stored => |stored| .{ check.CheckedModule.constModuleId(stored.const_locator), stored.node orelse Common.invariant("a stored list's static data request named no stored node") },
                     .stored_root => |root| .{ root.module, root.node },
                     .stored_image => |image| .{ image.module, image.node },
-                    .stored_capture => Common.invariant("a pointed capture's static data request had no initializer"),
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
                 const plan = try self.constPlanOfType(ty);
