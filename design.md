@@ -29287,6 +29287,13 @@ for good on the first round that misses it rather than oscillating.
 Accumulated slack inside a query is clamped far outside any genuine bound;
 past that magnitude the ordering constraints contradict one another, which
 the clamp preserves without letting the arithmetic overflow.
+The fixpoint that bounds a query's sums stops as soon as its bounds prove
+the facts contradict one another: a root's floor above its ceiling, or a
+negative cycle of facts, found by following each bound back to the bound
+that last set it through a fact. No execution reaches such a path, so the
+bounds reached there are as sound as any; relaxing on would only creep them
+toward the clamp until the pass cap, at a cost that multiplies with every
+query on the dead arm.
 
 A loop parameter that a back edge carries back as the very value its body
 was seeded with is unchanged around the loop, so the meet keeps the entry
@@ -35296,6 +35303,24 @@ part at its own layout through the read's const plan, tags matched by name.
 No second description of the producer's layout is stored: layout is a
 function of type and pointer width only, and a debug compiler asserts that
 the committed layout's digest is the image's.
+
+A compile-time evaluation publishes each completed root to the shared slots
+later roots of the same evaluation read (Demand-Driven Compile-Time
+Evaluation). A root stored as an image at the layout it was evaluated at (no
+stored shape, `ConstRootPlan.stored`, and a 64-bit evaluation) is published
+as that image is read: its root bytes and one node holding the block
+(`NativeRootExport.slotFromImage`), so publishing walks no evaluator memory
+again. Every other root is frozen from evaluator memory
+(`NativeRootExport.freezeRootIntoSlot`), with every data allocation it
+reaches in one block node behind its static header, and each erased
+callable's allocation a node of its own, after which an in-process loader
+reserves the callable's inline context. Either way a published root has a
+number of static data nodes independent of how many allocations it holds.
+The image's own pass (`frozen_graph.ImageGraph`) records, as it writes each
+pointer word, the allocation the word lies in and the one it points at, so
+merging equal allocations and laying them out again reads those indices
+rather than searching for them, and keeps no copy of any allocation's
+content.
 
 Reads of number roots, discriminant-only tags and strings stay literals in
 LIR (range proving, branch folding and overflow elision read them). A reader
