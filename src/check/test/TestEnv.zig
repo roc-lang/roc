@@ -349,19 +349,46 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful, null);
 }
 
 /// `init` with every compilation allocation made through `gpa`, so a test
 /// can count the allocations checking a file performs.
 pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful);
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful, null);
+}
+
+/// The allocations type-checking alone made, apart from loading Builtin,
+/// parsing and canonicalizing.
+pub const CheckAllocations = struct {
+    /// Allocations requested, not counting resizes.
+    calls: usize,
+    /// Bytes requested by allocations and by resizes that grew memory.
+    bytes: usize,
+};
+
+/// Where `initCountingCheckAllocations` reads its counts from and writes
+/// what checking made.
+const CheckCounter = struct {
+    counter: *const std.testing.FailingAllocator,
+    out: *CheckAllocations,
+};
+
+/// `init` with every compilation allocation made through `counter`, writing
+/// to `out` the allocations type-checking made.
+pub fn initCountingCheckAllocations(
+    counter: *std.testing.FailingAllocator,
+    module_name: []const u8,
+    source: []const u8,
+    out: *CheckAllocations,
+) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(counter.allocator(), module_name, source, &.{}, false, .sealed, .deepest, .effectful, .{ .counter = counter, .out = out });
 }
 
 /// `init` with every top-level `expect` recording its intermediate values
 /// (design.md "Expect Failure Diagrams").
 pub fn initDiagrammed(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every, null);
 }
 
 fn initConfigured(
@@ -371,7 +398,7 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful, null);
 }
 
 fn initConfiguredWithDeepestRank(
@@ -383,6 +410,7 @@ fn initConfiguredWithDeepestRank(
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
     expect_diagrams: ModuleEnv.ExpectDiagrams,
+    check_counter: ?CheckCounter,
 ) TestEnvError!TestEnv {
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
@@ -467,6 +495,11 @@ fn initConfiguredWithDeepestRank(
         .imports = .{ .resolved_store = imported_envs.items },
     });
 
+    const check_start: CheckAllocations = if (check_counter) |c|
+        .{ .calls = c.counter.allocations, .bytes = c.counter.allocated_bytes }
+    else
+        .{ .calls = 0, .bytes = 0 };
+
     // Type Check - Pass the imported modules in other_modules parameter
     var checker = try Check.init(
         gpa,
@@ -486,6 +519,10 @@ fn initConfiguredWithDeepestRank(
 
     const published_early = try runChecker(&checker, store_after_check);
     _ = try checker.problems.flushAllPendingStaticExhaustiveness();
+    if (check_counter) |c| c.out.* = .{
+        .calls = c.counter.allocations - check_start.calls,
+        .bytes = c.counter.allocated_bytes - check_start.bytes,
+    };
 
     var type_writer = try module_env.initTypeWriter();
     errdefer type_writer.deinit();
