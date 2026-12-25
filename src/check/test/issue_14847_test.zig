@@ -222,3 +222,51 @@ test "every encoder of a nested list whose element literal is undecided selects 
     try std.testing.expect(annotated >= 3);
     try std.testing.expectEqual(annotated, undecided);
 }
+
+/// Two unannotated methods reach `make` with a list whose element type is
+/// unknown, and `make` decides that its result takes a list of `Owner`s, whose
+/// `tags` a record literal may omit.
+fn twoPathsSource(comptime body: []const u8) []const u8 {
+    return
+    \\Owner := { name : Str, tags : List(Str) ?? [] }
+    \\T := [T].{
+    \\    inner : T, List(i) -> (List(Owner) -> U64)
+    \\    inner = |_, _| |o| o.len()
+    \\    make = |t, xs| t.inner(xs)
+    \\    left = |t, x| t.make(x)
+    \\    right = |t, y| t.make(y)
+    \\    two = |t, x, y| { p: t.left(x), q: t.right(y) }
+    \\    ins : T, List(Owner) -> U64
+    \\    ins = |_, o| o.len()
+    \\    add = |t, o| t.ins(o)
+    \\    first = |t, a| t.add(a)
+    \\    second = |t, b| t.add(b)
+    \\    sum = |t, a, b| t.first(a) + t.second(b)
+    \\}
+    \\total = |t, a, b| t.sum(a, b)
+    \\
+    ++ body;
+}
+
+test "code after a call sees the types each of two paths to one method gives its result" {
+    inline for (.{ "p", "q" }) |field| {
+        var env = try TestEnv.init("Test", twoPathsSource("result = {\n    r = T.T.two([], [])\n    f = r." ++ field ++
+            "\n    f([{ name: \"Ada\" }]) + f([{ name: \"Bob\" }])\n}\n"));
+        defer env.deinit();
+        try env.assertNoErrors();
+    }
+}
+
+test "code after a call cannot omit a field from an existing value on either of two paths to one method" {
+    inline for (.{ "p", "q" }) |field| {
+        var env = try TestEnv.init("Test", twoPathsSource("result = {\n    r = T.T.two([], [])\n    rows = [{ name: \"Ada\" }]\n    (r." ++ field ++ ")(rows)\n}\n"));
+        defer env.deinit();
+        try env.assertOneTypeError("Type Mismatch");
+    }
+}
+
+test "each argument of a call sees the types an earlier one gave it on two paths to one method" {
+    var env = try TestEnv.init("Test", twoPathsSource("result = total(T.T, [{ name: \"Ada\" }], [{ name: \"Bob\" }])\n"));
+    defer env.deinit();
+    try env.assertNoErrors();
+}
