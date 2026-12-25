@@ -961,23 +961,20 @@ pub fn roc_builtins_list_drop_at(out: *RocList, list_bytes: ?[*]u8, list_len: us
 
 /// Wrapper: listReplace for list_set. An `.InPlace` update mode means the
 /// compiler proved the list unique, so the uniqueness-checked copy-on-write
-/// entry is bypassed in favor of listReplaceInPlace. Like the wrappers for
-/// list_set and list_swap below, it holds the operation itself rather than a
-/// call to it, because a build that pins it (`BuiltinFn.inlinePin`) inlines
-/// only the wrapper.
+/// entry is bypassed in favor of listReplaceInPlace.
 pub fn roc_builtins_list_replace(out: *RocList, list_bytes: ?[*]u8, list_len: usize, list_cap: usize, alignment: u32, index: u64, element: ?[*]u8, element_width: usize, out_element: ?[*]u8, elements_refcounted: bool, element_incref: ?RcIncFn, element_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) void {
     const roc_ops = in_process_host.ops();
     const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
     if (update_mode == .InPlace) {
-        out.* = @call(.always_inline, list.listReplaceInPlace, .{ l, index, element, element_width, out_element, &copy_fallback, roc_ops });
+        out.* = list.listReplaceInPlace(l, index, element, element_width, out_element, &copy_fallback, roc_ops);
         return;
     }
     if (elements_refcounted) {
         const inc_ctx = elementIncrefContext(requireElementIncref(element_incref, roc_ops));
         const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
-        out.* = @call(.always_inline, listReplace, .{ l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, out_element, &copy_fallback, roc_ops });
+        out.* = listReplace(l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, out_element, &copy_fallback, roc_ops);
     } else {
-        out.* = @call(.always_inline, listReplace, .{ l, alignment, index, element, element_width, false, null, &rcNone, null, &rcNone, out_element, &copy_fallback, roc_ops });
+        out.* = listReplace(l, alignment, index, element, element_width, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), out_element, &copy_fallback, roc_ops);
     }
 }
 
@@ -989,9 +986,9 @@ pub fn roc_builtins_list_set(out: *RocList, list_bytes: ?[*]u8, list_len: usize,
     if (elements_refcounted) {
         const inc_ctx = elementIncrefContext(requireElementIncref(element_incref, roc_ops));
         const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
-        out.* = @call(.always_inline, listSet, .{ l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops });
+        out.* = listSet(l, alignment, index, element, element_width, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops);
     } else {
-        out.* = @call(.always_inline, listSet, .{ l, alignment, index, element, element_width, false, null, &rcNone, null, &rcNone, update_mode, &copy_fallback, roc_ops });
+        out.* = listSet(l, alignment, index, element, element_width, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), update_mode, &copy_fallback, roc_ops);
     }
 }
 
@@ -1000,13 +997,14 @@ pub fn roc_builtins_list_set(out: *RocList, list_bytes: ?[*]u8, list_len: usize,
 pub fn roc_builtins_list_swap(out: *RocList, list_bytes: ?[*]u8, list_len: usize, list_cap: usize, alignment: u32, element_width: usize, index_1: u64, index_2: u64, elements_refcounted: bool, element_incref: ?RcIncFn, element_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) void {
     const roc_ops = in_process_host.ops();
     const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
-    if (elements_refcounted) {
-        const inc_ctx = elementIncrefContext(requireElementIncref(element_incref, roc_ops));
-        const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
-        out.* = @call(.always_inline, listSwap, .{ l, alignment, element_width, index_1, index_2, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops });
-    } else {
-        out.* = @call(.always_inline, listSwap, .{ l, alignment, element_width, index_1, index_2, false, null, &rcNone, null, &rcNone, update_mode, &copy_fallback, roc_ops });
-    }
+    // One call, whatever the item type, so that LLVM folds `listSwap` into its
+    // only caller here: a speed build inlines this wrapper at every call
+    // (`BuiltinFn.inlinePin`), and that must inline the swap with it.
+    const inc_ctx = if (elements_refcounted) elementIncrefContext(requireElementIncref(element_incref, roc_ops)) else null;
+    const dec_ctx = if (elements_refcounted) elementDecrefContext(requireElementDecref(element_decref, roc_ops)) else null;
+    const inc: list.Inc = if (elements_refcounted) &callbackListElementIncref else &rcNone;
+    const dec: list.Dec = if (elements_refcounted) &callbackListElementDecref else &rcNone;
+    out.* = listSwap(l, alignment, element_width, index_1, index_2, elements_refcounted, inc_ctx, inc, dec_ctx, dec, update_mode, &copy_fallback, roc_ops);
 }
 
 /// Wrapper: listReserve. The update mode is forwarded to the builtin's
