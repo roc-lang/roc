@@ -2063,7 +2063,11 @@ checker recovery. The recovery rules:
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested
   record pattern missing a field, or a binder whose uses demand another
-  type). The binder judgment relates the binder to the field without
+  type before its field kind is decided). A binder whose field kind is
+  decided where the pattern meets its value is bound to its field there
+  (related pattern destructure binding, under Field Kinds), so a use that
+  demands another type is an ordinary mismatch reported at that use, and
+  the pattern's owner stays live. The binder judgment relates the binder to the field without
   poisoning either side, because the field is the destructured value's own
   type and the binder's class is shared with every use of the name, and it
   reports with the `record_destructure` context. Such a judgment can run at a
@@ -18447,16 +18451,27 @@ The kind rules:
   Subsumption, "Deferred result relations"), so the owner's judgment,
   including a kind another statement of the owner makes optional, is what
   the relation sees.
-  Scheme alias destructure binding: a declaration whose value generalized
-  on its own (a value alias, local or top level; Value Bindings Generalize
-  By Expression) is a commitment point for its own pattern. The value is a
-  scheme before the pattern meets it, so the pattern is the generalized
-  binding (Procedure Aliases) and no later boundary owns it: every
-  destructure of that pattern whose kind the scheme's row decides is bound
-  right after the pattern is related to the value, before any use of its
-  name (`Check.bindSchemeAliasDestructs`, called from `resumeStatement` and
-  `finishDef`, which binds only when the value's variable is a binding
-  scheme). The name's type is then part of the scheme, and a
+  Related pattern destructure binding: a construct that relates a pattern
+  to the value it matches is a commitment point for that pattern's decided
+  destructures. The constructs are a declaration (local or top level) and
+  its value, a function's parameters and its annotation or the function
+  type its position supplies (Lambda Parameters Seeded From Context), and a
+  `match` branch's patterns and the scrutinee. Every destructure of the
+  pattern whose kind the relation decided is bound right after the
+  relation, before any use of its name (`Check.bindRelatedPatternDestructs`,
+  called from `resumeStatement`, `finishDef`, `resumeLambdaCheck` and
+  `beginMatchBranch`). The name then has the field's type while its uses
+  are checked, as a name a tuple pattern binds does: a method called on it
+  is resolved before the call's arguments are checked, so each argument is
+  checked against the method's parameter type exactly as when the method
+  is called on a parameter of the field's type (`|{ thing }|
+  thing.pick(["Red", First])` with `thing : Thing` accepts the literal
+  where `pick` takes `List(Opt)` and `Opt` converts from a string).
+  A declaration whose value generalized on its own (a value alias, local
+  or top level; Value Bindings Generalize By Expression) is a scheme before
+  the pattern meets it, so the pattern is the generalized binding
+  (Procedure Aliases) and no later boundary owns it. The name's type is
+  then part of the scheme, and a
   use instantiates it, exactly as it instantiates a name a tuple pattern
   binds. For a `required` or `defaulted` field that type is the scheme's
   own field type. For an `optional` field it is `Try(payload,
@@ -18473,21 +18488,25 @@ The kind rules:
   bind alike), a kind the value leaves undetermined still waits for the
   boundary that owns it, and so does every other pattern's destructure. A
   use that does not fit the field's type is an ordinary mismatch at that
-  use and does not reject the declaration. A value that did not generalize
-  (a weak value, or a lookup of one) is not a scheme: its destructures are
-  judged at the commitment points above and the name has one type, shared
-  by every use. This is a policy: a record-destructured name of a scheme is
-  accepted at more than one type, and a bare literal passed to one is
-  settled by its use, where binding at a later commitment point rejects the
-  first and leaves the second unsettled. `destructured_scheme_alias_test.zig`
+  use and does not reject the construct. A value that did not generalize
+  (a weak value, a lookup of one, a parameter, a scrutinee) is not a
+  scheme: the name has one type, shared by every use. This is a policy: a
+  record-destructured name of a scheme is accepted at more than one type,
+  a bare literal passed to one is settled by its use, and a method called
+  on any destructured name whose kind is decided takes its arguments'
+  types from the method, where binding at a later commitment point rejects
+  the first and the third and leaves the second unsettled.
+  `destructured_scheme_alias_test.zig`
   pins the accepted side (a required and an optional field's name used at
   two types, a nested pattern, a pattern over a local name for the
   constant, a top-level pattern, a bare literal argument) and the rejected
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
-  alone).
-  In particular a shared, undetermined field kind is not a shared
-  payload type. A destructuring alias of a scheme must instantiate its
+  alone); `issue_13959_test.zig` pins method calls on names a parameter, a
+  statement and a `match` branch destructure, and a name whose kind is
+  still undetermined.
+  In particular, in a scheme alias a shared, undetermined field kind is
+  not a shared payload type. A destructuring alias of a scheme must instantiate its
   generalized payload independently at each use, including when another
   consumer of the record settles the kind later. The declaration and its
   uses agree on whether to wrap the payload in `Try`. They share only
@@ -19759,13 +19778,14 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
-  `instantiatePendingDestruct`—policy: Field
-  Kinds, scheme alias destructure binding (above). A probe of whether a
-  declaration's value is a binding scheme, and of whether each field kind of
-  its pattern is decided, gates the ordinary binder unification
-  `judgeRecordDestructBinds` runs at its commitment points, run at the
-  declaration instead. Over a generalized field value an optional kind's
+- `bindRelatedPatternDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field Kinds, related pattern
+  destructure binding (above). A probe of whether each field kind of a
+  pattern is decided gates the ordinary binder unification
+  `judgeRecordDestructBinds` runs at its commitment points, run where the
+  pattern is related to its value instead; for a declaration, a probe of
+  whether its value is a binding scheme selects the scheme alias handling of
+  undetermined kinds. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
   (`Store.freshFromContentWithRank`) before that unification. While the
   kind is pending, a use instantiates the generalized payload and awaits
