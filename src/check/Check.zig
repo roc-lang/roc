@@ -1893,13 +1893,13 @@ scheme_relation_reachability: std.AutoHashMap(SchemeReachabilityVisit, void),
 /// sound over sets whose every member carries its full closure. Consumers merge
 /// this overlay into their set once all plain walks into it have run.
 scheme_relation_reachable_vars: collections.EpochBitSet(Var, .insertion),
-/// Scratch for `defaultLiteralsAtGeneralizationBoundary`: reachable-var
-/// closure of the def root(s) being generalized (constraint-signature edges
-/// included).
-boundary_reachable_vars: collections.EpochBitSet(Var, .unlisted),
+/// Scratch for `defaultLiteralsAtGeneralizationBoundary`: what the def
+/// root(s) being generalized reach (constraint-signature edges included), and
+/// what their scheme requirement relations do.
+boundary_reach: InterfaceReach,
 /// Scratch for `boundaryDefaultLeaksIntoSignature`: closure of one boundary
 /// literal's constraint signatures, intersected with
-/// `boundary_reachable_vars` to detect interface leaks.
+/// `boundary_reach` to detect interface leaks.
 boundary_leak_vars: collections.EpochBitSet(Var, .insertion),
 // Literal-defaulting scratch (front-loaded; cleared per round/use). Reused across
 // the per-def/finalize defaulting passes—see runLiteralDefaultingRounds. Safe as
@@ -2526,7 +2526,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_verdict_vars = .scratch,
     .scheme_relation_reachability = .scratch,
     .scheme_relation_reachable_vars = .scratch,
-    .boundary_reachable_vars = .scratch,
+    .boundary_reach = .scratch,
     .boundary_leak_vars = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
@@ -5375,7 +5375,7 @@ fn initAssumePrepared(
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .scheme_relation_reachability = std.AutoHashMap(SchemeReachabilityVisit, void).init(gpa),
         .scheme_relation_reachable_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
-        .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .boundary_reach = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
         .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
@@ -23221,26 +23221,51 @@ fn applyCreationAmbiguityVerdicts(self: *Self) std.mem.Allocator.Error!void {
 /// structurally reachable from it (tuples, records, tag payloads, function args
 /// and rets). Used to mark complete scheme interfaces and local pinning sources.
 fn collectReachableVars(self: *Self, var_: Var, out: anytype) std.mem.Allocator.Error!void {
-    return self.collectReachableVarsExcluding(var_, null, out);
+    _ = try self.collectReachableVarsWithin(var_, .everything, out);
 }
 
 fn collectReachableVarsExcluding(
     self: *Self,
     root: Var,
-    excluded_root: ?Var,
+    excluded_root: Var,
     out: anytype,
 ) std.mem.Allocator.Error!void {
+    _ = try self.collectReachableVarsWithin(root, .{ .excluding = excluded_root }, out);
+}
+
+/// Where a walk of what a type reaches stops.
+const ReachLimit = union(enum) {
+    everything,
+    /// At this variable.
+    excluding: Var,
+    /// At the requirements on a variable that a scope enclosing the boundary
+    /// at this rank owns.
+    boundary: Rank,
+};
+
+/// `collectReachableVars` within `limit`. Returns whether a `boundary` limit
+/// left requirements out.
+fn collectReachableVarsWithin(
+    self: *Self,
+    root: Var,
+    limit: ReachLimit,
+    out: anytype,
+) std.mem.Allocator.Error!bool {
+    var left_out = false;
     const pending = &self.reachable_pending;
     pending.clearRetainingCapacity();
     try pending.append(self.gpa, root);
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
-        if (excluded_root) |excluded| {
-            const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = excluded };
-            if (self.scheme_relation_reachability.contains(visit)) continue;
-            try self.scheme_relation_reachability.put(visit, {});
-            if (resolved.isRootedAt(excluded)) continue;
-        } else if (out.contains(resolved.var_)) continue;
+        switch (limit) {
+            .excluding => |excluded| {
+                const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = excluded };
+                if (self.scheme_relation_reachability.contains(visit)) continue;
+                try self.scheme_relation_reachability.put(visit, {});
+                if (resolved.isRootedAt(excluded)) continue;
+            },
+            .everything, .boundary => if (out.contains(resolved.var_)) continue,
+        }
         try out.insert(resolved.var_);
         if (builtin.is_test) self.test_reachable_visits += 1;
 
@@ -23257,6 +23282,13 @@ fn collectReachableVarsExcluding(
             // chain. (This is the spec's "recurse fully into arg structure".)
             .flex, .rigid => {
                 const constraints_range = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
+                switch (limit) {
+                    .everything, .excluding => {},
+                    .boundary => |rank| if (@backingInt(resolved.desc.rank) < @backingInt(rank)) {
+                        if (constraints_range.len() != 0) left_out = true;
+                        continue;
+                    },
+                }
                 for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
                     try pending.append(self.gpa, constraint.fn_var);
                 }
@@ -23287,6 +23319,73 @@ fn collectReachableVarsExcluding(
         }
         std.mem.reverse(Var, pending.items[start..]);
     }
+    return left_out;
+}
+
+/// What the types a boundary publishes reach, through the signatures of the
+/// requirements on the variables they reach.
+///
+/// The requirements on an enclosing scope's receiver are those of every
+/// definition that uses it, so the walk stops there, and what they reach is
+/// asked backward from the variable in question (design.md "Ambiguity Judgment
+/// Asks What Reaches A Receiver").
+const InterfaceReach = struct {
+    /// Every variable reached without a requirement on such a receiver.
+    direct: collections.EpochBitSet(Var, .unlisted),
+    /// Whether the types reach such a receiver.
+    enclosing: bool = false,
+    interfaces: std.ArrayListUnmanaged(Var) = .empty,
+    /// The question that asks the index about `interfaces`
+    /// (`PendingChoices.askInterfaces`), or zero before the first.
+    question: u32 = 0,
+
+    pub fn deinit(self: *InterfaceReach, gpa: Allocator) void {
+        self.direct.deinit();
+        self.interfaces.deinit(gpa);
+    }
+};
+
+/// An empty `InterfaceReach` for one query, given back to
+/// `releaseInterfaceReach`.
+fn acquireInterfaceReach(self: *Self) InterfaceReach {
+    return .{ .direct = self.reach_marks.acquire() };
+}
+
+fn releaseInterfaceReach(self: *Self, reach: *InterfaceReach) void {
+    self.reach_marks.release(&reach.direct);
+    reach.interfaces.deinit(self.gpa);
+}
+
+/// Collect into `reach` what the interfaces of `roots` reach.
+fn collectInterfaceReach(self: *Self, roots: []const BoundaryRoot, reach: *InterfaceReach, boundary_rank: Rank) Allocator.Error!void {
+    reach.direct.clearRetainingCapacity();
+    reach.enclosing = false;
+    reach.question = 0;
+    reach.interfaces.clearRetainingCapacity();
+    for (roots) |root| {
+        try reach.interfaces.append(self.gpa, root.interface);
+        if (try self.collectReachableVarsWithin(root.interface, .{ .boundary = boundary_rank }, &reach.direct)) reach.enclosing = true;
+    }
+}
+
+/// Whether the types `reach` was collected for reach `var_`. A type that can
+/// hold no variable counts as reached only where a requirement on an
+/// enclosing receiver is not what reaches it.
+fn interfaceReaches(self: *Self, reach: *InterfaceReach, var_: Var) Allocator.Error!bool {
+    const root = self.types.resolveVar(var_).var_;
+    if (reach.direct.contains(root)) return true;
+    if (!reach.enclosing) return false;
+    if (!self.pending_choices.answers(self.types, reach.question)) reach.question = try self.pending_choices.askInterfaces(self, reach.interfaces.items);
+    const reached = try self.pending_choices.pins(self, root, .interface);
+    if (builtin.mode == .debug and self.pending_choices.holds(self.types, root)) {
+        const visits = self.test_reachable_visits;
+        defer self.test_reachable_visits = visits;
+        var walked = self.reach_marks.acquire();
+        defer self.reach_marks.release(&walked);
+        for (reach.interfaces.items) |interface| try self.collectReachableVars(interface, &walked);
+        if (reached != walked.contains(root)) base.invariant("the index and a walk disagree on what an interface reaches", .{});
+    }
+    return reached;
 }
 
 fn collectDataReachableVars(self: *Self, root: Var, out: anytype) std.mem.Allocator.Error!void {
@@ -51148,7 +51247,7 @@ const LiteralDefaultUniverse = union(enum) {
     /// `defaultLiteralsAtGeneralizationBoundary`: the first `pool_len` entries of
     /// the var-pool rank the boundary's generalize call will promote; a candidate
     /// is still flex AT that rank with literal-conversion provenance AND not
-    /// signature-reachable (`boundary_reachable_vars`, populated by the caller for
+    /// signature-reachable (`boundary_reach`, populated by the caller for
     /// the current boundary before the rounds run)—signature-reachable literals
     /// must stay open so generalization quantifies them. The pool slice is
     /// re-fetched every round (commits can grow and reallocate the pool), but only
@@ -51259,7 +51358,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     // signature-reachable too, so its literal also stays open; the
                     // thunk simply generalizes as a polymorphic function (see
                     // `reportPolymorphicTopLevelValues`).
-                    if (self.boundary_reachable_vars.contains(resolved.var_)) continue;
+                    if (try self.interfaceReaches(&self.boundary_reach, resolved.var_)) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
                     try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
@@ -51489,7 +51588,7 @@ fn isReceiverCopyCallable(self: *Self, receiver: Var, fn_var: Var) bool {
 /// silently.
 ///
 /// Must run while `literal_var` is still flex (before the default unify) and after
-/// `boundary_reachable_vars` is populated for the current boundary.
+/// `boundary_reach` is populated for the current boundary.
 /// Clear `out`, then collect every var reachable from the var's non-`from_literal`
 /// dispatch constraints into it. Single source of truth for the "signature
 /// footprint" used by both driver classification (runLiteralDefaultingRounds)
@@ -51536,7 +51635,7 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
             if (self.types.callableHasRoot(constraint.fn_var, leak_var.*)) continue :leak;
         }
         if (self.isReceiverCopyCallable(resolved.var_, leak_var.*)) continue;
-        if (self.boundary_reachable_vars.contains(leak_var.*)) return true;
+        if (try self.interfaceReaches(&self.boundary_reach, leak_var.*)) return true;
     }
     return false;
 }
@@ -51555,7 +51654,7 @@ const PendingBoundaryWarning = struct {
 };
 
 /// See `PendingBoundaryWarning`—must be called while `literal_root` is
-/// still flex, with `boundary_reachable_vars` populated for the current
+/// still flex, with `boundary_reach` populated for the current
 /// boundary.
 fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var) std.mem.Allocator.Error!PendingBoundaryWarning {
     const root_var = self.types.resolveVar(literal_root).var_;
@@ -52481,7 +52580,7 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
             // the next pass finds the copies of the joined one.
             const first_copy = copies.first(resolved.var_);
             if (flex.constraints.len() <= 1 and first_copy == .none) continue;
-            if (self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
+            if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
             if ((try visited.getOrPut(resolved.var_)).found_existing) continue;
 
             // Relating appends merged constraint ranges to the store, so the
@@ -52692,9 +52791,9 @@ fn appendTemplatesBetween(
 fn nestedTemplatesThatEscape(self: *Self, roots: []const BoundaryRoot, rank: Rank) Allocator.Error!collections.DenseMap(Var, void) {
     var templates = collections.DenseMap(Var, void).init(self.gpa);
     errdefer templates.deinit();
-    var interface_vars = self.reach_marks.acquire();
-    defer self.reach_marks.release(&interface_vars);
-    for (roots) |root| try self.collectReachableVars(root.interface, &interface_vars);
+    var reach = self.acquireInterfaceReach();
+    defer self.releaseInterfaceReach(&reach);
+    try self.collectInterfaceReach(roots, &reach, rank);
     for (roots) |root| {
         for ([_]Var{ root.owner, root.interface }) |root_var| {
             if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| try self.appendHeldTemplates(scheme_idx, &templates);
@@ -52705,7 +52804,7 @@ fn nestedTemplatesThatEscape(self: *Self, roots: []const BoundaryRoot, rank: Ran
         for (schemes.items) |nested| {
             if (builtin.is_test) self.test_same_method_visits += 1;
             const scheme_idx = self.typeSchemeIndexForRoot(nested.root_var) orelse continue;
-            if (!interface_vars.contains(self.types.resolveVar(self.type_schemes.items[scheme_idx].root_var).var_)) continue;
+            if (!try self.interfaceReaches(&reach, self.type_schemes.items[scheme_idx].root_var)) continue;
             try self.appendHeldTemplates(scheme_idx, &templates);
         }
     }
@@ -53306,11 +53405,20 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
     }
     if (retiring.items.len == 0) return;
 
-    var published_vars = self.reach_marks.acquire();
-    defer self.reach_marks.release(&published_vars);
-    for (roots) |root| {
-        try self.collectReachableVars(root.interface, &published_vars);
-    }
+    var reach = self.acquireInterfaceReach();
+    defer self.releaseInterfaceReach(&reach);
+    try self.collectInterfaceReach(roots, &reach, boundary_rank);
+    if (reach.enclosing) for (retiring.items) |scheme_idx| {
+        // Every variable the schemes below ask about, before relating a
+        // requirement changes a type.
+        const scheme = &self.type_schemes.items[scheme_idx];
+        if (try self.interfaceReaches(&reach, scheme.root_var)) try reach.direct.insert(self.types.resolveVar(scheme.root_var).var_);
+        for (scheme.dispatch_requirements.items) |requirement| {
+            const receiver = self.types.resolveVar(requirement.receiver_var);
+            if (receiver.desc.rank == .generalized and try self.interfaceReaches(&reach, receiver.var_)) try reach.direct.insert(receiver.var_);
+        }
+    };
+    const published_vars = &reach.direct;
 
     var schemes: RetiringSchemes = .init(retiring);
     while (schemes.next()) |scheme_idx| {
@@ -53369,10 +53477,10 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             }
             // A copy the boundary attached to its receiver in place of the
             // template it was copied from is the published relation itself.
-            if (self.requirementCallableIsAttached(requirement, &published_vars)) continue;
+            if (self.requirementCallableIsAttached(requirement, published_vars)) continue;
             const structurally_published = self.requirementHasPublishedStructuralOrigin(
                 requirement,
-                &published_vars,
+                published_vars,
             );
             // The copy and its creation relation are one relation on one
             // published receiver, so their callables unify: every use of the
@@ -54401,7 +54509,7 @@ fn relateUndischargedInterpolationParts(
             .rigid, .alias, .structure, .field_presence, .err => continue,
         };
         if (flex.constraints.isEmpty()) continue;
-        if (self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
+        if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
         if ((try related_roots.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
         related_any = true;
         var constraints = self.types.iterStaticDispatchConstraints(flex.constraints);
@@ -54414,7 +54522,7 @@ fn relateUndischargedInterpolationParts(
 }
 
 /// Whether a boundary relates its receivers' requirements under literal
-/// defaulting's protection set (`boundary_reachable_vars`). A boundary whose
+/// defaulting's protection set (`boundary_reach`). A boundary whose
 /// pool holds no literal candidate defaults nothing.
 const BoundaryDefaulting = enum { none, gated };
 
@@ -54424,12 +54532,12 @@ const BoundaryDefaulting = enum { none, gated };
 /// on its own (design.md "Builtin Str Interpolation Part Compatibility").
 /// Relating its same-method requirements or its interpolations' parts first
 /// would let one use retype another.
-fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolved: types_mod.ResolvedVarDesc, rank: Rank) bool {
+fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolved: types_mod.ResolvedVarDesc, rank: Rank) Allocator.Error!bool {
     return switch (defaulting) {
         .none => false,
         .gated => resolved.desc.rank == rank and
-            !self.boundary_reachable_vars.contains(resolved.var_) and
-            self.varLiteralKind(resolved.var_) != null,
+            self.varLiteralKind(resolved.var_) != null and
+            !try self.interfaceReaches(&self.boundary_reach, resolved.var_),
     };
 }
 
@@ -54451,17 +54559,14 @@ fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
 
 /// The reachable closure of every def root at this boundary (recursing into
 /// `where`-constraint signatures), plus the receiver-excluded overlay of the
-/// roots' scheme requirement relations, into `boundary_reachable_vars`. A
+/// roots' scheme requirement relations, into `boundary_reach`. A
 /// recursive group generalizes as one unit, so all members' roots seed the
 /// same protection set. Recursive references need no special seeding: the
 /// binding-group recursion rule unifies them with the member's in-flight type
 /// immediately, so a literal constrained through a recursive call is already
 /// reachable from the member's root.
-fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.mem.Allocator.Error!void {
-    self.boundary_reachable_vars.clearRetainingCapacity();
-    for (roots) |root| {
-        try self.collectReachableVars(root.interface, &self.boundary_reachable_vars);
-    }
+fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot, env: *const Env) std.mem.Allocator.Error!void {
+    try self.collectInterfaceReach(roots, &self.boundary_reach, env.rank());
     try self.addSchemeDispatchRequirementsToBoundaryReachability(roots);
 
     // Every plain walk into the boundary set is done; fold in the
@@ -54469,7 +54574,7 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
     // (defaulting protection and leak detection).
     var relation_iter = self.scheme_relation_reachable_vars.keyIterator();
     while (relation_iter.next()) |var_| {
-        try self.boundary_reachable_vars.insert(var_.*);
+        try self.boundary_reach.direct.insert(var_.*);
     }
 }
 
@@ -54490,7 +54595,7 @@ fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *En
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
     while (true) {
-        if (defaulting == .gated) try self.collectBoundaryReachableVars(roots);
+        if (defaulting == .gated) try self.collectBoundaryReachableVars(roots, env);
         if (try self.relateSameMethodRequirementsAtBoundary(roots, defaulting, env)) related_methods = true;
         if (!try self.relateUndischargedInterpolationParts(defaulting, &related_interpolations, env)) return related_methods;
         if (defaulting == .none) return related_methods;
@@ -54556,7 +54661,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
 
     // Capture can add scheme requirement relations, so the protection set is
     // collected again for defaulting.
-    try self.collectBoundaryReachableVars(roots);
+    try self.collectBoundaryReachableVars(roots, env);
 
     // Default every unreachable candidate through the shared component machinery—
     // identical to `finalizeLiteralDefaults` except for the candidate universe
@@ -65324,8 +65429,8 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
     if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
     const rank = env.rank();
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
+    var reached = self.acquireInterfaceReach();
+    defer self.releaseInterfaceReach(&reached);
     var candidates = collections.DenseMap(Var, void).init(self.gpa);
     defer candidates.deinit();
     var write: usize = 0;
@@ -65339,10 +65444,8 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
         self.open_row_holders.items[write] = resolved.var_;
         write += 1;
         if (resolved.word.rank != rank) continue;
-        if (reached.count() == 0) {
-            for (roots) |root| try self.collectReachableVars(root.interface, &reached);
-        }
-        if (!reached.contains(resolved.var_)) try candidates.put(resolved.var_, {});
+        if (reached.interfaces.items.len == 0) try self.collectInterfaceReach(roots, &reached, rank);
+        if (!try self.interfaceReaches(&reached, resolved.var_)) try candidates.put(resolved.var_, {});
     }
     self.open_row_holders.shrinkRetainingCapacity(write);
     if (candidates.count() == 0) return;

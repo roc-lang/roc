@@ -16130,6 +16130,15 @@ An earlier one belongs to an enclosing scope, whose boundary judges it.
 An argument of a type alias that the alias's backing does not mention is no
 part of the type for a caller, so it pins nothing.
 
+A boundary asks the same of its own interface alone: whether it reaches a
+literal, which then stays open (`Check.boundary_reach`), and whether it reaches
+a nested definition's type or a receiver, which decides what that definition's
+scheme keeps. It walks its interface forward, and through the requirements on
+the variables it owns, but stops at a receiver of an enclosing scope, whose
+requirements are those of every definition that uses it. Only when the walk
+met one does it ask the index about a variable the walk did not reach
+(`Check.interfaceReaches`).
+
 Debug builds check each answer against a walk forward from everything that
 pins (`Check.debugWalkPins`).
 

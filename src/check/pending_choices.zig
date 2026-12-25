@@ -1019,6 +1019,24 @@ pub fn askPins(self: *PendingChoices, checker: anytype, interfaces: []const Var,
     try self.recordReaches(gpa, store);
 }
 
+/// Prepare to ask only whether `interfaces` reach a variable
+/// (`Pinned.interface`), and return what names the question.
+pub fn askInterfaces(self: *PendingChoices, checker: anytype, interfaces: []const Var) Allocator.Error!u32 {
+    try self.askPins(checker, interfaces, checker.open_literal_vars.items.len, checker.checked_lambda_params.items.len);
+    return self.pin_question;
+}
+
+/// Whether `question` (`askInterfaces`) is the one `pins` answers, about the
+/// types as they are.
+pub fn answers(self: *const PendingChoices, store: *const Store, question: u32) bool {
+    return self.pin_question == question and store.classEvents(.method_choices).len == 0;
+}
+
+/// Whether the index holds the class of `var_`.
+pub fn holds(self: *const PendingChoices, store: *const Store, var_: Var) bool {
+    return self.nodeOfClass(store.resolveVar(var_).desc_idx) != null;
+}
+
 /// Whether `by` can pin `var_`: its types reach it, through the signatures of
 /// the requirements on the variables they reach.
 pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allocator.Error!bool {
