@@ -1357,7 +1357,7 @@ const ArcLaneScratch = struct {
     deaths: std.ArrayList(ReleaseDecision) = .empty,
     transfer_positions: std.ArrayList(u32) = .empty,
     retain_args: std.ArrayList(LIR.LocalId) = .empty,
-    moved_residuals: std.ArrayList(ReleaseDecision) = .empty,
+    kept_retains: std.ArrayList(PreRetain) = .empty,
     dismantle_temps: std.ArrayList(LIR.LocalId) = .empty,
     dyn_operands: std.ArrayList(LIR.LocalId) = .empty,
 
@@ -1373,7 +1373,7 @@ const ArcLaneScratch = struct {
         self.deaths.deinit(self.allocator);
         self.transfer_positions.deinit(self.allocator);
         self.retain_args.deinit(self.allocator);
-        self.moved_residuals.deinit(self.allocator);
+        self.kept_retains.deinit(self.allocator);
         self.dismantle_temps.deinit(self.allocator);
         self.dyn_operands.deinit(self.allocator);
     }
@@ -1383,7 +1383,7 @@ const ArcLaneScratch = struct {
         self.deaths.clearRetainingCapacity();
         self.transfer_positions.clearRetainingCapacity();
         self.retain_args.clearRetainingCapacity();
-        self.moved_residuals.clearRetainingCapacity();
+        self.kept_retains.clearRetainingCapacity();
         self.dismantle_temps.clearRetainingCapacity();
         self.dyn_operands.clearRetainingCapacity();
     }
@@ -2427,6 +2427,9 @@ const ReleaseDecision = union(enum) {
 const PreRetain = struct {
     local: LIR.LocalId,
     reason: LIR.RcReason,
+    /// Set at a whole-move site: `local` is a dismantled container, and only
+    /// these committed pieces of it are raised, through supply reads.
+    kept_pieces: ?u64 = null,
 };
 
 /// Statement and solver decision that cause an ARC-emitted RC statement. The
@@ -2761,7 +2764,7 @@ const Inserter = struct {
     death_scratch: *std.ArrayList(ReleaseDecision) = undefined,
     transfer_position_scratch: *std.ArrayList(u32) = undefined,
     retain_arg_scratch: *std.ArrayList(LIR.LocalId) = undefined,
-    moved_residual_scratch: *std.ArrayList(ReleaseDecision) = undefined,
+    kept_retain_scratch: *std.ArrayList(PreRetain) = undefined,
     dyn_operand_scratch: *std.ArrayList(LIR.LocalId) = undefined,
     lane_allocator: Allocator = undefined,
     /// Storage that dies when the current ARC task callback returns.
@@ -2769,9 +2772,9 @@ const Inserter = struct {
 
     const CallArgOwnership = struct {
         retain_args: []const LIR.LocalId = &.{},
-        /// Fields of retained aggregate arguments that nothing reads after
-        /// the call, released from the caller's unit before it.
-        moved_residuals: []const ReleaseDecision = &.{},
+        /// Whole-move arguments: each passes the caller's unit to the callee,
+        /// and the caller raises only the fields it reads after the call.
+        kept_retains: []const PreRetain = &.{},
         /// Ownership vector the call site demands; differs from the callee's
         /// solved signature only when borrowed positions upgrade to moves.
         demanded: arc_sig.RcSig = arc_sig.RcSig.all_owned,
@@ -2813,7 +2816,7 @@ const Inserter = struct {
         self.death_scratch = &env.lane.deaths;
         self.transfer_position_scratch = &env.lane.transfer_positions;
         self.retain_arg_scratch = &env.lane.retain_args;
-        self.moved_residual_scratch = &env.lane.moved_residuals;
+        self.kept_retain_scratch = &env.lane.kept_retains;
         self.dyn_operand_scratch = &env.lane.dyn_operands;
         self.dismantle_temps = &env.lane.dismantle_temps;
         self.lane_allocator = env.lane.allocator;
@@ -3771,7 +3774,6 @@ const Inserter = struct {
                     var transfer = AliasBindTransfer{ .retain_target = true, .release_old_target = false };
                     const complete_take_root = self.dismantles.completeTakeRoot(segment.cursor);
                     var complete_moved_root = false;
-                    var moved_residual: ?ReleaseDecision = null;
                     if (self.isBindingBorrowed(assign.target)) {
                         transfer.retain_target = false;
                     } else if (complete_take_root) |root| {
@@ -3790,10 +3792,14 @@ const Inserter = struct {
                                 if (assign.target != assign.op.source) {
                                     transfer = try self.transferForAliasBind(&segment.owned, assign.target, assign.op.source, assign.next);
                                     // An owned binding that retains its
-                                    // source holds a unit of every field,
-                                    // and so does the source.
+                                    // source takes the source's unit instead
+                                    // where the source keeps only some
+                                    // fields.
                                     if (transfer.retain_target) {
-                                        moved_residual = try self.wholeMoveResidual(&segment.owned, segment.cursor, 0, null, assign.op.source);
+                                        if (try self.wholeMoveRetain(&segment.owned, segment.cursor, 0, null, assign.op.source)) |retain| {
+                                            transfer.retain_target = false;
+                                            try self.appendStepRetain(step, retain);
+                                        }
                                     }
                                 } else {
                                     transfer.retain_target = false;
@@ -3835,7 +3841,6 @@ const Inserter = struct {
                     step.retain_assign_ref_target = transfer.retain_target;
                     const singles = [_]LIR.LocalId{ body_clone.refOpSource(assign.op), assign.target };
                     self.death_scratch.clearRetainingCapacity();
-                    if (moved_residual) |release| try self.death_scratch.append(self.lane_allocator, release);
                     try self.postStmtDeaths(&segment.owned, &singles, null, assign.next, self.death_scratch);
                     try self.copyDeathScratchToStep(step, &segment.owned);
                 },
@@ -3857,10 +3862,7 @@ const Inserter = struct {
                     const transfer = try self.transferForCall(&segment.owned, segment.cursor, tail_call, assign.proc, self.solution.sigOf(assign.proc), unique_demand, assign.args, assign.next, assign.target, null);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
-                    if (transfer.args.moved_residuals.len != 0) {
-                        try step.pre_release_extra.append(ReleaseDecision, self.solve_allocator, &self.arc_plans.releases, transfer.args.moved_residuals);
-                        step.pre_release_extra_reason = .some(.moved_aggregate_dead_fields);
-                    }
+                    for (transfer.args.kept_retains) |retain| try self.appendStepRetain(step, retain);
                     step.retain_call_result = transfer.retain_call_result;
                     step.call_callee = .some(assign.proc);
                     step.call_demanded = transfer.args.demanded;
@@ -3890,6 +3892,9 @@ const Inserter = struct {
                     const transfer = try self.transferForCall(&segment.owned, null, null, null, arc_sig.RcSig.all_owned, false, assign.args, assign_stmt.next, assign_stmt.target, assign.closure);
                     step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign_stmt.target) else null;
                     for (transfer.args.retain_args) |arg| try self.appendStepRetain(step, .{ .local = arg, .reason = .owned_param_demand });
+                    // Whole-move sites are solved at direct call statements
+                    // only.
+                    std.debug.assert(transfer.args.kept_retains.len == 0);
                     self.death_scratch.clearRetainingCapacity();
                     const owner = LIR.erasedCallOwner(assign);
                     if (self.ownsUnit(&segment.owned, owner) and !try self.groupUsedInPath(assign_stmt.next, owner)) {
@@ -3992,21 +3997,24 @@ const Inserter = struct {
                     } else {
                         const transfer = try self.transferForAggregate(&segment.owned, assign.fields, assign.target, assign.next, self.transfer_position_scratch);
                         step.pre_release = if (transfer.release_old_target) self.releaseDecision(assign.target) else null;
-                        try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
-                        self.death_scratch.clearRetainingCapacity();
                         // A container stored whole while it is read again
-                        // afterwards is retained after the store; the fields
-                        // nothing reads afterwards are then released from it,
-                        // so the aggregate holds their only unit.
+                        // afterwards moves its unit into the aggregate and
+                        // keeps a unit of only the fields read afterwards, so
+                        // the aggregate holds the only unit of the rest.
                         const fields = self.store.getLocalSpan(assign.fields);
+                        const transferred = self.transfer_position_scratch.items.len;
                         for (0..GuardedList.borrowLen(fields)) |position| {
                             const position8 = std.math.cast(u8, position) orelse break;
-                            if (std.mem.findScalar(u32, self.transfer_position_scratch.items, position8) != null) continue;
+                            if (std.mem.findScalar(u32, self.transfer_position_scratch.items[0..transferred], position8) != null) continue;
                             const local = GuardedList.at(fields, position);
-                            if (try self.wholeMoveResidual(&segment.owned, segment.cursor, position, assign.fields, local)) |release| {
-                                try self.death_scratch.append(self.lane_allocator, release);
+                            if (try self.wholeMoveRetain(&segment.owned, segment.cursor, position, assign.fields, local)) |retain| {
+                                try self.appendStepRetain(step, retain);
+                                try self.transfer_position_scratch.append(self.lane_allocator, position8);
                             }
                         }
+                        std.mem.sortUnstable(u32, self.transfer_position_scratch.items, {}, std.sort.asc(u32));
+                        try step.transfer_positions.append(u32, self.solve_allocator, &self.arc_plans.positions, self.transfer_position_scratch.items);
+                        self.death_scratch.clearRetainingCapacity();
                         try self.postStmtDeaths(&segment.owned, &singles, assign.fields, assign.next, self.death_scratch);
                         try self.copyDeathScratchToStep(step, &segment.owned);
                     }
@@ -6599,7 +6607,11 @@ const Inserter = struct {
         var i = retains.len;
         while (i > 0) {
             i -= 1;
-            current = try self.retainLocalIfRc(retains[i].local, .{ .stmt = stmt, .reason = retains[i].reason }, current);
+            const cause: RcCause = .{ .stmt = stmt, .reason = retains[i].reason };
+            current = if (retains[i].kept_pieces) |kept|
+                try self.retainKeptPieces(retains[i].local, kept, cause, current)
+            else
+                try self.retainLocalIfRc(retains[i].local, cause, current);
         }
         return current;
     }
@@ -7614,7 +7626,7 @@ const Inserter = struct {
         target: LIR.LocalId,
     ) ResourceError!CallArgOwnership {
         self.retain_arg_scratch.clearRetainingCapacity();
-        self.moved_residual_scratch.clearRetainingCapacity();
+        self.kept_retain_scratch.clearRetainingCapacity();
         var demanded = callee_sig;
         const locals = self.store.getLocalSpan(span);
         // A call across emission units adapts to the callee's base signature,
@@ -7820,19 +7832,17 @@ const Inserter = struct {
                 // A container read again after the call, or by another of its
                 // operands, still gives the owned variant the only unit of
                 // the fields nothing else reads, where dismantling committed
-                // a whole move: it
-                // retains the whole value for the callee and releases those
-                // fields from its own unit first.
+                // a whole move: the callee takes the container's unit, and
+                // the container raises only the fields still read.
                 if (enables_field_take and !can_transfer and !requires_tail_transfer and tail_call == null) {
                     if (call_stmt) |stmt_id| {
-                        if (try self.wholeMoveResidual(owned, stmt_id, position, span, local)) |release| {
+                        if (try self.wholeMoveRetain(owned, stmt_id, position, span, local)) |retain| {
                             demanded.borrowed_params &= ~bit;
                             if (return_borrows_param) {
                                 demanded.ret_mode = .owned;
                                 demanded.ret_lenders = 0;
                             }
-                            try self.retain_arg_scratch.append(self.lane_allocator, local);
-                            try self.moved_residual_scratch.append(self.lane_allocator, release);
+                            try self.kept_retain_scratch.append(self.lane_allocator, retain);
                             continue;
                         }
                     }
@@ -7922,13 +7932,17 @@ const Inserter = struct {
                 }
                 try owned.unset(owner);
             } else {
-                try self.retain_arg_scratch.append(self.lane_allocator, local);
-                if (call_stmt) |stmt_id| {
-                    if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null) {
-                        if (try self.wholeMoveResidual(owned, stmt_id, position, span, local)) |release| {
-                            try self.moved_residual_scratch.append(self.lane_allocator, release);
-                        }
-                    }
+                const kept: ?PreRetain = if (call_stmt) |stmt_id|
+                    if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
+                        try self.wholeMoveRetain(owned, stmt_id, position, span, local)
+                    else
+                        null
+                else
+                    null;
+                if (kept) |retain| {
+                    try self.kept_retain_scratch.append(self.lane_allocator, retain);
+                } else {
+                    try self.retain_arg_scratch.append(self.lane_allocator, local);
                 }
             }
         }
@@ -7939,7 +7953,7 @@ const Inserter = struct {
 
         return .{
             .retain_args = self.retain_arg_scratch.items,
-            .moved_residuals = self.moved_residual_scratch.items,
+            .kept_retains = self.kept_retain_scratch.items,
             .demanded = demanded,
         };
     }
@@ -8677,23 +8691,24 @@ const Inserter = struct {
         return null;
     }
 
-    /// An aggregate retained for an owned call position, or for an owned
-    /// same-value binding (`position` zero), gives the receiver one unit of
-    /// every field and leaves the aggregate's own unit intact. The fields of
-    /// that unit that nothing reads afterwards are dead there, so they are
-    /// released before the receiver runs rather than at the aggregate's last
-    /// read: the receiver then holds their only unit. Returns that release
-    /// and removes the fields from the aggregate's residual mask, or null
-    /// when the operand keeps its ordinary whole retain.
-    fn wholeMoveResidual(
+    /// An aggregate that an owned call position, an owned same-value binding
+    /// (`position` zero), or a fresh struct receives whole while it is read
+    /// again afterwards needs a second unit. At a whole-move site the
+    /// receiver takes the aggregate's original unit, and the aggregate keeps
+    /// a unit of only the fields read after the statement, raised field by
+    /// field (`retainKeptPieces`). The fields nothing reads afterwards are
+    /// never raised, so the receiver holds their only unit. Returns that
+    /// retain and removes the given-up fields from the aggregate's residual
+    /// mask, or null when the operand keeps its ordinary whole retain.
+    fn wholeMoveRetain(
         self: *Inserter,
         owned: *OwnedSet,
         stmt: LIR.CFStmtId,
         position: usize,
         span: ?LIR.LocalSpan,
         local: LIR.LocalId,
-    ) ResourceError!?ReleaseDecision {
-        const plan = self.dismantles.wholeMoveResidualAt(stmt, position) orelse return null;
+    ) ResourceError!?PreRetain {
+        const plan = self.dismantles.wholeMoveSiteAt(stmt, position) orelse return null;
         const root = self.unitOf(plan.root);
         if (root != self.unitOf(local)) return null;
         if (!owned.contains(root)) return null;
@@ -8703,7 +8718,7 @@ const Inserter = struct {
         // (`dismantleFor`); in any other, the operand keeps its ordinary
         // whole retain.
         const container = self.dismantleFor(root) orelse {
-            if (self.dismantles.ownedOnlyContainerOf(root) == null) arcInvariant("ARC whole-move residual had no committed container");
+            if (self.dismantles.ownedOnlyContainerOf(root) == null) arcInvariant("ARC whole-move site had no committed container");
             return null;
         };
         // The site's mask leaves out every field another operand reads
@@ -8716,8 +8731,9 @@ const Inserter = struct {
             if (self.otherOperandBorrowsThroughExtraAnchor(operands, position)) return null;
         }
         if (owned.residualMask(root) != container.full_mask) return null;
+        if (container.payload_view != null) arcInvariant("ARC whole-move site was solved for a tag union payload view");
         try owned.takeResidualField(root, plan.field_mask);
-        return .{ .residual = .{ .value = root, .field_mask = plan.field_mask, .extent = .fields } };
+        return .{ .local = root, .reason = .moved_aggregate_kept_fields, .kept_pieces = container.full_mask & ~plan.field_mask };
     }
 
     /// Moves the committed field unit out of the container's residual mask
@@ -8866,6 +8882,68 @@ const Inserter = struct {
         next: LIR.CFStmtId,
     ) ResourceError!LIR.CFStmtId {
         return try self.releaseResidualSlots(local, fields_source, container.layout_idx, 0, container, residual_mask, cause, next);
+    }
+
+    /// Raise the committed `kept` pieces of the dismantled container `local`
+    /// (`wholeMoveRetain`): each field whose slots are all kept is read with
+    /// a supply stamp (`LIR.TakeKind.supply`) and its read retained, which
+    /// gives the container one more unit of exactly those slots. A struct
+    /// field holding only some kept slots is itself read with a supply stamp
+    /// and raised field by field.
+    fn retainKeptPieces(self: *Inserter, local: LIR.LocalId, kept: u64, cause: RcCause, next: LIR.CFStmtId) ResourceError!LIR.CFStmtId {
+        if (kept == 0) return next;
+        const container = self.dismantleFor(local) orelse arcInvariant("ARC kept-field retain had no committed container");
+        if ((kept & ~container.full_mask) != 0) arcInvariant("ARC kept-field retain exceeded its committed aggregate field domain");
+        return try self.retainKeptSlots(local, local, container.layout_idx, 0, container, kept, cause, next);
+    }
+
+    /// Raise the kept stored units of the struct `source`, whose slots start
+    /// at `slot_base` among the container's (`retainKeptPieces`).
+    fn retainKeptSlots(
+        self: *Inserter,
+        local: LIR.LocalId,
+        source: LIR.LocalId,
+        layout_idx: layout_mod.Idx,
+        slot_base: u32,
+        container: arc_dismantle.Container,
+        kept: u64,
+        cause: RcCause,
+        next: LIR.CFStmtId,
+    ) ResourceError!LIR.CFStmtId {
+        std.debug.assert(self.store.getLocal(source).layout_idx == layout_idx);
+        const atomicity = self.rcAtomicity(local);
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, source) orelse arcInvariant("kept product has no ownership shape");
+        var tail = next;
+        var index = fields.len();
+        while (index > 0) {
+            index -= 1;
+            const field = fields.at(@intCast(index));
+            if (field.is_padding) continue;
+            if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
+            const first = slot_base + fields.slotBaseAt(@intCast(index));
+            var coverage: SlotCoverage = .{};
+            self.residualCoverage(container, kept, field.layout, first, &coverage);
+            if (!coverage.residual) continue;
+            // A supply read borrows the field in place.
+            const temp = try self.store.addLocal(.{
+                .layout_idx = field.layout,
+                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = .view } else null,
+            });
+            try self.dismantle_temps.append(self.lane_allocator, temp);
+            if (coverage.absent) {
+                tail = try self.retainKeptSlots(local, temp, field.layout, first, container, kept, cause, tail);
+            } else {
+                const rc = self.rcHelperForLocal(.incref, temp);
+                tail = try addCanonicalRetain(self.store, temp, rc, atomicity, 1, self.rcOrigin(cause, .incref, local), tail);
+            }
+            tail = try self.store.addCFStmt(.{ .assign_ref = .{
+                .target = temp,
+                .op = LIR.RefOp.field(source, @intCast(field.index)),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = .supply }),
+                .next = tail,
+            } }, self.dismantleOrigin(cause, local));
+        }
+        return tail;
     }
 
     /// Which of a field's refcounted slots its container still holds.
@@ -17923,12 +18001,12 @@ test "RC borrow keeps the lender alive past a consuming use of the lender" {
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
     // The pair is consumed by the call while its borrow is still live, so the
-    // call argument pays a retain. Nothing reads the pair's second field
-    // after the call, so the pair's own unit gives it up before the call and
-    // keeps only the borrowed field, released after the borrow's last use.
-    try f.expectRc(pair, 1, 0, 0);
+    // pair needs a second unit. Nothing reads the pair's second field after
+    // the call, so the call takes the pair's unit and the pair raises only
+    // the borrowed field for itself, released after the borrow's last use.
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(field, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 3), f.countAllRc());
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
 /// Builds `list = ["s"]; elem = list_get_unsafe(list, 0)`, then `consume`
@@ -17940,6 +18018,9 @@ const MutationCrossingFixture = struct {
 
     const Consume = union(enum) {
         reserve,
+        /// `list_sublist`, whose returned result is owned, so the slice
+        /// consumes the list at its runtime uniqueness check.
+        sublist,
         call: LIR.LirProcSpecId,
     };
 
@@ -17965,6 +18046,13 @@ const MutationCrossingFixture = struct {
                 .target = grown,
                 .op = .list_reserve,
                 .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+                .args = try f.span(&.{ list, spare }),
+                .next = use_elem,
+            } }, .test_fixture),
+            .sublist => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = grown,
+                .op = .list_sublist,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
                 .args = try f.span(&.{ list, spare }),
                 .next = use_elem,
             } }, .test_fixture),
@@ -18013,6 +18101,45 @@ test "RC item borrow stays borrowed when its list is read after the checked cons
     try f.run();
     try f.expectRc(fixture.list, 1, 1, 0);
     try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC item borrow read after an owned slice of its list retains the item" {
+    // A slice runs as its borrowing variant unless its result is owned; the
+    // returned slice is, so it consumes the list at its uniqueness check,
+    // where a live item borrow would make it copy.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .sublist, false);
+    try f.run();
+    try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(fixture.grown).op);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
+test "RC item borrow read after a call whose callee returns a slice of its list retains the item" {
+    // The callee returns a slice of its parameter, as a call to
+    // `List.drop_last` does, so the slice consumes the parameter at its
+    // uniqueness check and the callee's signature marks it checked.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const range = try f.local(.i64);
+    const slice = try f.local(f.list_str);
+    const callee_ret = try f.ret(slice);
+    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ param, range }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const callee_body = try f.assignI64(range, 0, sublist);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const fixture, const caller = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 1), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
 test "RC item borrow stays borrowed across a consume that checks no count" {
@@ -20831,9 +20958,9 @@ test "RC specialization: a forward passes on an owned-variant benefit only where
 /// `.taken_field_length`, `fwd` only measures field 0 afterwards, which reads
 /// the pair's saved bytes and not the field's unit, so the call is still the
 /// pair's last use and both variants are emitted. With `.other_field`,
-/// `fwd` reads field 1 afterwards: an owned `fwd` releases its unit of
-/// field 0 before the call (a whole move), so `leaf`'s owned variant takes
-/// the only unit and both variants are emitted.
+/// `fwd` reads field 1 afterwards: an owned `fwd` passes `leaf` its unit of
+/// the pair and raises only field 1 for itself (a whole move), so `leaf`'s
+/// owned variant takes the only unit and both variants are emitted.
 fn expectForwardBenefit(after: ForwardAfter) (Allocator.Error || ResourceError || ArcTest.ExpectError)!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -20911,7 +21038,7 @@ fn expectForwardBenefit(after: ForwardAfter) (Allocator.Error || ResourceError |
     try f.expectRc(pair, 0, if (variants == 0) 1 else 0, 0);
 }
 
-test "RC specialization: a whole move whose early release feeds its callee's take demands an owned variant" {
+test "RC specialization: a whole move that gives its callee the only unit of a field it takes demands an owned variant" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -20941,8 +21068,8 @@ test "RC specialization: a whole move whose early release feeds its callee's tak
 
     // other(q) = { r = push(q); s = q.1; read(s) } passes its pair whole and
     // reads field 1 afterwards. Field 0 is unobserved after the call, so an
-    // owned `other` releases its unit of field 0 there and `push` appends
-    // to the only one.
+    // owned `other` raises only field 1 for itself and `push` appends to the
+    // only unit of field 0.
     const other_param = try f.local(f.pair_list);
     const other_pushed = try f.local(f.pair_list);
     const other_field = try f.local(f.list_i64);
@@ -21012,7 +21139,7 @@ test "RC specialization: a record lent beside a borrow of its other field still 
 
     // s = pair.1; leaf(pair, s) lends field 1 beside the pair. The caller
     // keeps its own unit of field 1 while `leaf` runs, and nothing else
-    // reads field 0, so it releases that unit before the call.
+    // reads field 0, so `leaf` receives the only unit of it.
     const first = try f.local(f.list_i64);
     const second = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -21029,16 +21156,18 @@ test "RC specialization: a record lent beside a borrow of its other field still 
     const pair_assign = try f.assignStruct(pair, &.{ first, second }, lent_read);
     const second_assign = try f.assignList(second, &.{}, pair_assign);
     const caller_body = try f.assignList(first, &.{}, second_assign);
-    _ = try f.addProc(&.{}, caller_body, .i64);
+    const caller = try f.addProc(&.{}, caller_body, .i64);
 
     const base_proc_count = f.store.procSpecCount();
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
 
-    // The caller retains the pair whole for the owned variant. The debug
-    // ownership certifier run by `insert` verifies that field 1 outlives the
-    // borrow and that every field is released exactly once.
+    // The caller moves the pair into the owned variant and raises only field
+    // 1. The debug ownership certifier run by `insert` verifies that field 1
+    // outlives the borrow and that every field is released exactly once.
     try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    try testing.expectEqual(@as(usize, 1), f.countRc(pair, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
+    const emitted = f.store.getProcSpecImmediate(caller).body.get() orelse return error.MissingProcBody;
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, emitted));
 }
 
 test "RC specialization: owned-only field takes from different parameters into one join parameter" {
@@ -21375,35 +21504,36 @@ fn linearFixtureNext(stmt: LIR.CFStmt) error{TestUnexpectedResult}!LIR.CFStmtId 
     return error.TestUnexpectedResult;
 }
 
-/// The field index of the one take-and-release ARC emitted on the straight
-/// line from `start` to the first direct call, for tests of the release a
-/// retained aggregate pays before the call it moves into.
-fn takenFieldReleasedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!u32 {
+/// The field index of the one supply read and retain ARC emitted on the
+/// straight line from `start` to the first direct call, for tests of the
+/// fields a container raises for itself at a whole-move site. Nothing is
+/// released on that line.
+fn suppliedFieldRetainedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!u32 {
     var cursor = start;
-    var taken: ?struct { temp: LIR.LocalId, field: u32 } = null;
-    var released: usize = 0;
+    var supplied: ?struct { temp: LIR.LocalId, field: u32 } = null;
+    var retained: usize = 0;
     var remaining: usize = f.store.cfStmtCount() + 1;
     while (remaining > 0) : (remaining -= 1) {
         const stmt = f.store.getCFStmt(cursor);
         if (stmt == .assign_call) break;
         if (stmt == .assign_ref) {
             const assign = stmt.assign_ref;
-            if (f.store.stmtRowOrDefault(assign.extra).take_kind == .take) {
-                try testing.expect(taken == null);
+            if (f.store.stmtRowOrDefault(assign.extra).take_kind == .supply) {
+                try testing.expect(supplied == null);
                 try testing.expectEqual(LIR.RefOp.Kind.field, assign.op.kind);
-                taken = .{ .temp = assign.target, .field = assign.op.index };
+                supplied = .{ .temp = assign.target, .field = assign.op.index };
             }
             cursor = assign.next;
-        } else if (stmt == .decref) {
-            try testing.expectEqual(taken.?.temp, stmt.decref.value);
-            released += 1;
-            cursor = stmt.decref.next;
+        } else if (stmt == .incref) {
+            try testing.expectEqual(supplied.?.temp, stmt.incref.value);
+            retained += 1;
+            cursor = stmt.incref.next;
         } else {
             cursor = try linearFixtureNext(stmt);
         }
     }
-    try testing.expectEqual(@as(usize, 1), released);
-    return taken.?.field;
+    try testing.expectEqual(@as(usize, 1), retained);
+    return supplied.?.field;
 }
 
 test "RC a record moved into a call releases the fields nothing reads afterwards before the call" {
@@ -21411,10 +21541,10 @@ test "RC a record moved into a call releases the fields nothing reads afterwards
     defer f.deinit();
 
     // `sink(pair)` owns its argument, and only the pair's second list is
-    // read afterwards. The pair is retained for the call, so both hold a
-    // unit of every field. Nothing reads the first list again, so the pair
-    // releases it before the call and the callee holds its only unit; the
-    // second list is then taken from the pair, which keeps nothing else.
+    // read afterwards. The callee takes the pair's unit, and the pair raises
+    // only its second list for itself before the call. Nothing reads the
+    // first list again, so the callee holds its only unit; the second list
+    // is then taken from the pair, which keeps nothing else.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -21433,10 +21563,10 @@ test "RC a record moved into a call releases the fields nothing reads afterwards
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(pair, 1, 0, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 0), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record bound to an owned alias for a call releases its unread fields at the binding" {
@@ -21444,9 +21574,9 @@ test "RC a record bound to an owned alias for a call releases its unread fields 
     defer f.deinit();
 
     // Lowering passes a record through a same-value binding. The binding
-    // owns the argument's unit, retained because the pair's second list is
-    // read after the call, and the pair releases its first list right after
-    // that retain, before the call receives the binding.
+    // takes the pair's unit, and because the pair's second list is read
+    // after the call, the pair raises that list alone for itself at the
+    // binding.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -21467,11 +21597,11 @@ test "RC a record bound to an owned alias for a call releases its unread fields 
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(arg, 1, 0, 0);
+    try f.expectRc(arg, 0, 0, 0);
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 0), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record moved into a call keeps the field read afterwards shared with the callee" {
@@ -21479,9 +21609,9 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     defer f.deinit();
 
     // The same shape, but the list read after the call is the pair's first:
-    // the callee and the pair both need it, so it stays retained across the
-    // call, and only the second list, which nothing reads again, is released
-    // before the call.
+    // the callee and the pair both need it, so the pair raises it for itself
+    // before the call, and the callee holds the only unit of the second
+    // list, which nothing reads again.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -21500,10 +21630,10 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    try f.expectRc(pair, 1, 0, 0);
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
-    try testing.expectEqual(@as(u32, 1), try takenFieldReleasedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    try testing.expectEqual(@as(u32, 0), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 /// The position, on the straight line from `start`, of the first `decref`
@@ -21719,10 +21849,11 @@ test "RC a record moved into a call on one branch gives up its unread field on e
     defer f.deinit();
 
     // Only one arm of the switch passes the pair to `sink`; the pair's second
-    // list is read after the arms rejoin. The calling arm retains the pair
-    // and releases its first list before the call. The other arm still holds
-    // that list when it reaches the join, so it releases it on its own edge
-    // and both arrive holding the second list alone.
+    // list is read after the arms rejoin. The calling arm moves the pair's
+    // unit into the call and raises only the second list for the pair. The
+    // other arm still holds the first list when it reaches the join, so it
+    // releases it on its own edge and both arrive holding the second list
+    // alone.
     const a = try f.local(f.list_i64);
     const b = try f.local(f.list_i64);
     const pair = try f.local(f.pair_list);
@@ -21754,10 +21885,127 @@ test "RC a record moved into a call on one branch gives up its unread field on e
     _ = try f.addProc(&.{}, body, f.list_i64);
     try f.run();
 
-    // One retain for the call, and one release of the first list per arm.
-    try f.expectRc(pair, 1, 0, 0);
+    // The calling arm's retain of the second list, and the other arm's
+    // release of the first.
+    try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
-    try testing.expectEqual(@as(usize, 3), f.countAllRc());
+    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+}
+
+/// One supply read ARC emitted: `target = ref.field source[field] supply`.
+const SupplyRead = struct { source: LIR.LocalId, target: LIR.LocalId, field: u32 };
+
+/// The supply reads ARC emitted, in statement order.
+fn supplyReads(f: *const ArcTest, out: *std.ArrayList(SupplyRead)) Allocator.Error!void {
+    for (0..f.store.cfStmtCount()) |stmt_index| {
+        const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(@as(u32, @intCast(stmt_index)))));
+        if (stmt != .assign_ref or f.store.stmtRowOrDefault(stmt.assign_ref.extra).take_kind != .supply) continue;
+        try out.append(testing.allocator, .{ .source = stmt.assign_ref.op.source, .target = stmt.assign_ref.target, .field = stmt.assign_ref.op.index });
+    }
+}
+
+test "RC a record stored whole in a fresh record raises only the field it keeps" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `holder = { pair }` while the pair's second list is read afterwards,
+    // and both the holder and the appended list are returned: the holder
+    // takes the pair's unit without a retain, and the pair raises its second
+    // list alone for itself, so the holder owns the only unit of the first.
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = holder_layout },
+        .{ .index = 1, .layout = f.list_i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const holder = try f.local(holder_layout);
+    const kept = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const appended = try f.local(f.list_i64);
+    const result = try f.local(result_layout);
+    const ret = try f.ret(result);
+    const build_result = try f.assignStruct(result, &.{ holder, appended }, ret);
+    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build_result);
+    const elem_assign = try f.assignI64(elem, 5, append);
+    const read_kept = try f.assignRefField(kept, pair, 1, elem_assign);
+    const store_pair = try f.assignStruct(holder, &.{pair}, read_kept);
+    const pair_assign = try f.assignStruct(pair, &.{ a, b }, store_pair);
+    const b_assign = try f.assignList(b, &.{}, pair_assign);
+    const body = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, body, result_layout);
+    try f.run();
+
+    try f.expectRc(pair, 0, 0, 0);
+    try f.expectRc(kept, 0, 0, 0);
+    var supplies = std.ArrayList(SupplyRead).empty;
+    defer supplies.deinit(testing.allocator);
+    try supplyReads(&f, &supplies);
+    try testing.expectEqual(@as(usize, 1), supplies.items.len);
+    try testing.expectEqual(pair, supplies.items[0].source);
+    try testing.expectEqual(@as(u32, 1), supplies.items[0].field);
+    try f.expectRc(supplies.items[0].target, 1, 0, 0);
+}
+
+test "RC a record moved into a call raises the one nested field it keeps through its inner record" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // `outer = { inner: { a, b }, c }` moves into `sink`, and only `b` is
+    // read afterwards, through a view of the inner record. The outer record
+    // raises `b` alone: it reads the inner record with a supply stamp and
+    // raises that record's second field, so the callee holds the only units
+    // of `a` and `c`.
+    const outer_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+        .{ .index = 1, .layout = .str },
+    });
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const c = try f.local(.str);
+    const inner = try f.local(f.pair_str);
+    const outer = try f.local(outer_layout);
+    const sunk = try f.local(.i64);
+    const view = try f.local(f.pair_str);
+    const taken_b = try f.local(.str);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume_b = try f.assignCall(result, &.{taken_b}, ret);
+    const read_b = try f.assignRefField(taken_b, view, 1, consume_b);
+    const read_view = try f.assignRefField(view, outer, 0, read_b);
+    const sink = try f.assignCall(sunk, &.{outer}, read_view);
+    const make_outer = try f.assignStruct(outer, &.{ inner, c }, sink);
+    const make_inner = try f.assignStruct(inner, &.{ a, b }, make_outer);
+    const make_c = try f.assignFreshStr(c, make_inner);
+    const make_b = try f.assignFreshStr(b, make_c);
+    const body = try f.assignFreshStr(a, make_b);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    try f.expectRc(outer, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), f.countRc(taken_b, .incref));
+    var supplies = std.ArrayList(SupplyRead).empty;
+    defer supplies.deinit(testing.allocator);
+    try supplyReads(&f, &supplies);
+    try testing.expectEqual(@as(usize, 2), supplies.items.len);
+    var inner_read: ?LIR.LocalId = null;
+    for (supplies.items) |supply| {
+        if (supply.source == outer) {
+            try testing.expectEqual(@as(u32, 0), supply.field);
+            inner_read = supply.target;
+        }
+    }
+    for (supplies.items) |supply| {
+        if (supply.source == outer) continue;
+        try testing.expectEqual(inner_read.?, supply.source);
+        try testing.expectEqual(@as(u32, 1), supply.field);
+        try f.expectRc(supply.target, 1, 0, 0);
+    }
+    try f.expectRc(inner_read.?, 0, 0, 0);
 }
 
 /// A caller that lends a pair's first list through `peek`, uses the pair as
@@ -22057,6 +22305,74 @@ test "RC field takes through a nested complete projection whose outer read repea
     try testing.expect(second_projection_stmt == .assign_ref);
     try testing.expect(second_projection_stmt.assign_ref.op.kind == .local);
     try testing.expectEqual(first_middle, second_projection_stmt.assign_ref.op.source);
+}
+
+test "RC field death keeps a union field a later owned complete read folds into a taking read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A record of a scalar and a union whose second variant carries a record
+    // of a list and a string. A match on the union takes the list out of
+    // the payload into a join parameter; after the join the union is read
+    // again, owned because it is moved into the result, and so is the
+    // scalar. The second union read is materialized as an owned alias of
+    // the first, which retains the stored union at its definition, so the
+    // record observes the union there and must not release it in the
+    // match's arms although it still reads the scalar afterwards.
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .str },
+    });
+    const tagged_layout = try f.layouts.putTagUnion(&.{ .str, payload_layout });
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tagged_layout },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = tagged_layout },
+        .{ .index = 1, .layout = .i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const record = try f.local(record_layout);
+    const first_union = try f.local(tagged_layout);
+    const discriminant = try f.local(.u32);
+    const payload = try f.local(payload_layout);
+    const taken = try f.local(f.list_i64);
+    const empty = try f.local(f.list_i64);
+    const parts = try f.local(f.list_i64);
+    const second_union = try f.local(tagged_layout);
+    const scalar = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(result);
+    const make_result = try f.assignStruct(result, &.{ second_union, scalar, parts }, ret);
+    const read_scalar = try f.assignRefField(scalar, record, 0, make_result);
+    const project_again = try f.assignRefField(second_union, record, 1, read_scalar);
+    const jump = struct {
+        fn to(fix: *ArcTest, id: LIR.JoinPointId) Allocator.Error!LIR.CFStmtId {
+            return fix.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+        }
+    }.to;
+    const take_arm = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(first_union, 1, 1),
+        .next = try f.assignRefField(taken, payload, 0, try f.setLocal(parts, taken, .initialize_join_param, try jump(&f, join_id))),
+    } }, .test_fixture);
+    const empty_arm = try f.assignList(empty, &.{}, try f.setLocal(parts, empty, .initialize_join_param, try jump(&f, join_id)));
+    const branch = try f.switchStmt(discriminant, take_arm, empty_arm, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, first_union, branch);
+    const project_first = try f.assignRefField(first_union, record, 1, read_discriminant);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{parts}),
+        .body = project_again,
+        .remainder = project_first,
+    } }, .test_fixture);
+    const body = try f.assignCall(record, &.{}, join);
+    _ = try f.addProc(&.{}, body, result_layout);
+
+    try f.run();
 }
 
 test "RC repeated union projections keep their field across a result join" {
@@ -23128,33 +23444,34 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
     const base_proc_count = f.store.procSpecCount();
     try f.run();
 
-    // The public recursive entry still borrows its external argument. The
-    // borrowed result backed by a locally created lender instead materializes
-    // a unit and moves it into one mandatory owned variant, whose recursive
-    // edge targets itself with no cleanup after the call.
-    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    const owned_variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
+    // The borrowed result backed by a locally created lender materializes a
+    // unit the recursive tail call must hand over, so the procedure's own
+    // signature owns that position rather than gaining an owned copy of its
+    // body. Its recursive edge targets itself with no cleanup after the
+    // call.
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    const solved: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(recurse).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.owned, solved.paramMode(0));
     const base_switch = f.walkToSwitch(f.store.getProcSpecImmediate(recurse).body.get().?);
     const base_borrow_call = f.walkToDirectCall(base_switch.default_branch);
     try testing.expectEqual(identity, base_borrow_call.proc);
     const base_call = f.walkToDirectCall(base_borrow_call.next);
-    try testing.expectEqual(owned_variant, base_call.proc);
-    const variant_switch = f.walkToSwitch(f.store.getProcSpecImmediate(owned_variant).body.get().?);
-    const variant_borrow_call = f.walkToDirectCall(variant_switch.default_branch);
-    try testing.expectEqual(identity, variant_borrow_call.proc);
-    const variant_call = f.walkToDirectCall(variant_borrow_call.next);
-    try testing.expectEqual(owned_variant, variant_call.proc);
-    const after_variant_call = f.store.getCFStmt(variant_call.next);
-    try testing.expect(after_variant_call == .ret and after_variant_call.ret.value == variant_call.target);
-    try f.expectReachableRcBefore(variant_switch.default_branch, .decref, text, .ret);
-    // The owned variant releases its entry value on either branch: at the
-    // base return, or before the recursive tail edge replaces its frame.
+    try testing.expectEqual(recurse, base_call.proc);
+    const after_base_call = f.store.getCFStmt(base_call.next);
+    try testing.expect(after_base_call == .ret and after_base_call.ret.value == base_call.target);
+    try f.expectReachableRcBefore(base_switch.default_branch, .decref, text, .ret);
+    // The procedure releases its entry value on either branch: at the base
+    // return, or before the recursive tail edge replaces its frame.
     try f.expectRc(text, 0, 2, 0);
-    // Both emitted recursive bodies retain the borrowed identity result into
-    // its tail-call unit and release the SCC-local lender before the edge.
-    try f.expectRc(next_text, 2, 0, 0);
-    try f.expectRc(local_lender, 0, 2, 0);
-    try f.expectRc(value, 0, 1, 0);
+    // The recursive body retains the borrowed identity result into its
+    // tail-call unit and releases the SCC-local lender before the edge.
+    try f.expectRc(next_text, 1, 0, 0);
+    try f.expectRc(local_lender, 0, 1, 0);
+    // The caller reads its string after the call, so it retains the unit it
+    // hands over and releases its own after that read.
+    try f.expectRc(value, 1, 1, 0);
 }
 
 test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {
