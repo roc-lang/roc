@@ -58,6 +58,7 @@ const Instantiator = types_mod.instantiate.Instantiator;
 const RigidSubstitutions = types_mod.instantiate.RigidSubstitutions;
 const PolarityVarBehavior = Instantiator.PolarityVarBehavior;
 const Generalizer = types_mod.generalize.Generalizer;
+const ground_sharing = types_mod.ground_sharing;
 const VarPool = types_mod.generalize.VarPool;
 const SnapshotStore = snapshot_mod.Store;
 const SnapshotContentIdx = snapshot_mod.SnapshotContentIdx;
@@ -123,6 +124,10 @@ const PlatformRequiredDef = struct {
     /// instance is then related to the requirement the same way.
     relates_scheme_instances: bool = false,
 };
+
+/// A variable of an annotated app definition's scheme, and its copy in the
+/// instance the platform's requirement was related to.
+const PlatformUseCopy = struct { scheme_var: Var, copy: Var };
 
 /// A platform requirement type instantiated into this module's store, plus
 /// its identity variables in canonical slot order (checker-owned slice).
@@ -202,10 +207,10 @@ var_map: collections.EpochMap(Var, Var),
 ground_expected_backups: std.AutoHashMapUnmanaged(u64, Var) = .empty,
 /// Ground instances of type declarations referenced from annotations. See
 /// `instantiateVarPolarized`.
-ground_polarized_instances: std.AutoHashMapUnmanaged(SharedInstanceKey, Var) = .empty,
+ground_polarized_instances: std.AutoHashMapUnmanaged(PolarizedInstanceKey, Var) = .empty,
 /// Ground subtrees of the latest instance of a type declaration at each
 /// position whose instance is not ground. See `instantiateVarPolarized`.
-polarized_instance_subtrees: std.AutoHashMapUnmanaged(SharedInstanceKey, std.ArrayListUnmanaged(Instantiator.SharedSubtree)) = .empty,
+polarized_instance_subtrees: std.AutoHashMapUnmanaged(PolarizedInstanceKey, std.ArrayListUnmanaged(Instantiator.SharedSubtree)) = .empty,
 /// The marker pre-walk outcome of a type declaration at each position it was
 /// instantiated at with a behavior that decides markers per occurrence. See
 /// `polarizedMarkerChoices`.
@@ -217,9 +222,6 @@ polarized_marker_choice_items: std.ArrayListUnmanaged(Instantiator.MarkerChoice)
 /// for the next one. A walk that starts while another is in progress finds it
 /// empty and allocates its own.
 ground_marks_scratch: GroundMarks = .{},
-/// Storage of the most recently finished filtering of shared subtrees, kept
-/// like `ground_marks_scratch`.
-shared_subtrees_scratch: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty,
 /// Variable-free types reached by generated-codec derivation snapshots or by
 /// derivation row closing, each with the copy a snapshot made of it, if one
 /// has. Every copy of a variable-free type is the same, so later snapshots
@@ -525,10 +527,6 @@ builtin_types_copied: bool = false,
 ident_to_var_map: std.AutoHashMap(Ident.Idx, Var),
 /// Vars that originated as single-quote (.int_unbound) literals.
 int_unbound_vars: collections.DenseMap(Var, void),
-/// Dispatcher/method pairs already reported by `reportConstraintError`, so a
-/// constraint failing in multiple passes (or reachable through several aliased
-/// type variables) is reported once.
-reported_constraint_errors: std.AutoHashMap(ReportedConstraintError, void),
 /// Sparse effect slots for actual expect bodies. Static-dispatch watchers name
 /// these slots; constraint copying and unification therefore cannot manufacture
 /// or lose an expect context.
@@ -564,6 +562,9 @@ platform_required_defs: collections.DenseMapUnmanaged(CIR.Def.Idx, PlatformRequi
 /// materializes into the app artifact's `PlatformRequirementSolutionTable`.
 /// Each row's `identity_vars` slice is checker-owned.
 platform_requirement_solutions: std.ArrayListUnmanaged(requirement_solution.SolutionInput) = .empty,
+/// The substitution of each instance an annotated definition's platform
+/// requirement was related to (`rejectedInPlatformUse`).
+platform_use_copies: std.ArrayListUnmanaged(PlatformUseCopy) = .empty,
 /// Local block-statement (`s_decl`) function patterns whose body is currently
 /// being type-checked. Used to detect self-recursion (and references to an
 /// enclosing in-flight def) of LOCAL function defs: an unannotated in-flight
@@ -766,10 +767,6 @@ retained_annotation_count: u32 = 0,
 /// effect depends on where or when the body generates the annotation
 /// clears it.
 annotation_generation_is_retainable: bool = false,
-/// The instances and ground subtrees that the retainable generation in
-/// progress recorded for later references to read
-/// (`instantiateVarPolarized`).
-retainable_generation_shared_roots: std.ArrayListUnmanaged(Var) = .empty,
 /// Backing storage for `PendingPredeclaredSchemeUse.fresh` and
 /// `WaitingPredeclaredDispatchUse.fresh`: one use's copies of its predeclared
 /// scheme's identity slots, in `appendPredeclaredUseFreshVars` layout. Reclaimed
@@ -886,6 +883,10 @@ nonlocal_value_lookups: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Tracks expressions whose checked type contains an error, even if annotation
 /// preservation later gives their raw expr var a non-error type.
 erroneous_value_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+/// Blocks whose type is not their final expression's: a diverging block, whose
+/// final expression is unreachable, and one whose final expression is
+/// erroneous.
+blocks_apart_from_final: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Rejected statements, each with its poisoned value expression if it has one:
 /// declarations and reassignments whose pattern/RHS relation was rejected,
 /// expression statements whose expression is erroneous, and uninitialized
@@ -1403,7 +1404,6 @@ dispatch_replay_sources: std.ArrayListUnmanaged(DispatchReplaySource) = .empty,
 dispatch_replay_source_heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 dispatch_replay_shapes: std.ArrayListUnmanaged(u8) = .empty,
 dispatch_replay_frozen_pairs: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty,
-dispatch_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
 scratch_freeze_map: collections.DenseMapUnmanaged(Var, Var) = .empty,
 scratch_freeze_order: std.ArrayListUnmanaged(Var) = .empty,
 scratch_freeze_vars: std.ArrayListUnmanaged(Var) = .empty,
@@ -1480,7 +1480,6 @@ use_replayable_schemes: collections.DenseMapUnmanaged(Var, void) = .empty,
 use_replay_sources: std.ArrayListUnmanaged(UseReplaySource) = .empty,
 use_replay_source_heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 use_replay_shapes: std.ArrayListUnmanaged(u8) = .empty,
-use_replay_trees: std.ArrayListUnmanaged(u8) = .empty,
 /// How many uses took a replay source's settled instance.
 replayed_use_count: u32 = 0,
 /// Queue positions a use's settling processed ahead of the drain's cursor.
@@ -2035,7 +2034,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .polarized_marker_choices = .keyed,
     .polarized_marker_choice_items = .keyed,
     .ground_marks_scratch = .scratch,
-    .shared_subtrees_scratch = .scratch,
     .snapshot_ground_copies = .keyed,
     .snapshot_ground_epoch = .keyed,
     .type_visit_stack = .scratch,
@@ -2128,7 +2126,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .builtin_types_copied = .input,
     .ident_to_var_map = .scratch,
     .int_unbound_vars = .keyed,
-    .reported_constraint_errors = .keyed,
     .expect_effect_slots = .settled,
     .expect_dispatch_effect_watchers = .settled,
     .successful_dispatch_fn_vars = .settled,
@@ -2139,6 +2136,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .validation = .input,
     .platform_required_defs = .keyed,
     .platform_requirement_solutions = .keyed,
+    .platform_use_copies = .keyed,
     .local_processing_ptrns = .lexical,
     .local_value_processing_ptrns = .lexical,
     .local_binding_roots = .settled,
@@ -2181,7 +2179,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .retained_identities = .keyed,
     .retained_annotation_count = .keyed,
     .annotation_generation_is_retainable = .lexical,
-    .retainable_generation_shared_roots = .scratch,
     .predeclared_use_fresh_vars = .keyed,
     .waiting_predeclared_dispatch_uses = .boundary,
     .pending_predeclared_use_relations = .boundary,
@@ -2207,6 +2204,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .value_lookup_tracking = .settled,
     .nonlocal_value_lookups = .settled,
     .erroneous_value_exprs = .settled,
+    .blocks_apart_from_final = .settled,
     .erroneous_statements = .settled,
     .late_rejectable_for_loops = .settled,
     .late_rejectable_operand_consumers = .settled,
@@ -2315,7 +2313,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .dispatch_replay_source_heads = .keyed,
     .dispatch_replay_shapes = .keyed,
     .dispatch_replay_frozen_pairs = .keyed,
-    .dispatch_replay_trees = .keyed,
     .scratch_freeze_map = .scratch,
     .scratch_freeze_order = .scratch,
     .scratch_freeze_vars = .scratch,
@@ -2359,7 +2356,6 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .use_replay_sources = .keyed,
     .use_replay_source_heads = .keyed,
     .use_replay_shapes = .keyed,
-    .use_replay_trees = .keyed,
     .replayed_use_count = .keyed,
     .use_settled_entries = .scratch,
     .settling_use = .lexical,
@@ -3078,9 +3074,8 @@ const TypeDeclGenerationFrame = struct {
 /// A concrete dispatch replay source (design.md): the edge, its exact replay
 /// shape in `dispatch_replay_shapes`, and the dispatch-target scheme-use record
 /// it wrote, if any. Its first replay freezes a copy of its instance; from
-/// then on it holds that copy, the record's substitution in
-/// `dispatch_replay_frozen_pairs` naming the copy, and, in builds with
-/// runtime safety, the copy's tree in `dispatch_replay_trees`.
+/// then on it holds that copy and the record's substitution in
+/// `dispatch_replay_frozen_pairs` naming the copy.
 const DispatchReplaySource = struct {
     edge: u32,
     shape_start: u32,
@@ -3091,8 +3086,6 @@ const DispatchReplaySource = struct {
     frozen_root: Var = undefined,
     pairs_start: u32 = 0,
     pairs_len: u32 = 0,
-    tree_start: u32 = 0,
-    tree_len: u32 = 0,
 };
 
 /// One value use of a constrained scheme (design.md "Whole-use replay"),
@@ -3200,8 +3193,6 @@ const UseReplaySource = struct {
     frozen_root: Var = undefined,
     pairs_start: u32 = 0,
     pairs_len: u32 = 0,
-    tree_start: u32 = 0,
-    tree_len: u32 = 0,
 };
 
 comptime {
@@ -3210,10 +3201,10 @@ comptime {
     std.debug.assert(@sizeOf(AmbiguityCandidateKey) == 12);
     std.debug.assert(@sizeOf(AmbiguityVerdict) == 12);
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DispatchTargetInstantiation) == 88);
-    std.debug.assert(@sizeOf(DispatchReplaySource) == 44);
+    std.debug.assert(@sizeOf(DispatchReplaySource) == 36);
     std.debug.assert(@sizeOf(UseInstance) == 72);
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(DeferredLinkContext) == 56);
-    std.debug.assert(@sizeOf(UseReplaySource) == 40);
+    std.debug.assert(@sizeOf(UseReplaySource) == 32);
 }
 
 /// A replay source's instance node and the callable node at its position.
@@ -3550,7 +3541,7 @@ fn copySchemeDispatchRequirement(
     else
         try instantiator.instantiateVar(requirement.receiver_var);
     if (skip_shared_receiver_copies and
-        self.types.resolveVar(receiver_var).var_ == self.types.resolveVar(requirement.receiver_var).var_)
+        self.types.sameClass(receiver_var, requirement.receiver_var))
     {
         return null;
     }
@@ -3615,8 +3606,8 @@ fn registerInstantiatedSchemeRequirement(
     // The use left the receiver shared, so the recorded origin is still the
     // attached creation template. A copied requirement that is not that
     // template is a nested definition's own copy of it.
-    if (self.types.resolveVar(requirement.scheme_receiver_var).var_ == self.types.resolveVar(requirement.receiver_var).var_ and
-        self.types.resolveVar(requirement.scheme_fn_var).var_ != self.types.resolveVar(requirement.structural_origin.constraint_fn_var).var_)
+    if (self.types.sameClass(requirement.scheme_receiver_var, requirement.receiver_var) and
+        !self.types.sameCallable(requirement.scheme_fn_var, requirement.structural_origin.constraint_fn_var))
     {
         try self.nested_template_links.append(self.gpa, .{
             .copy_fn_var = requirement.constraint.fn_var,
@@ -5296,7 +5287,6 @@ fn initAssumePrepared(
         .scratch_default_param_vars = try base.Scratch(DefaultParamVar).init(gpa),
         .ident_to_var_map = std.AutoHashMap(Ident.Idx, Var).init(gpa),
         .int_unbound_vars = collections.DenseMap(Var, void).init(gpa),
-        .reported_constraint_errors = std.AutoHashMap(ReportedConstraintError, void).init(gpa),
         .top_level_ptrns = try initNodeSlots(?DefProcessed, gpa, node_count, null),
         .def_group = try initNodeSlots(collections.OptionalU32, gpa, node_count, .none),
         .predeclared_scheme_vars = try initNodeSlots(?Var, gpa, node_count, null),
@@ -6404,7 +6394,7 @@ fn probeContextVariable(ctx: *const anyopaque, var_: Var) ?Var {
     if (resolved.desc.content != .rigid) return null;
     for (self.local_type_context_rigids.items) |rigid| {
         const variable = ModuleEnv.varFrom(rigid);
-        if (self.types.resolveVar(variable).var_ != resolved.var_) continue;
+        if (!self.types.variableHasRoot(variable, resolved.var_)) continue;
         // A platform abstract type is in scope in the whole module, so a
         // relation against it is never an escape.
         if (self.isPlatformAbstractTypeBinder(rigid)) return null;
@@ -6551,7 +6541,7 @@ fn rejectEscapingLocalTypes(self: *Self) Allocator.Error!void {
 /// host compiled against closed rows), any tail whose own constraints the
 /// empty record does not discharge, and any tail no root reaches, which no use
 /// could ever close or lift (design.md "Uncommitted Record Tails").
-fn generalizeRank(self: *Self, env: *Env, roots: []const Var) Allocator.Error!void {
+fn generalizeRank(self: *Self, env: *Env, roots: []const BoundaryRoot) Allocator.Error!void {
     // A scope entered without a rank of its own (`pushGeneralizationScope`)
     // generalizes nothing: its variables share the enclosing scope's rank and
     // are generalized when that scope is.
@@ -6571,7 +6561,7 @@ fn generalizeRank(self: *Self, env: *Env, roots: []const Var) Allocator.Error!vo
         try tails.appendSlice(self.gpa, self.generalizer.owned_tails.items);
         var reached: collections.DenseMapUnmanaged(Var, void) = .empty;
         defer reached.deinit(self.gpa);
-        if (!commit_all) try self.collectReachedVars(roots, &reached);
+        if (!commit_all) for (roots) |root| try self.collectReachedVars(&.{root.interface}, &reached);
         for (tails.items) |tail| {
             const resolved = self.types.resolveVar(tail);
             if (resolved.desc.content != .flex or !resolved.desc.flags.uncommitted_record_tail) continue;
@@ -6711,16 +6701,14 @@ fn commitUncommittedRecordTailsIn(self: *Self, root: Var, env: *Env) Allocator.E
     return tails.items.len != 0;
 }
 
-/// Whether any of `roots` is the type of a definition a `provides` entry
-/// names.
-fn rootsIncludeProvidedDef(self: *Self, roots: []const Var) bool {
+/// Whether any of `roots` is a definition a `provides` entry names. Another
+/// definition can have the same type, so the definition's own expression
+/// decides, not its type.
+fn rootsIncludeProvidedDef(self: *Self, roots: []const BoundaryRoot) bool {
     for (self.cir.provides_entries.items()) |provides_entry| {
         const def_idx = provides_entry.local_def orelse continue;
-        const def = self.cir.store.getDef(def_idx);
-        const def_root = self.types.resolveVar(ModuleEnv.varFrom(def.expr)).var_;
-        for (roots) |root| {
-            if (self.types.resolveVar(root).var_ == def_root) return true;
-        }
+        const def_expr = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
+        for (roots) |root| if (types_mod.sameOccurrence(root.owner, def_expr)) return true;
     }
     return false;
 }
@@ -9592,23 +9580,23 @@ fn noteInterpolationTie(self: *Self, problem_idx: problem.Problem.Idx) std.mem.A
 }
 
 /// The instantiated interpolation whose shared item type made this mismatch:
-/// the failed pair reaches the item type of a copy with two or more values,
-/// so the use gave those values different types. A mismatch found while
-/// relating one value to its item type is the value's own report.
+/// the failed pair is the item type itself of a copy with two or more values,
+/// so the use gave those values different types. The occurrence that failed
+/// decides, since an unrelated part of the use's type can have the item type's
+/// class. A mismatch found while relating one value to its item type is the value's own
+/// report.
 fn interpolationTieFor(self: *Self, mismatch: problem.TypeMismatch) ?InstantiatedInterpolationOwner {
     if (mismatch.context == .interpolation_part) return null;
-    const leaf = mismatch.leaf orelse return null;
+    const failed = self.unify_scratch.mismatch_evidence.leaf_occurrences orelse return null;
 
     if (self.instantiated_interpolation_owners.items.len == 0) return null;
-    const expected_root = self.types.resolveVar(leaf.expected_var).var_;
-    const actual_root = self.types.resolveVar(leaf.actual_var).var_;
     var index = self.instantiated_interpolation_owners.items.len;
     while (index > 0) {
         index -= 1;
         const entry = self.instantiated_interpolation_owners.items[index];
         if (entry.interpolation.interpolated_parts.len() < 2) continue;
-        const item_root = self.types.resolveVar(entry.interpolation.item_var).var_;
-        if (item_root != expected_root and item_root != actual_root) continue;
+        const item_var = entry.interpolation.item_var;
+        if (!types_mod.sameOccurrence(item_var, failed.expected) and !types_mod.sameOccurrence(item_var, failed.actual)) continue;
         if (!self.currentRelationRelatesUse(entry.use_expr)) continue;
         return entry;
     }
@@ -10590,9 +10578,10 @@ test "a frozen copy carries exactly the flags an instantiated copy carries" {
     try std.testing.expectEqual(original_flags, store.resolveVar(original).desc.flags);
 }
 
-test "a frozen copy is an unlisted-tags tail exactly when its original is" {
-    // The mark lives beside the descriptor rather than in its flags, and it
-    // decides whether a match on the frozen type is exhaustive.
+test "a type graph with an unlisted-tags tail is not frozen" {
+    // A row ending in one may still lift into the tail's declaration, which
+    // each use decides for itself. The mark lives beside the descriptor
+    // rather than in its flags, so the refusal must read it there.
     const TestEnv = @import("test/TestEnv.zig");
     var test_env = try TestEnv.initExprOpen("FrozenTail", "1.U64");
     defer test_env.deinit();
@@ -10601,15 +10590,16 @@ test "a frozen copy is an unlisted-tags tail exactly when its original is" {
     const marked = try store.freshFromContent(.{ .structure = .empty_tag_union });
     try store.markUnlistedTagsTail(marked);
     const unmarked = try store.freshFromContent(.{ .structure = .empty_tag_union });
-    const pair = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+    const refused = try store.freshFromContent(.{ .structure = .{ .tuple = .{
         .elems = try store.appendVars(&.{ marked, unmarked }),
     } } });
+    try std.testing.expectEqual(@as(?Var, null), try checker.freezeTypeGraph(refused));
 
-    const copy = (try checker.freezeTypeGraph(pair)).?;
+    const accepted = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ unmarked, unmarked }),
+    } } });
+    _ = (try checker.freezeTypeGraph(accepted)).?;
     defer store.thawFrozenClasses() catch unreachable; // no probe is open at scope exit, so thawing logs nothing and allocates nothing
-    const elems = store.sliceVars(store.resolveVar(copy).desc.content.structure.tuple.elems);
-    try std.testing.expect(store.isUnlistedTagsTail(elems[0]));
-    try std.testing.expect(!store.isUnlistedTagsTail(elems[1]));
 }
 
 test "an expected type a default chose reuses its pristine backup" {
@@ -11442,7 +11432,7 @@ fn normalizeRowUnion(self: *Self, row: Var, env: *Env) Allocator.Error!?RowLabel
         chain: while (true) {
             const resolved = self.types.resolveVar(current);
             for (parts.items) |part| {
-                if (part == resolved.var_) break :chain;
+                if (resolved.isRootedAt(part)) break :chain;
             }
             switch (resolved.desc.content) {
                 .alias => |alias| current = self.types.getAliasBackingVar(alias),
@@ -12576,7 +12566,7 @@ fn rejectPolymorphicRecursion(self: *Self) std.mem.Allocator.Error!void {
                     .from = from,
                     .to = to,
                     .record = record_index,
-                    .grows = node_variables.items[from] != given_root,
+                    .grows = !self.types.classHasRoot(node_variables.items[from], given_root),
                 });
             }
         }
@@ -13373,7 +13363,7 @@ fn validateNominalDeclArgumentGrowth(self: *Self) std.mem.Allocator.Error!void {
                 .flex, .rigid => {
                     var matched = false;
                     for (owner_formals, 0..) |formal, formal_position| {
-                        if (formal == arg_root.var_) {
+                        if (arg_root.isRootedAt(formal)) {
                             try flow_edges.append(self.gpa, .{
                                 .from_formal = formal_base[mention.from_slot] + @as(u32, @intCast(formal_position)),
                                 .to_formal = to_formal,
@@ -13535,7 +13525,7 @@ fn collectFormalOccurrences(
             .flex, .rigid => {
                 var matched = false;
                 for (formals, 0..) |formal, position| {
-                    if (formal == root.var_) {
+                    if (root.isRootedAt(formal)) {
                         found.insert(position);
                         matched = true;
                         break;
@@ -13680,7 +13670,14 @@ fn resolvePendingTupleAccess(
                 const elems = self.types.sliceVars(tuple.elems);
                 if (pending.elem_index < elems.len) {
                     const result = try self.unifyOwnedRelation(pending.result_var, elems[pending.elem_index], env, .none, .construction);
-                    return if (result.isEstablished()) .resolved else .rejected;
+                    if (result.isEstablished()) return .resolved;
+                    // The item is a part of the tuple's type, which other
+                    // values can share, so its region is no place in this
+                    // access.
+                    if (result == .problem) {
+                        self.problems.problems.items[@backingInt(result.problem)].type_mismatch.actual_region = self.cir.store.getExprRegion(pending.expr);
+                    }
+                    return .rejected;
                 } else {
                     _ = try self.problems.appendProblem(.{ .invalid_tuple_access = .{
                         .region = self.cir.store.getExprRegion(pending.expr),
@@ -14110,7 +14107,7 @@ fn whereMethodUseCallable(
     env: *Env,
 ) Allocator.Error!Var {
     const signature_resolved = self.types.resolveVar(signature_var);
-    const same_root = signature_resolved.var_ == self.types.resolveVar(use.fn_var).var_;
+    const same_root = self.types.callableHasRoot(use.fn_var, signature_resolved.var_);
     const signature_is_polarity_marker = switch (signature_resolved.desc.content) {
         .rigid => |sig_rigid| sig_rigid.name.eql(self.cir.idents.polarity_var),
         .flex, .alias, .field_presence, .structure, .err => false,
@@ -14174,15 +14171,12 @@ fn existingWhereMethodUse(
     {
         base.invariant("where-method use index named the wrong scheme-use record", .{});
     }
-    if (self.types.resolveVar(@as(Var, @fromBackingInt(@intCast(record.scheme_root)))).var_ !=
-        self.types.resolveVar(signature_var).var_)
-    {
+    if (!self.types.sameCallable(@fromBackingInt(@intCast(record.scheme_root)), signature_var)) {
         base.invariant("body constraint callable was matched to two where-method signatures", .{});
     }
     const pairs = self.cir.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
-    const signature_root = self.types.resolveVar(signature_var).var_;
     for (pairs) |pair| {
-        if (self.types.resolveVar(@as(Var, @fromBackingInt(@intCast(pair.old_var)))).var_ == signature_root) {
+        if (self.types.sameCallable(@fromBackingInt(@intCast(pair.old_var)), signature_var)) {
             return @fromBackingInt(@intCast(pair.fresh_var));
         }
     }
@@ -14218,6 +14212,7 @@ fn instantiateVarPolarized(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
     evidence: InstantiationEvidence,
 ) std.mem.Allocator.Error!Var {
     const trace = tracy.trace(@src());
@@ -14227,56 +14222,35 @@ fn instantiateVarPolarized(
     // is shared by every later reference at the same position. Instantiating
     // it again would copy the same variable-free structure, and a large record
     // alias referenced from many annotations is copied once per reference.
-    // Annotated structure is committed, so no relation can change it
-    // (design.md "Uncommitted Record Tails"). A shared instance is unified
-    // with every annotation that refers to it, so a mismatch against one of
-    // them can merge it into `.err`; it is then no longer ground and the next
-    // reference instantiates a fresh copy.
-    //
-    // The annotation node that refers to an instance joins its class, so an
-    // instance is shared only among references whose nodes belong to the same
-    // kind of graph (`SharedInstanceOwner`).
+    // The instance is frozen, so a mismatch against one annotation that refers
+    // to it leaves it as it is for the others. A host-boundary annotation's
+    // rows are the host's, so its instances are marked before they are frozen
+    // and shared only with other host-boundary annotations.
     const instance_key: PolarizedInstanceKey = .{
         .declaration = var_to_instantiate,
         .polarity_behavior = polarity_behavior,
         .polarity = polarity,
         .reach = reach,
+        .host_fixed = host_fixed,
     };
-    const shared_key: SharedInstanceKey = .{
-        .position = instance_key,
-        .owner = if (env.rank() == .generalized) .template else .use,
-    };
-    if (evidence == .none) {
-        if (self.ground_polarized_instances.get(shared_key)) |cached| {
-            if (try self.varIsGround(cached)) return cached;
-        }
+    const shares = evidence == .none and ground_sharing.enabled();
+    if (shares) {
+        if (self.ground_polarized_instances.get(instance_key)) |cached| return cached;
     }
     // An instance that is not ground still has ground subtrees, identical in
     // every instance at this position: the declaration's own ground subtrees,
-    // copied. The latest instance's ground subtrees that are still ground are
-    // read by the next instance instead of being copied again. An instance
-    // that reads all of them, and takes no copy from its context, has exactly
-    // those maximal ground subtrees, so the recorded ones stand for it too.
-    var shared_subtrees = self.shared_subtrees_scratch;
-    self.shared_subtrees_scratch = .empty;
-    defer {
-        shared_subtrees.clearRetainingCapacity();
-        if (self.shared_subtrees_scratch.capacity == 0) {
-            self.shared_subtrees_scratch = shared_subtrees;
-        } else {
-            shared_subtrees.deinit(self.gpa);
-        }
-    }
-    var reads_every_recorded_subtree = false;
-    if (evidence == .none) {
-        if (self.polarized_instance_subtrees.get(shared_key)) |entries| {
-            try self.groundSubtreeEntries(entries.items, &shared_subtrees);
-            reads_every_recorded_subtree = shared_subtrees.items.len == entries.items.len and
-                self.codec_instance_copies.len == 0 and
-                self.method_receiver_context.len == 0 and
-                self.typeDeclTemplateContext(var_to_instantiate).len == 0;
-        }
-    }
+    // copied and frozen. The next instance reads the latest instance's instead
+    // of copying them again. An instance that reads all of them, and takes no
+    // copy from its context, has exactly those maximal ground subtrees, so the
+    // recorded ones stand for it too.
+    const recorded_subtrees: ?[]const Instantiator.SharedSubtree = if (shares)
+        if (self.polarized_instance_subtrees.get(instance_key)) |entries| entries.items else null
+    else
+        null;
+    const reads_every_recorded_subtree = recorded_subtrees != null and
+        self.codec_instance_copies.len == 0 and
+        self.method_receiver_context.len == 0 and
+        self.typeDeclTemplateContext(var_to_instantiate).len == 0;
     var opened_marker_exts: std.ArrayListUnmanaged(Instantiator.OpenedMarkerExt) = .empty;
     defer opened_marker_exts.deinit(self.gpa);
     var instantiate_ctx = self.baseInstantiator(env.rank(), .fresh_flex);
@@ -14287,32 +14261,30 @@ fn instantiateVarPolarized(
     instantiate_ctx.preserved_marker_exts = self.alias_hidden_exts;
     instantiate_ctx.nominal_argument_position = .{ .context = self, .resolve = nominalArgumentPosition };
     instantiate_ctx.alias_argument_unused = .{ .context = self, .resolve = aliasArgumentUnused };
-    instantiate_ctx.shared_subtrees = shared_subtrees.items;
+    instantiate_ctx.shared_subtrees = recorded_subtrees orelse &.{};
+    instantiate_ctx.copy_frozen = host_fixed;
     var marker_choices_memo: Instantiator.MarkerChoicesMemo = .{ .sink = &self.polarized_marker_choice_items };
     self.polarizedMarkerChoices(&instantiate_ctx, instance_key, &marker_choices_memo);
     const instantiated = try self.instantiateVarHelp(var_to_instantiate, &instantiate_ctx, env, region_behavior, false, evidence);
     try self.recordPolarizedMarkerChoices(instance_key, &marker_choices_memo);
     try self.recordOpenedMarkerExts(opened_marker_exts.items, region_behavior);
-    if (evidence == .none) {
-        if (opened_marker_exts.items.len == 0 and try self.varIsGround(instantiated)) {
-            try self.ground_polarized_instances.put(self.gpa, shared_key, instantiated);
-            if (self.annotation_generation_is_retainable) {
-                try self.retainable_generation_shared_roots.append(self.gpa, instantiated);
-            }
+    if (host_fixed) try self.markHostFixedRows(instantiated);
+    if (shares) {
+        var marks = try self.computeGroundMarksKnowing(&.{instantiated}, null, .any);
+        defer self.releaseGroundMarks(&marks);
+        // Discarding a probe would drop the variables these keep.
+        std.debug.assert(!self.types.probeOpen());
+        if (opened_marker_exts.items.len == 0 and marks.isGround(self.types.resolveVar(instantiated).var_)) {
+            try self.freezeGroundClasses(&marks);
+            try self.ground_polarized_instances.put(self.gpa, instance_key, self.types.resolveVar(instantiated).var_);
+        } else if (reads_every_recorded_subtree) {
+            try self.debugAssertMaximalGroundSubtreeCopies(&marks, recorded_subtrees.?);
         } else {
-            const slot = try self.polarized_instance_subtrees.getOrPut(self.gpa, shared_key);
+            const slot = try self.polarized_instance_subtrees.getOrPut(self.gpa, instance_key);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
-            if (reads_every_recorded_subtree) {
-                try self.debugAssertMaximalGroundSubtreeCopies(instantiated, slot.value_ptr.items);
-            } else {
-                slot.value_ptr.clearRetainingCapacity();
-                try self.maximalGroundSubtreeCopies(instantiated, slot.value_ptr);
-                if (self.annotation_generation_is_retainable) {
-                    for (slot.value_ptr.items) |entry| {
-                        try self.retainable_generation_shared_roots.append(self.gpa, entry.copy);
-                    }
-                }
-            }
+            slot.value_ptr.clearRetainingCapacity();
+            try self.maximalGroundSubtreeCopies(&marks, slot.value_ptr);
+            try self.freezeGroundClasses(&marks);
         }
     }
     return instantiated;
@@ -14430,15 +14402,20 @@ fn walkGroundMarks(
         const index = entry.value_ptr.*;
         if (item.parent) |parent| try marks.edges.append(self.gpa, .{ .child = index, .parent = parent });
         if (entry.found_existing) continue;
+        // A frozen class is ground, and so is everything below it.
+        if (resolved.desc.flags.frozen) continue;
         if (known_ground) |known| if (known.get(resolved.var_)) |copy| switch (stop) {
             .any => continue,
             .copied => if (copy != .none) continue,
         };
+        if (self.types.mayStillLift(resolved)) marks.ground.items[index] = false;
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => marks.ground.items[index] = false,
             .alias => |alias| {
                 try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .parent = index });
-                for (self.types.sliceAliasArgs(alias)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
+                // The hidden row parameters too: every part of a frozen type
+                // is frozen, and one that is not closed rules the type out.
+                for (self.types.sliceAliasAllArgs(alias)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
             },
             .structure => |flat_type| switch (flat_type) {
                 .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try pending.append(self.gpa, .{ .var_ = elem, .parent = index }),
@@ -14447,6 +14424,9 @@ fn walkGroundMarks(
                     for (self.types.sliceNominalArgs(nominal)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
                 },
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    // A use still decides an unbound effect, and an effect
+                    // other functions flow into can still be decided by them.
+                    if (flat_type == .fn_unbound or func.effect_deps.len() != 0) marks.ground.items[index] = false;
                     for (self.types.sliceVars(func.args)) |arg| try pending.append(self.gpa, .{ .var_ = arg, .parent = index });
                     try pending.append(self.gpa, .{ .var_ = func.ret, .parent = index });
                 },
@@ -14501,11 +14481,9 @@ fn walkGroundMarks(
 
 /// The copies `instantiateVarPolarized`'s last instantiation made of the
 /// declaration's subtrees that are ground and maximal: their instance var is
-/// ground and reached from a var that is not.
+/// ground and reached from a var that is not. `marks` are the instance's.
 /// Sharing those roots shares everything below them.
-fn maximalGroundSubtreeCopies(self: *Self, instance_root: Var, entries: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
-    var marks = try self.computeGroundMarksKnowing(&.{instance_root}, null, .any);
-    defer self.releaseGroundMarks(&marks);
+fn maximalGroundSubtreeCopies(self: *Self, marks: *const GroundMarks, entries: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
     errdefer entries.clearRetainingCapacity();
     var copies = self.var_map.iterator();
     while (copies.next()) |copy| {
@@ -14523,19 +14501,19 @@ fn maximalGroundSubtreeCopies(self: *Self, instance_root: Var, entries: *std.Arr
 }
 
 /// Debug builds verify that `recorded` is what `maximalGroundSubtreeCopies`
-/// finds for `instance_root`, the instance `instantiateVarPolarized` just made
-/// by reading every one of them.
-fn debugAssertMaximalGroundSubtreeCopies(self: *Self, instance_root: Var, recorded: []const Instantiator.SharedSubtree) Allocator.Error!void {
+/// finds for the instance `instantiateVarPolarized` just made by reading every
+/// one of them, whose ground marks are `marks`.
+fn debugAssertMaximalGroundSubtreeCopies(self: *Self, marks: *const GroundMarks, recorded: []const Instantiator.SharedSubtree) Allocator.Error!void {
     if (builtin.mode != .debug) return;
     var found: std.ArrayListUnmanaged(Instantiator.SharedSubtree) = .empty;
     defer found.deinit(self.gpa);
-    try self.maximalGroundSubtreeCopies(instance_root, &found);
+    try self.maximalGroundSubtreeCopies(marks, &found);
     var matches = found.items.len == recorded.len;
     for (found.items) |entry| {
         if (!matches) break;
         matches = for (recorded) |known| {
-            if (self.types.resolveVar(known.source).var_ == self.types.resolveVar(entry.source).var_ and
-                self.types.resolveVar(known.copy).var_ == self.types.resolveVar(entry.copy).var_) break true;
+            if (self.types.sameClass(known.source, entry.source) and
+                self.types.sameClass(known.copy, entry.copy)) break true;
         } else false;
     }
     if (!matches) {
@@ -14543,15 +14521,13 @@ fn debugAssertMaximalGroundSubtreeCopies(self: *Self, instance_root: Var, record
     }
 }
 
-/// Append to `kept` the entries whose copies are still ground types.
-fn groundSubtreeEntries(self: *Self, entries: []const Instantiator.SharedSubtree, kept: *std.ArrayListUnmanaged(Instantiator.SharedSubtree)) Allocator.Error!void {
-    var marks = self.takeGroundMarks();
-    defer self.releaseGroundMarks(&marks);
-    try marks.pending.ensureUnusedCapacity(self.gpa, entries.len);
-    for (entries) |entry| marks.pending.appendAssumeCapacity(.{ .var_ = entry.copy, .parent = null });
-    try self.walkGroundMarks(&marks, null, .any);
-    for (entries) |entry| {
-        if (marks.isGround(self.types.resolveVar(entry.copy).var_)) try kept.append(self.gpa, entry);
+/// Freeze every ground class `marks` found, so each later copy of a type that
+/// reaches one shares it (design.md "Shared Ground Types").
+fn freezeGroundClasses(self: *Self, marks: *const GroundMarks) Allocator.Error!void {
+    if (!ground_sharing.enabled()) return;
+    for (marks.order.items, marks.ground.items) |var_, ground| {
+        if (!ground or self.types.resolveVar(var_).desc.flags.frozen) continue;
+        try self.types.freezeClass(var_);
     }
 }
 
@@ -14602,26 +14578,8 @@ const PolarizedInstanceKey = struct {
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
-};
-
-/// Which graph the annotation nodes that read a shared instance belong to.
-/// Each such node joins the instance's class, and a merged class holds the
-/// lower of the two ranks.
-const SharedInstanceOwner = enum {
-    /// A reference generated at generalized rank, inside a type declaration:
-    /// the instance is part of that declaration's template, which every use
-    /// of the declaration copies.
-    template,
-    /// A reference generated at a scope's own rank: the instance is a
-    /// monotype, which settles at `outermost` like every ground type and is
-    /// read where it stands.
-    use,
-};
-
-/// The key of an instance that references share (`instantiateVarPolarized`).
-const SharedInstanceKey = struct {
-    position: PolarizedInstanceKey,
-    owner: SharedInstanceOwner,
+    /// Whether the instance's tag rows are the host's (`markHostFixedRows`).
+    host_fixed: bool,
 };
 
 /// Record alias markers an annotation-position instantiation resolved open,
@@ -14752,7 +14710,10 @@ const ExpectedTypeBackup = struct {
 /// never unify with a shared copy directly (see `AnnoVars.backup_shared`), so
 /// it stays pristine.
 fn expectedTypeBackup(self: *Self, expected_var: Var, env: *Env) std.mem.Allocator.Error!ExpectedTypeBackup {
-    const hash = try self.groundTypeHash(expected_var);
+    // A frozen class never changes, so its anchor already is the copy.
+    const expected = self.types.resolveVar(expected_var);
+    if (expected.desc.flags.frozen) return .{ .var_ = expected.var_, .shared = true };
+    const hash = if (ground_sharing.enabled()) try self.groundTypeHash(expected_var) else null;
     if (hash) |key| {
         if (self.ground_expected_backups.get(key)) |cached| {
             if (try self.groundTypesIdentical(expected_var, cached)) return .{ .var_ = cached, .shared = true };
@@ -14777,9 +14738,9 @@ fn retainedAnnotationBackup(self: *Self, annotation_idx: CIR.Annotation.Idx) ?Ex
     return .{ .var_ = scheme_var, .shared = true };
 }
 
-/// A structural hash of a ground type, or null when any variable leaf is
-/// reachable. Equal ground types hash equally; `groundTypesIdentical`
-/// decides equality.
+/// A structural hash of a ground type, or null when any variable leaf or a
+/// row that may still lift (`Store.mayStillLift`) is reachable. Equal ground
+/// types hash equally; `groundTypesIdentical` decides equality.
 fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
     var hasher = std.hash.Wyhash.init(0);
     const pending = &self.ground_hash_pending;
@@ -14796,6 +14757,7 @@ fn groundTypeHash(self: *Self, var_: Var) std.mem.Allocator.Error!?u64 {
             continue;
         }
         visit.value_ptr.* = @intCast(seen.count() - 1);
+        if (self.types.mayStillLift(resolved)) return null;
         std.hash.autoHash(&hasher, @as(u16, @bitCast(resolved.desc.flags.copied())));
         std.hash.autoHash(&hasher, self.types.isUnlistedTagsTail(resolved.var_));
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
@@ -15042,8 +15004,9 @@ fn instantiateVarWithSubsPolarized(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
 ) std.mem.Allocator.Error!Var {
-    return self.instantiateVarWithSubsPolarizedFromScheme(var_to_instantiate, var_to_instantiate, subs, &.{}, env, region_behavior, polarity_behavior, polarity, reach, .instantiation);
+    return self.instantiateVarWithSubsPolarizedFromScheme(var_to_instantiate, var_to_instantiate, subs, &.{}, env, region_behavior, polarity_behavior, polarity, reach, host_fixed, .instantiation);
 }
 
 /// A constructor projection changes the structural copy root, not the source
@@ -15063,6 +15026,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
     polarity_behavior: PolarityVarBehavior,
     polarity: Polarity,
     reach: Instantiator.AdapterReach,
+    host_fixed: bool,
     purpose: NominalOpeningPurpose,
 ) std.mem.Allocator.Error!Var {
     const trace = tracy.trace(@src());
@@ -15079,6 +15043,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
     instantiate_ctx.nominal_argument_position = .{ .context = self, .resolve = nominalArgumentPosition };
     instantiate_ctx.alias_argument_unused = .{ .context = self, .resolve = aliasArgumentUnused };
     instantiate_ctx.shared_subtrees = var_subs;
+    instantiate_ctx.copy_frozen = host_fixed;
     if (purpose == .diagnostic) {
         self.var_map.clearRetainingCapacity();
         for (var_subs) |sub| try self.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
@@ -15092,6 +15057,7 @@ fn instantiateVarWithSubsPolarizedFromScheme(
         .polarity_behavior = polarity_behavior,
         .polarity = polarity,
         .reach = reach,
+        .host_fixed = host_fixed,
     };
     var marker_choices_memo: Instantiator.MarkerChoicesMemo = .{ .sink = &self.polarized_marker_choice_items };
     self.polarizedMarkerChoices(&instantiate_ctx, instance_key, &marker_choices_memo);
@@ -15225,7 +15191,8 @@ fn instantiateVarHelpFromScheme(
         // requirement callables (design.md "Deferred requirement
         // callables"): a replayed use never reads them.
         self.scratch_deferred_slots.clearRetainingCapacity();
-        if (instantiator.skip_generalized_reachability and evidence == .value_use and
+        if (ground_sharing.enabled() and
+            instantiator.skip_generalized_reachability and evidence == .value_use and
             instantiator.share_vars.len == 0 and instantiator.shared_subtrees.len == 0 and
             self.probe_depth == 0 and !self.commit_probe_active and
             !try self.moduleDeclaresLocalMethods())
@@ -15606,8 +15573,11 @@ inline fn registerInstantiatedVar(
         }
     }
 
-    // Add to pool
-    try env.var_pool.addVarToRank(fresh_var, fresh_resolved.word.rank);
+    // A substituted argument can be a frozen class, which no generalization
+    // boundary reaches; every other copy joins its rank's pool.
+    if (!fresh_resolved.word.flags().frozen) {
+        try env.var_pool.addVarToRank(fresh_var, fresh_resolved.word.rank);
+    }
 
     self.var_regions.setOrigin(ctx.copy_origins, fresh_var, old);
 }
@@ -15801,6 +15771,14 @@ fn freshFromContentAtRank(
     try self.setVarRegion(var_, new_region);
     try env.var_pool.addVarToRank(var_, rank);
     return var_;
+}
+
+/// Create another occurrence of the type `var_` is an occurrence of. A write
+/// aimed at it, such as mismatch poisoning, changes it alone.
+fn freshOccurrence(self: *Self, var_: Var, new_region: Region) Allocator.Error!Var {
+    const occurrence = try self.types.freshRedirect(var_);
+    try self.setVarRegion(occurrence, new_region);
+    return occurrence;
 }
 
 /// Create a bool var
@@ -17057,7 +17035,7 @@ fn settlePendingLiteralsAt(self: *Self, env: *Env, scope: PendingLiteralScope, d
             _ = try self.unify(conversion.value_ptr.constrained_var, flex_var, env);
         } else {
             const determined_against: ?Var = for (self.determined_literal_vars.items[determined_top..]) |determined_var| {
-                if (self.types.resolveVar(determined_var).var_ == type_root) break determined_var;
+                if (self.types.classHasRoot(determined_var, type_root)) break determined_var;
             } else null;
             conversion.value_ptr.* = .{
                 .occurrence_var = occurrence_var,
@@ -18011,7 +17989,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
 
     try self.finalizePlatformRequirementSolutions();
     try self.extendSubstitutionsWithLateSettledRequirements();
-    try self.finishDispatchReplayFreezes();
+    try self.finishFreezes();
     try self.withdrawUnavailableConditionWarnings();
     try self.withdrawSupersededLiteralDefaultWarnings();
     self.decidePendingStrMethodHints();
@@ -18909,16 +18887,17 @@ fn validationNeedsEnclosingEvidence(self: *Self, validation: hoist_roots.Pattern
     if (constrained.items.len == 0) return false;
 
     const Reaches = struct {
+        types: *const types_mod.Store,
         targets: []const Var,
         fn stop(reaches: @This(), class: Var, _: types_mod.Descriptor) Allocator.Error!bool {
-            for (reaches.targets) |target| if (target == class) return true;
+            for (reaches.targets) |target| if (reaches.types.variableHasRoot(target, class)) return true;
             return false;
         }
     };
     const enclosing = self.hoist_validation_enclosing.get(validation.scrutinee_pattern) orelse
         hoistSelectionInvariant("a refutable destructure validation root has no recorded enclosing bindings");
     for (self.hoist_validation_enclosing_patterns.items[enclosing.start..][0..enclosing.len]) |binding| {
-        if (try self.findInTypeGraph(ModuleEnv.varFrom(binding), Reaches{ .targets = constrained.items })) return true;
+        if (try self.findInTypeGraph(ModuleEnv.varFrom(binding), Reaches{ .types = self.types, .targets = constrained.items })) return true;
     }
     return false;
 }
@@ -19320,7 +19299,7 @@ const NonConcreteHoistedTypeScan = struct {
             }
         };
         const resolved = self.types.resolveVar(node.var_);
-        std.debug.assert(resolved.var_ == node.var_);
+        std.debug.assert(resolved.isRootedAt(node.var_));
         const concrete = try self.hoistedConstTypeComponents(
             node.purpose,
             node.walk,
@@ -20877,18 +20856,16 @@ fn ownDispatchRelation(expr: CIR.Expr.Idx) problem.RelationOwner {
 /// conversions own it through their checked literal plan.
 fn constraintSourceExpr(
     self: *Self,
-    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
 ) ?CIR.Expr.Idx {
     if (self.instantiatedConstraintUseExpr(constraint)) |expr_idx| return expr_idx;
     if (constraintIntroExpr(constraint)) |expr_idx| return expr_idx;
     const literal_kind = constraint.origin.literalKind() orelse return null;
     if (literal_kind == .interpolation) return null;
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
     var pattern_failure_expr: ?CIR.Expr.Idx = null;
 
     for (self.cir.store.literalDispatchPlans()) |plan| {
-        if (!self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) continue;
+        if (!literalDispatchPlanMatchesConstraint(plan, constraint)) continue;
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
         if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) {
             return @fromBackingInt(@intCast(plan.node_idx));
@@ -20995,8 +20972,8 @@ fn copiedRequirementFailure(
         const constraints_range = contentConstraintRange(self.types.resolveVar(receiver).desc.content) orelse continue;
         for (self.types.sliceStaticDispatchConstraints(constraints_range)) |scheme_constraint| {
             const fn_root = self.types.resolveVar(scheme_constraint.fn_var).var_;
-            if (fn_root == source_fn_root) {
-                failure.string_literal_region = self.stringLiteralRegionForDispatcher(scheme_constraint, receiver);
+            if (self.types.callableHasRoot(scheme_constraint.fn_var, source_fn_root)) {
+                failure.string_literal_region = self.stringLiteralRegionOfConversion(scheme_constraint);
                 continue;
             }
             if (failure.copied.shared_method != null) continue;
@@ -21086,7 +21063,7 @@ fn callableRelatesTypeVariables(
     const receiver_root = self.types.resolveVar(receiver).var_;
     var iter = callable_vars.constKeyIterator();
     while (iter.next()) |var_| {
-        if (var_ != receiver_root and vars.contains(var_)) return true;
+        if (!self.types.variableHasRoot(var_, receiver_root) and vars.contains(var_)) return true;
     }
     return false;
 }
@@ -21098,7 +21075,7 @@ fn sharedMethodUses(self: *Self, method_name: Ident.Idx, fn_root: Var) ?problem.
     var second: ?Region = null;
     var uses = self.own_dispatch_exprs.constIterator();
     while (uses.next()) |use| {
-        if (self.types.resolveVar(use.key_ptr.*).var_ != fn_root) continue;
+        if (!self.types.callableHasRoot(use.key_ptr.*, fn_root)) continue;
         const region = self.cir.store.getExprRegion(use.value_ptr.*);
         if (first == null or region.start.offset < first.?.start.offset) {
             second = first;
@@ -21343,17 +21320,14 @@ fn endEvaluatedOperandsAtLateErroneousOperands(self: *Self) Allocator.Error!void
 }
 
 fn literalDispatchPlanMatchesConstraint(
-    self: *Self,
     plan: LiteralDispatchPlan,
     constraint: StaticDispatchConstraint,
-    dispatcher_root: Var,
 ) bool {
     const plan_kind = literalPlanKind(constraint.origin.literalKind() orelse return false) orelse return false;
     // The raw callable is the literal occurrence's stable identity. Distinct
-    // occurrences may share both a receiver root and a callable equivalence
-    // class after unification, so either resolved root would conflate owners.
-    return plan.fnVar() == constraint.fn_var and
-        self.literalDispatchPlanMatches(plan, plan_kind, dispatcher_root);
+    // occurrences may share both a receiver class and a callable class after
+    // unification, so either class would conflate owners.
+    return plan.dispatchKind() == plan_kind and plan.fnVar() == constraint.fn_var;
 }
 
 /// The dispatch plan kind that records literals of `kind`. An interpolation
@@ -21374,7 +21348,7 @@ fn literalDispatchPlanMatches(
     dispatcher_root: Var,
 ) bool {
     return plan.dispatchKind() == plan_kind and
-        self.types.resolveVar(@fromBackingInt(@intCast(plan.target_var))).var_ == dispatcher_root;
+        self.types.classHasRoot(@fromBackingInt(@intCast(plan.target_var)), dispatcher_root);
 }
 
 fn matchingLiteralDispatchPlan(
@@ -21391,14 +21365,12 @@ fn matchingLiteralDispatchPlan(
 
 fn literalPatternFailureExprForConstraint(
     self: *Self,
-    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
 ) ?CIR.Expr.Idx {
     const literal_kind = constraint.origin.literalKind() orelse return null;
     if (literal_kind == .interpolation) return null;
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
     for (self.cir.store.literalDispatchPlans()) |plan| {
-        if (!self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) continue;
+        if (!literalDispatchPlanMatchesConstraint(plan, constraint)) continue;
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
         if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) continue;
         const raw = plan.patternFailureOwner(&self.cir.store) orelse continue;
@@ -21426,25 +21398,21 @@ const LiteralFailureOccurrences = struct {
 
 /// Collect every source occurrence of the literal relation whose callable
 /// resolves to `fn_root`: each literal of this module whose conversion plan
-/// names that relation, and of kind `plan_kind` targeting `dispatcher_root`
-/// when given. Merged literal relations unify their callables, so the
-/// relation names every literal merged into it.
+/// names that relation, and of kind `plan_kind` when given. Merged literal
+/// relations unify their callables, so the relation names every literal merged
+/// into it.
 fn collectLiteralFailureOccurrences(
     self: *Self,
     occurrences: *LiteralFailureOccurrences,
     fn_root: Var,
     plan_kind: ?LiteralDispatchPlan.Kind,
-    dispatcher_root: ?Var,
 ) Allocator.Error!void {
     for (self.cir.store.literalDispatchPlans()) |plan| {
         if (plan_kind) |kind| {
             if (plan.dispatchKind() != kind) continue;
         }
-        if (dispatcher_root) |root| {
-            if (self.types.resolveVar(@fromBackingInt(@intCast(plan.target_var))).var_ != root) continue;
-        }
         const plan_fn_var = plan.fnVar() orelse continue;
-        if (self.types.resolveVar(plan_fn_var).var_ != fn_root) continue;
+        if (!self.types.callableHasRoot(plan_fn_var, fn_root)) continue;
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
         if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) {
             try occurrences.exprs.append(self.gpa, @fromBackingInt(@intCast(plan.node_idx)));
@@ -21482,14 +21450,13 @@ fn poisonLiteralFailureOwners(
     self: *Self,
     deferred: DeferredConstraintCheck,
 ) Allocator.Error!bool {
-    const dispatcher_root = self.types.resolveVar(deferred.var_).var_;
     var occurrences: LiteralFailureOccurrences = .{};
     defer occurrences.deinit(self.gpa);
 
     for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |literal_constraint| {
         const plan_kind = literalPlanKind(literal_constraint.origin.literalKind() orelse continue) orelse continue;
         const literal_fn_root = self.types.resolveVar(literal_constraint.fn_var).var_;
-        try self.collectLiteralFailureOccurrences(&occurrences, literal_fn_root, plan_kind, dispatcher_root);
+        try self.collectLiteralFailureOccurrences(&occurrences, literal_fn_root, plan_kind);
     }
 
     try self.rejectLiteralFailureOccurrences(&occurrences);
@@ -21541,7 +21508,7 @@ fn poisonSourceLiteralConversionFailure(
 
     var occurrences: LiteralFailureOccurrences = .{};
     defer occurrences.deinit(self.gpa);
-    try self.collectLiteralFailureOccurrences(&occurrences, self.types.resolveVar(fn_var).var_, plan_kind, null);
+    try self.collectLiteralFailureOccurrences(&occurrences, self.types.resolveVar(fn_var).var_, plan_kind);
     if (occurrences.isEmpty()) return false;
     try self.rejectLiteralFailureOccurrences(&occurrences);
     return true;
@@ -21553,7 +21520,7 @@ fn literalDispatchPlanKindForFn(self: *Self, fn_var: Var) ?LiteralDispatchPlan.K
     const fn_root = self.types.resolveVar(fn_var).var_;
     for (self.cir.store.literalDispatchPlans()) |plan| {
         const plan_fn_var = plan.fnVar() orelse continue;
-        if (self.types.resolveVar(plan_fn_var).var_ == fn_root) return plan.dispatchKind();
+        if (self.types.callableHasRoot(plan_fn_var, fn_root)) return plan.dispatchKind();
     }
     return null;
 }
@@ -21563,7 +21530,7 @@ fn deferredConstraintFailureExpr(self: *Self, deferred: DeferredConstraintCheck)
 
     for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
         if (constraint.origin.literalKind() == null) continue;
-        if (self.literalPatternFailureExprForConstraint(deferred.var_, constraint)) |expr_idx| return expr_idx;
+        if (self.literalPatternFailureExprForConstraint(constraint)) |expr_idx| return expr_idx;
     }
     return null;
 }
@@ -21691,11 +21658,10 @@ fn inheritDeferredConstraintFailureExpr(
 
 fn poisonConstraintFailureSource(
     self: *Self,
-    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     explicit_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
-    const expr_idx = explicit_expr orelse self.constraintSourceExpr(dispatcher_var, constraint) orelse return;
+    const expr_idx = explicit_expr orelse self.constraintSourceExpr(constraint) orelse return;
     const expr_kind = self.cir.store.exprKind(expr_idx);
     if (expr_kind == .e_runtime_error) return;
     if (expr_kind == .e_lambda or expr_kind == .e_closure) {
@@ -21730,7 +21696,7 @@ fn recordRejectedInstantiations(self: *Self, constraint: StaticDispatchConstrain
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const instantiation_expr = dispatcher.instantiation_expr.get() orelse continue;
         const carries_relation = for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |candidate| {
-            if (self.types.resolveVar(candidate.fn_var).var_ == relation_root) break true;
+            if (self.types.callableHasRoot(candidate.fn_var, relation_root)) break true;
         } else false;
         if (carries_relation) try self.rejected_instantiation_exprs.put(self.gpa, instantiation_expr, {});
     }
@@ -21768,7 +21734,7 @@ fn rejectedRequirementInstantiatedElsewhere(
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const instantiation_expr = dispatcher.instantiation_expr.get() orelse continue;
         const carries_relation = for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |candidate| {
-            if (self.types.resolveVar(candidate.fn_var).var_ == relation_root) break true;
+            if (self.types.callableHasRoot(candidate.fn_var, relation_root)) break true;
         } else false;
         if (!carries_relation) continue;
         if (instantiation_expr == owner) return false;
@@ -21874,7 +21840,7 @@ fn poisonConstraintFailure(
     // loop's dispatch retires no expression: the loop's checked iterator
     // evidence carries the rejection, and its iterable is a valid value.
     if (self.dispatchSiteOf(constraint)) |site| switch (site.kind) {
-        .own, .own_derived => return self.poisonConstraintFailureSource(dispatcher_var, constraint, site.expr),
+        .own, .own_derived => return self.poisonConstraintFailureSource(constraint, site.expr),
         .loop_derived => return,
         // The entry decides where a copy a call's callee use made fails.
         .use_owned => {},
@@ -21885,7 +21851,7 @@ fn poisonConstraintFailure(
     // literal's type.
     if (try self.poisonSourceLiteralConversionFailure(dispatcher_var, constraint)) return;
     if (explicit_expr) |expr_idx| {
-        return self.poisonConstraintFailureSource(dispatcher_var, constraint, expr_idx);
+        return self.poisonConstraintFailureSource(constraint, expr_idx);
     }
     // A dispatch introduced directly by a source expression, and never copied
     // out of a scheme, is owned by that expression even when it shares its
@@ -21894,31 +21860,28 @@ fn poisonConstraintFailure(
     // operator is the expression that cannot run.
     if (constraint.origin != .where_clause and !self.constraintWasInstantiated(constraint)) {
         if (constraintIntroExpr(constraint)) |expr_idx| {
-            return self.poisonConstraintFailureSource(dispatcher_var, constraint, expr_idx);
+            return self.poisonConstraintFailureSource(constraint, expr_idx);
         }
     }
 
     // An ownerless definition-site replay can precede an owned instantiation
     // replay for the same solved obligation. Resolve that ownership only on the
-    // failure path, matching both receiver and method roots so unrelated
-    // constraints on the same type cannot acquire each other's owners.
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
+    // failure path, by the obligation's callable: unrelated constraints can
+    // have one receiver type, and must not acquire each other's owners.
     const fn_root = self.types.resolveVar(constraint.fn_var).var_;
     var found_owner = false;
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        if (self.types.resolveVar(deferred.var_).var_ != dispatcher_root) continue;
-
         var owns_relation = false;
         for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |candidate| {
             if (!candidate.fn_name.eql(constraint.fn_name)) continue;
-            if (self.types.resolveVar(candidate.fn_var).var_ != fn_root) continue;
+            if (!self.types.callableHasRoot(candidate.fn_var, fn_root)) continue;
             owns_relation = true;
             break;
         }
         if (!owns_relation) continue;
 
         if (explicitDeferredConstraintFailureExpr(deferred)) |owner_expr| {
-            try self.poisonConstraintFailureSource(dispatcher_var, constraint, owner_expr);
+            try self.poisonConstraintFailureSource(constraint, owner_expr);
             found_owner = true;
         } else if (try self.poisonLiteralFailureOwners(deferred)) {
             found_owner = true;
@@ -21926,7 +21889,7 @@ fn poisonConstraintFailure(
     }
 
     if (!found_owner) {
-        try self.poisonConstraintFailureSource(dispatcher_var, constraint, null);
+        try self.poisonConstraintFailureSource(constraint, null);
     }
 }
 
@@ -22280,7 +22243,7 @@ fn judgeAmbiguityCandidate(
 /// instance reaches.
 fn isFinalCodecInstanceCopy(self: *Self, resolved_var: Var) bool {
     for (self.final_codec_instance_copy_pairs.items) |pair| {
-        if (self.types.resolveVar(pair.copy).var_ == resolved_var) return true;
+        if (self.types.variableHasRoot(pair.copy, resolved_var)) return true;
     }
     return false;
 }
@@ -22359,7 +22322,7 @@ fn receiverIsInstantiatedArgument(
 
     for (self.types.sliceVars(func.args)) |arg| {
         const arg_resolved = self.unwrapAliasResolvedVar(arg);
-        if (arg_resolved.var_ == resolved_var) return true;
+        if (arg_resolved.isRootedAt(resolved_var)) return true;
         if (contentConstraintRange(arg_resolved.desc.content) == null) continue;
         if (!try visited.testAndInsert(arg_resolved.var_)) {
             try queue.append(self.gpa, arg_resolved.var_);
@@ -22376,7 +22339,7 @@ fn receiverIsInstantiatedArgument(
             var iter = reached.constKeyIterator();
             while (iter.next()) |reached_var| {
                 const candidate = self.unwrapAliasResolvedVar(reached_var);
-                if (candidate.var_ == resolved_var) return true;
+                if (candidate.isRootedAt(resolved_var)) return true;
                 if (contentConstraintRange(candidate.desc.content) == null) continue;
                 if (!try visited.testAndInsert(candidate.var_)) {
                     try queue.append(self.gpa, candidate.var_);
@@ -23116,7 +23079,7 @@ fn collectReachableVarsExcluding(
             const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = excluded };
             if (self.scheme_relation_reachability.contains(visit)) continue;
             try self.scheme_relation_reachability.put(visit, {});
-            if (resolved.var_ == excluded) continue;
+            if (resolved.isRootedAt(excluded)) continue;
         } else if (out.contains(resolved.var_)) continue;
         try out.insert(resolved.var_);
 
@@ -24181,6 +24144,7 @@ fn processRequiresTypes(self: *Self, env: *Env) std.mem.Allocator.Error!void {
         try self.generateAnnoTypeInPlace(required_type.type_anno, env, .{ .annotation = .{
             .where = null,
             .opening = .as_written,
+            .host_fixed = false,
         } }, .pos);
     }
 }
@@ -24331,6 +24295,28 @@ fn instantiatePlatformRequirementUses(self: *Self, env: *Env) Allocator.Error!vo
     }
 }
 
+/// Whether `constraint` is one of two copies of a requirement that the
+/// platform's one use of a definition made, and the other copy was rejected.
+/// The use instantiates the definition's scheme twice: `finishDef` relates one
+/// instance to the platform's requirement, and `instantiatePlatformRequirementUses`
+/// makes the other for the invocation. Only failure paths ask.
+fn rejectedInPlatformUse(self: *const Self, constraint: StaticDispatchConstraint) bool {
+    if (self.platform_use_copies.items.len == 0) return false;
+    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
+    for (self.platform_requirement_solutions.items) |solution| {
+        const record = self.cir.scheme_uses.items()[solution.scheme_use orelse continue];
+        for (self.cir.scheme_use_pairs.items()[record.pairs_start..][0..record.pairs_len]) |pair| {
+            const invoked: Var = @fromBackingInt(@intCast(pair.fresh_var));
+            for (self.platform_use_copies.items) |related| {
+                if (!self.types.sameClass(related.scheme_var, @fromBackingInt(@intCast(pair.old_var)))) continue;
+                if (self.types.callableHasRoot(invoked, fn_root) and self.types.varStaticDispatchRejected(related.copy)) return true;
+                if (self.types.callableHasRoot(related.copy, fn_root) and self.types.varStaticDispatchRejected(invoked)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn instantiatePlatformRequiredType(
     self: *Self,
     input: PlatformRequirementInput,
@@ -24379,7 +24365,7 @@ fn instantiatePlatformRequiredType(
         if (alias_var_substitutions.get(platform_var)) |app_type_var| {
             const resolved_app_type = self.types.resolveVar(app_type_var).var_;
             if (builtin.mode == .debug) {
-                std.debug.assert(self.types.resolveVar(slot_var.*).var_ == resolved_app_type);
+                std.debug.assert(self.types.classHasRoot(slot_var.*, resolved_app_type));
             }
             slot_var.* = resolved_app_type;
             continue;
@@ -24703,7 +24689,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     try self.verifyPredeclaredSchemeUsesRecorded();
     try self.finalizeBindingSchemeNodes();
     try self.extendSubstitutionsWithLateSettledRequirements();
-    try self.finishDispatchReplayFreezes();
+    try self.finishFreezes();
     try self.withdrawUnavailableConditionWarnings();
     self.decidePendingStrMethodHints();
 
@@ -24971,6 +24957,13 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.m
                 .none,
             );
             self.instantiation_source_expr = previous_source;
+            if (definition_use != definition_var) {
+                try self.platform_use_copies.ensureUnusedCapacity(self.gpa, self.var_map.count());
+                var copies = self.var_map.iterator();
+                while (copies.next()) |copy| {
+                    self.platform_use_copies.appendAssumeCapacity(.{ .scheme_var = copy.key_ptr.*, .copy = copy.value_ptr.* });
+                }
+            }
             const relation = try self.unifyInContext(
                 required.expected_var,
                 definition_use,
@@ -25321,7 +25314,6 @@ fn predeclareAnnotationSchemeHelp(
         env.var_pool.generalizesInnermostScope() and
         self.cir.store.getAnnotation(annotation_idx).where == null and
         !self.host_boundary_annotations.contains(annotation_idx);
-    self.retainable_generation_shared_roots.clearRetainingCapacity();
     const generation_pool_start = env.var_pool.getVarsForRank(env.rank()).len;
     const generation_deferred_start = env.deferred_static_dispatch_constraints.len();
     // An annotation checks no expression or pattern, so it records no field
@@ -25366,16 +25358,15 @@ fn predeclareAnnotationSchemeHelp(
 
     // The scope's pool holds only the generation's classes until the scheme
     // is copied below.
-    const generation_recorded_shared = self.retainable_generation_shared_roots.items.len != 0;
     const retained: ?VarRange = if (generation_only_built_types and shared_vars.items.len == 0)
         try self.retainGenerationVars(env, generation_pool_start)
     else
         null;
     // A retained generation's own classes take their rank from the body
-    // that takes them over, so this scope has nothing to generalize in
-    // them. What the generation recorded for later references to read is
-    // not retained and settles with this scope.
-    if (retained != null and !generation_recorded_shared) {
+    // that takes them over, and the ground types it shares with later
+    // references are already at `outermost`, so this scope has nothing to
+    // generalize in either.
+    if (retained != null) {
         env.var_pool.shrinkRank(env.rank(), generation_pool_start);
     }
 
@@ -25405,7 +25396,7 @@ fn predeclareAnnotationSchemeHelp(
     }
     self.unify_scratch.clearPersistentOpenings();
     try self.linkDeferredUsesFrom(env.rank());
-    try self.generalizeRank(env, &.{scheme_var});
+    try self.generalizeRank(env, &.{.{ .owner = scheme_var, .interface = scheme_var }});
     // Problems raised here are discarded below; the annotation's own check
     // reports them against the def. A retained generation wrote no `where`
     // requirement and copied none, and every row it built was validated as
@@ -25495,18 +25486,15 @@ fn debugAssertNothingToDeduplicate(self: *Self, scheme_var: Var) Allocator.Error
 
 /// Record the classes that the annotation generation which just ran in
 /// `env`'s innermost scope made for itself: every class of that scope's
-/// rank in its pool from `pool_start` on, except the instances and ground
-/// subtrees the generation recorded for later references to read. Generating
-/// the annotation again would make the former afresh and read the latter.
+/// rank in its pool from `pool_start` on. Generating the annotation again
+/// would make those afresh. The ground types it shares with later references
+/// are frozen at `outermost`, and generating it again would read them.
 fn retainGenerationVars(self: *Self, env: *Env, pool_start: usize) Allocator.Error!VarRange {
     const scope_rank = env.rank();
-    var shared = try self.computeGroundMarksKnowing(self.retainable_generation_shared_roots.items, null, .any);
-    defer self.releaseGroundMarks(&shared);
-    self.retainable_generation_shared_roots.clearRetainingCapacity();
     const start: u32 = @intCast(self.retained_annotation_vars.items.len);
     for (env.var_pool.getVarsForRank(scope_rank)[pool_start..]) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
-        if (resolved.desc.rank != scope_rank or shared.index_of.contains(resolved.var_)) continue;
+        if (resolved.desc.rank != scope_rank) continue;
         try self.retained_annotation_vars.append(self.gpa, pool_var);
     }
     self.retained_annotation_count += 1;
@@ -25586,7 +25574,7 @@ fn retainUndecidedHoles(self: *const Self, holes: *std.ArrayListUnmanaged(Var)) 
     for (holes.items) |hole| {
         const resolved = self.types.resolveVar(hole);
         const rooted_at_hole = for (holes.items) |other| {
-            if (other == resolved.var_) break true;
+            if (resolved.isRootedAt(other)) break true;
         } else false;
         if (resolved.desc.content != .flex or !rooted_at_hole) continue;
         holes.items[kept] = hole;
@@ -25731,7 +25719,7 @@ fn predeclaredBodySlots(self: *Self, annotation_idx: CIR.Annotation.Idx) Allocat
         for (predeclared) |slot_var| {
             const slot_root = self.types.resolveVar(slot_var).var_;
             const body_var = for (identities) |identity| {
-                if (self.types.resolveVar(identity.scheme).var_ == slot_root) break identity.body;
+                if (self.types.variableHasRoot(identity.scheme, slot_root)) break identity.body;
             } else base.invariant("type checker invariant violated: a predeclared scheme slot is the copy of no identity of the generation it was copied from", .{});
             self.predeclared_slot_vars.appendAssumeCapacity(body_var);
         }
@@ -26861,12 +26849,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
     self.unify_scratch.clearPersistentOpenings();
     try self.linkDeferredUsesFrom(env.rank());
     try self.keepWeakGroupMembersWeak(defs, env);
-    {
-        var interfaces: std.ArrayListUnmanaged(Var) = .empty;
-        defer interfaces.deinit(self.gpa);
-        for (member_roots) |root| try interfaces.append(self.gpa, root.interface);
-        try self.generalizeRank(env, interfaces.items);
-    }
+    try self.generalizeRank(env, member_roots);
     try self.captureEscapedSchemeDispatchRequirements(member_roots, env);
     for (defs) |member_def_idx| {
         const member_def = self.cir.store.getDef(member_def_idx);
@@ -28079,7 +28062,7 @@ fn generateStandaloneTypeAnno(
 
     // Generate the type from the annotation
     const anno_var: Var = ModuleEnv.varFrom(type_anno.anno);
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = type_anno.where, .opening = .implicit_open } };
+    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = type_anno.where, .opening = .implicit_open, .host_fixed = false } };
     try self.generateAnnoTypeInPlace(type_anno.anno, env, ctx, .pos);
     if (type_anno.where) |where_span| {
         if (try self.generateRemainingWhereConstraintOwners(where_span, env, ctx)) {
@@ -28160,6 +28143,9 @@ const GenTypeAnnoCtx = union(enum) {
         /// `provides` defs): the host is not a Roc producer participating in
         /// unification, so those rows keep their written, closed meaning.
         opening: OpeningBehavior,
+        /// Whether every tag row this annotation writes is the host's
+        /// (`Check.markHostFixedRows`), at every depth.
+        host_fixed: bool,
         /// Where this position sits relative to the result rows a where-method
         /// use may widen (design.md "Closed Result Rows At Template
         /// Boundaries"). Only a reachable position gets `.per_use` opening;
@@ -28202,6 +28188,7 @@ const GenTypeAnnoCtx = union(enum) {
             .annotation => |anno_ctx| .{ .annotation = .{
                 .where = anno_ctx.where,
                 .opening = anno_ctx.opening,
+                .host_fixed = anno_ctx.host_fixed,
                 .adapter_reach = reach,
             } },
             // A declaration body has no use-site result position to reach.
@@ -28219,6 +28206,7 @@ const GenTypeAnnoCtx = union(enum) {
             .annotation => |anno_ctx| .{ .annotation = .{
                 .where = anno_ctx.where,
                 .opening = opening,
+                .host_fixed = anno_ctx.host_fixed,
                 .adapter_reach = anno_ctx.adapter_reach,
             } },
             // A declaration body mints no implicitly open row of its own.
@@ -28242,6 +28230,15 @@ const GenTypeAnnoCtx = union(enum) {
             },
             // A declaration body has no use-site result position to reach.
             .type_decl => .nested,
+        };
+    }
+
+    /// Whether the rows a referenced declaration contributes here are the
+    /// host's. A declaration's own body belongs to every reference to it.
+    fn hostFixed(self: GenTypeAnnoCtx) bool {
+        return switch (self) {
+            .annotation => |anno_ctx| anno_ctx.host_fixed,
+            .type_decl => false,
         };
     }
 
@@ -28331,11 +28328,12 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     // Host-boundary annotations (hosted lambdas and `provides` defs) keep
     // their rows as written: the host side is a fixed ABI, not a Roc producer,
     // so implicit polarity opening does not apply across that boundary.
-    const opening: GenTypeAnnoCtx.AnnotationGenCtx.OpeningBehavior = if (self.host_boundary_annotations.contains(annotation_idx))
-        .as_written
-    else
-        .implicit_open;
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = annotation.where, .opening = opening } };
+    const host_fixed = self.host_boundary_annotations.contains(annotation_idx);
+    const ctx = GenTypeAnnoCtx{ .annotation = .{
+        .where = annotation.where,
+        .opening = if (host_fixed) .as_written else .implicit_open,
+        .host_fixed = host_fixed,
+    } };
     try self.generateAnnoTypeInPlace(annotation.anno, env, ctx, .pos);
     if (annotation.where) |where_span| {
         if (try self.generateRemainingWhereConstraintOwners(where_span, env, ctx)) {
@@ -28349,7 +28347,7 @@ fn generateAnnotationType(self: *Self, annotation_idx: CIR.Annotation.Idx, env: 
     });
     // The host was compiled against every tag row this annotation wrote, so
     // none of them ever joins a wider row (design.md "Row Joins").
-    if (opening == .as_written) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
+    if (host_fixed) try self.markHostFixedRows(ModuleEnv.varFrom(annotation.anno));
 
     try self.stateRowVariableRequirementsOnTheirValues(ModuleEnv.varFrom(annotation.anno), env);
 
@@ -28632,7 +28630,7 @@ fn boundedExtRefusalIsProduction(self: *Self, ext: Var) bool {
         var current = mark.ext;
         var remaining = self.types.len();
         while (remaining > 0) : (remaining -= 1) {
-            if (self.types.resolveVar(current).var_ == target) return true;
+            if (self.types.variableHasRoot(current, target)) return true;
             current = self.boundedRowChainNext(current) orelse break;
         }
     }
@@ -28953,7 +28951,7 @@ fn widenedReachCopy(self: *Self, root: Var, use_expr: CIR.Expr.Idx, env: *Env, r
             .alias => |alias| blk: {
                 const backing = self.types.getAliasBackingVar(alias);
                 const backing_copy = self.widenedCopyOf(backing);
-                break :blk if (backing_copy == self.types.resolveVar(backing).var_) resolved.var_ else backing_copy;
+                break :blk if (self.types.classHasRoot(backing, backing_copy)) resolved.var_ else backing_copy;
             },
             .structure => |flat| switch (flat) {
                 .tag_union => try self.widenedRowCopy(resolved.var_, env, region),
@@ -29113,7 +29111,7 @@ fn widenedRowCopy(self: *Self, row: Var, env: *Env, region: Region) std.mem.Allo
         defer self.gpa.free(args);
         for (args) |*arg| {
             const arg_copy = self.widenedCopyOf(arg.*);
-            payload_widened = payload_widened or arg_copy != self.types.resolveVar(arg.*).var_;
+            payload_widened = payload_widened or !self.types.classHasRoot(arg.*, arg_copy);
             arg.* = arg_copy;
         }
         tag.* = try self.types.mkTag(tag.name, args);
@@ -29166,7 +29164,7 @@ fn widenedClosedRowsCopy(self: *Self, value_var: Var, use_expr: CIR.Expr.Idx, en
     self.widen_closed_rows_only = true;
     defer self.widen_closed_rows_only = false;
     const copy = try self.widenedReachCopy(value_var, use_expr, env, region);
-    return if (copy == self.types.resolveVar(value_var).var_) null else copy;
+    return if (self.types.classHasRoot(value_var, copy)) null else copy;
 }
 
 /// A widening copy of a value expression's type, made where the value flows
@@ -29377,35 +29375,13 @@ fn liftPendingWidenedSources(self: *Self, env: *Env, start: usize, scope: Widene
     }
 }
 
-/// Whether `row` is a tag union whose own shape allows lifting into a nominal
-/// type (mirrors `unify.unifyTagUnionWithNominal` and `unify.tagRowLiftable`).
+/// Whether the tag row `row` may still lift into some nominal type, which the
+/// lift itself checks for a row ending in an unlisted-tags tail.
 fn tagRowCanLift(self: *const Self, row: Var) bool {
-    var current = row;
-    var at_tag_head = true;
-    var remaining = self.types.len();
-    while (remaining > 0) : (remaining -= 1) {
-        const resolved = self.types.resolveVar(current);
-        switch (resolved.desc.content) {
-            .alias => |alias| current = self.types.getAliasBackingVar(alias),
-            .structure => |flat| switch (flat) {
-                .tag_union => |tag_union| {
-                    if (at_tag_head) {
-                        at_tag_head = false;
-                        if (resolved.desc.flags.nominal_backing_structure) return false;
-                    }
-                    if (resolved.desc.flags.annotation_tag_union) return false;
-                    current = tag_union.ext;
-                },
-                // A row ending in an unlisted-tags tail lifts into that
-                // tail's declaration, which the lift itself checks.
-                .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure or self.types.isUnlistedTagsTail(resolved.var_),
-                .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
-            },
-            .flex => return !resolved.desc.flags.bounded_row_ext,
-            .rigid, .field_presence, .err => return false,
-        }
-    }
-    base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
+    return switch (self.types.rowLift(self.types.resolveVar(row))) {
+        .declared_backing, .committed => false,
+        .variable, .uncommitted_tail, .backing_tail, .unlisted_tags_tail => true,
+    };
 }
 
 /// The nominal type `var_` resolves to through aliases, or null.
@@ -29517,13 +29493,13 @@ fn markHostFixedRows(self: *Self, root: Var) std.mem.Allocator.Error!void {
             },
             .structure => |flat| switch (flat) {
                 .tag_union => |tag_union| {
-                    try self.types.markHostFixedRow(resolved.var_);
+                    if (!resolved.desc.flags.host_fixed_row) try self.types.markHostFixedRow(resolved.var_);
                     for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
                         try stack.appendSlice(self.gpa, self.types.sliceVars(tag_args));
                     }
                     try stack.append(self.gpa, tag_union.ext);
                 },
-                .empty_tag_union => try self.types.markHostFixedRow(resolved.var_),
+                .empty_tag_union => if (!resolved.desc.flags.host_fixed_row) try self.types.markHostFixedRow(resolved.var_),
                 .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
                 .fn_pure, .fn_effectful, .fn_unbound => |func| {
                     try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
@@ -29980,7 +29956,7 @@ fn commitUncommittedTails(self: *Self, env: *Env) std.mem.Allocator.Error!void {
     for (0..var_count) |index| {
         const var_: Var = @fromBackingInt(@intCast(index));
         const resolved = self.types.resolveVar(var_);
-        if (resolved.var_ != var_) continue;
+        if (!resolved.isRootedAt(var_)) continue;
         if (!types_mod.generalize.isUncommittedTail(resolved.desc)) continue;
         if (resolved.desc.rank == .generalized) continue;
         // A frozen class is a settled instance several uses share; its
@@ -30443,7 +30419,7 @@ fn walkApplicationArgumentReaches(self: *Self, apply: CIR.TypeAnno.Apply, env: *
         entry.value_ptr.* |= reach_bit;
         var formal_found = false;
         for (formals, 0..) |formal, index| {
-            if (self.types.resolveVar(formal).var_ != resolved.var_) continue;
+            if (!self.types.variableHasRoot(formal, resolved.var_)) continue;
             formal_found = true;
             // A formal standing both as the whole signature and as its
             // direct result takes the result's reach, which opens a row
@@ -30726,6 +30702,7 @@ fn unifyAnnoWithExternalType(
         ctx.polarityVarBehavior(),
         polarity,
         ctx.instantiationReach(),
+        ctx.hostFixed(),
         .none,
     );
     _ = try self.unify(anno_var, ext_instantiated_var, env);
@@ -30983,7 +30960,7 @@ fn instantiateWhereAliasConstraint(
         // A faithful copy: the declaration's where-method signatures keep
         // their polarity markers, which the referencing annotation's own body
         // uses and obligations resolve.
-        .fn_var = try self.instantiateVarWithSubsPolarized(constraint.fn_var, subs, env, .{ .explicit = region }, .preserve, .pos, .nested),
+        .fn_var = try self.instantiateVarWithSubsPolarized(constraint.fn_var, subs, env, .{ .explicit = region }, .preserve, .pos, .nested, false),
         .origin = .{ .where_clause = .{} },
     };
 }
@@ -31623,7 +31600,7 @@ fn stepDeclGen(self: *Self, frame: *DeclGenFrame, input: ?TypeGenResult, env: *E
     // A where alias: parameters, then the receiver, then any owners the
     // receiver did not reach.
     const where_alias = decl.s_where_alias_decl;
-    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = where_alias.where, .opening = .implicit_open } };
+    const ctx = GenTypeAnnoCtx{ .annotation = .{ .where = where_alias.where, .opening = .implicit_open, .host_fixed = false } };
     switch (frame.stage) {
         .where_params => {
             // Parameters are generated the same way as the receiver rather than as
@@ -32033,6 +32010,7 @@ fn stepAnnoGen(self: *Self, frame: *AnnoGenFrame, input: ?TypeGenResult, env: *E
                 ctx.polarityVarBehavior(),
                 polarity,
                 ctx.instantiationReach(),
+                ctx.hostFixed(),
                 .none,
             );
             _ = try self.unify(anno_var, instantiated_var, env);
@@ -32248,7 +32226,7 @@ fn stepRigidAnnoGen(self: *Self, frame: *AnnoGenFrame, rigid: std.meta.fieldInfo
         };
         switch (state.method_stage) {
             0 => {
-                if (scratch_constraint.var_ != anno_var) {
+                if (!types_mod.sameOccurrence(scratch_constraint.var_, anno_var)) {
                     try self.markErroneous(scratch_constraint.var_);
                     try self.markStaticDispatchRejected(scratch_constraint.constraint);
                     self.scratch_static_dispatch_constraints.items.items[scratch_index].state = .completed;
@@ -32342,6 +32320,7 @@ fn whereMethodCtx(ctx: GenTypeAnnoCtx) GenTypeAnnoCtx {
                 .implicit_open, .per_use => .per_use,
                 .as_written => .as_written,
             },
+            .host_fixed = anno_ctx.host_fixed,
             .adapter_reach = .signature,
         } },
         .type_decl => ctx.withReach(.signature),
@@ -32569,6 +32548,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         ctx.polarityVarBehavior(),
                         polarity,
                         ctx.instantiationReach(),
+                        ctx.hostFixed(),
                     );
                     if (ext_is_alias and !try self.validateAliasRows(instantiated_var, env, anno_region)) {
                         try self.markErroneous(anno_var);
@@ -32667,6 +32647,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         ctx.polarityVarBehavior(),
         polarity,
         ctx.instantiationReach(),
+        ctx.hostFixed(),
     );
     if (decl_is_alias and !try self.validateAliasRows(instantiated_var, env, anno_region)) {
         try self.markErroneous(anno_var);
@@ -34909,7 +34890,7 @@ fn borrowExpectedRecordField(self: *Self, base_var: Var, name: Ident.Idx, env: *
     var distance: usize = 0;
     while (true) {
         const resolved = self.types.resolveVar(current);
-        if (distance > 0 and resolved.var_ == checkpoint) return null;
+        if (distance > 0 and resolved.isRootedAt(checkpoint)) return null;
         if (distance == period) {
             checkpoint = resolved.var_;
             period *= 2;
@@ -34993,7 +34974,7 @@ fn borrowExpectedTagPayload(self: *Self, source: Var, name: Ident.Idx) ?Borrowed
     var distance: usize = 0;
     while (true) {
         const resolved = self.types.resolveVar(current);
-        if (distance > 0 and resolved.var_ == checkpoint) return null;
+        if (distance > 0 and resolved.isRootedAt(checkpoint)) return null;
         if (distance == period) {
             checkpoint = resolved.var_;
             period *= 2;
@@ -35923,7 +35904,7 @@ const ExprCheckFrame = struct {
         checker.unify_scratch.clearPersistentOpenings();
         try checker.linkDeferredUsesFrom(env.rank());
         if (self.generalizes_constant) try checker.keepRequirementVarsWeak(env, self.instantiation_dispatchers_start);
-        try checker.generalizeRank(env, &.{self.expr_var});
+        try checker.generalizeRank(env, &.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }});
         try checker.captureEscapedSchemeDispatchRequirements(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }}, env);
         try checker.deduplicateGeneralizedDispatchRequirements(
             self.expr_var_raw,
@@ -38296,12 +38277,14 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
                 if (self.erroneous_value_exprs.contains(captured)) try self.markErroneousValueExpr(frame.expr_idx);
                 try self.expect_value_captures.append(self.gpa, .{ .block = frame.expr_idx, .captured = captured });
             } else if (state.statements.diverges) {
+                try self.blocks_apart_from_final.put(self.gpa, frame.expr_idx, {});
                 try self.unifyWith(expr_var, .{ .flex = Flex.init() }, env);
             } else if (self.branchValueIsErroneous(block.final_expr)) {
                 // An erroneous final value is retired on its own, like an
                 // erroneous branch: it produces no value, so it does not
                 // join the block's result, and the block's statements still
                 // run before it.
+                try self.blocks_apart_from_final.put(self.gpa, frame.expr_idx, {});
                 try self.unifyWith(expr_var, .{ .flex = Flex.init() }, env);
             } else {
                 // Link the root expr with the final expr
@@ -38936,7 +38919,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.judgePendingAccessesAtBoundary(env);
                 self.unify_scratch.clearPersistentOpenings();
                 try self.linkDeferredUsesFrom(env.rank());
-                try self.generalizeRank(env, &.{decl_pattern_var});
+                try self.generalizeRank(env, &.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
                 try self.captureEscapedSchemeDispatchRequirements(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }}, env);
                 try self.deduplicateGeneralizedDispatchRequirements(decl_pattern_var, decl_pattern_var, env);
                 try self.publishBindingScheme(decl_pattern_var);
@@ -39717,7 +39700,7 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
                 for (i + 1..anno_func_args_len) |j| for_blk: {
                     const anno_arg_2 = self.types.getVarAt(anno_func_args_range, @intCast(j));
                     const anno_resolved_2 = self.types.resolveVar(anno_arg_2);
-                    if (anno_resolved_1.var_ == anno_resolved_2.var_) {
+                    if (anno_resolved_1.sameClassAs(anno_resolved_2)) {
                         // These two argument indexes in the called
                         // *function's* type have the same rigid variable!
                         // So, we unify the corresponding *lambda args*
@@ -42467,7 +42450,7 @@ fn rejectValuelessMethodDispatch(
     }
     if (!annotationOnlyValueDef(lookup.env, lookup.binding.def_idx)) return false;
     if (!staticDispatchBindingIsUnsupportedGeneratedMethod(lookup)) {
-        if (failure_expr orelse self.constraintSourceExpr(dispatcher_var, constraint)) |expr_idx| {
+        if (failure_expr orelse self.constraintSourceExpr(constraint)) |expr_idx| {
             _ = try self.problems.appendProblem(.{ .annotation_only_value_use = .{
                 .region = self.cir.store.getExprRegion(expr_idx),
             } });
@@ -44849,7 +44832,7 @@ fn classifyOperatorMethodSignature(
         },
     });
     std.debug.assert(!relation.isEstablished());
-    try self.poisonConstraintFailureSource(lhs_var, .{
+    try self.poisonConstraintFailureSource(.{
         .fn_name = method_name,
         .fn_var = contract_fn_var,
         .origin = .{ .desugared_binop = .{ .negated = false } },
@@ -45432,6 +45415,8 @@ fn varIsGround(self: *Self, root_var: Var) std.mem.Allocator.Error!bool {
         const var_ = stack.pop().?;
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
+        // A frozen class is ground, and so is everything below it.
+        if (resolved.desc.flags.frozen) continue;
 
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => return false,
@@ -46532,6 +46517,7 @@ fn openNominalBackingFromTemplate(
         .close,
         .pos,
         .nested,
+        false,
         purpose,
     );
     try self.types.markNominalBackingStructure(opened, minted_start, @intCast(self.types.len()));
@@ -49557,12 +49543,11 @@ fn retireOmissionsOfRejectedForeignDefaults(self: *Self) std.mem.Allocator.Error
 ///    in that flex's `constraints` (flex ~ flex merges union constraints).
 /// 2. A constraint that met concrete structure DEFERS into the env's list.
 ///    `checkExpr`'s trailing drain settles concrete-rooted entries itself,
-///    so this scan is the backstop for any entry the drain retained; it
-///    scans the WHOLE list, which is exact—a parameter copy is a fresh var
-///    minted by THIS default's instantiation, so no pre-existing entry can
-///    share its root—where a length watermark could not index it, because
-///    that same drain rebuilds the list from scratch (settling
-///    pre-watermark entries in place).
+///    so this scan is the backstop for any entry the drain retained. That
+///    same drain rebuilds the list from scratch (settling pre-existing
+///    entries in place), so a length watermark could not index it; the scan
+///    covers the whole list and takes the requirements created after the
+///    parameter's copy, which the default's own check created.
 /// 3. A parameter copy that resolved to structure (or an alias) with no
 ///    constraint evidence is the structural pin itself.
 /// 4. Two DISTINCT parameter copies whose vars resolved to the same root
@@ -49594,17 +49579,15 @@ fn checkDefaultParameterConstraints(
     }
 
     for (env.deferred_static_dispatch_constraints.items()) |entry| {
-        const entry_root = self.types.resolveVar(entry.var_).var_;
         for (params) |param| {
-            if (self.types.resolveVar(param.var_).var_ != entry_root) continue;
-            const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
-            // A deferred entry always carries at least one constraint (the
-            // same invariant `checkStaticDispatchConstraints` asserts); an
-            // empty one is a constraint-tracking compiler bug, and skipping
-            // it here keeps the indexing safe in release builds.
-            std.debug.assert(constraints.len > 0);
-            if (constraints.len == 0) continue;
-            return self.rejectDefaultParameterConstraint(pending, param.name, constraints[0].fn_name);
+            if (!self.types.sameClass(param.var_, entry.var_)) continue;
+            // Unrelated requirements can have the type the default gave the
+            // parameter. The default's own were created while it was checked,
+            // after the parameter's copy.
+            for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+                if (!types_mod.createdAfter(constraint.fn_var, param.var_)) continue;
+                return self.rejectDefaultParameterConstraint(pending, param.name, constraint.fn_name);
+            }
         }
     }
 
@@ -49639,7 +49622,7 @@ fn checkDefaultParameterConstraints(
         if (param_resolved.desc.content == .err) continue;
         const param_root = param_resolved.var_;
         for (params[i + 1 ..]) |other| {
-            if (self.types.resolveVar(other.var_).var_ != param_root) continue;
+            if (!self.types.classHasRoot(other.var_, param_root)) continue;
             return self.rejectDefaultParameterAliasing(pending, param.name, other.name);
         }
     }
@@ -50681,7 +50664,7 @@ fn isNominalOverDistinctUnconstrainedVars(self: *Self, func: types_mod.Func) boo
             .rigid, .alias, .structure, .field_presence, .err => return false,
         }
         for (type_args[0..index]) |earlier| {
-            if (self.types.resolveVar(earlier).var_ == resolved.var_) return false;
+            if (self.types.variableHasRoot(earlier, resolved.var_)) return false;
         }
     }
     return true;
@@ -50883,7 +50866,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                 // signature.
                 if (self.types.resolveVar(fp_var.*).desc.content != .flex) continue;
                 try self.recordDefaultDecidedVar(fp_var.*, .reached);
-                if (fp_var.* == root) continue;
+                if (self.types.variableHasRoot(fp_var.*, root)) continue;
                 if (!self.literal_defaulting_seen_roots.contains(fp_var.*)) continue;
                 try self.literal_defaulting_reaches.put(self.gpa, .{ .from = root, .to = fp_var.* }, {});
             }
@@ -51027,7 +51010,7 @@ fn isReceiverCopyCallable(self: *Self, receiver: Var, fn_var: Var) bool {
         const entry = self.literal_defaulting_receiver_copies.items[copy_idx];
         copy = entry.next;
         for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
-            if (self.types.resolveVar(constraint.fn_var).var_ == fn_var) return true;
+            if (self.types.callableHasRoot(constraint.fn_var, fn_var)) return true;
         }
     }
     return false;
@@ -51099,12 +51082,12 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
         // The default decides the literal's own type and discharges each of
         // its own requirements. Only another type those requirements name
         // can be part of the definition's interface.
-        if (leak_var.* == resolved.var_) continue;
+        if (resolved.isRootedAt(leak_var.*)) continue;
         // A default narrows the definition's type only by determining a
         // variable in it: a type that is already settled stays as it is.
         if (self.types.resolveVar(leak_var.*).desc.content != .flex) continue;
         for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-            if (self.types.resolveVar(constraint.fn_var).var_ == leak_var.*) continue :leak;
+            if (self.types.callableHasRoot(constraint.fn_var, leak_var.*)) continue :leak;
         }
         if (self.isReceiverCopyCallable(resolved.var_, leak_var.*)) continue;
         if (self.boundary_reachable_vars.contains(leak_var.*)) return true;
@@ -51133,7 +51116,7 @@ fn boundaryWarningBeforeCommit(self: *Self, literal_root: Var) std.mem.Allocator
     const is_int_unbound = blk: {
         var iter = self.int_unbound_vars.keyIterator();
         while (iter.next()) |var_ptr| {
-            if (self.types.resolveVar(var_ptr.*).var_ == root_var) break :blk true;
+            if (self.types.variableHasRoot(var_ptr.*, root_var)) break :blk true;
         }
         break :blk false;
     };
@@ -51237,8 +51220,8 @@ fn typeSchemeRequirementIndex(
     const receiver_root = self.types.resolveVar(receiver_var).var_;
     const fn_root = self.types.resolveVar(constraint.fn_var).var_;
     for (self.type_schemes.items[scheme_idx].dispatch_requirements.items, 0..) |existing, requirement_idx| {
-        if (self.types.resolveVar(existing.receiver_var).var_ != receiver_root) continue;
-        if (self.types.resolveVar(existing.constraint.fn_var).var_ != fn_root) continue;
+        if (!self.types.classHasRoot(existing.receiver_var, receiver_root)) continue;
+        if (!self.types.callableHasRoot(existing.constraint.fn_var, fn_root)) continue;
         if (!existing.constraint.fn_name.eql(constraint.fn_name)) continue;
         return requirement_idx;
     }
@@ -51521,7 +51504,7 @@ fn deduplicateGeneralizedDispatchRequirements(
             for (retained_constraints.items) |*retained| {
                 if (retained.origin == .from_literal) continue;
                 if (!retained.fn_name.eql(constraint.fn_name)) continue;
-                if (self.types.resolveVar(retained.fn_var).var_ != fn_root) continue;
+                if (!self.types.callableHasRoot(retained.fn_var, fn_root)) continue;
                 // A dot call and a where-clause requirement are both uses of
                 // the one method; operators and literal conversions keep one
                 // relation per semantic origin.
@@ -51586,7 +51569,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         };
         const entry = seen.getOrPutAssumeCapacity(key);
         if (entry.found_existing) {
-            const same_callable = self.types.resolveVar(entry.value_ptr.fn_var).var_ == self.types.resolveVar(requirement.constraint.fn_var).var_ or
+            const same_callable = self.types.sameCallable(entry.value_ptr.fn_var, requirement.constraint.fn_var) or
                 try self.unifyEquivalentGeneralizedCallables(entry.value_ptr.fn_var, requirement.constraint.fn_var, env);
             self.canonical_key_writer.invalidateAnchoredKeys();
             if (same_callable) {
@@ -51672,7 +51655,7 @@ test "row union normalization relates repeated labels and omits outer copies" {
         }, inner));
         const conflict = (try checker.normalizeRowUnion(row, &env)) orelse return error.TestExpectedConflict;
         try std.testing.expect(conflict.name.eql(b));
-        try std.testing.expect(store.resolveVar(outer_payload).var_ != store.resolveVar(inner_payload).var_);
+        try std.testing.expect(!store.sameClass(outer_payload, inner_payload));
     }
 
     // Occurrences that cannot be one tag are returned for the caller to report.
@@ -51856,7 +51839,7 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                 try snapshot.append(self.gpa, .{ .constraint = constraint, .use_expr = null });
             }
             for (copies.items) |copy| {
-                if (self.types.resolveVar(copy.receiver_var).var_ != resolved.var_) continue;
+                if (!self.types.variableHasRoot(copy.receiver_var, resolved.var_)) continue;
                 try snapshot.append(self.gpa, copy.requirement);
             }
             if (snapshot.items.len <= 1) continue;
@@ -51871,7 +51854,7 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
                     entry.value_ptr.* = requirement;
                     continue;
                 }
-                if (self.types.resolveVar(entry.value_ptr.constraint.fn_var).var_ == self.types.resolveVar(constraint.fn_var).var_) continue;
+                if (self.types.sameCallable(entry.value_ptr.constraint.fn_var, constraint.fn_var)) continue;
                 switch (try self.relateSameMethodRequirements(entry.value_ptr.*, requirement, resolved.var_, roots, env)) {
                     .merged => {
                         related_any = true;
@@ -51933,8 +51916,8 @@ fn replaceNestedTemplatesAtBoundary(
                 continue;
             }
             const copy = for (copies.items) |candidate| {
-                if (self.types.resolveVar(candidate.receiver_var).var_ != resolved.var_) continue;
-                if (self.types.resolveVar(candidate.origin_fn_var).var_ == template_root.var_) break candidate;
+                if (!self.types.variableHasRoot(candidate.receiver_var, resolved.var_)) continue;
+                if (self.types.callableHasRoot(candidate.origin_fn_var, template_root.var_)) break candidate;
             } else {
                 try rewritten.append(self.gpa, constraint);
                 continue;
@@ -51953,9 +51936,9 @@ fn replaceNestedTemplatesAtBoundary(
             try self.appendTemplatesBetween(template_root.var_, resolved.var_, copies.items, live.fn_var);
             const live_root = self.types.resolveVar(live.fn_var).var_;
             const already = for (rewritten.items) |kept| {
-                if (self.types.resolveVar(kept.fn_var).var_ == live_root) break true;
+                if (self.types.callableHasRoot(kept.fn_var, live_root)) break true;
             } else for (attached) |other| {
-                if (self.types.resolveVar(other.fn_var).var_ == live_root) break true;
+                if (self.types.callableHasRoot(other.fn_var, live_root)) break true;
             } else false;
             if (!already) try rewritten.append(self.gpa, live);
         }
@@ -51984,19 +51967,19 @@ fn appendTemplatesBetween(
     while (grew) {
         grew = false;
         for (self.nested_template_links.items) |link| {
-            if (self.types.resolveVar(link.origin_fn_var).var_ != template_root) continue;
+            if (!self.types.callableHasRoot(link.origin_fn_var, template_root)) continue;
             const between = self.types.resolveVar(link.template_fn_var).var_;
             const recorded = for (self.replaced_templates.items[first..]) |entry| {
-                if (self.types.resolveVar(entry.template_fn_var).var_ == between) break true;
+                if (self.types.callableHasRoot(entry.template_fn_var, between)) break true;
             } else false;
             if (recorded) continue;
             const copy_root = self.types.resolveVar(link.copy_fn_var).var_;
             const copy_is_live = for (copies) |copy| {
-                if (self.types.resolveVar(copy.receiver_var).var_ != receiver_root) continue;
-                if (self.types.resolveVar(copy.origin_fn_var).var_ != template_root) continue;
-                if (self.types.resolveVar(copy.requirement.constraint.fn_var).var_ == copy_root) break true;
+                if (!self.types.variableHasRoot(copy.receiver_var, receiver_root)) continue;
+                if (!self.types.callableHasRoot(copy.origin_fn_var, template_root)) continue;
+                if (self.types.callableHasRoot(copy.requirement.constraint.fn_var, copy_root)) break true;
             } else for (self.replaced_templates.items[first..]) |entry| {
-                if (self.types.resolveVar(entry.template_fn_var).var_ == copy_root) break true;
+                if (self.types.callableHasRoot(entry.template_fn_var, copy_root)) break true;
             } else false;
             if (!copy_is_live) continue;
             try self.replaced_templates.append(self.gpa, .{ .template_fn_var = link.template_fn_var, .live_fn_var = live_fn_var });
@@ -52018,9 +52001,9 @@ fn nestedTemplateEscapes(
         if (!interface_vars.contains(self.types.resolveVar(scheme.root_var).var_)) continue;
         for (scheme.dispatch_requirements.items) |requirement| {
             const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
-            if (fn_var.var_ == template_root) return true;
+            if (fn_var.isRootedAt(template_root)) return true;
             if (fn_var.desc.rank != .generalized) continue;
-            if (self.types.resolveVar(requirement.structural_origin.constraint_fn_var).var_ == template_root) return true;
+            if (self.types.callableHasRoot(requirement.structural_origin.constraint_fn_var, template_root)) return true;
         }
     }
     return false;
@@ -52065,7 +52048,7 @@ fn identifyReplacedTemplates(self: *Self, env: *Env) Allocator.Error!void {
     }
 
     for (self.replaced_templates.items) |replaced| {
-        if (self.types.resolveVar(replaced.template_fn_var).var_ == self.types.resolveVar(replaced.live_fn_var).var_) continue;
+        if (self.types.sameCallable(replaced.template_fn_var, replaced.live_fn_var)) continue;
         const identified = try self.unifyEquivalentGeneralizedCallables(replaced.live_fn_var, replaced.template_fn_var, env);
         std.debug.assert(identified);
     }
@@ -52078,7 +52061,7 @@ fn identifyReplacedTemplates(self: *Self, env: *Env) Allocator.Error!void {
             const use_pairs = pairs[record.pairs_start..][0..record.pairs_len];
             for (use_pairs) |variable_pair| {
                 const variable = self.types.resolveVar(@fromBackingInt(variable_pair.old_var));
-                if (variable.var_ != self.types.resolveVar(@fromBackingInt(variable_pair.fresh_var)).var_) continue;
+                if (!self.types.classHasRoot(@fromBackingInt(variable_pair.fresh_var), variable.var_)) continue;
                 if (try self.relateIdentifiedVariableRequirements(variable.var_, use_pairs, env)) related_any = true;
             }
         }
@@ -52099,7 +52082,7 @@ fn relateIdentifiedVariableRequirements(
     for (use_pairs) |requirement_pair| {
         const template_fn_var: Var = @fromBackingInt(requirement_pair.old_var);
         const copy_fn_var: Var = @fromBackingInt(requirement_pair.fresh_var);
-        if (self.types.resolveVar(template_fn_var).var_ == self.types.resolveVar(copy_fn_var).var_) continue;
+        if (self.types.sameCallable(template_fn_var, copy_fn_var)) continue;
         // Relating appends merged constraint ranges to the store, so the
         // list is re-read for each pair.
         const constraints_range = contentConstraintRange(self.types.resolveVar(variable).desc.content) orelse return related;
@@ -52120,7 +52103,7 @@ fn relateIdentifiedVariableRequirements(
     for (constraints) |constraint| {
         const fn_root = self.types.resolveVar(constraint.fn_var).var_;
         const duplicate = for (retained.items) |kept| {
-            if (kept.fn_name.eql(constraint.fn_name) and self.types.resolveVar(kept.fn_var).var_ == fn_root) break true;
+            if (kept.fn_name.eql(constraint.fn_name) and self.types.callableHasRoot(kept.fn_var, fn_root)) break true;
         } else false;
         if (!duplicate) retained.appendAssumeCapacity(constraint);
     }
@@ -52138,7 +52121,7 @@ fn relateIdentifiedVariableRequirements(
 fn constraintsHoldCallable(self: *Self, constraints: []const StaticDispatchConstraint, fn_var: Var) bool {
     const fn_root = self.types.resolveVar(fn_var).var_;
     for (constraints) |constraint| {
-        if (self.types.resolveVar(constraint.fn_var).var_ == fn_root) return true;
+        if (self.types.callableHasRoot(constraint.fn_var, fn_root)) return true;
     }
     return false;
 }
@@ -52379,7 +52362,7 @@ fn methodConflictUseVar(self: *Self, duplicate: SameMethodRequirement, roots: []
 }
 
 fn unifyEquivalentGeneralizedCallables(self: *Self, retained_fn_var: Var, duplicate_fn_var: Var, env: *Env) Allocator.Error!bool {
-    if (self.types.resolveVar(retained_fn_var).var_ == self.types.resolveVar(duplicate_fn_var).var_) return false;
+    if (self.types.sameCallable(retained_fn_var, duplicate_fn_var)) return false;
     // Kept only when established, not merely not a problem:
     // `.suppressed_by_error` means an existing `.err` stopped unification
     // BEFORE the relation was established (src/check/unify.zig:130-132), and
@@ -52448,7 +52431,7 @@ fn requirementCallableIsAttached(
     const constraints_range = contentConstraintRange(receiver.desc.content) orelse return false;
     const fn_root = self.types.resolveVar(requirement.constraint.fn_var).var_;
     for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
-        if (self.types.resolveVar(constraint.fn_var).var_ == fn_root) return true;
+        if (self.types.callableHasRoot(constraint.fn_var, fn_root)) return true;
     }
     return false;
 }
@@ -52460,14 +52443,14 @@ fn requirementHasPublishedStructuralOrigin(
 ) bool {
     const receiver = self.types.resolveVar(requirement.receiver_var);
     const origin_receiver = self.types.resolveVar(requirement.structural_origin.receiver_var);
-    if (receiver.var_ != origin_receiver.var_) return false;
+    if (!receiver.sameClassAs(origin_receiver)) return false;
     if (receiver.desc.rank != .generalized) return false;
     if (!published_vars.contains(receiver.var_)) return false;
 
     const constraints_range = contentConstraintRange(origin_receiver.desc.content) orelse return false;
     const origin_fn_root = self.types.resolveVar(requirement.structural_origin.constraint_fn_var).var_;
     for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
-        if (self.types.resolveVar(constraint.fn_var).var_ == origin_fn_root) return true;
+        if (self.types.callableHasRoot(constraint.fn_var, origin_fn_root)) return true;
     }
     return false;
 }
@@ -52477,7 +52460,7 @@ fn requirementHasPublishedStructuralOrigin(
 /// distinct roots.
 fn retiredRequirementCallableUnified(self: *Self, requirement: SchemeDispatchRequirement, env: *Env) Allocator.Error!bool {
     const creation_fn_var = requirement.structural_origin.constraint_fn_var;
-    if (self.types.resolveVar(creation_fn_var).var_ == self.types.resolveVar(requirement.constraint.fn_var).var_) return true;
+    if (self.types.sameCallable(creation_fn_var, requirement.constraint.fn_var)) return true;
     return try self.unifyEquivalentGeneralizedCallables(creation_fn_var, requirement.constraint.fn_var, env);
 }
 
@@ -52694,7 +52677,6 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
                 } } });
                 try self.reported_dispatch_vars.put(receiver.var_, {});
                 try self.poisonConstraintFailureSource(
-                    requirement.receiver_var,
                     requirement.constraint,
                     source_expr,
                 );
@@ -53375,7 +53357,7 @@ fn dispatchInstantiationExpr(self: *Self, constraint: StaticDispatchConstraint) 
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const expr_idx = dispatcher.instantiation_expr.get() orelse continue;
         for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |copied| {
-            if (self.types.resolveVar(copied.fn_var).var_ == fn_root) return expr_idx;
+            if (self.types.callableHasRoot(copied.fn_var, fn_root)) return expr_idx;
         }
     }
     return null;
@@ -53830,7 +53812,7 @@ fn deferredDispatchRelationIsQueued(
     fn_var: Var,
 ) bool {
     for (queued_constraints) |queued| {
-        if (queued.var_ != receiver_var) continue;
+        if (!types_mod.sameOccurrence(queued.var_, receiver_var)) continue;
         for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
             if (constraint.fn_var == fn_var) return true;
         }
@@ -54110,7 +54092,7 @@ fn recordInterpolationPartNumerals(self: *Self) Allocator.Error!void {
 fn interpolationPartNumeral(self: *Self, var_: Var) ?*InterpolationPartNumeral {
     const root = self.types.resolveVar(var_).var_;
     for (self.interpolation_part_numerals.items) |*entry| {
-        if (self.types.resolveVar(entry.var_).var_ == root) return entry;
+        if (self.types.classHasRoot(entry.var_, root)) return entry;
     }
     return null;
 }
@@ -54211,7 +54193,7 @@ fn defaultDecidedRecordOfClass(self: *const Self, var_: Var) usize {
     var idx = self.default_decided_records.items.len;
     while (idx > 0) {
         idx -= 1;
-        if (self.types.resolveVar(self.default_decided_records.items[idx].var_).var_ == root) return idx;
+        if (self.types.classHasRoot(self.default_decided_records.items[idx].var_, root)) return idx;
     }
     base.invariant("type checker invariant violated: default-decided class has no default-decided record", .{});
 }
@@ -54243,7 +54225,7 @@ fn snapshotPreDefaultType(self: *Self, var_: Var, stating_record: ?usize) Alloca
     for (self.default_decided_records.items, 0..) |record, record_idx| {
         const resolved = self.types.resolveVar(record.var_);
         if (resolved.desc.content == .flex) continue;
-        if (stating_root == resolved.var_ and stating_record.? != record_idx) continue;
+        if (stating_root) |root| if (resolved.isRootedAt(root) and stating_record.? != record_idx) continue;
         const entry = try groups.getOrPut(self.gpa, resolved.var_);
         const record_name: ?Ident.Idx = if (record.name.isNone()) null else record.name;
         if (!entry.found_existing) entry.value_ptr.* = .{ .name = record_name, .constraints = .empty };
@@ -54298,9 +54280,9 @@ fn defaultDecidedRecordStating(self: *const Self, class_record_idx: usize, const
     var idx = class_record_idx + 1;
     while (idx > 0) {
         idx -= 1;
-        if (self.types.resolveVar(records[idx].var_).var_ != class_root) continue;
+        if (!self.types.classHasRoot(records[idx].var_, class_root)) continue;
         for (self.types.sliceStaticDispatchConstraints(records[idx].constraints)) |recorded| {
-            if (recorded.fn_name.eql(constraint.fn_name) and self.types.resolveVar(recorded.fn_var).var_ == fn_root) return idx;
+            if (recorded.fn_name.eql(constraint.fn_name) and self.types.callableHasRoot(recorded.fn_var, fn_root)) return idx;
         }
     }
     return class_record_idx;
@@ -54331,7 +54313,7 @@ fn sharedLiteralThroughVar(
     }
     if (kind != .numeral) return null;
     for (self.default_decided_records.items) |record| {
-        if (self.types.resolveVar(record.var_).var_ != root) continue;
+        if (!self.types.classHasRoot(record.var_, root)) continue;
         for (self.types.sliceStaticDispatchConstraints(record.constraints)) |constraint| {
             if (constraint.origin.literalKind() != .interpolation) continue;
             const region = self.firstInterpolationRegion(&.{constraint}) orelse continue;
@@ -54396,12 +54378,12 @@ fn reportUndeterminedType(
                 if (self.types.constraintNumeralInfo(constraint)) |info|
                     info.region
                 else
-                    self.undeterminedTypeUseRegion(dispatcher_var, constraint, owner_expr),
+                    self.undeterminedTypeUseRegion(constraint, owner_expr),
             },
             .quote, .interpolation => .{
                 .string_literal_shared_with_number,
-                self.stringLiteralRegionForDispatcher(constraint, dispatcher_var) orelse
-                    self.undeterminedTypeUseRegion(dispatcher_var, constraint, owner_expr),
+                self.stringLiteralRegionOfConversion(constraint) orelse
+                    self.undeterminedTypeUseRegion(constraint, owner_expr),
             },
         };
         _ = try self.problems.appendProblem(.{ .static_dispatch = .{ .undetermined_type = .{
@@ -54420,7 +54402,7 @@ fn reportUndeterminedType(
     // and otherwise the class's. Any other defaulted type is reported at the
     // use that owns the failed requirement.
     var subject: problem.UndeterminedType.Subject = .value;
-    var region: Region = self.undeterminedTypeUseRegion(dispatcher_var, constraint, owner_expr);
+    var region: Region = self.undeterminedTypeUseRegion(constraint, owner_expr);
     var builtin_candidates_lack_method = false;
     const root = self.types.resolveVar(record.var_).var_;
     const stated_constraints = self.types.sliceStaticDispatchConstraints(record.constraints);
@@ -54433,7 +54415,7 @@ fn reportUndeterminedType(
             self.firstLiteralRegionInClass(kind, root, stated_constraints)) |literal_region| region = literal_region;
         builtin_candidates_lack_method = try self.builtinLiteralCandidatesLackMethod(kind, constraint.fn_name);
     } else literal: for (self.default_decided_records.items[0 .. record_idx + 1]) |candidate| {
-        if (self.types.resolveVar(candidate.var_).var_ != root) continue;
+        if (!self.types.classHasRoot(candidate.var_, root)) continue;
         const recorded_constraints = self.types.sliceStaticDispatchConstraints(candidate.constraints);
         const kind = literal_defaulting.dominantKind(self.literalMethodIdents(), recorded_constraints) orelse continue;
         subject = switch (kind) {
@@ -54536,11 +54518,10 @@ fn firstInterpolationRegion(self: *Self, constraints: []const StaticDispatchCons
 
 fn undeterminedTypeUseRegion(
     self: *Self,
-    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     owner_expr: ?CIR.Expr.Idx,
 ) Region {
-    const expr_idx = owner_expr orelse self.constraintSourceExpr(dispatcher_var, constraint) orelse
+    const expr_idx = owner_expr orelse self.constraintSourceExpr(constraint) orelse
         return self.getRegionAt(constraint.fn_var);
     return self.cir.store.getExprRegion(expr_idx);
 }
@@ -55127,7 +55108,7 @@ fn dischargeDeferredResultRelation(self: *Self, pending: DeferredResultRelation,
 /// instantiator shared is already ranked).
 fn registerInstantiatedCopies(self: *Self, instantiator: *const Instantiator, source: Var, root: Var, region: Region, env: *Env) std.mem.Allocator.Error!void {
     try self.setCopiedVarsRegion(instantiator.var_map, region);
-    if (self.types.resolveVar(root).var_ != self.types.resolveVar(source).var_) {
+    if (!self.types.sameClass(root, source)) {
         try env.var_pool.addVarToRank(root, instantiator.current_rank);
     }
 }
@@ -55146,7 +55127,7 @@ fn varReachesAny(self: *Self, root: Var, targets: []const Var) std.mem.Allocator
         const resolved = self.types.resolveVar(stack.pop().?);
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
         for (targets) |target| {
-            if (self.types.resolveVar(target).var_ == resolved.var_) return true;
+            if (self.types.variableHasRoot(target, resolved.var_)) return true;
         }
         switch (resolved.desc.content) {
             .flex, .rigid, .field_presence, .err => {},
@@ -55202,11 +55183,8 @@ fn resultValueExpr(self: *Self, expr_idx: CIR.Expr.Idx) CIR.Expr.Idx {
     while (true) {
         guard.tick();
         const expr = self.cir.store.exprAs(current, .e_block) orelse return current;
-        const final_expr = expr.final_expr;
-        const block_root = self.types.resolveVar(ModuleEnv.varFrom(current)).var_;
-        const final_root = self.types.resolveVar(ModuleEnv.varFrom(final_expr)).var_;
-        if (block_root != final_root) return current;
-        current = final_expr;
+        if (self.blocks_apart_from_final.contains(current)) return current;
+        current = expr.final_expr;
     }
 }
 
@@ -55728,7 +55706,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             try self.markErroneousValueExpr(constraint.actual_expr);
         }
     }
-    if (self.types.resolveVar(composed_var).var_ != self.types.resolveVar(frame.body_result).var_) {
+    if (!self.types.sameClass(composed_var, frame.body_result)) {
         const ok_result = try self.unifyReturnContribution(composed.ok, body.ok, env, body_ctx);
         try self.noteComposedBodyRelation(ok_result, lambda_body, frame.expected_result != null);
         try rows.plans.append(self.gpa, .{ .expr = lambda_body, .ok = body.ok, .err = body.err, .is_body = true });
@@ -55750,7 +55728,10 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             continue;
         }
         const gathered = try self.gatherTryReturnRow(root, false);
-        if (gathered.has_tags) {
+        if (gathered.has_tags and self.types.sameClass(plan.err, composed.err)) {
+            // The source row is the result's row.
+            plan.relation = .whole;
+        } else if (gathered.has_tags) {
             // A closed source row is included by its heads alone: it has no
             // residual to relate, and equating it with the result would close
             // the result's row (design.md "Row Subsumption"). A host-boundary
@@ -55833,7 +55814,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
                     // An explicitly shared result tail already includes
                     // this source. Equating it with the whole row would
                     // push the result's heads backwards into the source.
-                    if (self.types.resolveVar(tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_) continue;
+                    if (self.types.sameClass(tail, self.tagRowTail(composed.err))) continue;
                     if ((try self.unifyReturnContribution(composed.err, tail, env, ctx)).isProblem()) {
                         try self.markErroneousValueExpr(plan.expr);
                     }
@@ -55842,7 +55823,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             },
             .projected => |projection| tail = projection.tail,
         }
-        if (self.types.resolveVar(tail).var_ == self.types.resolveVar(composed.err).var_) continue;
+        if (self.types.sameClass(tail, composed.err)) continue;
         // A closed source row, or one its annotation bounds, has no residual
         // to relate.
         if (self.tryReturnTailGainsNoTag(tail, composed.err)) continue;
@@ -55883,14 +55864,14 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
 
 /// Whether a `?` source row ending in `tail` can gain no tag: it is closed,
 /// or its extension is one an annotation bounds (an annotated value's row).
-/// Such a row is included by its heads alone and relates no tail. The
-/// composed result's own row tail is excluded: it is the destination.
+/// Such a row is included by its heads alone and relates no tail. A bounded
+/// tail that is the composed result's own is excluded: it is the destination.
+/// A closed tail never is, and unrelated closed rows can end in one class.
 fn tryReturnTailGainsNoTag(self: *Self, tail: Var, composed_err: Var) bool {
     const resolved = self.types.resolveVar(tail);
-    if (resolved.var_ == self.types.resolveVar(self.tagRowTail(composed_err)).var_) return false;
     return switch (resolved.desc.content) {
         .structure => |flat| flat == .empty_tag_union,
-        .flex => resolved.desc.flags.bounded_row_ext,
+        .flex => resolved.desc.flags.bounded_row_ext and !self.types.sameVariable(self.tagRowTail(composed_err), tail),
         .alias, .rigid, .field_presence, .err => false,
     };
 }
@@ -56241,11 +56222,8 @@ fn tryRowEdgeDestinationGeneralized(self: *Self, edge: DeferredTryRowEdge) bool 
 /// instances.
 fn collapseTryRowEdge(self: *Self, edge: DeferredTryRowEdge, env: *Env) Allocator.Error!void {
     if (self.tryRowEdgeDestinationGeneralized(edge)) return;
-    const destination_root = self.types.resolveVar(edge.composed_err).var_;
-    const source_root = self.types.resolveVar(edge.plan.err).var_;
-    if (destination_root == source_root) return;
-    if (self.types.resolveVar(self.tagRowTail(edge.composed_err)).var_ ==
-        self.types.resolveVar(self.tagRowTail(edge.plan.err)).var_ and
+    if (self.types.sameClass(edge.composed_err, edge.plan.err)) return;
+    if (self.types.sameClass(self.tagRowTail(edge.composed_err), self.tagRowTail(edge.plan.err)) and
         self.tryRowHeadsIncluded(edge.plan.err, edge.composed_err))
     {
         return;
@@ -56305,7 +56283,7 @@ fn relateDeferredTryRowEdge(self: *Self, edge: DeferredTryRowEdge, env: *Env) Al
 fn includeTryRowInLiveDestination(self: *Self, edge: DeferredTryRowEdge, env: *Env) Allocator.Error!void {
     const plan = edge.plan;
     const live = edge.live_destination;
-    if (self.types.resolveVar(live).var_ == self.types.resolveVar(plan.err).var_) return;
+    if (self.types.sameClass(live, plan.err)) return;
     const rows = &self.try_return_rows;
     rows.clear();
     defer rows.clear();
@@ -56325,7 +56303,7 @@ fn includeTryRowInLiveDestination(self: *Self, edge: DeferredTryRowEdge, env: *E
     }
     // A closed source row has no residual to relate (Row Subsumption).
     if (self.varIsEmptyTagUnion(gathered.tail)) return;
-    if (self.types.resolveVar(self.tagRowTail(live)).var_ == self.types.resolveVar(gathered.tail).var_) return;
+    if (self.types.sameClass(self.tagRowTail(live), gathered.tail)) return;
     if ((try self.unifyReturnContribution(self.tagRowTail(live), gathered.tail, env, edge.ctx)).isProblem()) {
         try self.markErroneousValueExpr(plan.expr);
     }
@@ -56336,7 +56314,7 @@ fn includeTryRowInLiveDestination(self: *Self, edge: DeferredTryRowEdge, env: *E
 /// shares their payloads, then its residual tail becomes the destination's.
 fn includeTryRowDirected(self: *Self, edge: DeferredTryRowEdge, env: *Env) Allocator.Error!void {
     const plan = edge.plan;
-    if (self.types.resolveVar(plan.err).var_ == self.types.resolveVar(edge.composed_err).var_) return;
+    if (self.types.sameClass(plan.err, edge.composed_err)) return;
     const rows = &self.try_return_rows;
     rows.clear();
     defer rows.clear();
@@ -56502,6 +56480,11 @@ fn importedSchemeFromSourceOwnedBy(
         // must use it too, preserving every variable shared with the type.
         try self.copyImportedBindingSchemeCodecRequirements(source_env, type_node_idx, scheme_var);
     }
+    {
+        var marks = try self.computeGroundMarksKnowing(&.{scheme_var}, null, .any);
+        defer self.releaseGroundMarks(&marks);
+        try self.freezeGroundClasses(&marks);
+    }
     const index: u32 = @intCast(self.imported_schemes.items.len);
     self.imported_schemes.appendAssumeCapacity(.{
         .key = key,
@@ -56612,7 +56595,7 @@ fn dispatchDerivationParentOutsideClass(
     var ancestor_fn_var = parent_fn_var;
     var followed_edges: usize = 0;
     while (true) {
-        if (self.types.resolveVar(ancestor_fn_var).var_ != child_root) return ancestor_fn_var;
+        if (!self.types.callableHasRoot(ancestor_fn_var, child_root)) return ancestor_fn_var;
         ancestor_fn_var = self.dispatch_derivation_by_child_fn_var.get(ancestor_fn_var) orelse return null;
         followed_edges += 1;
         // The walk follows one recorded edge per step and the graph is
@@ -56766,7 +56749,7 @@ fn rowChainRepeatsLabel(self: *Self, row: Var, comptime kind: enum { record, tag
     while (true) {
         const resolved = self.types.resolveVar(current);
         const met_before = for (chain_seen.items) |seen| {
-            if (seen == resolved.var_) break true;
+            if (resolved.isRootedAt(seen)) break true;
         } else false;
         if (met_before) break;
         try chain_seen.append(self.gpa, resolved.var_);
@@ -56914,7 +56897,7 @@ fn identityVarsMatch(self: *Self, a: Var, b: Var, value: ?Var, env: *Env) Alloca
     defer self.gpa.free(b_vars);
     if (a_vars.len != b_vars.len) return false;
     for (a_vars, b_vars) |a_var, b_var| {
-        if (self.types.resolveVar(a_var).var_ != self.types.resolveVar(b_var).var_) return false;
+        if (!self.types.sameClass(a_var, b_var)) return false;
     }
     return true;
 }
@@ -57549,7 +57532,7 @@ fn dispatchEmbedEnter(
 ) Allocator.Error!union(enum) { done: DispatchEmbedGrade, pushed } {
     const small = self.types.resolveVar(small_var);
     const big = self.types.resolveVar(big_var);
-    if (small.var_ == big.var_) return .{ .done = .equal };
+    if (small.sameClassAs(big)) return .{ .done = .equal };
 
     const pair: DispatchEmbedPair = .{ .small = small.var_, .big = big.var_ };
     if (self.scratch_embed_memo.get(pair)) |grade| return .{ .done = grade };
@@ -58439,7 +58422,7 @@ fn encodeDispatchReplayShape(
     // separately only when it is not.
     const receiver_is_first_arg = if (self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc()) |func| blk: {
         const args = self.types.sliceVars(func.args);
-        break :blk args.len != 0 and self.types.resolveVar(args[0]).var_ == self.types.resolveVar(dispatcher_var).var_;
+        break :blk args.len != 0 and self.types.sameClass(args[0], dispatcher_var);
     } else false;
     try out.append(self.gpa, @intFromBool(receiver_is_first_arg));
     if (!receiver_is_first_arg) try stack.append(self.gpa, dispatcher_var);
@@ -58485,7 +58468,7 @@ fn appendReplayShapeWalk(self: *Self) Allocator.Error!?void {
                 try appendReplayWord(out, self.gpa, @backingInt(alias.origin_module));
                 try appendReplayWord(out, self.gpa, @bitCast(alias.source_decl));
                 try appendReplayWord(out, self.gpa, alias.source_arg_count);
-                const args = self.types.sliceAliasArgs(alias);
+                const args = self.types.sliceAliasAllArgs(alias);
                 try appendReplayWord(out, self.gpa, @intCast(args.len));
                 try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
                 try appendReplayChildren(stack, self.gpa, args);
@@ -58600,8 +58583,9 @@ fn findDispatchReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u3
 
 /// Whether `var_`'s type contains no variable of any kind, so no later
 /// relation can refine it: no flex or rigid, no unbound effect (a later
-/// relation can still fix it), no error, and no invalid declaration. The
-/// roots it visits stay in `closed_walk_seen` until the next walk.
+/// relation can still fix it), no row that may still lift
+/// (`Store.mayStillLift`), no error, and no invalid declaration. The roots it
+/// visits stay in `closed_walk_seen` until the next walk.
 fn varIsReplayGround(self: *Self, var_: Var) Allocator.Error!bool {
     return self.varIsGroundWith(var_, .ground);
 }
@@ -58638,11 +58622,12 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
     while (self.scratch_ground_vars.pop()) |next| {
         const resolved = self.types.resolveVar(next);
         if (try self.closed_walk_seen.testAndInsert(resolved.var_)) continue;
+        if (self.types.mayStillLift(resolved)) return false;
         switch (resolved.desc.content) {
             .flex, .rigid, .err => return false,
             .field_presence => {},
             .alias => |alias| {
-                try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+                try self.scratch_ground_vars.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
                 try self.scratch_ground_vars.append(self.gpa, self.types.getAliasBackingVar(alias));
             },
             .structure => |flat| switch (flat) {
@@ -58692,6 +58677,7 @@ fn varIsGroundWith(self: *Self, var_: Var, functions: FreezeFunctions) Allocator
 /// alone: its binding becomes replayable, and an eligible edge that encoded
 /// its shape becomes the replay source for that shape unless one already is.
 noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error!void {
+    if (!ground_sharing.enabled()) return;
     if (self.probe_depth != 0 or self.commit_probe_active) return;
     const raw_index = (self.dispatch_replay_candidates.fetchRemove(fn_var) orelse return).value;
     const instantiation = self.dispatch_target_instantiations.items[raw_index];
@@ -58724,14 +58710,13 @@ noinline fn recordDispatchReplaySource(self: *Self, fn_var: Var) Allocator.Error
 /// Freeze a copy of a settled source's ground instance for replayed edges to
 /// share (design.md "Concrete dispatch replay"), and name that copy in the
 /// source's scheme-use substitution. Null when the instance holds a row that
-/// is not closed directly or a cycle, or the substitution names a variable
-/// that is neither in the instance nor one of the source's own nested
-/// requirements.
+/// `freezeTypeGraphRoots` rejects, or the substitution names a variable that is
+/// neither in the instance nor one of the source's own nested requirements.
 fn freezeDispatchReplaySource(
     self: *Self,
     instantiation: DispatchTargetInstantiation,
     scheme_use: ?u32,
-) Allocator.Error!?struct { root: Var, pairs_start: u32, pairs_len: u32, tree_start: u32, tree_len: u32 } {
+) Allocator.Error!?struct { root: Var, pairs_start: u32, pairs_len: u32 } {
     const root = try self.freezeTypeGraph(instantiation.method_var) orelse return null;
     const pairs_start: u32 = @intCast(self.dispatch_replay_frozen_pairs.items.len);
     if (scheme_use) |record_idx| {
@@ -58748,20 +58733,16 @@ fn freezeDispatchReplaySource(
             }
         }
     }
-    const tree_start: u32 = @intCast(self.dispatch_replay_trees.items.len);
-    if (std.debug.runtime_safety) try self.appendReplayTree(root, &self.dispatch_replay_trees);
     return .{
         .root = root,
         .pairs_start = pairs_start,
         .pairs_len = @as(u32, @intCast(self.dispatch_replay_frozen_pairs.items.len)) - pairs_start,
-        .tree_start = tree_start,
-        .tree_len = @as(u32, @intCast(self.dispatch_replay_trees.items.len)) - tree_start,
     };
 }
 
 /// Copy the ground type graph at `root` into fresh outermost-rank classes and
 /// freeze them; `scratch_freeze_map` maps each original class to its copy.
-/// Null when the graph holds a row that is not closed directly or a cycle.
+/// Null when `freezeTypeGraphRoots` rejects the graph.
 fn freezeTypeGraph(self: *Self, root: Var) Allocator.Error!?Var {
     if (!try self.freezeTypeGraphRoots(&.{root}, .ground)) return null;
     return self.scratch_freeze_map.get(self.types.resolveVar(root).var_).?;
@@ -58783,11 +58764,12 @@ const FreezeStep = struct { var_: Var, leave: bool };
 /// Copy the type graph reachable from `roots` into fresh outermost-rank
 /// classes and freeze them; `scratch_freeze_map` maps each original class to
 /// its copy. False when the graph holds a variable, a row that is not closed
-/// directly, a function whose effect is open where `functions` rules it out,
-/// or a cycle. Nominal types are walked through their arguments only, so a
-/// cycle is an infinite or anonymously recursive type, which the settled
-/// infinite-type check rejects and poisons (design.md "Concrete dispatch
-/// replay"): it is not the ground type it will settle to.
+/// directly or may still lift into a nominal type, a function whose effect is
+/// open where `functions` rules it out, or a cycle. Nominal types are walked
+/// through their arguments only, so a cycle is an infinite or anonymously
+/// recursive type, which the settled infinite-type check rejects and poisons
+/// (design.md "Concrete dispatch replay"): it is not the ground type it will
+/// settle to.
 fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFunctions) Allocator.Error!bool {
     self.scratch_freeze_map.clearRetainingCapacity();
     self.scratch_freeze_order.clearRetainingCapacity();
@@ -58804,7 +58786,6 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
             const content = try self.frozenContent(&self.scratch_freeze_map, original.content);
             const copy = self.scratch_freeze_map.get(step.var_).?;
             try self.types.dangerousSetVarDesc(copy, .{ .content = content, .rank = .outermost, .flags = original.flags.copied() });
-            if (self.types.isUnlistedTagsTail(step.var_)) try self.types.markUnlistedTagsTail(copy);
             continue;
         }
         const resolved = self.types.resolveVar(step.var_);
@@ -58816,6 +58797,7 @@ fn freezeTypeGraphRoots(self: *Self, roots: []const Var, functions: FreezeFuncti
             if (self.types.resolveVar(entry.value_ptr.*).desc.content == .flex) return false;
             continue;
         }
+        if (self.types.mayStillLift(resolved)) return false;
         // A frozen copy has its original's region and joins no solver
         // environment, so no generalization boundary ever reaches it. It is
         // a placeholder flex until the walk leaves its class.
@@ -59133,7 +59115,7 @@ fn dispatchReplaySourceReady(self: *Self, source_idx: u32) Allocator.Error!bool 
 fn dispatchReplaySourceOwnsDerivation(self: *const Self, source: DispatchTargetInstantiation, fn_var: Var) bool {
     const root = self.types.resolveVar(fn_var).var_;
     for (self.dispatch_derivations.items[source.derivations_start..source.derivations_end]) |derivation| {
-        if (self.types.resolveVar(derivation.child_fn_var).var_ == root) return true;
+        if (self.types.callableHasRoot(derivation.child_fn_var, root)) return true;
     }
     return false;
 }
@@ -59879,6 +59861,7 @@ fn findUseReplaySource(self: *const Self, hash: u64, shape: []const u8) ?u32 {
 /// every requirement they selected settled without rejection, and its copy
 /// of the scheme root is ground.
 fn recordUseReplaySource(self: *Self, use_idx: u32) Allocator.Error!void {
+    if (!ground_sharing.enabled()) return;
     const use = self.use_instances.items[use_idx];
     if (!use.own_relations_only) return;
     for (self.use_owned_fns.items[use.owned_start..][0..use.owned_len]) |fn_var| {
@@ -60000,13 +59983,6 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
         try self.cir.recordSchemeUse(written.node_idx, .dispatch_target, @backingInt(edge_var), @fromBackingInt(@intCast(written.scheme_root)), self.scratch_replay_pairs.items);
     }
     try self.restateFrozenDerivedMapPlans();
-    const tree_start: u32 = @intCast(self.use_replay_trees.items.len);
-    if (std.debug.runtime_safety) {
-        try self.appendReplayTree(frozen_root, &self.use_replay_trees);
-        for (self.cir.scheme_use_pairs.items()[pairs_start..][0..record.pairs_len]) |pair| {
-            try self.appendReplayTree(@fromBackingInt(@intCast(pair.fresh_var)), &self.use_replay_trees);
-        }
-    }
     const source = &self.use_replay_sources.items[source_idx];
     source.* = .{
         .use = source.use,
@@ -60017,8 +59993,6 @@ fn freezeUseReplaySource(self: *Self, source_idx: u32, env: *Env) Allocator.Erro
         .frozen_root = frozen_root,
         .pairs_start = pairs_start,
         .pairs_len = record.pairs_len,
-        .tree_start = tree_start,
-        .tree_len = @as(u32, @intCast(self.use_replay_trees.items.len)) - tree_start,
     };
 }
 
@@ -60161,9 +60135,8 @@ fn replayUse(self: *Self, source_idx: u32, use_idx: u32, env: *Env) Allocator.Er
     self.use_instances.items[use_idx].state = .replayed;
     self.replayed_use_count += 1;
     for (relations.items) |relation| {
-        if (self.types.resolveVar(relation.target).var_ == self.types.resolveVar(relation.source).var_) continue;
-        // The use's variable is passed second so it stays its class's
-        // checked representative; the class keeps the frozen descriptor.
+        if (self.types.sameClass(relation.target, relation.source)) continue;
+        // The use's variable joins the frozen class as an occurrence.
         const result = try self.unify(relation.source, relation.target, env);
         if (!result.isEstablished()) {
             base.invariant("whole-use replay could not relate a use's instance to its source's settled instance", .{});
@@ -60256,8 +60229,6 @@ fn replayDispatchTarget(
                 .frozen_root = instance.root,
                 .pairs_start = instance.pairs_start,
                 .pairs_len = instance.pairs_len,
-                .tree_start = instance.tree_start,
-                .tree_len = instance.tree_len,
             };
         },
     }
@@ -60280,8 +60251,7 @@ fn replayDispatchTarget(
     try self.dispatch_target_instantiations.ensureUnusedCapacity(self.gpa, 1);
     try self.dispatch_target_instantiation_by_fn_var.ensureUnusedCapacity(self.gpa, 1);
     for (self.scratch_replay_grafts.items) |graft| {
-        // The callable variable is passed second so it stays its class's
-        // checked representative; the class keeps the frozen descriptor.
+        // The callable variable joins the frozen class as an occurrence.
         const result = try self.unify(graft.source, graft.target, env);
         if (!result.isEstablished()) {
             base.invariant("concrete dispatch replay could not relate a callable variable to its source's ground instance", .{});
@@ -60445,33 +60415,21 @@ fn copySchemeForReplayCheck(self: *Self, root: Var) Allocator.Error!Var {
     return copies.get(self.types.resolveVar(root).var_).?;
 }
 
-/// End concrete dispatch replay's freezes once checking is done. Builds with
-/// runtime safety first check that no frozen instance changed while it was
-/// shared.
-fn finishDispatchReplayFreezes(self: *Self) Allocator.Error!void {
-    if (std.debug.runtime_safety) {
-        var tree: std.ArrayListUnmanaged(u8) = .empty;
-        defer tree.deinit(self.gpa);
-        for (self.dispatch_replay_sources.items) |source| {
-            if (source.freeze != .frozen) continue;
-            tree.clearRetainingCapacity();
-            try self.appendReplayTree(source.frozen_root, &tree);
-            if (!replayShapeEql(self.dispatch_replay_trees.items[source.tree_start..][0..source.tree_len], tree.items)) {
-                base.invariant("a frozen dispatch replay instance changed while replayed edges shared it", .{});
-            }
-        }
-        for (self.use_replay_sources.items) |source| {
-            if (source.freeze != .frozen) continue;
-            tree.clearRetainingCapacity();
-            try self.appendReplayTree(source.frozen_root, &tree);
-            for (self.cir.scheme_use_pairs.items()[source.pairs_start..][0..source.pairs_len]) |pair| {
-                try self.appendReplayTree(@fromBackingInt(@intCast(pair.fresh_var)), &tree);
-            }
-            if (!replayShapeEql(self.use_replay_trees.items[source.tree_start..][0..source.tree_len], tree.items)) {
+/// End every freeze once checking is done. The type store checks that each
+/// frozen class is the type it was frozen as (`Store.thawFrozenClasses`).
+/// Builds with runtime safety first check that every whole-use replay
+/// source's restated substitution still names frozen classes: it names a
+/// dispatch edge's callable by a variable of the edge's own, which a write
+/// aimed at it would detach.
+fn finishFreezes(self: *Self) Allocator.Error!void {
+    if (std.debug.runtime_safety) for (self.use_replay_sources.items) |source| {
+        if (source.freeze != .frozen) continue;
+        for (self.cir.scheme_use_pairs.items()[source.pairs_start..][0..source.pairs_len]) |pair| {
+            if (!self.types.flagsOf(@fromBackingInt(@intCast(pair.fresh_var))).frozen) {
                 base.invariant("a frozen whole-use replay instance changed while replayed uses shared it", .{});
             }
         }
-    }
+    };
     try self.types.thawFrozenClasses();
 }
 
@@ -60494,9 +60452,8 @@ fn pairDispatchReplayInstance(self: *Self, source_var: Var, callable_var: Var) A
     self.scratch_replay_walked.clearRetainingCapacity();
     try self.scratch_replay_walk.append(self.gpa, .{ .source = source_var, .target = callable_var });
     while (self.scratch_replay_walk.pop()) |pair| {
-        // Frozen nodes are named by their own variables: replayed edges may
-        // have handed a frozen class's checked representative to one of their
-        // variables, and the frozen content's children are the frozen nodes.
+        // Frozen nodes are named by their own variables, their anchors: the
+        // frozen content's children are the frozen nodes.
         const source = self.types.resolveVar(pair.source);
         const target = self.types.resolveVar(pair.target);
         const walked = try self.scratch_replay_walked.getOrPut(self.gpa, .{ .source = pair.source, .target = target.var_ });
@@ -60996,7 +60953,7 @@ fn varListContains(vars: []const Var, target: Var) bool {
 }
 
 fn sameDeferredDispatchRelation(a: DeferredConstraintCheck, b: DeferredConstraintCheck) bool {
-    return a.var_ == b.var_ and
+    return types_mod.sameOccurrence(a.var_, b.var_) and
         a.constraints.start == b.constraints.start and
         a.constraints.len() == b.constraints.len();
 }
@@ -62192,7 +62149,7 @@ inline fn processDeferredDispatchEntryRelations(
                 }
                 if (constraint.origin.literalKind() == .interpolation) {
                     if (self.nominalIsBuiltinStrType(nominal_type)) {
-                        if (try self.satisfyBuiltinStrInterpolation(deferred_constraint.var_, constraint, explicitDeferredConstraintFailureExpr(deferred_constraint), env)) {
+                        if (try self.satisfyBuiltinStrInterpolation(constraint, explicitDeferredConstraintFailureExpr(deferred_constraint), env)) {
                             continue;
                         }
                     }
@@ -62645,7 +62602,6 @@ fn constrainInterpolationPartToStr(self: *Self, part: InterpolationPartMetadata,
 /// that use, leaving the definition and the use's own result type intact.
 fn satisfyBuiltinStrInterpolation(
     self: *Self,
-    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
@@ -62674,7 +62630,7 @@ fn satisfyBuiltinStrInterpolation(
     if (did_err) {
         try self.markStaticDispatchRejected(constraint);
         const owner = self.sourceInterpolationOf(constraint) orelse failure_expr orelse self.instantiatedInterpolationOwner(constraint);
-        try self.poisonConstraintFailureSource(dispatcher_var, constraint, owner);
+        try self.poisonConstraintFailureSource(constraint, owner);
         return true;
     }
     // `Str.from_interpolation`'s assembler receives `Iter(Str)`, so the
@@ -62720,7 +62676,7 @@ fn sourceInterpolationOf(self: *const Self, constraint: StaticDispatchConstraint
 fn instantiatedInterpolationOwner(self: *Self, constraint: StaticDispatchConstraint) ?CIR.Expr.Idx {
     const fn_root = self.types.resolveVar(constraint.fn_var).var_;
     for (self.instantiated_interpolation_owners.items) |entry| {
-        if (self.types.resolveVar(entry.fn_var).var_ == fn_root) return entry.owner;
+        if (self.types.callableHasRoot(entry.fn_var, fn_root)) return entry.owner;
     }
     return null;
 }
@@ -62754,8 +62710,14 @@ fn relateInterpolationPartsToItem(
 
     var did_err = false;
     for (0..interpolated_parts.len()) |part_i| {
+        // Every part of an imported copy reports at the one use, so only the
+        // first rejected part reports.
+        if (did_err and metadata.regions == .imported) break;
         const part = self.types.getInterpolationPartAt(interpolated_parts, @intCast(part_i));
-        const result = try self.unifyInContext(item_var, part.var_, env, .{
+        // The item type can be the method's own annotation, which a rejected
+        // part must leave as it is, so each part relates to an occurrence.
+        const part_item_var = try self.freshOccurrence(item_var, self.getRegionAt(item_var));
+        const result = try self.unifyInContext(part_item_var, part.var_, env, .{
             .interpolation_part = self.interpolationPartReportRegion(constraint, part, failure_expr),
         });
         did_err = did_err or result.isProblem() or self.types.resolveVar(part.var_).desc.content == .err;
@@ -62767,7 +62729,6 @@ fn relateInterpolationPartsToItem(
         // in provenance, so the function var is only a placeholder for the
         // dispatcher parameter that constraintSourceExpr does not consult.
         try self.poisonConstraintFailureSource(
-            constraint.fn_var,
             constraint,
             failure_expr orelse self.instantiatedInterpolationOwner(constraint),
         );
@@ -63021,7 +62982,7 @@ fn hostedWalkVisit(
     switch (resolved.desc.content) {
         .flex, .rigid => {
             for (walk.formals, walk.formal_marks) |formal, *mark| {
-                if (self.types.resolveVar(formal).var_ == resolved.var_) {
+                if (self.types.variableHasRoot(formal, resolved.var_)) {
                     mark.* = true;
                     return false;
                 }
@@ -64301,7 +64262,7 @@ fn rowHoldsRequirement(self: *Self, row: Var, fn_var: Var) bool {
     };
     const fn_root = self.types.resolveVar(fn_var).var_;
     for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |held| {
-        if (self.types.resolveVar(held.fn_var).var_ == fn_root) return true;
+        if (self.types.callableHasRoot(held.fn_var, fn_root)) return true;
     }
     return false;
 }
@@ -64551,7 +64512,7 @@ fn relationsCallMethodsOn(self: *Self, range: StaticDispatchConstraint.SafeList.
         };
         const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
         const args = self.types.sliceVars(func.args);
-        if (args.len == 0 or self.types.resolveVar(args[0]).var_ != receiver_root) return false;
+        if (args.len == 0 or !self.types.variableHasRoot(args[0], receiver_root)) return false;
     }
     return true;
 }
@@ -64579,7 +64540,7 @@ fn annotatedRowRequirementFor(self: *Self, range: StaticDispatchConstraint.SafeL
     for (self.types.sliceStaticDispatchConstraints(range)) |stated| {
         if (stated.receiver != .open_row_value or !stated.fn_name.eql(fn_name)) continue;
         const stated_value = self.openRowValueReceiver(stated) orelse continue;
-        if (self.types.resolveVar(stated_value).var_ == value_root) return stated.fn_var;
+        if (self.types.classHasRoot(stated_value, value_root)) return stated.fn_var;
     }
     return null;
 }
@@ -65398,26 +65359,24 @@ fn reportInvalidBuiltinFromNumeralLiteral(
 
     // Constraint merging retains aggregate fit facts, while this occurrence
     // table retains the source literal responsible for a concrete rejection.
-    const rejected_entry = self.firstRejectedOpenNumeral(
-        dispatcher_var,
-        constraint,
-        num_kind,
-    );
+    const rejected_entry = self.firstRejectedOpenNumeral(constraint, num_kind);
     const rejected_constraint = if (rejected_entry) |entry| self.openNumeralConstraint(entry) else constraint;
     return try self.rejectInvalidBuiltinNumeralOccurrence(dispatcher_var, rejected_constraint, num_kind);
 }
 
+/// The number literal to report when the conversion `requested_constraint`
+/// does not fit `num_kind`: that constraint's own literal when it is the one
+/// that does not fit, and otherwise the first one merged into its relation
+/// that does not.
 fn firstRejectedOpenNumeral(
     self: *Self,
-    dispatcher_var: Var,
     requested_constraint: StaticDispatchConstraint,
     num_kind: CIR.NumKind,
 ) ?OpenNumeralLiteral {
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
     var first_rejected: ?OpenNumeralLiteral = null;
     for (self.open_numeral_literals.items) |entry| {
-        if (self.types.resolveVar(entry.var_).var_ != dispatcher_root) continue;
         const constraint = self.types.getStaticDispatchConstraintAt(entry.constraint_index);
+        if (!self.types.sameCallable(constraint.fn_var, requested_constraint.fn_var)) continue;
         const info = self.types.constraintNumeralInfo(constraint) orelse continue;
         if (validateBuiltinFromNumeralLiteral(num_kind, info) != null) {
             // Raw constraint fn vars retain occurrence identity even when
@@ -65468,14 +65427,14 @@ fn rejectInvalidBuiltinNumeralOccurrence(
 ) Allocator.Error!bool {
     const num_literal = self.types.constraintNumeralInfo(constraint) orelse return false;
     if (validateBuiltinFromNumeralLiteral(num_kind, num_literal) == null) return false;
-    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(dispatcher_var, constraint);
+    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(constraint);
     if (self.staticDispatchConstraintIsInactive(constraint)) {
-        try self.poisonConstraintFailureSource(dispatcher_var, constraint, failure_expr);
+        try self.poisonConstraintFailureSource(constraint, failure_expr);
         return true;
     }
 
     try self.appendInvalidBuiltinNumeralProblem(dispatcher_var, num_literal);
-    try self.poisonConstraintFailureSource(dispatcher_var, constraint, failure_expr);
+    try self.poisonConstraintFailureSource(constraint, failure_expr);
     try self.markStaticDispatchRejected(constraint);
     if (failure_expr == null) {
         try self.markErroneous(dispatcher_var);
@@ -65491,9 +65450,9 @@ fn reportUnmaterializableNumeralLiteral(
 ) Allocator.Error!bool {
     const num_literal = self.types.constraintNumeralInfo(constraint) orelse return false;
     if (num_literal.can_materialize_numeral) return false;
-    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(dispatcher_var, constraint);
+    const failure_expr = constraintIntroExpr(constraint) orelse self.constraintSourceExpr(constraint);
     if (self.staticDispatchConstraintIsInactive(constraint)) {
-        try self.poisonConstraintFailureSource(dispatcher_var, constraint, failure_expr);
+        try self.poisonConstraintFailureSource(constraint, failure_expr);
         return true;
     }
 
@@ -65505,7 +65464,7 @@ fn reportUnmaterializableNumeralLiteral(
         .region = num_literal.region,
     } });
 
-    try self.poisonConstraintFailureSource(dispatcher_var, constraint, failure_expr);
+    try self.poisonConstraintFailureSource(constraint, failure_expr);
     try self.markStaticDispatchRejected(constraint);
     if (failure_expr == null) {
         try self.markErroneous(dispatcher_var);
@@ -67811,7 +67770,7 @@ fn satisfyDerivedStructuralConstraint(
 
 /// Relate one operand or the result of a derived structural dispatch. They are
 /// independently solved producers, so a mismatch rejects the dispatch instead
-/// of poisoning them, and is reported once per dispatcher/method pair like any
+/// of poisoning them, and is reported once per requirement like any
 /// other dispatch failure. Every relation still runs after a mismatch, so the
 /// dispatch's result keeps its type; only the first mismatch reports, which
 /// `report_mismatch` selects. Returns whether this relation was accepted.
@@ -68949,7 +68908,7 @@ fn hasSubjectGeneratedCodecCall(
         if ((@as(Ident.Idx, @bitCast(call.method_ident))).eql(method_name)) {
             if (call.subject_var.get()) |raw| {
                 const call_subject: Var = @fromBackingInt(raw);
-                if (self.types.resolveVar(call_subject).var_ == resolved_subject) return true;
+                if (self.types.classHasRoot(call_subject, resolved_subject)) return true;
             }
         }
     }
@@ -70166,7 +70125,7 @@ fn derivedCodecPairEql(
 ) Allocator.Error!bool {
     const a = self.types.resolveVar(a_var);
     const b = self.types.resolveVar(b_var);
-    if (a.var_ == b.var_) return true;
+    if (a.sameClassAs(b)) return true;
     if (a.desc.content == .alias) {
         try pending.append(self.gpa, .{ .a = self.types.getAliasBackingVar(a.desc.content.alias), .b = b.var_ });
         return true;
@@ -70302,7 +70261,7 @@ fn derivedCodecDeclGrowsItsFormals(self: *Self, decl_idx: types_mod.NominalDecl.
 fn derivedCodecArgGrowsAFormal(self: *Self, arg: Var, formals: []const Var) Allocator.Error!bool {
     const arg_root = self.types.resolveVar(arg).var_;
     for (formals) |formal| {
-        if (formal == arg_root) return false;
+        if (self.types.classHasRoot(formal, arg_root)) return false;
     }
 
     var pending = std.ArrayList(Var).empty;
@@ -70315,7 +70274,7 @@ fn derivedCodecArgGrowsAFormal(self: *Self, arg: Var, formals: []const Var) Allo
         const root = self.types.resolveVar(candidate).var_;
         if ((try seen.getOrPut(root)).found_existing) continue;
         for (formals) |formal| {
-            if (formal == root) return true;
+            if (self.types.classHasRoot(formal, root)) return true;
         }
         try self.pushDerivedCodecComponents(&pending, root);
     }
@@ -71286,7 +71245,7 @@ fn codecInstanceSource(self: *Self, var_: Var) Var {
     const copies = self.codec_derivation_frames.items[frame].instance_copies;
     const root = self.types.resolveVar(var_).var_;
     for (self.final_codec_instance_copy_pairs.items[copies.start..][0..copies.len]) |pair| {
-        if (self.types.resolveVar(pair.copy).var_ == root) return pair.source;
+        if (self.types.variableHasRoot(pair.copy, root)) return pair.source;
     }
     return var_;
 }
@@ -71441,7 +71400,7 @@ fn setDictKeyRouteForSubject(
     const resolved_subject = self.types.resolveVar(subject_var).var_;
     for (self.scratch_generated_codec_calls.items[calls_start..]) |*call| {
         const call_subject = call.subject_var.get() orelse continue;
-        if (self.types.resolveVar(@fromBackingInt(@intCast(call_subject))).var_ == resolved_subject) {
+        if (self.types.classHasRoot(@fromBackingInt(@intCast(call_subject)), resolved_subject)) {
             call.dict_key_route = @backingInt(route);
         }
     }
@@ -72125,7 +72084,7 @@ fn checkFlexVarConstraintCompatibility(
             // its failure is reported as the undetermined type it is.
             if (self.defaultDecidedRecordFor(var_)) |record_idx| {
                 try self.reportUndeterminedType(record_idx, var_, constraint, options.error_expr);
-                try self.poisonConstraintFailureSource(var_, constraint, options.error_expr);
+                try self.poisonConstraintFailureSource(constraint, options.error_expr);
                 try self.markStaticDispatchRejected(constraint);
                 had_error = true;
                 break :reported;
@@ -72158,7 +72117,7 @@ fn checkFlexVarConstraintCompatibility(
             // Checking owns both the diagnostic and the executable failure.
             // The source expression becomes a runtime error, while the exact
             // rejected obligation tells publication to emit `checked_error`.
-            try self.poisonConstraintFailureSource(var_, constraint, options.error_expr);
+            try self.poisonConstraintFailureSource(constraint, options.error_expr);
             try self.markStaticDispatchRejected(constraint);
             had_error = true;
         }
@@ -72559,7 +72518,7 @@ fn checkBranchBodyAgainstExpected(
     // this accumulator design exists to avoid).
     const rb = self.types.resolveVar(body_var);
     const re = self.types.resolveVar(expected_ret);
-    if (rb.var_ == re.var_) return .related;
+    if (rb.sameClassAs(re)) return .related;
     if (rb.desc.content == .err or re.desc.content == .err) return .related;
     // An erroneous body already owns its report and does not join the result
     // (Every Rejection Is Explicit Recovery).
@@ -72731,47 +72690,32 @@ fn markStaticDispatchFnRejected(self: *Self, fn_var: Var) Allocator.Error!void {
 }
 
 /// Find the source region of the string literal whose `from_quote` or
-/// `from_interpolation` constraint resolved into `dispatcher_var`, for error
-/// reporting. A `from_quote` constraint carries no region, but the literal's
-/// dispatch plan records its source node and the constraint's own callable,
-/// which tells it apart from every other literal sharing its receiver; an
-/// interpolation carries its own region.
-fn stringLiteralRegionForDispatcher(self: *Self, constraint: StaticDispatchConstraint, dispatcher_var: Var) ?Region {
+/// `from_interpolation` conversion is `constraint`, for error reporting. A
+/// `from_quote` constraint carries no region, but the literal's dispatch plan
+/// records its source node and its callable; an interpolation carries its own.
+/// Literals whose conversions are one relation have one callable class, and
+/// the first of them in source order is where it is reported.
+fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstraint) ?Region {
     switch (constraint.origin.literalKind() orelse return null) {
         .numeral => return null,
         .interpolation => return self.firstInterpolationRegion(&.{constraint}),
         .quote => {},
     }
-    const dispatcher_root = self.types.resolveVar(dispatcher_var).var_;
-    const plan = self.constraintLiteralDispatchPlan(
+    var first: ?Region = null;
+    for ([_][]const LiteralDispatchPlan{
         self.cir.store.literalDispatchPlans(),
-        constraint,
-        dispatcher_root,
-    ) orelse self.constraintLiteralDispatchPlan(
         self.retired_literal_dispatch_plans.items,
-        constraint,
-        dispatcher_root,
-    ) orelse return null;
-    return self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
-}
-
-/// The dispatch plan of the literal occurrence whose conversion is `constraint`.
-fn constraintLiteralDispatchPlan(
-    self: *Self,
-    plans: []const LiteralDispatchPlan,
-    constraint: StaticDispatchConstraint,
-    dispatcher_root: Var,
-) ?LiteralDispatchPlan {
-    for (plans) |plan| {
-        if (self.literalDispatchPlanMatchesConstraint(plan, constraint, dispatcher_root)) return plan;
+    }) |plans| {
+        for (plans) |plan| {
+            if (plan.dispatchKind() != .quote) continue;
+            const plan_fn_var = plan.fnVar() orelse continue;
+            if (!self.types.sameClass(plan_fn_var, constraint.fn_var)) continue;
+            const region = self.cir.store.getNodeRegion(@fromBackingInt(@intCast(plan.node_idx)));
+            if (first == null or region.start.offset < first.?.start.offset) first = region;
+        }
     }
-    return null;
+    return first;
 }
-
-const ReportedConstraintError = struct {
-    dispatcher: Var,
-    fn_name: Ident.Idx,
-};
 
 const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
@@ -72840,7 +72784,7 @@ fn reportConstraintErrorAt(
     const string_literal_region = if (copied_failure) |failure|
         failure.string_literal_region
     else
-        self.stringLiteralRegionForDispatcher(constraint, dispatcher_var);
+        self.stringLiteralRegionOfConversion(constraint);
     const copied: ?problem.CopiedRequirement = if (copied_failure) |failure| failure.copied else null;
     const local_type_escape: ?problem.LocalTypeEscapeCause = if (probeContextVariable(self, dispatcher_var)) |variable|
         .{ .context_variable = variable }
@@ -72904,12 +72848,13 @@ fn reportConstraintErrorAt(
     try self.markStaticDispatchRejected(constraint);
 }
 
-/// A dispatcher/method pair fails once no matter how many deferred checks
-/// replay it (an instantiation can queue the same obligation for both the call
-/// and the callee lookup). A later unification can move the dispatcher's class
-/// to another root between two replays, so a relation whose own callable was
-/// already rejected counts as reported too. When this pair or this relation
-/// was already reported, poison this replay's failure site and return true so
+/// A requirement fails once no matter how many deferred checks replay it (an
+/// instantiation can queue the same obligation for both the call and the callee
+/// lookup). Its callable identifies it, not its receiver: unrelated uses can
+/// have one receiver class (design.md "Shared Ground Types"), and each call of
+/// a method the receiver lacks is a mistake of its own. The platform's use of
+/// a definition copies each requirement twice (`rejectedInPlatformUse`). When
+/// this requirement was already reported, poison this replay's failure site and return true so
 /// the caller reports nothing new.
 fn constraintErrorAlreadyReported(
     self: *Self,
@@ -72918,16 +72863,26 @@ fn constraintErrorAlreadyReported(
     env: *Env,
     explicit_error_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!bool {
-    const dedup_key = ReportedConstraintError{
-        .dispatcher = self.types.resolveVar(dispatcher_var).var_,
-        .fn_name = constraint.fn_name,
-    };
-    const dedup_entry = try self.reported_constraint_errors.getOrPut(dedup_key);
-    if (!dedup_entry.found_existing and !self.types.varStaticDispatchRejected(constraint.fn_var)) return false;
+    if (!self.types.varStaticDispatchRejected(constraint.fn_var)) {
+        if (!self.literalTypeComesFromReportedExpr(dispatcher_var, constraint) and !self.rejectedInPlatformUse(constraint)) return false;
+        try self.markStaticDispatchRejected(constraint);
+    }
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
-    try self.markStaticDispatchRejected(constraint);
     return true;
+}
+
+/// Whether `constraint` converts a literal to the type of an expression that
+/// was already reported: in `g(5)`, a use of `g` its definition rejects gives
+/// `5` a type the program never meant it to have, so the literal is no mistake
+/// of its own.
+fn literalTypeComesFromReportedExpr(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint) bool {
+    if (constraint.origin.literalKind() == null) return false;
+    // A reported expression's node may already have been replaced, so the map
+    // of reported expressions says what the variable belongs to.
+    const determining_expr: CIR.Expr.Idx = @fromBackingInt(@intCast(@backingInt(dispatcher_var)));
+    if (constraintIntroExpr(constraint)) |literal_expr| if (literal_expr == determining_expr) return false;
+    return self.erroneous_value_exprs.contains(determining_expr);
 }
 
 /// The source region of a failed obligation's owning expression, where the
@@ -73540,7 +73495,7 @@ test "liftKeptTailSources and liftPendingWidenedSources terminate on err and sup
     try checker.liftPendingWidenedSources(&env, start_1, .branch_settle);
 
     // Case 2: `source` is `[One(.err), ..flex]`, so `unifyTagUnionWithNominal`
-    // passes `tagRowLiftable`, absorbs `Two` into `flex`, and then hits `.err`
+    // may lift (`Store.rowLift`), absorbs `Two` into `flex`, and then hits `.err`
     // on `One`'s payload, returning `.suppressed_by_error` while leaving `source`
     // non-nominal.
     const one_name = try test_env.module_env.insertIdent(Ident.for_text("One"));
