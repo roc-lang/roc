@@ -169,8 +169,10 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13009_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_hash_order_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13793_test.zig"));
     std.testing.refAllDecls(@import("test/monotype_sharing_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13010_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13997_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13522_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13523_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13524_test.zig"));
@@ -237,12 +239,14 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/structural_codec_worker_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_list_int_worker_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_list_map_reuse_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_reuse_variant_adapter_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_stored_constant_read_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11175_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11233_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11259_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11670_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11666_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13794_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11465_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11922_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11943_test.zig"));
