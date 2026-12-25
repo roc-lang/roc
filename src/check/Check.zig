@@ -3088,21 +3088,41 @@ const DerivationTargetEdge = struct {
     outline: DispatchStateOutline,
 };
 
-/// The start of a dispatch state, enough to tell most states apart without
-/// comparing them: a breadth-first walk of the receiver and callable, up to
-/// the first variable whose content can still change or
-/// `max_nodes` types. It is a function of what `matchDispatchStates` requires
-/// two equal states to share, so equal states have equal outlines.
+/// The start of each type in a method's callable, enough to tell most
+/// dispatch states apart without comparing them. It is a function of what
+/// `matchDispatchStates` requires two equal states to share, so equal states
+/// have equal outlines.
 const DispatchStateOutline = struct {
+    /// How many arguments the callable takes, or none if it is not a function.
+    arity: collections.OptionalU32,
+    /// The outlines of its result and first arguments.
+    types: [max_types]TypeOutline,
+
+    const max_types = 4;
+
+    fn typeCount(self: *const DispatchStateOutline) usize {
+        const arity = self.arity.get() orelse return 0;
+        return @min(@as(usize, arity) + 1, max_types);
+    }
+};
+
+/// A breadth-first walk of one type, up to the first variable whose content
+/// can still change or `max_nodes` types.
+const TypeOutline = struct {
     /// Everything the walk passed.
     hash: u64,
-    /// How many types that was.
+    /// The first type it passed.
+    head: u64,
+    /// How many types it passed.
     nodes: u32,
     /// The variable the walk stopped at, or none if it met no such variable.
     open_at: collections.OptionalId(Var),
 
-    const max_nodes = 32;
+    const max_nodes = 16;
 };
+
+/// What two outlines say about the types they outline.
+const OutlineMatch = enum { may_be_same, may_become_same, different };
 
 /// An edge that closed on another edge of its derivation, one that is not its
 /// ancestor.
@@ -61088,13 +61108,21 @@ fn closeOnDischargedObligation(
     }));
     if (next_entry == .none) return .unlisted;
     const scheme_root = try self.selectedMethodScheme(method_lookup, predeclared_scheme_for_method);
-    const outline = self.outlineDispatchState(dispatcher_var, constraint.fn_var);
+    const outline = self.outlineDispatchState(constraint.fn_var);
+    // A probe may discard what it solved, so the outlines it brings up to
+    // date are its own.
+    const in_probe = self.probe_depth != 0 or self.commit_probe_active;
     var found: DischargedObligation = .different;
+    var probe_entry: DerivationTargetEdge = undefined;
     const entry = while (next_entry.get()) |entry_idx| {
-        const entry = self.derivation_target_edges.items[entry_idx];
+        var entry = &self.derivation_target_edges.items[entry_idx];
         next_entry = entry.previous;
-        const entry_outline = self.currentEdgeOutline(entry_idx);
-        switch (self.compareDispatchOutlines(entry_outline, outline)) {
+        if (in_probe) {
+            probe_entry = entry.*;
+            entry = &probe_entry;
+        }
+        self.refreshEdgeOutline(entry);
+        switch (self.compareDispatchOutlines(&entry.outline, &outline)) {
             .may_be_same => {},
             .may_become_same => if (found == .unsolved) continue,
             .different => {
@@ -61108,7 +61136,7 @@ fn closeOnDischargedObligation(
         if (edge.scheme_var.get() != scheme_root or
             self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
         switch (try self.matchDispatchStates(edge, dispatcher_var, constraint.fn_var)) {
-            .same => break entry,
+            .same => break entry.*,
             .unsolved => found = .unsolved,
             .different => {},
         }
@@ -61211,7 +61239,7 @@ fn listDerivationTargetEdge(self: *Self, raw_index: u32, records_before: usize) 
         .edge = raw_index,
         .scheme_use = scheme_use,
         .previous = if (head.found_existing) .some(head.value_ptr.*) else .none,
-        .outline = self.outlineDispatchState(edge.receiver_var, edge.constraint_fn_var),
+        .outline = self.outlineDispatchState(edge.constraint_fn_var),
     });
     head.value_ptr.* = entry_idx;
 }
@@ -61245,12 +61273,22 @@ fn edgeDerivationTarget(self: *const Self, edge: DispatchTargetInstantiation) ?D
     };
 }
 
-/// The outline of the state `receiver_var` and `constraint_fn_var` are in.
-fn outlineDispatchState(self: *const Self, receiver_var: Var, constraint_fn_var: Var) DispatchStateOutline {
-    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse
-        return .{ .hash = 0, .nodes = 0, .open_at = .of(constraint_fn_var) };
+/// The outline of the dispatch state whose callable is `constraint_fn_var`.
+fn outlineDispatchState(self: *const Self, constraint_fn_var: Var) DispatchStateOutline {
+    var outline: DispatchStateOutline = .{ .arity = .none, .types = undefined };
+    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse return outline;
+    const args = self.types.sliceVars(callable.args);
+    outline.arity = .some(@intCast(args.len));
+    outline.types[0] = self.outlineType(callable.ret);
+    for (outline.types[1..outline.typeCount()], args[0 .. outline.typeCount() - 1]) |*type_outline, arg| {
+        type_outline.* = self.outlineType(arg);
+    }
+    return outline;
+}
+
+fn outlineType(self: *const Self, var_: Var) TypeOutline {
     const Queue = struct {
-        vars: [DispatchStateOutline.max_nodes]Var = undefined,
+        vars: [TypeOutline.max_nodes]Var = undefined,
         len: u32 = 0,
 
         fn push(queue: *@This(), vars: []const Var) void {
@@ -61259,24 +61297,24 @@ fn outlineDispatchState(self: *const Self, receiver_var: Var, constraint_fn_var:
             queue.len += @intCast(count);
         }
     };
-    var hasher = std.hash.Wyhash.init(0);
+    var hash: u64 = 0;
+    var head: u64 = 0;
     var queue: Queue = .{};
-    const args = self.types.sliceVars(callable.args);
-    std.hash.autoHash(&hasher, args.len);
-    queue.push(&.{ receiver_var, callable.ret });
-    queue.push(args);
+    queue.push(&.{var_});
     var index: u32 = 0;
     while (index < queue.len) : (index += 1) {
         const resolved = self.types.resolveVar(queue.vars[index]);
         if (dispatchOutlineStopsAt(resolved.desc.content)) {
-            return .{ .hash = hasher.final(), .nodes = index, .open_at = .of(resolved.var_) };
+            return .{ .hash = hash, .head = head, .nodes = index, .open_at = .of(resolved.var_) };
         }
+        var hasher = std.hash.Wyhash.init(hash);
         std.hash.autoHash(&hasher, std.meta.activeTag(resolved.desc.content));
         switch (resolved.desc.content) {
             .flex, .rigid, .err => unreachable, // the walk stops at these above
             .field_presence => {},
             .alias => |alias| {
                 std.hash.autoHash(&hasher, alias.origin_module);
+                std.hash.autoHash(&hasher, alias.ident.ident_idx);
                 queue.push(self.types.sliceAliasArgs(alias));
             },
             .structure => |flat| {
@@ -61323,8 +61361,10 @@ fn outlineDispatchState(self: *const Self, receiver_var: Var, constraint_fn_var:
                 }
             },
         }
+        hash = hasher.final();
+        if (index == 0) head = hash;
     }
-    return .{ .hash = hasher.final(), .nodes = index, .open_at = .none };
+    return .{ .hash = hash, .head = head, .nodes = index, .open_at = .none };
 }
 
 /// Whether a type's content can still change, or is equal only to itself.
@@ -61336,25 +61376,42 @@ fn dispatchOutlineStopsAt(content: types_mod.Content) bool {
     };
 }
 
-/// The outline of a listed edge's state as it stands, walked again only when
-/// the variable it stopped at has since been solved.
-fn currentEdgeOutline(self: *Self, entry_idx: u32) DispatchStateOutline {
-    const entry = &self.derivation_target_edges.items[entry_idx];
-    const open_at = entry.outline.open_at.get() orelse return entry.outline;
-    if (dispatchOutlineStopsAt(self.types.resolveVar(open_at).desc.content)) return entry.outline;
-    const edge = self.dispatch_target_instantiations.items[entry.edge];
-    const outline = self.outlineDispatchState(edge.receiver_var, edge.constraint_fn_var);
-    // A probe may discard what it solved.
-    if (self.probe_depth == 0 and !self.commit_probe_active) entry.outline = outline;
-    return outline;
+/// Bring the outline of a listed edge's state up to date, walking a type again
+/// only when the variable its outline stopped at has since been solved.
+fn refreshEdgeOutline(self: *const Self, entry: *DerivationTargetEdge) void {
+    const constraint_fn_var = self.dispatch_target_instantiations.items[entry.edge].constraint_fn_var;
+    if (entry.outline.arity == .none) {
+        entry.outline = self.outlineDispatchState(constraint_fn_var);
+        return;
+    }
+    for (entry.outline.types[0..entry.outline.typeCount()], 0..) |*type_outline, position| {
+        const open_at = type_outline.open_at.get() orelse continue;
+        if (dispatchOutlineStopsAt(self.types.resolveVar(open_at).desc.content)) continue;
+        const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse {
+            entry.outline.arity = .none;
+            return;
+        };
+        type_outline.* = self.outlineType(if (position == 0) callable.ret else self.types.sliceVars(callable.args)[position - 1]);
+    }
 }
 
 /// What two outlines say `matchDispatchStates` can answer for their states.
-fn compareDispatchOutlines(
-    self: *const Self,
-    a: DispatchStateOutline,
-    b: DispatchStateOutline,
-) enum { may_be_same, may_become_same, different } {
+fn compareDispatchOutlines(self: *const Self, a: *const DispatchStateOutline, b: *const DispatchStateOutline) OutlineMatch {
+    if (a.arity == .none or b.arity == .none) return .may_become_same;
+    if (a.arity != b.arity) return .different;
+    var match: OutlineMatch = .may_be_same;
+    for (a.types[0..a.typeCount()], b.types[0..b.typeCount()]) |*a_type, *b_type| {
+        switch (self.compareTypeOutlines(a_type, b_type)) {
+            .may_be_same => {},
+            .may_become_same => match = .may_become_same,
+            .different => return .different,
+        }
+    }
+    return match;
+}
+
+fn compareTypeOutlines(self: *const Self, a: *const TypeOutline, b: *const TypeOutline) OutlineMatch {
+    if (a.nodes != 0 and b.nodes != 0 and a.head != b.head) return .different;
     // Two walks of one length passed the same positions, and so did two that
     // met no variable, unless they already parted before the shorter's end.
     const comparable = a.nodes == b.nodes or (a.open_at == .none and b.open_at == .none);
