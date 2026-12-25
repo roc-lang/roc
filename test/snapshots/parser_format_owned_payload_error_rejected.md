@@ -333,7 +333,7 @@ expect {
 			(e-block
 				(s-let
 					(p-assign (ident "result"))
-					(e-call (constraint-fn-var 456)
+					(e-call (constraint-fn-var 409)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -411,7 +411,7 @@ expect {
 															(p-assign (ident "#interp_0"))
 															(e-lookup-local
 																(p-assign (ident "message"))))
-														(e-interpolation (constraint-fn-var 468) (dispatcher-var 84)
+														(e-interpolation (constraint-fn-var 421) (dispatcher-var 84)
 															(first
 																(e-literal (string "caught ")))
 															(parts
@@ -475,117 +475,37 @@ expect {
 		(ty-record))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-alias-decl
-								(ty-header (name "Shape"))
-								(ty-tag-union
-									(ty-tag-name (name "Item")
-										(ty-lookup (name "Payload") (local)))))
-							(s-let
-								(p-assign (ident "parse"))
-								(e-runtime-error (tag "erroneous_value_expr")
-									(e-nominal (nominal "Format")
-										(e-empty_record))))
-							(e-match
-								(match
-									(cond
-										(e-block
-											(s-let
-												(p-assign (ident "#expect_value_0"))
-												(e-call (constraint-fn-var 492)
-													(e-lookup-local
-														(p-assign (ident "parse")))
-													(e-string
-														(e-literal (string "")))))
-											(s-reassign
-												(p-var-assign (ident "#expect_slot_0"))
-												(e-nominal-external
-													(builtin)
-													(e-tag (name "Ok")
-														(args
-															(e-lookup-local
-																(p-assign (ident "#expect_value_0")))))))
-											(e-lookup-local
-												(p-assign (ident "#expect_value_0")))))
-									(branches
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-applied-tag)))
-											(value
-												(e-block
-													(s-reassign
-														(p-var-assign (ident "#expect_slot_1"))
-														(e-nominal-external
-															(builtin)
-															(e-tag (name "Ok")
-																(args
-																	(e-empty_record)))))
-													(e-tag (name "True")))))
-										(branch
-											(patterns
-												(pattern (degenerate false)
-													(p-underscore)))
-											(value
-												(e-block
-													(s-reassign
-														(p-var-assign (ident "#expect_slot_2"))
-														(e-nominal-external
-															(builtin)
-															(e-tag (name "Ok")
-																(args
-																	(e-empty_record)))))
-													(e-tag (name "False")))))))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	Shape : [Item(Payload)]
-	parse = Shape.parser_for(Format.{})
-	match parse("") {
-		Err(PayloadError("child")) => True
-		_ => False
-	}
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 519)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 522)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 526)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2")))))))))))
+			(s-alias-decl
+				(ty-header (name "Shape"))
+				(ty-tag-union
+					(ty-tag-name (name "Item")
+						(ty-lookup (name "Payload") (local)))))
+			(s-let
+				(p-assign (ident "parse"))
+				(e-runtime-error (tag "erroneous_value_expr")
+					(e-nominal (nominal "Format")
+						(e-empty_record))))
+			(e-match
+				(match
+					(cond
+						(e-call (constraint-fn-var 441)
+							(e-lookup-local
+								(p-assign (ident "parse")))
+							(e-string
+								(e-literal (string "")))))
+					(branches
+						(branch
+							(patterns
+								(pattern (degenerate false)
+									(p-applied-tag)))
+							(value
+								(e-tag (name "True"))))
+						(branch
+							(patterns
+								(pattern (degenerate false)
+									(p-underscore)))
+							(value
+								(e-tag (name "False")))))))))
 	(s-alias-decl
 		(ty-header (name "Shape"))
 		(ty-tag-union
