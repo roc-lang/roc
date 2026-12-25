@@ -308,6 +308,8 @@ extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
 fn recipientOf(signal: posix.SIG, info: *const posix.siginfo_t) Recipient {
     const from_kernel = if (comptime builtin.os.tag.isDarwin() or builtin.os.tag == .freebsd)
         info.pid == 0
+    else if (comptime builtin.os.tag == .netbsd)
+        info.info.code > 0
     else
         info.code > 0;
     if (!from_kernel) return .only_roc;
@@ -363,9 +365,17 @@ fn waitUntilExited(id: std.process.Child.Id) void {
         const libc = struct {
             extern "c" fn waitid(id_type: c_int, id: c_uint, info: *posix.siginfo_t, options: c_int) c_int;
         };
-        const w_exited = if (comptime builtin.os.tag.isDarwin()) 0x4 else posix.W.EXITED;
-        const w_nowait = if (comptime builtin.os.tag.isDarwin()) 0x20 else posix.W.NOWAIT;
-        const p_pid: c_int = if (builtin.os.tag == .freebsd) 0 else if (builtin.os.tag == .openbsd) 2 else 1;
+        // From each system's `sys/wait.h`: the standard library declares only
+        // some of these.
+        const p_pid: c_int, const w_exited: c_int, const w_nowait: c_int = switch (builtin.os.tag) {
+            .freebsd => .{ 0, posix.W.EXITED, posix.W.NOWAIT },
+            .openbsd => .{ 2, 0x04, 0x10 },
+            .netbsd => .{ 1, 0x20, 0x10000 },
+            else => if (builtin.os.tag.isDarwin())
+                .{ 1, 0x04, 0x20 }
+            else
+                @compileError("waiting for a child process is not implemented for this OS"),
+        };
         var info: posix.siginfo_t = undefined;
         while (posix.errno(libc.waitid(p_pid, @intCast(id), &info, w_exited | w_nowait)) == .INTR) {}
     }
