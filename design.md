@@ -38049,19 +38049,23 @@ An ELF link of an AArch64 program binary places its two segments on 64 KiB
 boundaries, which load under a kernel of 4, 16 or 64 KiB pages, as LLD's
 own AArch64 layout does; the images inside a segment stay page aligned.
 
-Every link of arm64 code reserves, after each placed image's block, one
-veneer slot per import (`jump_window.zig`: `ADRP`, `ADD`, `BR x16`,
-reaching 4 GiB), and the image's own task writes the veneers of the imports
-its reached atoms branch to; an import only unreached atoms name may
-resolve to an image the link does not place. A `B` or `BL` site to an
+Every link of arm64 code reserves, beside each placed image's block, one
+veneer slot per import (`jump_window.zig`: `ADRP`, `ADD`, a register branch
+through `x16`, reaching 4 GiB), and the image's own task writes the veneers of
+the imports its reached atoms branch to; an import only unreached atoms name
+may resolve to an image the link does not place. A `B` or `BL` site to an
 import within its 128 MiB reach takes the import's address; one beyond it
-takes the veneer. In an ELF link the app region sits a fixed 1 GiB from the host,
-so every branch from the app into the host is veneered; in a Mach-O or COFF
-link the app follows the host and a veneer is taken only past 128 MiB. The
-dev backend's own code reaches other images through its page-relative stubs
-and never through a veneer; only the Zig-compiled support image branches to
-its imports directly. A procedure window holds the same sequence and a trap
-(`BRK`), or on x86_64 a `jmp rel32` and `int3`s.
+takes the veneer. In an ELF link the app region sits a fixed 1 GiB from the
+host, so every branch from the app into the host is veneered, and an image's
+veneers sit right before its block, whose code comes first, so that no amount
+of read-only data puts them out of reach; in a Mach-O or COFF link the app
+follows the host, a veneer is taken only past 128 MiB, and the veneers follow
+the block. In an ELF link that keeps the program's Branch Target
+Identification claim, how a veneer enters its target follows "Branch Target
+Identification"; every other veneer ends in `BR x16`. An image longer than
+the reach calls its imports through page-relative stubs of its own, as its
+veneers would be too far from some of its calls. A procedure window holds the
+same sequence and a trap (`BRK`), or on x86_64 a `jmp rel32` and `int3`s.
 
 A Windows link appends sections after the host's loaded ones: `.roctext`,
 read-and-execute, holding every placed image's code block; `.rocdata`,
@@ -38235,20 +38239,57 @@ data:
   the direct-only helper, so the helper's body is emitted once. A procedure only called
   directly gets no pad. The dev backend emits no jump tables, and its
   frame-replacing calls end in a direct `B` (Frame-Replacing Calls).
-- The dev backend's far branches are the exception it cannot pad: a branch
-  beyond the 128 MiB reach of `B`/`BL` goes through a veneer, an extern stub
-  or a far inline call, a register branch to a target that may lack a pad.
-  The code generator records each (`aarch64.CodeGen.register_branch_locs`,
-  carried across the object cache by `CodeExcerpt.Excerpt.register_branches`),
-  and an object holding one does not claim BTI (`ObjectWriter.BranchTargets`).
-  Only code past the branch reach has them.
+- The fast dev link writes provide windows, which the host may call through
+  a pointer, to start with `BTI c` (`jump_window.writeJump`), and the host
+  prelink's generated objects claim BTI.
+
+A branch beyond the 128 MiB reach of `B`/`BL` goes through a register, so
+code that large branches indirectly to procedures that are only ever called
+directly. They still get no landing pad. One rule keeps every such branch
+sound: a register branch is `BR x16` when its target is known to start with a
+landing pad, and `RET x16` otherwise. BTI does not check `RET`, so it may
+enter anywhere, but a CPU predicts it as a return, so it costs mispredicted
+returns. Where there are such branches, therefore, the compiler gives their
+targets landing stubs: `BTI c` and a direct `B`, 8 bytes, near the target
+without being part of it. Calls within reach stay direct and never run one.
+
+- Placing an arranged image (`CodeExcerpt.assembleArranged`) knows every size
+  and every reference before it places anything. `CodeExcerpt.FarPlan` sums
+  them once; an image whose code, with every veneer and stub it could need,
+  is shorter than the reach is placed as if none of this existed. In any
+  other image, each procedure or helper that some branch may be too far from
+  gets a landing stub right before it, and a veneer to it lands there. Calls
+  by symbol to a procedure of the same image are resolved during placement
+  too, rather than left to a linker that could only be told of them through
+  a stub per call.
+- A branch inside one procedure that is itself longer than the reach has a
+  target that was placed before anyone knew it would be far, so its veneer
+  ends in `RET x16`. So does the veneer of a call the code generator emits
+  directly to code already behind it by more than the reach.
+- A call to another object from an image longer than the reach goes through
+  an extern stub (`ADRP`, `ADD`, register branch). Builtins and Boxy runtime
+  entry points are compiled for the target with a landing pad each, which
+  their symbols' scope states (`SymbolTable.Scope.support`), so their stubs
+  end in `BR x16`; the stubs for hosted functions and for procedures of other
+  objects, which may have none, end in `RET x16`.
+- The fast dev link writes the veneers of imports, and reads the first
+  instruction of each one's target, in the host or in the image that defines
+  it, to know whether it starts with a landing pad. When the images together
+  are longer than the reach, each procedure without one that another image
+  branches to gets a landing stub beside its image's block
+  (`patch_link.Landings`).
+
+No branch is left out, so every dev backend object for such a target claims
+BTI (`ObjectWriter.BranchTargets`), however long. The developer-diagnostic
+variable `ROC_ARM64_BRANCH_REACH` lowers the reach code generation and the
+fast dev link assume, so programs of any size exercise all of this.
+
+Claims are combined and produced this way:
+
 - An object with no code, such as the static data object, claims BTI.
 - The fast dev link keeps the host's claim only when every placed unit image
   claims it (`UnitImage.View.branchTargetIdentification`, the AND of its
-  objects' notes) and no import veneer branches into the app region; it
-  clears the host's feature bit otherwise. Provide windows, which the host
-  may call through a pointer, start with `BTI c` (`jump_window.writeJump`),
-  and the host prelink's generated objects claim BTI.
+  objects' notes); it clears the host's feature bit otherwise.
 - Zig has no branch-protection option, so the build compiles the support
   objects it links into Roc programs (builtins, runtimes, compiler-rt, the
   default platform, the shims) to bitcode and turns them into objects with

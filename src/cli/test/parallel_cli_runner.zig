@@ -19266,8 +19266,8 @@ fn customAarch64ElfBtiExecutables(
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13939_calls_app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
 
-    const Mode = struct { name: []const u8, args: []const []const u8, env: []const EnvPair = &.{} };
-    const short_reach: []const EnvPair = &.{.{ .name = "ROC_ARM64_BRANCH_REACH", .value = "4096" }};
+    const Mode = struct { name: []const u8, args: []const []const u8, env: []const EnvVar = &.{} };
+    const short_reach: []const EnvVar = &.{.{ .name = "ROC_ARM64_BRANCH_REACH", .value = "4096" }};
     const modes = [_]Mode{
         .{ .name = "speed", .args = &.{"--opt=speed"} },
         .{ .name = "dev_fast_link", .args = &.{"--opt=dev"} },
