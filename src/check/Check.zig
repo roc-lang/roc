@@ -3165,7 +3165,6 @@ const SharedDispatchEdge = struct {
 /// The selection a held relation has yet to make.
 const HeldDispatchState = struct {
     receiver_var: Var,
-    parent_constraint_fn_var: ?Var,
     target: DerivationTarget,
     scheme_root: Var,
 };
@@ -61192,9 +61191,10 @@ const DischargedObligation = union(enum) {
 };
 
 /// POLICY: recursive dispatch (design.md). Close an edge on another edge of
-/// its derivation, one that is not its ancestor, that already discharges the
-/// same obligation, so a derivation selects each state once however many paths
-/// reach it.
+/// its derivation that already discharges the same obligation, so a derivation
+/// selects each state once however many paths reach it. The repeated-state rule
+/// compares an ancestor as it was selected; an ancestor whose types have been
+/// solved since is closed on here.
 fn closeOnDischargedObligation(
     self: *Self,
     dispatcher_var: Var,
@@ -61238,8 +61238,7 @@ fn closeOnDischargedObligation(
         // An edge selected while the binding was still being checked can hold
         // an instance of its predeclared scheme.
         if (edge.scheme_var.get() != scheme_root or
-            self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
-            self.dispatchEdgeIsAbove(entry.edge, parent_constraint_fn_var)) continue;
+            self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
         switch (try self.matchDispatchStates(edge, dispatcher_var, constraint.fn_var)) {
             .same => break entry.*,
             .unsolved => found = .unsolved,
@@ -61317,7 +61316,6 @@ fn holdDispatchSelection(
     }
     const state: HeldDispatchState = .{
         .receiver_var = dispatcher_var,
-        .parent_constraint_fn_var = parent_constraint_fn_var,
         .target = .{
             .root = self.derivationRootAbove(parent_constraint_fn_var).?,
             .binding = dispatchReplayBinding(method_lookup),
@@ -61357,8 +61355,7 @@ fn dispatchStateIsRestated(self: *Self, state: HeldDispatchState, constraint_fn_
         next = entry.previous;
         const edge = self.dispatch_target_instantiations.items[entry.edge];
         if (edge.scheme_var.get() != state.scheme_root or
-            self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
-            self.dispatchEdgeIsAbove(entry.edge, state.parent_constraint_fn_var)) continue;
+            self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
         if (try self.dispatchStateRestates(edge, state.receiver_var, constraint_fn_var)) return true;
     }
     return false;
@@ -61434,19 +61431,6 @@ fn dispatchStateRestates(self: *Self, edge: DispatchTargetInstantiation, dispatc
         }
         if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return false;
     }
-}
-
-/// Whether an edge whose parent is `parent_constraint_fn_var` is beneath
-/// `edge`. How a state relates to its ancestors' is for the repeated-state
-/// and growth rules alone to judge.
-fn dispatchEdgeIsAbove(self: *const Self, edge: u32, parent_constraint_fn_var: ?Var) bool {
-    var ancestor_fn = parent_constraint_fn_var;
-    while (ancestor_fn) |fn_var| {
-        const ancestor = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return false;
-        if (ancestor == edge) return true;
-        ancestor_fn = self.dispatch_target_instantiations.items[ancestor].parent_constraint_fn_var.get();
-    }
-    return false;
 }
 
 /// The root of the derivation that an edge whose parent is
@@ -62028,7 +62012,12 @@ fn rejectGrownSharedState(
 }
 
 fn dispatchEdgeIsAncestor(self: *const Self, ancestor: u32, edge: u32) bool {
-    return self.dispatchEdgeIsAbove(ancestor, self.dispatch_target_instantiations.items[edge].parent_constraint_fn_var.get());
+    var current = self.parentDispatchEdge(edge);
+    while (current) |above| {
+        if (above == ancestor) return true;
+        current = self.parentDispatchEdge(above);
+    }
+    return false;
 }
 
 /// Whether the state of the edge `small` embeds in that of `big`, strictly in

@@ -17754,11 +17754,12 @@ on the deferred queue: once they resolve, it is a new state or a concrete
 repeat.
 
 A derivation, everything selected beneath one root edge, discharges each state
-once. An edge also closes on an edge of its derivation that is not its
-ancestor when that edge selected the same binding for the same receiver and
-callable over the very same variables (`closeOnDischargedObligation`): the two
-state one obligation, and the other edge's requirements are already on the
-worklist or settled. So the edges a derivation selects grow with its distinct
+once. An edge also closes on any other edge of its derivation that selected the
+same binding when the two now have the same receiver and callable over the very
+same variables (`closeOnDischargedObligation`): they state one obligation, and
+the other edge's requirements are already on the worklist or settled. That edge
+may be an ancestor whose types were solved after it was selected, which the
+digest recorded at its selection does not show. So the edges a derivation selects grow with its distinct
 states and the requirements of each, never with the number of paths that reach
 a state. Seven unannotated methods that each call the other six on one value
 have seven states and 42 requirements, and 1,956 paths through them. An edge

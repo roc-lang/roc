@@ -300,26 +300,20 @@ test "each of two paths to one method lifts its own inferred row into its own no
     try env.assertNoErrors();
 }
 
-test "methods that need each other get one verdict whichever of them a call starts from" {
-    // `leaf` decides the element type of the list each method was selected
-    // with only after the other is selected beneath it, and `m1` passes `m0` a
-    // list whose element type is undecided again.
-    var problem_counts: [3]usize = undefined;
-    inline for (.{ "T.T.m0([])", "T.T.m1([])", "T.T.two([], [])" }, &problem_counts) |call, *count| {
-        var env = try TestEnv.init("Test",
-            \\Owner := { name : Str }
-            \\T := [T].{
-            \\    leaf : T, List(Owner) -> U64
-            \\    leaf = |_, o| o.len()
-            \\    m0 = |t, x| if x.is_empty() t.leaf(x) else t.m1(x)
-            \\    m1 = |t, x| if x.is_empty() t.leaf(x) else t.m0([])
-            \\    two = |t, x, y| t.m0(x) + t.m1(y)
-            \\}
-            \\
-        ++ "result = " ++ call ++ "\n");
-        defer env.deinit();
-        count.* = try env.typeProblemCount();
-    }
-    try std.testing.expectEqual(problem_counts[0] == 0, problem_counts[1] == 0);
-    try std.testing.expectEqual(problem_counts[0] == 0, problem_counts[2] == 0);
+test "a method closes on an ancestor whose types were solved after it was selected" {
+    // `m1` is selected for a list whose element type `leaf` decides only
+    // later, and `m0` then needs `m1` for that very list.
+    var env = try TestEnv.init("Test",
+        \\Owner := { name : Str }
+        \\T := [T].{
+        \\    leaf : T, List(Owner) -> U64
+        \\    leaf = |_, o| o.len()
+        \\    m0 = |t, x| if x.is_empty() t.leaf(x) else t.m1(x)
+        \\    m1 = |t, x| if x.is_empty() t.leaf(x) else t.m0([])
+        \\}
+        \\result = T.T.m1([])
+        \\
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
 }
