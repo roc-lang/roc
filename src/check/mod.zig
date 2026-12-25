@@ -134,6 +134,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_9709_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9710_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9711_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_9728_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10093_test.zig"));
     std.testing.refAllDecls(@import("test/generalization_nesting_limit_test.zig"));
     std.testing.refAllDecls(@import("test/repros_test.zig"));
