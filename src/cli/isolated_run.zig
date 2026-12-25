@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ipc = @import("ipc");
+const child_signals = @import("child_signals.zig");
 
 const Allocator = std.mem.Allocator;
 const isolated = ipc.isolated;
@@ -92,9 +93,12 @@ pub const Stdio = enum {
     /// Standard input is empty, and standard output and error are collected
     /// into the outcome.
     captured,
-    /// The process shares the streams of the command that started it, so it
-    /// can be used interactively. The outcome's output is empty.
+    /// The process shares the streams of the command that started it. The
+    /// outcome's output is empty.
     inherited,
+    /// Like `inherited`, for an input to an interactive REPL: an interrupt
+    /// ends the process and not the REPL.
+    interactive,
 };
 
 /// A set of slots, each with its own path to the host executable.
@@ -229,28 +233,37 @@ pub const Session = struct {
                 const stderr_file = try cwd.createFile(self.io, stderr_path, .{ .read = true });
                 defer stderr_file.close(self.io);
 
-                var child = try std.process.spawn(self.io, .{
+                const term = try self.runToExit(.test_program, .{
                     .argv = &.{exe_path},
                     .stdin = .ignore,
                     .stdout = .{ .file = stdout_file },
                     .stderr = .{ .file = stderr_file },
                 });
-                defer child.kill(self.io);
-                const term = try child.wait(self.io);
 
                 const stdout = try self.readCaptured(stdout_file);
                 errdefer self.gpa.free(stdout);
                 const stderr = try self.readCaptured(stderr_file);
                 return .{ .term = term, .stdout = stdout, .stderr = stderr };
             },
-            .inherited => {
-                var child = try std.process.spawn(self.io, .{ .argv = &.{exe_path} });
-                defer child.kill(self.io);
-                const term = try child.wait(self.io);
+            .inherited, .interactive => {
+                const term = try self.runToExit(if (stdio == .interactive) .repl_input else .test_program, .{ .argv = &.{exe_path} });
                 // Zero-length allocations take no memory and cannot fail.
                 return .{ .term = term, .stdout = try self.gpa.alloc(u8, 0), .stderr = try self.gpa.alloc(u8, 0) };
             },
         }
+    }
+
+    fn runToExit(self: *Session, kind: child_signals.Kind, options: std.process.SpawnOptions) RunProcessError!std.process.Child.Term {
+        var signals: child_signals.Child = .{ .kind = kind };
+        signals.beginSpawn();
+        var child = std.process.spawn(self.io, options) catch |err| {
+            signals.spawnFailed();
+            return err;
+        };
+        defer signals.release();
+        signals.started(child.id.?);
+        defer signals.kill(&child, self.io);
+        return signals.wait(&child, self.io);
     }
 
     /// Read what a process wrote to a captured stream's file, keeping the
