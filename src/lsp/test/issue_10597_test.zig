@@ -79,7 +79,7 @@ const no_implementation_message = "This declaration has a type annotation but no
 
 const File = struct { path: []const u8, text: []const u8 };
 
-/// What the client received, each as its messages joined by newlines.
+/// The first line of each message the client received, each ending in a newline.
 const Received = struct {
     shown: []u8,
     diagnostics: []u8,
@@ -183,7 +183,8 @@ fn openDocument(
 
 fn appendMessage(list: *std.ArrayList(u8), value: std.json.Value) integration_spec.SpecError!void {
     const message = value.object.get("message") orelse return error.TestUnexpectedResult;
-    try list.appendSlice(test_env.allocator, message.string);
+    const line_end = std.mem.findScalar(u8, message.string, '\n') orelse message.string.len;
+    try list.appendSlice(test_env.allocator, message.string[0..line_end]);
     try list.append(test_env.allocator, '\n');
 }
 

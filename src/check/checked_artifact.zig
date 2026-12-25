@@ -388,22 +388,24 @@ fn hashByteSlice(hasher: anytype, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-/// Everything a module's canonicalization reads, as one hash: its source text,
-/// the state of each data file it imports, and which of its `expect`s it
-/// diagrams. The source text and each present data
+/// Everything that decides the canonicalized module checking reads, as one
+/// hash: its source text, the state of each data file it imports, which of its
+/// `expect`s it diagrams, and whether its annotation-only declarations are
+/// hosted functions. The source text and each present data
 /// file enter through the digest taken where their bytes were read
 /// (`ModuleEnv.source_digest`, `FileDependency.content_hash`), so this never
-/// touches file bytes. A module with no file imports that diagrams only its
-/// `expect!`s is named by its source digest alone.
+/// touches file bytes. A module with no file imports and no hosted definitions
+/// that diagrams only its `expect!`s is named by its source digest alone.
 fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
     const deps = module_env.file_dependencies.items();
     const staged = module_env.staged_source_map;
-    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful) {
+    const hosted_count = module_env.hosted_defs.span.len;
+    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful and hosted_count == 0) {
         return module_env.source_digest.bytes;
     }
 
     var hasher = base.Sha256.init(.{});
-    hashByteSlice(&hasher, "roc-module-source-inputs-v5");
+    hashByteSlice(&hasher, "roc-module-source-inputs-v6");
     hasher.update(&module_env.source_digest.bytes);
     hasher.update(&.{@backingInt(module_env.expect_diagrams)});
     // A staged copy's lowered code names the user's lines, not the copy's.
@@ -412,6 +414,9 @@ fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
         hashU32(&hasher, map.header_lines);
         hashU32(&hasher, map.footer_start);
     } else hasher.update(&.{0});
+    // The package a module is in decides whether the hosted transform rewrites
+    // its annotation-only declarations, and the source decides which ones.
+    hashU32(&hasher, hosted_count);
     hashU32(&hasher, @intCast(deps.len));
     for (deps) |dep| {
         hashByteSlice(&hasher, module_env.fileDependencyRelativePath(dep));
@@ -42481,6 +42486,22 @@ test "issue 13124: a staged source map is one of a module's source inputs" {
     try std.testing.expect(plain_bits != staged);
     try std.testing.expect(plain_bits != other_staging);
     try std.testing.expect(staged != other_staging);
+}
+
+test "issue 14680: hosted definitions are one of a module's source inputs" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "Host := [].{ put! : Str => {} }");
+    defer env.deinit();
+    try env.initCIRFields("Host");
+    const valueless: u256 = @bitCast(hashModuleSourceInputs(&env));
+    const valueless_typing_key: u256 = @bitCast(typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{}, &.{}));
+
+    env.hosted_defs.span.len = 1;
+    const hosted: u256 = @bitCast(hashModuleSourceInputs(&env));
+    const hosted_typing_key: u256 = @bitCast(typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{}, &.{}));
+
+    try std.testing.expect(valueless != hosted);
+    try std.testing.expect(valueless_typing_key != hosted_typing_key);
 }
 
 test "module identity and keys read the source through the stored digest, never the text" {
