@@ -8,6 +8,7 @@
 //! reads before a borrowed call, and pass the rest of the container.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const core = @import("lir_core");
@@ -83,6 +84,11 @@ pub const ParamSlots = union(enum) {
     /// slots.
     pub fn of(store: *const LirStore, layouts: *const layout_mod.Store, call: *const DirectCall, position: usize) ?ParamSlots {
         if (store.positionGroup(store.stmtRowOrDefault(call.extra).param_slots, position)) |slots| {
+            if (builtin.mode == .debug) {
+                const arg = GuardedList.at(store.getLocalSpan(call.args), position);
+                const fields = ProductFields.of(store, layouts, arg) orelse base.invariant("a call records the slots of argument {d}, which is no product", .{position});
+                if (fields.slotCount() != slots.len) base.invariant("a call records {d} slots of argument {d}, which has {d}", .{ slots.len, position, fields.slotCount() });
+            }
             return if (slots.len > 64) null else .{ .held_in = slots };
         }
         const params = store.getLocalSpan(store.getProcSpecImmediate(call.proc).args);
