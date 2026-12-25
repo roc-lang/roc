@@ -17992,7 +17992,29 @@ constraints that happen to become concrete during the same unification do not
 acquire that lineage. A component relation of a structural comparison or hash
 selects its target under the nearest selected edge the comparison descends
 from, so a nominal method whose requirement reaches the same nominal again
-through a structural component stays on one chain. Before selecting a target for a derived child, the
+through a structural component stays on one chain.
+
+The component relations of a derived `is_eq` or `to_hash` are the comparisons
+its lowered body makes. Checking walks the value's structure, opening the
+backing of every nominal whose method is derived at that application's own
+arguments, and relates each type variable and each nominal with its own method
+exactly as a direct comparison of that component would, `where` clause
+included. A backing is opened even inside another backing, so
+`{ handlers : List(U64 -> U64) }` is no more comparable inside a nominal than
+on its own. One root comparison derives the components of a nominal
+application, named by its declaration and its arguments' resolved roots, once:
+a later occurrence, such as a recursive type reached again through the `where`
+clause of `List`'s method, is covered by the first, whose relations are
+evaluated by the same root and fail at the same site. The work is therefore
+linear in the components of the types a comparison reaches, where a walk that
+stopped only at repeats on its own lineage would visit every path through a
+group of mutually recursive types. Coverage is never shared between roots,
+because each root's failure and its references to local procedures belong to
+its own site. Growing declarations are invalid and have no backing to open, so
+the applications one walk opens are finitely many. Pinned by
+`src/check/test/derived_component_methods_test.zig`.
+
+Before selecting a target for a derived child, the
 checker computes an alpha-normalized digest of the receiver plus callable
 relation and compares it with the child's ancestor chain. Reaching the same
 digest, method name, owner environment, and exact method binding is the same

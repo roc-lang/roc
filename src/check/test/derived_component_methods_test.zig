@@ -1,0 +1,231 @@
+//! A derived `is_eq` or `to_hash` resolves every component of its type at the
+//! type's own arguments, exactly as a direct comparison of that component
+//! would, whichever nominal backings the component sits inside.
+
+const std = @import("std");
+const TestEnv = @import("./TestEnv.zig");
+
+const testing = std.testing;
+
+fn expectNoErrors(source: []const u8) !void {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+fn expectOneError(source: []const u8, title: []const u8) !void {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertOneTypeError(title);
+}
+
+test "derived is_eq rejects a component whose is_eq has the wrong type" {
+    try expectOneError(
+        \\Inner := { s : Str }.{
+        \\    is_eq : List(Str), List(Str) -> Bool
+        \\    is_eq = |a, b| a == b
+        \\}
+        \\
+        \\Outer := { inner : Inner }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Outer -> Bool
+        \\same = |x| x == x
+    , "Type Mismatch");
+}
+
+test "derived to_hash rejects a component whose to_hash has the wrong type" {
+    var env = try TestEnv.init("Test",
+        \\Inner := { s : Str }.{
+        \\    is_eq : _
+        \\    to_hash : List(Str), Hasher -> Hasher
+        \\    to_hash = |_, hasher| hasher
+        \\}
+        \\
+        \\Outer := { inner : Inner }.{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\hash = |x, hasher| Outer.to_hash(x, hasher)
+        \\
+        \\use : Outer, Hasher -> Hasher
+        \\use = |x, hasher| x.to_hash(hasher)
+    );
+    defer env.deinit();
+    try testing.expect(try env.typeProblemCount() > 0);
+}
+
+test "derived is_eq checks a component method's where clause at the type's argument" {
+    const types =
+        \\Plain := [Plain(U64)]
+        \\
+        \\Maybe(a) := [None, Some(a)].{
+        \\    is_eq : Maybe(a), Maybe(a) -> Bool where [a.is_eq : a, a -> Bool]
+        \\    is_eq = |l, r| match (l, r) {
+        \\        (Some(v), Some(w)) => v == w
+        \\        (None, None) => True
+        \\        _ => False
+        \\    }
+        \\}
+        \\
+        \\Holder(a) := { value : Maybe(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Closed := { value : Maybe(Plain) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\
+    ;
+    try expectNoErrors(types ++
+        \\same : Holder(Str) -> Bool
+        \\same = |x| x == x
+    );
+    try expectOneError(types ++
+        \\same : Closed -> Bool
+        \\same = |x| x == x
+    , "Missing Method");
+}
+
+test "derived is_eq reaches a component through nested derived backings" {
+    const types =
+        \\Inner(a) := { items : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Middle(b) := [Empty, Full(Inner(b))].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Bad := { middle : Middle(U64), items : Middle(List(Box(U64))) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Good := { middle : Middle(U64), items : Middle(List(Str)) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\
+    ;
+    try expectNoErrors(types ++
+        \\same : Good -> Bool
+        \\same = |x| x == x
+    );
+    var env = try TestEnv.init("Test", types ++
+        \\same : Bad -> Bool
+        \\same = |x| x == x
+    );
+    defer env.deinit();
+    try testing.expectEqual(1, try env.typeProblemCount());
+}
+
+test "every comparison of a type with an incomparable component is rejected" {
+    var env = try TestEnv.init("Test",
+        \\Handlers := { handlers : List(U64 -> U64) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\first : Handlers -> Bool
+        \\first = |x| x == x
+        \\
+        \\second : Handlers, Handlers -> Bool
+        \\second = |x, y| x == y
+    );
+    defer env.deinit();
+    try testing.expect(try env.typeProblemCount() >= 1);
+    // Each comparison is retired, whether or not its report is a repeat.
+    try testing.expectEqual(2, env.checker.cir.rejectedStaticDispatches().len / 2);
+}
+
+test "derived is_eq in a generic function requires is_eq of its type variable" {
+    const types =
+        \\Items(a) := { items : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\
+    ;
+    try expectNoErrors(types ++
+        \\same : Items(a), Items(a) -> Bool where [a.is_eq : a, a -> Bool]
+        \\same = |x, y| x == y
+    );
+    var env = try TestEnv.init("Test", types ++
+        \\same : Items(a), Items(a) -> Bool
+        \\same = |x, y| x == y
+    );
+    defer env.deinit();
+    try testing.expectEqual(1, try env.typeProblemCount());
+}
+
+test "derived methods of recursive types close through List" {
+    try expectNoErrors(
+        \\Tree(a) := [Leaf, Node(a, List(Tree(a)))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Expr := [Num(U64), Block(List(Stmt))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\Stmt := [Run(Expr), Let(Str, List(Expr))].{
+        \\    is_eq : _
+        \\    to_hash : _
+        \\}
+        \\
+        \\same_tree : Tree(Str) -> Bool
+        \\same_tree = |x| x == x
+        \\
+        \\same_generic : Tree(a) -> Bool where [a.is_eq : a, a -> Bool]
+        \\same_generic = |x| x == x
+        \\
+        \\same_expr : Expr -> Bool
+        \\same_expr = |x| x == x
+        \\
+        \\hash_expr : Expr, Hasher -> Hasher
+        \\hash_expr = |x, hasher| x.to_hash(hasher)
+    );
+}
+
+test "a recursive type with an incomparable component is rejected once" {
+    var env = try TestEnv.init("Test",
+        \\Expr := [Num(U64), Block(List(Stmt))].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Stmt := [Run(Expr), Callbacks(List(U64 -> U64))].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Expr -> Bool
+        \\same = |x| x == x
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Does Not Support Equality");
+}
+
+test "a comparison derives each mutually recursive type's components once" {
+    // Every type holds a list of every other, so a walk that only stops at
+    // its own ancestors visits every path through the types.
+    const counts = [_]usize{ 4, 8, 16 };
+    var derived: [counts.len]usize = undefined;
+    for (counts, &derived) |count, *out| {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(testing.allocator);
+        for (0..count) |i| {
+            try source.print(testing.allocator, "T{d} := {{ ", .{i});
+            for (1..4) |step| try source.print(testing.allocator, "f{d} : List(T{d}), ", .{ step, (i + step) % count });
+            try source.appendSlice(testing.allocator, "}.{\n    is_eq : _\n}\n\n");
+        }
+        try source.appendSlice(testing.allocator, "same : T0 -> Bool\nsame = |x| x == x\n");
+        var env = try TestEnv.init("Test", source.items);
+        defer env.deinit();
+        try env.assertNoErrors();
+        out.* = env.checker.component_derivations.items.len;
+    }
+    for (counts, derived) |count, components| try testing.expectEqual(3 * count, components);
+}

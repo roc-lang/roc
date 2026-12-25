@@ -1597,8 +1597,14 @@ component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = 
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
+/// The set maps each to the root relation it descends from (`comparisonRoot`).
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
-component_derived_relation_set: std.AutoHashMapUnmanaged(Var, void) = .empty,
+component_derived_relation_set: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+/// The nominal applications whose backing each root comparison or hash has
+/// already derived its component obligations from.
+derived_backings: DerivedBackings = .{},
+/// Scratch for one `derivedBackingKey`, read before the next is written.
+scratch_derived_backing_key: std.ArrayListUnmanaged(u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
 /// constraint callable: the innermost prospective scheme root active where
 /// the relation was minted or copied, or null outside every scheme. Resolving
@@ -2405,6 +2411,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derivations = .keyed,
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
+    .derived_backings = .keyed,
+    .scratch_derived_backing_key = .scratch,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
     .scheme_owner_parents = .keyed,
@@ -3231,6 +3239,91 @@ const DispatchReplayBinding = struct {
 const DispatchDerivation = struct {
     child_fn_var: Var,
     parent_fn_var: Var,
+};
+
+/// The nominal applications whose derived `is_eq` or `to_hash` a root
+/// comparison or hash already resolves the components of. An application is
+/// named by its declaration and its arguments' resolved roots, so two
+/// occurrences share an entry only when they are the same type over the same
+/// variables. In insertion order, so that a solver probe can rewind them.
+const DerivedBackings = struct {
+    /// Every entry's words, end to end: the root relation, the derivation,
+    /// the declaration, and the argument roots.
+    words: std.ArrayListUnmanaged(u32) = .empty,
+    entries: std.ArrayListUnmanaged(Entry) = .empty,
+    index: std.HashMapUnmanaged(u32, void, Context, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Entry = struct { start: u32, end: u32 };
+
+    const Context = struct {
+        backings: *const DerivedBackings,
+
+        pub fn hash(ctx: Context, entry: u32) u64 {
+            return hashWords(ctx.backings.wordsOf(entry));
+        }
+
+        pub fn eql(_: Context, a: u32, b: u32) bool {
+            return a == b;
+        }
+    };
+
+    const Lookup = struct {
+        backings: *const DerivedBackings,
+
+        pub fn hash(_: Lookup, key: []const u32) u64 {
+            return hashWords(key);
+        }
+
+        pub fn eql(ctx: Lookup, key: []const u32, entry: u32) bool {
+            return std.mem.eql(u32, key, ctx.backings.wordsOf(entry));
+        }
+    };
+
+    fn hashWords(key: []const u32) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(key));
+    }
+
+    fn wordsOf(self: *const DerivedBackings, entry: u32) []const u32 {
+        const range = self.entries.items[entry];
+        return self.words.items[range.start..range.end];
+    }
+
+    pub fn deinit(self: *DerivedBackings, gpa: std.mem.Allocator) void {
+        self.words.deinit(gpa);
+        self.entries.deinit(gpa);
+        self.index.deinit(gpa);
+    }
+
+    fn len(self: *const DerivedBackings) usize {
+        return self.entries.items.len;
+    }
+
+    fn contains(self: *const DerivedBackings, key: []const u32) bool {
+        return self.index.containsAdapted(key, Lookup{ .backings = self });
+    }
+
+    /// Add `key`, returning whether it was absent.
+    fn add(self: *DerivedBackings, gpa: std.mem.Allocator, key: []const u32) std.mem.Allocator.Error!bool {
+        try self.words.ensureUnusedCapacity(gpa, key.len);
+        try self.entries.ensureUnusedCapacity(gpa, 1);
+        const found = try self.index.getOrPutContextAdapted(gpa, key, Lookup{ .backings = self }, Context{ .backings = self });
+        if (found.found_existing) return false;
+        found.key_ptr.* = @intCast(self.entries.items.len);
+        const start: u32 = @intCast(self.words.items.len);
+        self.words.appendSliceAssumeCapacity(key);
+        self.entries.appendAssumeCapacity(.{ .start = start, .end = @intCast(self.words.items.len) });
+        return true;
+    }
+
+    fn shrinkTo(self: *DerivedBackings, new_len: usize) void {
+        while (self.entries.items.len > new_len) {
+            const last: u32 = @intCast(self.entries.items.len - 1);
+            const did_remove = self.index.removeContext(last, Context{ .backings = self });
+            std.debug.assert(did_remove);
+            self.words.shrinkRetainingCapacity(self.entries.items[last].start);
+            self.entries.items.len -= 1;
+        }
+    }
 };
 
 /// One gathered literal's method signatures reaching another
@@ -48168,6 +48261,7 @@ const InstantiationMark = struct {
     codec_derivation_recurrences_len: usize,
     component_derivations_len: usize,
     component_derived_relations_len: usize,
+    derived_backings_len: usize,
     dispatch_relation_owner_log_len: usize,
     imported_schemes_len: usize,
     probe_links_len: usize,
@@ -48267,6 +48361,7 @@ const InstantiationMark = struct {
         self.check.codec_derivation_recurrences.shrinkRetainingCapacity(self.codec_derivation_recurrences_len);
         self.check.shrinkComponentDerivationsTo(self.component_derivations_len);
         self.check.shrinkComponentDerivedRelationsTo(self.component_derived_relations_len);
+        self.check.derived_backings.shrinkTo(self.derived_backings_len);
         self.check.shrinkDispatchRelationOwnersTo(self.dispatch_relation_owner_log_len);
         while (self.check.imported_schemes.items.len > self.imported_schemes_len) {
             const removed = self.check.imported_schemes.pop().?;
@@ -48326,6 +48421,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
     const nested_template_links_len = self.nested_template_links.items.len;
     const component_derivations_len = self.component_derivations.items.len;
     const component_derived_relations_len = self.component_derived_relations.items.len;
+    const derived_backings_len = self.derived_backings.len();
     const dispatch_relation_owner_log_len = self.dispatch_relation_owner_log.items.len;
     const imported_schemes_len = self.imported_schemes.items.len;
     self.probe_depth += 1;
@@ -48376,6 +48472,7 @@ fn markInstantiations(self: *Self, mark: *InstantiationMark, env: ?*Env) void {
         .codec_derivation_recurrences_len = self.codec_derivation_recurrences.items.len,
         .component_derivations_len = component_derivations_len,
         .component_derived_relations_len = component_derived_relations_len,
+        .derived_backings_len = derived_backings_len,
         .dispatch_relation_owner_log_len = dispatch_relation_owner_log_len,
         .imported_schemes_len = imported_schemes_len,
     };
@@ -48453,6 +48550,7 @@ fn probeSideLists(self: *Self) ProbeSideLists {
         self.codec_derivation_recurrences.items.len,
         self.component_derivations.items.len,
         self.component_derived_relations.items.len,
+        self.derived_backings.len(),
         self.dispatch_relation_owner_log.items.len,
         self.problems.len(),
     };
@@ -63324,32 +63422,74 @@ fn nominalSupportsStructuralDerive(self: *Self, nominal_type: types_mod.NominalT
 /// leaves that can never qualify (functions, nominals declaring neither
 /// derivation); this pass then resolves every remaining component comparison
 /// exactly as if it were written directly: structural components and
-/// derived-marker nominals recurse, while a generic (flex/rigid) component or
-/// a nominal component with its own method enqueues a child static-dispatch
-/// obligation on the component. Without this pass the parent comparison is
-/// satisfied structurally even though a component's comparability was never
-/// resolved, and lowering panics later (issue 11575).
+/// derived-marker nominals recurse, the latter through their backing at the
+/// application's own arguments, while a generic (flex/rigid) component or a
+/// nominal component with its own method enqueues a child static-dispatch
+/// obligation on the component. A component whose comparability is never
+/// resolved here has no valid lowering (issues 11575 and 14889).
 fn deriveStructuralEqHashComponentObligations(
     self: *Self,
     dispatcher_var: Var,
     derivation: EqHashDerivation,
     parent_constraint: StaticDispatchConstraint,
     env: *Env,
+    region: Region,
     owner: DeferredDispatchObligationOwner,
 ) Allocator.Error!void {
     // The components belong to the relation, not to the queue entry carrying
     // it: a relation queued both by the unification that grounded its
     // receiver and by its instantiation dispatcher derives them once.
+    const root = self.comparisonRoot(parent_constraint.fn_var);
     try self.component_derived_relations.ensureUnusedCapacity(self.gpa, 1);
     const derived = try self.component_derived_relation_set.getOrPut(self.gpa, parent_constraint.fn_var);
     if (derived.found_existing) return;
+    derived.value_ptr.* = root;
     self.component_derived_relations.appendAssumeCapacity(parent_constraint.fn_var);
     const saved_scheme_root = self.active_scheme_root;
     self.active_scheme_root = self.dispatchRelationOwner(parent_constraint.fn_var);
     defer self.active_scheme_root = saved_scheme_root;
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
-    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, parent_constraint, false, owner);
+    try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, region, parent_constraint, root, owner);
+}
+
+/// The relation at the root of `fn_var`'s derivation lineage. Everything
+/// derived from one root is evaluated by it and fails at its site.
+fn comparisonRoot(self: *const Self, fn_var: Var) Var {
+    var current = fn_var;
+    var guard = types_mod.debug.IterationGuard.init("comparisonRoot");
+    while (true) {
+        guard.tick();
+        // A relation whose components are derived recorded its root then.
+        if (self.component_derived_relation_set.get(current)) |root| return root;
+        current = self.dispatchDerivationParent(current) orelse return current;
+    }
+}
+
+/// Write to `key` the words naming `nominal`'s entry in
+/// `derived_backings` for the comparison or hash at `root`, or return null for
+/// a nominal with no declaration.
+fn derivedBackingKey(
+    self: *Self,
+    root: Var,
+    derivation: EqHashDerivation,
+    nominal: types_mod.NominalType,
+    key: *std.ArrayListUnmanaged(u32),
+) Allocator.Error!?[]const u32 {
+    const decl_idx = self.types.lookupNominalDecl(nominal) orelse return null;
+    key.clearRetainingCapacity();
+    try key.appendSlice(self.gpa, &.{ @backingInt(root), @backingInt(derivation), @backingInt(decl_idx) });
+    for (self.types.sliceNominalArgs(nominal)) |arg| try key.append(self.gpa, @backingInt(self.types.resolveVar(arg).var_));
+    return key.items;
+}
+
+/// Whether the comparison or hash `fn_var` descends from already resolves
+/// every component of `nominal`'s derived method. A recursive type reaches
+/// itself this way through a component with its own method (`List`), whose
+/// `where` clause requires the recursive type's derived method again.
+fn derivedBackingIsCovered(self: *Self, fn_var: Var, derivation: EqHashDerivation, nominal: types_mod.NominalType) Allocator.Error!bool {
+    const key = try self.derivedBackingKey(self.comparisonRoot(fn_var), derivation, nominal, &self.scratch_derived_backing_key) orelse return false;
+    return self.derived_backings.contains(key);
 }
 
 fn varDeriveComponentObligations(
@@ -63358,24 +63498,20 @@ fn varDeriveComponentObligations(
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
     env: *Env,
+    region: Region,
     parent_constraint: StaticDispatchConstraint,
-    root_admits_rigids: bool,
+    comparison_root: Var,
     owner: DeferredDispatchObligationOwner,
 ) Allocator.Error!void {
     // Components are visited in order: each popped var pushes its
     // components last-first. Deriving a component obligation appends type
     // variables, so components are read by index rather than through a held
     // slice.
-    const Item = struct {
-        var_: Var,
-        admit_rigids: bool,
-    };
-    var pending: std.ArrayList(Item) = .empty;
+    var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, .{ .var_ = root, .admit_rigids = root_admits_rigids });
-    while (pending.pop()) |item| {
-        const admit_rigids = item.admit_rigids;
-        const resolved = self.types.resolveVar(item.var_);
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         const start = pending.items.len;
@@ -63388,7 +63524,7 @@ fn varDeriveComponentObligations(
                     // A record or tag union whose row ends in a row variable
                     // is answered as a whole by the value each call supplies
                     // (design.md "Methods On Open Rows").
-                    if (!admit_rigids) _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
+                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
                 } else {
                     // Compared as the plain type: its uncommitted tail commits.
                     try self.commitComparedRowTail(resolved.var_, env);
@@ -63398,7 +63534,7 @@ fn varDeriveComponentObligations(
                         .record => |record| ext: {
                             for (0..record.fields.count) |offset| {
                                 const presence = self.types.getRecordFieldAt(record.fields, @intCast(offset)).presence;
-                                try pending.append(self.gpa, .{ .var_ = presence.typeVar(), .admit_rigids = admit_rigids });
+                                try pending.append(self.gpa, presence.typeVar());
                             }
                             break :ext record.ext;
                         },
@@ -63406,7 +63542,7 @@ fn varDeriveComponentObligations(
                             for (0..tag_union.tags.count) |tag_offset| {
                                 const tag_args = self.types.getTagAt(tag_union.tags, @intCast(tag_offset)).args;
                                 for (0..tag_args.count) |offset| {
-                                    try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tag_args, @intCast(offset)), .admit_rigids = admit_rigids });
+                                    try pending.append(self.gpa, self.types.getVarAt(tag_args, @intCast(offset)));
                                 }
                             }
                             break :ext tag_union.ext;
@@ -63421,47 +63557,45 @@ fn varDeriveComponentObligations(
                         => unreachable, // this arm matched only .record and .tag_union
                     };
                     switch (self.types.resolveVar(ext).desc.content) {
-                        .structure, .alias => try pending.append(self.gpa, .{ .var_ = ext, .admit_rigids = admit_rigids }),
+                        .structure, .alias => try pending.append(self.gpa, ext),
                         .flex, .rigid, .err, .field_presence => {},
                     }
                 },
                 .tuple => |tuple| {
                     for (0..tuple.elems.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(tuple.elems, @intCast(offset)), .admit_rigids = admit_rigids });
+                        try pending.append(self.gpa, self.types.getVarAt(tuple.elems, @intCast(offset)));
                     }
                 },
                 .nominal_type => |nominal| blk: {
                     const method_lookup = self.nominalEqHashMethod(nominal, derivation) orelse break :blk;
                     if (!staticDispatchBindingIsDerivedMarker(method_lookup)) {
-                        if (admit_rigids) break :blk;
                         // The nominal's own method is the component comparison:
                         // dispatch it exactly like a direct comparison would.
                         _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
                         break :blk;
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
+                    if (try self.derivedBackingKey(comparison_root, derivation, nominal, &self.scratch_derived_backing_key)) |key| {
+                        if (!try self.derived_backings.add(self.gpa, key)) break :blk;
+                    }
                     const nominal_args = types_mod.Store.getNominalArgsRange(nominal);
                     for (0..nominal_args.count) |offset| {
-                        try pending.append(self.gpa, .{ .var_ = self.types.getVarAt(nominal_args, @intCast(offset)), .admit_rigids = admit_rigids });
+                        try pending.append(self.gpa, self.types.getVarAt(nominal_args, @intCast(offset)));
                     }
-                    // Formals in the template stand for the args checked above; a
-                    // method nominal inside a template compares formal-typed values,
-                    // whose contracts belong to the derived method's own design, so
-                    // the whole template is admitted rather than dispatched.
-                    if (self.nominalDeclBackingTemplate(nominal)) |template| {
-                        try pending.append(self.gpa, .{ .var_ = template, .admit_rigids = true });
+                    // The backing at this application's arguments holds the
+                    // values the derived method compares, so its components
+                    // are the application's own. An invalid declaration was
+                    // reported where it is written.
+                    if (try self.openNominalBackingForApp(nominal, env, region)) |backing| {
+                        try pending.append(self.gpa, backing);
                     }
                 },
             },
-            .flex, .rigid => {
-                if (!admit_rigids) {
-                    _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value);
-                }
-            },
-            .alias => |alias| try pending.append(self.gpa, .{ .var_ = self.types.getAliasBackingVar(alias), .admit_rigids = admit_rigids }),
+            .flex, .rigid => _ = try self.mkDerivedComponentConstraint(resolved.var_, derivation, parent_constraint, env, owner, .value),
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
         }
-        std.mem.reverse(Item, pending.items[start..]);
+        std.mem.reverse(Var, pending.items[start..]);
     }
 }
 
@@ -64694,6 +64828,14 @@ fn satisfyDerivedEqHashForShape(
     region: Region,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
+    const covered = switch (shape) {
+        .nominal_shape => |nominal| try self.derivedBackingIsCovered(constraint.fn_var, derivation, nominal),
+        .shape, .flat => false,
+    };
+    if (covered) {
+        try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
+        return;
+    }
     const supported = switch (shape) {
         .nominal_shape => |nominal| try self.nominalSupportsStructuralDerive(nominal, derivation),
         .shape => |var_| try self.varSupportsStructuralDerive(derivation, var_),
@@ -64711,7 +64853,7 @@ fn satisfyDerivedEqHashForShape(
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    try self.deriveStructuralEqHashComponentObligations(components_var, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    try self.deriveStructuralEqHashComponentObligations(components_var, derivation, constraint, env, region, .{ .recorded = deferred.owner_group_index });
     try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
