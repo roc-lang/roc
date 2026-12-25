@@ -10575,18 +10575,24 @@ a function, the operator's `is_eq` requirement fails whatever the other operand
 is. The operator is rejected where it is checked, before its operands are
 related (`rejectFunctionEquality`), and is reported and retired exactly as the
 drain reports and retires a failed equality requirement. An operand is known to
-be a function when its type is one, or when it names a function definition whose
-body is still being checked: a recursive reference, or a reference to another
-member of the same recursive group, whose type becomes a function type only
-once that body is checked. Rejecting the operator there makes the report
-independent of what checking finds afterwards. `o = || if o == (|| {}) o else o`
-reports that its functions cannot be compared, and separately that `o` would
-have to return itself; were the requirement queued instead, that second error
-would leave it no receiver to fail on. The operands are not related because the
-comparison relates nothing the program can use, so `f == (|| {})` never also
-reports that `f` has a different type than `|| {}`. An operand that a later use
-makes a function keeps the ordinary path, as does an operator checked inside a
-probe, which reports nothing. Pinned in `src/check/test/issue_14083_test.zig`.
+be a function when its type is one, or when it is written as one: it is a
+lambda, or it names a lambda's definition and its type is not known to be
+something else. The second case covers a definition whose body is still being
+checked (a recursive reference, or a reference to another member of the same
+recursive group), whose type becomes a function type only once that body is
+checked.
+
+Rejecting the operator there makes the report independent of what checking finds
+afterwards. An operand written as a function is one whatever else is wrong with
+it, so the rejection belongs to no relation and is never withdrawn; a rejection
+that rests on an operand's type alone belongs to that operand's value
+(`problem.RelationOwner`). `o = || if o == (|| {}) o else o` reports that
+functions cannot be compared, and separately that the type of `o` is infinite.
+The operands are not related, because a comparison of functions relates nothing
+the program can use, so `f == (|| {})` never also reports that `f` has a
+different type than `|| {}`. An operand that a later use makes a function keeps
+the ordinary path, as does an operator checked inside a probe, which reports
+nothing. Pinned in `src/check/test/issue_14083_test.zig`.
 
 A where alias (`a.Sortable : where [...]`) is a source-level abbreviation for a
 set of method constraints, not a type. Its declaration solves to its receiver: a

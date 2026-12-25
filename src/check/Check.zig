@@ -3730,7 +3730,7 @@ const LocalBindingRoot = struct {
 const LocalDefProcessed = struct {
     def_name: ?Ident.Idx,
     pattern_idx: CIR.Pattern.Idx,
-    /// The function definition being checked.
+    /// The function definition.
     expr: CIR.Expr.Idx,
 };
 
@@ -44269,6 +44269,12 @@ fn finishBinopExpr(
     const lhs_var = @as(Var, ModuleEnv.varFrom(binop.lhs));
     const rhs_var = @as(Var, ModuleEnv.varFrom(binop.rhs));
 
+    if ((binop.op == .eq or binop.op == .ne) and
+        try self.rejectFunctionEquality(expr_idx, expr_var, binop, env, expr_region))
+    {
+        return;
+    }
+
     if (binop.op != .@"and" and binop.op != .@"or" and
         try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, &.{ binop.lhs, binop.rhs }))
     {
@@ -44454,8 +44460,6 @@ fn finishBinopExpr(
             _ = try self.unify(expr_var, ret_var, env);
         },
         .eq => {
-            if (try self.rejectFunctionEquality(expr_idx, expr_var, binop, env, expr_region)) return;
-
             const operand_method = try self.lookupBinopMethod(lhs_var, rhs_var, expr_var, self.cir.idents.is_eq, env, expr_region);
             if (operand_method == .missing) return;
 
@@ -44488,8 +44492,6 @@ fn finishBinopExpr(
             // `a != b` is `a.is_eq(b)` negated. The `is_eq` dispatch carries
             // the negation, which lowering applies to its `Bool` result, so
             // the negation is no dispatch of its own.
-            if (try self.rejectFunctionEquality(expr_idx, expr_var, binop, env, expr_region)) return;
-
             const operand_method = try self.lookupBinopMethod(lhs_var, rhs_var, expr_var, self.cir.idents.is_eq, env, expr_region);
             if (operand_method == .missing) return;
 
@@ -44571,19 +44573,21 @@ fn rejectFunctionEquality(
     // A probe reports nothing; there the operator queues its requirement.
     if (self.probe_depth != 0) return false;
 
-    const lhs_var: Var = ModuleEnv.varFrom(binop.lhs);
-    const rhs_var: Var = ModuleEnv.varFrom(binop.rhs);
-    // The report shows the operand's type, so an operand whose type is
-    // already a function is preferred to one whose body is still being checked.
-    const function_var = if (self.varIsFunctionType(lhs_var))
-        lhs_var
-    else if (self.varIsFunctionType(rhs_var))
-        rhs_var
-    else if (self.uncheckedFunctionNamedBy(binop.lhs) orelse self.uncheckedFunctionNamedBy(binop.rhs)) |lambda_idx|
-        try self.freshFunctionOfArity(self.cir.store.exprView(lambda_idx).e_lambda.get(.args).span.len, env, region)
-    else
-        return false;
+    const lambda = self.functionDefinitionOf(binop.lhs) orelse self.functionDefinitionOf(binop.rhs);
+    const typed_operand: ?CIR.Expr.Idx = for ([_]CIR.Expr.Idx{ binop.lhs, binop.rhs }) |operand| {
+        if (!self.varIsFunctionType(ModuleEnv.varFrom(operand))) continue;
+        if (lambda != null or !try self.operandIsErroneousValue(operand)) break operand;
+    } else null;
+    if (lambda == null and typed_operand == null) return false;
 
+    // An operand written as a function is one whatever else is wrong with it,
+    // so its rejection reads no value. An operand known to be a function only
+    // by its type is not one when its value turns out to be erroneous.
+    const previous = try self.enterRelation(if (lambda != null) .none else .of(.value, typed_operand.?, 0));
+    const function_var: Var = if (typed_operand) |operand|
+        ModuleEnv.varFrom(operand)
+    else
+        try self.freshFunctionOfArity(self.cir.store.exprView(lambda.?).e_lambda.get(.args).span.len, env, region);
     const ret_var = try self.freshBool(env, region);
     const constraint: StaticDispatchConstraint = .{
         .fn_name = self.cir.idents.is_eq,
@@ -44596,24 +44600,28 @@ fn rejectFunctionEquality(
     };
     _ = try self.unify(expr_var, ret_var, env);
     try self.reportEqualityError(function_var, constraint, env, expr_idx, null);
+    try self.leaveRelation(previous);
     return true;
 }
 
-/// The lambda of the function definition `expr_idx` names, when that
-/// definition's body is not checked yet: a recursive reference, or one to
-/// another member of the same recursive group. The definition's type becomes
-/// a function type only once its body is checked, so until then its syntax is
-/// what says that it is a function. Null when `expr_idx`'s type is already
-/// known, as an annotation makes it.
-fn uncheckedFunctionNamedBy(self: *Self, expr_idx: CIR.Expr.Idx) ?CIR.Expr.Idx {
-    if (self.types.resolveVar(ModuleEnv.varFrom(expr_idx)).desc.content != .flex) return null;
-    const lookup = self.cir.store.exprAs(expr_idx, .e_lookup_local) orelse return null;
-    const definition = if (self.local_processing_ptrns.get(lookup.pattern_idx)) |local_def|
-        local_def.expr
-    else if (self.topLevelPattern(lookup.pattern_idx)) |processing_def| definition: {
-        if (!self.defInOnStackGroup(processing_def.def_idx)) return null;
-        break :definition self.cir.store.getDef(processing_def.def_idx).expr;
-    } else return null;
+/// The lambda `expr_idx` is, or names the definition of, unless its type is
+/// already known to be something else, as an annotation can make it. This holds
+/// before the definition's own type is known: a definition's type becomes a
+/// function type only once its body is checked, and until then a recursive
+/// reference, or one to another member of the same recursive group, has no
+/// type of its own.
+fn functionDefinitionOf(self: *Self, expr_idx: CIR.Expr.Idx) ?CIR.Expr.Idx {
+    const operand_var: Var = ModuleEnv.varFrom(expr_idx);
+    if (self.types.resolveVar(operand_var).desc.content != .flex and !self.varIsFunctionType(operand_var)) return null;
+    const definition = if (self.localLookupPattern(expr_idx)) |pattern|
+        if (self.local_processing_ptrns.get(pattern)) |local_def|
+            local_def.expr
+        else if (self.topLevelPattern(pattern)) |processing_def|
+            self.cir.store.getDef(processing_def.def_idx).expr
+        else
+            self.binder_source_exprs.get(pattern) orelse return null
+    else
+        expr_idx;
     const kind = self.cir.store.exprKind(definition);
     if (kind == .e_closure) return self.cir.store.exprView(definition).e_closure.get(.lambda_idx);
     return if (kind == .e_lambda) definition else null;

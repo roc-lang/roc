@@ -10,7 +10,7 @@ const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 test "issue 14083: recursive local function compared to an inline lambda in an if condition" {
-    // `o` would have to return both `{}` (from the comparison) and itself.
+    // `o` compares functions, and would have to return itself.
     const source =
         \\main! = |_| {
         \\    o = || if o == (|| {}) o else o
@@ -19,7 +19,7 @@ test "issue 14083: recursive local function compared to an inline lambda in an i
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertTypeErrorTitles(&.{ "Type Does Not Support Equality", "Type Mismatch" });
+    try test_env.assertTypeErrorTitles(&.{ "Type Does Not Support Equality", "Infinite Type" });
 }
 
 test "issue 14083: recursive local function on the left of == with an inline lambda" {
@@ -183,6 +183,8 @@ test "issue 14083: comparing functions of any shape is an equality error" {
         try expectOnlyFunctionEqualityError("    f = || 1.U8\n    _ = 5.U8 " ++ op ++ " f\n");
         // One operand's type is not known.
         try expectOnlyFunctionEqualityError("    h = |g| g " ++ op ++ " (|| {})\n    _ = h\n");
+        // One operand is a function only by its type.
+        try expectOnlyFunctionEqualityError("    pick = |n| |_| n\n    _ = pick(1.U8) " ++ op ++ " pick(2)\n");
         // A function that a later use makes one.
         try expectOnlyFunctionEqualityError("    h = |g| {\n        same = g " ++ op ++ " g\n        _ = g(1.U8)\n        same\n    }\n    _ = h\n");
     }
@@ -196,7 +198,7 @@ test "issue 14083: comparing a recursive local function while its body is checke
             // The function would have to return itself, which is reported too.
             var test_env = try TestEnv.init("Test", "main = |_| {\n    o = || if " ++ comparison ++ " o else o\n    {}\n}");
             defer test_env.deinit();
-            try test_env.assertTypeErrorTitles(&.{ "Type Does Not Support Equality", "Type Mismatch" });
+            try test_env.assertTypeErrorTitles(&.{ "Type Does Not Support Equality", "Infinite Type" });
         }
     }
 }
