@@ -146,12 +146,16 @@ to checked bindings, so renaming `Validate.run` edits only `run` and includes bo
 annotation and definition. No refactoring metadata is added to ordinary compiler output
 or serialized caches.
 
-Associated-name collision checking runs the proposed edit through the compiler and
-compares local binding identities, including references that were not edited. Merely
-checking that the edit compiles would miss capture. The speculative document never
-replaces the open document or its diagnostics. Generic method uses that cannot be
-attributed to one definition, and implicit uses with no editable name token, prevent
-renaming that associated name.
+Before offering any edits, rename checks the edited document with the compiler and compares it
+with the original: every name must still refer to the same binding, including names that were
+not edited, and the errors must be the same ones in the same places. Merely checking that the
+edit compiles would miss capture. An error or warning the document already has does not stop
+a rename. The speculative document never replaces the open document or its diagnostics.
+
+Generic method uses that cannot be attributed to one definition, and implicit uses with no
+editable name token, prevent renaming that associated name. Inspection finds a type's
+`to_inspect` by name wherever a value of the type is inspected, so a `to_inspect` method that
+inspection can use is never renamed, and no other method is given that name.
 
 It refuses rather than producing a partial rewrite, because editing every occurrence but one
 silently breaks the program. It refuses when:

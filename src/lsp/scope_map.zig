@@ -167,8 +167,20 @@ pub const ScopeMap = struct {
 
         /// Records `pattern`'s bindings as visible throughout `body`.
         fn bindInBody(walk: *ScopeWalk, pattern: CIR.Pattern.Idx, body: CIR.Expr.Idx, owner: Binding.Owner) Allocator.Error!void {
-            const body_region = walk.module_env.store.getExprRegion(body);
-            try walk.scope_map.extractBindingsFromPattern(walk.module_env, pattern, body_region.start.offset, .some(body_region.end.offset), owner);
+            try walk.bindFromExprToExpr(pattern, body, body, owner);
+        }
+
+        /// Records `pattern`'s bindings as visible from the start of `first`
+        /// to the end of `last`.
+        fn bindFromExprToExpr(walk: *ScopeWalk, pattern: CIR.Pattern.Idx, first: CIR.Expr.Idx, last: CIR.Expr.Idx, owner: Binding.Owner) Allocator.Error!void {
+            const store = &walk.module_env.store;
+            try walk.scope_map.extractBindingsFromPattern(
+                walk.module_env,
+                pattern,
+                store.getExprRegion(first).start.offset,
+                .some(store.getExprRegion(last).end.offset),
+                owner,
+            );
         }
 
         fn recordExprBindings(walk: *ScopeWalk, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) Allocator.Error!void {
@@ -187,11 +199,13 @@ pub const ScopeMap = struct {
                     }
                 },
                 .e_match => |match| {
-                    // Each branch's patterns introduce bindings visible in that branch's body
+                    // Each branch's patterns introduce bindings visible in
+                    // that branch's guard, when it has one, and in its body.
                     for (store.sliceMatchBranches(match.branches)) |branch_idx| {
                         const branch = store.getMatchBranch(branch_idx);
                         for (store.sliceMatchBranchPatterns(branch.patterns)) |branch_pattern_idx| {
-                            try walk.bindInBody(store.getMatchBranchPattern(branch_pattern_idx).pattern, branch.value, .binder);
+                            const pattern = store.getMatchBranchPattern(branch_pattern_idx).pattern;
+                            try walk.bindFromExprToExpr(pattern, branch.guard orelse branch.value, branch.value, .binder);
                         }
                     }
                 },

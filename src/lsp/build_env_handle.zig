@@ -25,7 +25,8 @@ pub const BuildEnvHandle = struct {
     owners: std.StringHashMapUnmanaged(usize) = .{},
     document_path: ?[]const u8 = null,
     document_hash: ?[32]u8 = null,
-    document_has_reports: bool = true,
+    /// The errors checking reported in the source document.
+    document_errors: []const source_symbols.ErrorSite = &.{},
     /// Scope maps of this env's modules, built on first request. A module's
     /// CIR does not change once its build env holds it, so each map stays
     /// valid until the env is freed.
@@ -61,14 +62,13 @@ pub const BuildEnvHandle = struct {
     }
 
     /// Record the source document used for this build environment.
-    pub fn setDocumentContent(self: *BuildEnvHandle, path: []const u8, hash: [32]u8, has_reports: bool) Allocator.Error!void {
+    pub fn setDocumentContent(self: *BuildEnvHandle, path: []const u8, hash: [32]u8) Allocator.Error!void {
         const owned_path = try self.allocator.dupe(u8, path);
         if (self.document_path) |old_path| {
             self.allocator.free(old_path);
         }
         self.document_path = owned_path;
         self.document_hash = hash;
-        self.document_has_reports = has_reports;
     }
 
     pub fn matchesDocumentContent(self: *const BuildEnvHandle, path: []const u8, hash: [32]u8) bool {
@@ -77,8 +77,11 @@ pub const BuildEnvHandle = struct {
         return std.mem.eql(u8, stored_path, path) and std.mem.eql(u8, &stored_hash, &hash);
     }
 
-    pub fn hasDocumentReports(self: *const BuildEnvHandle) bool {
-        return self.document_has_reports;
+    /// Record the errors reported in the source document. Takes ownership of
+    /// `errors`, which this handle's allocator allocated.
+    pub fn setDocumentErrors(self: *BuildEnvHandle, errors: []const source_symbols.ErrorSite) void {
+        self.allocator.free(self.document_errors);
+        self.document_errors = errors;
     }
 
     /// The scope bindings of `module_env`, which must be a module of this
@@ -133,6 +136,7 @@ pub const BuildEnvHandle = struct {
             if (self.document_path) |path| {
                 self.allocator.free(path);
             }
+            self.allocator.free(self.document_errors);
             self.owners.deinit(self.allocator);
             for (self.scope_maps.items) |*entry| entry.scope_map.deinit();
             self.scope_maps.deinit(self.allocator);
