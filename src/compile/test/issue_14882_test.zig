@@ -53,7 +53,10 @@ fn runProbe(lowered: *const lir.CheckedPipeline.LoweredProgram, n: u64) (eval.Li
         .arg_ptr = @ptrCast(&arg),
         .ret_ptr = @ptrCast(&sum),
     }) catch |err| {
-        if (err == error.Crash) std.log.err("issue 14882 probe crashed: {s}", .{interpreter.getCrashMessage()});
+        switch (err) {
+            error.Crash => std.log.err("issue 14882 probe crashed: {s}", .{interpreter.getCrashMessage()}),
+            else => {},
+        }
         return err;
     };
     try host.checkForLeaks();

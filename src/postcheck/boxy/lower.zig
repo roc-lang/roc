@@ -4086,7 +4086,7 @@ pub const Program = struct {
         program: *Program,
         arena_state: base.SingleThreadArena,
         instances: std.ArrayList(Instance) = .empty,
-        by_state: std.HashMapUnmanaged(InstanceId, void, StateContext, std.hash_map.default_max_load_percentage) = .empty,
+        by_key: std.HashMapUnmanaged(Key, InstanceId, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
         /// The instances whose requirements have yet to be related, the next
         /// one last.
         pending: std.ArrayList(InstanceId) = .empty,
@@ -4106,9 +4106,6 @@ pub const Program = struct {
 
         const Instance = struct {
             scheme: Scheme,
-            /// What was known of the variables when the instance was reached,
-            /// which with the scheme's worker is its identity.
-            entry: []const Related,
             related: []Related,
             readers: std.ArrayList(InstanceId) = .empty,
             queued: bool = false,
@@ -4120,40 +4117,22 @@ pub const Program = struct {
 
         const Defaults = enum { none, numeric_defaults };
 
-        const State = struct { target: WorkerId, entry: []const Related };
+        /// What identifies an instance: a scheme's worker and what was known
+        /// of its variables when a requirement reached it.
+        const Key = struct { target: WorkerId, entry: []const Related };
 
-        const StateContext = struct {
-            relation: *const RequirementRelation,
-
-            pub fn hash(self: StateContext, id: InstanceId) u64 {
-                const instance = &self.relation.instances.items[id];
-                return hashState(.{ .target = instance.scheme.target.?, .entry = instance.entry });
+        const KeyContext = struct {
+            pub fn hash(_: KeyContext, key: Key) u64 {
+                var hasher = std.hash.Wyhash.init(0);
+                hasher.update(std.mem.asBytes(&key.target));
+                hasher.update(std.mem.sliceAsBytes(key.entry));
+                return hasher.final();
             }
 
-            pub fn eql(_: StateContext, left: InstanceId, right: InstanceId) bool {
-                return left == right;
-            }
-        };
-
-        const StateLookup = struct {
-            relation: *const RequirementRelation,
-
-            pub fn hash(_: StateLookup, state: State) u64 {
-                return hashState(state);
-            }
-
-            pub fn eql(self: StateLookup, state: State, id: InstanceId) bool {
-                const instance = &self.relation.instances.items[id];
-                return instance.scheme.target.? == state.target and std.mem.eql(Related, instance.entry, state.entry);
+            pub fn eql(_: KeyContext, left: Key, right: Key) bool {
+                return left.target == right.target and std.mem.eql(Related, left.entry, right.entry);
             }
         };
-
-        fn hashState(state: State) u64 {
-            var hasher = std.hash.Wyhash.init(0);
-            hasher.update(std.mem.asBytes(&state.target));
-            hasher.update(std.mem.sliceAsBytes(state.entry));
-            return hasher.final();
-        }
 
         fn init(program: *Program) RequirementRelation {
             return .{ .program = program, .arena_state = base.SingleThreadArena.init(program.allocator) };
@@ -4198,10 +4177,9 @@ pub const Program = struct {
             const id: InstanceId = @intCast(self.instances.items.len);
             try self.instances.append(self.allocator(), .{
                 .scheme = scheme,
-                .entry = try self.allocator().dupe(Related, entry),
                 .related = try self.allocator().dupe(Related, entry),
             });
-            if (scheme.target != null) try self.by_state.putNoClobberContext(self.allocator(), id, {}, .{ .relation = self });
+            if (scheme.target) |target| try self.by_key.putNoClobber(self.allocator(), .{ .target = target, .entry = try self.allocator().dupe(Related, entry) }, id);
             try self.enqueue(id);
             return id;
         }
@@ -4222,7 +4200,7 @@ pub const Program = struct {
         /// The instance of `target` reached knowing `entry`, which `reader`
         /// reads.
         fn instanceAt(self: *RequirementRelation, target: WorkerId, entry: []const Related, reader: InstanceId) Allocator.Error!InstanceId {
-            const id = self.by_state.getKeyAdapted(State{ .target = target, .entry = entry }, StateLookup{ .relation = self }) orelse blk: {
+            const id = self.by_key.get(.{ .target = target, .entry = entry }) orelse blk: {
                 const target_worker = self.program.worker(target).*;
                 break :blk try self.add(.{
                     .target = target,
@@ -4233,7 +4211,7 @@ pub const Program = struct {
                 }, entry);
             };
             const readers = &self.instances.items[id].readers;
-            if (std.mem.indexOfScalar(InstanceId, readers.items, reader) == null) try readers.append(self.allocator(), reader);
+            if (std.mem.findScalar(InstanceId, readers.items, reader) == null) try readers.append(self.allocator(), reader);
             return id;
         }
 

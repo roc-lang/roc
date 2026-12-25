@@ -24698,7 +24698,18 @@ const ActiveConstBindingScope = struct {
 const InterfaceReplayStatus = enum { expanding, expanded, ready };
 
 const InterfaceReplayAddress = struct {
-    kind: enum { procedure, method_signature, method_contract, local_method_contract, evidence_contracts } = .procedure,
+    kind: enum {
+        procedure,
+        method_signature,
+        /// A method's signature related to the callable it is selected at.
+        method_contract,
+        local_method_contract,
+        /// A method's signature and own requirements related to that callable
+        /// (`BodyContext.TargetRequirementRelation`).
+        method_requirements,
+        local_method_requirements,
+        evidence_contracts,
+    } = .procedure,
     family: DraftTemplateFamilyAddress,
     evidence_digest: [32]u8,
     /// Bucket selector over the request's exact identity bytes, which remain
@@ -60252,10 +60263,17 @@ const BodyContext = struct {
         // adapter rule fully determine the operation over the complete input
         // constraint.
         const evidence = StoredConstFnEvidence.empty();
+        // When nothing recorded the target's substitution, what its signature
+        // leaves open its own requirements determine.
+        const relates_requirements = subst.len == 0 and target.instantiation == null and self.methodTargetSchema(.{
+            .view = target.view,
+            .target = target.target,
+            .local_proc_context = target.local_proc_context,
+        }).params.len != 0;
         const address: InterfaceReplayAddress = .{
             .kind = switch (target.target.kind) {
-                .procedure, .callable_binding => .method_contract,
-                .local_proc => .local_method_contract,
+                .procedure, .callable_binding => if (relates_requirements) .method_requirements else .method_contract,
+                .local_proc => if (relates_requirements) .local_method_requirements else .local_method_contract,
                 .structural => unreachable, // the owner-template switch above rejects structural targets before this address is built
             },
             .family = DraftTemplateFamilyAddress.init(owner, try root_view.types.rootKey(root_fn_ty)),
@@ -60285,13 +60303,7 @@ const BodyContext = struct {
             },
             .checked_error => .checked_error,
         };
-        if (subst.len == 0 and target.instantiation == null and self.methodTargetSchema(.{
-            .view = target.view,
-            .target = target.target,
-            .local_proc_context = target.local_proc_context,
-        }).params.len != 0) {
-            // Nothing recorded the target's substitution, so what its
-            // signature leaves open its own requirements determine.
+        if (relates_requirements) {
             var relation = TargetRequirementRelation.init(self);
             defer relation.deinit();
             try relation.run(.{
@@ -60509,7 +60521,10 @@ const BodyContext = struct {
                 .structural => unreachable, // relateRequirements relates no structural method
             };
             const address: InterfaceReplayAddress = .{
-                .kind = if (lookup.target.kind == .local_proc) .local_method_contract else .method_contract,
+                .kind = if (body.methodTargetSchema(lookup).params.len != 0)
+                    (if (lookup.target.kind == .local_proc) .local_method_requirements else .method_requirements)
+                else
+                    (if (lookup.target.kind == .local_proc) .local_method_contract else .method_contract),
                 .family = DraftTemplateFamilyAddress.init(owner, try lookup.view.types.rootKey(lookup.target.callable_ty)),
                 .evidence_digest = @splat(0),
                 .input_digest = interfaceRequestBucket(request.bytes),
@@ -60521,7 +60536,7 @@ const BodyContext = struct {
                 const id = try self.find(address, request) orelse
                     try self.add(lookup, address, request, (try input.instantiate(body.graph))[0]);
                 const readers = &self.instances.items[id].readers;
-                if (std.mem.indexOfScalar(InstanceId, readers.items, reader) == null) try readers.append(arena, reader);
+                if (std.mem.findScalar(InstanceId, readers.items, reader) == null) try readers.append(arena, reader);
                 break :blk (try self.instances.items[id].determined.instantiate(body.graph))[0];
             };
             try body.graph.unify(answer, callable);
