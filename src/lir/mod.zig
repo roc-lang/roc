@@ -56,6 +56,8 @@ pub const TagReachability = @import("tag_reachability.zig");
 pub const ScopedGvn = @import("scoped_gvn.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
+/// Whole-program summary of the procedures that can reach the host.
+pub const HostReach = @import("host_reach.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
 pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
@@ -84,6 +86,8 @@ pub const ErasedOwner = @import("erased_owner.zig");
 /// Field takes from dying aggregates, solved between ARC borrow inference
 /// and RC statement emission.
 pub const ArcDismantle = @import("arc_dismantle.zig");
+/// The ownership slots each borrowed struct parameter's body may read.
+pub const ArcReadSlots = @import("arc_read_slots.zig");
 /// Shared-memory ARC-inserted LIR image for interpreter-shim execution.
 pub const LirImage = @import("lir_image.zig");
 
@@ -201,6 +205,7 @@ test "lir tests" {
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
     std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
@@ -210,6 +215,7 @@ test "lir tests" {
     std.testing.refAllDecls(ArcCertify);
     std.testing.refAllDecls(@import("arc_liveness.zig"));
     std.testing.refAllDecls(ArcDismantle);
+    std.testing.refAllDecls(ArcReadSlots);
     std.testing.refAllDecls(OwnedQueryGate);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);

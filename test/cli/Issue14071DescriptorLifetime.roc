@@ -6,7 +6,7 @@ Issue14071DescriptorLifetime := {}
 
 Boxed(a) := { val : a }.{
 	is_eq : Boxed(a), Boxed(a) -> Bool
-	is_eq = |_, _| Bool.True
+	is_eq = |_, _| True
 
 	to_hash : Boxed(a), Hasher -> Hasher where [a.to_hash : a, Hasher -> Hasher]
 	to_hash = |b, h| b.val.to_hash(h)

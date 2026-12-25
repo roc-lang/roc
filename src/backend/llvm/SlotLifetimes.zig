@@ -22,8 +22,8 @@
 //! prologue writes, every local that takes part in a deferred string-match
 //! capture, which the backend materializes lazily, and every local that is
 //! metadata of a dynamic local, which each access of that dynamic local reads.
-//! A local defined in the caller's result storage has no slot of its own to
-//! mark.
+//! A local defined in the caller's result storage, or in a list literal's
+//! allocation, has no slot of its own to mark.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");

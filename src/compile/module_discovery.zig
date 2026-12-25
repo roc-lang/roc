@@ -20,6 +20,14 @@ pub const LocalImport = struct {
     region: Region,
 };
 
+/// A parser-recorded package-qualified import.
+pub const QualifiedImport = struct {
+    /// The exact source spelling (e.g. "pf.Stdout").
+    import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: Region,
+};
+
 /// A package's public module name and package-root-relative source target.
 pub const PublicModule = struct {
     name: []const u8,
@@ -342,14 +350,15 @@ fn tokenRegion(parse_ast: *const AST, region: AST.DeclIndex.TokenRegion) Region 
 /// Extract qualified/external imports from parser-recorded import inventory.
 /// These are imports like "import pf.Stdout" where qualifier_tok is set.
 ///
-/// Returns: Slice of qualified import names (e.g., "pf.Stdout") (caller owns memory)
+/// Returns: One entry per qualified import name (e.g., "pf.Stdout"), at the
+/// first import of that name (caller owns memory)
 pub fn extractQualifiedImportsFromDeclIndex(
     parse_ast: *const AST,
     gpa: Allocator,
-) Allocator.Error![][]const u8 {
-    var result = std.ArrayList([]const u8).empty;
+) Allocator.Error![]QualifiedImport {
+    var result = std.ArrayList(QualifiedImport).empty;
     errdefer {
-        for (result.items) |item| gpa.free(item);
+        for (result.items) |item| gpa.free(item.import_name);
         result.deinit(gpa);
     }
 
@@ -361,14 +370,14 @@ pub fn extractQualifiedImportsFromDeclIndex(
         // Check for duplicates
         var found = false;
         for (result.items) |existing| {
-            if (std.mem.eql(u8, existing, qualified_name)) {
+            if (std.mem.eql(u8, existing.import_name, qualified_name)) {
                 found = true;
                 gpa.free(qualified_name);
                 break;
             }
         }
         if (!found) {
-            try result.append(gpa, qualified_name);
+            try result.append(gpa, .{ .import_name = qualified_name, .region = tokenRegion(parse_ast, import.region) });
         }
     }
 
@@ -413,12 +422,13 @@ test "module discovery consumes parser import inventory" {
 
     const qualified_imports = try extractQualifiedImportsFromDeclIndex(ast, gpa);
     defer {
-        for (qualified_imports) |item| gpa.free(item);
+        for (qualified_imports) |item| gpa.free(item.import_name);
         gpa.free(qualified_imports);
     }
     try std.testing.expectEqual(@as(usize, 2), qualified_imports.len);
-    try std.testing.expectEqualStrings("pf.Stdout", qualified_imports[0]);
-    try std.testing.expectEqualStrings("pf.IO", qualified_imports[1]);
+    try std.testing.expectEqualStrings("pf.Stdout", qualified_imports[0].import_name);
+    try std.testing.expectEqualStrings("import pf.Stdout", env.source[qualified_imports[0].region.start.offset..qualified_imports[0].region.end.offset]);
+    try std.testing.expectEqualStrings("pf.IO", qualified_imports[1].import_name);
 }
 
 test "explicit directory import supplies a package-header module alias" {
