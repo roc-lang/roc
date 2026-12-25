@@ -239,9 +239,31 @@ pub const FinishedTypes = struct {
     /// types are.
     shapes: std.AutoHashMapUnmanaged(Var, u32) = .empty,
     /// Each shape by its description.
-    by_description: std.StringHashMapUnmanaged(Shape) = .empty,
-    descriptions: std.heap.ArenaAllocator,
-    description: std.ArrayList(u32) = .empty,
+    by_description: std.HashMapUnmanaged(Description, Shape, DescriptionContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The descriptions of every shape, then the one being written.
+    descriptions: std.ArrayList(u32) = .empty,
+    gpa: std.mem.Allocator,
+
+    /// Where a description lies in `descriptions`.
+    const Description = struct { start: u32, len: u32 };
+
+    const DescriptionContext = struct {
+        words: []const u32,
+
+        fn of(self: DescriptionContext, description: Description) []const u32 {
+            return self.words[description.start..][0..description.len];
+        }
+
+        pub fn hash(self: DescriptionContext, description: Description) u64 {
+            return std.hash.Wyhash.hash(0, @ptrCast(self.of(description)));
+        }
+
+        pub fn eql(self: DescriptionContext, a: Description, b: Description) bool {
+            if (a.len != b.len) return false;
+            for (self.of(a), self.of(b)) |left, right| if (left != right) return false;
+            return true;
+        }
+    };
 
     const Shape = struct {
         number: u32,
@@ -251,35 +273,34 @@ pub const FinishedTypes = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator) FinishedTypes {
-        return .{ .descriptions = std.heap.ArenaAllocator.init(gpa) };
+        return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *FinishedTypes) void {
-        const gpa = self.descriptions.child_allocator;
-        self.shapes.deinit(gpa);
-        self.by_description.deinit(gpa);
-        self.description.deinit(gpa);
-        self.descriptions.deinit();
+        self.shapes.deinit(self.gpa);
+        self.by_description.deinit(self.gpa);
+        self.descriptions.deinit(self.gpa);
     }
 
     /// Record that `fill`'s placeholder is about to hold `content`. Returns
     /// the variable already holding the same type, when copies share it.
     fn record(self: *FinishedTypes, store: *const TypesStore, fill: Fill, content: Content) std.mem.Allocator.Error!?Var {
-        const gpa = self.descriptions.child_allocator;
-        self.description.clearRetainingCapacity();
+        const start = self.descriptions.items.len;
+        var described = false;
+        defer if (!described) self.descriptions.shrinkRetainingCapacity(start);
         const shared = (try self.describe(store, fill, content)) orelse return null;
-        const key = std.mem.sliceAsBytes(self.description.items);
-        const entry = try self.by_description.getOrPut(gpa, key);
+        try self.shapes.ensureUnusedCapacity(self.gpa, 1);
+        const description = Description{ .start = @intCast(start), .len = @intCast(self.descriptions.items.len - start) };
+        const entry = try self.by_description.getOrPutContext(self.gpa, description, .{ .words = self.descriptions.items });
         if (!entry.found_existing) {
-            errdefer _ = self.by_description.remove(key);
-            entry.key_ptr.* = try self.descriptions.allocator().dupe(u8, key);
+            described = true;
             entry.value_ptr.* = .{ .number = self.by_description.count(), .first = fill.placeholder, .shared = shared };
         } else if (entry.value_ptr.shared) return entry.value_ptr.first;
-        try self.shapes.put(gpa, fill.placeholder, entry.value_ptr.number);
+        self.shapes.putAssumeCapacity(fill.placeholder, entry.value_ptr.number);
         return null;
     }
 
-    /// Describe a finished type in `description`, naming its parts by shape
+    /// Append a finished type's description to `descriptions`, naming its parts by shape
     /// number, and return whether copies share it. Null when it is not
     /// finished.
     fn describe(self: *FinishedTypes, store: *const TypesStore, fill: Fill, content: Content) std.mem.Allocator.Error!?bool {
@@ -362,7 +383,7 @@ pub const FinishedTypes = struct {
     }
 
     fn words(self: *FinishedTypes, values: []const u32) std.mem.Allocator.Error!void {
-        try self.description.appendSlice(self.descriptions.child_allocator, values);
+        try self.descriptions.appendSlice(self.gpa, values);
     }
 
     /// Append each part's shape number. False when one is not finished.

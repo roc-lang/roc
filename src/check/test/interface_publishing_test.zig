@@ -3,29 +3,29 @@
 //! an interface needs first changes neither results nor report order.
 
 const std = @import("std");
-const problem = @import("../problem.zig");
 const TestEnv = @import("./TestEnv.zig");
 
 const testing = std.testing;
 
-fn expectPublishedEarly(expected: bool, module_name: []const u8, source: []const u8) !void {
+fn expectPublishedEarly(expected: bool, module_name: []const u8, source: []const u8) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init(module_name, source);
     defer test_env.deinit();
     try testing.expectEqual(expected, test_env.published_early);
 }
 
 /// The source line each type problem starts on, in report order.
-fn expectMismatchLines(expected: []const u32, source: []const u8) !void {
+fn expectMismatchLines(expected: []const u32, source: []const u8) TestEnv.TestEnvError!void {
     var test_env = try TestEnv.init("A", source);
     defer test_env.deinit();
     var lines: std.ArrayList(u32) = .empty;
     defer lines.deinit(testing.allocator);
     for (test_env.checker.problems.problems.items) |item| {
-        const region = switch (item) {
-            .type_mismatch => |mismatch| mismatch.actual_region,
-            .polymorphic_recursion => |recursion| recursion.region,
-            else => return error.TestUnexpectedResult,
-        };
+        const region = if (item == .type_mismatch)
+            item.type_mismatch.actual_region
+        else if (item == .polymorphic_recursion)
+            item.polymorphic_recursion.region
+        else
+            return error.TestUnexpectedResult;
         const before = source[0..region.start.offset];
         try lines.append(testing.allocator, @intCast(1 + std.mem.countScalar(u8, before, '\n')));
     }

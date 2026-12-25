@@ -46943,7 +46943,9 @@ fn externalNamedNominalDecl(
 /// a nominal construction or pattern.
 fn nominalUseAliasName(self: *Self, declaring: *const ModuleEnv, decl_idx: CIR.Statement.Idx) Allocator.Error!?Ident.Idx {
     const view = self.viewOf(declaring);
-    return switch (view.declarationKind(@backingInt(decl_idx)) orelse unreachable) { // canonicalization names only type declarations here
+    const kind = view.declarationKind(@backingInt(decl_idx)) orelse
+        unreachable; // canonicalization names only type declarations here
+    return switch (kind) {
         .nominal => null,
         .alias => try self.cir.insertIdent(Ident.for_text(view.declarationName(@backingInt(decl_idx)).?)),
         .where_alias, .rejected => unreachable, // canonicalization names only nominal and alias declarations here

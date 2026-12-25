@@ -6,7 +6,6 @@
 //! Builtin, or one only canonicalization has seen) is read from its own
 //! environment. Whoever builds the view says which it is.
 
-const std = @import("std");
 const base = @import("base");
 const types_mod = @import("types");
 const collections = @import("collections");
@@ -288,26 +287,24 @@ pub fn use(self: Self, def: CIR.Def.Idx) Use {
 /// annotation, if any, gives.
 pub fn sourceUse(env: *const ModuleEnv, def_idx: CIR.Def.Idx, annotated: ?types_mod.Content) Use {
     const def = env.store.getDef(def_idx);
-    switch (env.store.exprKind(def.expr)) {
-        .e_derived_method => return .{ .derived_method = env.store.exprView(def.expr).e_derived_method.decode() },
-        .e_anno_only => {
-            const declaration = env.store.exprView(def.expr).e_anno_only.decode();
-            if (BuiltinLowLevel.isBuiltinModule(env) and BuiltinLowLevel.isIntrinsicAnnotation(env, declaration.ident)) return .value;
-            return if (declaration.kind == .unsupported_generated_method) .unsupported_generated_method else .valueless;
-        },
-        .e_hosted_lambda => if (annotated) |content| {
-            // An annotation that failed to resolve has already been reported,
-            // so it adds no second report here.
-            const effectful = switch (content) {
-                .alias => unreachable, // the caller reads the type through its aliases
-                .err => true,
-                .structure => |flat| flat == .fn_effectful,
-                .flex, .rigid, .field_presence => false,
-            };
-            if (!effectful) return .non_effectful_hosted;
-        },
-        else => {},
+    const kind = env.store.exprKind(def.expr);
+    if (kind == .e_derived_method) return .{ .derived_method = env.store.exprView(def.expr).e_derived_method.decode() };
+    if (kind == .e_anno_only) {
+        const declaration = env.store.exprView(def.expr).e_anno_only.decode();
+        if (BuiltinLowLevel.isBuiltinModule(env) and BuiltinLowLevel.isIntrinsicAnnotation(env, declaration.ident)) return .value;
+        return if (declaration.kind == .unsupported_generated_method) .unsupported_generated_method else .valueless;
     }
+    if (kind == .e_hosted_lambda) if (annotated) |content| {
+        // An annotation that failed to resolve has already been reported,
+        // so it adds no second report here.
+        const effectful = switch (content) {
+            .alias => unreachable, // the caller reads the type through its aliases
+            .err => true,
+            .structure => |flat| flat == .fn_effectful,
+            .flex, .rigid, .field_presence => false,
+        };
+        if (!effectful) return .non_effectful_hosted;
+    };
     const annotation = def.annotation orelse return .value;
     return if (env.store.getAnnotation(annotation).erroneous) .erroneous_annotation else .value;
 }
