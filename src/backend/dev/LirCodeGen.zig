@@ -19546,7 +19546,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try builder.addImmArg(0);
                     }
                     try self.callBoxyRuntime(&builder, "roc_desc_closure_frame_or_heap");
-                    try self.bindReturnedScalar(dst_local, 8);
+                    try self.bindReturnedScalar(dst_local);
                 } else if (c.frame) |frame| {
                     // Built in its frame storage. Under hot reloading it
                     // carries the hot-reload header with no code reference
