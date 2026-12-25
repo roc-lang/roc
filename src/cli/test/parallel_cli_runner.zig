@@ -19212,7 +19212,7 @@ fn aarch64ExecutableClaimsBti(bytes: []const u8) ElfReadError!bool {
 /// Refcounted lists and strings, closures called through values, recursion,
 /// and builtin callbacks: every kind of call the dev backend makes.
 const issue_13939_calls_app =
-    \\Tree : [Leaf, Node(Tree, I64, Tree)]
+    \\Tree := [Leaf, Node(Tree, I64, Tree)]
     \\
     \\insert : Tree, I64 -> Tree
     \\insert = |tree, n|

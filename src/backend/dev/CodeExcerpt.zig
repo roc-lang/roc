@@ -2171,7 +2171,7 @@ pub fn assembleArranged(
             if (plan.boundTarget(relocation)) |target| {
                 const site = start.* + relocation.offset;
                 try codegen.registerAssembledRefVeneer(site, .call, null);
-                try bound_calls.append(allocator, .{ .site = site, .target = target });
+                try bound_calls.append(allocator, .{ .site = site, .source = @intCast(index), .target = target });
                 continue;
             }
             const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
@@ -2218,8 +2218,9 @@ pub fn assembleArranged(
 }
 
 /// A call by symbol that `assembleArranged` resolved to the entry of an
-/// excerpt of the image, by the call's offset in the code buffer.
-pub const BoundCall = struct { site: usize, target: u32 };
+/// excerpt of the image: the call's offset in the code buffer, and the
+/// excerpts holding it and named by it.
+pub const BoundCall = struct { site: usize, source: u32, target: u32 };
 
 /// Where `assembleArranged` placed an image.
 pub const Assembled = struct {
@@ -3097,9 +3098,12 @@ test "an arranged image past the branch reach lands its far branches on stubs, a
     // landing stub.
     const edges = far.codeRefEdges(starts[0], .call, starts[2]);
     try std.testing.expectEqual(@as(usize, 2), edges.slice().len);
-    const landing_edges = try far.landingStubEdges(allocator);
-    defer allocator.free(landing_edges);
-    const landing = for (landing_edges) |edge| {
+    var stub_edges: std.ArrayList(@import("UnitImage.zig").CodeEdge) = .empty;
+    defer stub_edges.deinit(allocator);
+    var stub_starts: std.ArrayList(u64) = .empty;
+    defer stub_starts.deinit(allocator);
+    try far.appendPlacedStubs(allocator, &stub_edges, &stub_starts);
+    const landing = for (stub_edges.items) |edge| {
         if (edge.target == starts[2]) break edge;
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(landing.site - 4, edges.slice()[1].target);

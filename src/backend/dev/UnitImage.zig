@@ -697,9 +697,9 @@ pub const BuildOptions = struct {
     atoms: union(enum) {
         /// One atom: the image is placed whole.
         whole,
-        /// One atom per symbol in the text and per datum in the static data,
-        /// with every reference between them a relocation or a patched code
-        /// reference.
+        /// One atom per symbol and stub in the text and per datum in the
+        /// static data, with every reference between them a relocation or a
+        /// patched code reference.
         symbols: SymbolAtoms,
     },
     /// The names of the stored constants' images the object references and
@@ -707,8 +707,8 @@ pub const BuildOptions = struct {
     pool_names: []const []const u8 = &.{},
 };
 
-/// The atoms of a block built from one object: the text's symbols start
-/// its atoms, and the read-only data's atoms are the data the object laid
+/// The atoms of a block built from one object: the text's symbols and
+/// stubs start its atoms, and the read-only data's atoms are the data the object laid
 /// out, whose symbols may sit inside them (a refcounted datum's symbol
 /// follows its header).
 pub const SymbolAtoms = struct {
@@ -717,6 +717,11 @@ pub const SymbolAtoms = struct {
     /// The offset in the object's static data section
     /// (`Object.static_data_section`) where each datum starts, ascending.
     data_starts: []const u64,
+    /// The offset in the text of each piece of code no symbol names: the
+    /// veneers and stubs of branches too far from their targets, which lie
+    /// between procedures. Each is reached only through the branches that
+    /// take it.
+    stub_starts: []const u64 = &.{},
 };
 
 /// Build one image from `objects`, linking them to each other: a symbol one
@@ -928,6 +933,14 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .symbols => |symbol_atoms| {
             for (symbol_records.items) |symbol| {
                 if (symbol.region == @backingInt(Region.block) and symbol.value < text_size) try atom_starts.append(arena, symbol.value);
+            }
+            if (symbol_atoms.stub_starts.len != 0) {
+                const text_index = parsed[0].text_section orelse return error.InvalidObject;
+                const text_place = places[0][text_index] orelse return error.InvalidObject;
+                for (symbol_atoms.stub_starts) |start| {
+                    if (start >= parsed[0].sections[text_index].size) return error.InvalidObject;
+                    try atom_starts.append(arena, std.math.cast(u32, text_place.offset + start) orelse return error.ImageTooLarge);
+                }
             }
             if (symbol_atoms.data_starts.len != 0) {
                 const data_index = parsed[0].static_data_section orelse return error.InvalidObject;
@@ -4213,6 +4226,33 @@ test "atoms by symbol record every reference between them" {
     try std.testing.expectEqualSlices(Ref, &.{.{ .offset = 12, .target = 3, .addend = -4, .kind = @backingInt(RefKind.pc32) }}, view.atomRefs(1));
     try std.testing.expectEqualSlices(Ref, &.{.{ .offset = 17, .target = 0, .addend = -4, .kind = @backingInt(RefKind.pc32) }}, view.atomRefs(2));
     try std.testing.expectEqualSlices(Ref, &.{}, view.atomRefs(3));
+}
+
+test "a stub between procedures is an atom of its own" {
+    const allocator = std.testing.allocator;
+    var text: [24]u8 = @splat(0x90);
+    const object = try TestObject.encode(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+    }, &.{
+        .{ .name = "first", .section = 1, .value = 0, .size = 8, .func = true },
+        .{ .name = "second", .section = 1, .value = 16, .size = 8, .func = true },
+    }, &.{});
+    defer allocator.free(object);
+    // first calls the stub at 8, which branches to second.
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .{ .symbols = .{
+        .edges = &.{
+            .{ .site = 1, .target = 8, .kind = .pc32, .addend = -4 },
+            .{ .site = 9, .target = 16, .kind = .pc32, .addend = -4 },
+        },
+        .data_starts = &.{},
+        .stub_starts = &.{8},
+    } } });
+    defer allocator.free(image);
+    const view = try View.init(image);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 8, 16 }, view.atoms());
+    try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(0));
+    try std.testing.expectEqualSlices(u32, &.{2}, view.atomEdges(1));
+    try std.testing.expectEqualSlices(u32, &.{}, view.atomEdges(2));
 }
 
 test "a PC-relative address sequence takes a new distance and keeps its registers" {

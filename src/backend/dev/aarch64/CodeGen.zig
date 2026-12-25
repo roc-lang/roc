@@ -561,10 +561,13 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             }
         };
 
-        /// Reach of a B/BL word immediate, in bytes. `branch_reach_limit`
-        /// holds the value the decisions below use; tests lower it so small
-        /// buffers exercise veneers, and the margins scale with it.
-        pub const direct_branch_reach_bytes: usize = 1 << 27;
+        /// Reach of a B/BL word immediate, in bytes, less a page: a link that
+        /// drops unreached code keeps the alignment of the rest, which can
+        /// move a branch away from its target by less than the code's
+        /// alignment. `branch_reach_limit` holds the value the decisions
+        /// below use; tests lower it so small buffers exercise veneers, and
+        /// the margins scale with it.
+        pub const direct_branch_reach_bytes: usize = (1 << 27) - 4096;
         /// ADR, MOVZ, MOVK, ADD/SUB, register branch.
         pub const pcrel_veneer_bytes: usize = 5 * 4;
         /// ADRP, ADD, register branch.

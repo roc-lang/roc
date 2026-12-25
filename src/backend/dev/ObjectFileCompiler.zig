@@ -114,6 +114,9 @@ const PatchedRefs = struct {
     /// Where each datum starts in the object's read-only data
     /// (`UnitImage.SymbolAtoms.data_starts`).
     data_starts: std.ArrayList(u64) = .empty,
+    /// Where each veneer and stub that placement put between procedures
+    /// starts in the text (`UnitImage.SymbolAtoms.stub_starts`).
+    stub_starts: std.ArrayList(u64) = .empty,
     /// The stored images the kept code names, which the image leaves to the
     /// constant pool and imports (`UnitImage.BuildOptions.pool_names`), in
     /// name order.
@@ -125,7 +128,23 @@ const PatchedRefs = struct {
     pub fn deinit(self: *PatchedRefs, allocator: Allocator) void {
         self.edges.deinit(allocator);
         self.data_starts.deinit(allocator);
+        self.stub_starts.deinit(allocator);
         self.pool_names.deinit(allocator);
+    }
+
+    /// Add the fields of a reference in the procedure at [start, end). A
+    /// veneer outside it is one placement gave the reference.
+    fn appendReference(self: *PatchedRefs, allocator: Allocator, edges: []const UnitImage.CodeEdge, start: usize, end: usize) Allocator.Error!void {
+        try self.edges.appendSlice(allocator, edges);
+        if (edges.len == 2 and (edges[0].target < start or edges[0].target >= end)) try self.stub_starts.append(allocator, edges[0].target);
+    }
+
+    fn atoms(self: *const PatchedRefs) @FieldType(UnitImage.BuildOptions, "atoms") {
+        return if (self.incomplete) .whole else .{ .symbols = .{
+            .edges = self.edges.items,
+            .data_starts = self.data_starts.items,
+            .stub_starts = self.stub_starts.items,
+        } };
     }
 };
 
@@ -1125,7 +1144,7 @@ fn buildCompositionImage(
         .keep_debug = true,
         // Code reached only through references the image cannot see keeps
         // the whole image together.
-        .atoms = if (patched.incomplete) .whole else .{ .symbols = .{ .edges = patched.edges.items, .data_starts = patched.data_starts.items } },
+        .atoms = patched.atoms(),
         .pool_names = patched.pool_names.items,
     }) catch |err| switch (err) {
         error.OutOfMemory => return CompilationError.OutOfMemory,
@@ -1702,16 +1721,14 @@ fn composeWithCodeGen(
                     .addr => .addr,
                     .jump => .jump,
                 }, starts[ref.target] + ref.delta);
-                patched.edges.appendSlice(allocator, edges.slice()) catch return CompilationError.OutOfMemory;
+                patched.appendReference(allocator, edges.slice(), start, start + excerpt.code.len) catch return CompilationError.OutOfMemory;
             }
         }
         for (assembled.bound_calls) |call| {
             const edges = final.codeRefEdges(call.site, .call, starts[call.target] + canonical.set.excerpts[call.target].entry);
-            patched.edges.appendSlice(allocator, edges.slice()) catch return CompilationError.OutOfMemory;
+            const start = starts[call.source];
+            patched.appendReference(allocator, edges.slice(), start, start + canonical.set.excerpts[call.source].code.len) catch return CompilationError.OutOfMemory;
         }
-        const landing_edges = final.landingStubEdges(allocator) catch return CompilationError.OutOfMemory;
-        defer allocator.free(landing_edges);
-        patched.edges.appendSlice(allocator, landing_edges) catch return CompilationError.OutOfMemory;
     }
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);
@@ -1854,6 +1871,7 @@ fn composeWithCodeGen(
         .message_pool_run, .branch_island => {},
     };
     final.finishImage() catch return CompilationError.OutOfMemory;
+    if (options.unit_image) final.appendPlacedStubs(allocator, &patched_refs.edges, &patched_refs.stub_starts) catch return CompilationError.OutOfMemory;
     const code = final.getGeneratedCode();
     const relocations = final.getRelocations();
     var resolved = try resolveObjectSymbols(allocator, &final.codegen.symbols, symbols.items, relocations);
@@ -1867,7 +1885,7 @@ fn composeWithCodeGen(
             defer allocator.free(object_bytes);
             const read_back = UnitImage.build(allocator, &.{object_bytes}, .{
                 .keep_debug = true,
-                .atoms = if (patched_refs.incomplete) .whole else .{ .symbols = .{ .edges = patched_refs.edges.items, .data_starts = patched_refs.data_starts.items } },
+                .atoms = patched_refs.atoms(),
                 .pool_names = patched_refs.pool_names.items,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return CompilationError.OutOfMemory,

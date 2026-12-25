@@ -25099,17 +25099,30 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        /// The branches of the landing stubs placed in the buffer, which no
-        /// `CodeRef` names.
-        pub fn landingStubEdges(self: *const Self, allocator: Allocator) Allocator.Error![]UnitImage.CodeEdge {
+        /// Append what placement put between the procedures of the finished
+        /// image that no `CodeRef` names: each landing stub and extern stub
+        /// to `starts`, and the branch out of the one and into the other to
+        /// `edges`.
+        pub fn appendPlacedStubs(
+            self: *const Self,
+            allocator: Allocator,
+            edges: *std.ArrayList(UnitImage.CodeEdge),
+            starts: *std.ArrayList(u64),
+        ) Allocator.Error!void {
+            self.assertImageFinished();
             switch (isa) {
                 .aarch64 => {
-                    const stubs = self.codegen.landing_stubs.items;
-                    const edges = try allocator.alloc(UnitImage.CodeEdge, stubs.len);
-                    for (stubs, edges) |stub, *edge| edge.* = .{ .site = stub.stub + 4, .target = stub.target, .kind = .branch26, .addend = 0 };
-                    return edges;
+                    for (self.codegen.landing_stubs.items) |stub| {
+                        try starts.append(allocator, stub.stub);
+                        try edges.append(allocator, .{ .site = stub.stub + 4, .target = stub.target, .kind = .branch26, .addend = 0 });
+                    }
+                    for (self.codegen.extern_stubs.items) |stub| {
+                        const start = self.codegen.relocations.items[stub.page_relocation].linked_data.offset;
+                        try starts.append(allocator, start);
+                        try edges.append(allocator, .{ .site = stub.call, .target = start, .kind = .branch26, .addend = 0 });
+                    }
                 },
-                .x86_64 => return try allocator.alloc(UnitImage.CodeEdge, 0),
+                .x86_64 => {},
             }
         }
 

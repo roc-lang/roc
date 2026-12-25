@@ -35287,7 +35287,11 @@ Every consumer of unit images places the images their atoms name:
   the loader's lifetime (`UnitImageLoader.Pool`).
 
 What a link keeps is decided by the atoms of the images, built with each
-unit's image in parallel and exact. A unit's writable data divides into
+unit's image in parallel and exact. In code, each procedure is an atom, and
+so is each veneer and stub that placement put between procedures
+(`UnitImage.SymbolAtoms.stub_starts`), reached only through the branches that
+take it, so that one keeps neither the procedure that happens to precede it
+nor what that procedure calls. A unit's writable data divides into
 atoms like its block: one per datum of the static data a format keeps
 writable (an ELF object's pointer-bearing `.data.rel.ro`, Mach-O's
 `__DATA,__const`), each reached only through an edge of a reached atom, and
@@ -38247,7 +38251,8 @@ data:
   a pointer, to start with `BTI c` (`jump_window.writeJump`), and the host
   prelink's generated objects claim BTI.
 
-A branch beyond the 128 MiB reach of `B`/`BL` goes through a register, so
+A branch beyond the 128 MiB reach of `B`/`BL` (less a page, by which a link
+that drops unreached code may move the two apart) goes through a register, so
 code that large branches indirectly to procedures that are only ever called
 directly. They still get no landing pad. One rule keeps every such branch
 sound: a register branch is `BR x16` when its target is known to start with a
