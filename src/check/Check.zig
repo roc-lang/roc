@@ -68412,7 +68412,22 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
         child_request.* = .{ .expr = arg_expr_idxs[state.arg_index], .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    if (try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs)) return .done;
+    const method_name_region = self.cir.store.getExprRegion(call.func);
+    if (try self.callLikeOperandsContainErroneousValue(arg_expr_idxs)) {
+        // The call is a dispatch, whose operands are its arguments: its callee
+        // names a method and is no value to evaluate.
+        try self.cir.store.replaceExprWithTypeDispatchCall(
+            expr_idx,
+            .{ .dispatcher = state.derived.dispatcher_var },
+            state.derived.method_name,
+            method_name_region,
+            call.args,
+            expr_var,
+        );
+        try self.retireCallLikeExpr(expr_idx, expr_var);
+        try self.recordRetiredOperandSequence(expr_idx);
+        return .done;
+    }
 
     var arg_vars_sfa_buffer: [16 * @sizeOf(Var)]u8 align(@alignOf(usize)) = undefined;
     var arg_vars_sfa = std.heap.BufferFirstAllocator.init(&arg_vars_sfa_buffer, self.gpa);
@@ -68421,7 +68436,6 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
     defer arg_vars_alloc.free(arg_vars);
     for (arg_expr_idxs, arg_vars) |arg_expr_idx, *arg_var| arg_var.* = ModuleEnv.varFrom(arg_expr_idx);
 
-    const method_name_region = self.cir.store.getExprRegion(call.func);
     const constraint_fn_var = try self.mkTypeMethodCallConstraint(
         state.derived.dispatcher_var,
         arg_vars,

@@ -1,6 +1,7 @@
 //! A derivable-method requirement whose signature no derived method has is
 //! reported, and the rejected call lowers to a checked runtime error under
-//! both lowering strategies.
+//! both lowering strategies. So does a call of a derived method through its
+//! type name whose argument was rejected.
 
 const expectLowersToLirWithOptions = @import("lower_to_lir_harness.zig").expectLowersToLirWithOptions;
 
@@ -35,4 +36,16 @@ test "a rejected derived parser_for signature lowers under both strategies" {
     ;
     try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Missing Method", .specialization_strategy = .lss });
     try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Missing Method", .specialization_strategy = .boxy });
+}
+
+test "a builtin type's derived codec method called with a rejected argument lowers under both strategies" {
+    const source =
+        \\main! = |_args| {
+        \\    encode = U64.encoder_for(Nope.Default)
+        \\    parse = List.parser_for(Nope.Default)
+        \\    Ok({})
+        \\}
+    ;
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Undeclared Type", .specialization_strategy = .lss });
+    try expectLowersToLirWithOptions(source, .{ .allow_user_errors = true, .expected_report_title = "Undeclared Type", .specialization_strategy = .boxy });
 }
