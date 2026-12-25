@@ -448,6 +448,7 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
             .method_conflict = method_conflict,
             .local_type_escape = local_type_escape,
             .record_tail_refusal = env.unify_scratch.record_tail_refusal,
+            .row_kind_refusal = try snapshotRowKindRefusal(env),
         } });
         try env.types.poisonOnMismatch(a, b);
         try poisonMethodConflictReceivers(env);
@@ -459,7 +460,24 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
     // A refusal a mismatch handler absorbed did not reject this relation.
     env.unify_scratch.bounded_row_violation = null;
     env.unify_scratch.record_tail_refusal = null;
+    env.unify_scratch.row_kind_refusal = null;
     return .unified;
+}
+
+/// A row variable whose kind refused the type the unifier related it to.
+pub const RowKindRefusal = struct {
+    variable: Var,
+    kind: problem_mod.RowKind,
+};
+
+/// The current relation's row kind refusal, snapshotted for its report
+/// before the mismatch poisons the operands.
+pub fn snapshotRowKindRefusal(env: *const Env) std.mem.Allocator.Error!?problem_mod.RowKindRefusal {
+    const refusal = env.unify_scratch.row_kind_refusal orelse return null;
+    return .{
+        .variable = try env.snapshots.snapshotVarForError(env.types, env.type_writer, refusal.variable),
+        .kind = refusal.kind,
+    };
 }
 
 /// The effect half of unifying a function whose effect is still unbound with
@@ -1104,10 +1122,10 @@ const Unifier = struct {
             // Check kind before the plain-flex and same-content fast paths.
             // The class may occur in another argument or in a result row;
             // the relation that first fixes it to a non-row owns the error.
-            if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
-            if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
-            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(a, b);
-            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(b, a);
+            if (a.word.requiresTagRow()) self.checkTagRowKind(b) catch |err| return self.refuseRowKind(err, a.var_, .tag_union);
+            if (b.word.requiresTagRow()) self.checkTagRowKind(a) catch |err| return self.refuseRowKind(err, b.var_, .tag_union);
+            if (a.word.requiresRecordRow()) self.checkRecordRowKind(a, b) catch |err| return self.refuseRowKind(err, a.var_, .record);
+            if (b.word.requiresRecordRow()) self.checkRecordRowKind(b, a) catch |err| return self.refuseRowKind(err, b.var_, .record);
             // An uncommitted record tail is a record row too, and a literal's
             // type is never one.
             if (a.word.kind == .flex and b.word.kind == .flex) {
@@ -1503,7 +1521,8 @@ const Unifier = struct {
             // A row is rewritten when its extension reaches the merged class.
             .record => !self.rowExtReachesDesc(.record, self.types_store.recordAt(other.desc_idx).ext, targets),
             .tag_union => !self.rowExtReachesDesc(.tag_union, self.types_store.tagUnionAt(other.desc_idx).ext, targets),
-            // A default is stripped from a committed value as it merges.
+            // A committed value meeting a default takes `required` and leaves
+            // the default unmerged.
             .field_presence => self.types_store.fieldPresenceAt(other.desc_idx) != .defaulted,
             // An erroneous type merges only with a flex that states no
             // requirement, and a flex that is not plain has constraints or a
@@ -1596,6 +1615,9 @@ const Unifier = struct {
             switch (current.word.kind) {
                 .flex, .rigid, .tag_union => {
                     if (current.word.flags().uncommitted_record_tail or current.word.requiresRecordRow()) return error.TypeMismatch;
+                    // A literal's type is a number or a string, never a tag
+                    // union.
+                    if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireTagRow(current.var_);
@@ -1619,7 +1641,8 @@ const Unifier = struct {
     /// copies, which are flexes, are checked against what they meet, and the
     /// rigid only refuses to join a class that must be a tag row when it is
     /// not also one (an annotation that ends both rows with it, which
-    /// checking rejects in `validateSettledValueRows`).
+    /// checking reports where it writes the second, in
+    /// `Check.requireAnnotatedRowExtKind`).
     fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
         var current = other;
@@ -1801,14 +1824,24 @@ const Unifier = struct {
         }
     }
 
-    /// Strip a construction-only default from an already supplied value; see
-    /// design.md "Defaulted Fields".
-    fn flexibleFieldPresenceMerge(self: *const Self, presence: types_mod.FieldPresence) types_mod.FieldPresence {
-        if (self.field_presence_relation != .committed_value) return presence;
-        return switch (presence) {
-            .defaulted => .required,
-            .required, .optional => presence,
-        };
+    /// Relate a field kind that is still a variable, `flex_var`, to the decided
+    /// kind `presence` held by `vars`' other side. A committed value supplies
+    /// every field it has, so it takes no construction-only default: its kind
+    /// becomes `required` and the defaulted kind keeps its class, which a
+    /// nominal declaration's backing shares with every opening of it (design.md
+    /// "Defaulted Fields").
+    fn unifyFlexWithFieldPresence(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        flex_var: Var,
+        presence: types_mod.FieldPresence,
+    ) Error!void {
+        if (self.field_presence_relation == .committed_value and presence == .defaulted) {
+            const required = try self.fresh(vars, .{ .field_presence = .required });
+            try self.scheduleGuardedPair(flex_var, required, .propagate);
+            return;
+        }
+        try self.merge(vars, .{ .field_presence = presence });
     }
 
     fn unifyFieldPresence(
@@ -1820,7 +1853,7 @@ const Unifier = struct {
         switch (b_content) {
             .flex => |b_flex| {
                 if (vars.b.desc.flags.uncommitted_record_tail) return error.TypeMismatch;
-                try self.merge(vars, .{ .field_presence = self.flexibleFieldPresenceMerge(a_field_presence) });
+                try self.unifyFlexWithFieldPresence(vars, vars.b.var_, a_field_presence);
                 // b should never have any static dispatch constraints, but if
                 // it somehow does, ensure we record them (preserve soundness)
                 std.debug.assert(b_flex.constraints.len() == 0);
@@ -1830,7 +1863,9 @@ const Unifier = struct {
                 const merged: types_mod.FieldPresence = switch (a_field_presence) {
                     .required => switch (b_field_presence) {
                         .required => .required,
-                        .defaulted => .required,
+                        // A supplied field is required; the default stays
+                        // with the kind that declared it, unmerged.
+                        .defaulted => return,
                         .optional => return error.TypeMismatch,
                     },
                     .optional => switch (b_field_presence) {
@@ -1838,7 +1873,7 @@ const Unifier = struct {
                         .required, .defaulted => return error.TypeMismatch,
                     },
                     .defaulted => |a_id| switch (b_field_presence) {
-                        .required => .required,
+                        .required => return,
                         .defaulted => |b_id| if (a_id.eql(b_id))
                             types_mod.FieldPresence{ .defaulted = a_id }
                         else
@@ -1917,7 +1952,7 @@ const Unifier = struct {
                 try self.merge(vars, b_content);
             },
             .field_presence => |b_field_presence| {
-                try self.merge(vars, .{ .field_presence = self.flexibleFieldPresenceMerge(b_field_presence) });
+                try self.unifyFlexWithFieldPresence(vars, vars.a.var_, b_field_presence);
                 // a should never have any static dispatch constraints, but if
                 // it somehow does, ensure we record them (preserve soundness)
                 std.debug.assert(a_flex.constraints.len() == 0);
@@ -3652,6 +3687,19 @@ const Unifier = struct {
     }
 
     /// Keep the first refusal of a use's record this relation meets.
+    /// Keep the first row variable whose kind refused the type it was related
+    /// to (design.md "Record Row Variables"), so the report can say what it
+    /// stands for.
+    fn refuseRowKind(self: *Self, err: Error, variable: Var, kind: problem_mod.RowKind) Error {
+        switch (err) {
+            error.TypeMismatch => if (self.scratch.row_kind_refusal == null) {
+                self.scratch.row_kind_refusal = .{ .variable = variable, .kind = kind };
+            },
+            error.OutOfMemory, error.ErroneousType => {},
+        }
+        return err;
+    }
+
     fn refuseRecordTail(self: *Self, refusal: problem_mod.RecordTailRefusal) void {
         if (self.scratch.record_tail_refusal == null) self.scratch.record_tail_refusal = refusal;
     }
@@ -5842,9 +5890,7 @@ pub const DeferredConstraintCheck = struct {
         none,
         unchanged_target,
         flex,
-        /// The watch generation (`types.Store.watchedClassGeneration`) of the
-        /// types `waiting_on_plain_decision` was read from.
-        plain_decision: u64,
+        plain_decision: PlainWait,
     } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
@@ -5859,6 +5905,19 @@ pub const DeferredConstraintCheck = struct {
     region: base.Region = base.Region.zero(),
 
     pub const SafeList = MkSafeList(@This());
+
+    /// What a wait for a plain decision was read under.
+    pub const PlainWait = struct {
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types it was read from.
+        generation: u64,
+        /// How many watched tails had been quantified
+        /// (`types.Store.watchedTailsQuantified`).
+        tails_quantified: u64,
+        /// The checker's bound on the ranks of undecided tails
+        /// (`Check.plainDecisionBound`). The wait holds under any higher one.
+        bound: u32,
+    };
 };
 
 const MismatchHandling = union(enum) {
@@ -6305,6 +6364,8 @@ pub const Scratch = struct {
     /// The first refusal of a use's record to become more than its binding
     /// built (design.md "Uncommitted Record Tails").
     record_tail_refusal: ?problem_mod.RecordTailRefusal,
+    /// The first row variable whose kind refused the type it was related to.
+    row_kind_refusal: ?RowKindRefusal,
     /// The root operands' contents, read through aliases just before the
     /// reported mismatch of the current unify call poisoned them.
     rejected_roots: ?RejectedRoots,
@@ -6497,6 +6558,7 @@ pub const Scratch = struct {
             .gathered_tags = try TagSafeList.initCapacity(gpa, 32),
             .bounded_row_violation = null,
             .record_tail_refusal = null,
+            .row_kind_refusal = null,
             .rejected_roots = null,
             .only_in_a_tags = try TagSafeList.initCapacity(gpa, 32),
             .only_in_b_tags = try TagSafeList.initCapacity(gpa, 32),
@@ -6600,6 +6662,7 @@ pub const Scratch = struct {
         self.gathered_tags.clearRetainingCapacity();
         self.bounded_row_violation = null;
         self.record_tail_refusal = null;
+        self.row_kind_refusal = null;
         self.rejected_roots = null;
         self.only_in_a_tags.clearRetainingCapacity();
         self.only_in_b_tags.clearRetainingCapacity();
