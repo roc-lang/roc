@@ -40268,7 +40268,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                         }, env);
                     }
                 } else if (state.arg_index + 1 < call_arg_expr_idxs.len and
-                    env.deferred_static_dispatch_constraints.len() > state.deferred_at_start)
+                    env.unsettledRelationCount() > state.unsettled_at_start)
                 {
                     // A dispatch requirement whose receiver this argument
                     // fixed settles before the next argument is checked, so
