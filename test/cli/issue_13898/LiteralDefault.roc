@@ -78,3 +78,15 @@ expect {
 	props = make_wide()
 	Sig.text(props.record) == "Record" and Sig.text(props.tags) == "Tags"
 }
+
+# The literal is in the body of a default that is a function, and the
+# parameter's instance is a tag union with a payload.
+Handler(ctx) := {
+	on : (ctx -> Sig(ctx)) ?? |_| "Handler",
+}
+
+handler : Handler([Quit, Resize(U8)])
+handler = {}
+
+expect Sig.text((handler.on)(Quit)) == "Handler"
+expect Sig.text((handler.on)(Resize(3))) == "Handler"
