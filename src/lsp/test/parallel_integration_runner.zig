@@ -270,6 +270,10 @@ fn getTestName(spec: integration.Spec) []const u8 {
     return spec.name;
 }
 
+fn killAfterMs(timeout_ms: u64) u64 {
+    return timeout_ms +| timeout_result_grace_ms;
+}
+
 const Pool = harness.ProcessPool(integration.Spec, TestResult, .{
     .runTest = &runSingleTest,
     .serialize = &serializeResult,
@@ -280,7 +284,7 @@ const Pool = harness.ProcessPool(integration.Spec, TestResult, .{
     .stabilizeResult = &stabilizeResult,
     .getName = &getTestName,
     .use_process_groups = true,
-    .timeout_report_grace_ms = timeout_result_grace_ms,
+    .killAfterMs = &killAfterMs,
     .windows_persistent_workers = false,
 });
 

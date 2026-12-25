@@ -1186,29 +1186,15 @@ fn runAllocationTest(
         helpers.devEvaluatorStrWithStats, // unused; LLVM allocation stats are not implemented
     };
 
-    var backends: [NUM_BACKENDS]BackendDetail = undefined;
+    var backends = initBackendRows(skips);
     var first_ok: ?[]const u8 = null;
     var any_failure = false;
     var first_message: ?[]const u8 = null;
 
     for (0..NUM_BACKENDS) |i| {
-        if (i == 1 and !DEV_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
-            continue;
-        }
-        if (i == 2 and !WASM_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
-            continue;
-        }
-        if (i == 3 and !LLVM_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
-            continue;
-        }
-        if (skips[i]) {
-            backends[i] = .{ .status = .skip };
-            continue;
-        }
+        if (backends[i].status != .not_run) continue;
 
+        reportBackendStart(timings, backends, expected.output);
         var timer = Timer.start() catch unreachable; // Timer.start always returns a timer; its error set is never produced
         const lowered = if (i == 2) &compiled.wasm_lowered.? else &compiled.lowered;
         const fork_result = forkAndEvalWithStats(eval_fns[i], lowered);
@@ -1345,6 +1331,7 @@ fn runInspectTest(
         }
 
         trace.log("starting backend {s} for inspected source {s}", .{ BACKEND_NAMES[i], src });
+        reportBackendStart(timings, backends, display_expected);
         var timer = Timer.start() catch unreachable; // Timer.start always returns a timer; its error set is never produced
         const lowered = if (i == 2) &compiled.wasm_lowered.? else &compiled.lowered;
         const fork_result = runBackendEval(io, i, eval_fns[i], lowered, backendTimeoutBudgetMs(io, i, deadline_ms)) catch |err|
@@ -1590,6 +1577,7 @@ fn runCrashTest(
             break;
         }
 
+        reportBackendStart(timings, backends, null);
         var timer = Timer.start() catch unreachable; // Timer.start always returns a timer; its error set is never produced
         const lowered = if (i == 2) &compiled.wasm_lowered.? else &compiled.lowered;
         const fork_result = runBackendEval(io, i, eval_fns[i], lowered, backendTimeoutBudgetMs(io, i, deadline_ms)) catch |err|
@@ -1929,100 +1917,124 @@ fn onTestStarted(tc: TestCase) void {
     if (verbose_logging) std.debug.print("RUN  {s}\n", .{tc.name});
 }
 
-/// Restrict a `TestCase.Skip` to a single named backend for Phase-2 crash
-/// attribution: when the parent sees a Phase-1 failure, it respawns the test
-/// once per backend with `--worker-backend <name>` so we can pin down which
-/// backend was responsible.
-fn applyBackendIsolation(skip: *TestCase.Skip, name: []const u8) void {
-    skip.interpreter = skip.interpreter or !std.mem.eql(u8, name, "interpreter");
-    skip.dev = skip.dev or !std.mem.eql(u8, name, "dev");
-    skip.wasm = skip.wasm or !std.mem.eql(u8, name, "wasm");
-    skip.llvm = skip.llvm or !std.mem.eql(u8, name, "llvm");
+/// Tell the parent pool that the first backend still marked `not_run` is about
+/// to run, along with what the backends before it did. On Windows every backend
+/// runs inside the worker process, so this is how the parent learns which one
+/// took the worker down.
+fn reportBackendStart(timings: EvalTimings, backends: [NUM_BACKENDS]BackendDetail, expected_str: ?[]const u8) void {
+    if (!harness.reportsProgress()) return;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(base.defaultGpa());
+    serializeOutcomeToBuffer(&buf, base.defaultGpa(), .{
+        .status = .crash,
+        .timings = timings,
+        .has_backend_details = true,
+        .backends = backends,
+        .expected_str = expected_str,
+    }, 0) catch return;
+    harness.reportProgress(buf.items);
 }
 
-/// Phase-2 retry: re-run each failing/crashing/timed-out test once per
-/// backend with `--worker-backend <name>`, so we can attribute the crash.
-/// Only runs on Windows; POSIX uses fork-per-backend already (forkAndEval).
-///
-/// The allocator passed here MUST match the one used by the cleanup loop in
-/// main() (the GPA) so that gpa.free on bd.value in cleanup matches the
-/// allocator that duped the bytes during deserialize.
-fn retryFailedForAttribution(
-    io: std.Io,
+const TestParts = harness.TestParts(TestCase, TestResult);
+
+/// Attribute a lost worker to the backend it was running, and ask for another
+/// run of the backends it did not reach. A worker lost before its first
+/// backend was compiling the test, which every backend shares, so there is
+/// nothing left to run. Neither is there after a timeout, which ends a test on
+/// every platform.
+fn resolveLostWorker(
     gpa: std.mem.Allocator,
-    results: []TestResult,
-    tests: []const TestCase,
-    worker_argv_template: []const []const u8,
-    hang_timeout_ms: u64,
-) void {
-    for (results, tests, 0..) |*r, tc, idx| {
-        const needs_retry = r.status == .fail or r.status == .crash or r.status == .timeout;
-        if (!needs_retry) continue;
+    earlier: ?TestResult,
+    progress: ?TestResult,
+    loss: harness.WorkerLoss,
+) TestParts.Resolution {
+    const status: TestOutcome.Status = switch (loss) {
+        .crashed => .crash,
+        .timed_out => .timeout,
+    };
+    const reported = progress orelse {
+        var result = earlier orelse default_result;
+        result.status = status;
+        return .{ .result = result, .rerun_skipping = null };
+    };
 
-        var attributed: [NUM_BACKENDS]BackendDetail = undefined;
-        if (r.has_backend_details) {
-            attributed = r.backends;
-        } else {
-            for (&attributed) |*b| b.* = .{ .status = .fail };
-        }
+    var result = if (earlier) |before| mergeAttempts(gpa, before, reported) else reported;
+    result.status = status;
+    const running = for (&result.backends) |*backend| {
+        if (backend.status == .not_run) break backend;
+    } else return .{ .result = result, .rerun_skipping = null };
+    running.* = switch (loss) {
+        .crashed => .{ .status = .fail, .value = gpa.dupe(u8, "worker crashed") catch null },
+        .timed_out => .{ .status = .timeout },
+    };
 
-        const skips = [NUM_BACKENDS]bool{ tc.skip.interpreter, tc.skip.dev, tc.skip.wasm, tc.skip.llvm };
-        for (BACKEND_NAMES, 0..) |name, bi| {
-            if (skips[bi]) {
-                attributed[bi] = .{ .status = .skip };
-                continue;
-            }
-            // Skip backends that aren't implemented at compile time—no
-            // point retrying. (When Phase-1 set has_backend_details=true,
-            // these rows are already populated correctly; when it didn't,
-            // the placeholder is .fail and we'd otherwise spuriously retry.)
-            if (bi == 1 and !DEV_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
-                continue;
-            }
-            if (bi == 2 and !WASM_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
-                continue;
-            }
-            if (bi == 3 and !LLVM_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
-                continue;
-            }
-            if (bi == LLVM_BACKEND_INDEX and !include_llvm_backend) {
-                attributed[bi] = .{ .status = .skip };
-                continue;
-            }
-            // Skip backends that already passed cleanly in Phase 1.
-            if (r.has_backend_details and attributed[bi].status == .pass) continue;
-            // Skip backends marked NOT_IMPLEMENTED / SKIP up front.
-            if (attributed[bi].status == .not_implemented or attributed[bi].status == .skip) continue;
-
-            const outcome = Pool.spawnSingleWorker(
-                io,
-                gpa,
-                worker_argv_template,
-                idx,
-                &.{ "--worker-backend", name },
-                hang_timeout_ms,
-            );
-            // Dupe synthesized error strings into the gpa so the main()
-            // cleanup loop (which frees `bd.value` via `gpa.free`) sees
-            // uniformly gpa-owned strings and doesn't try to free a literal.
-            attributed[bi] = switch (outcome) {
-                .ok => |single| if (single.has_backend_details)
-                    single.backends[bi]
-                else
-                    BackendDetail{ .status = .fail, .value = gpa.dupe(u8, "no detail returned") catch null },
-                .crashed => BackendDetail{ .status = .fail, .value = gpa.dupe(u8, "isolated worker crashed") catch null },
-                .timed_out => BackendDetail{ .status = .timeout },
-            };
-        }
-
-        r.backends = attributed;
-        r.has_backend_details = true;
-        // r.status is intentionally not modified. The test did crash/fail in
-        // Phase 1; Phase 2 only refines per-backend attribution.
+    var finished: u32 = 0;
+    var any_left = false;
+    for (result.backends, 0..) |backend, i| {
+        if (backend.status == .not_run) any_left = true else finished |= backendBit(i);
     }
+    return .{
+        .result = result,
+        .rerun_skipping = if (loss == .crashed and any_left) finished else null,
+    };
+}
+
+fn backendBit(index: usize) u32 {
+    return @as(u32, 1) << @intCast(index);
+}
+
+fn skipFinishedBackends(tc: *TestCase, finished: u32) void {
+    tc.skip.interpreter = tc.skip.interpreter or finished & backendBit(0) != 0;
+    tc.skip.dev = tc.skip.dev or finished & backendBit(1) != 0;
+    tc.skip.wasm = tc.skip.wasm or finished & backendBit(2) != 0;
+    tc.skip.llvm = tc.skip.llvm or finished & backendBit(3) != 0;
+}
+
+/// Add the result of the run that finished a test to what the runs lost
+/// before it established.
+fn mergeRerun(gpa: std.mem.Allocator, earlier: TestResult, rerun: TestResult) TestResult {
+    var result = mergeAttempts(gpa, earlier, rerun);
+    if (rerun.status == .timeout) result.status = .timeout;
+    return result;
+}
+
+/// Combine two attempts at one test, taking ownership of both. A backend's row
+/// comes from the attempt that ran it; the later attempt skipped every backend
+/// the earlier one finished.
+fn mergeAttempts(gpa: std.mem.Allocator, earlier: TestResult, later: TestResult) TestResult {
+    var result = earlier;
+    result.duration_ns += later.duration_ns;
+    result.message = keepFirst(gpa, earlier.message, later.message);
+    result.expected_str = keepFirst(gpa, earlier.expected_str, later.expected_str);
+    if (later.has_backend_details) {
+        for (&result.backends, later.backends) |*row, later_row| {
+            if (row.status == .not_run) {
+                row.* = later_row;
+            } else if (later_row.value) |value| {
+                gpa.free(value);
+            }
+        }
+    }
+    result.timings.interpreter_ns = result.backends[0].duration_ns;
+    result.timings.dev_ns = result.backends[1].duration_ns;
+    result.timings.wasm_ns = result.backends[2].duration_ns;
+    result.timings.llvm_ns = result.backends[3].duration_ns;
+    return result;
+}
+
+fn keepFirst(gpa: std.mem.Allocator, first: ?[]const u8, second: ?[]const u8) ?[]const u8 {
+    const kept = first orelse return second;
+    if (second) |dropped| gpa.free(dropped);
+    return kept;
+}
+
+/// The timeout is the budget for a test's backends, which starts once the test
+/// has compiled. Compiling gets as long again, the LLVM backend has a budget of
+/// its own when it runs, and the rest is time to report the backend row that
+/// timed out.
+fn killAfterMs(timeout_ms: u64) u64 {
+    const llvm_ms = if (include_llvm_backend) LLVM_BACKEND_TIMEOUT_MS else 0;
+    return timeout_ms *| 2 +| llvm_ms +| BACKEND_TIMEOUT_REPORT_GRACE_MS;
 }
 
 fn serializeResultForPool(fd: posix.fd_t, result: TestResult) void {
@@ -2059,12 +2071,6 @@ fn serializeResultStreamed(fd: posix.fd_t, result: TestResult) void {
 
 fn getTestName(tc: TestCase) []const u8 {
     return tc.name;
-}
-
-/// Pool hook: restrict a spec to one named backend in `--worker` mode
-/// (Phase-2 crash attribution; see `retryFailedForAttribution`).
-fn applyWorkerBackendToSpec(tc: *TestCase, name: []const u8) void {
-    applyBackendIsolation(&tc.skip, name);
 }
 
 fn dupeOptional(gpa: std.mem.Allocator, value: ?[]const u8) ?[]const u8 {
@@ -2122,13 +2128,13 @@ const Pool = harness.ProcessPool(TestCase, TestResult, .{
     .stabilizeResult = &stabilizeResult,
     .getName = getTestName,
     .getWorkerIndex = getWorkerIndex,
-    // Backend children enforce the real backend timeout. The outer worker gets
-    // enough extra time for the LLVM-only budget plus a short cleanup/reporting
-    // window, so it can serialize the backend row that timed out instead of
-    // being killed at the same instant.
-    .timeout_report_grace_ms = LLVM_BACKEND_TIMEOUT_MS + BACKEND_TIMEOUT_REPORT_GRACE_MS,
+    .killAfterMs = &killAfterMs,
     .onTestStarted = &onTestStarted,
-    .applyWorkerBackend = &applyWorkerBackendToSpec,
+    .parts = .{
+        .resolveLostWorker = &resolveLostWorker,
+        .mergeRerun = &mergeRerun,
+        .skipParts = &skipFinishedBackends,
+    },
 });
 
 //
@@ -2696,9 +2702,8 @@ pub fn main(init: std.process.Init) RunnerError!void {
     llvm_eval_slot_count = max_children;
 
     // Worker modes: on Windows the harness pool spawned this process with
-    // `--worker <idx>` (single test, optionally `--worker-backend <name>` for
-    // Phase-2 attribution) or `--worker-stream` (persistent: indices arrive
-    // on stdin, u32-length-prefixed results leave on stdout). The worker
+    // `--worker-stream` (requests arrive on stdin, framed results leave on
+    // stdout). The worker
     // re-applied the same filters above, so indices stay aligned with the
     // parent's test list.
     trace_worker.stamp("pre worker mode");
@@ -2781,16 +2786,6 @@ pub fn main(init: std.process.Init) RunnerError!void {
             span.start_ns += serial_start;
             span.end_ns += serial_start;
         }
-    }
-
-    // Phase-2 retry: on Windows, a Phase-1 worker that crashed kills the
-    // whole worker before per-backend details land in the wire payload. For
-    // any failing/crashing/timed-out test, respawn it once per backend with
-    // `--worker-backend <name>` to attribute the crash. Common (passing) case
-    // pays zero retry cost. Skipped on POSIX where forkAndEval already
-    // attributes crashes per-backend within the worker.
-    if (builtin.os.tag == .windows) {
-        retryFailedForAttribution(io, gpa, results, tests, worker_argv_template, hang_timeout_ms);
     }
 
     const wall_elapsed = wall_timer.read();

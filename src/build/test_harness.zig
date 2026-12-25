@@ -293,13 +293,42 @@ pub fn writeAll(fd: posix.fd_t, data: []const u8) void {
     }
 }
 
-/// Write the u32 length prefix that frames one persistent-worker-mode result.
+/// The u32 before every payload a persistent worker writes to its stdout pipe.
+const FrameHeader = packed struct(u32) {
+    payload_len: u31,
+    /// The payload is progress on a test that is still running (see
+    /// `reportProgress`), not the test's result.
+    is_progress: bool,
+};
+
+/// Write the header that frames one persistent-worker-mode result.
 /// The runner's raw serializer must write exactly `payload_len` bytes next;
-/// the parent (`ProcessPool.workerThread`) reads the prefix, then that many
+/// the parent (`ProcessPool.runOnWorker`) reads the header, then that many
 /// payload bytes, to frame results sharing the worker's stdout pipe.
 pub fn writeFrameHeader(fd: posix.fd_t, payload_len: usize) void {
-    const length: u32 = @intCast(payload_len);
-    writeAll(fd, std.mem.asBytes(&length));
+    writeHeader(fd, .{ .payload_len = @intCast(payload_len), .is_progress = false });
+}
+
+fn writeHeader(fd: posix.fd_t, header: FrameHeader) void {
+    writeAll(fd, std.mem.asBytes(&@as(u32, @bitCast(header))));
+}
+
+/// The pipe this process reports progress on. Null in every process that is
+/// not a persistent worker.
+var progress_fd: ?posix.fd_t = null;
+
+/// Whether `reportProgress` reaches a parent.
+pub fn reportsProgress() bool {
+    return progress_fd != null;
+}
+
+/// Tell the parent pool how far the running test has come, as the bytes of a
+/// serialized result. If this worker is lost before the test finishes, the
+/// pool hands the latest report to `TestParts.resolveLostWorker`.
+pub fn reportProgress(payload: []const u8) void {
+    const fd = progress_fd orelse return;
+    writeHeader(fd, .{ .payload_len = @intCast(payload.len), .is_progress = true });
+    writeAll(fd, payload);
 }
 
 /// Read a string of given length from buffer, advancing offset. Dupe into gpa.
@@ -447,13 +476,10 @@ pub const StandardArgs = struct {
     stats_json_path: ?[]const u8 = null,
     /// When set, the runner runs a single test (by index after filters) and
     /// serializes its result to stdout. Used by the Windows Child-based
-    /// parallel executor in `ProcessPool.runChildPool` for Phase-2 retry.
+    /// parallel executor for runners without persistent workers.
     worker_index: ?usize = null,
-    /// When set alongside `worker_index`, restrict the run to a single named
-    /// backend within that test. The runner interprets this string.
-    worker_backend: ?[]const u8 = null,
-    /// Persistent worker mode: the runner reads test indices from stdin (one
-    /// decimal per line), runs each, writes a u32-length-prefixed serialized
+    /// Persistent worker mode: the runner reads test requests from stdin (one
+    /// per line), runs each, writes a framed serialized
     /// result to stdout, and loops until stdin EOFs. Used by the Windows
     /// Child-based executor to amortize process-boot cost across many tests.
     worker_stream: bool = false,
@@ -557,7 +583,6 @@ pub fn statusIsFailure(status: []const u8) bool {
 /// Returns true when a worker argv flag consumes the following value.
 pub fn workerTemplateArgConsumesValue(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--worker") or
-        std.mem.eql(u8, arg, "--worker-backend") or
         std.mem.eql(u8, arg, "--stats-json");
 }
 
@@ -572,7 +597,7 @@ pub const WorkerArgvError = Allocator.Error || std.process.ExecutablePathError |
 /// Build the argv template the Windows Child-based executor uses to re-invoke
 /// the current binary as a worker: the executable path followed by every
 /// original argument except per-worker flags (`--worker N`,
-/// `--worker-backend NAME`, `--stats-json PATH`) and the `--worker-stream`
+/// `--stats-json PATH`) and the `--worker-stream`
 /// mode flag, which the pool appends itself. Selection flags (filters,
 /// suites, positionals) survive so parent and worker derive identical spec
 /// lists and protocol indices stay aligned. On POSIX the template is unused
@@ -769,11 +794,6 @@ pub fn parseStandardArgsFromSlice(raw_args: []const []const u8, allocator: Alloc
             if (i < raw_args.len) {
                 args.worker_index = std.fmt.parseInt(usize, raw_args[i], 10) catch null;
             }
-        } else if (std.mem.eql(u8, arg, "--worker-backend")) {
-            i += 1;
-            if (i < raw_args.len) {
-                args.worker_backend = raw_args[i];
-            }
         } else if (std.mem.eql(u8, arg, "--worker-stream")) {
             args.worker_stream = true;
         } else if (std.mem.eql(u8, arg, "--stats-json")) {
@@ -917,7 +937,7 @@ test "parseStandardArgsFromSlice parses the child debugging aids" {
     try std.testing.expectEqual(ChildDebugOptions{}, none.child_debug);
 }
 
-test "parseStandardArgsFromSlice parses --worker and --worker-backend without polluting positional" {
+test "parseStandardArgsFromSlice parses --worker without polluting positional" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -926,13 +946,9 @@ test "parseStandardArgsFromSlice parses --worker and --worker-backend without po
         "roc-binary",
         "--worker",
         "7",
-        "--worker-backend",
-        "dev",
     }, arena.allocator());
 
     try std.testing.expectEqual(@as(?usize, 7), args.worker_index);
-    try std.testing.expect(args.worker_backend != null);
-    try std.testing.expectEqualStrings("dev", args.worker_backend.?);
     try std.testing.expectEqual(@as(usize, 1), args.positional.len);
     try std.testing.expectEqualStrings("roc-binary", args.positional[0]);
 }
@@ -956,7 +972,6 @@ test "parseStandardArgsFromSlice parses stats flags without polluting positional
 
 test "worker template strips stats and worker flags" {
     try std.testing.expect(workerTemplateArgConsumesValue("--worker"));
-    try std.testing.expect(workerTemplateArgConsumesValue("--worker-backend"));
     try std.testing.expect(workerTemplateArgConsumesValue("--stats-json"));
     try std.testing.expect(workerTemplateDropsFlag("--worker-stream"));
     try std.testing.expect(!workerTemplateArgConsumesValue("--filter"));
@@ -1013,10 +1028,11 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// Use setsid() + kill(-pid) for process group cleanup.
         /// Enable when children spawn subprocesses (e.g., roc build).
         use_process_groups: bool = false,
-        /// Extra parent-watchdog time after the child-visible timeout budget.
-        /// Runners that enforce finer-grained timeouts inside the child use
-        /// this to let the child serialize its attributed timeout result.
-        timeout_report_grace_ms: u64 = 0,
+        /// How long after a test starts the parent kills its child, given the
+        /// child-visible timeout budget. Runners that enforce finer-grained
+        /// timeouts inside the child allow extra time here, so the child can
+        /// serialize its attributed timeout result.
+        killAfterMs: *const fn (timeout_ms: u64) u64 = &killAtTimeout,
         /// On Windows, reuse child runner processes across tests. Disable this
         /// for runners whose tests need a fresh runner process per spec, so
         /// each logical test has one process boundary and one result frame.
@@ -1024,10 +1040,39 @@ pub fn PoolConfig(comptime Spec: type, comptime Result: type) type {
         /// Called from the parent thread right before launching each test.
         /// Use for "RUN <name>" logging—keeps it coherent across N workers.
         onTestStarted: ?*const fn (Spec) void = null,
-        /// Restrict a spec to one named backend when the parent passes
-        /// `--worker-backend <name>` alongside `--worker <idx>` (Phase-2
-        /// crash attribution). The runner interprets the name.
-        applyWorkerBackend: ?*const fn (*Spec, []const u8) void = null,
+        /// Set by a runner whose tests have parts, such as one per backend,
+        /// that should each be reported when a persistent worker is lost
+        /// partway through a test.
+        parts: ?TestParts(Spec, Result) = null,
+    };
+}
+
+fn killAtTimeout(timeout_ms: u64) u64 {
+    return timeout_ms;
+}
+
+/// Why a persistent worker did not finish the test it was running.
+pub const WorkerLoss = enum { crashed, timed_out };
+
+/// How a runner accounts for the parts of a test whose persistent worker was
+/// lost. Every `Result` here is owned by the allocator passed alongside it.
+pub fn TestParts(comptime Spec: type, comptime Result: type) type {
+    return struct {
+        /// Combine what earlier attempts at the test established, if any, with
+        /// the lost attempt's last `reportProgress`, if any.
+        resolveLostWorker: *const fn (Allocator, earlier: ?Result, progress: ?Result, WorkerLoss) Resolution,
+        /// Combine what earlier attempts established with the result of the
+        /// attempt that finished the test.
+        mergeRerun: *const fn (Allocator, earlier: Result, rerun: Result) Result,
+        /// Make a spec skip the parts named by `Resolution.rerun_skipping`.
+        skipParts: *const fn (*Spec, u32) void,
+
+        pub const Resolution = struct {
+            result: Result,
+            /// When set, the test runs again on a new worker, without these
+            /// parts. The runner chooses the encoding.
+            rerun_skipping: ?u32,
+        };
     };
 }
 
@@ -1336,7 +1381,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                     if (slot_opt.*) |*slot| {
                         if (slot.timeout_ms == 0) continue;
                         const elapsed: u64 = @intCast(@max(0, now - slot.start_time_ms));
-                        const kill_after_ms = slot.timeout_ms +| cfg.timeout_report_grace_ms;
+                        const kill_after_ms = cfg.killAfterMs(slot.timeout_ms);
                         if (elapsed > kill_after_ms and !slot.timed_out) {
                             slot.timed_out = true;
                             const test_name = cfg.getName(specs[slot.test_index]);
@@ -1367,9 +1412,9 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// Run this process as one pool worker when the parent spawned it
         /// with `--worker <idx>` (single-shot: run that spec, serialize the
         /// result to stdout, exit) or `--worker-stream` (persistent: read
-        /// decimal spec indices from stdin one per line, write a
-        /// u32-length-prefixed result frame per index, loop until stdin
-        /// EOFs). Returns true when the process served as a worker and the
+        /// requests from stdin one per line, each a decimal spec index and
+        /// optionally the parts of that spec to skip, write a result frame
+        /// per request, loop until stdin EOFs). Returns true when the process served as a worker and the
         /// caller must return without starting its own pool—a worker that
         /// fell through would recursively spawn workers. The caller must pass
         /// the same specs, in the same order, that the parent pool sees:
@@ -1379,10 +1424,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         pub fn runWorkerMode(io: std.Io, cli: StandardArgs, specs: []const Spec, timeout_ms: u64) bool {
             if (cli.worker_index) |idx| {
                 if (idx >= specs.len) std.process.exit(2);
-                var spec = specs[idx];
-                if (cli.worker_backend) |backend| {
-                    if (cfg.applyWorkerBackend) |apply| apply(&spec, backend);
-                }
+                const spec = specs[idx];
                 // Process exit reclaims whatever the test leaves unfreed.
                 const result = cfg.runTest(io, std.heap.smp_allocator, spec, timeoutForSpec(spec, timeout_ms));
                 cfg.serialize(stdoutFd(), result);
@@ -1394,21 +1436,29 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             defer arena.deinit();
             const stdout_handle = stdoutFd();
             const stdin_handle = stdinFd();
+            progress_fd = stdout_handle;
 
+            // Holds a decimal usize, a space and a decimal u32.
             var line_buf: [32]u8 = undefined;
             while (true) {
                 var line_len: usize = 0;
                 const line = while (true) {
-                    if (line_len >= line_buf.len) return true; // malformed index line
+                    if (line_len >= line_buf.len) return true; // malformed request line
                     const n = posixRead(stdin_handle, line_buf[line_len .. line_len + 1]) catch return true;
                     if (n == 0) return true; // EOF—parent is done
                     if (line_buf[line_len] == '\n') break line_buf[0..line_len];
                     line_len += 1;
                 };
-                const idx = std.fmt.parseInt(usize, line, 10) catch continue;
-                if (idx >= specs.len) continue;
+                const index_len = std.mem.findScalar(u8, line, ' ') orelse line.len;
+                const idx = std.fmt.parseInt(usize, line[0..index_len], 10) catch return true;
+                if (idx >= specs.len) return true;
+                var spec = specs[idx];
+                if (index_len < line.len) {
+                    const parts = cfg.parts orelse return true;
+                    parts.skipParts(&spec, std.fmt.parseInt(u32, line[index_len + 1 ..], 10) catch return true);
+                }
 
-                const result = cfg.runTest(io, arena.allocator(), specs[idx], timeoutForSpec(specs[idx], timeout_ms));
+                const result = cfg.runTest(io, arena.allocator(), spec, timeoutForSpec(spec, timeout_ms));
                 cfg.serializeStreamed(stdout_handle, result);
                 // Result bytes have reached the parent. Idle workers must not
                 // retain a previous test's potentially multi-GiB arena.
@@ -1447,7 +1497,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// Outcome of `spawnSingleWorker`. Callers distinguish ok/crash/timeout
         /// so they can synthesize placeholder results instead of reading
         /// undefined memory from a `default_result`.
-        pub const SingleWorkerOutcome = union(enum) {
+        const SingleWorkerOutcome = union(enum) {
             ok: Result,
             crashed: void,
             timed_out: void,
@@ -1456,8 +1506,6 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         const ActiveChild = struct {
             job: windows_job.Handle,
             test_index: usize,
-            worker_index: usize,
-            start_ns: u64,
             start_ms: i64,
             timeout_ms: u64,
             timed_out: bool,
@@ -1523,18 +1571,23 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             const threads = gpa.alloc(std.Thread, max_children) catch return;
             defer gpa.free(threads);
 
+            // Without the watchdog nothing bounds a hung worker, so no worker
+            // starts until it is running.
+            const watchdog = std.Thread.spawn(.{}, watchdogThread, .{&state}) catch {
+                std.debug.print("fatal: failed to start the child-pool watchdog\n", .{});
+                return;
+            };
+
             var spawned: usize = 0;
             for (threads, 0..) |*t, i| {
                 t.* = std.Thread.spawn(.{}, workerThread, .{ &state, i }) catch break;
                 spawned += 1;
             }
 
-            const watchdog = std.Thread.spawn(.{}, watchdogThread, .{&state}) catch null;
-
             for (threads[0..spawned]) |t| t.join();
 
             state.watchdog_done.store(true, .release);
-            if (watchdog) |wd| wd.join();
+            watchdog.join();
         }
 
         const SingleShotChildPoolState = struct {
@@ -1594,7 +1647,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 const test_timeout_ms = timeoutForSpec(state.specs[idx], state.timeout_ms);
 
                 const runner_index = if (cfg.getWorkerIndex) |getIndex| getIndex(state.specs[idx]) else idx;
-                state.results[idx] = switch (spawnSingleWorker(state.io, state.gpa, state.template, runner_index, &.{}, test_timeout_ms)) {
+                state.results[idx] = switch (spawnSingleWorker(state.io, state.gpa, state.template, runner_index, test_timeout_ms)) {
                     .ok => |result| result,
                     .timed_out => cfg.timeout_result,
                     .crashed => cfg.default_result,
@@ -1603,52 +1656,60 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             }
         }
 
-        /// One persistent Child per worker thread. Spawns once in
-        /// `--worker-stream` mode, then loops: pull next test index from the
-        /// shared atomic counter, write `"<idx>\n"` to stdin, read a `u32`
-        /// length + that many bytes from stdout, pass to `cfg.deserialize`.
-        /// Closes stdin when the counter is exhausted; the worker reads EOF
-        /// and exits cleanly. Amortizes Child-spawn + main-bootstrap +
-        /// builtin-load cost across many tests on the same worker.
-        ///
-        /// Crash recovery is intentionally minimal: any I/O error mid-stream
-        /// marks the in-flight test as crashed and exits the thread. Other
-        /// workers continue; the runner's Phase-2 retry pass handles
-        /// per-backend attribution for any test that lost its details.
-        fn workerThread(state: *ChildPoolState, slot_idx: usize) void {
-            const gpa = state.gpa;
-            const io = state.io;
+        /// A runner process in `--worker-stream` mode, in a job of its own.
+        const PersistentWorker = struct {
+            job: windows_job.Handle,
+            child: std.process.Child,
 
-            const job = windows_job.create() catch return;
-            defer windows_job.close(job);
+            fn start(state: *const ChildPoolState) ?PersistentWorker {
+                const gpa = state.gpa;
+                const io = state.io;
 
-            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer argv.deinit(gpa);
-            argv.appendSlice(gpa, state.template) catch return;
-            argv.append(gpa, "--worker-stream") catch return;
+                const argv = std.mem.concat(gpa, []const u8, &.{ state.template, &.{"--worker-stream"} }) catch return null;
+                defer gpa.free(argv);
 
-            var child = std.process.spawn(io, .{
-                .argv = argv.items,
-                .stdin = .pipe,
-                .stdout = .pipe,
-                .stderr = .inherit,
-                .start_suspended = true,
-            }) catch return;
-
-            windows_job.assign(job, child.id.?) catch {
-                child.kill(io);
-                return;
-            };
-            windows_job.resumeChild(&child) catch {
-                child.kill(io);
-                return;
-            };
-
-            defer {
-                if (child.stdin) |stdin| stdin.close(io);
-                child.stdin = null;
-                if (child.id != null) _ = child.wait(io) catch {};
+                const job = windows_job.create() catch return null;
+                var child = std.process.spawn(io, .{
+                    .argv = argv,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    .stderr = .inherit,
+                    .start_suspended = true,
+                }) catch {
+                    windows_job.close(job);
+                    return null;
+                };
+                startInJob(job, &child) catch {
+                    child.kill(io);
+                    windows_job.close(job);
+                    return null;
+                };
+                return .{ .job = job, .child = child };
             }
+
+            fn startInJob(job: windows_job.Handle, child: *std.process.Child) windows_job.Error!void {
+                try windows_job.assign(job, child.id.?);
+                try windows_job.resumeChild(child);
+            }
+
+            /// Kill the worker and everything it started, then reap it. The
+            /// kill comes first, so the wait ends whatever the worker is doing.
+            fn stop(self: *PersistentWorker, io: std.Io) void {
+                windows_job.terminate(self.job, 1);
+                _ = self.child.wait(io) catch {};
+                windows_job.close(self.job);
+            }
+        };
+
+        /// Runs tests one at a time until none are left: pulls the next test
+        /// index from the shared atomic counter and runs it on this thread's
+        /// persistent worker, which amortizes Child-spawn + main-bootstrap +
+        /// builtin-load cost across many tests. A worker lost to a crash or a
+        /// timeout costs only the test it was running; the next test gets a
+        /// new worker.
+        fn workerThread(state: *ChildPoolState, slot_idx: usize) void {
+            var worker: ?PersistentWorker = null;
+            defer if (worker) |*running| running.stop(state.io);
 
             while (true) {
                 const idx = state.next_test.fetchAdd(1, .monotonic);
@@ -1656,81 +1717,129 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
 
                 const start_ns = monotonicNs() -| state.pool_start_ns;
                 if (cfg.onTestStarted) |cb| cb(state.specs[idx]);
-                const test_timeout_ms = timeoutForSpec(state.specs[idx], state.timeout_ms);
-
-                state.slots_mutex.lockUncancelable(io);
-                state.slots[slot_idx] = ActiveChild{
-                    .job = job,
-                    .test_index = idx,
-                    .worker_index = slot_idx,
-                    .start_ns = start_ns,
-                    .start_ms = milliTimestamp(),
-                    .timeout_ms = test_timeout_ms,
-                    .timed_out = false,
-                };
-                state.slots_mutex.unlock(io);
-
-                const runner_index = if (cfg.getWorkerIndex) |getIndex| getIndex(state.specs[idx]) else idx;
-                const cmd = std.fmt.allocPrint(gpa, "{d}\n", .{runner_index}) catch {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                };
-                defer gpa.free(cmd);
-
-                const child_stdin = child.stdin orelse {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                };
-                if (fileWriteAll(io, child_stdin, cmd)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                }
-
-                var length_bytes: [4]u8 = undefined;
-                const child_stdout = child.stdout orelse {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                };
-                if (fileReadExactly(io, child_stdout, &length_bytes)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                }
-                const length = std.mem.readInt(u32, &length_bytes, .little);
-
-                const payload = gpa.alloc(u8, length) catch {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                };
-                defer gpa.free(payload);
-                if (fileReadExactly(io, child_stdout, payload)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
-                }
-
-                state.slots_mutex.lockUncancelable(io);
-                const timed_out = if (state.slots[slot_idx]) |s| s.timed_out else false;
-                state.slots[slot_idx] = null;
-                state.slots_mutex.unlock(io);
-
-                state.results[idx] = if (timed_out)
-                    cfg.timeout_result
-                else
-                    cfg.deserialize(payload, gpa) orelse cfg.default_result;
+                state.results[idx] = runWithReruns(state, slot_idx, &worker, idx);
                 recordSpan(state.spans, idx, slot_idx, start_ns, monotonicNs() -| state.pool_start_ns);
             }
         }
 
-        fn handleReadFailure(state: *ChildPoolState, slot_idx: usize) Result {
+        /// What came of running a test once on a persistent worker.
+        const Attempt = union(enum) {
+            finished: Result,
+            lost: struct { loss: WorkerLoss, progress: ?Result },
+        };
+
+        /// Run one test, again on a new worker for as long as the runner has
+        /// parts left to run after the previous worker was lost.
+        fn runWithReruns(state: *ChildPoolState, slot_idx: usize, worker: *?PersistentWorker, test_index: usize) Result {
+            var earlier: ?Result = null;
+            var skipped_parts: ?u32 = null;
+            while (true) {
+                if (worker.* == null) worker.* = PersistentWorker.start(state);
+                const attempt: Attempt = if (worker.*) |*running|
+                    runOnWorker(state, slot_idx, running, test_index, skipped_parts)
+                else
+                    .{ .lost = .{ .loss = .crashed, .progress = null } };
+
+                switch (attempt) {
+                    .finished => |result| {
+                        const before = earlier orelse return result;
+                        return cfg.parts.?.mergeRerun(state.gpa, before, result);
+                    },
+                    .lost => |lost| {
+                        if (worker.*) |*running| running.stop(state.io);
+                        worker.* = null;
+
+                        const parts = cfg.parts orelse return switch (lost.loss) {
+                            .crashed => cfg.default_result,
+                            .timed_out => cfg.timeout_result,
+                        };
+                        const resolution = parts.resolveLostWorker(state.gpa, earlier, lost.progress, lost.loss);
+                        earlier = resolution.result;
+                        skipped_parts = resolution.rerun_skipping orelse return resolution.result;
+                    },
+                }
+            }
+        }
+
+        /// Run one test on a live worker under the watchdog. After `.lost` the
+        /// worker is unusable and may still be running; the caller stops it.
+        fn runOnWorker(
+            state: *ChildPoolState,
+            slot_idx: usize,
+            worker: *PersistentWorker,
+            test_index: usize,
+            skipped_parts: ?u32,
+        ) Attempt {
             const io = state.io;
+            const spec = state.specs[test_index];
+
             state.slots_mutex.lockUncancelable(io);
-            const maybe_slot = state.slots[slot_idx];
-            const timed_out = if (maybe_slot) |s| s.timed_out else false;
+            state.slots[slot_idx] = ActiveChild{
+                .job = worker.job,
+                .test_index = test_index,
+                .start_ms = milliTimestamp(),
+                .timeout_ms = timeoutForSpec(spec, state.timeout_ms),
+                .timed_out = false,
+            };
+            state.slots_mutex.unlock(io);
+
+            var progress: ?[]u8 = null;
+            defer if (progress) |bytes| state.gpa.free(bytes);
+            const result = exchangeWithWorker(state, worker, test_index, skipped_parts, &progress) catch null;
+
+            state.slots_mutex.lockUncancelable(io);
+            const timed_out = state.slots[slot_idx].?.timed_out;
             state.slots[slot_idx] = null;
             state.slots_mutex.unlock(io);
-            if (maybe_slot) |slot| {
-                recordSpan(state.spans, slot.test_index, slot.worker_index, slot.start_ns, monotonicNs() -| state.pool_start_ns);
+
+            // The watchdog may kill a worker just after it sent its result.
+            // That worker is as unusable as any other lost one.
+            if (!timed_out) {
+                if (result) |finished| return .{ .finished = finished };
             }
-            return if (timed_out) cfg.timeout_result else cfg.default_result;
+            return .{ .lost = .{
+                .loss = if (timed_out) .timed_out else .crashed,
+                .progress = if (progress) |bytes| cfg.deserialize(bytes, state.gpa) else null,
+            } };
+        }
+
+        /// Send one test request and read frames until its result arrives.
+        /// Keeps the latest progress report in `progress`. Null when the
+        /// result does not deserialize.
+        fn exchangeWithWorker(
+            state: *ChildPoolState,
+            worker: *PersistentWorker,
+            test_index: usize,
+            skipped_parts: ?u32,
+            progress: *?[]u8,
+        ) !?Result {
+            const gpa = state.gpa;
+            const io = state.io;
+
+            const spec = state.specs[test_index];
+            const runner_index = if (cfg.getWorkerIndex) |getIndex| getIndex(spec) else test_index;
+            var request_buf: [32]u8 = undefined;
+            const request = if (skipped_parts) |parts|
+                try std.fmt.bufPrint(&request_buf, "{d} {d}\n", .{ runner_index, parts })
+            else
+                try std.fmt.bufPrint(&request_buf, "{d}\n", .{runner_index});
+            try fileWriteAll(io, worker.child.stdin.?, request);
+
+            while (true) {
+                var header_bytes: [@sizeOf(FrameHeader)]u8 = undefined;
+                try fileReadExactly(io, worker.child.stdout.?, &header_bytes);
+                const header: FrameHeader = @bitCast(header_bytes);
+
+                const payload = try gpa.alloc(u8, header.payload_len);
+                var keep_payload = false;
+                defer if (!keep_payload) gpa.free(payload);
+                try fileReadExactly(io, worker.child.stdout.?, payload);
+
+                if (!header.is_progress) return cfg.deserialize(payload, gpa);
+                if (progress.*) |previous| gpa.free(previous);
+                progress.* = payload;
+                keep_payload = true;
+            }
         }
 
         fn fileWriteAll(io: std.Io, file: std.Io.File, bytes: []const u8) !void {
@@ -1762,9 +1871,10 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                     if (slot_opt.*) |*slot| {
                         if (slot.timeout_ms == 0) continue;
                         const elapsed: u64 = @intCast(@max(0, now - slot.start_ms));
-                        const kill_after_ms = slot.timeout_ms +| cfg.timeout_report_grace_ms;
+                        const kill_after_ms = cfg.killAfterMs(slot.timeout_ms);
                         if (elapsed > kill_after_ms and !slot.timed_out) {
                             slot.timed_out = true;
+                            std.debug.print("\n  HANG  {s}  ({d}ms)—killing\n", .{ cfg.getName(state.specs[slot.test_index]), elapsed });
                             windows_job.terminate(slot.job, 1);
                         }
                     }
@@ -1772,16 +1882,13 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             }
         }
 
-        /// Spawn one Child worker for a specific test index, with optional
-        /// extra args (e.g. `--worker-backend dev`), and return its outcome.
-        /// Used by runner Phase-2 retry: re-run a failing test once per
-        /// backend to attribute the crash.
-        pub fn spawnSingleWorker(
+        /// Spawn one Child worker for a specific test index and return its
+        /// outcome.
+        fn spawnSingleWorker(
             io: std.Io,
             gpa: Allocator,
             template: []const []const u8,
             test_index: usize,
-            extra_args: []const []const u8,
             timeout_ms: u64,
         ) SingleWorkerOutcome {
             if (comptime builtin.os.tag != .windows) {
@@ -1796,7 +1903,6 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             argv.appendSlice(gpa, template) catch return .crashed;
             argv.append(gpa, "--worker") catch return .crashed;
             argv.append(gpa, idx_str) catch return .crashed;
-            argv.appendSlice(gpa, extra_args) catch return .crashed;
 
             const job = windows_job.create() catch return .crashed;
             defer windows_job.close(job);
@@ -1841,7 +1947,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 }
             };
 
-            const kill_after_ms = timeout_ms +| cfg.timeout_report_grace_ms;
+            const kill_after_ms = cfg.killAfterMs(timeout_ms);
             var watch = Watch{
                 .io = io,
                 .job = job,
@@ -1850,7 +1956,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .done = std.atomic.Value(bool).init(false),
             };
             const watch_thread = if (timeout_ms > 0)
-                std.Thread.spawn(.{}, Watch.run, .{&watch}) catch null
+                std.Thread.spawn(.{}, Watch.run, .{&watch}) catch {
+                    // Nothing would bound the worker, so it does not run.
+                    child.kill(io);
+                    return .crashed;
+                }
             else
                 null;
 

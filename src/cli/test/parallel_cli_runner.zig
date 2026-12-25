@@ -25736,7 +25736,7 @@ fn customGlueRustTests(io: std.Io, allocator: Allocator, env: *const CaseEnv, ti
 
 /// Build argv used by the Windows ChildProcessPool to spawn worker copies of
 /// this runner. Starts with `selfExePath`, then preserves every original arg
-/// *except* `--worker N` / `--worker-backend NAME` (stripped to avoid
+/// *except* `--worker N` (stripped to avoid
 /// duplication when the harness appends `--worker <idx>` per spawn).
 fn getTestName(spec: CliCase) []const u8 {
     return spec.name;
@@ -25766,6 +25766,10 @@ fn stabilizeResult(gpa: Allocator, result: TestResult) TestResult {
 
 // Process pool (via harness)
 
+fn killAfterMs(timeout_ms: u64) u64 {
+    return timeout_ms +| timeout_result_grace_ms;
+}
+
 const Pool = harness.ProcessPool(CliCase, TestResult, .{
     .runTest = &runSingleTest,
     .serialize = &serializeResult,
@@ -25778,7 +25782,7 @@ const Pool = harness.ProcessPool(CliCase, TestResult, .{
     .getTimeoutMs = &caseTimeoutMs,
     .getWorkerIndex = &getWorkerIndex,
     .use_process_groups = true,
-    .timeout_report_grace_ms = timeout_result_grace_ms,
+    .killAfterMs = &killAfterMs,
     .windows_persistent_workers = false,
 });
 

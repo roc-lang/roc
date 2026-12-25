@@ -720,9 +720,7 @@ fn serializeResultForPool(fd: posix.fd_t, result: TestResult) void {
 }
 
 /// Streamed variant for persistent worker mode: the same wire bytes behind a
-/// u32 frame-length prefix. This runner passes a null worker argv template,
-/// so the pool never spawns streaming workers today; wired for the shared
-/// PoolConfig contract.
+/// frame header.
 fn serializeResultStreamedForPool(fd: posix.fd_t, result: TestResult) void {
     const outcome: TestOutcome = .{
         .status = result.status,
@@ -1147,6 +1145,17 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
     const cpu_count = std.Thread.getCpuCount() catch 1;
     const max_children: usize = cli.max_threads orelse @min(cpu_count, tests.len);
 
+    const hang_timeout_ms: u64 = if (cli.timeout_provided and cli.timeout_ms > 0)
+        cli.timeout_ms
+    else if (max_children <= 1)
+        10_000
+    else
+        30_000;
+
+    // On Windows the pool starts copies of this program as its workers.
+    if (Pool.runWorkerMode(io, cli, tests, hang_timeout_ms)) return;
+    const worker_argv_template = try harness.buildWorkerArgvTemplate(io, args_arena.allocator(), init.minimal.args);
+
     const results = try gpa.alloc(TestResult, tests.len);
     defer {
         for (results) |*result| result.deinit(gpa);
@@ -1158,17 +1167,7 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
     @memset(spans, null);
 
     var wall_timer = Timer.start() catch unreachable; // Timer.start always returns a timer; its error set is never produced
-    const hang_timeout_ms: u64 = if (cli.timeout_provided and cli.timeout_ms > 0)
-        cli.timeout_ms
-    else if (max_children <= 1)
-        10_000
-    else
-        30_000;
-
-    // worker_argv_template is null—this runner doesn't (yet) support
-    // Windows Child-based parallelism; on Windows it falls through to
-    // runSequential as before.
-    Pool.runWithSpans(io, tests, results, spans, max_children, hang_timeout_ms, gpa, null, cli.child_debug);
+    Pool.runWithSpans(io, tests, results, spans, max_children, hang_timeout_ms, gpa, worker_argv_template, cli.child_debug);
 
     const wall_elapsed = wall_timer.read();
     var passed: usize = 0;
