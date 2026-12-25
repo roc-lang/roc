@@ -6382,7 +6382,7 @@ pub const CheckedTypeStore = struct {
             if (!type_ids.isSynthesized(parent_id)) {
                 const var_ = type_ids.asVar(parent_id);
                 if (!self.sealed_var_facts.items()[parent].reached) continue;
-                if (self.sealed_env.?.types.resolveVar(var_).var_ != var_) continue;
+                if (!self.sealed_env.?.types.isClassRoot(var_)) continue;
             }
             const before = edge_children.items.len;
             try self.appendSubstitutionChildren(allocator, parent_id, &edge_children);
@@ -16394,8 +16394,10 @@ const EvidencePass = struct {
                     const entry = try self.value_use_by_node.getOrPut(record.node_idx);
                     if (entry.found_existing) {
                         const previous = module_env.scheme_uses.items()[entry.value_ptr.*];
-                        std.debug.assert(self.types.resolveVar(@fromBackingInt(@intCast(previous.scheme_root))).var_ ==
-                            self.types.resolveVar(@fromBackingInt(@intCast(record.scheme_root))).var_);
+                        std.debug.assert(self.types.sameClass(
+                            @fromBackingInt(@intCast(previous.scheme_root)),
+                            @fromBackingInt(@intCast(record.scheme_root)),
+                        ));
                     } else {
                         entry.value_ptr.* = @intCast(i);
                     }
@@ -16485,7 +16487,7 @@ const EvidencePass = struct {
                     const copy_root = self.types.resolveVar(@fromBackingInt(@intCast(source_call.dispatcher_var))).var_;
                     const renamings = module_env.generated_codec_renamings.items()[source_derivation.renamings_start..][0..source_derivation.renamings_len];
                     const dispatcher_var: Var = for (renamings) |renaming| {
-                        if (self.types.resolveVar(@fromBackingInt(@intCast(renaming.copy_var))).var_ == copy_root) break @fromBackingInt(@intCast(renaming.source_var));
+                        if (self.types.variableHasRoot(@fromBackingInt(@intCast(renaming.copy_var)), copy_root)) break @fromBackingInt(@intCast(renaming.source_var));
                     } else copy_root;
                     try self.forwarded_codec_calls.append(self.allocator, .{
                         .call = derivation.calls.start + @as(u32, @intCast(call_index)),
@@ -17409,13 +17411,13 @@ const EvidencePass = struct {
             // A row variable holds one requirement per record or tag union
             // ending in it; the relation's own value names which.
             if (param.constraint.openRowValue()) |stated| {
-                if (constraint_fn_var != null and self.types.resolveVar(stated).var_ != self.types.resolveVar(called_value).var_) continue;
+                if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value)) continue;
             }
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {
-                if (self.types.resolveVar(param.constraint.fn_var).var_ != fn_root) {
+                if (!self.types.callableHasRoot(param.constraint.fn_var, fn_root)) {
                     for (param.callable_contracts, 0..) |contract, contract_index| {
-                        if (self.types.resolveVar(contract.fn_var).var_ == fn_root) return .{
+                        if (self.types.callableHasRoot(contract.fn_var, fn_root)) return .{
                             .index = @intCast(k),
                             .callable_relation = .independent_per_use,
                             .callable_contract = @intCast(contract_index),
@@ -17448,7 +17450,7 @@ const EvidencePass = struct {
         const module_env = self.module.moduleEnvConst();
         const record = module_env.scheme_uses.items()[record_idx];
         if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.where_method_use) or
-            self.types.resolveVar(@as(Var, @fromBackingInt(@intCast(record.slot_data)))).var_ != fn_root)
+            !self.types.callableHasRoot(@as(Var, @fromBackingInt(@intCast(record.slot_data))), fn_root))
         {
             checkedArtifactInvariant("where-method-use index named the wrong scheme-use record", .{});
         }
@@ -17458,10 +17460,10 @@ const EvidencePass = struct {
             checkedArtifactInvariant("where-method-use record omitted its signature callable copy", .{});
         // Either callable may be written through a transparent alias, whose
         // backing, not the alias view, is what the use relation unified.
-        if (self.types.resolveThroughAliases(copied_callable).var_ != self.types.resolveThroughAliases(fn_var).var_) {
+        if (!self.types.resolveThroughAliases(copied_callable).isRootedAt(self.types.resolveThroughAliases(fn_var).var_)) {
             checkedArtifactInvariant("where-method-use callable copy did not resolve to its body constraint", .{});
         }
-        if (self.types.resolveVar(candidate.constraint.fn_var).var_ == signature_root) return .independent_reuse_slot_nested;
+        if (self.types.callableHasRoot(candidate.constraint.fn_var, signature_root)) return .independent_reuse_slot_nested;
         return .independent_per_use;
     }
 
@@ -17675,7 +17677,7 @@ const EvidencePass = struct {
                 for (chain, 0..) |level, depth| {
                     for (level.params, 0..) |param, index| {
                         if (param.source != .scheme_requirement) continue;
-                        if (self.types.resolveVar(param.constraint.fn_var).var_ != self.types.resolveVar(fn_var).var_) continue;
+                        if (!self.types.sameCallable(param.constraint.fn_var, fn_var)) continue;
                         if (try self.names.internMethodIdent(self.module.identStoreConst(), param.constraint.fn_name) != method) continue;
                         return .{ .resolved = .{ .evidence_dependent = .{
                             .scheme_param = param.published_index orelse checkedArtifactInvariant("forwarded scheme requirement was not published", .{}),
@@ -17718,7 +17720,7 @@ const EvidencePass = struct {
                     const record = module_env.scheme_uses.items()[record_idx];
                     const pairs = module_env.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
                     if (self.pairForResolved(pairs, resolved.var_)) |fresh| {
-                        if (self.types.resolveVar(fresh).var_ != resolved.var_) {
+                        if (!self.types.classHasRoot(fresh, resolved.var_)) {
                             const fresh_fn: ?Var = if (constraint_fn_var) |fn_var| self.pairForResolved(pairs, self.types.resolveVar(fn_var).var_) else null;
                             const fresh_dispatcher_ty = self.checked_types.rootForSourceVar(self.module, fresh) orelse
                                 checkedArtifactInvariant("checked dispatch use instantiation type was not published", .{});
@@ -18194,7 +18196,7 @@ const EvidencePass = struct {
                         const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
                             param.constraint.origin == .where_clause and
                             self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
-                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
+                            !self.types.sameClass(context.var_, source_dispatcher))
                             .publication
                         else
                             request.selection;
@@ -19243,7 +19245,16 @@ const EvidencePass = struct {
         defer entries.deinit(self.allocator);
         try entries.ensureTotalCapacity(self.allocator, scope_params.len);
         for (scope_params) |param| {
-            if ((param.path_len > 0 and param.source != .constraint_callable) or param.source == .scheme_requirement) {
+            // A scheme requirement resolves from the scheme, and a scheme
+            // parameter with a path from the eventual callable. A row
+            // variable's requirement publishes no path (`appendEvidenceParams`),
+            // so like a constraint-callable one it resolves now.
+            const projects_from_callable = switch (param.source) {
+                .scheme_callable => param.path_len > 0,
+                .scheme_requirement => true,
+                .constraint_callable, .open_row_value, .row_remainder => false,
+            };
+            if (projects_from_callable) {
                 // A callable-derived scope's type can also reach a receiver
                 // an enclosing scope binds, which forwards to that scope.
                 if (param.source != .scheme_requirement) {

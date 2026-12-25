@@ -745,10 +745,17 @@ pub const Builder = struct {
     /// appends from here on is the body's one chunk (`finishProc`).
     body_mark: LirStore.BodyMark,
     frame_locals: std.ArrayList(LocalId) = .empty,
-    /// Statements reading a dynamic capture record (`emitCaptureRead`),
-    /// which the entry chain runs once the dynamic frame region is placed.
-    after_frame: std.ArrayList(LIR.CFStmt) = .empty,
-    /// Whether capture reads go to `after_frame`.
+    /// The first statement of the after-frame chain: what the entry chain
+    /// runs once the dynamic frame region is placed. It reads a dynamic
+    /// capture record (`emitCaptureRead`) and builds the closures made of
+    /// its captures (`emitIntoAfterFrame`).
+    after_frame_start: ?CFStmtId = null,
+    /// The after-frame chain's end, while it has a start.
+    after_frame_hole: CFStmtId = undefined,
+    /// The locals the after-frame chain defines, which every statement of
+    /// the body can read but the entry chain cannot.
+    after_frame_locals: collections.DenseMapUnmanaged(LocalId, void) = .empty,
+    /// Whether capture reads go to the after-frame chain.
     captures_after_frame: bool = false,
     binders: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// Where this worker's scope inputs are (`Tables.InputLayout`), once its
@@ -1115,7 +1122,7 @@ pub const Builder = struct {
 
     pub fn deinit(self: *Builder) void {
         self.frame_locals.deinit(self.allocator);
-        self.after_frame.deinit(self.allocator);
+        self.after_frame_locals.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
@@ -2723,9 +2730,15 @@ pub const Builder = struct {
         const has_dynamic_frame = self.hasDynamicFrame();
         // Entry chain, then the dynamic frame region, then the body.
         if (has_dynamic_frame) {
-            try self.emitEntry(.{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } });
-        } else if (self.after_frame.items.len != 0) invariant("a dynamic capture record has no frame region");
-        for (self.after_frame.items) |stmt| try self.emitEntry(stmt);
+            const frame_alloc: LIR.CFStmt = .{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } };
+            if (self.after_frame_start) |start| {
+                // The frame region continues into the after-frame chain.
+                var linked = frame_alloc;
+                setNext(&linked, start);
+                try self.fill(self.entry_hole, linked, .scaffold);
+                self.entry_hole = self.after_frame_hole;
+            } else try self.emitEntry(frame_alloc);
+        } else if (self.after_frame_start != null) invariant("a dynamic capture record has no frame region");
         if (carried) {
             for (args, proc_args, changed) |param, proc_arg, is_changed| {
                 if (!is_changed) continue;
@@ -3297,8 +3310,39 @@ pub const Builder = struct {
     /// the dynamic frame region that holds the record is placed.
     fn emitCaptureRead(self: *Builder, stmt: LIR.CFStmt) Allocator.Error!void {
         if (!self.captures_after_frame) return self.emitEntry(stmt);
-        if (definedLocal(stmt)) |target| try self.entry_locals.put(self.allocator, target, {});
-        try self.after_frame.append(self.allocator, stmt);
+        if (definedLocal(stmt)) |target| try self.after_frame_locals.put(self.allocator, target, {});
+        const hole = try self.afterFrameHole();
+        const next = try self.newHole();
+        var linked = stmt;
+        setNext(&linked, next);
+        try self.fill(hole, linked, .scaffold);
+        self.after_frame_hole = next;
+    }
+
+    /// The after-frame chain's end, starting the chain if it has none.
+    fn afterFrameHole(self: *Builder) Allocator.Error!CFStmtId {
+        if (self.after_frame_start == null) {
+            const start = try self.newHole();
+            self.after_frame_start = start;
+            self.after_frame_hole = start;
+        }
+        return self.after_frame_hole;
+    }
+
+    /// Run `emit` as `emitIntoEntry` does, with its own statements going to
+    /// the after-frame chain instead, for a value made of after-frame locals.
+    /// What it places in the entry chain still goes there.
+    fn emitIntoAfterFrame(self: *Builder, comptime emit: anytype, args: anytype) Allocator.Error!LocalId {
+        if (self.emitting_entry) invariant("the entry chain read a local the after-frame chain defines");
+        const saved_hole = self.hole;
+        const saved_last = self.last_stmt;
+        self.hole = try self.afterFrameHole();
+        const result = try @call(.auto, emit, .{self} ++ args);
+        self.after_frame_hole = self.hole orelse invariant("an after-frame emission diverged");
+        self.hole = saved_hole;
+        self.last_stmt = saved_last;
+        try self.after_frame_locals.put(self.allocator, result, {});
+        return result;
     }
 
     /// Begin an erased-ABI worker whose captures are `field_layouts`: entry
@@ -7163,22 +7207,34 @@ pub const Builder = struct {
         // A procedure whose calls pass its table captures none.
         const inputs = closure.inputs;
         // A value built from entry locals only is built once, in the entry
-        // chain, for every reference; one reading a value the body computes
-        // is built where it is referenced.
-        const at_entry = for (closure.values) |value| {
-            if (!self.entry_locals.contains(value)) break false;
-        } else true;
+        // chain, for every reference, and one that also reads after-frame
+        // locals once, in the after-frame chain; one reading a value the
+        // body computes is built where it is referenced.
+        var placement: enum { entry, after_frame, reference } = .entry;
+        for (closure.values) |value| {
+            if (self.entry_locals.contains(value)) continue;
+            if (self.after_frame_locals.contains(value)) {
+                placement = .after_frame;
+                continue;
+            }
+            placement = .reference;
+            break;
+        }
         const all_closed = try self.allClosed(closure.capture_types);
-        if (!at_entry) {
-            return if (all_closed)
+        const value = switch (placement) {
+            .reference => return if (all_closed)
                 try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
             else
-                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
-        }
-        const value = if (all_closed)
-            try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
-        else
-            try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
+                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs),
+            .entry => if (all_closed)
+                try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
+            else
+                try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs }),
+            .after_frame => if (all_closed)
+                try self.emitIntoAfterFrame(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
+            else
+                try self.emitIntoAfterFrame(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs }),
+        };
         if (declaration == null) try self.binders.put(self.allocator, local.binder, value);
         return value;
     }
