@@ -53613,13 +53613,10 @@ fn quiesceSchemeRequirementsAtBoundary(
 fn validateBoundaryCodec(self: *Self, codec: FinalCodecDispatchConstraint, env: *Env) std.mem.Allocator.Error!void {
     const instantiation_source_before = self.instantiation_source_expr;
     const instantiation_is_immediate_callee_before = self.instantiation_is_immediate_callee;
-    const discarded_binding_rhs_before = self.discarded_binding_rhs_expr;
     self.instantiation_is_immediate_callee = false;
-    self.discarded_binding_rhs_expr = null;
     defer {
         self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
-        self.discarded_binding_rhs_expr = discarded_binding_rhs_before;
     }
     const boundary_relation = try self.enterRelation(codec.relation_owner);
     const region = self.queuedReceiverRegion(codec.dispatcher_var);
