@@ -167,17 +167,16 @@ pub const ScopeMap = struct {
 
         /// Records `pattern`'s bindings as visible throughout `body`.
         fn bindInBody(walk: *ScopeWalk, pattern: CIR.Pattern.Idx, body: CIR.Expr.Idx, owner: Binding.Owner) Allocator.Error!void {
-            try walk.bindFromTo(pattern, body, body, owner);
+            try walk.bindUntilEndOf(pattern, walk.module_env.store.getExprRegion(body).start.offset, body, owner);
         }
 
-        /// Records `pattern`'s bindings as visible from the start of `first` to
-        /// the end of `last`.
-        fn bindFromTo(walk: *ScopeWalk, pattern: CIR.Pattern.Idx, first: CIR.Expr.Idx, last: CIR.Expr.Idx, owner: Binding.Owner) Allocator.Error!void {
-            const store = &walk.module_env.store;
-            const visible_from = store.getExprRegion(first).start.offset;
+        /// Records `pattern`'s bindings as visible from `visible_from` to the
+        /// end of `body`.
+        fn bindUntilEndOf(walk: *ScopeWalk, pattern: CIR.Pattern.Idx, visible_from: u32, body: CIR.Expr.Idx, owner: Binding.Owner) Allocator.Error!void {
+            const body_region = walk.module_env.store.getExprRegion(body);
             // A body missing at the end of the file has an empty region, and
             // the bindings are visible where it would start.
-            const visible_to = @max(store.getExprRegion(last).end.offset, visible_from + 1);
+            const visible_to = @max(body_region.end.offset, body_region.start.offset + 1);
             try walk.scope_map.extractBindingsFromPattern(walk.module_env, pattern, visible_from, .some(visible_to), owner);
         }
 
@@ -192,17 +191,24 @@ pub const ScopeMap = struct {
                     }
                 },
                 .e_lambda => |lambda| {
-                    for (store.slicePatterns(lambda.args)) |arg_pattern| {
-                        try walk.bindInBody(arg_pattern, lambda.body, .parameter);
+                    // The parameters are visible from the end of the last one,
+                    // so also where a syntax error keeps source out of the body.
+                    const args = store.slicePatterns(lambda.args);
+                    for (args) |arg_pattern| {
+                        const visible_from = store.getPatternRegion(args[args.len - 1]).end.offset;
+                        try walk.bindUntilEndOf(arg_pattern, visible_from, lambda.body, .parameter);
                     }
                 },
                 .e_match => |match| {
-                    // Each branch's patterns introduce bindings visible in that
-                    // branch's guard and body
+                    // Each branch's patterns introduce bindings visible from the
+                    // end of the last pattern, so in the branch's guard and body
                     for (store.sliceMatchBranches(match.branches)) |branch_idx| {
                         const branch = store.getMatchBranch(branch_idx);
-                        for (store.sliceMatchBranchPatterns(branch.patterns)) |branch_pattern_idx| {
-                            try walk.bindFromTo(store.getMatchBranchPattern(branch_pattern_idx).pattern, branch.guard orelse branch.value, branch.value, .binder);
+                        const patterns = store.sliceMatchBranchPatterns(branch.patterns);
+                        for (patterns) |branch_pattern_idx| {
+                            const last_pattern = store.getMatchBranchPattern(patterns[patterns.len - 1]).pattern;
+                            const visible_from = store.getPatternRegion(last_pattern).end.offset;
+                            try walk.bindUntilEndOf(store.getMatchBranchPattern(branch_pattern_idx).pattern, visible_from, branch.value, .binder);
                         }
                     }
                 },
@@ -437,7 +443,7 @@ test "ScopeMap traverses a flattened field access receiver" {
     const binding = scope_map.bindings.items[0];
     try std.testing.expect(binding.ident.eql(parameter_name));
     try std.testing.expectEqual(parameter, binding.pattern_idx);
-    try std.testing.expectEqual(@as(u32, 20), binding.visible_from);
+    try std.testing.expectEqual(@as(u32, 19), binding.visible_from);
     try std.testing.expectEqual(@as(?u32, 30), binding.visible_to.get());
     try std.testing.expect(binding.owner == .parameter);
 }
