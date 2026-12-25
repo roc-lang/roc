@@ -270,3 +270,32 @@ test "each argument of a call sees the types an earlier one gave it on two paths
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "each of two paths to one method lifts its own inferred row into its own nominal type" {
+    var env = try TestEnv.init("Test",
+        \\Paint := [Red, Blue]
+        \\Light := [Red, Blue]
+        \\code = |c| match c {
+        \\    Red => 1.U64
+        \\    Blue => 2.U64
+        \\}
+        \\T := [T].{
+        \\    tick = |_, n| n
+        \\    describe = |t, c| t.tick(code(c))
+        \\    first = |t, c| code(c) + t.describe(c)
+        \\    second = |t, c| code(c) + t.describe(c)
+        \\    both = |t| { p: |c| t.first(c), q: |c| t.second(c) }
+        \\}
+        \\paint : Paint
+        \\paint = Red
+        \\light : Light
+        \\light = Blue
+        \\result = {
+        \\    r = T.T.both()
+        \\    (r.p)(paint) + (r.q)(light)
+        \\}
+        \\
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}
