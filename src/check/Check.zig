@@ -3275,12 +3275,15 @@ const DerivedBackings = struct {
         }
 
         pub fn eql(ctx: Lookup, key: []const u32, entry: u32) bool {
-            return std.mem.eql(u32, key, ctx.backings.wordsOf(entry));
+            const words = ctx.backings.wordsOf(entry);
+            if (key.len != words.len) return false;
+            for (key, words) |a, b| if (a != b) return false;
+            return true;
         }
     };
 
     fn hashWords(key: []const u32) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(key));
+        return std.hash.Wyhash.hash(0, @as([*]const u8, @ptrCast(key.ptr))[0 .. key.len * @sizeOf(u32)]);
     }
 
     fn wordsOf(self: *const DerivedBackings, entry: u32) []const u32 {

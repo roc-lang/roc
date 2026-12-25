@@ -7,13 +7,13 @@ const TestEnv = @import("./TestEnv.zig");
 
 const testing = std.testing;
 
-fn expectNoErrors(source: []const u8) !void {
+fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     try env.assertNoErrors();
 }
 
-fn expectOneError(source: []const u8, title: []const u8) !void {
+fn expectOneError(source: []const u8, title: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     try env.assertOneTypeError(title);
