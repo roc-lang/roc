@@ -6099,6 +6099,14 @@ pub fn compute(
                         // checked call must hand a unit it restores back to
                         // that binding, not to this container's field.
                         if (is_reread_rep.items[read_index]) continue;
+                        // A structurally ownership-complete read transfers its
+                        // root's unit, which a root receipt returns; it never
+                        // records a partial-field receipt for the same call
+                        // position.
+                        const read_op = store.getCFStmtImmediate(read.stmt).assign_ref.op;
+                        if (encodeProjection(read_op)) |projection| {
+                            if (projectionOwnsAllRc(store, layouts, read_op.source, read.target, projection)) continue;
+                        }
                         const call_stmt_index = direct_call_stmt_by_arg[@backingInt(read.target)].get() orelse continue;
                         const position = direct_call_position_by_arg.get(@backingInt(read.target));
                         const call_stmt_id: LIR.CFStmtId = @fromBackingInt(call_stmt_index);

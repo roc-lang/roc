@@ -1,9 +1,9 @@
-//! A record's list field is updated by passing it to a list builtin that
-//! returns a `Try`, and the `??` fallback reads the same field again. The
-//! record has one refcounted field or several, and the list reaches the
-//! builtin directly, around another read of it, or from one of two sources.
+//! A record's field is updated by passing it to a function that returns a
+//! `Try`, and the `??` fallback reads the same field again. The record has one
+//! refcounted field or several, and the field reaches the call directly,
+//! around another read of it, or as one of two possible arguments.
 //! Under `--opt=dev --specialize=yes` settings this must lower to LIR that
-//! passes ARC certification, and the program must produce the right lists on
+//! passes ARC certification, and the program must produce the right values on
 //! both the `Ok` path and the fallback path without leaking.
 const std = @import("std");
 const eval = @import("eval");
@@ -132,6 +132,38 @@ test "issue 14077: List.set falls back to a field that a List.get of the same re
         \\    if updated.xs != [1, 2, 4] or updated.names != ["a"] {
         \\        Err(Exit(1))
         \\    } else if fallback.xs != [1, 2] or fallback.names != ["b"] {
+        \\        Err(Exit(2))
+        \\    } else {
+        \\        Ok({})
+        \\    }
+        \\}
+    , dev_options, expectAppRunsSuccessfully);
+}
+
+test "issue 14077: an update of a record field falls back to a field that another call read in between" {
+    // The field is itself a record, and `peek` reads it between the read that
+    // `bump` consumes and the call, so a failed call has no field to refill.
+    try harness.runLoweredInspection(
+        \\Inner : { xs : List(U64), k : U64 }
+        \\
+        \\State : { inner : Inner, names : List(Str) }
+        \\
+        \\bump : Inner, U64 -> Try(Inner, [Nope])
+        \\bump = |inner, i| if i < inner.xs.len() { Ok({ ..inner, xs: inner.xs.append(i) }) } else { Err(Nope) }
+        \\
+        \\peek : Inner -> U64
+        \\peek = |inner| (inner.xs.get(0) ?? 0) + inner.k
+        \\
+        \\step : State, U64 -> State
+        \\step = |st, i| { ..st, inner: bump(st.inner, peek(st.inner) + i) ?? st.inner }
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    updated = step({ inner: { xs: [0, n], k: 1 }, names: ["a"] }, n)
+        \\    fallback = step({ inner: { xs: [2, n], k: 1 }, names: ["b"] }, 9 + n)
+        \\    if updated.inner.xs != [0, 0, 1] or updated.names != ["a"] {
+        \\        Err(Exit(1))
+        \\    } else if fallback.inner.xs != [2, 0] or fallback.names != ["b"] {
         \\        Err(Exit(2))
         \\    } else {
         \\        Ok({})
