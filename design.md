@@ -23285,7 +23285,12 @@ on the inspect string or crash message, the `dbg` transcript, and the
 expect-failure transcript. An execution a case cannot run (a backend the case
 skips, a backend the host lacks) is counted and reported per reason, never
 silently skipped. Any case whose executions disagree, or whose compilation
-or execution dies, fails the run. The harness's own corpus builds its values from a seed
+or execution dies, fails the run. The harness and the eval runner give each
+test process a memory budget (`memory_budget` in `src/build/test_harness.zig`):
+they run only as many cases at once as fit in the host's available memory at
+that budget, and a case that goes over it fails by name with its peak, so a
+compiler memory regression is a test failure rather than a host that runs out
+of memory. The harness's own corpus builds its values from a seed
 read after a `dbg` statement, which no compile-time evaluation performs, and
 requires each case to report that `dbg` at runtime, so each strategy's
 runtime rendering, equality, hashing, and matching run rather than a
