@@ -388,22 +388,24 @@ fn hashByteSlice(hasher: anytype, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-/// Everything a module reads from disk, as one hash: its source text and the
-/// state of each data file it imports. The source text and each present data
+/// Everything a module's canonicalization reads, as one hash: its source text,
+/// the state of each data file it imports, and which of its `expect`s it
+/// diagrams. The source text and each present data
 /// file enter through the digest taken where their bytes were read
 /// (`ModuleEnv.source_digest`, `FileDependency.content_hash`), so this never
-/// touches file bytes. A module with no file imports is named by its source
-/// digest alone.
+/// touches file bytes. A module with no file imports that diagrams only its
+/// `expect!`s is named by its source digest alone.
 fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
     const deps = module_env.file_dependencies.items();
     const staged = module_env.staged_source_map;
-    if (deps.len == 0 and staged == null) {
+    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful) {
         return module_env.source_digest.bytes;
     }
 
     var hasher = base.Sha256.init(.{});
-    hashByteSlice(&hasher, "roc-module-source-inputs-v4");
+    hashByteSlice(&hasher, "roc-module-source-inputs-v5");
     hasher.update(&module_env.source_digest.bytes);
+    hasher.update(&.{@backingInt(module_env.expect_diagrams)});
     // A staged copy's lowered code names the user's lines, not the copy's.
     if (staged) |map| {
         hasher.update(&.{1});
@@ -15760,7 +15762,6 @@ const EvidencePass = struct {
                 .checked_error => continue,
                 .success => {},
             }
-            if (!solution.is_function) continue;
 
             if (solution.scheme_use) |record| {
                 self.current_chain = &.{};
@@ -24899,33 +24900,43 @@ fn publishLiteralArgumentRoots(
         try collector.nodes(node, null, module.def(target.def_idx).expr.idx);
     }
 
-    // The platform's invocation of each app procedure that satisfies a
-    // requirement instantiates the procedure's scheme at the types checking
+    // The platform's invocation of each app binding that satisfies a
+    // requirement instantiates the binding's scheme at the types checking
     // solved for it.
     for (requirement_solutions, requirement_root_substs) |solution, subst| {
-        if (solution.outcome != .success or !solution.is_function) continue;
+        if (solution.outcome != .success) continue;
         const top_level = top_level_values.lookupByDef(solution.def) orelse continue;
-        const binding = switch (top_level.value) {
-            .procedure_binding => |binding| binding,
-            .const_ref => continue,
-        };
-        const body = top_level_procedure_bindings.get(binding).body;
-        const template = switch (body) {
-            .direct_template => |direct| switch (direct.template) {
-                .checked => |template| template,
-                .lifted, .synthetic => continue,
+        const template: canonical.ProcedureTemplateRef, const invokes: PlatformRequirementEdge.Invoked = switch (top_level.value) {
+            .procedure_binding => |binding| switch (top_level_procedure_bindings.get(binding).body) {
+                .direct_template => |direct| switch (direct.template) {
+                    .checked => |template| .{ template, .procedure },
+                    .lifted, .synthetic => continue,
+                },
+                // A binding that is not itself a procedure (`main! = run!`)
+                // is invoked through its entry wrapper, whose scheme is the
+                // binding's.
+                .callable_eval_template => |id| .{ (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template, .entry_wrapper },
+                .checked_error => continue,
             },
-            // A binding that is not itself a procedure (`main! = run!`) is
-            // invoked through its entry wrapper, whose scheme is the
-            // binding's.
-            .callable_eval_template => |id| (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template,
-            .checked_error => continue,
+            // A required value (design.md "Platform-Required Values") is
+            // read through its entry wrapper too: its type can name a
+            // variable nothing in the app pins, which the wrapper's scheme
+            // quantifies, so the platform's read supplies the wrapper's
+            // literal arguments at the solved requirement.
+            .const_ref => |const_ref| blk: {
+                const pattern = switch (const_ref.owner) {
+                    .top_level_binding => |top_level_binding| top_level_binding.pattern,
+                    .hoisted_root => checkedArtifactInvariant("a platform requirement's value is a hoisted constant", .{}),
+                };
+                const root = roots.lookupIdByPattern(pattern) orelse continue;
+                break :blk .{ (wrappers.lookupByRoot(root) orelse continue).template, .entry_wrapper };
+            },
         };
         try collector.add(.{
             .key = .{ .requirement = .{
                 .requires_idx = solution.requires_idx,
                 .template = template.template,
-                .invokes = if (body == .callable_eval_template) .entry_wrapper else .procedure,
+                .invokes = invokes,
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
@@ -27767,7 +27778,7 @@ pub const LiteralEdge = union(enum(u8)) {
     use: CIR.Expr.Idx,
     /// Each root matching the same lookup instantiates it at its own types.
     pattern_base: ComptimeRootId,
-    /// The platform's invocation of the app procedure that satisfies a
+    /// The platform's invocation of the app binding that satisfies a
     /// requirement, which the app's checking instantiated
     /// (`PlatformRequirementSolution`).
     requirement: PlatformRequirementEdge,
@@ -27810,7 +27821,8 @@ pub const PlatformRequirementEdge = struct {
     pub const Invoked = enum(u32) {
         /// The binding is the procedure.
         procedure,
-        /// The binding is a value (`main! = run!`) and `template` is its
+        /// The binding is a value (`main! = run!`, or a required value such as
+        /// `view = { f: |m| ... }`) and `template` is its
         /// entry wrapper, which takes no arguments and returns the value.
         entry_wrapper,
     };
@@ -39452,6 +39464,7 @@ pub fn typingCacheKeyFromModuleEnv(
     validation: can.Can.Validation,
     source_pin_validation: [32]u8,
     missing_public_types: []const []const u8,
+    missing_import_sources: []const []const u8,
 ) [32]u8 {
     var hasher = base.Sha256.init(.{});
     hasher.update("roc-combined-typing-inputs-v1");
@@ -39471,6 +39484,10 @@ pub fn typingCacheKeyFromModuleEnv(
     // Source inputs name imports; scope_hash names resolution and owner equality.
     hashU32(&hasher, @intCast(missing_public_types.len));
     for (missing_public_types) |name| hashByteSlice(&hasher, name);
+    // `scope_hash` holds only the imports that resolved, so it does not say
+    // which import names a file that does not exist.
+    hashU32(&hasher, @intCast(missing_import_sources.len));
+    for (missing_import_sources) |name| hashByteSlice(&hasher, name);
     return hasher.finalResult();
 }
 
@@ -42412,7 +42429,7 @@ test "module identity and keys read the source through the stored digest, never 
 
             const source_inputs = hashModuleSourceInputs(&env);
             try env.ensureContentIdentity(&.{});
-            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{});
+            const typing_key = typingCacheKeyFromModuleEnv(&env, @splat(0), null, &.{}, .checking, @splat(0), &.{}, &.{});
 
             const dep = try env.recordFileDependency("data.txt", 0, 0);
             env.setFileDependencyContentHash(dep, @as([32]u8, @splat(9)));
