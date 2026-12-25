@@ -2970,9 +2970,45 @@ test "check type - direct lambda equality - no is_eq" {
     try checkTypesExpr(source, .fail, "Type Does Not Support Equality");
 }
 
-test "check type - lambda equality - a numeral argument is decided by relating its plus requirements" {
+test "check type - branch lambdas - a numeral argument is decided by relating its plus requirements" {
     // `x + n` and `x + 1` are two `plus` requirements on one `x`, whose
     // relation makes the literal `1` a `U64` rather than defaulting it first.
+    var test_env = try TestEnv.init("Test",
+        \\f = |args, c| {
+        \\    n = List.len(args)
+        \\    if (c) {
+        \\        dbg "lhs"
+        \\        |x| x + n
+        \\    } else {
+        \\        dbg "rhs"
+        \\        |x| x + 1
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertDefType("f", "List(a), Bool -> (U64 -> U64)");
+}
+
+test "check type - branch lambdas - plus operands at two types are a type mismatch" {
+    var test_env = try TestEnv.init("Test",
+        \\f = |args, c| {
+        \\    n = List.len(args)
+        \\    if (c) {
+        \\        dbg "lhs"
+        \\        |x| x + n
+        \\    } else {
+        \\        dbg "rhs"
+        \\        |x| x + "s"
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertTypeErrorTitles(&.{"Type Mismatch"});
+}
+
+test "check type - lambda equality - lambdas a block evaluates to are not comparable" {
     var test_env = try TestEnv.init("Test",
         \\f = |args| {
         \\    n = List.len(args)
@@ -2990,7 +3026,8 @@ test "check type - lambda equality - a numeral argument is decided by relating i
     try test_env.assertTypeErrorTitles(&.{"Type Does Not Support Equality"});
 }
 
-test "check type - lambda equality - plus operands at two types are a type mismatch" {
+test "check type - lambda equality - each operand's own errors are reported" {
+    // The operands are not related, so `x + "s"` is judged on its own.
     var test_env = try TestEnv.init("Test",
         \\f = |args| {
         \\    n = List.len(args)
@@ -3005,7 +3042,7 @@ test "check type - lambda equality - plus operands at two types are a type misma
     );
     defer test_env.deinit();
 
-    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Type Does Not Support Equality" });
+    try test_env.assertTypeErrorTitles(&.{ "Type Does Not Support Equality", "Missing Method" });
 }
 
 // anonymous type inequality (desugars to is_eq().not()) //
