@@ -6397,9 +6397,11 @@ on a miss parse) →
 canonicalization (enqueued as soon as the parse result is handled, never
 waiting on an import; canonicalize, store the entry, then read the file imports
 before the module leaves the task) → `WaitingOnImports` (canonicalized, waiting
-for every direct import to complete) → `WaitingOnPlatformRequirements` (app
-roots only) → `TypeCheck` (compute content identity, probe checked cache, on
-miss drain the worklist then check) → `Done`. No phase before
+for every direct import to publish its interface, or with a cache to complete)
+→ `WaitingOnPlatformRequirements` (app roots only) → `TypeCheck` (compute
+content identity, probe checked cache, on miss drain the worklist then check) →
+`WaitingToFinish` (only when an import is still not complete; then `TypeCheck`
+again for the rest, "Publishing An Interface Early") → `Done`. No phase before
 `WaitingOnImports` depends on any other module. The package-qualified display
 identity is recorded on the env when the canonicalized result is handled,
 before the hosted transform, on a cache hit exactly as on a miss, and again on
@@ -6611,12 +6613,58 @@ one piece, and is packed into one block that holds exactly its entries. It lives
 in the module's environment, is persisted with it, and is rebound with it when a
 restored environment's owners or source nodes have moved.
 
-Checking a module reads the types of the modules it imports only from their
-interfaces (`ModuleTypes.imported`), never from their solver stores. Asking an
-interface for a node its producer did not publish is a compiler bug, not a
-reason to read the producer's store. Builtin publishes no interface: it is
-complete before any module that imports it is checked, so importers read its
-sealed store.
+Besides types, the interface holds every fact an importer looks up while it
+resolves its references and checks: exposed names, method bindings, what each
+published definition is, and each type declaration's kind, name, alias target
+and parameters. Import resolution and checking read an imported module only
+through `can.ModuleView`, which reads its interface; the only things read from
+the module itself are the ones its checking never changes: its name, kind, role
+and content identity. Asking an interface for something its producer did not
+publish is a compiler bug, not a reason to read the producer's own data. Builtin
+publishes no interface: it is complete before any module that imports it is
+checked, so importers read it directly. Tests check importers with everything
+else in their imports taken away (`HiddenModules` in `TestEnv`).
+
+#### Publishing An Interface Early
+
+A module's importers need its interface to start, not its checked bodies, so a
+module publishes its interface as soon as nothing left to check can change it.
+Checking a module has three parts, run in this order for every module:
+
+1. `Check.checkInterface` generates declarations and annotations, checks the
+   definitions whose bodies the interface depends on, and publishes.
+2. `Check.checkBodies` checks everything else. Like the first part, it reads
+   imports only through their interfaces.
+3. `Check.finishChecking` does what needs facts about imported bodies: whether a
+   foreign callable's result can be stored, which host function an imported
+   function's error comes from, whether an imported default was rejected. Every
+   import must be completely checked. It ends by computing the module's checking
+   dependency digest, which covers the interface, those facts about its own
+   published definitions, and the types of published record defaults.
+
+An interface is published early only when it is settled: no problem has been
+reported, every published variable is quantified by a scheme, no published type
+is erroneous, and no published scheme has a relation still recorded only in the
+checker. Otherwise the module publishes in its third part and its importers wait
+for it to complete. Which one happens is a function of the module's own source
+and its imports' interfaces, never of scheduling. An app or platform root never
+publishes early, because no module checked at the same time imports it.
+
+The first part checks the body of every published definition whose declared type
+has a variable, since a body can add relations its scheme's uses must satisfy
+and decides which `where` methods they need, and of every published definition
+without a declared type. A definition that is neither declared nor generalized has
+one type which all its uses refine, so what a use finds depends on the uses
+checked before it. The first part therefore also checks every earlier group that
+reaches such a definition (`Check.closeInterfaceGroups`), which keeps the
+relative order of all groups that can affect one another. Checking a module
+gives the same result as checking its groups in dependency order.
+
+The coordinator starts a module once every import has published its interface. If
+an import is not complete when the module's second part ends, the module waits as
+a `ModuleCheck` and its third part is a task of its own. A build with a cache
+starts each module once its imports are complete, because a cached entry's
+address covers their digests.
 
 Stored-constant eligibility of a foreign callable is a producer result. Checking
 scans the own body of each module-global definition and of each method
