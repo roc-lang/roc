@@ -2672,6 +2672,26 @@ pub fn reserve(
     }
 }
 
+/// `reserveC` for a string more reservations and appends will follow on: one
+/// that has to grow takes at least the next geometric capacity step, so a run
+/// of them stays amortized-linear.
+pub fn reserveForAppendC(
+    string: RocStr,
+    spare_u64: u64,
+    update_mode: UpdateMode,
+    roc_ops: *RocOps,
+) callconv(.c) RocStr {
+    const spare: usize = @intCast(@min(spare_u64, @as(u64, std.math.maxInt(usize))));
+    const old_length = string.len();
+    const desired_length = old_length +| spare;
+    if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
+        return string.uniqueResult(roc_ops);
+    }
+    var output = string.reallocateForAppend(desired_length, update_mode, roc_ops);
+    output.setLen(old_length);
+    return output.uniqueResult(roc_ops);
+}
+
 /// The text `Str.inspect` renders for a string: the string wrapped in double
 /// quotes, with a backslash before each `"` and each backslash it contains.
 ///
@@ -3849,6 +3869,30 @@ test "RocStr.reserve keeps an explicit request exact" {
 
     try std.testing.expectEqual(old_length, result.len());
     try std.testing.expectEqual(old_length + 1, result.getCapacity());
+}
+
+test "RocStr.reserveForAppend: requests that outrun the appends between them stay amortized" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+
+    // A nested rendering reserves its closing text too, so each level asks for
+    // more than it appends before the next level asks again.
+    const levels = 10_000;
+    var string = RocStr.empty();
+    defer string.decref(ops);
+    var growths: usize = 0;
+    for (0..levels) |_| {
+        const old_length = string.len();
+        const old_capacity = string.getCapacity();
+        string = reserveForAppendC(string, 21, .InPlace, ops);
+        try std.testing.expectEqual(old_length, string.len());
+        try std.testing.expect(string.getCapacity() >= old_length + 21);
+        if (string.getCapacity() != old_capacity) growths += 1;
+        string = strConcat(string, RocStr.fromSliceSmall("{ key: 7, kids: ["), .InPlace, ops);
+    }
+    try std.testing.expectEqual(levels * "{ key: 7, kids: [".len, string.len());
+    try std.testing.expect(growths < 30);
 }
 
 test "RocStr.concat: big concat overlapping seamless suffix" {

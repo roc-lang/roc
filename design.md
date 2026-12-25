@@ -23063,7 +23063,7 @@ it too. Each consumer reads its own representation into the shared
   label, and the label's separator) is one piece, so a record field or a
   payload costs one join for its text and one for its value. A rendering of
   several pieces first reserves
-  (`str_reserve`) the byte length of the literal text it will append: a
+  (`str_reserve_for_append`) the byte length of the literal text it will append: a
   record's braces, labels, label separators, and field separators; a tuple's
   parentheses and separators; a variant's name, payload parentheses, and
   separators (per variant, since each is its own rendering); a box's
@@ -23071,12 +23071,14 @@ it too. Each consumer reads its own representation into the shared
   rendering's and is not reserved, and neither are a list's item separators,
   whose count is the list's runtime length; nothing is rendered ahead of
   time to measure it. A rendering of one piece (a payload-less variant, an
-  empty record or tuple, a list of an uninhabited item type) is a plain append. `str_reserve`
-  grows a string to exactly the requested length and an append grows it
-  geometrically, so a nested reservation that outgrows the slack reallocates
-  once and the appends after it restore geometric slack; the first
-  reservation of a rendering is its one allocation when its literal text is
-  longer than a small string. `Str.inspect(value)` itself is the helper
+  empty record or tuple, a list of an uninhabited item type) is a plain append.
+  `str_reserve_for_append` grows a string geometrically, as an append does,
+  where `str_reserve`, the operation of `Str.reserve`, grows it to exactly the
+  requested length. A nested rendering reserves its closing text before its
+  children are rendered, so in a deeply nested value every level's reservation
+  can outgrow the string while no append does; exact growth would reallocate
+  the whole string at every level. The first reservation of a rendering is its
+  one allocation when its literal text is longer than a small string. `Str.inspect(value)` itself is the helper
   applied to the empty string, except that a value whose shape renders as one
   expression (a literal, a primitive, an override, an uninhabited type) is
   that expression and no accumulator exists; a literal rendering still

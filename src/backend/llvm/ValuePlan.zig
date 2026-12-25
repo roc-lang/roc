@@ -282,6 +282,7 @@ fn lowLevelAccess(op: LowLevel) OpAccess {
         .str_substring_unsafe,
         .str_with_capacity,
         .str_reserve,
+        .str_reserve_for_append,
         .str_release_excess_capacity,
         .str_to_utf8,
         .str_from_utf8_lossy,

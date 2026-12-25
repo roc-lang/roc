@@ -212,6 +212,7 @@ pub fn strOp(op: LowLevel) BuiltinFn {
         .{ LowLevel.str_substring_unsafe, BuiltinFn.str_substring_unsafe },
         .{ LowLevel.str_with_capacity, BuiltinFn.str_with_capacity },
         .{ LowLevel.str_reserve, BuiltinFn.str_reserve },
+        .{ LowLevel.str_reserve_for_append, BuiltinFn.str_reserve_for_append },
         .{ LowLevel.str_release_excess_capacity, BuiltinFn.str_release_excess_capacity },
         .{ LowLevel.str_to_utf8, BuiltinFn.str_to_utf8 },
         .{ LowLevel.str_from_utf8_lossy, BuiltinFn.str_from_utf8_lossy },

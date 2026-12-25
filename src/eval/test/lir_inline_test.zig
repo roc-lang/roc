@@ -1503,7 +1503,7 @@ const ProcShape = struct {
     str_count_utf8_bytes_count: usize = 0,
     str_concat_count: usize = 0,
     str_append_count: usize = 0,
-    str_reserve_count: usize = 0,
+    str_reserve_for_append_count: usize = 0,
     box_box_count: usize = 0,
     box_unbox_count: usize = 0,
     box_prepare_update_count: usize = 0,
@@ -4653,7 +4653,7 @@ test "generated inspect renderings append onto one reserved accumulator" {
 
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_concat_count"));
     try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_append_count") > 0);
-    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_reserve_count") > 0);
+    try std.testing.expect(try reachableProcShapeFieldTotal(allocator, &optimized.lowered, "str_reserve_for_append_count") > 0);
 }
 
 test "a spelled Str.concat keeps str_concat beside a generated rendering" {
@@ -5791,7 +5791,7 @@ fn collectLirResultProcShape(
                 if (stmt.op == .str_count_utf8_bytes) shape.str_count_utf8_bytes_count += 1;
                 if (stmt.op == .str_concat) shape.str_concat_count += 1;
                 if (stmt.op == .str_append) shape.str_append_count += 1;
-                if (stmt.op == .str_reserve) shape.str_reserve_count += 1;
+                if (stmt.op == .str_reserve_for_append) shape.str_reserve_for_append_count += 1;
                 if (stmt.op == .box_box) shape.box_box_count += 1;
                 if (stmt.op == .box_unbox or stmt.op == .box_unbox_borrowed) shape.box_unbox_count += 1;
                 if (stmt.op == .box_prepare_update) shape.box_prepare_update_count += 1;

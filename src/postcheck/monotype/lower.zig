@@ -28920,10 +28920,12 @@ const BodyContext = struct {
     }
 
     /// `acc` with room for `bytes` more: a rendering's request, before it
-    /// appends anything, for the literal text it will append.
+    /// appends anything, for the literal text it will append. Every nested
+    /// rendering makes one on the same accumulator, so each grows it
+    /// geometrically.
     fn reserveExpr(self: *BodyContext, acc: DraftExprId, bytes: u64, str_ty: Type.TypeId) Allocator.Error!DraftExprId {
         const u64_ty = try self.primitiveType(.u64);
-        return try self.lowLevelExpr(.str_reserve, &.{ acc, try self.intLiteralExpr(bytes, u64_ty) }, str_ty);
+        return try self.lowLevelExpr(.str_reserve_for_append, &.{ acc, try self.intLiteralExpr(bytes, u64_ty) }, str_ty);
     }
 
     fn ifExpr(

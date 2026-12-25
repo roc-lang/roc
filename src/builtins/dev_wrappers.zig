@@ -243,6 +243,7 @@ const strTrimEnd = str.strTrimEnd;
 const strSplitOn = str.strSplitOn;
 const strJoinWithC = str.strJoinWithC;
 const reserveC = str.reserveC;
+const reserveForAppendC = str.reserveForAppendC;
 const strReleaseExcessCapacity = str.strReleaseExcessCapacity;
 const withCapacityC = str.withCapacityC;
 const strDropPrefix = str.strDropPrefix;
@@ -491,6 +492,14 @@ pub fn roc_builtins_str_reserve(out: *RocStr, str_bytes: ?[*]u8, str_len: usize,
     const roc_ops = in_process_host.ops();
     const s = RocStr{ .bytes = str_bytes, .length = str_len, .capacity_or_alloc_ptr = str_cap };
     out.* = reserveC(s, spare, update_mode, roc_ops);
+}
+
+/// Wrapper: reserveForAppendC(RocStr, u64, UpdateMode, *RocOps) -> RocStr. The
+/// update mode is forwarded as `roc_builtins_str_reserve` forwards it.
+pub fn roc_builtins_str_reserve_for_append(out: *RocStr, str_bytes: ?[*]u8, str_len: usize, str_cap: usize, spare: u64, update_mode: utils.UpdateMode) callconv(.c) void {
+    const roc_ops = in_process_host.ops();
+    const s = RocStr{ .bytes = str_bytes, .length = str_len, .capacity_or_alloc_ptr = str_cap };
+    out.* = reserveForAppendC(s, spare, update_mode, roc_ops);
 }
 
 /// Wrapper: strReleaseExcessCapacity(RocStr, UpdateMode, *RocOps) -> RocStr.
