@@ -16142,8 +16142,8 @@ fn expectNestedComparisonFixesParameter(comptime operand: []const u8) anyerror!v
     try checkTypesModuleDefs(nested_component_decls ++
         \\check = |_| {
         \\    w = W.V(1)
-        \\    _ = 
-    ++ operand ++
+        \\
+    ++ "    _ = " ++ operand ++
         \\
         \\    w
         \\}
