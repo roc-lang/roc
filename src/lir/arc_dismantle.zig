@@ -552,6 +552,29 @@ pub const Dismantles = struct {
     }
 };
 
+/// The positions of `mask` that `proc`'s base signature can own: borrowed
+/// positions that lend no borrowed return and hold no demand hole. A pinned
+/// procedure's signature is its ABI and owns nothing more.
+fn ownableBaseParams(
+    store: *const LirStore,
+    layouts: *const layout_mod.Store,
+    solution: *const arc_solve.Solution,
+    proc: LIR.LirProcSpecId,
+    mask: arc_sig.ParamMask,
+) arc_sig.ParamMask {
+    if (solution.isPinnedProc(proc)) return 0;
+    const sig = solution.sigOf(proc);
+    var ownable = mask & sig.borrowed_params;
+    if (sig.ret_mode == .borrowed) ownable &= ~sig.ret_lenders;
+    if (ownable == 0) return 0;
+    const params = store.getLocalSpan(store.getProcSpecImmediate(proc).args);
+    for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+        const bit = arc_sig.paramBit(position).?;
+        if ((ownable & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) ownable &= ~bit;
+    }
+    return ownable;
+}
+
 fn dismantleInvariant(comptime message: []const u8) noreturn {
     base.invariant(message, .{});
 }
@@ -6886,26 +6909,68 @@ pub fn compute(
             }
         }
 
+        // The positions each procedure's base signature owns: its totals,
+        // and an exported or module worker's owned-only field-take benefits,
+        // except where it lends a borrowed return or holds a demand hole.
+        for (scc_procs) |proc_index| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+            const spec = store.getProcSpecImmediate(proc);
+            var mask = component_totals[proc_index];
+            if (spec.exported or spec.module_worker) mask |= result.owned_only_param_benefits[proc_index];
+            component_totals[proc_index] = ownableBaseParams(store, layouts, solution, proc, mask);
+        }
+
+        // A tail call within the component whose argument does not outlive
+        // frame replacement in its caller's base emission selects the
+        // callee's mandatory owned variant, so that variant exists whenever
+        // the caller does. A borrowed base would then serve only the
+        // group's outside callers, saving each one a retain at entry, at the
+        // cost of a second copy of a body that loops through the group. The
+        // base signature owns such a position instead and the tail call
+        // reaches the base. Owning a caller's parameter can end the borrowed
+        // entry lifetime its own tail arguments rely on, so this runs to a
+        // fixpoint; positions only ever become owned.
+        var tail_owned_changed = true;
+        while (tail_owned_changed) {
+            tail_owned_changed = false;
+            for (scc_procs) |proc_index| {
+                const proc: LIR.LirProcSpecId = @fromBackingInt(proc_index);
+                var caller_sig = solution.sigOf(proc);
+                caller_sig.borrowed_params &= ~component_totals[proc_index];
+                for (solution.tailCallsOf(proc)) |*tail_call| {
+                    const call = store.getCFStmtImmediate(tail_call.stmt).assign_call;
+                    if (solution.isPinnedProc(call.proc)) continue;
+                    const callee_index = @backingInt(call.proc);
+                    if (component_of_proc[callee_index] != component) {
+                        dismantleInvariant("ARC recorded a recursive tail call between dismantle components");
+                    }
+                    const callee_sig = solution.sigOf(call.proc);
+                    var forced: arc_sig.ParamMask = 0;
+                    const args = store.getLocalSpan(call.args);
+                    for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+                        const bit = arc_sig.paramBit(position).?;
+                        if ((callee_sig.borrowed_params & ~component_totals[callee_index] & bit) == 0) continue;
+                        if (tail_call.argumentOutlivesScc(position, caller_sig)) continue;
+                        forced |= bit;
+                    }
+                    if (forced == 0) continue;
+                    const owned = component_totals[callee_index] | ownableBaseParams(store, layouts, solution, call.proc, forced);
+                    if (owned == component_totals[callee_index]) continue;
+                    component_totals[callee_index] = owned;
+                    tail_owned_changed = true;
+                    if (callee_index == proc_index) caller_sig.borrowed_params &= ~owned;
+                }
+            }
+        }
+
         // Publish the whole component together. A later component sees the
         // same owning call positions as an importer of a compiled object:
         // a projected argument can move its field, and an isolated helper
         // that only forwards its parameter need not borrow and retain it.
         for (scc_procs) |proc_index| {
             const proc: LIR.LirProcSpecId = @fromBackingInt(proc_index);
-            var mask = component_totals[proc_index];
+            const mask = component_totals[proc_index];
             component_totals[proc_index] = 0;
-            if (solution.isPinnedProc(proc)) continue;
-            const sig = solution.sigOf(proc);
-            const spec = store.getProcSpecImmediate(proc);
-            if (spec.exported or spec.module_worker) mask |= result.owned_only_param_benefits[proc_index];
-            mask &= sig.borrowed_params;
-            if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
-            if (mask == 0) continue;
-            const params = store.getLocalSpan(spec.args);
-            for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
-                const bit = arc_sig.paramBit(position).?;
-                if ((mask & bit) != 0 and layouts.layoutHoldsHole(store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
-            }
             if (mask != 0) solution.ownParams(proc, mask);
         }
         read_summary.publishComponent(solution, scc_procs);
