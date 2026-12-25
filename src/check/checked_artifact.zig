@@ -17128,7 +17128,7 @@ const EvidencePass = struct {
             try self.evidence_params_pool.append(self.allocator, .{
                 .callable_contracts = .{ .start = contract_start, .len = @intCast(param.callable_contracts.len) },
                 .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
-                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) param.constraint.openRowValue().? else param.dispatcher_var) orelse
+                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.receiver()) orelse
                     checkedArtifactInvariant("checked evidence parameter dispatcher type was not published", .{}),
                 .callable_ty = self.checked_types.rootForSourceVar(self.module, param.constraint.fn_var) orelse
                     checkedArtifactInvariant("checked evidence parameter callable type was not published", .{}),
@@ -18115,7 +18115,7 @@ const EvidencePass = struct {
                         // substitutes enclosing rigid context variables directly in `pairs`
                         // without copying the enclosing `where` clause's `fn_var`, leaving
                         // checking to discharge that requirement on the enclosing call site.
-                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
+                        const source_dispatcher = param.receiver();
                         const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
                             param.constraint.origin == .where_clause and
                             self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
@@ -18866,7 +18866,7 @@ const EvidencePass = struct {
         for (params) |param| {
             const evidence = (try self.evidenceForVar(
                 param,
-                param.dispatcher_var,
+                param.receiver(),
                 param.constraint.fn_var,
                 .root_default,
             )) orelse checkedArtifactInvariant(
@@ -18999,7 +18999,7 @@ const EvidencePass = struct {
             for (params) |param| {
                 const evidence = (try self.evidenceForVar(
                     param,
-                    param.dispatcher_var,
+                    param.receiver(),
                     param.constraint.fn_var,
                     .commit,
                 )) orelse checkedArtifactInvariant(
@@ -19172,12 +19172,12 @@ const EvidencePass = struct {
                 // A callable-derived scope's type can also reach a receiver
                 // an enclosing scope binds, which forwards to that scope.
                 if (param.source != .scheme_requirement) {
-                    if (try self.evidenceForVar(param, param.dispatcher_var, param.constraint.fn_var, .defer_resolution)) |evidence| {
+                    if (try self.evidenceForVar(param, param.receiver(), param.constraint.fn_var, .defer_resolution)) |evidence| {
                         entries.appendAssumeCapacity(evidence);
                         continue;
                     }
                 }
-                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.dispatcher_var) orelse
+                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.receiver()) orelse
                     checkedArtifactInvariant("checked nested-procedure evidence dispatcher type was not published", .{});
                 entries.appendAssumeCapacity(.{
                     .dispatcher_ty = dispatcher_ty,
@@ -19187,7 +19187,7 @@ const EvidencePass = struct {
             }
             const evidence = (try self.evidenceForVar(
                 param,
-                param.dispatcher_var,
+                param.receiver(),
                 param.constraint.fn_var,
                 .commit,
             )) orelse checkedArtifactInvariant(
