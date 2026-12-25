@@ -22,6 +22,8 @@ const issue_11521_tests = @import("issue_11521_test.zig");
 const issue_11523_tests = @import("issue_11523_test.zig");
 const issue_11974_tests = @import("issue_11974_test.zig");
 const issue_12292_tests = @import("issue_12292_test.zig");
+const issue_12252_tests = @import("issue_12252_test.zig");
+const build_session_tests = @import("build_session_test.zig");
 const issue_12407_tests = @import("issue_12407_test.zig");
 const issue_12654_tests = @import("issue_12654_test.zig");
 const issue_12832_tests = @import("issue_12832_test.zig");
@@ -34,4 +36,4 @@ const completion_current_build_tests = @import("completion_current_build_test.zi
 
 pub const Spec = integration_spec.Spec;
 pub const SpecError = integration_spec.SpecError;
-pub const specs = parse_error_tests.specs ++ syntax_tests.specs ++ handler_integration_tests.specs ++ issue_10161_tests.specs ++ missing_import_tests.specs ++ issue_11302_tests.specs ++ issue_11521_tests.specs ++ issue_11523_tests.specs ++ issue_11974_tests.specs ++ issue_12292_tests.specs ++ issue_12407_tests.specs ++ issue_12654_tests.specs ++ issue_12832_tests.specs ++ issue_13366_tests.specs ++ issue_13544_tests.specs ++ issue_13730_tests.specs ++ issue_13783_tests.specs ++ issue_13802_tests.specs ++ completion_current_build_tests.specs;
+pub const specs = parse_error_tests.specs ++ syntax_tests.specs ++ handler_integration_tests.specs ++ issue_10161_tests.specs ++ missing_import_tests.specs ++ issue_11302_tests.specs ++ issue_11521_tests.specs ++ issue_11523_tests.specs ++ issue_11974_tests.specs ++ issue_12292_tests.specs ++ issue_12252_tests.specs ++ build_session_tests.specs ++ issue_12407_tests.specs ++ issue_12654_tests.specs ++ issue_12832_tests.specs ++ issue_13366_tests.specs ++ issue_13544_tests.specs ++ issue_13730_tests.specs ++ issue_13783_tests.specs ++ issue_13802_tests.specs ++ completion_current_build_tests.specs;

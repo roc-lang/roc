@@ -57,8 +57,10 @@ pub const BuildSession = struct {
         const path = try uri_util.uriToPath(allocator, uri);
         defer allocator.free(path);
 
-        const absolute_path: [:0]u8 = std.Io.Dir.cwd().realPathFileAlloc(std_io, path, allocator) catch
-            try allocator.dupeSentinel(u8, path, 0);
+        const absolute_path: [:0]u8 = std.Io.Dir.cwd().realPathFileAlloc(std_io, path, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try allocator.dupeSentinel(u8, path, 0),
+        };
         errdefer allocator.free(absolute_path);
 
         // Set up file override if override text provided.
@@ -83,9 +85,13 @@ pub const BuildSession = struct {
         env.workspace_source_root = workspace.source_root;
         defer env.workspace_source_root = saved_workspace_source_root;
 
+        // Record the states actually consumed, including inputs of failed builds.
+        env.setWatchInputTracking(true);
+
         // Build. A canceled build has no result to report.
         const build_succeeded = blk: {
             env.buildResolvingMain(absolute_path, workspace.main) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => break :blk false,
             };
