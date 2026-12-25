@@ -18,10 +18,20 @@ const Relation = enum {
 };
 
 fn expectFormatterMatchesChecker(source: []const u8, relation: Relation) (TestEnv.TestEnvError || fmt.FormatAstError)!void {
+    try expectFormatterMatchesCheckerWithWarnings(source, relation, &.{});
+}
+
+/// Compare the formatter and the checker on a source whose canonicalization
+/// reports exactly the warnings titled `can_warnings`.
+fn expectFormatterMatchesCheckerWithWarnings(
+    source: []const u8,
+    relation: Relation,
+    can_warnings: []const []const u8,
+) (TestEnv.TestEnvError || fmt.FormatAstError)!void {
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
 
-    try test_env.assertCanErrors(&.{});
+    try test_env.assertCanErrors(can_warnings);
 
     var reported = std.ArrayList(u32).empty;
     defer reported.deinit(testing.allocator);
@@ -178,7 +188,7 @@ test "redundant open rows - same-named declarations that disagree" {
     // The checker resolves `Wrap` to the top-level declaration and reports
     // the `..`; the formatter cannot tell which declaration the name reaches
     // and keeps it.
-    try expectFormatterMatchesChecker(
+    try expectFormatterMatchesCheckerWithWarnings(
         \\Outer := [].{
         \\    Wrap(e) : e -> Str
         \\}
@@ -190,7 +200,7 @@ test "redundant open rows - same-named declarations that disagree" {
         \\
         \\b : Str -> List([A, ..])
         \\b = |_| []
-    , .formatter_subset);
+    , .formatter_subset, &.{"Type Shadowed"});
 }
 
 test "redundant open rows - associated and block-local annotations" {
