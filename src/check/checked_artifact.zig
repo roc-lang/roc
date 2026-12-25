@@ -4864,7 +4864,7 @@ pub const CheckedTypeStoreView = struct {
     /// The module's source types, read from its sealed solver store; null
     /// for a store holding only synthesized types.
     sealed: ?sealed_type_view.SealedTypeView = null,
-    /// The key slots of the module's source types.
+    /// The keys of the module's source types.
     sealed_keys: ?*sealed_type_keys.SealedTypeKeys = null,
     /// The key slots of the store's synthesized types.
     synthesized_keys: ?*SynthesizedTypeKeys = null,
@@ -7083,6 +7083,13 @@ pub const CheckedTypeStore = struct {
         return try self.internScheme(allocator, .synthetic, root);
     }
 
+    /// Free the walk scratch, whose position column alone has a word for
+    /// every variable of the module's solver store.
+    fn releaseReachScratch(self: *CheckedTypeStore, allocator: Allocator) void {
+        self.reach_scratch.deinit(allocator);
+        self.reach_scratch = .{};
+    }
+
     pub fn deinit(self: *CheckedTypeStore, allocator: Allocator) void {
         // A loaded store's tables borrow the relocated buffer.
         self.structural_roots.deinit(allocator);
@@ -7257,13 +7264,17 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
+        // Every formal reaches a variable, so a root settled to reach none
+        // is no formal, holds none, and is its own image.
+        if (self.rootIdentity(source) == .free) return .{ .done = source };
+
         // A formal is matched by identity: an earlier substitution that
         // passed over a variable it did not bind cloned it as a synthetic
         // root naming the variable as its identity origin, so a scheme's
         // variable reaches a later instantiation under another root, as a
         // literal requirement of a nested local function forwarded through
         // its enclosing generalized local does.
-        if (substitution.boundActual(self, source)) |actual| return .{ .done = actual };
+        if (try substitution.boundActual(self, source)) |actual| return .{ .done = actual };
         if (substitution.images.get(source)) |existing| return .{ .done = existing };
         if (substitution.independent) |reaches| if (!reaches.contains(source)) return .{ .done = source };
 
@@ -7466,7 +7477,7 @@ fn cloneCheckedTypeBuildPayload(
             // introduced by substituting its extension can repeat a head
             // label. Keep the shared suffix intact and omit the outer copy.
             const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
-            const suffix = if (substitution.boundActual(store, tag_union.ext)) |actual|
+            const suffix = if (try substitution.boundActual(store, tag_union.ext)) |actual|
                 if (store.payloadTag(actual) == .tag_union) actual else null
             else
                 substitution.added_suffixes.get(ext);
@@ -9625,11 +9636,15 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
+    /// The identity origin of each formal, filled by the first `boundActual`.
+    formal_origins: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
 
-    /// `formals` and `actuals` must outlive the substitution.
+    /// Every formal is a flex or rigid variable, or an alias a platform
+    /// requirement names one by, so every formal reaches a variable. `formals`
+    /// and `actuals` must outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -9647,6 +9662,7 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
+        self.formal_origins.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
@@ -9655,10 +9671,20 @@ pub const CheckedTypeSubstitution = struct {
         self.images.deinit();
     }
 
-    fn boundActual(self: *const CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) ?CheckedTypeId {
+    /// The actual of the formal that stands for the same identity as
+    /// `source`, if any. `store` is the one store the substitution clones
+    /// into.
+    fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        if (self.formal_origins.items.len != self.formals.len) {
+            try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
+            for (self.formals) |formal| {
+                std.debug.assert(store.rootIdentity(formal) != .free);
+                self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+            }
+        }
         const origin = store.identityOrigin(source);
-        for (self.formals, self.actuals) |formal, actual| {
-            if (source == formal or origin == store.identityOrigin(formal)) return actual;
+        for (self.formal_origins.items, self.actuals) |formal_origin, actual| {
+            if (formal_origin == origin) return actual;
         }
         return null;
     }
@@ -17006,6 +17032,22 @@ const EvidencePass = struct {
         if (self.schemas_by_root.get(owner)) |schema| return schema;
         const env = self.module.moduleEnvConst();
         const requirements = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(@backingInt(root))));
+        if (requirements.len == 0) {
+            // A type that reaches no variable quantifies nothing and carries
+            // no dispatch requirement.
+            if (self.checked_types.store.sealedSourceView().closedSchemeTagTail(owner)) |holds_uncommitted_tag_tail| {
+                try self.debugAssertClosedScheme(root, holds_uncommitted_tag_tail);
+                const schema = SchemeSchema{
+                    .params = &.{},
+                    .by_dispatcher = .{ .rows = &.{} },
+                    .path_nodes = &.{},
+                    .identity_vars = &.{},
+                    .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+                };
+                try self.schemas_by_root.put(owner, schema);
+                return schema;
+            }
+        }
         var explicit = std.ArrayListUnmanaged(dispatch_evidence.SchemeRequirement).empty;
         defer explicit.deinit(self.allocator);
         var relation_roots = std.ArrayListUnmanaged(Var).empty;
@@ -17068,6 +17110,20 @@ const EvidencePass = struct {
         };
         try self.schemas_by_root.put(owner, schema);
         return schema;
+    }
+
+    /// Debug builds verify that walking the scheme rooted at `root` finds
+    /// what its type's published facts say: no variable, no evidence
+    /// parameter, and exactly the uncommitted tag tail they name.
+    fn debugAssertClosedScheme(self: *EvidencePass, root: Var, holds_uncommitted_tag_tail: bool) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
+        var params = std.ArrayListUnmanaged(EvidenceParam).empty;
+        defer params.deinit(self.allocator);
+        try dispatch_evidence.enumerateEvidenceParams(self.allocator, self.types, root, &self.enum_scratch, &params);
+        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, &.{});
+        defer self.allocator.free(identity_vars);
+        std.debug.assert(params.items.len == 0 and identity_vars.len == 0);
+        std.debug.assert(self.identity_writer.lastSchemeHeldUncommittedTagTail() == holds_uncommitted_tag_tail);
     }
 
     fn enumerateParams(self: *EvidencePass, root: Var, out: *std.ArrayListUnmanaged(EvidenceParam)) Allocator.Error!void {
@@ -25613,7 +25669,7 @@ fn publishLiteralArgumentRoots(
             switch (ref) {
                 .template => |tref| {
                     if (tref.artifact.eql(owner)) {
-                        const template = templates_.templates.items()[@backingInt(tref.template)];
+                        const template = &templates_.templates.items()[@backingInt(tref.template)];
                         const key: SchemeKey = .{ .template = @backingInt(tref.template) };
                         return .{
                             .key = key,
@@ -25624,7 +25680,7 @@ fn publishLiteralArgumentRoots(
                     }
                     const view = views.viewForKey(tref.artifact) orelse return null;
                     const table = view.checked_procedure_templates;
-                    const template = table.get(tref.template);
+                    const template = &table.templates.items()[@backingInt(tref.template)];
                     return .{
                         .key = null,
                         .obligations = table.literal_requirements_pool.items()[template.literal_requirements.start..][0..template.literal_requirements.len],
@@ -25633,7 +25689,7 @@ fn publishLiteralArgumentRoots(
                     };
                 },
                 .scope => |id| {
-                    const scope = templates_.dispatch_scopes.items()[@backingInt(id)];
+                    const scope = &templates_.dispatch_scopes.items()[@backingInt(id)];
                     const key: SchemeKey = .{ .scope = @backingInt(id) };
                     return .{
                         .key = key,
@@ -25704,7 +25760,7 @@ fn publishLiteralArgumentRoots(
     // Edges are visited in rounds, each in edge order: an edge whose callee
     // grows is revisited later in the same round when it comes after the
     // edge that grew it, and in the next round otherwise. The first round
-    // visits every edge.
+    // visits every edge, so it walks the list and queues nothing.
     const EdgeOrder = struct {
         fn order(_: void, a: u32, b: u32) std.math.Order {
             return std.math.order(a, b);
@@ -25718,9 +25774,12 @@ fn publishLiteralArgumentRoots(
     defer in_this_round.deinit(allocator);
     var in_next_round = try std.DynamicBitSetUnmanaged.initEmpty(allocator, edges.items.len);
     defer in_next_round.deinit(allocator);
-    for (0..edges.items.len) |edge_index| try this_round.push(allocator, @intCast(edge_index));
+    var first_round_visited: u32 = 0;
     while (true) {
-        const edge_index = this_round.pop() orelse {
+        const edge_index = if (first_round_visited < edges.items.len) index: {
+            defer first_round_visited += 1;
+            break :index first_round_visited;
+        } else this_round.pop() orelse {
             if (next_round.items.len == 0) break;
             for (next_round.items) |next| {
                 in_next_round.unset(next);
@@ -25732,7 +25791,7 @@ fn publishLiteralArgumentRoots(
         };
         in_this_round.unset(edge_index);
         {
-            const edge = edges.items[edge_index];
+            const edge = &edges.items[edge_index];
             const args = &edge_args.items[edge_index];
             const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views) orelse continue;
             if (args.items.len >= callee.obligations.len) continue;
@@ -26013,13 +26072,10 @@ fn publishLiteralArgumentRoots(
                 });
                 if (arg == .root) {
                     const id: ComptimeRootId = @fromBackingInt(@intCast(@as(u32, @intCast(first_root + arg.root))));
-                    const enclosing: ?u32 = if (edge.scope) |scope| scope.default else null;
-                    for ([_][]const u32{ holders.items, if (enclosing) |d| omissions.holders[d].items else &.{} }) |sources| {
-                        for (sources) |template_index| {
-                            const list = &demand[template_index];
-                            if (!sliceContains(ComptimeRootId, list.items, id)) try list.append(allocator, id);
-                        }
-                    }
+                    for (holders.items) |template_index| try demand[template_index].append(allocator, id);
+                    if (edge.scope) |scope| if (scope.default) |default| {
+                        for (omissions.holders[default].items) |template_index| try demand[template_index].append(allocator, id);
+                    };
                 }
             }
             const entry: LiteralEdgeEntry = .{
@@ -26061,7 +26117,10 @@ fn publishLiteralArgumentRoots(
         for (templates.templates.items()[0..template_count], demand) |*template, list| {
             const start: u32 = @intCast(demand_pool.items.len);
             std.sort.pdq(ComptimeRootId, list.items, {}, comptimeRootIdLessThan);
-            try demand_pool.appendSlice(allocator, list.items);
+            // Several edges of one template can supply one root.
+            for (list.items, 0..) |id, index| {
+                if (index == 0 or id != list.items[index - 1]) try demand_pool.append(allocator, id);
+            }
             template.literal_argument_demand = .{ .start = start, .len = @intCast(demand_pool.items.len - start) };
         }
         templates.literal_argument_demand_pool.deinit(allocator);
@@ -41326,12 +41385,14 @@ pub fn publishFromTypedModule(
         artifact.evaluation_state = .finalized;
         try artifact.verifyComplete();
     }
-    // The key slots keep every key publication computed. The writers'
+    // The module keeps every key publication computed. The writers'
     // descriptions only share work between computations, so they are not
     // kept alive for the rest of the build; a later request starts a fresh
     // writer.
     sealed_keys.releaseWriter();
     if (artifact.checked_types.synthesized_keys) |keys| keys.releaseWriter();
+    // Only publication walks the source types to mark what it reaches.
+    artifact.checked_types.releaseReachScratch(allocator);
     analyses_owned = false;
     clock.lap(.finish);
     return artifact;
