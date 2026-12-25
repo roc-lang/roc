@@ -1874,7 +1874,7 @@ ambiguity_interfaces: std.ArrayListUnmanaged(Var) = .empty,
 ambiguity_facts: std.AutoHashMapUnmanaged(AmbiguityFacts.Key, AmbiguityFacts) = .empty,
 /// Debug-only: what each kind of `PendingChoices.Pinned` pins in the event,
 /// found by walking every type it names, to check the index against.
-debug_pinned_vars: if (builtin.mode == .debug) std.EnumArray(PendingChoices.Pinned, collections.DenseMapUnmanaged(Var, void)) else void = if (builtin.mode == .debug) .initFill(.empty) else {},
+debug_pinned_vars: if (builtin.mode == .debug) DebugPinnedVars else void = if (builtin.mode == .debug) .{} else {},
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
 reported_dispatch_vars: collections.DenseMap(Var, void),
@@ -3305,7 +3305,7 @@ const ImportedScheme = struct {
     scheme_var: Var,
 };
 
-fn literalMethodIdents(self: *const Self) literal_defaulting.LiteralMethodIdents {
+pub fn literalMethodIdents(self: *const Self) literal_defaulting.LiteralMethodIdents {
     return .{
         .from_numeral = self.cir.idents.from_numeral,
         .from_quote = self.cir.idents.from_quote,
@@ -5403,6 +5403,16 @@ pub fn fixupTypeWriter(self: *Self) void {
 /// Struct-typed field types that own no memory, so `deinit` releases nothing.
 const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, ExhaustivenessContext.Context, problem.RelationOwner, MethodLookupMemo };
 
+/// What `debugWalkPins` collected for each way to pin a variable.
+const DebugPinnedVars = struct {
+    by: std.EnumArray(PendingChoices.Pinned, collections.DenseMapUnmanaged(Var, void)) = .initFill(.empty),
+
+    /// Free every set.
+    pub fn deinit(self: *DebugPinnedVars, gpa: Allocator) void {
+        for (&self.by.values) |*vars| vars.deinit(gpa);
+    }
+};
+
 /// Deinit owned fields. Memory owned by container elements is released
 /// first; then every field whose type declares `deinit` releases itself. Each
 /// such field owns only its own allocations, so their order does not matter.
@@ -5414,7 +5424,6 @@ pub fn deinit(self: *Self) void {
         scheme.dispatch_requirements.deinit(self.gpa);
     }
     for (self.nested_schemes.items) |*schemes| schemes.deinit(self.gpa);
-    if (builtin.mode == .debug) for (&self.debug_pinned_vars.values) |*vars| vars.deinit(self.gpa);
     var position_values = self.nominal_positions.valueIterator();
     while (position_values.next()) |positions| if (positions.*) |items| self.gpa.free(items);
     var known_value_iter = self.hoist_known_values.iterator();
@@ -20791,7 +20800,7 @@ fn askAmbiguityPins(self: *Self, first_literal: usize, first_lambda: usize) Allo
 fn receiverIsPinned(self: *Self, var_: Var, by: PendingChoices.Pinned) Allocator.Error!bool {
     const pinned = try self.pending_choices.pins(self, var_, by);
     if (builtin.mode == .debug) {
-        const walked = self.debug_pinned_vars.getPtrConst(by).contains(self.types.resolveVar(var_).var_);
+        const walked = self.debug_pinned_vars.by.getPtrConst(by).contains(self.types.resolveVar(var_).var_);
         if (pinned != walked) base.invariant("the index and a walk disagree on what pins a receiver", .{});
     }
     return pinned or (by != .lambda_param and self.scheme_relation_reachable_vars.contains(self.types.resolveVar(var_).var_));
@@ -20815,7 +20824,7 @@ fn debugWalkPins(self: *Self, first_literal: usize, first_lambda: usize) Allocat
                 for (self.lambdaParamPatterns(params)) |param| try self.collectReachableVars(ModuleEnv.varFrom(param), &reached);
             }
         }
-        const vars = self.debug_pinned_vars.getPtr(by);
+        const vars = self.debug_pinned_vars.by.getPtr(by);
         vars.clearRetainingCapacity();
         var iter = reached.constKeyIterator();
         while (iter.next()) |var_| try vars.put(self.gpa, var_, {});
@@ -23339,6 +23348,7 @@ const InterfaceReach = struct {
     /// (`PendingChoices.askInterfaces`), or zero before the first.
     question: u32 = 0,
 
+    /// Free everything it holds.
     pub fn deinit(self: *InterfaceReach, gpa: Allocator) void {
         self.direct.deinit();
         self.interfaces.deinit(gpa);
