@@ -656,6 +656,7 @@ const CustomCase = enum {
     issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     issue_13209_try_exit_loop_state_in_registers,
+    issue_13998_list_set_inlined,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -1046,6 +1047,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_13443_type_checking_rss_window,
         .list_builtin_inlined,
         .issue_13209_try_exit_loop_state_in_registers,
+        .issue_13998_list_set_inlined,
         .native_build_thread_count_reproducible,
         .issue_12798_cache_determinism,
         .native_build_excerpt_round_trip,
@@ -2405,6 +2407,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: an annotated method alias (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/annotated_method_alias.roc", .stdout_exact = "8" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: an annotated method alias (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/annotated_method_alias.roc", .stdout_exact = "8" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: an annotated method alias (size, --specialize=no)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/annotated_method_alias.roc", .stdout_exact = "8" } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc test checks methods that all call each other", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/MethodsThatCallEachOther.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc runs methods that all call each other", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/MethodsThatCallEachOther.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "47" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports anonymous recursion reached through a method call (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/AnonymousRecursionThroughDispatch.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "anonymous recursion" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports anonymous recursion reached through a method call (specialize=no)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/AnonymousRecursionThroughDispatch.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "anonymous recursion" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test reports anonymous recursion reached through a method call on a flex receiver (specialize=yes)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/AnonymousRecursionThroughFlexDispatch.roc", .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "anonymous recursion" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
@@ -5097,6 +5101,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check generated module graph handles many imported files", .body = .{ .custom = .generated_graph_200_5 } },
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13998: a --opt=speed build inlines List.set in a helper a loop calls", .body = .{ .custom = .issue_13998_list_set_inlined } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc succeeds", .body = .{ .custom = .default_platform_build_x64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
@@ -8468,6 +8473,7 @@ fn runCustomCase(
         .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
+        .issue_13998_list_set_inlined => customIssue13998ListSetInlined(io, allocator, &env, &timer, timeout_ms),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
@@ -19068,6 +19074,95 @@ fn customLlvmObjectsLeaveOnlyRocSymbols(
                 .stderr_exact = "",
             })) |failure| return failure;
         }
+    }
+    return null;
+}
+
+/// A helper that overwrites four elements of the list it is given with
+/// `List.set`, called eight times per iteration of a loop. `orig` shares the
+/// list, so the first write copies it and every write checks at
+/// runtime whether the list is still shared.
+const issue_13998_app =
+    \\quarter : List(U32), U64, U64, U64, U64 -> List(U32)
+    \\quarter = |st, a, b, c, d| {
+    \\    var $st = st
+    \\    va = ($st.get(a) ?? 0).plus_wrap($st.get(b) ?? 0)
+    \\    vd = ($st.get(d) ?? 0).bitwise_xor(va)
+    \\    vc = ($st.get(c) ?? 0).plus_wrap(vd)
+    \\    vb = ($st.get(b) ?? 0).bitwise_xor(vc)
+    \\    $st = $st.set(a, va) ?? $st
+    \\    $st = $st.set(b, vb) ?? $st
+    \\    $st = $st.set(c, vc) ?? $st
+    \\    $st = $st.set(d, vd) ?? $st
+    \\    $st
+    \\}
+    \\
+    \\main! = |args| {
+    \\    var $s = List.repeat(args.len().to_u32_wrap(), 16)
+    \\    orig = $s
+    \\    var $r = 0
+    \\    while $r < 10 {
+    \\        $s = quarter($s, 0, 4, 8, 12)
+    \\        $s = quarter($s, 1, 5, 9, 13)
+    \\        $s = quarter($s, 2, 6, 10, 14)
+    \\        $s = quarter($s, 3, 7, 11, 15)
+    \\        $s = quarter($s, 0, 5, 10, 15)
+    \\        $s = quarter($s, 1, 6, 11, 12)
+    \\        $s = quarter($s, 2, 7, 8, 13)
+    \\        $s = quarter($s, 3, 4, 9, 14)
+    \\        $r = $r + 1
+    \\    }
+    \\    echo!((($s.get(0) ?? 0) + (orig.get(1) ?? 0)).to_str())
+    \\    Ok({})
+    \\}
+    \\
+;
+
+/// At `--opt=speed` every `List.set` in `issue_13998_app` is inlined, so its
+/// common path (a uniqueness check and a store) runs in the caller rather
+/// than behind a call: no code generated for the program calls
+/// `roc_builtins_list_set`.
+fn customIssue13998ListSetInlined(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const target = llvmRuntimeHostTarget() orelse
+        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "no native LLVM target for this host" };
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13998" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13998_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", "--keep-temp", target_arg, out_arg },
+        .roc_file = app_path,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+
+    const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target, .speed) catch |err|
+        return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
+        return customFailure(allocator, timer, "expected exactly one kept LLVM app object in {s}", .{env.dirs.roc_cache_dir});
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+    const object = object_symbols.read(allocator, bytes) catch |err|
+        return customFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+
+    const list_set = BuiltinFn.list_set.symbolName();
+    var list_set_calls: usize = 0;
+    for (object.references) |reference| {
+        if (std.mem.startsWith(u8, reference.source, "roc__p") and std.mem.endsWith(u8, reference.target, list_set)) list_set_calls += 1;
+    }
+    if (list_set_calls != 0) {
+        return customFailure(allocator, timer, "{s}: Roc procedures call {s} from {d} sites", .{ object_path, list_set, list_set_calls });
     }
     return null;
 }

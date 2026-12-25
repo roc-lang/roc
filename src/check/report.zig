@@ -2933,7 +2933,7 @@ pub const ReportBuilder = struct {
         const types_store = &self.module_env.types;
         const failed_fn = types_store.resolveVar(data.fn_var).var_;
         for (self.module_env.for_loop_dispatch_plans.items()) |plan| {
-            if (types_store.resolveVar(@fromBackingInt(@intCast(plan.iter_fn_var))).var_ != failed_fn) continue;
+            if (!types_store.callableHasRoot(@fromBackingInt(@intCast(plan.iter_fn_var)), failed_fn)) continue;
             const nominal = types_store.resolveVar(data.dispatcher_var).desc.content.unwrapNominalType() orelse return false;
             return nominal.ident.ident_idx.eql(self.module_env.idents.builtin_stream);
         }
