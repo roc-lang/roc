@@ -64680,7 +64680,7 @@ fn satisfyDerivedEqHashForShape(
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.resolveVar(blocking_var).var_ == self.types.resolveVar(receiver).var_)
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
             null
         else
             blocking_var;
