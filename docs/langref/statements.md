@@ -92,8 +92,9 @@ y = x + 1
 In contrast, this gives no error because all the assignments in the cycle are assigning to functions:
 
 ```roc
-x = |arg| if arg >= 1 { y(arg + 1) } else { 0 }
-y = |arg| if arg <= 9 { x(arg + 1) } else { 0 }
+x = |arg| if (arg >= 1) y(arg + 1) else 0
+
+y = |arg| if (arg <= 9) x(arg + 1) else 0
 ```
 
 ### Reassignment with `var` {#reassignment}
