@@ -1423,7 +1423,7 @@ const ValueFormImage = struct {
     /// points at.
     fn allocation(self: *ValueFormImage, dest: frozen_graph.Destination, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, size: usize, alignment: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!frozen_graph.Destination {
         self.allocations += 1;
-        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .count = element_count orelse 1, .kind = .value }, size, alignment, contains_refcounted, element_count);
+        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .extent = .of(.value, element_count orelse 1) }, size, alignment, contains_refcounted, element_count);
         try self.graph.relocate(dest, reserved.dest);
         return reserved.dest;
     }
