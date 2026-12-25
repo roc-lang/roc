@@ -409,7 +409,7 @@ pub const BackingOpenings = struct {
     fn templateUnchanged(self: *const BackingOpenings, store: *const TypesStore, recording: Recording) bool {
         for (self.pinned.items[recording.pinned_start..][0..recording.pinned_len]) |pinned| {
             const resolved = store.resolveVar(pinned.var_);
-            if (resolved.var_ != pinned.var_ or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
+            if (!resolved.isRootedAt(pinned.var_) or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
         }
         return true;
     }
@@ -861,6 +861,9 @@ pub const Instantiator = struct {
     /// (see `Check.instantiateVarPolarized`), or a variable substituted by
     /// variable (`Check.openNominalBackingFromTemplate`).
     shared_subtrees: []const SharedSubtree = &.{},
+    /// Copy frozen classes like any other. Set when the caller marks the copy
+    /// with something the frozen type does not record.
+    copy_frozen: bool = false,
     /// Share every leaf (flex, rigid, field presence, error) whatever its
     /// rank, copying only structure and resolving polarity markers. This is
     /// the shape of a where-method signature's per-use instantiation: the
@@ -898,6 +901,11 @@ pub const Instantiator = struct {
     /// tail position, where the row default closes it to the empty row
     /// (design.md "Methods On Open Rows").
     constrained_row_tail_copies: ?*DenseMap(Var, void) = null,
+    /// When set, the fresh copy of every record field kind whose source is
+    /// a flex variable (an undetermined kind, design.md "Field Kinds") is
+    /// appended here, so the checker's finalize sweep can commit a copy
+    /// nothing pins (`Check.defaultLiteralFieldKinds`).
+    field_kind_copies: ?*std.ArrayListUnmanaged(Var) = null,
     /// How to resolve polarity vars (see `PolarityVarBehavior`). `.close`
     /// reproduces the written (closed) row and is the safe default.
     polarity_var_behavior: PolarityVarBehavior = .close,
@@ -1558,6 +1566,18 @@ pub const Instantiator = struct {
             },
             .close, .preserve => {},
         }
+        // An instantiation's root belongs to the use that asked for it, which
+        // may reject or poison it. A frozen class admits neither, so the use
+        // gets an occurrence of its own.
+        if (!force_root_copy and !self.copy_frozen and self.opened_closed_exts == null) {
+            const root = self.store.resolveVarWord(initial_var);
+            if (root.word.flags().frozen and !self.var_map.contains(root.var_)) {
+                const occurrence = try self.store.freshFrozenOccurrence(root.var_);
+                try self.var_map.put(root.var_, occurrence);
+                self.shared_any = true;
+                return occurrence;
+            }
+        }
         const machine = self.scratch();
         const frames_base = machine.frames.items.len;
         const values_base = machine.value_stack.items.len;
@@ -1609,7 +1629,7 @@ pub const Instantiator = struct {
     /// `kept_row_tail` itself when it is that variable.
     fn requestRowExt(self: *Self, ext: Var) std.mem.Allocator.Error!bool {
         if (self.kept_row_tail) |row| {
-            if (self.store.resolveVar(ext).var_ == self.store.resolveVar(row).var_) {
+            if (self.store.sameVariable(ext, row)) {
                 try self.scratch().value_stack.append(self.store.gpa, row);
                 return true;
             }
@@ -1641,6 +1661,17 @@ pub const Instantiator = struct {
             }
         }
 
+        // Every copy of a frozen class would be the same ground type, and no
+        // write reaches it through another occurrence, so the class itself
+        // stands for the copy whatever the copy's rank behavior, named by its
+        // anchor. A copy that opens closed rows is not the same type, and
+        // neither is one the caller is about to mark (`copy_frozen`).
+        if (!force_root_copy and !self.copy_frozen and resolved.word.flags().frozen and self.opened_closed_exts == null) {
+            self.shared_any = true;
+            try machine.value_stack.append(self.store.gpa, resolved_var);
+            return true;
+        }
+
         // Ordinary instantiation shares every non-generalized var. A binding
         // explicitly classified as a scheme instead copies the non-generalized
         // structural nodes from which a generalized leaf is reachable, so
@@ -1661,7 +1692,8 @@ pub const Instantiator = struct {
             try machine.value_stack.append(self.store.gpa, resolved_var);
             return true;
         }
-        if (!force_root_copy and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
+        const copies_frozen = self.copy_frozen and resolved.word.flags().frozen;
+        if (!force_root_copy and !copies_frozen and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
             const copy_structure = self.copy_scheme_structure and !is_leaf and
                 !self.reach_known_empty and (machine.reach_state.?.get(resolved_var) orelse false);
             if (!copy_structure and !is_polarity_marker) {
@@ -2411,6 +2443,15 @@ pub const Instantiator = struct {
         }
     }
 
+    fn recordFieldKindCopy(self: *Self, source_kind: Var, fresh_kind: Var) std.mem.Allocator.Error!void {
+        const sink = self.field_kind_copies orelse return;
+        const source = self.store.resolveVar(source_kind);
+        if (source.desc.content != .flex) return;
+        const fresh = self.store.resolveVar(fresh_kind);
+        if (self.store.sameVariable(source_kind, fresh_kind)) return;
+        try sink.append(self.store.gpa, fresh.var_);
+    }
+
     fn recordConstrainedRowTailCopy(self: *Self, source_ext: Var, fresh_ext: Var) std.mem.Allocator.Error!void {
         const sink = self.constrained_row_tail_copies orelse return;
         const constraints = switch (self.store.resolveVar(source_ext).desc.content) {
@@ -2438,9 +2479,10 @@ pub const Instantiator = struct {
             const field = self.store.record_fields.get(@fromBackingInt(@intCast(@backingInt(source_fields.start) + i)));
             const fresh_type_var = machine.value_stack.items[vars_idx];
             vars_idx += 1;
-            const fresh_presence = if (field.presence.presenceVar()) |_| blk: {
+            const fresh_presence = if (field.presence.presenceVar()) |source_presence_var| blk: {
                 const fresh_presence_var = machine.value_stack.items[vars_idx];
                 vars_idx += 1;
+                try self.recordFieldKindCopy(source_presence_var, fresh_presence_var);
                 break :blk RecordField.Presence.unknown(fresh_presence_var, fresh_type_var);
             } else RecordField.Presence.required(fresh_type_var);
             try machine.pending_fields.append(self.store.gpa, RecordField{
