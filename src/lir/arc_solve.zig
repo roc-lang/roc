@@ -8917,14 +8917,13 @@ fn computeUniquenessDetailed(
         }
         destroyed.set(root);
     }
-    for (lent_fields.items) |lent| {
-        var root = lent.local;
+    for (lent_fields.items) |*lent| {
         var steps: usize = 0;
-        while (view_source[root].get()) |source| : (steps += 1) {
-            root = source;
+        while (view_source[lent.local].get()) |source| : (steps += 1) {
+            lent.local = source;
             if (steps > local_count) solveInvariant("ARC uniqueness view chain contained a cycle");
         }
-        if (field_fed.isSet(root)) try seed_masks.append(allocator, .{ .local = root, .mask = 0, .vetoed = lent.vetoed });
+        if (field_fed.isSet(lent.local)) try seed_masks.append(allocator, lent.*);
     }
 
     // born_unique: every definition is a birth or a settled pure alias, and
@@ -9071,8 +9070,10 @@ fn computeUniquenessDetailed(
 
     // Whether a value read out of another, or a value read out of that one,
     // can gain a holder: the read's binding holds a unit, or something
-    // consumes, retains or lends it. The fact climbs from each read value to
-    // the value it was read from.
+    // consumes, retains or lends it. The fact starts at the values lent to a
+    // callee that may keep one of their fields, and climbs from each read or
+    // viewing value to the value it was read from. Reads follow the reads
+    // they read through, so walking them backwards settles a chain at once.
     var shares_parts = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
     errdefer shares_parts.deinit(allocator);
     const Sharing = struct {
@@ -9101,10 +9102,12 @@ fn computeUniquenessDetailed(
         .destroyed = &destroyed,
         .shares_parts = &shares_parts,
     };
-    var sharing_changed = field_reads.items.len != 0 or mask_aliases.items.len != 0;
+    for (lent_fields.items) |lent| shares_parts.set(lent.local);
+    var sharing_changed = true;
     while (sharing_changed) {
         sharing_changed = false;
-        for (field_reads.items) |read| {
+        var reads_backwards = std.mem.reverseIterator(field_reads.items);
+        while (reads_backwards.next()) |read| {
             if (read.take or shares_parts.isSet(read.container) or !sharing.gainsHolder(read.target)) continue;
             shares_parts.set(read.container);
             sharing_changed = true;
@@ -9112,6 +9115,11 @@ fn computeUniquenessDetailed(
         for (mask_aliases.items) |alias| {
             if (shares_parts.isSet(alias.source) or !sharing.gainsHolder(alias.target)) continue;
             shares_parts.set(alias.source);
+            sharing_changed = true;
+        }
+        for (view_defs.items) |view| {
+            if (shares_parts.isSet(view.source) or !shares_parts.isSet(view.target)) continue;
+            shares_parts.set(view.source);
             sharing_changed = true;
         }
     }

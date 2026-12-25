@@ -8,7 +8,7 @@ make = |n| {
 	{ bytes: List.repeat(n.to_u8_wrap(), 100000), name: Str.repeat("a", size) }
 }
 
-# Enough work that calls of `grab` and `wrap` are not inlined.
+# Enough work that calls of the helpers are not inlined.
 pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
 
 grab = |s, n| {
@@ -35,6 +35,25 @@ store = |s, n| if n == 0 {
 	store(s, n - 1)
 }
 
+# Lends its record on to the helper that keeps the list.
+lend = |s, n| {
+	x = (n |> pad |> pad |> pad |> pad |> pad) + 0
+	if x == 77 {
+		[]
+	} else {
+		grab(s, n + 1)
+	}
+}
+
+lend_inner = |o, n| {
+	x = (n |> pad |> pad |> pad |> pad |> pad) + 0
+	if x == 77 {
+		[]
+	} else {
+		lend(o.inner, n + 1)
+	}
+}
+
 show = |old, new| "${(old.get(1) ?? 7).to_str()}/${(new.get(1) ?? 7).to_str()}"
 
 main! = |args| {
@@ -56,6 +75,14 @@ main! = |args| {
 	d_kept = [d.bytes]
 	d_new = d.bytes.set(1, 9)?
 
-	echo!("${show(a_kept, a_new)} ${show(b_kept, b_new)} ${show(c_kept.get(0)?, c_new)} ${show(d_kept.get(0)?, d_new)}")
+	e = make(n)
+	e_kept = lend(e, n)
+	e_new = e.bytes.set(1, 9)?
+
+	f = { inner: make(n), extra: List.repeat(n, 1000) }
+	f_kept = lend_inner(f, n)
+	f_new = f.inner.bytes.set(1, 9)?
+
+	echo!("${show(a_kept, a_new)} ${show(b_kept, b_new)} ${show(c_kept.get(0)?, c_new)} ${show(d_kept.get(0)?, d_new)} ${show(e_kept, e_new)} ${show(f_kept, f_new)}")
 	Ok({})
 }

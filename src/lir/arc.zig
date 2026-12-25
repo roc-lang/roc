@@ -12767,10 +12767,12 @@ test "RC field take waits for a call forwarding to an owned position that takes 
     try testing.expectEqual(@as(usize, 1), try retainsBeforeOwningForward(0));
 }
 
-/// Builds `caller() { pair = make(); n = helper(pair); grown = append(pair.0, 5);
-/// {grown, n} }`, where `helper(p) = p.field` returns a list of the pair it is
-/// lent, and returns the uniqueness claims of the append.
-fn appendClaimsAfterHelperKeeps(field: u32) Allocator.Error!u64 {
+/// Builds `caller() { pair = make(); kept = helper(pair); grown = append(pair.0, 5);
+/// kept.0[0]; grown }`, where `helper(p) = {p.field, []}` keeps a list of the
+/// pair it is lent, and returns the uniqueness claims of the append. With
+/// `through`, the caller lends the pair to a procedure that lends it on to
+/// `helper`.
+fn appendClaimsAfterHelperKeeps(field: u32, through: bool) Allocator.Error!u64 {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -12782,30 +12784,46 @@ fn appendClaimsAfterHelperKeeps(field: u32) Allocator.Error!u64 {
 
     const helper_param = try f.local(f.pair_list);
     const helper_kept = try f.local(f.list_i64);
-    const helper = try f.addProc(&.{helper_param}, try f.assignRefField(helper_kept, helper_param, field, try f.ret(helper_kept)), f.list_i64);
+    const helper_other = try f.local(f.list_i64);
+    const helper_result = try f.local(f.pair_list);
+    const helper_build = try f.assignStruct(helper_result, &.{ helper_kept, helper_other }, try f.ret(helper_result));
+    const helper_body = try f.assignRefField(helper_kept, helper_param, field, try f.assignList(helper_other, &.{}, helper_build));
+    var helper = try f.addProc(&.{helper_param}, helper_body, f.pair_list);
+    if (through) {
+        const param = try f.local(f.pair_list);
+        const lent_on = try f.local(f.pair_list);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{ .target = lent_on, .proc = helper, .args = try f.span(&.{param}), .next = try f.ret(lent_on) } }, .test_fixture);
+        helper = try f.addProc(&.{param}, call, f.pair_list);
+    }
 
     const pair = try f.local(f.pair_list);
-    const kept = try f.local(f.list_i64);
+    const kept = try f.local(f.pair_list);
+    const kept_list = try f.local(f.list_i64);
     const list = try f.local(f.list_i64);
     const elem = try f.local(.i64);
     const grown = try f.local(f.list_i64);
-    const result = try f.local(f.pair_list);
-    const build = try f.assignStruct(result, &.{ grown, kept }, try f.ret(result));
-    const append = try f.assignLowLevel(grown, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build);
+    const read_kept = try f.assignRefField(kept_list, kept, 0, try f.readFirstElement(kept_list, try f.ret(grown)));
+    const append = try f.assignLowLevel(grown, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), read_kept);
     const read = try f.assignRefField(list, pair, 0, try f.assignI64(elem, 5, append));
     const call_helper = try f.store.addCFStmt(.{ .assign_call = .{ .target = kept, .proc = helper, .args = try f.span(&.{pair}), .next = read } }, .test_fixture);
     const call_make = try f.store.addCFStmt(.{ .assign_call = .{ .target = pair, .proc = make, .args = .empty(), .next = call_helper } }, .test_fixture);
-    _ = try f.addProc(&.{}, call_make, f.pair_list);
+    _ = try f.addProc(&.{}, call_make, f.list_i64);
     try f.run();
     return f.uniqueArgsFor(grown);
 }
 
 test "RC a field a helper kept from its lent record is checked before it is updated" {
-    try testing.expectEqual(@as(u64, 0), try appendClaimsAfterHelperKeeps(0));
+    try testing.expectEqual(@as(u64, 0), try appendClaimsAfterHelperKeeps(0, false));
+}
+
+test "RC a field kept by a helper that a helper lends its record on to is checked before it is updated" {
+    try testing.expectEqual(@as(u64, 0), try appendClaimsAfterHelperKeeps(0, true));
 }
 
 test "RC a field beside the one a helper kept from its lent record is updated without a check" {
-    try testing.expectEqual(@as(u64, 1), try appendClaimsAfterHelperKeeps(1));
+    for ([_]bool{ false, true }) |through| {
+        try testing.expectEqual(@as(u64, 1), try appendClaimsAfterHelperKeeps(1, through));
+    }
 }
 
 test "RC field updated after a call that owns only another field of its container is never retained" {
@@ -21415,9 +21433,9 @@ test "RC specialization: a whole move that gives its callee the only unit of a f
 }
 
 /// Lends field 1 of a pair to `leaf(p, l)` beside the pair itself, where
-/// `leaf` consumes `p.0` and reads `p.1` only if `reads_lent`. Returns how
-/// many retains the caller pays, all of them of field 1.
-fn retainsLendingFieldBesidePair(reads_lent: bool) (Allocator.Error || error{ MissingProcBody, TestExpectedEqual, TestUnexpectedResult })!usize {
+/// `leaf` consumes `p.0` and reads `p.1` only if `reads_lent`. Returns the
+/// field the caller retains before the call, if any.
+fn fieldRetainedLendingBesidePair(reads_lent: bool) (Allocator.Error || error{ MissingProcBody, TestExpectedEqual, TestUnexpectedResult })!?u32 {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
 
@@ -21472,17 +21490,15 @@ fn retainsLendingFieldBesidePair(reads_lent: bool) (Allocator.Error || error{ Mi
     try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
     try testing.expectEqual(@as(usize, 0), f.countRc(pair, .incref));
     const emitted = f.store.getProcSpecImmediate(caller).body.get() orelse return error.MissingProcBody;
-    if (f.countIncrefs() == 0) return 0;
-    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, emitted));
-    return f.countIncrefs();
+    return suppliedFieldRetainedBeforeCall(&f, emitted);
 }
 
 test "RC specialization: a record lent beside a borrow of its other field still feeds its callee's take" {
-    try testing.expectEqual(@as(usize, 1), try retainsLendingFieldBesidePair(true));
+    try testing.expectEqual(@as(?u32, 1), try fieldRetainedLendingBesidePair(true));
 }
 
 test "RC specialization: a field lent beside its record is never retained for a callee that does not read it there" {
-    try testing.expectEqual(@as(usize, 0), try retainsLendingFieldBesidePair(false));
+    try testing.expectEqual(@as(?u32, null), try fieldRetainedLendingBesidePair(false));
 }
 
 test "RC specialization: owned-only field takes from different parameters into one join parameter" {
@@ -21819,11 +21835,11 @@ fn linearFixtureNext(stmt: LIR.CFStmt) error{TestUnexpectedResult}!LIR.CFStmtId 
     return error.TestUnexpectedResult;
 }
 
-/// The field index of the one supply read and retain ARC emitted on the
-/// straight line from `start` to the first direct call, for tests of the
+/// The field index of the at most one supply read and retain ARC emitted on
+/// the straight line from `start` to the first direct call, for tests of the
 /// fields a container raises for itself at a whole-move site. Nothing is
 /// released on that line.
-fn suppliedFieldRetainedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!u32 {
+fn suppliedFieldRetainedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error{ TestUnexpectedResult, TestExpectedEqual }!?u32 {
     var cursor = start;
     var supplied: ?struct { temp: LIR.LocalId, field: u32 } = null;
     var retained: usize = 0;
@@ -21847,8 +21863,12 @@ fn suppliedFieldRetainedBeforeCall(f: *const ArcTest, start: LIR.CFStmtId) error
             cursor = try linearFixtureNext(stmt);
         }
     }
+    const field = (supplied orelse {
+        try testing.expectEqual(@as(usize, 0), retained);
+        return null;
+    }).field;
     try testing.expectEqual(@as(usize, 1), retained);
-    return supplied.?.field;
+    return field;
 }
 
 test "RC a record moved into a call releases the fields nothing reads afterwards before the call" {
@@ -21881,7 +21901,7 @@ test "RC a record moved into a call releases the fields nothing reads afterwards
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
     try testing.expectEqual(@as(usize, 1), f.countAllRc());
-    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(?u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record bound to an owned alias for a call releases its unread fields at the binding" {
@@ -21916,7 +21936,7 @@ test "RC a record bound to an owned alias for a call releases its unread fields 
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
     try testing.expectEqual(@as(usize, 1), f.countAllRc());
-    try testing.expectEqual(@as(u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(?u32, 1), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 test "RC a record moved into a call keeps the field read afterwards shared with the callee" {
@@ -21948,7 +21968,7 @@ test "RC a record moved into a call keeps the field read afterwards shared with 
     try f.expectRc(pair, 0, 0, 0);
     try f.expectRc(kept, 0, 0, 0);
     try testing.expectEqual(@as(usize, 1), f.countAllRc());
-    try testing.expectEqual(@as(u32, 0), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
+    try testing.expectEqual(@as(?u32, 0), try suppliedFieldRetainedBeforeCall(&f, f.procBody()));
 }
 
 /// The position, on the straight line from `start`, of the first `decref`
