@@ -19745,14 +19745,18 @@ fn canonicalizePatternInGroup(
                 });
                 try stacks.push(.parse, frame_allocator, sub_pattern_idx);
             } else {
-                // Simple case: Create the RecordDestruct for this field
-                const duplicate_binder = try self.claimPatternBinder(field_name_ident, field_region);
+                // Simple case: Create the RecordDestruct for this field.
+                // A label spelled like a `var` already has a parse error, and
+                // renaming the binder alone would change which field it reads,
+                // so it gets no further naming diagnostics.
+                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
+                const duplicate_binder = if (label_is_var_spelled)
+                    try self.claimPatternBinderName(field_name_ident, field_region)
+                else
+                    try self.claimPatternBinder(field_name_ident, field_region);
                 const adopted_binder = if (duplicate_binder == null) try self.adoptForwardBinder(field_name_ident, field_region) else null;
                 const assign_pattern_idx = duplicate_binder orelse adopted_binder orelse
                     try self.env.addPattern(Pattern{ .assign = .{ .ident = field_name_ident } }, field_region);
-                // A label spelled like a `var` already has a parse error, and
-                // renaming the binder alone would change which field it reads.
-                const label_is_var_spelled = nameIsVarSpelling(self.env.getIdent(field_name_ident));
                 if (adopted_binder != null and !label_is_var_spelled) {
                     try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
                 }
@@ -20139,6 +20143,12 @@ fn claimPatternBinder(self: *Self, ident: Ident.Idx, region: Region) std.mem.All
     if (self.var_binder_position != null and self.bindsVar(ident)) {
         return try self.rejectVarBinder(ident, region);
     }
+    return try self.claimPatternBinderName(ident, region);
+}
+
+/// Claims `ident` for the open pattern binder group, reporting only a name
+/// already bound in the group.
+fn claimPatternBinderName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!?Pattern.Idx {
     for (self.pattern_binders.items[self.pattern_binder_group_start..]) |binder| {
         if (binder.ident.eql(ident)) {
             return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .duplicate_pattern_binder = .{

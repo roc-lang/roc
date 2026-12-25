@@ -3134,14 +3134,14 @@ test "optional record field access tokenization" {
     try testTokenization(gpa, "record.?field(", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .NoSpaceOpenRound });
     try testTokenization(gpa, "record.?field-1", &.{ .LowerIdent, .NoSpaceDotQuestionLowerIdent, .OpBinaryMinus, .Int });
 
-    // Only the adjacent `.?lowercase` spelling forms the composite token.
+    // Only the adjacent `.?lowercase` spelling (or `.?$name` and `.?_$name`,
+    // which the parser rejects as field names) forms the composite token.
     // Keeping malformed boundaries split gives the parser precise tokens for
     // its optional-access diagnostic and recovery.
     try testTokenization(gpa, "record.?", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion });
     try testTokenization(gpa, "record.?Field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .UpperIdent });
     try testTokenization(gpa, "record.?0", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .Int });
     try testTokenization(gpa, "record.?_field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .NamedUnderscore });
-    try testTokenization(gpa, "record.?$field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.? field", &.{ .LowerIdent, .Dot, .NoSpaceOpQuestion, .LowerIdent });
     try testTokenization(gpa, "record. ?field", &.{ .LowerIdent, .Dot, .OpQuestion, .LowerIdent });
     try testTokenization(gpa, "record.??field", &.{ .LowerIdent, .Dot, .OpDoubleQuestion, .LowerIdent });

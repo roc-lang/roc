@@ -869,7 +869,7 @@ test "dollar-prefixed record field names are rejected with a single diagnostic" 
     for ([_]Case{
         .{ .source = "{ $field : \"value\" }", .parse = expr },
         .{ .source = "{ _$field : \"value\" }", .parse = expr },
-        .{ .source = "{ $field }", .parse = expr },
+        .{ .source = "{ $field, other }", .parse = expr },
         .{ .source = "{ ..base, $field: 1 }", .parse = expr },
         .{ .source = "value : { $field : Str }", .parse = statement },
         .{ .source = "value : { _$field : Str }", .parse = statement },
