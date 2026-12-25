@@ -136,8 +136,10 @@ test "every comparison of a type with an incomparable component is rejected" {
     );
     defer env.deinit();
     try testing.expect(try env.typeProblemCount() >= 1);
-    // Each comparison is retired, whether or not its report is a repeat.
-    try testing.expectEqual(2, env.checker.cir.rejectedStaticDispatches().len / 2);
+    // Neither comparison is lowered, whether or not its report is a repeat.
+    for ([_][]const u8{ "first", "second" }) |name| {
+        try testing.expect(try env.lambdaBodyFinalExpr(name) == .e_runtime_error);
+    }
 }
 
 test "derived is_eq in a generic function requires is_eq of its type variable" {
