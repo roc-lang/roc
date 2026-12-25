@@ -11897,7 +11897,7 @@ cursor** `(contract_view, contract_derivation, checked_ty)`:
   `(target_view, target_derivation, target_derivation.shape_ty)`.
 - Phase A walks `CheckedCodecCursor` in lockstep with the specialization graph
   for preparation, `ParserPrecomputedPlan`, `SerializationPlanInputs`, and
-  `codecFieldTypeIsSupported`, keying every `seen_types` set and cycle stack by
+  `assertCodecTypeIsSupported`, keying every `seen_types` set and cycle stack by
   checked cursor modulo transparent aliases rather than by sealed `TypeId`. An
   active contract recursion stack keyed by derivation and forwarded evidence
   identity terminates nested structural activation on cycles.
@@ -11992,9 +11992,9 @@ distinct cursor-specialized helpers separate. For a self-recursive nominal such
 as `Tree(k)` (or mutually recursive nominals), a recursive occurrence inside the
 backing encounters its `.nested_transition` to `(target_view, target_derivation,
 target_derivation.shape_ty)`—the exact cursor of the helper already reserved on
-entry—and emits a call to that reserved helper definition. Structural support
-checks (`codec_support_path`) and precomputed-plan walks likewise key visited
-sets and paths by checked cursor modulo transparent aliases, terminating on
+entry—and emits a call to that reserved helper definition. The debug-only
+structural support check (`assertCodecTypeIsSupported`) and precomputed-plan
+walks likewise key visited sets by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
 independent. A parser's optional field slot and the value it holds are at one
 checked cursor, so these walks unwrap the slot before they record the cursor.
@@ -32471,71 +32471,83 @@ exactly.
 
 A whole use can give fields up too. An owned direct-call position, or an owned
 same-value binding, that receives the container while the container is read
-again afterwards cannot move it: the receiver gets a retained unit of every
-field and the container keeps its own. A field of the container's unit that
-nothing observes after that statement is dead there, but left to the
-container's ordinary release it stays shared until the container's last read,
-and the receiver copies a list only it uses: `a2 = push_a(s, 3)` followed by a
-read of `s.b` appends to a copy of `s.a`. A borrowed call position whose
-callee's owned variant takes a field receives the container the same way in
-that variant: where a site there commits, ARC demands the owned variant at the
-call, retains the container whole for it, and releases the masked fields
-first. Such a site commits only where its mask feeds the variant's take (see
-below), since otherwise the variant would gain nothing. Each such statement is
-a whole-move site, and its mask is the container's fields with no later observation on any
-path: no field read, no mention of a borrowed read's forest or of a lent
-result, no other whole use. The mask also leaves out every field another
-operand of the same statement reads through such a borrow: `build(s, s.a, 0)`
-lends `s.a` to the callee beside `s`, so the container keeps its own unit of
-`s.a` while the callee runs, and the callee's unit is never the only one that
-borrow relies on, while `s.b`, which nothing else reads, is still given up. The mask comes from the same backward observation
-solution that demotes takes, so a site in a loop that does not re-run the
-container's definition observes itself and gives nothing up, and a field read
-again after the call stays shared, as it must. A container with no
-observation after the site is not retained for it and has no site. A read of
-the container's scalar bytes observes no stored unit, but it does keep the
-container read; such reads are observed under one spare mask bit, so a
-container read only for a number afterwards still gives up every stored
-field, and a container whose pieces fill the mask treats every site as read
-again. Sites are solved for struct containers, held views and projected
-containers alike. A tag union's payload view has none. A container nothing
-takes from commits a plan for its sites alone only when it holds its unit in
-every emission, or when one of its sites feeds a take: a borrowed parameter
-would otherwise earn an owned variant whose one difference is where a
-retained unit is released. The sites of an owned-only container apply only in
-the emissions that bind its root owned; in any other the operand keeps its
-ordinary whole retain, or its borrow at a borrowed position, as the container
-keeps its whole release. Each parameter position records the slots of its
-layout whose units an emission owning it takes: the pieces its own plan
-takes, the pieces its sites release early into a callee position that takes
-them, and, through a whole forward at the parameter's last use, what that
-callee position takes. A site feeds a take when the callee is solved in an
-earlier component and some piece its mask releases overlaps those slots of
-the receiving position; the receiver then holds the only unit of a field it
-takes, which is what the owned variant exists for. A fresh struct
-that stores the container whole is a site too, at the field holding it: the
-aggregate owns what it stores, so the field is an owned position, whether
-lowering stores the container itself or an owned binding of it. Low-level
-operands reach this rule through the owned binding lowering gives them; a
-borrowed operand retained directly at a low-level position keeps its whole
-retain.
+again afterwards needs a unit while the container keeps one. Retaining the
+whole container would give the receiver and the container a unit of every
+field, so a field nothing observes after that statement would stay shared until
+the container's last read, and the receiver would copy a list only it uses:
+`a2 = push_a(s, 3)` followed by a read of `s.b` would append to a copy of
+`s.a`. A borrowed call position whose callee's owned variant takes a field
+receives the container the same way in that variant: where a site there
+commits, ARC demands the owned variant at the call and passes it the
+container's unit. Such a site commits only where its mask feeds the variant's
+take (see below), since otherwise the variant would gain nothing. Each such
+statement is a whole-move site, and its mask is the container's fields with no
+later observation on any path: no field read, no mention of a borrowed read's
+forest or of a lent result, no other whole use. The mask also leaves out every
+field another operand of the same statement reads through such a borrow:
+`build(s, s.a, 0)` lends `s.a` to the callee beside `s`, so the container keeps
+its own unit of `s.a` while the callee runs, and the callee's unit is never the
+only one that borrow relies on, while `s.b`, which nothing else reads, is still
+given up. The mask comes from the same backward observation solution that
+demotes takes, so a site in a loop that does not re-run the container's
+definition observes itself and gives nothing up, and a field read again after
+the call stays shared, as it must. A container with no observation after the
+site is not retained for it and has no site. A read of the container's scalar
+bytes observes no stored unit, but it does keep the container read; such reads
+are observed under one spare mask bit, so a container read only for a number
+afterwards still gives up every stored field, and a container whose pieces fill
+the mask treats every site as read again. Sites are solved for struct
+containers, held views and projected containers alike. A tag union's payload
+view has none. A container nothing takes from commits a plan for its sites
+alone only when it holds its unit in every emission, or when one of its sites
+feeds a take: a borrowed parameter would otherwise earn an owned variant whose
+one difference is where a retained unit is released. The sites of an owned-only
+container apply only in the emissions that bind its root owned; in any other
+the operand keeps its ordinary whole retain, or its borrow at a borrowed
+position, as the container keeps its whole release. Each parameter position
+records the slots of its layout whose units an emission owning it takes: the
+pieces its own plan takes, the pieces its sites give up to a callee position
+that takes them, and, through a whole forward at the parameter's last use, what
+that callee position takes. A site feeds a take when the callee is solved in an
+earlier component and some piece its mask gives up overlaps those slots of the
+receiving position; the receiver then holds the only unit of a field it takes,
+which is what the owned variant exists for. A fresh struct that stores the
+container whole is a site too, at the field holding it: the aggregate owns what
+it stores, so the field is an owned position, whether lowering stores the
+container itself or an owned binding of it. Low-level operands reach this rule
+through the owned binding lowering gives them; a borrowed operand retained
+directly at a low-level position keeps its whole retain.
 
-Emission applies a site only where it actually retains: the container is in
-the path state with every field, the call does not replace the frame, no
+Emission applies a site only where it would otherwise retain: the container is
+in the path state with every field, the call does not replace the frame, no
 outcome receipt covers the position, and no other operand of the statement
 borrows from the container through an extra anchor of a borrow with several
 lenders (see Borrows Beyond One Lender). Dismantle analysis follows each
-borrow's solved lender chain, so it cannot name the fields such a borrow
-reads, and the callee could release its unit of one while that operand still
-reads it. Emission then pays the ordinary whole retain,
-releases the masked fields from the container's own unit before the receiver
-runs (after a struct site's store and its retain, since the struct runs no
-code), and continues with the remaining fields as the container's residual.
-The RC statements are the ones the container's death would have emitted for
-those fields; only their position changes, from after the receiver to before
-it. The certifier needs no rule for it: a retained aggregate that dismantles
-one unit while an intact surplus unit is consumed whole is a form it already
-certifies.
+borrow's solved lender chain, so it cannot name the fields such a borrow reads,
+and the callee could release its unit of one while that operand still reads it.
+At a site the receiver takes the container's original unit, and the container
+keeps a second unit of only the fields outside the mask. Emission raises those
+fields one by one before the receiver runs: it reads each kept field with a
+supply stamp and retains the read, and a struct field holding only some kept
+slots is itself read with a supply stamp and raised field by field. The masked
+fields are never raised, so the receiver holds their only unit, and the
+container continues with the kept fields as its residual. A container that
+keeps no field (it is read afterwards only for scalars) raises nothing, and its
+original unit simply moves. A struct site's position is stored without a
+retain, like a dying operand's.
+
+The certifier credits each supply retain to the container its supply chain
+was read from, never to the read. The retain is a real unit of exactly the
+slots the read reaches, so the container holds one more unit of those slots:
+an undismantled container gains a further unit with every other slot claimed,
+and a dismantling container's claims give those slots back. After a site's
+supply retains the container therefore holds its original unit intact and a
+second unit missing exactly the masked fields. The receiver consumes the
+intact unit (an intact surplus unit consumed whole), and the second unit is
+the container's residual, released field by field at its death like any other
+dismantled unit. A supply retain is valid only as a retain of one unit, on a
+struct field of a container that is not conditional, and a refill only of
+slots the dismantling unit has claimed.
 
 A field can also die while its container lives on with no whole use at all.
 `{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and
@@ -35327,6 +35339,24 @@ part at its own layout through the read's const plan, tags matched by name.
 No second description of the producer's layout is stored: layout is a
 function of type and pointer width only, and a debug compiler asserts that
 the committed layout's digest is the image's.
+
+A compile-time evaluation publishes each completed root to the shared slots
+later roots of the same evaluation read (Demand-Driven Compile-Time
+Evaluation). A root stored as an image at the layout it was evaluated at (no
+stored shape, `ConstRootPlan.stored`, and a 64-bit evaluation) is published
+as that image is read: its root bytes and one node holding the block
+(`NativeRootExport.slotFromImage`), so publishing walks no evaluator memory
+again. Every other root is frozen from evaluator memory
+(`NativeRootExport.freezeRootIntoSlot`), with every data allocation it
+reaches in one block node behind its static header, and each erased
+callable's allocation a node of its own, after which an in-process loader
+reserves the callable's inline context. Either way a published root has a
+number of static data nodes independent of how many allocations it holds.
+The image's own pass (`frozen_graph.ImageGraph`) records, as it writes each
+pointer word, the allocation the word lies in and the one it points at, so
+merging equal allocations and laying them out again reads those indices
+rather than searching for them, and keeps no copy of any allocation's
+content.
 
 Reads of number roots, discriminant-only tags and strings stay literals in
 LIR (range proving, branch folding and overflow elision read them). A reader
