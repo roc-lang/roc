@@ -17773,9 +17773,12 @@ renamed one for one, and wherever two paired variables have a requirement of the
 same name, those requirements have the same structure
 (`heldDispatchSelectionInforms`). That edge went through the same method and the
 same requirements beneath it and learned nothing about its own types, and the
-held one would do the same. Every drain ends by releasing the held edges that no
-longer meet this, one at a time, and processes each before looking for another,
-so a drain leaves the types solved exactly as far as it would without holding.
+held one would do the same. An edge that does not
+meet this when it is processed selects its target at once. A later relation can
+solve the selected edge's types and not the held one's, so every drain ends by
+releasing the held edges that no longer meet it, one at a time, and processes
+each before looking for another: a drain leaves the types solved exactly as far
+as it would without holding.
 A call drains between its arguments and before its result relates to anything
 whenever an edge is held.
 

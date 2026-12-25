@@ -3165,6 +3165,7 @@ const SharedDispatchEdge = struct {
 /// The selection a held relation has yet to make.
 const HeldDispatchState = struct {
     receiver_var: Var,
+    parent_constraint_fn_var: ?Var,
     target: DerivationTarget,
     scheme_root: Var,
 };
@@ -61186,8 +61187,9 @@ const DischargedObligation = union(enum) {
 };
 
 /// POLICY: recursive dispatch (design.md). Close an edge on another edge of
-/// its derivation that already discharges the same obligation, so a
-/// derivation selects each state once however many paths reach it.
+/// its derivation, one that is not its ancestor, that already discharges the
+/// same obligation, so a derivation selects each state once however many paths
+/// reach it.
 fn closeOnDischargedObligation(
     self: *Self,
     dispatcher_var: Var,
@@ -61231,7 +61233,8 @@ fn closeOnDischargedObligation(
         // An edge selected while the binding was still being checked can hold
         // an instance of its predeclared scheme.
         if (edge.scheme_var.get() != scheme_root or
-            self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
+            self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
+            self.dispatchEdgeIsAncestor(entry.edge, parent_constraint_fn_var)) continue;
         switch (try self.matchDispatchStates(edge, dispatcher_var, constraint.fn_var)) {
             .same => break entry.*,
             .unsolved => found = .unsolved,
@@ -61289,7 +61292,8 @@ fn unlistLastSharedDispatchEdge(self: *Self) void {
 }
 
 /// Hold back an obligation whose state may yet match a selected one. False
-/// when the drain released it to select its target as it stands.
+/// when selecting its target could teach something about its types, or the
+/// drain released it to select its target as it stands.
 fn holdDispatchSelection(
     self: *Self,
     drain: *StaticDispatchDrain,
@@ -61306,15 +61310,18 @@ fn holdDispatchSelection(
         drain.entry_selects_unsolved = false;
         return false;
     }
-    try self.held_dispatch_states.put(self.gpa, constraint.fn_var, .{
+    const state: HeldDispatchState = .{
         .receiver_var = dispatcher_var,
+        .parent_constraint_fn_var = parent_constraint_fn_var,
         .target = .{
             .root = self.derivationRootAbove(parent_constraint_fn_var).?,
             .binding = dispatchReplayBinding(method_lookup),
             .method_name = constraint.fn_name,
         },
         .scheme_root = try self.selectedMethodScheme(method_lookup, predeclared_scheme_for_method),
-    });
+    };
+    if (!try self.dispatchStateIsRestated(state, constraint.fn_var)) return false;
+    try self.held_dispatch_states.put(self.gpa, constraint.fn_var, state);
     drain.entry_is_held = true;
     return true;
 }
@@ -61331,16 +61338,23 @@ fn heldDispatchSelectionInforms(self: *Self, held: DeferredConstraintCheck) Allo
         const state = self.held_dispatch_states.get(constraint.fn_var) orelse continue;
         if (self.dispatch_target_instantiation_by_fn_var.contains(constraint.fn_var)) continue;
         if (self.staticDispatchConstraintIsInactive(constraint)) return true;
-        var next: collections.OptionalU32 = .of(self.derivation_target_heads.get(state.target));
-        const restated = while (next.get()) |index| {
-            const entry = self.derivation_target_edges.items[index];
-            next = entry.previous;
-            const edge = self.dispatch_target_instantiations.items[entry.edge];
-            if (edge.scheme_var.get() != state.scheme_root or
-                self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
-            if (try self.dispatchStateRestates(edge, state.receiver_var, constraint.fn_var)) break true;
-        } else false;
-        if (!restated) return true;
+        if (!try self.dispatchStateIsRestated(state, constraint.fn_var)) return true;
+    }
+    return false;
+}
+
+/// Whether a selected edge of the same target still has a held relation's
+/// state up to renaming (`dispatchStateRestates`).
+fn dispatchStateIsRestated(self: *Self, state: HeldDispatchState, constraint_fn_var: Var) Allocator.Error!bool {
+    var next: collections.OptionalU32 = .of(self.derivation_target_heads.get(state.target));
+    while (next.get()) |index| {
+        const entry = self.derivation_target_edges.items[index];
+        next = entry.previous;
+        const edge = self.dispatch_target_instantiations.items[entry.edge];
+        if (edge.scheme_var.get() != state.scheme_root or
+            self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
+            self.dispatchEdgeIsAncestor(entry.edge, state.parent_constraint_fn_var)) continue;
+        if (try self.dispatchStateRestates(edge, state.receiver_var, constraint_fn_var)) return true;
     }
     return false;
 }
@@ -61415,6 +61429,19 @@ fn dispatchStateRestates(self: *Self, edge: DispatchTargetInstantiation, dispatc
         }
         if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return false;
     }
+}
+
+/// Whether an edge whose parent is `parent_constraint_fn_var` is beneath
+/// `edge`. How a state relates to its ancestors' is for the repeated-state
+/// and growth rules alone to judge.
+fn dispatchEdgeIsAncestor(self: *const Self, edge: u32, parent_constraint_fn_var: ?Var) bool {
+    var ancestor_fn = parent_constraint_fn_var;
+    while (ancestor_fn) |fn_var| {
+        const ancestor = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return false;
+        if (ancestor == edge) return true;
+        ancestor_fn = self.dispatch_target_instantiations.items[ancestor].parent_constraint_fn_var.get();
+    }
+    return false;
 }
 
 /// The root of the derivation that an edge whose parent is
