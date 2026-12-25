@@ -460,6 +460,9 @@ const Terminal = struct {
     extern "c" fn pause() c_int;
     extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 
+    /// `TIOCSCTTY`, whose Darwin value the standard library does not declare.
+    const take_controlling_terminal = if (builtin.os.tag.isDarwin()) 0x20007461 else posix.T.IOCSCTTY;
+
     const exit_process_group = 10;
     const exit_only_roc = 11;
 
@@ -476,7 +479,7 @@ const Terminal = struct {
         if (std.c.setsid() == -1) std.c._exit(1);
         const fd = std.c.open(path, .{ .ACCMODE = .RDWR });
         if (fd == -1) std.c._exit(2);
-        if (std.c.ioctl(fd, posix.T.IOCSCTTY, @as(c_int, 0)) == -1) std.c._exit(3);
+        if (std.c.ioctl(fd, take_controlling_terminal, @as(c_int, 0)) == -1) std.c._exit(3);
         for ([_]posix.SIG{ .INT, .HUP }) |signal| posix.sigaction(signal, &.{
             .handler = .{ .sigaction = &reportRecipient },
             .mask = posix.sigemptyset(),
