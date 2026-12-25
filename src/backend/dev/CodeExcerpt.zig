@@ -19,7 +19,8 @@
 //!
 //! `verifyRoundTrip` is the gate for the format: a program assembled from its
 //! own excerpts must produce the same bytes, relocations, and unwind records
-//! as compiling it directly.
+//! as compiling it directly, or the same excerpts when the image holds branch
+//! islands, which belong to a placement.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -2554,7 +2555,9 @@ pub const RoundTripError = ExtractError || AssembleError || error{
 
 /// Assemble `original`'s excerpts into `fresh` (an open code generator built
 /// with the same inputs) and check that the two agree on code bytes,
-/// relocations, unwind records, and region layout.
+/// relocations, unwind records, and region layout. Each placement lays out
+/// branch islands for itself, so an image with any is compared by the
+/// excerpts the two hold instead.
 pub fn verifyRoundTrip(
     comptime CG: type,
     allocator: Allocator,
@@ -2583,6 +2586,21 @@ pub fn verifyRoundTrip(
 
     try assemble(CG, allocator, fresh, &set, proc_specs, &helper_keys);
     try fresh.finishImage();
+
+    if (hasBranchIsland(CG, original.codeRegions()) or hasBranchIsland(CG, fresh.codeRegions())) {
+        var fresh_set = try extract(CG, allocator, fresh, proc_specs, layout_store, string_exports, &.{}, &.{});
+        defer fresh_set.deinit();
+        if (set.excerpts.len != fresh_set.excerpts.len) {
+            std.debug.print("ROUNDTRIP excerpt count mismatch: original {d}, fresh {d}\n", .{ set.excerpts.len, fresh_set.excerpts.len });
+            return error.RoundTripMismatch;
+        }
+        for (set.excerpts, fresh_set.excerpts, 0..) |lhs, rhs, index| {
+            if (sameCode(lhs, rhs)) continue;
+            std.debug.print("ROUNDTRIP excerpt mismatch: {s} excerpt {d} of {d}\n", .{ @tagName(lhs.kind), index, set.excerpts.len });
+            return error.RoundTripMismatch;
+        }
+        return;
+    }
 
     const original_code = original.getGeneratedCode();
     const fresh_code = fresh.getGeneratedCode();
@@ -2617,7 +2635,7 @@ pub fn verifyRoundTrip(
         std.debug.print("ROUNDTRIP unwind mismatch: original {d}, fresh {d}\n", .{ original.getUnwindFunctions().len, fresh.getUnwindFunctions().len });
         return error.RoundTripMismatch;
     }
-    if (!unwindMatches(original.getLineEntries(), fresh.getLineEntries())) {
+    if (!recordsMatch(original.getLineEntries(), fresh.getLineEntries())) {
         std.debug.print("ROUNDTRIP source line mismatch\n", .{});
         return error.RoundTripMismatch;
     }
@@ -2625,6 +2643,40 @@ pub fn verifyRoundTrip(
         std.debug.print("ROUNDTRIP region count mismatch: original {d}, fresh {d}\n", .{ original.codeRegions().len, fresh.codeRegions().len });
         return error.RoundTripMismatch;
     }
+}
+
+fn hasBranchIsland(comptime CG: type, regions: []const CG.CodeRegion) bool {
+    for (regions) |region| if (region.kind == .branch_island) return true;
+    return false;
+}
+
+/// Whether two excerpts of images with the same excerpts in the same order
+/// hold the same code, references, relocations and metadata.
+fn sameCode(lhs: Excerpt, rhs: Excerpt) bool {
+    if (std.meta.activeTag(lhs.kind) != std.meta.activeTag(rhs.kind)) return false;
+    const same_kind = switch (lhs.kind) {
+        .proc => |identity| std.meta.eql(identity, rhs.kind.proc),
+        .rc_helper => |name| std.mem.eql(u8, name, rhs.kind.rc_helper),
+        .entrypoint => |name| std.mem.eql(u8, name, rhs.kind.entrypoint),
+        .message_pool_run, .branch_island => true,
+    };
+    if (!same_kind or lhs.entry != rhs.entry or !std.mem.eql(u8, lhs.code, rhs.code)) return false;
+    if ((lhs.frame == null) != (rhs.frame == null)) return false;
+    if (lhs.frame) |frame| if (!frame.eql(rhs.frame.?)) return false;
+    if (!recordsMatch(lhs.refs, rhs.refs) or !recordsMatch(lhs.lines, rhs.lines) or !recordsMatch(lhs.failure_sites, rhs.failure_sites)) return false;
+    if (lhs.symbolic_refs.len != rhs.symbolic_refs.len or lhs.relocations.len != rhs.relocations.len) return false;
+    for (lhs.symbolic_refs, rhs.symbolic_refs) |a, b| {
+        if (a.site != b.site or a.form != b.form or a.veneer != b.veneer) return false;
+        if (std.meta.activeTag(a.target) != std.meta.activeTag(b.target)) return false;
+        if (!switch (a.target) {
+            .proc => |identity| std.meta.eql(identity, b.target.proc),
+            .rc_helper => |name| std.mem.eql(u8, name, b.target.rc_helper),
+        }) return false;
+    }
+    for (lhs.relocations, rhs.relocations) |a, b| {
+        if (a.offset != b.offset or a.scope != b.scope or !std.meta.eql(a.kind, b.kind) or !std.mem.eql(u8, a.name, b.name)) return false;
+    }
+    return true;
 }
 
 /// Regions that become excerpts: everything but branch islands, which each
@@ -2679,12 +2731,12 @@ fn unwindFunctionsMatch(original: anytype, fresh: @TypeOf(original)) bool {
         if (!std.meta.eql(lhs_shape, rhs_shape)) return false;
         const lhs_marks = original.getUnwindMarks()[lhs.marks_start..][0..lhs.marks_len];
         const rhs_marks = fresh.getUnwindMarks()[rhs.marks_start..][0..rhs.marks_len];
-        if (!unwindMatches(lhs_marks, rhs_marks)) return false;
+        if (!recordsMatch(lhs_marks, rhs_marks)) return false;
     }
     return true;
 }
 
-fn unwindMatches(original: anytype, fresh: @TypeOf(original)) bool {
+fn recordsMatch(original: anytype, fresh: @TypeOf(original)) bool {
     if (original.len != fresh.len) return false;
     for (original, fresh) |lhs, rhs| {
         if (!std.meta.eql(lhs, rhs)) return false;
@@ -2996,6 +3048,27 @@ test "independent message pools preserve their targets across repeated excerpt a
         var fresh = try CG.init(allocator, &store, &layouts, .{}, .default);
         defer fresh.deinit();
         try verifyRoundTrip(CG, allocator, &image, &fresh, store.getProcSpecs(), &layouts, &.{});
+
+        if (target == .arm64linux) {
+            // With calls too far for a direct branch, the images hold the
+            // same excerpts though not the same islands.
+            var far = try CG.init(allocator, &store, &layouts, .{}, .default);
+            defer far.deinit();
+            far.codegen.branch_reach_limit = 64;
+            for (procs) |proc| {
+                var producer = try CG.init(allocator, &store, &layouts, .{}, .default);
+                defer producer.deinit();
+                var fragment = try compileProcFragment(CG, allocator, &producer, proc, store.getProcSpecs(), &layouts, &.{}, &.{});
+                defer fragment.deinit();
+                try append(CG, allocator, &far, &fragment.set, store.getProcSpecs(), &helpers);
+            }
+            try far.finishImage();
+            try std.testing.expect(hasBranchIsland(CG, far.codeRegions()));
+            var near = try CG.init(allocator, &store, &layouts, .{}, .default);
+            defer near.deinit();
+            try verifyRoundTrip(CG, allocator, &far, &near, store.getProcSpecs(), &layouts, &.{});
+            try std.testing.expect(!hasBranchIsland(CG, near.codeRegions()));
+        }
     }
 }
 

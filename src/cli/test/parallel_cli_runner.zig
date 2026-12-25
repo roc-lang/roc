@@ -19304,7 +19304,7 @@ fn customAarch64ElfBtiExecutables(
         .{ .name = "dev_fast_link", .args = &.{"--opt=dev"} },
         .{ .name = "dev_object", .args = &.{ "--opt=dev", "--specialize=yes" } },
         .{ .name = "dev_fast_link_far", .args = &.{"--opt=dev"}, .env = short_reach },
-        .{ .name = "dev_object_far", .args = &.{ "--opt=dev", "--specialize=yes" }, .env = short_reach },
+        .{ .name = "dev_object_far", .args = &.{ "--opt=dev", "--specialize=yes" }, .env = short_reach ++ &[_]EnvVar{.{ .name = "ROC_DEV_EXCERPT_ROUNDTRIP", .value = "1" }} },
     };
     for (modes) |mode| {
         const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, mode.name }) catch |err|
