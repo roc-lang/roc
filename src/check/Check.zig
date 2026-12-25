@@ -61111,7 +61111,10 @@ fn finalCodecRelationInstance(
     );
     self.var_map.clearRetainingCapacity();
     var instantiator = self.baseInstantiator(env.rank(), .fresh_rigid);
-    instantiator.polarity_var_behavior = .close;
+    // A rigid copy keeps its `where` signatures as declared, so each
+    // requirement the derivation makes of it instantiates its own result rows
+    // (`whereMethodUseCallable`), as a use in the definition's body does.
+    instantiator.polarity_var_behavior = .preserve;
     const copied_root = try instantiator.instantiateTypeScheme(relation_root);
     const previous_scheme_root = self.active_scheme_root;
     defer self.active_scheme_root = previous_scheme_root;
@@ -61135,7 +61138,9 @@ fn finalCodecRelationInstance(
     var copy_entries = instantiator.var_map.iterator();
     while (copy_entries.next()) |entry| {
         switch (self.types.resolveVar(entry.key_ptr.*).desc.content) {
-            .flex, .rigid => {},
+            .flex => {},
+            // A signature's row marker is no variable of the template.
+            .rigid => |rigid| if (rigid.name.eql(self.cir.idents.polarity_var)) continue,
             .structure, .alias, .field_presence, .err => continue,
         }
         try self.final_codec_instance_copy_pairs.append(self.gpa, .{ .source = entry.key_ptr.*, .copy = entry.value_ptr.* });

@@ -17037,6 +17037,11 @@ requirements as constraints on a flex variable, as an unannotated alias of a
 function whose captured codec requirement reads that function's
 requirements does (`fwd = with_custom`, or a local `go = |y| with_custom(y)`),
 and its copy is no more undetermined than the rigid one.
+A rigid copy keeps the row markers of its clause's signatures
+(`PolarityVarBehavior.preserve`), so a requirement the derivation makes of it
+instantiates the signature's result rows for itself, as a use in the
+definition's body does: a caller stating `[Ok(Str)]` answers a body-local
+type's requirement stating `[Ok(Str), Err(Str)]`.
 `test/cli/ForwardedLocalCodecRequirement.roc` runs both forms.
 
 A template relation that also reaches a variable of an enclosing scope
