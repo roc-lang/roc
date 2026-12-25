@@ -66,7 +66,7 @@ const DEV_BACKEND_IMPLEMENTED = eval.backendAvailable(.dev);
 
 const BackendEvalError = helpers.TestHelperError || Interpreter.Error || Allocator.Error || error{ DevBackendUnavailable, StaticDataImageFailed };
 const StatsJsonError = Allocator.Error || std.Io.Dir.AccessError || std.Io.Dir.CreateDirPathError || std.Io.File.OpenError || std.Io.File.Writer.Error;
-const RunnerMainError = std.fmt.ParseIntError || StatsJsonError || std.process.Args.ToSliceError || Allocator.Error;
+const RunnerMainError = std.fmt.ParseIntError || StatsJsonError || harness.WorkerArgvError;
 
 const BackendStatus = enum(u8) {
     pass,
