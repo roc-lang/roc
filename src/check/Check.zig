@@ -15743,7 +15743,7 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
         if (requirement.deferred_generated_codec) continue;
         if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
             self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
-        if (self.deferredDispatchRelationIsQueued(
+        if (self.deferredDispatchRelationIsWaiting(
             env,
             requirement.receiver_var,
             requirement.constraint.fn_var,
@@ -53802,7 +53802,7 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
                 }
                 if (self.types.resolveVar(requirement.receiver_var).desc.content == .flex) continue;
                 if (enqueued_fn_vars.contains(requirement.constraint.fn_var)) continue;
-                if (self.deferredDispatchRelationIsQueued(
+                if (self.deferredDispatchRelationIsWaiting(
                     env,
                     requirement.receiver_var,
                     requirement.constraint.fn_var,
@@ -53841,19 +53841,24 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
 /// entries for one relation never share a range start.
 fn deferredDispatchRelationIsQueued(
     self: *const Self,
-    env: *const Env,
+    queued_constraints: []const DeferredConstraintCheck,
     receiver_var: Var,
     fn_var: Var,
 ) bool {
-    for ([_][]const DeferredConstraintCheck{ env.deferred_static_dispatch_constraints.items(), env.held_selections.items }) |relations| {
-        for (relations) |queued| {
-            if (queued.var_ != receiver_var) continue;
-            for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
-                if (constraint.fn_var == fn_var) return true;
-            }
+    for (queued_constraints) |queued| {
+        if (queued.var_ != receiver_var) continue;
+        for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
+            if (constraint.fn_var == fn_var) return true;
         }
     }
     return false;
+}
+
+/// Whether the relation of `fn_var` on `receiver_var` is on `env`'s queue or
+/// held back from it.
+fn deferredDispatchRelationIsWaiting(self: *const Self, env: *const Env, receiver_var: Var, fn_var: Var) bool {
+    return self.deferredDispatchRelationIsQueued(env.deferred_static_dispatch_constraints.items(), receiver_var, fn_var) or
+        self.deferredDispatchRelationIsQueued(env.held_selections.items, receiver_var, fn_var);
 }
 
 /// How many of `fn_vars` name a callable whose dispatch relation is now
