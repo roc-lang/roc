@@ -61117,6 +61117,7 @@ fn closeOnDischargedObligation(
     const entry = while (next_entry.get()) |entry_idx| {
         var entry = &self.derivation_target_edges.items[entry_idx];
         next_entry = entry.previous;
+        if (dispatchOutlineHeadsDiffer(&entry.outline, &outline)) continue;
         if (in_probe) {
             probe_entry = entry.*;
             entry = &probe_entry;
@@ -61405,6 +61406,17 @@ fn compareDispatchOutlines(self: *const Self, a: *const DispatchStateOutline, b:
         }
     }
     return match;
+}
+
+/// Whether two states already part at the start of one of their types. What an
+/// outline's walk passed stays as it was, so an outline that is not up to date
+/// can answer this.
+fn dispatchOutlineHeadsDiffer(a: *const DispatchStateOutline, b: *const DispatchStateOutline) bool {
+    const count = @min(a.typeCount(), b.typeCount());
+    for (a.types[0..count], b.types[0..count]) |*a_type, *b_type| {
+        if (a_type.nodes != 0 and b_type.nodes != 0 and a_type.head != b_type.head) return true;
+    }
+    return false;
 }
 
 fn compareTypeOutlines(self: *const Self, a: *const TypeOutline, b: *const TypeOutline) OutlineMatch {
