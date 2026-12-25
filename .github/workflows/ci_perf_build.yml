@@ -62,7 +62,7 @@ jobs:
           use-cache: false
 
       - name: Cache Zig dependency packages
-        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
         with:
           # See the same step in `minici-build-linux` in ci_manager.yml.
           path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
@@ -87,7 +87,7 @@ jobs:
           ls -l perf-bin
 
       - name: Upload roc
-        uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # ratchet:actions/upload-artifact@v7.0.1
         with:
           name: roc-${{ matrix.side }}-${{ matrix.os }}
           path: perf-bin
