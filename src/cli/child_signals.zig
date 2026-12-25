@@ -177,6 +177,8 @@ pub fn received(signal: posix.SIG) bool {
 
 /// End Roc by a signal, so that its parent sees it ended that way.
 pub fn endBySignal(signal: posix.SIG) noreturn {
+    // No process is ended by a signal there, so there is none to repeat.
+    if (comptime is_windows) unreachable;
     posix.sigaction(signal, &.{
         .handler = .{ .handler = posix.SIG.DFL },
         .mask = posix.sigemptyset(),
