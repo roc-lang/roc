@@ -1,4 +1,4 @@
-# repro for https://github.com/roc-lang/roc/issues/13702
+# repro for https://github.com/roc-lang/roc/issues/14941
 #
 # Each helper keeps a list of the record it is given, in its result or inside
 # another value. Updating the record's list afterwards must copy it, so what
