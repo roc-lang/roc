@@ -286,7 +286,7 @@ func = {
 								(value
 									(e-tag (name "Value")
 										(args
-											(e-call (constraint-fn-var 327)
+											(e-call (constraint-fn-var 325)
 												(e-lookup-local
 													(p-assign (ident "f")))
 												(e-lookup-local
@@ -352,7 +352,7 @@ func = {
 									(pattern (degenerate false)
 										(p-applied-tag)))
 								(value
-									(e-call (constraint-fn-var 331)
+									(e-call (constraint-fn-var 329)
 										(e-lookup-local
 											(p-assign (ident "f")))
 										(e-lookup-local
@@ -385,11 +385,11 @@ func = {
 							(e-num (value "100"))))))
 			(s-let
 				(p-assign (ident "chained"))
-				(e-dispatch-call (method "get_or") (constraint-fn-var 345)
+				(e-dispatch-call (method "get_or") (constraint-fn-var 343)
 					(receiver
-						(e-dispatch-call (method "flat_map") (constraint-fn-var 339)
+						(e-dispatch-call (method "flat_map") (constraint-fn-var 337)
 							(receiver
-								(e-dispatch-call (method "map") (constraint-fn-var 335)
+								(e-dispatch-call (method "map") (constraint-fn-var 333)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "num_container"))))
@@ -397,7 +397,7 @@ func = {
 										(e-lambda
 											(args
 												(p-assign (ident "x")))
-											(e-dispatch-call (method "plus") (constraint-fn-var 338)
+											(e-dispatch-call (method "plus") (constraint-fn-var 336)
 												(receiver
 													(e-lookup-local
 														(p-assign (ident "x"))))
@@ -410,7 +410,7 @@ func = {
 									(e-nominal (nominal "Container")
 										(e-tag (name "Value")
 											(args
-												(e-dispatch-call (method "plus") (constraint-fn-var 343)
+												(e-dispatch-call (method "plus") (constraint-fn-var 341)
 													(receiver
 														(e-lookup-local
 															(p-assign (ident "x"))))

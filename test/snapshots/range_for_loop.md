@@ -102,7 +102,7 @@ total = {
 				(e-num (value "0")))
 			(s-for
 				(p-assign (ident "i"))
-				(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 226)
+				(e-dispatch-call (method "range_inclusive_to") (constraint-fn-var 224)
 					(receiver
 						(e-num (value "1")))
 					(args
@@ -110,7 +110,7 @@ total = {
 				(e-block
 					(s-reassign
 						(p-var-assign (ident "sum_"))
-						(e-dispatch-call (method "plus") (constraint-fn-var 263)
+						(e-dispatch-call (method "plus") (constraint-fn-var 261)
 							(receiver
 								(e-lookup-local
 									(p-var-assign (ident "sum_"))))

@@ -210,7 +210,7 @@ use = |n| apply(describe, n)
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 300)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 298)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -241,7 +241,7 @@ use = |n| apply(describe, n)
 			(e-if
 				(if-branches
 					(if-branch
-						(e-dispatch-call (method "is_gt") (constraint-fn-var 300)
+						(e-dispatch-call (method "is_gt") (constraint-fn-var 298)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -280,7 +280,7 @@ use = |n| apply(describe, n)
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 306)
+								(e-call (constraint-fn-var 304)
 									(e-lookup-local
 										(p-assign (ident "step")))
 									(e-lookup-local
@@ -307,10 +307,10 @@ use = |n| apply(describe, n)
 													(args
 														(e-lookup-local
 															(p-assign (ident "#err")))))))))))))
-				(e-call (constraint-fn-var 316)
+				(e-call (constraint-fn-var 314)
 					(e-lookup-local
 						(p-assign (ident "f")))
-					(e-dispatch-call (method "plus") (constraint-fn-var 314)
+					(e-dispatch-call (method "plus") (constraint-fn-var 312)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))

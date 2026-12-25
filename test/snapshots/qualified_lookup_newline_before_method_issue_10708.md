@@ -93,7 +93,7 @@ expect 5 ==
 			(lhs
 				(e-num (value "5")))
 			(rhs
-				(e-call (constraint-fn-var 229)
+				(e-call (constraint-fn-var 227)
 					(e-lookup-local
 						(p-assign (ident "Blub.go")))))))
 	(s-expect
@@ -101,7 +101,7 @@ expect 5 ==
 			(lhs
 				(e-num (value "5")))
 			(rhs
-				(e-call (constraint-fn-var 235)
+				(e-call (constraint-fn-var 233)
 					(e-lookup-local
 						(p-assign (ident "Blub.go"))))))))
 ~~~

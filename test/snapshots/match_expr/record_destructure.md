@@ -109,12 +109,12 @@ match ... {
 								(p-assign (ident "name"))))
 						(s-let
 							(p-assign (ident "#interp_1"))
-							(e-dispatch-call (method "to_str") (constraint-fn-var 263)
+							(e-dispatch-call (method "to_str") (constraint-fn-var 261)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "age"))))
 								(args)))
-						(e-interpolation (constraint-fn-var 278) (dispatcher-var 20)
+						(e-interpolation (constraint-fn-var 276) (dispatcher-var 20)
 							(first
 								(e-literal (string "")))
 							(parts
@@ -149,7 +149,7 @@ match ... {
 							(p-assign (ident "#interp_3"))
 							(e-lookup-local
 								(p-assign (ident "name"))))
-						(e-interpolation (constraint-fn-var 322) (dispatcher-var 42)
+						(e-interpolation (constraint-fn-var 320) (dispatcher-var 42)
 							(first
 								(e-literal (string "")))
 							(parts

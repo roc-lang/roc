@@ -215,29 +215,29 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-assign (ident "result1"))
-					(e-call (constraint-fn-var 262)
+					(e-call (constraint-fn-var 260)
 						(e-lookup-local
 							(p-assign (ident "identity")))
 						(e-num (value "42"))))
 				(s-let
 					(p-assign (ident "result2"))
-					(e-call (constraint-fn-var 265)
+					(e-call (constraint-fn-var 263)
 						(e-lookup-local
 							(p-assign (ident "identity2")))
 						(e-string
 							(e-literal (string "hello")))))
 				(s-let
 					(p-assign (ident "result3"))
-					(e-call (constraint-fn-var 270)
+					(e-call (constraint-fn-var 268)
 						(e-lookup-local
 							(p-assign (ident "pair")))
 						(e-lookup-local
 							(p-assign (ident "result1")))
 						(e-lookup-local
 							(p-assign (ident "result2")))))
-				(e-dispatch-call (method "plus") (constraint-fn-var 272)
+				(e-dispatch-call (method "plus") (constraint-fn-var 270)
 					(receiver
-						(e-dispatch-call (method "plus") (constraint-fn-var 271)
+						(e-dispatch-call (method "plus") (constraint-fn-var 269)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))

@@ -173,7 +173,7 @@ expect result == result
 				(e-lambda
 					(args
 						(p-assign (ident "n")))
-					(e-dispatch-call (method "is_gt") (constraint-fn-var 251)
+					(e-dispatch-call (method "is_gt") (constraint-fn-var 249)
 						(receiver
 							(e-lookup-local
 								(p-assign (ident "n"))))

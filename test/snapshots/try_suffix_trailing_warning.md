@@ -456,7 +456,7 @@ returned = |s| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 349)
+							(e-call (constraint-fn-var 347)
 								(e-lookup-local
 									(p-assign (ident "nested")))
 								(e-lookup-local
@@ -512,7 +512,7 @@ returned = |s| {
 										(e-match
 											(match
 												(cond
-													(e-call (constraint-fn-var 359)
+													(e-call (constraint-fn-var 357)
 														(e-lookup-local
 															(p-assign (ident "nested")))
 														(e-lookup-local
@@ -554,7 +554,7 @@ returned = |s| {
 							(e-match
 								(match
 									(cond
-										(e-call (constraint-fn-var 368)
+										(e-call (constraint-fn-var 366)
 											(e-lookup-local
 												(p-assign (ident "nested")))
 											(e-lookup-local
