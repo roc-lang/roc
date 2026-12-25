@@ -4213,7 +4213,8 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 /// sources' units into it, so the consumer (or a complete read of the
 /// aggregate's payload) can take that unit. A merged borrow the solve leaves
 /// owned (no lender qualifies) is demanded too, so its sources move their
-/// units into it as an owned aggregate or join parameter always does. These consumptions demand a borrowed merged borrow:
+/// units into it as an owned aggregate or join parameter always does. These
+/// consumptions demand a borrowed merged borrow:
 ///
 /// - a demanded binding that borrows through it, directly or through other
 ///   borrowed bindings;
@@ -4425,10 +4426,10 @@ const OperandPlaces = struct {
         return .{ .local = local, .proc = if (defs.len == 0) 0 else self.solver.merged_defs.items[defs[0]].proc };
     }
 
-    /// Whether `local` should take a unit at some definition. A
-    /// join parameter that takes a unit on one path and would retain on
-    /// another is worth owning: its consumer can then take the unit on the
-    /// first path, and pays one retain either way on the second.
+    /// Whether `local` should take a unit at some definition. A join parameter
+    /// that takes a unit on one path and would retain on another is worth
+    /// owning: its consumer can then take the unit on the first path, and pays
+    /// one retain either way on the second.
     fn takesUnit(self: *OperandPlaces, local: u32) SolveError!bool {
         const solver = self.solver;
         const defs = self.merged_defs.row(local);
@@ -9565,6 +9566,26 @@ fn computeSccs(solver: *Solver) SolveError!void {
 
 fn solveInvariant(comptime message: []const u8) noreturn {
     invariant(message, .{});
+}
+
+test "parts of one value overlap only where they share a slot" {
+    const value: LIR.LocalId = @fromBackingInt(@as(u32, 1));
+    const other: LIR.LocalId = @fromBackingInt(@as(u32, 2));
+    const Case = struct { a: LIR.RefOp, b: LIR.RefOp, expected: OperandPlaces.Overlap };
+    for ([_]Case{
+        // The binding a part is read through does not matter.
+        .{ .a = .field(value, 1), .b = .field(other, 1), .expected = .same },
+        .{ .a = .field(value, 1), .b = .field(value, 2), .expected = .disjoint },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(other, 0, 1, 1), .expected = .same },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(value, 1, 1, 1), .expected = .disjoint },
+        .{ .a = .tagPayload(value, 0, 1, 1), .b = .tagPayload(value, 0, 2, 2), .expected = .disjoint },
+        // The whole payload struct holds every payload of its own variant.
+        .{ .a = .tagPayloadStruct(value, 1, 1), .b = .tagPayload(value, 1, 1, 1), .expected = .partial },
+        .{ .a = .tagPayloadStruct(value, 1, 1), .b = .tagPayload(value, 0, 2, 2), .expected = .disjoint },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, OperandPlaces.overlap(case.a, case.b));
+        try std.testing.expectEqual(case.expected, OperandPlaces.overlap(case.b, case.a));
+    }
 }
 
 test "solve declarations are referenced" {

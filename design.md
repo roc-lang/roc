@@ -30352,7 +30352,10 @@ rules, when:
   leave the place alone, so an encoder that wraps each field of a record in
   turn hands each one over, and one that wraps the whole record once per
   field lends it until the last. An item of a list, or any other borrow
-  that cannot move out of its lender, has the whole lender as its place;
+  that cannot move out of its lender, has the whole lender as its place. A
+  join parameter has one operand per written value and is demanded when any
+  of them passes this test: the procedure takes the unit on those paths, and
+  every other path pays one retain whether the parameter owns or borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that

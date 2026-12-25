@@ -9811,6 +9811,83 @@ test "RC forwarded wrapper borrows a part of its container only when that part i
     }
 }
 
+test "RC forwarded join parameter owns its value when some path hands a unit over" {
+    const ReadAfter = enum { neither, left, both };
+    for (std.enums.values(ReadAfter)) |read_after| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const wrapped_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = .i64 },
+        });
+        // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+        const taken = try f.local(wrapped_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        )), f.list_i64);
+        // forward(wrapped): forwarded = take(wrapped); ret forwarded
+        const param = try f.local(wrapped_layout);
+        const forwarded = try f.local(f.list_i64);
+        const forward = try f.addProc(&.{param}, try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = take,
+            .target = forwarded,
+            .args = try f.span(&.{param}),
+            .next = try f.ret(forwarded),
+        } }, .test_fixture), f.list_i64);
+
+        // wrap(left, right, cond):
+        // join j(chosen) { result = forward(chosen); read_after; ret result }
+        // remainder: switch cond { chosen = { left, count }; jump j } default { chosen = { right, count }; jump j }
+        const left = try f.local(f.list_i64);
+        const right = try f.local(f.list_i64);
+        const cond = try f.local(.i64);
+        const count = try f.local(.i64);
+        const wrapped_left = try f.local(wrapped_layout);
+        const wrapped_right = try f.local(wrapped_layout);
+        const chosen = try f.local(wrapped_layout);
+        const result = try f.local(f.list_i64);
+        const left_len = try f.local(.i64);
+        const right_len = try f.local(.i64);
+        var after = try f.ret(result);
+        if (read_after == .both) after = try f.assignLowLevel(right_len, &.{right}, LIR.LowLevel.RcEffect.none(), after);
+        if (read_after != .neither) after = try f.assignLowLevel(left_len, &.{left}, LIR.LowLevel.RcEffect.none(), after);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = forward,
+            .target = result,
+            .args = try f.span(&.{chosen}),
+            .next = after,
+        } }, .test_fixture);
+        const join_id = f.freshJoinPointId();
+        const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const choose_left = try f.assignStruct(wrapped_left, &.{ left, count }, try f.setLocal(chosen, wrapped_left, .initialize_join_param, jump_left));
+        const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const choose_right = try f.assignStruct(wrapped_right, &.{ right, count }, try f.setLocal(chosen, wrapped_right, .initialize_join_param, jump_right));
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = call,
+            .remainder = try f.switchStmt(cond, choose_left, choose_right, null),
+        } }, .test_fixture);
+        _ = try f.addProc(&.{ left, right, cond }, try f.assignI64(count, 0, join), f.list_i64);
+
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+
+        // One path that hands its list over is enough for the parameter to
+        // own its value. Each wrapper still borrows a list read after it.
+        try testing.expectEqual(read_after == .both, solution.isBorrowed(chosen));
+        try testing.expectEqual(read_after != .neither, solution.isBorrowed(wrapped_left));
+        try testing.expectEqual(read_after == .both, solution.isBorrowed(wrapped_right));
+    }
+}
+
 test "RC wrapper forwarded to a position that only reads it borrows its operand" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
