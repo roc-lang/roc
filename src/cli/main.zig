@@ -160,6 +160,7 @@ const CheckedLirRoots = lowering_policy.CheckedLirRoots;
 const checkedRuntimeLoweringConfig = lowering_policy.checkedRuntimeLoweringConfig;
 const postCheckInlineModeForOpt = lowering_policy.postCheckInlineModeForOpt;
 const specConstrCloneInliningForOpt = lowering_policy.specConstrCloneInliningForOpt;
+const specConstrCallPatternCopiesForOpt = lowering_policy.specConstrCallPatternCopiesForOpt;
 const inlineExpectModeForOpt = lowering_policy.inlineExpectModeForOpt;
 const default_app = @import("default_app.zig");
 const install_store = @import("install.zig");
@@ -11078,6 +11079,7 @@ fn buildBoxyLibraryObjects(
             .phase_started_ns = phase_started_ns,
             .ready_ns = detail_started_ns,
             .want_pieces = !want_images,
+            .want_image = want_images,
         };
     }
 
@@ -11464,6 +11466,7 @@ const BoxyUnitTask = struct {
     /// The unit's key, computed by its task (`keyAndBuild`).
     key: compile.boxy_object_cache.Key = undefined,
     want_pieces: bool,
+    want_image: bool,
     outcome: Outcome = .pending,
 
     const Outcome = union(enum) {
@@ -11531,6 +11534,7 @@ const BoxyUnitTask = struct {
             .cache_manager = self.cache_manager,
             .key = self.key,
             .want_pieces = self.want_pieces,
+            .want_image = self.want_image,
             .test_unit = self.policy.test_units,
             .wasm_stack_checks = self.policy.wasm_stack_checks,
             .key_ns = self.key_ns,
@@ -14829,6 +14833,8 @@ test "post-check optimization scope per opt level" {
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.speed));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.all_calls, specConstrCloneInliningForOpt(.size));
     try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCloneInlining.no_calls, specConstrCloneInliningForOpt(.dev));
+    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCallPatternCopies.beside_original, specConstrCallPatternCopiesForOpt(.speed));
+    try std.testing.expectEqual(lir.CheckedPipeline.SpecConstrCallPatternCopies.replacing_original, specConstrCallPatternCopiesForOpt(.size));
 }
 
 test "only optimized builds emit thread-confined count updates" {
