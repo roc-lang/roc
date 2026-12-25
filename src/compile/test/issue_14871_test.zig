@@ -12,24 +12,24 @@ const BuildEnv = compile_build.BuildEnv;
 
 test "issue 14871: a definition whose where alias writes two conflicting read requirements reports only the conflict" {
     try expectOnlyConflictReport(
-        \Formats := [].{
-        \    Left := [L].{}
-        \    Right := [R].{}
-        \
-        \    a.Both : where [a.read : Left -> a, a.read : Right -> a]
-        \
-        \    both : {} -> a where [a.Both]
-        \    both = |{}| crash "never called"
-        \}
-        \
-        \Thing := [T].{
-        \    read : Formats.Left -> Thing
-        \    read = |_| T
-        \}
-        \
-        \thing : Thing
-        \thing = Formats.both({})
-        \
+        \\Formats := [].{
+        \\    Left := [L].{}
+        \\    Right := [R].{}
+        \\
+        \\    a.Both : where [a.read : Left -> a, a.read : Right -> a]
+        \\
+        \\    both : {} -> a where [a.Both]
+        \\    both = |{}| crash "never called"
+        \\}
+        \\
+        \\Thing := [T].{
+        \\    read : Formats.Left -> Thing
+        \\    read = |_| T
+        \\}
+        \\
+        \\thing : Thing
+        \\thing = Formats.both({})
+        \\
     );
 }
 
