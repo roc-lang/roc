@@ -448,6 +448,7 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
             .method_conflict = method_conflict,
             .local_type_escape = local_type_escape,
             .record_tail_refusal = env.unify_scratch.record_tail_refusal,
+            .row_kind_refusal = try snapshotRowKindRefusal(env),
         } });
         try env.types.poisonOnMismatch(a, b);
         try poisonMethodConflictReceivers(env);
@@ -459,7 +460,24 @@ pub fn unify(env: *const Env, a: Var, b: Var, opts: *const Options, repeated_lab
     // A refusal a mismatch handler absorbed did not reject this relation.
     env.unify_scratch.bounded_row_violation = null;
     env.unify_scratch.record_tail_refusal = null;
+    env.unify_scratch.row_kind_refusal = null;
     return .unified;
+}
+
+/// A row variable whose kind refused the type the unifier related it to.
+pub const RowKindRefusal = struct {
+    variable: Var,
+    kind: problem_mod.RowKind,
+};
+
+/// The current relation's row kind refusal, snapshotted for its report
+/// before the mismatch poisons the operands.
+pub fn snapshotRowKindRefusal(env: *const Env) std.mem.Allocator.Error!?problem_mod.RowKindRefusal {
+    const refusal = env.unify_scratch.row_kind_refusal orelse return null;
+    return .{
+        .variable = try env.snapshots.snapshotVarForError(env.types, env.type_writer, refusal.variable),
+        .kind = refusal.kind,
+    };
 }
 
 /// The effect half of unifying a function whose effect is still unbound with
@@ -1104,10 +1122,10 @@ const Unifier = struct {
             // Check kind before the plain-flex and same-content fast paths.
             // The class may occur in another argument or in a result row;
             // the relation that first fixes it to a non-row owns the error.
-            if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
-            if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
-            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(a, b);
-            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(b, a);
+            if (a.word.requiresTagRow()) self.checkTagRowKind(b) catch |err| return self.refuseRowKind(err, a.var_, .tag_union);
+            if (b.word.requiresTagRow()) self.checkTagRowKind(a) catch |err| return self.refuseRowKind(err, b.var_, .tag_union);
+            if (a.word.requiresRecordRow()) self.checkRecordRowKind(a, b) catch |err| return self.refuseRowKind(err, a.var_, .record);
+            if (b.word.requiresRecordRow()) self.checkRecordRowKind(b, a) catch |err| return self.refuseRowKind(err, b.var_, .record);
             // An uncommitted record tail is a record row too, and a literal's
             // type is never one.
             if (a.word.kind == .flex and b.word.kind == .flex) {
@@ -1596,6 +1614,9 @@ const Unifier = struct {
             switch (current.word.kind) {
                 .flex, .rigid, .tag_union => {
                     if (current.word.flags().uncommitted_record_tail or current.word.requiresRecordRow()) return error.TypeMismatch;
+                    // A literal's type is a number or a string, never a tag
+                    // union.
+                    if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireTagRow(current.var_);
@@ -1619,7 +1640,8 @@ const Unifier = struct {
     /// copies, which are flexes, are checked against what they meet, and the
     /// rigid only refuses to join a class that must be a tag row when it is
     /// not also one (an annotation that ends both rows with it, which
-    /// checking rejects in `validateSettledValueRows`).
+    /// checking reports where it writes the second, in
+    /// `Check.requireAnnotatedRowExtKind`).
     fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
         var current = other;
@@ -2347,6 +2369,16 @@ const Unifier = struct {
             .empty_tag_union => {
                 switch (b_flat_type) {
                     .empty_tag_union => {
+                        // An unlisted-tags tail stands for tags a declaration
+                        // may gain, which a closed row has no room for, and
+                        // two declarations' tails stand for different tags.
+                        const a_unlisted = self.types_store.isUnlistedTagsTail(vars.a.var_);
+                        if (a_unlisted != self.types_store.isUnlistedTagsTail(vars.b.var_)) return error.TypeMismatch;
+                        if (a_unlisted) {
+                            const a_decl = self.types_store.unlistedTagTailDecl(vars.a.var_);
+                            const b_decl = self.types_store.unlistedTagTailDecl(vars.b.var_);
+                            if (a_decl != null and b_decl != null and a_decl != b_decl) return error.TypeMismatch;
+                        }
                         try self.merge(vars, Content{ .structure = .empty_tag_union });
                     },
                     .tag_union => |b_tag_union| {
@@ -2902,7 +2934,8 @@ const Unifier = struct {
             .a_is_nominal => vars.b.desc,
             .b_is_nominal => vars.a.desc,
         };
-        if (!self.tagRowLiftable(anon_desc, anon_tag_union.ext)) {
+        const unlisted_decl = self.unlistedTagsDecl(nominal_type);
+        if (!self.tagRowLiftable(anon_desc, anon_tag_union.ext, unlisted_decl)) {
             if (self.rowEndsComparedPlain(anon_tag_union.ext)) self.refuseRecordTail(.{ .compared_plain_tags = nominal_type.ident.ident_idx }) else self.refusePlainRow(nominal_type, .tag_union, anonVar(vars, direction), direction);
             return error.TypeMismatch;
         }
@@ -2931,6 +2964,10 @@ const Unifier = struct {
         }
 
         const nominal_backing_flat = nominal_backing_content.structure;
+
+        if (unlisted_decl) |decl_idx| {
+            return self.liftIntoNonExhaustive(vars, nominal_type, decl_idx, nominal_backing_var, anon_tag_union, direction);
+        }
 
         // Handle empty tag union case
         if (nominal_backing_flat == .empty_tag_union) {
@@ -2996,6 +3033,109 @@ const Unifier = struct {
             .a_is_nominal => try self.unifyTwoTagUnions(vars, nominal_backing_tag_union, anon_tag_union),
             .b_is_nominal => try self.unifyTwoTagUnions(vars, anon_tag_union, nominal_backing_tag_union),
         }
+    }
+
+    /// The declaration of `nominal_type` when it ends its tag list with `..`.
+    fn unlistedTagsDecl(self: *Self, nominal_type: NominalType) ?types_mod.NominalDecl.Idx {
+        const decl_idx = self.types_store.lookupNominalDecl(nominal_type) orelse return null;
+        return if (self.types_store.getNominalDecl(decl_idx).flags.non_exhaustive) decl_idx else null;
+    }
+
+    /// Lift an anonymous tag union into a non-exhaustive nominal type
+    /// (design.md "Non-Exhaustive Nominal Tag Unions"). The anonymous row
+    /// must still be open, or end in the declaration's own unlisted-tags
+    /// tail: a row a match or pattern closed has exactly the tags its
+    /// branches handle, and the type may gain others. The row's tags must be
+    /// listed ones, and its tail becomes the listed tags it lacks followed by
+    /// the declaration's unlisted-tags tail, so whatever else shares that
+    /// tail sees a row that may gain tags, never one whose tags are exactly
+    /// the declaration's.
+    fn liftIntoNonExhaustive(
+        self: *Self,
+        vars: *const ResolvedVarDescs,
+        nominal_type: NominalType,
+        decl_idx: types_mod.NominalDecl.Idx,
+        backing_var: Var,
+        anon_tag_union: TagUnion,
+        direction: NominalDirection,
+    ) Error!void {
+        if (!self.tagRowEndsOpen(anon_tag_union.ext, decl_idx)) {
+            self.refuseRecordTail(.{ .closed_tags_non_exhaustive = nominal_type.ident.ident_idx });
+            return error.TypeMismatch;
+        }
+        const listed: Tag.SafeMultiList.Range = switch (self.types_store.resolveVar(backing_var).desc.content.structure) {
+            .tag_union => |tag_union| blk: {
+                std.debug.assert(self.types_store.resolveVar(tag_union.ext).desc.content == .structure and
+                    self.types_store.resolveVar(tag_union.ext).desc.content.structure == .empty_tag_union);
+                break :blk tag_union.tags;
+            },
+            .empty_tag_union => .empty(),
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => unreachable, // canonicalization gives a non-exhaustive declaration the closed union of its listed tags as its backing
+        };
+        // Refuse a tag the declaration does not list before relating
+        // anything, so a refused row keeps the tags it was written with.
+        if (!self.tagsAllListed(anon_tag_union, listed)) return error.TypeMismatch;
+        const open_backing: TagUnion = .{ .tags = listed, .ext = self.types_store.unlistedTagTail(decl_idx) };
+
+        try self.scheduleMergeToNominal(vars, direction);
+        switch (direction) {
+            .a_is_nominal => try self.unifyTwoTagUnions(vars, open_backing, anon_tag_union),
+            .b_is_nominal => try self.unifyTwoTagUnions(vars, anon_tag_union, open_backing),
+        }
+    }
+
+    /// Whether every tag of `row`, through its segments and aliases, is
+    /// among `listed`.
+    fn tagsAllListed(self: *Self, row: TagUnion, listed: Tag.SafeMultiList.Range) bool {
+        const listed_names = self.types_store.tags.sliceRange(listed).items(.name);
+        var tags = row.tags;
+        var current = row.ext;
+        var remaining = self.types_store.len();
+        while (remaining > 0) : (remaining -= 1) {
+            for (self.types_store.tags.sliceRange(tags).items(.name)) |name| {
+                for (listed_names) |listed_name| {
+                    if (name.eql(listed_name)) break;
+                } else return false;
+            }
+            while (remaining > 0) : (remaining -= 1) {
+                const resolved = self.types_store.resolveVar(current);
+                switch (resolved.desc.content) {
+                    .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
+                    .structure => |flat_type| switch (flat_type) {
+                        .tag_union => |tag_union| {
+                            tags = tag_union.tags;
+                            current = tag_union.ext;
+                            break;
+                        },
+                        .empty_tag_union, .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return true,
+                    },
+                    .flex, .rigid, .field_presence, .err => return true,
+                }
+            }
+        }
+        base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
+    }
+
+    /// Whether the tag row extension `ext` ends, through its segments and
+    /// aliases, in a flex variable or in the unlisted-tags tail of
+    /// `decl_idx`.
+    fn tagRowEndsOpen(self: *Self, ext: Var, decl_idx: types_mod.NominalDecl.Idx) bool {
+        var current = ext;
+        var remaining = self.types_store.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.types_store.resolveVar(current);
+            switch (resolved.desc.content) {
+                .alias => |alias| current = self.types_store.getAliasBackingVar(alias),
+                .structure => |flat_type| switch (flat_type) {
+                    .tag_union => |tag_union| current = tag_union.ext,
+                    .empty_tag_union => return self.types_store.isUnlistedTagsTail(resolved.var_) and self.types_store.unlistedTagTailDecl(resolved.var_) == decl_idx,
+                    .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+                },
+                .flex => return true,
+                .rigid, .field_presence, .err => return false,
+            }
+        }
+        base.invariant("checker invariant violated: a tag row's extension chain is cyclic", .{});
     }
 
     fn unifyRecordWithNominal(
@@ -3534,6 +3674,19 @@ const Unifier = struct {
     }
 
     /// Keep the first refusal of a use's record this relation meets.
+    /// Keep the first row variable whose kind refused the type it was related
+    /// to (design.md "Record Row Variables"), so the report can say what it
+    /// stands for.
+    fn refuseRowKind(self: *Self, err: Error, variable: Var, kind: problem_mod.RowKind) Error {
+        switch (err) {
+            error.TypeMismatch => if (self.scratch.row_kind_refusal == null) {
+                self.scratch.row_kind_refusal = .{ .variable = variable, .kind = kind };
+            },
+            error.OutOfMemory, error.ErroneousType => {},
+        }
+        return err;
+    }
+
     fn refuseRecordTail(self: *Self, refusal: problem_mod.RecordTailRefusal) void {
         if (self.scratch.record_tail_refusal == null) self.scratch.record_tail_refusal = refusal;
     }
@@ -3714,7 +3867,11 @@ const Unifier = struct {
     /// annotation wrote any part of its row, and the row's tail is an unbound
     /// flex variable no annotation bounds or an uncommitted tag tail
     /// (design.md "Uncommitted Record Tails", "Uncommitted Tag Tails").
-    fn tagRowLiftable(self: *Self, union_desc: types_mod.Descriptor, ext: Var) bool {
+    /// `unlisted_decl` is the declaration being lifted into when it is
+    /// non-exhaustive: a row ending in its own unlisted-tags tail lifts into
+    /// it, and a row ending in any other unlisted-tags tail lifts into
+    /// nothing.
+    fn tagRowLiftable(self: *Self, union_desc: types_mod.Descriptor, ext: Var, unlisted_decl: ?types_mod.NominalDecl.Idx) bool {
         if (union_desc.flags.annotation_tag_union) return false;
         var current = ext;
         var remaining = self.types_store.len();
@@ -3731,7 +3888,13 @@ const Unifier = struct {
                     // one closed against the row of an opening of a nominal
                     // declaration's backing, which fixes only its own row;
                     // one an annotation or a commitment closed does not.
-                    .empty_tag_union => return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure,
+                    .empty_tag_union => {
+                        if (self.types_store.isUnlistedTagsTail(resolved.var_)) {
+                            const decl = unlisted_decl orelse return false;
+                            return self.types_store.unlistedTagTailDecl(resolved.var_) == decl;
+                        }
+                        return resolved.desc.flags.uncommitted_tag_tail or resolved.desc.flags.nominal_backing_structure;
+                    },
                     .record, .empty_record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
                 },
                 .flex => return !resolved.desc.flags.bounded_row_ext,
@@ -5710,7 +5873,14 @@ pub const DeferredConstraintCheck = struct {
     waiting_epoch: u32 = 0,
     /// Evidence from the last drain that put the entry back without relating
     /// any types. Either wait may start a skippable prefix of the queue.
-    retained: enum { none, unchanged_target, flex } = .none,
+    retained: union(enum) {
+        none,
+        unchanged_target,
+        flex,
+        /// The watch generation (`types.Store.watchedClassGeneration`) of the
+        /// types `waiting_on_plain_decision` was read from.
+        plain_decision: u64,
+    } = .none,
     /// Set on an obligation waiting for the boundary of the definition that
     /// built the plain record or tag union it calls a method on.
     waiting_on_plain_decision: bool = false,
@@ -6170,6 +6340,8 @@ pub const Scratch = struct {
     /// The first refusal of a use's record to become more than its binding
     /// built (design.md "Uncommitted Record Tails").
     record_tail_refusal: ?problem_mod.RecordTailRefusal,
+    /// The first row variable whose kind refused the type it was related to.
+    row_kind_refusal: ?RowKindRefusal,
     /// The root operands' contents, read through aliases just before the
     /// reported mismatch of the current unify call poisoned them.
     rejected_roots: ?RejectedRoots,
@@ -6362,6 +6534,7 @@ pub const Scratch = struct {
             .gathered_tags = try TagSafeList.initCapacity(gpa, 32),
             .bounded_row_violation = null,
             .record_tail_refusal = null,
+            .row_kind_refusal = null,
             .rejected_roots = null,
             .only_in_a_tags = try TagSafeList.initCapacity(gpa, 32),
             .only_in_b_tags = try TagSafeList.initCapacity(gpa, 32),
@@ -6465,6 +6638,7 @@ pub const Scratch = struct {
         self.gathered_tags.clearRetainingCapacity();
         self.bounded_row_violation = null;
         self.record_tail_refusal = null;
+        self.row_kind_refusal = null;
         self.rejected_roots = null;
         self.only_in_a_tags.clearRetainingCapacity();
         self.only_in_b_tags.clearRetainingCapacity();

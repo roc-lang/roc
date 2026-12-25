@@ -2,9 +2,9 @@
 //! type store.
 //!
 //! Checking canonicalizes the store before sealing it
-//! (`types.Store.canonicalizeAndSealReached`), so every child a descriptor
-//! names is its class's checked representative and every record and tag
-//! union row the view can reach is flat. A checked type id of a source type is that representative's bit
+//! (`types.Store.canonicalizeAndSeal`), so every child a descriptor names is
+//! its class's checked representative and every record and tag union row is
+//! flat. A checked type id of a source type is that representative's bit
 //! pattern, and the view renders it as a `CheckedTypePayload` without
 //! allocating: child ids alias the store's own variable pools, and record
 //! fields, tags and constraints are handles that read the store's rows one at
@@ -442,10 +442,14 @@ pub const SealedTypeView = struct {
     }
 
     /// The row default of the variable `var_` whose content is `content`,
-    /// from the row-tail positions publication reached it through.
+    /// from the row-tail positions publication reached it through. A
+    /// variable required to be a record row is one wherever it is reached,
+    /// such as a nominal type's argument for a formal its backing extends a
+    /// record with.
     fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
         const var_facts = self.facts(var_);
-        const candidate: ?RowDefault = if (var_facts.record_tail) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
+        const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
+        const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
         return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
     }
 };
@@ -889,7 +893,11 @@ const ReachWalker = struct {
             .empty_record => var_facts.record_tail = true,
             .empty_tag_union => var_facts.tag_tail = true,
         }
-        if (std.debug.runtime_safety and var_facts.record_tail and var_facts.tag_tail and
+        // A variable required to be a record row has the empty record as its
+        // default wherever it is reached (`SealedTypeView.rowDefault`), so it
+        // is a record tail here too.
+        const record_row = var_facts.record_tail or resolved.word.requiresRecordRow();
+        if (std.debug.runtime_safety and record_row and var_facts.tag_tail and
             checked_artifact.checkedRowDefaultForContent(self.env, self.env.types.resolveVar(var_).desc.content, .empty_record) != null)
         {
             invariant("checked row variable {d} received incompatible defaults", .{@backingInt(resolved.var_)});
@@ -1224,11 +1232,10 @@ test "sealed type view renders published types: bounded row extensions" {
 
 test "sealed type view renders published types: a row variable ending both a record and a tag union" {
     // Found by `fuzz-check-syntax`. A rigid written as both `{ ..v }` and
-    // `[A, ..v]` is never unified with either row's structure, so nothing
-    // rejected it and publication reached it as both kinds of row tail.
-    // Checking rejects the tag row instead, wherever the shared tail is
-    // written: in one annotation, through a caller's instantiation of it, and
-    // in an alias declaration.
+    // `[A, ..v]` is one variable of two row kinds (design.md "Record Row
+    // Variables"). Checking rejects the second row's tail where it is
+    // written, so publication never reaches it as both kinds of row tail: in
+    // one annotation, in one a caller then uses, and in an alias declaration.
     try expectViewRendersPublishedTypesAfterErrors(
         \\f : {..v}, [A, ..v] -> Str
         \\f = |_, _| ""
@@ -1238,7 +1245,7 @@ test "sealed type view renders published types: a row variable ending both a rec
         \\f = |_| A
         \\
         \\g = |r| f(r)
-    , &.{ "Type Mismatch", "Type Mismatch" });
+    , &.{"Type Mismatch"});
     try expectViewRendersPublishedTypesAfterErrors(
         \\T(v) : ({..v}, [A, ..v])
         \\
