@@ -3990,10 +3990,11 @@ pub const Program = struct {
     /// `target` (a template's worker) instantiated by relating its type
     /// `formal` (over its scheme variables) to `actual`, as checking relates
     /// a selected target's scheme to the callable it is used at. A variable
-    /// `actual` leaves unrelated is one the target's own requirements fix: an
+    /// `actual` leaves unrelated is one the target's own requirements fix: a
     /// requirement whose dispatcher is determined resolves to a method whose
-    /// own type, related back to the requirement's callable, determines the
-    /// variables that callable names, until no requirement determines more.
+    /// own type and requirements, related back to the requirement's callable,
+    /// determine the variables that callable names, until no requirement
+    /// determines more (`RequirementRelation`).
     /// A numeric variable nothing determines takes its default, from which
     /// the requirements determine more (`relateThroughTargetRequirementsDefaulting`);
     /// any other variable nothing determines seals as a variable no use relates.
