@@ -410,7 +410,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13728_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13727_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13580_test.zig"));
-    std.testing.refAllDecls(@import("test/issue_14008_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14871_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13749_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13676_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13565_test.zig"));
