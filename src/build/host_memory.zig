@@ -285,6 +285,7 @@ test "a process tree's largest resident size covers this process" {
     const held = try std.testing.allocator.alloc(u8, 64 * mib);
     defer std.testing.allocator.free(held);
     @memset(held, 1);
-    const largest = largestInTree(std.c.getpid()) orelse return error.Unreadable;
+    const pid = if (comptime builtin.os.tag == .linux) std.os.linux.getpid() else std.c.getpid();
+    const largest = largestInTree(pid) orelse return error.Unreadable;
     try std.testing.expect(largest.resident_bytes >= held.len);
 }

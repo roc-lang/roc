@@ -769,7 +769,7 @@ pub fn main(init: std.process.Init) RunnerError!void {
         return error.Diverged;
     }
     if (totals.child_failed > 0) {
-        std.debug.print("\nFAILED: {d} case(s) died (compiler panic, backend crash, or timeout)\n", .{totals.child_failed});
+        std.debug.print("\nFAILED: {d} case(s) died (compiler panic, backend crash, timeout, or memory budget)\n", .{totals.child_failed});
         return error.UnexpectedChildFailure;
     }
     if (totals.pass == 0) {
