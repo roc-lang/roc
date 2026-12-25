@@ -73,6 +73,7 @@ const module_discovery = @import("module_discovery.zig");
 const boxy_interface = @import("boxy_interface.zig");
 const coordinator_mod = @import("coordinator.zig");
 const Coordinator = coordinator_mod.Coordinator;
+const ExpectDiagramDemand = coordinator_mod.ExpectDiagramDemand;
 const DiscoveredParse = @import("messages.zig").DiscoveredParse;
 const roc_target = @import("roc_target");
 const targets_config_mod = @import("targets_config.zig");
@@ -237,6 +238,8 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
+    /// `Coordinator.platform_checked_observer`.
+    platform_checked_observer: ?@import("coordinator.zig").PlatformCheckedObserver = null,
     /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
     /// it can declare a test plan from prepared artifacts first, or time and
     /// sample finishing the checked program as a phase of its own.
@@ -295,6 +298,13 @@ pub const BuildEnv = struct {
     /// takes ordinary `.checking` validation.
     entry_validation: Can.Validation = .checking,
 
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
+
+    /// The first of the modules this build started from, when it started
+    /// from the ones it diagrams rather than from its root file.
+    diagram_start: ?struct { package: []const u8, module_id: @import("messages.zig").ModuleId } = null,
+
     /// Whether a separate entry module below an owning `main.roc` is the only
     /// checking root. When set, the owning `main.roc` and the selected
     /// platform contribute only their headers, which dependency discovery
@@ -341,6 +351,14 @@ pub const BuildEnv = struct {
     /// (see `buildResolvingMain`), since root identity must follow whichever
     /// file actually roots the build.
     main_url: ?package_source.UrlSource = null,
+
+    /// A source root the caller selected for discovery roots that no
+    /// `main.roc` owns, such as an editor's workspace folder. A module file
+    /// inside it that carries no packages and has no owning `main.roc` is
+    /// built as a module of the package whose source root is this directory,
+    /// so its imports resolve exactly as they do from a module this directory
+    /// roots. Null means such a file roots its own directory. Borrowed.
+    workspace_source_root: ?[]const u8 = null,
 
     /// Size limits applied during package version resolution.
     resolution_config: package_resolution.Config = .{},
@@ -604,6 +622,10 @@ pub const BuildEnv = struct {
         self.entry_validation = validation;
     }
 
+    pub fn setExpectDiagramDemand(self: *BuildEnv, demand: ExpectDiagramDemand) void {
+        self.expect_diagram_demand = demand;
+    }
+
     pub fn setEntryClosureOnly(self: *BuildEnv, enabled: bool) void {
         self.entry_closure_only = enabled;
     }
@@ -759,7 +781,7 @@ pub const BuildEnv = struct {
             const candidate = try std.fs.path.join(gpa, &.{ current, "main.roc" });
             defer gpa.free(candidate);
 
-            if (filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, current, candidate)) {
+            if (try isMainRocIn(gpa, filesystem, current, candidate)) {
                 const abs = try std.fs.path.resolve(gpa, &.{candidate});
                 gpa.free(current);
                 return abs;
@@ -777,6 +799,12 @@ pub const BuildEnv = struct {
             gpa.free(current);
             current = next;
         }
+    }
+
+    /// Whether `candidate`, the path `dir`/`main.roc`, names a file that
+    /// owns `dir` as its package's `main.roc`.
+    pub fn isMainRocIn(gpa: Allocator, filesystem: CoreCtx, dir: []const u8, candidate: []const u8) Allocator.Error!bool {
+        return filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, dir, candidate);
     }
 
     /// A case-insensitive filesystem also reports `Main.roc` as `main.roc`.
@@ -880,6 +908,17 @@ pub const BuildEnv = struct {
             if (!std.mem.eql(u8, root_abs, main_abs)) {
                 try self.discoverWithMain(root_file, main_abs);
                 replaceDiscoveredParse(&self.discovered_entry_parse, takeDiscoveredParse(&root_parse));
+                return;
+            }
+        }
+
+        if (self.workspace_source_root) |workspace_root| {
+            const source_root = try self.makeAbsolute(workspace_root);
+            defer self.gpa.free(source_root);
+            if (try module_discovery.sourceFileLogicalPath(self.gpa, source_root, root_abs)) |logical_path| {
+                self.gpa.free(logical_path);
+                try self.discoverDependenciesInSourceRoot(root_file, takeDiscoveredParse(&root_parse), source_root);
+                try self.setDiscoveredEntryModule(root_file);
                 return;
             }
         }
@@ -1008,10 +1047,12 @@ pub const BuildEnv = struct {
         // This is required for roc build so that hosted functions can be called at runtime
         coord.enable_hosted_transform = true;
         coord.setWatchInputTracking(self.track_watch_inputs);
+        coord.expect_diagram_demand = self.expect_diagram_demand;
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
         coord.compile_time_program_observer = self.compile_time_program_observer;
+        coord.platform_checked_observer = self.platform_checked_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
         coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
@@ -1019,6 +1060,12 @@ pub const BuildEnv = struct {
             coord.detailed_publication_timing = true;
         }
         self.coordinator = coord;
+    }
+
+    /// Show `observer` the platform's root module as soon as it is checked.
+    pub fn observePlatformChecked(self: *BuildEnv, observer: @import("coordinator.zig").PlatformCheckedObserver) void {
+        if (self.coordinator) |coordinator| coordinator.platform_checked_observer = observer;
+        self.platform_checked_observer = observer;
     }
 
     pub fn setRuntimeLowering(self: *BuildEnv, config: RuntimeLoweringConfig) void {
@@ -1080,13 +1127,30 @@ pub const BuildEnv = struct {
     /// `discoverDependencies` for a root that may already be parsed; this
     /// takes ownership of `root_parse`.
     fn discoverDependenciesParsed(self: *BuildEnv, root_file: []const u8, root_parse: ?DiscoveredParse) BuildError!void {
+        try self.discoverDependenciesInSourceRoot(root_file, root_parse, null);
+    }
+
+    /// `discoverDependenciesParsed` whose root package's source root is
+    /// `source_root` (an absolute directory containing `root_file`), or the
+    /// root file's own directory when null.
+    fn discoverDependenciesInSourceRoot(
+        self: *BuildEnv,
+        root_file: []const u8,
+        root_parse: ?DiscoveredParse,
+        source_root: ?[]const u8,
+    ) BuildError!void {
         var unused_root_parse = root_parse;
         defer if (unused_root_parse) |parsed| parsed.deinit();
 
         const root_abs = try self.makeAbsolute(root_file);
         // Store immediately so deinit() frees on any subsequent error
         self.discovered_root_abs = root_abs;
-        const root_dir = if (std.fs.path.dirname(root_abs)) |d| try std.fs.path.resolve(self.gpa, &.{d}) else try self.gpa.dupe(u8, ".");
+        const root_dir = if (source_root) |dir|
+            try std.fs.path.resolve(self.gpa, &.{dir})
+        else if (std.fs.path.dirname(root_abs)) |d|
+            try std.fs.path.resolve(self.gpa, &.{d})
+        else
+            try self.gpa.dupe(u8, ".");
         self.discovered_root_dir = root_dir;
 
         try self.addWorkspaceRoot(root_dir);
@@ -1311,6 +1375,7 @@ pub const BuildEnv = struct {
         // entry module is its package's root, exactly as when it is built
         // without an owning `main.roc`.
         const entry_is_only_root = has_separate_entry and self.entry_closure_only;
+        const diagram_starts = self.diagramStarts(pkg_root_file);
         // Resolve the selected header's slots as their owning modules finish.
         // This neither checks nor adds the platform root to a module test.
         if (self.selected_platform_package_name) |platform_name| {
@@ -1322,10 +1387,16 @@ pub const BuildEnv = struct {
                 if (parsed) |platform| coord.hosted_header = try @import("hosted_header.zig").Plan.init(self.gpa, platform.ast);
             }
         }
-        if (entry_is_only_root) {
+        if (entry_is_only_root or diagram_starts != null) {
             replaceDiscoveredParse(&self.discovered_root_parse, null);
         } else {
-            const module_name = base.module_path.getModuleName(pkg_root_file);
+            // A root whose package source root is not its own directory (see
+            // `workspace_source_root`) was set as the entry with its logical
+            // path, which is its module identity there.
+            const module_name = if (self.entry_module_abs != null and !has_separate_entry)
+                self.entry_module_logical_path.?
+            else
+                base.module_path.getModuleName(pkg_root_file);
             const root_id = try coord_pkg.ensureModule(self.gpa, module_name, pkg_root_file);
             coord_pkg.modules.items[root_id].validation = if (has_separate_entry) .checking else self.entry_validation;
             if (self.root_source_dir_override) |source_dir| {
@@ -1354,8 +1425,10 @@ pub const BuildEnv = struct {
             }
         }
 
+        if (diagram_starts) |modules| try self.enqueueDiagramStarts(coord, modules);
+
         if (self.entry_module_abs) |entry_file| {
-            if (has_separate_entry) {
+            if (has_separate_entry and diagram_starts == null) {
                 const entry_module_name = self.entry_module_logical_path orelse return error.Internal;
                 const entry_id = try coord_pkg.ensureModule(self.gpa, entry_module_name, entry_file);
                 const entry_module = &coord_pkg.modules.items[entry_id];
@@ -1388,7 +1461,7 @@ pub const BuildEnv = struct {
             if (coord.getPackage(platform_name)) |platform_coord_pkg| {
                 // A selected platform that is itself the build root was
                 // already queued above; marking it is sufficient here.
-                if (!entry_is_only_root and !std.mem.eql(u8, platform_name, pkg_name)) {
+                if (!entry_is_only_root and diagram_starts == null and !std.mem.eql(u8, platform_name, pkg_name)) {
                     const plat_module_name = base.module_path.getModuleName(pf_pkg.root_file);
                     const plat_root_id = try platform_coord_pkg.ensureModule(self.gpa, plat_module_name, pf_pkg.root_file);
                     if (platform_coord_pkg.modules.items[plat_root_id].phase == .Parse) {
@@ -1425,6 +1498,43 @@ pub const BuildEnv = struct {
         };
         if (self.defer_post_check) return;
         try self.finishCheckedProgram();
+    }
+
+    /// The modules this build starts from in place of its root file: the ones
+    /// it diagrams, unless they include a file the build starts from anyway:
+    /// its root file, which imports the others, or its platform's, which
+    /// needs the root file to supply what it requires. A package whose source
+    /// root the caller chose resolves its imports through its root module, so
+    /// a build of one starts there.
+    fn diagramStarts(self: *const BuildEnv, pkg_root_file: []const u8) ?*const ExpectDiagramDemand.Modules {
+        const modules = switch (self.expect_diagram_demand) {
+            .effectful, .every => return null,
+            .modules => |modules| modules,
+        };
+        if (self.root_source_dir_override != null) return null;
+        if (modules.contains(self.entry_module_abs orelse pkg_root_file)) return null;
+        if (self.selected_platform_package_name) |platform_name| {
+            const platform = self.packages.get(platform_name) orelse
+                base.invariant("build env invariant violated: the selected platform names no package", .{});
+            if (modules.contains(platform.root_file)) return null;
+        }
+        return modules;
+    }
+
+    /// Queue each of `modules` as the build of the root file that reached it
+    /// did: an ordinary module of its package.
+    fn enqueueDiagramStarts(self: *BuildEnv, coord: *Coordinator, modules: *const ExpectDiagramDemand.Modules) CompileDiscoveredError!void {
+        for (modules.keys(), modules.values()) |path, start| {
+            // A package whose definition changed since that build may be gone.
+            const pkg = coord.getPackage(start.package) orelse return error.FileNotFound;
+            const module_id = try pkg.ensureModule(self.gpa, start.name, path);
+            const module = &pkg.modules.items[module_id];
+            module.depth = 0;
+            pkg.remaining_modules += 1;
+            coord.total_remaining += 1;
+            if (self.diagram_start == null) self.diagram_start = .{ .package = pkg.name, .module_id = module_id };
+            try coord.enqueueParseTask(pkg.name, module_id);
+        }
     }
 
     pub fn finishCheckedProgram(self: *BuildEnv) CompileDiscoveredError!void {
@@ -2559,21 +2669,15 @@ pub const BuildEnv = struct {
         }
     }
 
-    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report) Allocator.Error!void {
-        if (self.synthetic_root_original_path == null or self.synthetic_root_original_source == null) return;
-
+    /// Point `report` at the synthetic root's original source, whose lines
+    /// start at `original_line_starts`.
+    fn remapSyntheticRootReport(self: *BuildEnv, report: *Report, original_line_starts: []const u32) Allocator.Error!void {
         if (report.file) |file| {
             if (self.syntheticRootDisplayPath(file)) |original_path| try report.setFile(original_path);
         }
 
-        var original_line_starts = try base.RegionInfo.findLineStarts(self.gpa, self.synthetic_root_original_source.?);
-        defer original_line_starts.deinit(self.gpa);
         for (report.document.elements.items) |*element| {
-            try self.remapSyntheticRootDocumentElement(
-                &report.document,
-                element,
-                original_line_starts.items(),
-            );
+            try self.remapSyntheticRootDocumentElement(&report.document, element, original_line_starts);
         }
     }
 
@@ -2588,6 +2692,14 @@ pub const BuildEnv = struct {
 
         var noted_pkgs = std.StringHashMapUnmanaged(void){};
         defer noted_pkgs.deinit(self.gpa);
+
+        // The lines of a synthetic root's original source, which every report
+        // is remapped to.
+        var original_line_starts = if (self.synthetic_root_original_path != null and drained.len != 0)
+            if (self.synthetic_root_original_source) |source| try base.RegionInfo.findLineStarts(self.gpa, source) else null
+        else
+            null;
+        defer if (original_line_starts) |*line_starts| line_starts.deinit(self.gpa);
 
         var out = try self.gpa.alloc(DrainedModuleReports, drained.len);
         var i: usize = 0;
@@ -2617,8 +2729,8 @@ pub const BuildEnv = struct {
                 }
             }
 
-            for (drained[i].reports) |*report| {
-                try self.remapSyntheticRootReport(report);
+            if (original_line_starts) |line_starts| {
+                for (drained[i].reports) |*report| try self.remapSyntheticRootReport(report, line_starts.items());
             }
 
             out[i] = .{
@@ -2839,6 +2951,9 @@ pub const BuildEnv = struct {
                     const module_env = mod.moduleEnv() orelse continue;
                     try self.appendFileDependencyWatchInputStates(&inputs, &seen, mod.canonicalSourceDir(), module_env);
                 }
+                for (pkg.missing_import_sources.items) |path| {
+                    try self.appendWatchInputState(&inputs, &seen, path, .missing);
+                }
             }
         }
 
@@ -2883,6 +2998,7 @@ pub const BuildEnv = struct {
                         try Owned.append(allocator, &inputs, path, state);
                     };
                 }
+                for (pkg.*.missing_import_sources.items) |path| try Owned.append(allocator, &inputs, path, .missing);
             }
         }
         return inputs.toOwnedSlice(allocator);
@@ -3651,11 +3767,16 @@ pub const BuildEnv = struct {
         return root.semanticData();
     }
 
-    /// The checked artifact of the module the command names: its root
-    /// package's root module, whatever kind of module it is.
+    /// The checked artifact of the module the build started from: its root
+    /// package's root module, whatever kind of module it is, or the first of
+    /// the modules it diagrams (`diagram_start`).
     pub fn rootModuleCheckedArtifact(self: *BuildEnv) ?*const check.CheckedArtifact.CheckedModuleArtifact {
         const root_name = self.discovered_pkg_name orelse return null;
         const coord = self.coordinator orelse return null;
+        if (self.diagram_start) |start| {
+            const module = coord.packages.get(start.package).?.getModule(start.module_id) orelse return null;
+            return (module.semanticData() orelse return null).checked_artifact;
+        }
         const pkg = coord.packages.get(root_name) orelse return null;
         const root_id = pkg.root_module_id orelse return null;
         const root = pkg.getModule(root_id) orelse return null;

@@ -3174,8 +3174,8 @@ test "numeric flag values report what they must be" {
         .{ .args = &.{ "bundle", "--compression", "0" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "x" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
         .{ .args = &.{ "bundle", "--compression", "99999999999" }, .flag = "--compression", .stated = "The value must be an integer between 1 and 22." },
-        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
-        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294967296 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=x" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
+        .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory", .stated = "The value must be a multiple of 65536 between 65536 and 4294901760 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=-1" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size", .stated = "The value must be a multiple of 16 between 16 and 4294967280 bytes." },
         .{ .args = &.{ "check", "--max-package-mb=x" }, .flag = "--max-package-mb", .stated = "The value must be a non-negative integer number of MB (0 for unlimited)." },
@@ -3212,6 +3212,7 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         .{ .args = &.{ "build", "--wasm-memory=0" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=1" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=65537" }, .flag = "--wasm-memory" },
+        .{ .args = &.{ "build", "--wasm-memory=4294967296" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-memory=4295032832" }, .flag = "--wasm-memory" },
         .{ .args = &.{ "build", "--wasm-stack-size=0" }, .flag = "--wasm-stack-size" },
         .{ .args = &.{ "build", "--wasm-stack-size=1" }, .flag = "--wasm-stack-size" },
@@ -3236,9 +3237,9 @@ test "issue 13368: integer flags reject every value their stated requirement exc
         try testing.expectEqual(@as(?u64, 16), result.build.wasm_stack_size);
     }
     {
-        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294967296", "--wasm-stack-size=4294967280" });
+        const result = try parse(gpa, testing.io, &.{ "build", "--wasm-memory=4294901760", "--wasm-stack-size=4294967280" });
         defer result.deinit(gpa);
-        try testing.expectEqual(@as(?u64, 4294967296), result.build.wasm_memory);
+        try testing.expectEqual(@as(?u64, 4294901760), result.build.wasm_memory);
         try testing.expectEqual(@as(?u64, 4294967280), result.build.wasm_stack_size);
     }
     {

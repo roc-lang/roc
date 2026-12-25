@@ -18,6 +18,13 @@
 //! before its signature is signed ad hoc, reusing the host's page hashes
 //! for every page the link leaves as it was.
 //!
+//! The host's `__TEXT` ends in room for the unwind tables that has addresses
+//! and no bytes (`HostPrelink.unwind_room_size`). The link writes the tables
+//! of the host and the app there and ends the segment after them
+//! (`TextEnd`), so the output holds exactly the tables' bytes. The host's
+//! later segments keep their addresses and follow in the file, moved by
+//! whole pages; the addresses the tables leave over are mapped to nothing.
+//!
 //! As on Linux, the output is written through a shared mapping in bounded
 //! tasks on the compilation's post-check executor, every write landing in
 //! the writing task's own region, with the host's words, the windows, the
@@ -52,105 +59,46 @@ pub const LinkError = patch_link.LinkError;
 pub const Outcome = patch_link.Outcome;
 pub const OutputFile = link_output.OutputFile;
 
-/// What a program is made of, which a link reads before the host is known.
-pub const ProgramInputs = struct {
+/// Everything a patch link reads.
+pub const Inputs = struct {
+    host: HostPrelink.View,
     /// The builtins and the Boxy runtime.
     support: ImageInput,
     /// Every unit of the program; `root` indexes the root unit.
     units: []const ImageInput,
     root: usize,
-    /// The `provides` symbols, which the program reaches from.
-    provides: []const []const u8,
     /// Symbols the host must provide when the app imports them. Sorted.
     host_required: []const []const u8,
     /// Where the stored images the units' pool imports name are.
     pool: unit_walk.PoolSource,
 };
 
-/// What a link of a program places, worked out before the host is known,
-/// which a host's unwind room is sized by: the atoms the program reaches
-/// from its `provides` symbols, which do not depend on the host, as an
-/// import resolves to an image's export before the host's symbol; the
-/// stored images they name; and the call frame records the link keeps of
-/// each image. Binding the imports no image defines waits for the host
-/// (`link`). It must not move once `init` ran.
-pub const Program = struct {
-    images: std.ArrayList(ImageInput) = .empty,
-    exports: unit_walk.Exports = .empty,
-    pool: unit_walk.Pool,
-    walk: unit_walk.Walk,
-    root_image: usize,
-    /// Per image: the records the link keeps, empty for one it does not
-    /// place.
-    eh_records: []eh_frame_link.ImageRecords = &.{},
-    /// The most of the unwind room the program's tables take beside the
-    /// host's: its kept records, 4-aligned, and what an `__unwind_info`
-    /// entry for each of its FDEs adds.
-    unwind_need: u64 = 0,
-
-    /// Reach the program of `inputs` into `self`.
-    pub fn init(self: *Program, gpa: Allocator, inputs: ProgramInputs) Allocator.Error!void {
-        self.* = .{
-            .pool = .{ .source = inputs.pool },
-            .walk = .{ .gpa = gpa, .images = &.{}, .resolver = .{ .exports = &self.exports, .host = null, .host_required = inputs.host_required, .pool = &self.pool } },
-            .root_image = inputs.root + 1,
-        };
-        errdefer self.deinit(gpa);
-        try self.images.append(gpa, inputs.support);
-        try self.images.appendSlice(gpa, inputs.units);
-        self.exports = try unit_walk.collectExports(gpa, self.images.items);
-        self.walk.images = self.images.items;
-        try self.walk.init();
-        for (inputs.provides) |name| {
-            const found = self.exports.get(name) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{name});
-            try self.walk.reachSymbol(found.image, found.symbol);
-        }
-        std.debug.assert(self.walk.states[self.root_image] != null);
-        try self.walk.run();
-        // The stored images reached atoms name, each placed once.
-        self.pool.markKept(self.walk.states);
-        try self.pool.layOut(gpa);
-
-        self.eh_records = try gpa.alloc(eh_frame_link.ImageRecords, self.images.items.len);
-        @memset(self.eh_records, .{});
-        var records: u64 = 0;
-        var fdes: u64 = 0;
-        for (self.walk.states, self.eh_records, self.images.items) |state_or_null, *kept, image| {
-            const state = state_or_null orelse continue;
-            kept.* = try eh_frame_link.ImageRecords.plan(gpa, image.view, state.atoms);
-            records += kept.size;
-            fdes += kept.fde_count;
-        }
-        self.unwind_need = std.mem.alignForward(u64, records, 4) + UnwindInfo.appSize(fdes);
-    }
-
-    pub fn deinit(self: *Program, gpa: Allocator) void {
-        for (self.eh_records) |*records| records.deinit(gpa);
-        gpa.free(self.eh_records);
-        self.walk.deinit();
-        self.pool.deinit(gpa);
-        self.exports.deinit(gpa);
-        self.images.deinit(gpa);
-    }
-};
-
-/// Everything a patch link reads.
-pub const Inputs = struct {
-    host: HostPrelink.View,
-    /// The program, reached (`Program.init`).
-    program: *Program,
-};
-
 /// Link `inputs` into `output`, whose first `host.segments().len` bytes
 /// already hold the host's mapped segments.
 pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, output: *OutputFile, executor: ?Executor, timing: *Timing, outcome: *Outcome) LinkError!void {
     const layout_started = now(std_io);
-    const program = inputs.program;
-    const images = &program.images;
+    var images: std.ArrayList(ImageInput) = .empty;
+    defer images.deinit(gpa);
+    try images.append(gpa, inputs.support);
+    try images.appendSlice(gpa, inputs.units);
+    const root_image = inputs.root + 1;
+
+    var exports = try unit_walk.collectExports(gpa, images.items);
+    defer exports.deinit(gpa);
+
+    // What the program reaches from the `provides` symbols.
     const host = inputs.host;
-    const walk = &program.walk;
-    const pool = &program.pool;
-    try unit_walk.bindHost(walk, .{ .context = &host, .find = findHostSymbol });
+    var pool: unit_walk.Pool = .{ .source = inputs.pool };
+    defer pool.deinit(gpa);
+    var walk: unit_walk.Walk = .{ .gpa = gpa, .images = images.items, .resolver = .{ .exports = &exports, .host = .{ .context = &host, .find = findHostSymbol }, .host_required = inputs.host_required, .pool = &pool } };
+    defer walk.deinit();
+    try walk.init();
+    for (host.provides()) |provide| {
+        const found = exports.get(host.name(provide.name)) orelse base.invariant("fast dev link invariant violated: no unit image defines the provided symbol {s}", .{host.name(provide.name)});
+        try walk.reachSymbol(found.image, found.symbol);
+    }
+    std.debug.assert(walk.states[root_image] != null);
+    try walk.run();
     if (walk.resolver.missing.count() != 0) {
         const names_out = try arena.alloc([]const u8, walk.resolver.missing.count());
         for (walk.resolver.missing.keys(), names_out) |name, *out| out.* = try arena.dupe(u8, name);
@@ -160,6 +108,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const reached = try gpa.alloc(bool, images.items.len);
     defer gpa.free(reached);
     for (walk.states, reached) |state, *placed| placed.* = state != null;
+    // The stored images reached atoms name, each placed once.
+    pool.markKept(walk.states);
+    try pool.layOut(gpa);
     timing.pool_named = pool.entries.items.len;
     timing.pool_placed = pool.kept.items.len;
     timing.pool_bytes = pool.size;
@@ -184,14 +135,50 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const dysymtab = exe.dysymtab.?;
     const dyld_info = exe.dyld_info.?;
 
-    // Layout: the app's text after the host's segments, its data after
-    // that, the debug segment, then __LINKEDIT.
     const arm64 = host.arm64();
     const page_size = HostPrelink.pageSize(arm64);
     const places = try gpa.alloc(Place, images.items.len);
     defer gpa.free(places);
     @memset(places, .{});
-    const text_fileoff = host.trailer.linkedit_offset;
+
+    // The unwind tables, rebuilt at the host's unwind room, where the
+    // system unwinder finds them: `__eh_frame`, the host's records moved to
+    // the room's start, so the host's DWARF-mode encodings still name them,
+    // then each placed image's kept records; then `__unwind_info`, the
+    // host's table with an entry after it for each app function, naming its
+    // FDE (`UnwindInfo.zig`).
+    const tables = exe.unwindTables().?; // the host record was admitted only with them
+    const room = tables.room;
+    const host_unwind = UnwindInfo.parse(hostPiece(host, tables.unwind_info.offset, tables.unwind_info.size)) catch unreachable; // the host record was admitted only with a table that parses
+    const host_records = host.ehRecords();
+    const eh_records = try gpa.alloc(eh_frame_link.ImageRecords, images.items.len);
+    @memset(eh_records, .{});
+    defer {
+        for (eh_records) |*records| records.deinit(gpa);
+        gpa.free(eh_records);
+    }
+    var eh_frame_size: u64 = host_records.len;
+    var app_fdes: u64 = 0;
+    for (order.items) |index| {
+        eh_records[index] = try eh_frame_link.ImageRecords.plan(gpa, images.items[index].view, walk.states[index].?.atoms);
+        places[index].eh_frame = room.addr + eh_frame_size;
+        places[index].eh_frame_size = eh_records[index].size;
+        eh_frame_size += eh_records[index].size;
+        app_fdes += eh_records[index].fde_count;
+        // The unwinder reads an entry of encoding 0 as code without unwind
+        // information, and searches `__eh_frame` only for code the table
+        // has no entry for, so every app FDE's offset must fit its entry.
+        if (eh_records[index].lastFdeOut()) |last| {
+            if (places[index].eh_frame - room.addr + last > UnwindInfo.max_fde_offset) return error.ProgramTooLarge;
+        }
+    }
+    const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
+    const unwind_info_size = UnwindInfo.size(host_unwind, app_fdes);
+    const text_end = TextEnd.of(exe, tables, unwind_info_offset + unwind_info_size) orelse return error.ProgramTooLarge;
+
+    // Layout: the app's text after the host's segments, its data after
+    // that, the debug segment, then __LINKEDIT.
+    const text_fileoff = text_end.outputOffset(host.trailer.linkedit_offset);
     const text_vmaddr = std.mem.alignForward(u64, host.trailer.host_end_vaddr, page_size);
     var rx_size: u64 = 0;
     for (order.items) |index| {
@@ -230,8 +217,10 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     }
     const data_filesize = std.mem.alignForward(u64, rw_file_size, page_size);
     const data_vmsize = std.mem.alignForward(u64, rw_mem_size, page_size);
-    // Page-relative references reach 4 GiB.
-    if (data_vmaddr + data_vmsize - host_text.vmaddr > (@as(u64, 1) << 32)) return error.ProgramTooLarge;
+    if (data_vmaddr + data_vmsize - host_text.vmaddr > jump_window.maxSpan(arm64)) return error.ProgramTooLarge;
+    // An FDE names its code by a signed 32-bit displacement from its own
+    // field, on either architecture.
+    if (data_vmaddr - room.addr > std.math.maxInt(i32)) return error.ProgramTooLarge;
 
     // The debug segment: abbrev, info and line, each the images' fragments
     // in placement order.
@@ -284,39 +273,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         app_strings += view.strings().len;
     }
 
-    // The unwind tables, rebuilt in the host's unwind room, where the
-    // system unwinder finds them: `__eh_frame`, the host's records moved to
-    // the room's start, so the host's DWARF-mode encodings still name them,
-    // then each placed image's kept records; then `__unwind_info`, the
-    // host's table with an entry after it for each app function, naming its
-    // FDE (`UnwindInfo.zig`).
-    const tables = exe.unwindTables().?; // the host record was admitted only with them
-    const room = tables.room;
-    const host_unwind = UnwindInfo.parse(hostPiece(host, tables.unwind_info.offset, tables.unwind_info.size)) catch unreachable; // the host record was admitted only with a table that parses
-    const host_records = host.ehRecords();
-    const eh_records = program.eh_records;
-    var eh_frame_size: u64 = host_records.len;
-    var app_fdes: u64 = 0;
-    for (order.items) |index| {
-        places[index].eh_frame = room.addr + eh_frame_size;
-        places[index].eh_frame_size = eh_records[index].size;
-        eh_frame_size += eh_records[index].size;
-        app_fdes += eh_records[index].fde_count;
-        // The unwinder reads an entry of encoding 0 as code without unwind
-        // information, and searches `__eh_frame` only for code the table
-        // has no entry for, so every app FDE's offset must fit its entry.
-        if (eh_records[index].lastFdeOut()) |last| {
-            if (places[index].eh_frame - room.addr + last > UnwindInfo.max_fde_offset) return error.ProgramTooLarge;
-        }
-    }
-    const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
-    const unwind_info_size = UnwindInfo.size(host_unwind, app_fdes);
-    const room_used = unwind_info_offset + unwind_info_size;
-    // The host's key named a class whose room holds the program's
-    // `unwind_need` beside the host's own tables
-    // (`HostPrelink.View.unwindCapacity`).
-    std.debug.assert(room_used <= room.size);
-
     // Import addresses and dylib bindings, now that every image has its
     // place.
     const resolved = try gpa.alloc([]u64, images.items.len);
@@ -349,7 +305,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
                     break :host vaddr;
                 },
                 .missing => unreachable, // a missing host symbol failed the link above
-                .unbound => unreachable, // `bindHost` bound every import of a placed image
                 .pool => |entry| pool.address(entry, pool_base),
             };
         }
@@ -362,7 +317,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer rebases.deinit(gpa);
     var binds: std.ArrayList(Bind) = .empty;
     defer binds.deinit(gpa);
-    const data_segment_index: u8 = @intCast(exe.linkedit + 1);
+    const data_segment_index: u8 = @intCast(HostPrelink.appDataSegment(exe)); // the host record was admitted only with this index in dyld's opcode range
     for (order.items) |index| {
         const view = images.items[index].view;
         const place = places[index];
@@ -401,7 +356,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer gpa.free(provided);
     for (host.provides(), provided) |provide, *slot| {
         const name = host.name(provide.name);
-        slot.* = program.exports.get(name) orelse unreachable; // the program was reached from every provided symbol
+        slot.* = exports.get(name) orelse unreachable; // the program was reached from every provided symbol
         const view = images.items[slot.image].view;
         const symbol = view.symbols()[slot.symbol];
         if (@as(HostPrelink.ProvideKind, @fromBackingInt(@intCast(provide.kind))) == .procedure) continue;
@@ -497,10 +452,15 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         .page_size = page_size,
         .dirty_pages_end = exe.first_content,
         .dirty_ranges = &.{},
+        .text_end = text_end,
     };
-    // The unwind tables. The records are written before the sites in them
-    // are filled.
-    const room_out = mapped[room.offset..][0..@intCast(room_used)];
+    // Bytes the host's segments left where the output has other things:
+    // zeros at the end of `__TEXT`, around the unwind tables, and past the
+    // host's segments when they moved down, where the app region has gaps.
+    @memset(mapped[@intCast(text_end.start)..@intCast(text_end.end)], 0);
+    if (text_fileoff < host.trailer.linkedit_offset) @memset(mapped[@intCast(text_fileoff)..@intCast(host.trailer.linkedit_offset)], 0);
+    // The unwind tables.
+    const room_out = mapped[@intCast(text_end.tables)..][0..@intCast(text_end.tables_size)];
     @memcpy(room_out[0..host_records.len], host_records);
     const placed_fdes = try gpa.alloc(eh_frame_link.PlacedFde, @intCast(app_fdes));
     defer gpa.free(placed_fdes);
@@ -535,6 +495,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     pool.write(mapped[@intCast(context.fileOffsetOf(pool_base))..][0..@intCast(pool.size)], pool_base);
     var copy_list: std.ArrayList(fanout.Copy) = .empty;
     defer copy_list.deinit(gpa);
+    // The host's segments after `__TEXT`, where they moved to.
+    if (text_end.moves()) try fanout.addCopies(gpa, &copy_list, host.segments()[@intCast(text_end.host_end)..], text_end.end);
     var symbol_ranges: std.ArrayList(fanout.Range) = .empty;
     defer symbol_ranges.deinit(gpa);
     var site_ranges: std.ArrayList(fanout.Range) = .empty;
@@ -601,10 +563,11 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     const finalize_started = now(std_io);
     var dirty_ranges: std.ArrayList([2]u64) = .empty;
     defer dirty_ranges.deinit(gpa);
-    try dirty_ranges.append(gpa, .{ room.offset, room.offset + room_used });
+    try dirty_ranges.append(gpa, .{ text_end.start, text_end.end });
     for (host.provides(), provided) |provide, found| {
-        const window = mapped[@intCast(provide.offset)..][0..@intCast(provide.size)];
-        try dirty_ranges.append(gpa, .{ provide.offset, provide.offset + provide.size });
+        const window_start = text_end.outputOffset(provide.offset);
+        const window = mapped[@intCast(window_start)..][0..@intCast(provide.size)];
+        try dirty_ranges.append(gpa, .{ window_start, window_start + provide.size });
         const view = images.items[found.image].view;
         const symbol = view.symbols()[found.symbol];
         const region: UnitImage.Region = @fromBackingInt(symbol.region);
@@ -634,6 +597,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         std.mem.writeInt(u32, entry, value + @as(u32, @intCast(app_symbol_count)), .little);
     }
     rewriteLoadCommands(mapped, exe, .{
+        .text_end = text_end,
         .text_vmaddr = text_vmaddr,
         .text_fileoff = text_fileoff,
         .text_size = text_segment_size,
@@ -673,17 +637,15 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
 
     // The unwind tables' section headers, in `__TEXT`'s load command,
     // which the inserted commands follow: the host's, or the room's for
-    // an `__eh_frame` the host lacks; the room's header keeps what is left.
-    std.debug.assert(tables.room.header_offset < exe.segments[exe.linkedit].command_offset);
-    writeSectionHeader(mapped, tables.unwind_info.header_offset, null, room.addr + unwind_info_offset, unwind_info_size, room.offset + unwind_info_offset);
+    // an `__eh_frame` the host lacks, which otherwise is empty.
+    std.debug.assert(room.header_offset < exe.segments[exe.linkedit].command_offset);
+    writeSectionHeader(mapped, tables.unwind_info.header_offset, room.addr + unwind_info_offset, unwind_info_size, text_end.tables + unwind_info_offset);
     if (tables.eh_frame) |section| {
-        writeSectionHeader(mapped, section.header_offset, null, room.addr, eh_frame_size, room.offset);
-        // The room's size is a multiple of 8 (`HostPrelink.hostUnwindNeed`).
-        const left = std.mem.alignForward(u64, room_used, 8);
-        std.debug.assert(left <= room.size);
-        writeSectionHeader(mapped, room.header_offset, null, room.addr + left, room.size - left, room.offset + left);
-    } else if (eh_frame_size != 0) {
-        writeSectionHeader(mapped, room.header_offset, "__eh_frame", room.addr, eh_frame_size, room.offset);
+        writeSectionHeader(mapped, section.header_offset, room.addr, eh_frame_size, text_end.tables);
+        writeSectionHeader(mapped, room.header_offset, room.addr, 0, 0);
+    } else {
+        writeSectionHeader(mapped, room.header_offset, room.addr, eh_frame_size, text_end.tables);
+        nameEhFrame(mapped, room.header_offset);
     }
 
     // The signature: the host's page hashes where the page is as it was,
@@ -697,7 +659,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer hashes.deinit(gpa);
     for (hash_ranges.items) |range| try hashes.append(gpa, .{ .context = &hash_context, .work = .{ .hashes = range } });
     try fanout.runTasks(gpa, executor, Task, hashes.items);
-    writeSignatureHeader(mapped[@intCast(signature_offset)..][0..signature_header_size], @intCast(signature_offset), page_count, page_size, host_text.fileoff, host_text.filesize);
+    writeSignatureHeader(mapped[@intCast(signature_offset)..][0..signature_header_size], @intCast(signature_offset), page_count, page_size, host_text.fileoff, text_end.end - host_text.fileoff);
     timing.finalize_ns = elapsed(std_io, finalize_started);
     const unmap_started = now(std_io);
     unmapped = true;
@@ -706,6 +668,62 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
 }
 
 const SymbolRef = unit_walk.SymbolRef;
+
+/// The end of `__TEXT` in the output, all file offsets: the host's bytes up
+/// to its own unwind tables, then the rebuilt ones at the address of the
+/// unwind room, up to a page boundary, where the host's next segment
+/// starts.
+const TextEnd = struct {
+    /// Where the host's bytes in `__TEXT` that the output keeps end.
+    start: u64,
+    /// The rebuilt tables.
+    tables: u64,
+    tables_size: u64,
+    /// Where `__TEXT` ends in the output.
+    end: u64,
+    /// Where it ends in the host.
+    host_end: u64,
+
+    /// The end of `__TEXT` with `tables_size` bytes of rebuilt tables, or
+    /// null when they do not fit the addresses the host's `__TEXT` has from
+    /// the room on.
+    fn of(exe: HostPrelink.Executable, unwind: HostPrelink.Executable.UnwindTables, tables_size: u64) ?TextEnd {
+        const text = exe.segments[exe.text];
+        if (tables_size > text.vmaddr + text.vmsize - unwind.room.addr) return null;
+        const at = exe.roomOffset(unwind);
+        // Every other section of `__TEXT` lies before the room.
+        var start: u64 = text.fileoff;
+        for (exe.sections) |section| {
+            if (section.segment != exe.text or section.addr >= unwind.room.addr) continue;
+            start = @max(start, @as(u64, section.offset) + section.size);
+        }
+        std.debug.assert(start <= at);
+        return .{
+            .start = start,
+            .tables = at,
+            .tables_size = tables_size,
+            .end = std.mem.alignForward(u64, at + tables_size, HostPrelink.pageSize(exe.arm64)),
+            .host_end = text.fileoff + text.filesize,
+        };
+    }
+
+    /// Whether the host's later segments move in the file.
+    fn moves(self: TextEnd) bool {
+        return self.end != self.host_end;
+    }
+
+    /// Where the output has what the host has at `host_offset`, before its
+    /// `__LINKEDIT` and outside the unwind tables.
+    fn outputOffset(self: TextEnd, host_offset: u64) u64 {
+        return if (host_offset < self.host_end) host_offset else host_offset - self.host_end + self.end;
+    }
+
+    /// The host's offset of what the output has at `offset`, which is
+    /// outside the unwind tables.
+    fn hostOffset(self: TextEnd, offset: u64) u64 {
+        return if (offset < self.end) offset else offset - self.end + self.host_end;
+    }
+};
 
 fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     const host: *const HostPrelink.View = @ptrCast(@alignCast(context));
@@ -920,6 +938,7 @@ const Context = struct {
     dirty_pages_end: u64,
     /// File ranges the link wrote inside the host's segments.
     dirty_ranges: []const [2]u64,
+    text_end: TextEnd,
 
     /// The file offset of an address in the app region's file-backed bytes.
     fn fileOffsetOf(self: *const Context, address: u64) u64 {
@@ -943,17 +962,18 @@ const Context = struct {
         };
     }
 
-    /// Whether page `page` of the output holds bytes of the host's segments
-    /// the link left as they were.
-    fn pageUnchanged(self: *const Context, page: u64) bool {
-        if (page >= self.host_page_hashes.len) return false;
+    /// The hash of page `page` of the output when it is a page of the host's
+    /// segments the link left as it was, whether or not it moved.
+    fn hostPageHash(self: *const Context, page: u64) ?*const [32]u8 {
         const start = page * self.page_size;
         const end = start + self.page_size;
-        if (start < self.dirty_pages_end) return false;
+        if (start < self.dirty_pages_end) return null;
         for (self.dirty_ranges) |range| {
-            if (range[0] < end and range[1] > start) return false;
+            if (range[0] < end and range[1] > start) return null;
         }
-        return true;
+        const host_page = @divExact(self.text_end.hostOffset(start), self.page_size);
+        if (host_page >= self.host_page_hashes.len) return null;
+        return &self.host_page_hashes[@intCast(host_page)];
     }
 };
 
@@ -1073,8 +1093,8 @@ const Task = struct {
         const context = self.context;
         for (range.first..range.first + range.count) |page| {
             const slot = context.out[@intCast(context.hashes_offset + page * 32)..][0..32];
-            if (context.pageUnchanged(page)) {
-                @memcpy(slot, &context.host_page_hashes[page]);
+            if (context.hostPageHash(page)) |hash| {
+                @memcpy(slot, hash);
                 continue;
             }
             const start = page * context.page_size;
@@ -1126,6 +1146,7 @@ fn writeSignatureHeader(out: *[signature_header_size]u8, code_limit: u32, page_c
 
 /// Where everything landed, for the load commands.
 const Layout = struct {
+    text_end: TextEnd,
     text_vmaddr: u64,
     text_fileoff: u64,
     text_size: u64,
@@ -1167,12 +1188,28 @@ const Layout = struct {
 /// The three segment commands the link adds before `__LINKEDIT`'s.
 const inserted_commands: u32 = HostPrelink.app_segment_commands;
 
-/// Rewrite the host's load commands for the output: the app's segments
-/// inserted before `__LINKEDIT`, every `__LINKEDIT` reference moved, and
-/// the code signature's command appended.
+/// Rewrite the host's load commands for the output: `__TEXT` ending where
+/// the unwind tables do, the segments after it moved in the file, the app's
+/// segments inserted before `__LINKEDIT`, every `__LINKEDIT` reference
+/// moved, and the code signature's command appended.
 fn rewriteLoadCommands(out: []u8, exe: HostPrelink.Executable, layout: Layout) void {
     const linkedit_command = exe.segments[exe.linkedit].command_offset;
     std.debug.assert(exe.commands_end + HostPrelink.app_load_commands <= exe.first_content);
+    for (exe.segments[exe.text..exe.linkedit], exe.text..) |segment, index| {
+        std.debug.assert(segment.command_offset < linkedit_command);
+        if (index == exe.text) {
+            const size = layout.text_end.end - segment.fileoff;
+            std.mem.writeInt(u64, out[segment.command_offset + 32 ..][0..8], size, .little);
+            std.mem.writeInt(u64, out[segment.command_offset + 48 ..][0..8], size, .little);
+        } else {
+            std.mem.writeInt(u64, out[segment.command_offset + 40 ..][0..8], layout.text_end.outputOffset(segment.fileoff), .little);
+        }
+    }
+    for (exe.sections) |section| {
+        // Zero-fill has no file offset.
+        if (section.segment <= exe.text or section.segment >= exe.linkedit or section.offset == 0) continue;
+        std.mem.writeInt(u32, out[section.header_offset + 48 ..][0..4], @intCast(layout.text_end.outputOffset(section.offset)), .little);
+    }
     const moved = out[linkedit_command..exe.commands_end];
     @memmove(out[linkedit_command + inserted_commands ..][0..moved.len], moved);
     var at: usize = linkedit_command;
@@ -1252,17 +1289,22 @@ fn writeDwarfSegment(out: []u8, at: usize, layout: Layout) usize {
 
 const SectionSpec = struct { name: []const u8, addr: u64, size: u64, offset: u64, flags: u32, @"align": u32 };
 
-/// Point the section header at `header_offset` at new contents, renaming it
-/// when `name` is given.
-fn writeSectionHeader(out: []u8, header_offset: u32, name: ?[]const u8, addr: u64, size: u64, offset: u64) void {
+/// Point the section header at `header_offset` at new contents.
+fn writeSectionHeader(out: []u8, header_offset: u32, addr: u64, size: u64, offset: u64) void {
     const header = out[header_offset..][0..section_header_size];
-    if (name) |sectname| {
-        @memset(header[0..16], 0);
-        @memcpy(header[0..sectname.len], sectname);
-    }
     std.mem.writeInt(u64, header[32..40], addr, .little);
     std.mem.writeInt(u64, header[40..48], size, .little);
     std.mem.writeInt(u32, header[48..52], @intCast(offset), .little);
+}
+
+/// Make the section header at `header_offset` an `__eh_frame`'s, as
+/// compilers write one.
+fn nameEhFrame(out: []u8, header_offset: u32) void {
+    const name = "__eh_frame";
+    const header = out[header_offset..][0..section_header_size];
+    @memset(header[0..16], 0);
+    @memcpy(header[0..name.len], name);
+    std.mem.writeInt(u32, header[64..68], macho.S_COALESCED | macho.S_ATTR_NO_TOC | macho.S_ATTR_STRIP_STATIC_SYMS | macho.S_ATTR_LIVE_SUPPORT, .little);
 }
 
 fn writeSegment(out: []u8, at: usize, name: []const u8, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64, prot: u32, sections: []const SectionSpec) usize {
@@ -1358,4 +1400,147 @@ test "the signature header describes its code directory" {
     try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, header[48..52], .big));
     try std.testing.expectEqual(@as(u8, 14), header[59]);
     try std.testing.expectEqualStrings("roc", header[108..111]);
+}
+
+/// Page-sized pieces of an arm64 host for `TextEnd`'s tests: `__TEXT` holds
+/// code, the unwind room and `table_pages` pages of the host's own unwind
+/// tables, and `__DATA` two pages, one of them zero-fill.
+const TestHost = struct {
+    const page = 0x4000;
+    const base_vaddr = 0x1_0000_0000;
+    const code_end = 3 * page + 0x123;
+    const room_addr = base_vaddr + code_end + 5;
+
+    segments: [4]HostPrelink.Executable.Segment,
+    sections: [5]HostPrelink.Executable.Section,
+
+    fn init(table_pages: u64) TestHost {
+        const text_filesize = (4 + table_pages) * page;
+        const tables_addr = room_addr + HostPrelink.unwind_room_size;
+        const text_vmsize = std.mem.alignForward(u64, tables_addr + table_pages * page, page) - base_vaddr;
+        const data_vaddr = base_vaddr + text_vmsize;
+        const segment = struct {
+            fn of(name: []const u8, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64) HostPrelink.Executable.Segment {
+                return .{ .name = name, .command_offset = 0, .vmaddr = vmaddr, .vmsize = vmsize, .fileoff = fileoff, .filesize = filesize, .maxprot = 0, .initprot = 0, .nsects = 0 };
+            }
+        }.of;
+        const section = struct {
+            fn of(name: []const u8, header: u32, in: usize, addr: u64, size: u64, offset: u64) HostPrelink.Executable.Section {
+                return .{ .sectname = name, .segname = if (in == 1) "__TEXT" else "__DATA", .addr = addr, .size = size, .offset = @intCast(offset), .segment = in, .header_offset = header };
+            }
+        }.of;
+        return .{
+            .segments = .{
+                segment("__PAGEZERO", 0, base_vaddr, 0, 0),
+                segment("__TEXT", base_vaddr, text_vmsize, 0, text_filesize),
+                segment("__DATA", data_vaddr, 2 * page, text_filesize, page),
+                segment("__LINKEDIT", data_vaddr + 2 * page, page, text_filesize + page, page),
+            },
+            .sections = .{
+                section("__text", 80, 1, base_vaddr + 0x2000, code_end - 0x2000, 0x2000),
+                section(HostPrelink.unwind_section, 160, 1, room_addr, HostPrelink.unwind_room_size, 0),
+                section("__unwind_info", 240, 1, tables_addr, table_pages * page - 0x1000, code_end + 1),
+                section("__data", 320, 2, data_vaddr, 0x100, text_filesize),
+                section("__bss", 400, 2, data_vaddr + page, 0x100, 0),
+            },
+        };
+    }
+
+    fn exe(self: *const TestHost) HostPrelink.Executable {
+        return .{
+            .header = .{ .ncmds = 0, .sizeofcmds = 0, .flags = 0 },
+            .arm64 = true,
+            .segments = &self.segments,
+            .sections = &self.sections,
+            .text = 1,
+            .linkedit = 3,
+            .symtab = null,
+            .dysymtab = null,
+            .dyld_info = null,
+            .function_starts = null,
+            .data_in_code = null,
+            .code_signature = null,
+            .chained_fixups = false,
+            .commands_end = 0,
+            .first_content = 0x2000,
+        };
+    }
+};
+
+test "`__TEXT` ends after the unwind tables, whatever their size, and the host's later segments follow" {
+    const page = TestHost.page;
+    const Case = struct { host_table_pages: u64, tables_size: u64 };
+    for ([_]Case{
+        // A small program.
+        .{ .host_table_pages = 1, .tables_size = 0x5000 },
+        // Tables of tens of thousands of functions.
+        .{ .host_table_pages = 1, .tables_size = 3 << 20 },
+        // Tables smaller than the host's own, whose segments move down.
+        .{ .host_table_pages = 9, .tables_size = 0x5000 },
+        // Tables that end where the host's own did.
+        .{ .host_table_pages = 1, .tables_size = 0x4100 },
+    }) |case| {
+        const test_host = TestHost.init(case.host_table_pages);
+        const exe = test_host.exe();
+        const tables = exe.unwindTables().?;
+        try std.testing.expect(exe.textEndsInUnwindTables(tables));
+        const text = exe.segments[exe.text];
+        const text_end = TextEnd.of(exe, tables, case.tables_size).?;
+        // The tables lie in the file as far into the segment as in memory,
+        // after the host's code, and less than a page of zeros follows.
+        try std.testing.expectEqual(tables.room.addr - text.vmaddr, text_end.tables - text.fileoff);
+        try std.testing.expectEqual(@as(u64, TestHost.code_end), text_end.start);
+        try std.testing.expect(text_end.end - (text_end.tables + case.tables_size) < page);
+        try std.testing.expectEqual(@as(u64, 0), text_end.end % page);
+        // The next segment starts there, and the ones after it keep their
+        // distance.
+        const data = exe.segments[2];
+        const linkedit = exe.segments[3];
+        try std.testing.expectEqual(text_end.end, text_end.outputOffset(data.fileoff));
+        try std.testing.expectEqual(text_end.end + data.filesize, text_end.outputOffset(linkedit.fileoff));
+        try std.testing.expectEqual(text_end.end != data.fileoff, text_end.moves());
+        // No segment reaches the addresses of the next.
+        try std.testing.expect(text.vmaddr + text_end.end - text.fileoff <= data.vmaddr);
+
+        // A moved page keeps its host hash; pages the link wrote and pages
+        // past the host's do not have one.
+        var hashes: [32][32]u8 = undefined;
+        const host_pages: usize = @intCast(linkedit.fileoff / page);
+        for (hashes[0..host_pages], 0..) |*hash, index| hash.* = @splat(@intCast(index));
+        var context: Context = undefined;
+        context.host_page_hashes = hashes[0..host_pages];
+        context.page_size = page;
+        context.dirty_pages_end = exe.first_content;
+        context.dirty_ranges = &.{.{ text_end.start, text_end.end }};
+        context.text_end = text_end;
+        try std.testing.expectEqual(@as(?*const [32]u8, null), context.hostPageHash(0));
+        try std.testing.expectEqual(@as(u8, 1), context.hostPageHash(1).?[0]);
+        try std.testing.expectEqual(@as(?*const [32]u8, null), context.hostPageHash(TestHost.code_end / page));
+        try std.testing.expectEqual(@as(?*const [32]u8, null), context.hostPageHash(text_end.end / page - 1));
+        try std.testing.expectEqual(@as(u8, @intCast(host_pages - 1)), context.hostPageHash(text_end.end / page).?[0]);
+        try std.testing.expectEqual(@as(?*const [32]u8, null), context.hostPageHash(text_end.end / page + 1));
+    }
+    // Tables larger than the addresses the host has for them do not fit.
+    const test_host = TestHost.init(1);
+    const exe = test_host.exe();
+    const tables = exe.unwindTables().?;
+    try std.testing.expect(TextEnd.of(exe, tables, HostPrelink.unwind_room_size) != null);
+    try std.testing.expectEqual(@as(?TextEnd, null), TextEnd.of(exe, tables, HostPrelink.unwind_room_size + 3 * TestHost.page));
+}
+
+test "a host with contents after the unwind room is not admitted" {
+    const good = TestHost.init(1);
+    try std.testing.expect(good.exe().textEndsInUnwindTables(good.exe().unwindTables().?));
+    // A section after the room, which the rebuilt tables would overwrite.
+    var after = TestHost.init(1);
+    after.sections[0].addr = TestHost.room_addr + HostPrelink.unwind_room_size;
+    try std.testing.expect(!after.exe().textEndsInUnwindTables(after.exe().unwindTables().?));
+    // A segment that would not move in the file by whole pages.
+    var unaligned = TestHost.init(1);
+    unaligned.segments[2].fileoff += 0x100;
+    try std.testing.expect(!unaligned.exe().textEndsInUnwindTables(unaligned.exe().unwindTables().?));
+    // Without the room there is nowhere to write the tables.
+    var roomless = TestHost.init(1);
+    roomless.sections[1].sectname = "__other";
+    try std.testing.expectEqual(@as(?HostPrelink.Executable.UnwindTables, null), roomless.exe().unwindTables());
 }
