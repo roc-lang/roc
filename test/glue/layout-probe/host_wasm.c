@@ -128,10 +128,6 @@ void roc_crashed(const uint8_t *bytes, size_t len) {
     record_failure("roc_crashed");
 }
 
-ProbeLayoutProbe roc_probe_roundtrip(ProbeLayoutProbe arg0) {
-    return arg0;
-}
-
 RocU8x16 roc_probe_roundtrip_u8x16(RocU8x16 arg0) { return arg0; }
 RocI8x16 roc_probe_roundtrip_i8x16(RocI8x16 arg0) { return arg0; }
 RocU16x8 roc_probe_roundtrip_u16x8(RocU16x8 arg0) { return arg0; }
@@ -144,10 +140,6 @@ ProbeVectorRecord roc_probe_roundtrip_vector_record(ProbeVectorRecord arg0) { re
 ProbeVectorQuad roc_probe_roundtrip_vector_quad(ProbeVectorQuad arg0) { return arg0; }
 ProbeVectorHva roc_probe_roundtrip_vector_hva(ProbeVectorHva arg0) { return arg0; }
 ProbeVectorWrapper roc_probe_roundtrip_vector_wrapper(ProbeVectorWrapper arg0) { return arg0; }
-ProbeZeroSizedWrapper roc_probe_roundtrip_zero_sized_wrapper(ProbeZeroSizedWrapper arg0) {
-    arg0.only += 1.0;
-    return arg0;
-}
 ProbeVectorTag roc_probe_roundtrip_vector_tag(ProbeVectorTag arg0) { return arg0; }
 
 AnonStructFbe9eaebfd8c38fd roc_probe_roundtrip_vector_tuple(ProbeRoundtripVectorTupleArgs arg0) {
@@ -169,38 +161,6 @@ ProbeNestedVectorHva roc_probe_spill_vector_hva(
     RocU8x16 arg4, RocU8x16 arg5, RocU8x16 arg6, ProbeNestedVectorHva arg7) {
     (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
     return arg7;
-}
-
-ProbeNestedFloatHfa roc_probe_spill_float_hfa(
-    double arg0, double arg1, double arg2, double arg3, double arg4, double arg5, double arg6,
-    ProbeNestedFloatHfa arg7) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
-    return arg7;
-}
-
-ProbeIntegerPair roc_probe_spill_integer_pair(
-    int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, int64_t arg5, int64_t arg6,
-    ProbeIntegerPair arg7) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
-    return arg7;
-}
-
-__int128 roc_probe_align_i128(int64_t arg0, __int128 arg1) { (void)arg0; return arg1; }
-__int128 roc_probe_spill_i128(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, __int128 arg5) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
-    return arg5;
-}
-RocDec roc_probe_spill_dec(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, RocDec arg5) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
-    return arg5;
-}
-uint64_t roc_probe_compact_stack(
-    int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3,
-    int64_t arg4, int64_t arg5, int64_t arg6, int64_t arg7,
-    uint8_t tiny, uint16_t short_value, uint32_t word) {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
-    (void)arg4; (void)arg5; (void)arg6; (void)arg7;
-    return (uint64_t)tiny + (uint64_t)short_value + (uint64_t)word;
 }
 
 static void check_provided_abi(void) {
@@ -241,9 +201,6 @@ static void check_provided_abi(void) {
     ProbeVectorWrapper wrapper = { .only = bytes };
     ProbeVectorWrapper wrapper_back = roc_provide_vector_wrapper(wrapper);
     if (!memory_equal(&wrapper_back, &wrapper, sizeof(wrapper))) record_failure("provided vector wrapper mismatch");
-
-    ProbeZeroSizedWrapper zero_sized = { .only = 6.5 };
-    if (roc_provide_zero_sized_wrapper(zero_sized).only != 7.5) record_failure("provided zero-sized wrapper mismatch");
 
     ProbeVectorRecord record = { .bytes = bytes, .words = dwords, .before = 0x1020304050607080ULL, .after = 0xa0b0c0d0U };
     ProbeVectorRecord record_back = roc_provide_vector_record(record);

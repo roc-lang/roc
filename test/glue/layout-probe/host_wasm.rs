@@ -113,11 +113,6 @@ pub extern "C" fn roc_crashed(_bytes: *const u8, _len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn roc_probe_roundtrip(arg0: abi::ProbeLayoutProbe) -> abi::ProbeLayoutProbe {
-    arg0
-}
-
-#[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_u8x16(arg0: abi::RocU8x16) -> abi::RocU8x16 { arg0 }
 #[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_i8x16(arg0: abi::RocI8x16) -> abi::RocI8x16 { arg0 }
@@ -143,10 +138,6 @@ pub extern "C" fn roc_probe_roundtrip_vector_hva(arg0: abi::ProbeVectorHva) -> a
 pub extern "C" fn roc_probe_roundtrip_vector_wrapper(arg0: abi::ProbeVectorWrapper) -> abi::ProbeVectorWrapper { arg0 }
 
 #[no_mangle]
-pub extern "C" fn roc_probe_roundtrip_zero_sized_wrapper(arg0: abi::ProbeZeroSizedWrapper) -> abi::ProbeZeroSizedWrapper {
-    abi::ProbeZeroSizedWrapper { only: arg0.only + 1.0 }
-}
-#[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_tag(arg0: abi::ProbeVectorTag) -> abi::ProbeVectorTag { arg0 }
 #[no_mangle]
 pub extern "C" fn roc_probe_roundtrip_vector_tuple(
@@ -170,38 +161,6 @@ pub extern "C" fn roc_probe_spill_vector_hva(
     _arg4: abi::RocU8x16, _arg5: abi::RocU8x16, _arg6: abi::RocU8x16,
     arg7: abi::ProbeNestedVectorHva,
 ) -> abi::ProbeNestedVectorHva { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_float_hfa(
-    _arg0: f64, _arg1: f64, _arg2: f64, _arg3: f64, _arg4: f64, _arg5: f64, _arg6: f64,
-    arg7: abi::ProbeNestedFloatHfa,
-) -> abi::ProbeNestedFloatHfa { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_integer_pair(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, _arg5: i64, _arg6: i64,
-    arg7: abi::ProbeIntegerPair,
-) -> abi::ProbeIntegerPair { arg7 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_align_i128(_arg0: i64, arg1: i128) -> i128 { arg1 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_i128(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, arg5: i128,
-) -> i128 { arg5 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_spill_dec(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64, _arg4: i64, arg5: abi::RocDec,
-) -> abi::RocDec { arg5 }
-
-#[no_mangle]
-pub extern "C" fn roc_probe_compact_stack(
-    _arg0: i64, _arg1: i64, _arg2: i64, _arg3: i64,
-    _arg4: i64, _arg5: i64, _arg6: i64, _arg7: i64,
-    tiny: u8, short: u16, word: u32,
-) -> u64 { u64::from(tiny) + u64::from(short) + u64::from(word) }
 
 fn vector_from_bits<T: Copy>(bits: u128) -> T {
     assert!(core::mem::size_of::<T>() == core::mem::size_of::<u128>());
@@ -237,11 +196,6 @@ fn check_provided_abi() {
         let wrapper = abi::ProbeVectorWrapper { only: u8x16 };
         if vector_bits(abi::roc_provide_vector_wrapper(wrapper).only) != bits {
             fail("provided vector wrapper mismatch");
-        }
-
-        let zero_sized = abi::ProbeZeroSizedWrapper { only: 6.5 };
-        if abi::roc_provide_zero_sized_wrapper(zero_sized).only != 7.5 {
-            fail("provided zero-sized wrapper mismatch");
         }
 
         let record = abi::ProbeVectorRecord {

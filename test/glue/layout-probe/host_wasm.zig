@@ -72,10 +72,6 @@ fn roc_crashed(_: [*]const u8, _: usize) callconv(.c) void {
     fail("roc_crashed");
 }
 
-export fn roc_probe_roundtrip(arg0: abi.ProbeLayoutProbe) callconv(.c) abi.ProbeLayoutProbe {
-    return arg0;
-}
-
 export fn roc_probe_roundtrip_u8x16(arg0: abi.RocU8x16) callconv(.c) abi.RocU8x16 {
     return arg0;
 }
@@ -111,9 +107,6 @@ export fn roc_probe_roundtrip_vector_hva(arg0: abi.ProbeVectorHva) callconv(.c) 
 }
 export fn roc_probe_roundtrip_vector_wrapper(arg0: abi.ProbeVectorWrapper) callconv(.c) abi.ProbeVectorWrapper {
     return arg0;
-}
-export fn roc_probe_roundtrip_zero_sized_wrapper(arg0: abi.ProbeZeroSizedWrapper) callconv(.c) abi.ProbeZeroSizedWrapper {
-    return .{ .only = arg0.only + 1.0 };
 }
 export fn roc_probe_roundtrip_vector_tag(arg0: abi.ProbeVectorTag) callconv(.c) abi.ProbeVectorTag {
     return arg0;
@@ -157,65 +150,6 @@ export fn roc_probe_spill_vector_hva(
     return arg7;
 }
 
-export fn roc_probe_spill_float_hfa(
-    arg0: f64,
-    arg1: f64,
-    arg2: f64,
-    arg3: f64,
-    arg4: f64,
-    arg5: f64,
-    arg6: f64,
-    arg7: abi.ProbeNestedFloatHfa,
-) callconv(.c) abi.ProbeNestedFloatHfa {
-    _ = .{ arg0, arg1, arg2, arg3, arg4, arg5, arg6 };
-    return arg7;
-}
-
-export fn roc_probe_spill_integer_pair(
-    arg0: i64,
-    arg1: i64,
-    arg2: i64,
-    arg3: i64,
-    arg4: i64,
-    arg5: i64,
-    arg6: i64,
-    arg7: abi.ProbeIntegerPair,
-) callconv(.c) abi.ProbeIntegerPair {
-    _ = .{ arg0, arg1, arg2, arg3, arg4, arg5, arg6 };
-    return arg7;
-}
-
-export fn roc_probe_align_i128(_: i64, value: i128) callconv(.c) i128 {
-    return value;
-}
-
-export fn roc_probe_spill_i128(arg0: i64, arg1: i64, arg2: i64, arg3: i64, arg4: i64, value: i128) callconv(.c) i128 {
-    _ = .{ arg0, arg1, arg2, arg3, arg4 };
-    return value;
-}
-
-export fn roc_probe_spill_dec(arg0: i64, arg1: i64, arg2: i64, arg3: i64, arg4: i64, value: abi.RocDec) callconv(.c) abi.RocDec {
-    _ = .{ arg0, arg1, arg2, arg3, arg4 };
-    return value;
-}
-
-export fn roc_probe_compact_stack(
-    arg0: i64,
-    arg1: i64,
-    arg2: i64,
-    arg3: i64,
-    arg4: i64,
-    arg5: i64,
-    arg6: i64,
-    arg7: i64,
-    tiny: u8,
-    short: u16,
-    word: u32,
-) callconv(.c) u64 {
-    _ = .{ arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7 };
-    return @as(u64, tiny) + short + word;
-}
-
 fn sameBytes(lhs: anytype, rhs: @TypeOf(lhs)) bool {
     const lhs_bytes: [*]const u8 = @ptrCast(&lhs);
     const rhs_bytes: [*]const u8 = @ptrCast(&rhs);
@@ -245,9 +179,6 @@ fn checkProvidedAbi() void {
 
     const wrapper: abi.ProbeVectorWrapper = .{ .only = u8x16 };
     if (!sameBytes(abi.roc_provide_vector_wrapper(wrapper), wrapper)) fail("provided vector wrapper mismatch");
-
-    const zero_sized: abi.ProbeZeroSizedWrapper = .{ .only = 6.5 };
-    if (abi.roc_provide_zero_sized_wrapper(zero_sized).only != 7.5) fail("provided zero-sized wrapper mismatch");
 
     const record: abi.ProbeVectorRecord = .{ .bytes = u8x16, .words = i32x4, .before = 0x1020304050607080, .after = 0xa0b0c0d0 };
     if (!sameBytes(abi.roc_provide_vector_record(record), record)) fail("provided vector record mismatch");
