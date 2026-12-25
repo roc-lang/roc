@@ -6313,11 +6313,13 @@ const Pass = struct {
     }
 
     /// Round-stable form of a fact endpoint root, or null: a
-    /// single-assignment local's value or length, a constant, or a
-    /// reassignable local currently bound to the root. When `loop_join` is
-    /// set (for facts entering a loop), a reassignable local qualifies only
-    /// when no path around the loop assigns it, so its value at entry is its
-    /// value throughout the loop.
+    /// single-assignment local's value or length, a constant, or the value or
+    /// length of a reassignable local. A reassignable local stands for a root
+    /// only while it holds exactly the root's value: a loop cursor stepped by
+    /// one holds the root plus one, and a bound on the root does not bound it.
+    /// When `loop_join` is set (for facts entering a loop), a reassignable
+    /// local qualifies only when no path around the loop assigns it, so its
+    /// value at entry is its value throughout the loop.
     fn stabilizeTermFor(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
         if (self.getLenRoot(root)) |list_local| return .{ .len_of = list_local };
         if (self.getValueRoot(root)) |scalar_local| return .{ .value_of = scalar_local };
@@ -6325,9 +6327,7 @@ const Pass = struct {
         if (node.lo == node.hi) return .{ .constant = try self.internStableConst(node.lo) };
         if (self.getPathValueRoot(root)) |local| {
             if (loop_join == null or !self.joinAssigns(loop_join.?, local)) {
-                if (self.lookup(local)) |binding| {
-                    if (self.rootOf(binding.node) == root) return .{ .value_of = local };
-                }
+                if (self.holdsExactly(local, root)) return .{ .value_of = local };
             }
         }
         if (self.getPathLenRoot(root)) |local| {
