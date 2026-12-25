@@ -370,3 +370,33 @@ test "each comparison reports a type without the method" {
     defer env.deinit();
     try testing.expectEqual(2, try env.typeProblemCount());
 }
+
+test "a component whose is_eq has the wrong type is reported at the comparison" {
+    const wrong_method =
+        \\Inner := { s : Str }.{
+        \\    is_eq : List(Str), List(Str) -> Bool
+        \\    is_eq = |a, b| a == b
+        \\}
+        \\
+    ;
+    const nominal = wrong_method ++
+        \\
+        \\Outer := { inner : Inner }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\same : Outer -> Bool
+        \\same = |x| x == x
+    ;
+    const record = wrong_method ++
+        \\
+        \\same : { inner : Inner } -> Bool
+        \\same = |x| x == x
+    ;
+    for ([_]struct { []const u8, u32 }{ .{ nominal, 11 }, .{ record, 7 } }) |case| {
+        const source, const line = case;
+        var env = try TestEnv.init("Test", source);
+        defer env.deinit();
+        try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = line, .start_column = 12, .end_column = 18 });
+    }
+}

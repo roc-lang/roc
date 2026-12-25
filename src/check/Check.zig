@@ -9934,7 +9934,8 @@ fn appendTypeMismatch(
 
 /// A method's type that does not match a dispatch obligation is reported as
 /// the method conflict when relating two requirements of one method deferred
-/// the obligation (`relateSameMethodRequirements`), and at the use when the
+/// the obligation (`relateSameMethodRequirements`), at the comparison or hash
+/// when the obligation is one of its components', and at the use when the
 /// obligation is a copy a use made out of another definition's type. Only
 /// failures ask.
 fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Allocator.Error!void {
@@ -9944,6 +9945,12 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     if (self.merged_method_obligations.get(requirement_fn_var)) |merged| {
         self.problems.problems.items[@backingInt(problem_idx)] = try self.methodConflictProblem(merged.conflict, merged.first_fn_var, merged.use_var, requirement_fn_var);
         return;
+    }
+    // A component's own variable is where its type was written, which names no
+    // comparison; the obligation's owner is the comparison that needs it.
+    if (self.derivesFromComponent(requirement_fn_var)) {
+        self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.source_region =
+            self.constraintOwnerRegion(ctx.method_type.owner_expr);
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;

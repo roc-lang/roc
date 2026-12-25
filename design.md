@@ -18015,8 +18015,9 @@ has settled without rejection, selecting no method that performs effects and no
 method of the module being checked: such an application's components are the
 same relations at every site, so they succeed at each. Any other coverage
 belongs to one root, because each root's failure, its effects, and its
-references to local procedures belong to its own site. One root reports a type
-that lacks the method once, however many of its components reach that type.
+references to local procedures belong to its own site. A component's failure is
+reported at its root's expression, and one root reports a type that lacks the
+method once, however many of its components reach that type.
 Growing declarations are invalid and have no backing to open, so the
 applications one walk opens are finitely many. Pinned by
 `src/check/test/derived_component_methods_test.zig`.
