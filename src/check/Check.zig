@@ -56350,10 +56350,15 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
         } else if (gathered.has_tags) {
             // A closed source row is included by its heads alone: it has no
             // residual to relate, and equating it with the result would close
-            // the result's row (design.md "Row Subsumption"). A host-boundary
-            // row is the exception: it never widens, so it is equated with the
-            // result and a wider result is a mismatch (design.md "Row Joins").
-            if (gathered.nested or (self.tryReturnTailGainsNoTag(gathered.tail, composed.err) and !gathered.host_fixed)) {
+            // the result's row (design.md "Row Subsumption"). So is a row
+            // ending in the result's own tail: that tail is already the
+            // destination, and equating the rows would demand that the
+            // result list no tag the source lacks. A host-boundary row is the
+            // exception: it never widens, so it is equated with the result
+            // and a wider result is a mismatch (design.md "Row Joins").
+            const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
+            if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));
                 try rows.projections.put(root, projection);
@@ -63076,6 +63081,7 @@ inline fn processDeferredDispatchEntryRelations(
                             constraint,
                             env,
                             failure_expr,
+                            null,
                         );
                     } else {
                         try self.reportConstraintError(
@@ -63353,25 +63359,29 @@ fn relateInterpolationPartsToItem(
 
 const EqHashDerivation = enum { equality, hash };
 
-/// Whether a structural type's shape can support `is_eq` or `to_hash` at all:
-/// this classifies only the leaves that can never qualify (functions, and
-/// nominals that declare neither derivation). Generic components and nominal
-/// components with their own method are admitted here; actually resolving
-/// those component comparisons is `deriveStructuralEqHashComponentObligations`'s
-/// job, which treats each one as if it were written directly. Anonymous
+/// The component of a structural type's shape that keeps it from supporting
+/// `is_eq` or `to_hash` at all, or null when nothing does: this classifies
+/// only the leaves that can never qualify (functions, and nominals that
+/// declare neither derivation). `receiver` is the variable whose content is
+/// `flat_type`, and is the result when that structure itself can never
+/// qualify. Generic components and nominal components with their own method
+/// are admitted here; actually resolving those component comparisons is
+/// `deriveStructuralEqHashComponentObligations`'s job, which treats each one as if it were written directly. Anonymous
 /// structures recurse through their components, but a nominal component is a
 /// method boundary: it must explicitly declare the active method. A derived
 /// marker on that nominal is valid only when its backing shape also qualifies.
-fn typeSupportsStructuralDeriveInternal(
+fn typeStructuralDeriveBlocker(
     self: *Self,
-    flat_type: types_mod.FlatType,
     derivation: EqHashDerivation,
-    visited: *collections.EpochBitSet(Var, .unlisted),
-) std.mem.Allocator.Error!bool {
+    receiver: Var,
+    flat_type: types_mod.FlatType,
+) std.mem.Allocator.Error!?Var {
+    self.closed_walk_seen.beginTraversal();
+    defer self.closed_walk_seen.endTraversal();
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
-    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return false;
-    return try self.drainStructuralDerive(&pending, derivation, visited);
+    if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return receiver;
+    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen);
 }
 
 /// Push a structure's components in order (last-first on the stack), or
@@ -63426,32 +63436,26 @@ fn pushStructuralDeriveComponents(
     return true;
 }
 
+/// Walk the pending components, returning the first one that can never
+/// qualify (see `typeStructuralDeriveBlocker`), or null when none is found.
 fn drainStructuralDerive(
     self: *Self,
     pending: *std.ArrayList(Var),
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
-) std.mem.Allocator.Error!bool {
+) std.mem.Allocator.Error!?Var {
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
 
         switch (resolved.desc.content) {
-            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return false,
+            .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return var_,
             .flex, .rigid => {},
             .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
             .err, .field_presence => {},
         }
     }
-    return true;
-}
-
-/// Check if a structural type supports is_eq or to_hash. See
-/// `typeSupportsStructuralDeriveInternal`.
-fn typeSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, flat_type: types_mod.FlatType) std.mem.Allocator.Error!bool {
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    return try self.typeSupportsStructuralDeriveInternal(flat_type, derivation, &self.closed_walk_seen);
+    return null;
 }
 
 /// Whether `nominal_type` is the builtin declaration `decl`.
@@ -63855,12 +63859,12 @@ const HostBoundaryScan = struct {
     pub fn exit(_: *HostBoundaryScan, _: Leaf, _: ?bool) Allocator.Error!void {}
 };
 
-fn varSupportsStructuralDeriveInternal(
+fn varStructuralDeriveBlockerInternal(
     self: *Self,
     var_: Var,
     derivation: EqHashDerivation,
     visited: *collections.EpochBitSet(Var, .unlisted),
-) std.mem.Allocator.Error!bool {
+) std.mem.Allocator.Error!?Var {
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     try pending.append(self.gpa, var_);
@@ -63881,19 +63885,27 @@ fn nominalEqHashMethod(self: *Self, nominal_type: types_mod.NominalType, derivat
     );
 }
 
-/// Whether a nominal's explicit derived marker has a structurally admissible
-/// backing. The caller has already established that the nominal declared the
-/// marker; nested nominal components must independently opt in.
-fn nominalSupportsStructuralDerive(self: *Self, nominal_type: types_mod.NominalType, derivation: EqHashDerivation) std.mem.Allocator.Error!bool {
-    if (self.nominalIsBuiltinNumberType(nominal_type)) return true;
-    if (self.nominalIsBuiltinDecl(nominal_type, .box)) return false;
+/// The component that keeps a nominal's explicit derived marker from having a
+/// structurally admissible backing, or null when the backing is admissible
+/// (see `typeStructuralDeriveBlocker`). The caller has already established
+/// that the nominal declared the marker; nested nominal components must
+/// independently opt in. `receiver` is the nominal's own variable, the
+/// result when the nominal itself can never qualify.
+fn nominalStructuralDeriveBlocker(
+    self: *Self,
+    derivation: EqHashDerivation,
+    receiver: Var,
+    nominal_type: types_mod.NominalType,
+) std.mem.Allocator.Error!?Var {
+    if (self.nominalIsBuiltinNumberType(nominal_type)) return null;
+    if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
     for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (!try self.varSupportsStructuralDeriveInternal(arg_var, derivation, &self.closed_walk_seen)) return false;
+        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen)) |blocker| return blocker;
     }
-    const template = self.nominalDeclBackingTemplate(nominal_type) orelse return true;
-    return try self.varSupportsStructuralDeriveInternal(template, derivation, &self.closed_walk_seen);
+    const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
+    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen);
 }
 
 /// Decompose a supported derived `is_eq`/`to_hash` comparison into
@@ -64118,12 +64130,17 @@ fn mkDerivedComponentConstraint(
     return constraint_fn_var;
 }
 
-/// Check if a type variable supports is_eq or to_hash. See
-/// `varSupportsStructuralDeriveInternal`.
-fn varSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!bool {
+/// The part of a type variable's type that keeps it from supporting is_eq or
+/// to_hash, or null when nothing does. See `typeStructuralDeriveBlocker`.
+fn varStructuralDeriveBlocker(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!?Var {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    return try self.varSupportsStructuralDeriveInternal(var_, derivation, &self.closed_walk_seen);
+    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen);
+}
+
+/// Check if a type variable supports is_eq or to_hash.
+fn varSupportsStructuralDerive(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!bool {
+    return try self.varStructuralDeriveBlocker(derivation, var_) == null;
 }
 
 fn varSupportsStringRenderedDictKey(self: *Self, var_: Var) std.mem.Allocator.Error!bool {
@@ -65278,24 +65295,44 @@ fn satisfyDerivedEqHashForShape(
     region: Region,
     failure_expr: ?CIR.Expr.Idx,
 ) Allocator.Error!void {
-    const supported = switch (shape) {
-        .nominal_shape => |nominal| try self.nominalSupportsStructuralDerive(nominal, derivation),
-        .shape => |var_| try self.varSupportsStructuralDerive(derivation, var_),
-        .flat => |flat| try self.typeSupportsStructuralDerive(derivation, flat),
-    };
-    if (!supported) {
-        // Some component cannot be compared or hashed (eg a function).
-        switch (derivation) {
-            .equality => try self.reportEqualityError(deferred.var_, constraint, env, failure_expr),
-            .hash => try self.reportConstraintError(deferred.var_, constraint, .{ .missing_method = .nominal }, env, failure_expr),
-        }
-        return;
-    }
-    const components_var = switch (shape) {
+    const receiver = switch (shape) {
         .shape => |var_| var_,
         .nominal_shape, .flat => deferred.var_,
     };
-    try self.deriveStructuralEqHashComponentObligations(components_var, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
+    const blocker = switch (shape) {
+        .nominal_shape => |nominal| try self.nominalStructuralDeriveBlocker(derivation, receiver, nominal),
+        .shape => try self.varStructuralDeriveBlocker(derivation, receiver),
+        .flat => |flat| try self.typeStructuralDeriveBlocker(derivation, receiver, flat),
+    };
+    if (blocker) |blocking_var| {
+        // Some part of the type cannot be compared or hashed (a function, or
+        // a nominal without the method). The report names that part unless
+        // it is the receiver itself.
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
+            null
+        else
+            blocking_var;
+        switch (derivation) {
+            // The equality report already explains each function inside an
+            // anonymous structure, so there it names only a nominal part.
+            .equality => try self.reportEqualityError(deferred.var_, constraint, env, failure_expr, switch (shape) {
+                .nominal_shape => component,
+                .shape, .flat => if (component) |component_var|
+                    (if (self.types.resolveThroughAliases(component_var).desc.content.unwrapNominalType() != null) component_var else null)
+                else
+                    null,
+            }),
+            .hash => try self.reportConstraintError(
+                deferred.var_,
+                constraint,
+                if (component) |component_var| .{ .derive_blocked = component_var } else .{ .missing_method = .nominal },
+                env,
+                failure_expr,
+            ),
+        }
+        return;
+    }
+    try self.deriveStructuralEqHashComponentObligations(receiver, derivation, constraint, env, .{ .recorded = deferred.owner_group_index });
     try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
@@ -73342,6 +73379,9 @@ fn stringLiteralRegionOfConversion(self: *Self, constraint: StaticDispatchConstr
 
 const ConstraintErrorKind = union(enum) {
     missing_method: problem.DispatcherDoesNotImplMethod.DispatcherType,
+    /// The dispatcher's type derives the method, but this part of the type
+    /// can never support it, so the derivation fails.
+    derive_blocked: Var,
     not_nominal,
 };
 
@@ -73414,13 +73454,21 @@ fn reportConstraintErrorAt(
     else
         null;
     const constraint_problem = switch (kind) {
-        .missing_method => |dispatcher_type| problem.Problem{
+        .missing_method, .derive_blocked => problem.Problem{
             .static_dispatch = .{
                 .dispatcher_does_not_impl_method = .{
                     .dispatcher_var = dispatcher_var,
                     .dispatcher_region = self.getRegionAt(dispatcher_var),
                     .dispatcher_snapshot = snapshot,
-                    .dispatcher_type = dispatcher_type,
+                    .dispatcher_type = switch (kind) {
+                        .missing_method => |dispatcher_type| dispatcher_type,
+                        .derive_blocked => .nominal,
+                        .not_nominal => unreachable, // this prong handles only missing_method and derive_blocked
+                    },
+                    .derive_blocker = switch (kind) {
+                        .derive_blocked => |component| try self.deriveBlockerForError(component),
+                        .missing_method, .not_nominal => null,
+                    },
                     .fn_var = constraint.fn_var,
                     .fn_region = self.getRegionAt(constraint.fn_var),
                     .method_name = constraint.fn_name,
@@ -73515,6 +73563,22 @@ fn constraintOwnerRegion(self: *Self, owner_expr: ?CIR.Expr.Idx) ?Region {
     return self.cir.store.getExprRegion(expr_idx);
 }
 
+/// The part of a type that keeps a derived `is_eq` or `to_hash` from being
+/// built, for a report.
+fn deriveBlockerForError(self: *Self, component: Var) Allocator.Error!problem.DeriveBlocker {
+    return .{
+        .snapshot = try self.snapshotVarForError(component),
+        .kind = switch (self.types.resolveThroughAliases(component).desc.content) {
+            .structure => |flat| switch (flat) {
+                .fn_pure, .fn_effectful, .fn_unbound => .function,
+                .nominal_type => .missing_method,
+                .record, .empty_record, .tuple, .tag_union, .empty_tag_union => unreachable, // the derive walk blocks only on functions and nominals
+            },
+            .flex, .rigid, .alias, .err, .field_presence => unreachable, // the derive walk blocks only on functions and nominals; resolveThroughAliases follows aliases
+        },
+    };
+}
+
 /// Report an error when an anonymous type doesn't support equality. The
 /// violation is reported at `failure_expr`, the obligation's owner, when given.
 fn reportEqualityError(
@@ -73523,6 +73587,7 @@ fn reportEqualityError(
     constraint: StaticDispatchConstraint,
     env: *Env,
     failure_expr: ?CIR.Expr.Idx,
+    derive_blocker: ?Var,
 ) Allocator.Error!void {
     if (try self.constraintErrorAlreadyReported(dispatcher_var, constraint, env, failure_expr)) return;
 
@@ -73531,6 +73596,7 @@ fn reportEqualityError(
         .type_does_not_support_equality = .{
             .dispatcher_var = dispatcher_var,
             .dispatcher_snapshot = snapshot,
+            .derive_blocker = if (derive_blocker) |component| try self.deriveBlockerForError(component) else null,
             .fn_var = constraint.fn_var,
             .fn_region = self.getRegionAt(constraint.fn_var),
             .origin = constraint.origin,
