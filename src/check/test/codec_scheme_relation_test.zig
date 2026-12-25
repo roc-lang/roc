@@ -21,6 +21,21 @@ const prelude =
     \\
 ;
 
+const record_state_prelude =
+    \\At : { at : U64 }
+    \\
+    \\RecordFormat := [Default].{
+    \\    parse_u64 : RecordFormat, At -> Try({ value : U64, rest : At }, [Negative])
+    \\    parse_u64 = |_, _state| Err(Negative)
+    \\}
+    \\
+    \\Wide : [Negative, Reset(Str)]
+    \\
+    \\known : At -> Try({ value : U64, rest : At }, [Negative])
+    \\known = |state| U64.parser_for(RecordFormat.Default)(state)
+    \\
+;
+
 test "an unannotated parser definition keeps its state and error row quantified" {
     var env = try TestEnv.init("Test", prelude);
     defer env.deinit();
@@ -141,6 +156,22 @@ test "a relation whose state is known validates at its boundary" {
     defer env.deinit();
     try env.assertNoErrors();
     try env.assertDefType("known", "U64 -> Try({ rest: U64, value: U64 }, [Negative])");
+}
+
+test "issue 14378: a relation whose state is a committed record validates at its boundary" {
+    var env = try TestEnv.init("Test", record_state_prelude);
+    defer env.deinit();
+    try env.assertNoErrors();
+    try env.assertDefType("known", "At -> Try({ rest: At, value: U64 }, [Negative])");
+}
+
+test "issue 14378: a use cannot widen the error row of a relation its definition settled" {
+    var env = try TestEnv.init("Test", record_state_prelude ++
+        \\wide : At -> Try({ value : U64, rest : At }, Wide)
+        \\wide = |state| known(state)
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
 }
 
 test "a local nothing calls still relates the enclosing variable it captures" {

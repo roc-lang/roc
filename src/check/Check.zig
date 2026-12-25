@@ -52999,12 +52999,11 @@ fn codecInputsAreSettledAtBoundary(
             // method is read through that requirement, which settles it
             // (`validateDerivedCodecVariable`).
             .rigid => |rigid| if (self.rigidCodecRequirement(rigid, constraint.fn_name) == null) return false,
-            .structure => |flat| switch (flat) {
-                // Even a closed anonymous value can acquire nominal identity
-                // through an enclosing scope, including an empty record.
-                .record, .tag_union, .empty_record, .empty_tag_union => if (@backingInt(resolved.desc.rank) < @backingInt(rank)) return false,
-                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
-            },
+            // An enclosing scope can still lift its own uncommitted row into
+            // a nominal type. A committed row is settled in every scope, so a
+            // type decides the same whether or not its uses share it.
+            .structure => if (@backingInt(resolved.desc.rank) < @backingInt(rank) and
+                self.types.mayStillLift(resolved)) return false,
             .alias, .field_presence => {},
         }
     }

@@ -16824,7 +16824,11 @@ validates a codec relation, it resolves under the expression that owns it
 failure expression and its owning relation, and `Check.validateBoundaryCodec`
 enters them as the deferred queue does. So a method the format lacks, or
 declares at the wrong type, is reported at the call that needs the codec, for
-parsers and encoders alike, wherever that call is written. Unsettled inputs retain
+parsers and encoders alike, wherever that call is written. An input is unsettled
+while it holds an undecided variable, or an enclosing scope's record or tag
+union that may still lift into a nominal type (`Store.mayStillLift`). A
+committed row is settled whichever scope it belongs to, a shared ground type
+included. Unsettled inputs retain
 their complete receiver/callable requirement when any refinable component of
 that relation escapes through a member's interface or belongs to an enclosing
 scope. Capturing an error-only dependency does not authorize
