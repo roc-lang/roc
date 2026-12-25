@@ -211,6 +211,9 @@ pub const LirLoweringOptions = struct {
     /// With `expected_report_title`, require exactly this many reports with
     /// that title, rather than at least one.
     expected_report_count: ?usize = null,
+    /// Receives everything the compile writes to stderr, such as compile-time
+    /// `dbg` output, in place of the test process's stderr.
+    stderr_out: ?*std.Io.Writer.Allocating = null,
     /// Receives the expression count of the lifted program handed to lambda-set
     /// solving, for tests that assert on post-check program growth.
     lifted_expr_count_out: ?*usize = null,
@@ -1296,6 +1299,13 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
     };
 }
 
+/// `CoreCtx.VTable.writeStderr` for a context whose `ctx` is the
+/// `LirLoweringOptions.stderr_out` writer.
+fn captureStderr(raw: ?*anyopaque, _: std.Io, data: []const u8) CoreCtx.StdioError!void {
+    const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(raw.?));
+    out.writer.writeAll(data) catch return error.IoError;
+}
+
 fn lowerAppPathToLir(
     gpa: std.mem.Allocator,
     app_path: []const u8,
@@ -1310,6 +1320,12 @@ fn lowerAppPathToLir(
 
     const builtin_modules = try sharedBuiltinModules();
 
+    var roc_ctx = CoreCtx.default(gpa, arena, std.testing.io);
+    if (opts.stderr_out) |out| {
+        roc_ctx.ctx = out;
+        roc_ctx.vtable.writeStderr = captureStderr;
+    }
+
     var coord = try Coordinator.init(
         gpa,
         if (opts.specialization_workers > 1) .multi_threaded else .single_threaded,
@@ -1318,7 +1334,7 @@ fn lowerAppPathToLir(
         builtin_modules,
         compiler_identity.compiler_compatibility_id,
         null,
-        CoreCtx.default(gpa, arena, std.testing.io),
+        roc_ctx,
         opts.specialization_strategy,
     );
     defer coord.deinit();
@@ -1364,9 +1380,9 @@ fn lowerAppPathToLir(
     // These scheduler fixtures explicitly exercise checked procedure-use roots;
     // ordinary host compilation selects only provided exports.
     const lir_roots = if (opts.parallel_procedure_root_fixture or opts.prepared_direct_call_root_fixture)
-        try gpa.dupe(check.CheckedArtifact.RootRequest, root.root_requests.runtime_requests.items())
+        try root.root_requests.runtimeRequests().toOwnedSlice(gpa)
     else
-        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
+        try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtimeRequests());
     defer gpa.free(lir_roots);
     if (opts.parallel_procedure_root_fixture) {
         var procedure_use_roots: usize = 0;

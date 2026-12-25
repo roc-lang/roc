@@ -2259,6 +2259,45 @@ test "boxy root that parses JSON directly receives its codec evidence" {
     try std.testing.expect(compiled.lowered.view.store.getProcSpecs().len != 0);
 }
 
+test "issue 13505: boxy builds a record-field step lambda's tag at the construction's layout" {
+    // `step` is written directly as the record field, so it generalizes over
+    // its tag union's extension, but its one instantiation is the
+    // construction edge. Lowered with its own variables bound to that edge's
+    // types, every `Next` and `Done` it returns has a fixed layout, so no
+    // variant is built through a descriptor.
+    const allocator = std.testing.allocator;
+    var compiled = try helpers.compileForTarget(
+        allocator,
+        std.testing.io,
+        .module,
+        \\Counter :: { step : () -> [Next(U64, Counter), Done] }.{
+        \\    count : U64, U64 -> Counter
+        \\    count = |i, n| Counter.{ step: || if i >= n Done else Next(i, Counter.count(i + 1, n)) }
+        \\}
+        \\
+        \\sum_all : Counter, U64 -> U64
+        \\sum_all = |c, acc|
+        \\    match (c.step)() {
+        \\        Next(x, rest) => sum_all(rest, acc + x)
+        \\        Done => acc
+        \\    }
+        \\
+        \\main : U64 -> U64
+        \\main = |n| sum_all(Counter.count(0, n), 0)
+    ,
+        &.{},
+        .native,
+        .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin(), .strategy = .boxy },
+    );
+    defer compiled.deinit(allocator);
+    const store = compiled.lowered.view.store;
+    var dynamic_tags: usize = 0;
+    for (store.getCFStmts()) |stmt| {
+        if (stmt == .dyn and store.stmtRow(stmt.dyn.data) == .tag) dynamic_tags += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), dynamic_tags);
+}
+
 test "issue 11910 boxy JSON record encoder callbacks capture only the names they use" {
     // A string field's value thunk captures no field names, so packing the
     // thunks retains a constant number of values per field rather than every
@@ -6714,19 +6753,16 @@ test "issue 10991 optimized loops do not rebuild their iterators every element" 
             try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(&optimized.lowered));
         }
-        for ([_][]const u8{ "Builtin.Iter.custom", "iter_from_step" }) |name| {
-            try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, name));
-        }
+        try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.custom"));
 
         var ordinary = try lowerModuleWithOptions(allocator, case.source, .none, .{});
         defer ordinary.deinit(allocator);
-        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "iter_from_step"));
+        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
         if (case.counted_loop) {
             const constructions = try perElementConstructionSummary(allocator, &ordinary.lowered);
             try std.testing.expectEqual(@as(usize, 1), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(&ordinary.lowered));
-            try std.testing.expect(try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         }
     }
 }
@@ -7343,13 +7379,16 @@ test "iter alloc static: runtime-count map wrapping is a self-containing set beh
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 6);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 8);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -7383,13 +7422,16 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 14);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -8263,7 +8305,6 @@ test "static list iter_rev loop eliminates the public iterator boundary" {
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.List.iter_rev"));
-    try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "iter_from_step"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.next"));
 }
 
@@ -8311,12 +8352,12 @@ test "Dict and Set iteration inherit the minted list representation" {
     // What must not survive is the stepping machinery—a reachable `Iter.next`
     // would mean the loop is running against the public iterator boundary
     // instead of the minted representation.
-    for ([_][]const u8{ "Builtin.List.iter", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "Builtin.List.iter_rev", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter_rev", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8365,12 +8406,12 @@ test "closed Dict and Set receivers stay hoist roots and their loops call no ite
     var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers);
     defer set_optimized.deinit(allocator);
 
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8449,9 +8490,7 @@ test "static list iter append loop eliminates public iter adapters but not the r
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.List.iter"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.Iter.append"));
-    // The branch-chosen iterator is built by the record constructor at
-    // runtime; it allocates nothing.
-    try std.testing.expect(try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    // The branch-chosen iterator allocates nothing.
     try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "box_box_count", 0);
     try std.testing.expect(!try reachableProcDebugName(allocator, &list_optimized.lowered, "Builtin.Iter.append"));
 }
@@ -13382,13 +13421,9 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.BadPathName,
         error.BitcodeParseError,
         error.BrokenPipe,
-        error.BuiltinArtifactVersionMismatch,
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.Crash,
         error.CreateFileMappingFailed,
         error.DevBackendUnavailable,
@@ -13458,7 +13493,6 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.ShmOpenFailed,
         error.ShmUnlinkFailed,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.Streaming,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
@@ -15246,7 +15280,12 @@ test "provenance: an overflow inside a TCE loop reports the overflowing line" {
 fn dictInsertLoopInterpreterPeakBytes(lowered: *const lir.CheckedPipeline.LoweredProgram, iterations: u64) (TestError || error{MemoryLeak})!usize {
     var runtime_env = eval.RuntimeHostEnv.init(std.testing.allocator);
     defer runtime_env.deinit();
-    var peak_allocator = PeakAllocator{ .child = std.testing.allocator };
+    // The peak counts the bytes the interpreter asks for. Whether a growing
+    // block resizes in place, or is copied while the old one is still held,
+    // depends on the heap state earlier runs left behind, so no block grows
+    // in place.
+    var deterministic = base.DeterministicAllocator.init(std.testing.allocator);
+    var peak_allocator = PeakAllocator{ .child = deterministic.allocator() };
     const allocator = peak_allocator.allocator();
     {
         const result = &lowered.lir_result;

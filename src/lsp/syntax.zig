@@ -57,11 +57,7 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.AccessDenied,
         error.AntivirusInterference,
         error.BadPathName,
-        error.BuiltinArtifactVersionMismatch,
         error.Canceled,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.DeviceBusy,
         error.FileBusy,
         error.FileNotFound,
@@ -80,7 +76,6 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.PermissionDenied,
         error.PipeBusy,
         error.ProcessFdQuotaExceeded,
-        error.StaleEmbeddedBuiltins,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
         error.SystemResources,
@@ -1153,11 +1148,12 @@ pub const SyntaxChecker = struct {
             }
         }
 
-        // Format the type as a string
+        // Format the type, moving a `where` clause too long for one line onto
+        // lines of its own
         var type_writer = try hover_type_env.initTypeWriter();
         defer type_writer.deinit();
 
-        try type_writer.write(hover_type_var, .one_line);
+        try type_writer.write(hover_type_var, .wrap);
         const type_str = type_writer.get();
 
         // Extract documentation for the definition/pattern at this location.
@@ -3210,24 +3206,9 @@ pub const SyntaxChecker = struct {
         const local_statements_slice = module_env.store.sliceStatements(module_env.all_statements);
         for (local_statements_slice) |stmt_idx| {
             const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const stmt_tag = std.meta.activeTag(stmt);
-            if (stmt_tag == .s_alias_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_alias_decl.header, stmt_idx, uri, &line_offsets, .class)) |symbol| {
-                    self.logDebug(.build, "symbols: found alias symbol '{s}'", .{symbol.name});
-                    try appendOwnedSymbol(allocator, &symbols, symbol);
-                }
-                continue;
-            }
-            if (stmt_tag == .s_nominal_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_nominal_decl.header, stmt_idx, uri, &line_offsets, .@"struct")) |symbol| {
-                    self.logDebug(.build, "symbols: found nominal symbol '{s}'", .{symbol.name});
-                    try appendOwnedSymbol(allocator, &symbols, symbol);
-                }
-                continue;
-            }
-            if (stmt_tag == .s_where_alias_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_where_alias_decl.header, stmt_idx, uri, &line_offsets, .interface)) |symbol| {
-                    self.logDebug(.build, "symbols: found where alias symbol '{s}'", .{symbol.name});
+            if (module_lookup.getTypeDecl(stmt)) |type_decl| {
+                if (extractSymbolFromTypeDecl(module_env, type_decl.header, stmt_idx, uri, &line_offsets, type_decl.kind.symbolKind())) |symbol| {
+                    self.logDebug(.build, "symbols: found type symbol '{s}'", .{symbol.name});
                     try appendOwnedSymbol(allocator, &symbols, symbol);
                 }
                 continue;

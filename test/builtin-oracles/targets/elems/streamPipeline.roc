@@ -4,6 +4,7 @@ import pf.Bench
 import pf.Fuzz
 import pf.Star
 import IterModel
+import OraclePolicy
 
 ## Differential checker for lazy, effectful `Stream` pipelines. Every callback
 ## and every custom-source advance records a trace event, and each consumer's
@@ -156,7 +157,7 @@ work = |case| case.codes.len() + IterModel.layers(reference(case)).fold(1, |n, l
 expect_budget! : Str, Case, Star.Stats => {}
 expect_budget! = |name, case, stats| {
 	w = work(case)
-	if stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096 {
+	if OraclePolicy.lss_violated(stats.allocs + stats.reallocs > 20 * w + 64 or stats.requested_bytes > 2048 * w + 4096) {
 		crash "${name} exceeded its allocation budget for ${w.to_str()} work items: ${Str.inspect(stats)}"
 	}
 }

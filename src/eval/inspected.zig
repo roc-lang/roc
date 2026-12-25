@@ -43,7 +43,6 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     WasmExecFailed,
     TypeCheckError,
     ParseError,
-    CorruptEmbeddedBuiltins,
     Crash,
     RuntimeError,
     DivisionByZero,
@@ -614,20 +613,34 @@ pub const CompiledTargetProgram = struct {
 };
 
 /// How a parsed program selects the roots it checks and publishes.
-pub const ProgramRoots = enum {
+pub const ProgramRoots = union(enum) {
     /// One runtime eval root over the unwrapped source.
     eval,
     /// One runtime eval root over the inspect-wrapped source.
     inspected,
-    /// One compile-time REPL root.
-    comptime_repl,
+    /// One runtime eval root over the unwrapped source: the top-level
+    /// definition with this name (see `parse.ReplRootName`).
+    named_eval: []const u8,
+    /// One compile-time REPL root: the zero-argument top-level definition
+    /// with this name (see `parse.ReplRootName`).
+    comptime_repl: []const u8,
     /// Only the roots the checker selects on its own.
     published_only,
 
     fn inspectWrap(self: ProgramRoots) bool {
         return switch (self) {
             .inspected => true,
-            .eval, .comptime_repl, .published_only => false,
+            .eval, .named_eval, .comptime_repl, .published_only => false,
+        };
+    }
+
+    /// The name of the top-level definition this selection roots, if any.
+    fn rootName(self: ProgramRoots, source_kind: SourceKind) ?[]const u8 {
+        return switch (self) {
+            .eval => evalRootName(source_kind, false),
+            .inspected => evalRootName(source_kind, true),
+            .named_eval, .comptime_repl => |name| name,
+            .published_only => null,
         };
     }
 };
@@ -772,12 +785,12 @@ fn checkProgram(
     var executable_root_storage: [1]ExecutableRootInput = undefined;
     var executable_roots: []const ExecutableRootInput = &.{};
     switch (roots) {
-        .eval, .inspected, .comptime_repl => {
+        .eval, .inspected, .named_eval, .comptime_repl => {
             executable_root_storage[0] = .{
-                .name = evalRootName(source_kind, roots.inspectWrap()),
+                .name = roots.rootName(source_kind).?,
                 .evaluation = switch (roots) {
                     .comptime_repl => .compile_time,
-                    .eval, .inspected, .published_only => .runtime,
+                    .eval, .inspected, .named_eval, .published_only => .runtime,
                 },
             };
             executable_roots = executable_root_storage[0..];
@@ -1009,6 +1022,24 @@ pub fn parseAndCanonicalizeInspectedProgram(
     imports: []const ModuleSource,
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{ .io = io, .roots = .inspected });
+}
+
+/// Parse, canonicalize, type-check and publish a module whose runtime eval
+/// root is its top-level definition `root_name`, reusing a pre-published
+/// Builtin artifact owned by the caller when one is given. Lower the result
+/// with `lowerInspectedProgram`.
+pub fn parseAndCanonicalizeNamedRootModuleWithBuiltin(
+    allocator: Allocator,
+    io: std.Io,
+    source: []const u8,
+    root_name: []const u8,
+    pre_published_builtin: ?PrePublishedBuiltin,
+) Error!ParsedResources {
+    return parseProgram(allocator, .module, source, &.{}, .{
+        .io = io,
+        .roots = .{ .named_eval = root_name },
+        .pre_published_builtin = pre_published_builtin,
+    });
 }
 
 /// Same as `parseAndCanonicalizeInspectedProgram` but reuses a pre-published
@@ -1276,12 +1307,14 @@ pub fn devEvalTopLevelExpects(
 /// the exact checked resources that own both its diagnostics and finalized
 /// `ConstStore` values. Unlike the runtime inspected-program helpers, this does
 /// not publish or lower an executable root. `strategy`'s evaluator completes
-/// the program's compile-time roots, the interactive root among them.
+/// the program's compile-time roots, the interactive root among them: the
+/// zero-argument top-level definition named `root_name`.
 pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
     allocator: Allocator,
     io: std.Io,
     source_kind: SourceKind,
     source: []const u8,
+    root_name: []const u8,
     imports: []const ModuleSource,
     pre_published_builtin: PrePublishedBuiltin,
     roc_ctx: ?CoreCtx,
@@ -1290,7 +1323,7 @@ pub fn publishProgramKeepingReportedComptimeProblemsWithBuiltinAndContext(
 ) Error!ParsedResources {
     return parseProgram(allocator, source_kind, source, imports, .{
         .io = io,
-        .roots = .comptime_repl,
+        .roots = .{ .comptime_repl = root_name },
         .pre_published_builtin = pre_published_builtin,
         .problem_reporting = .report_comptime_problems,
         .strategy = strategy,
@@ -1383,7 +1416,7 @@ pub fn parseProgram(
         .event_callback = options.event_callback,
     };
     const hoisted_roots: check.CheckedArtifact.HoistedRootSelection = switch (options.roots) {
-        .eval, .inspected, .comptime_repl => .top_level,
+        .eval, .inspected, .named_eval, .comptime_repl => .top_level,
         .published_only => .selected,
     };
     const import_artifacts = try publishImportArtifacts(
@@ -1411,8 +1444,8 @@ pub fn parseProgram(
     var explicit_root_storage: [1]check.CheckedArtifact.ExplicitRootRequestInput = undefined;
     var explicit_roots: []const check.CheckedArtifact.ExplicitRootRequestInput = &.{};
     switch (options.roots) {
-        .eval, .inspected => {
-            const root_name = evalRootName(source_kind, options.roots.inspectWrap());
+        .eval, .inspected, .named_eval => {
+            const root_name = options.roots.rootName(source_kind).?;
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: explicit eval root `{s}` was not found", .{root_name});
             explicit_root_storage[0] = .{
                 .kind = .dev_expr,
@@ -1422,8 +1455,7 @@ pub fn parseProgram(
             };
             explicit_roots = explicit_root_storage[0..];
         },
-        .comptime_repl => {
-            const root_name = evalRootName(source_kind, false);
+        .comptime_repl => |root_name| {
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: compile-time REPL root `{s}` was not found", .{root_name});
             const root_def = main_checked.module_env.store.getDef(root_def_idx);
             if (main_checked.module_env.store.exprKind(root_def.expr) != .e_runtime_error) {
@@ -1732,7 +1764,9 @@ fn lowerCheckedRootWithViews(
         .root = check.CheckedArtifact.loweringView(root_module),
         .imports = import_views,
     };
-    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = root_module.root_requests.runtime_requests.items() };
+    const runtime_requests = try root_module.root_requests.runtimeRequests().toOwnedSlice(allocator);
+    defer allocator.free(runtime_requests);
+    const roots: lir.CheckedPipeline.RootRequestSet = .{ .requests = runtime_requests };
     const target = lowerToLirTarget(target_usize, options);
     // The modules were published under the strategy they are lowered under,
     // so every value the program restores, a function value included, is

@@ -1627,6 +1627,55 @@ test "check type - list literal with annotated elem type rejects wrong element" 
     );
 }
 
+test "check type - each mismatched string literal pattern is reported at itself" {
+    const source =
+        \\main! = |_| {}
+        \\
+        \\x : List(U8)
+        \\x = []
+        \\
+        \\y = match x {
+        \\    "a" => 0
+        \\    "b" => 0
+        \\    _ => 1
+        \\}
+    ;
+    // Both patterns' conversions fail on the one receiver they share, and
+    // each report highlights its own literal.
+    try checkTypesModule(source, .{ .fail_with_all = &.{
+        \\**Type Mismatch**
+        \\This string literal is being used where a non-string type is needed.
+        \\```roc
+        \\    "a" => 0
+        \\```
+        \\    ^^^
+        \\
+        \\Other code expects this to have the type:
+        \\
+        \\    List(U8)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
+        \\
+        \\
+        ,
+        \\**Type Mismatch**
+        \\This string literal is being used where a non-string type is needed.
+        \\```roc
+        \\    "b" => 0
+        \\```
+        \\    ^^^
+        \\
+        \\Other code expects this to have the type:
+        \\
+        \\    List(U8)
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
+        \\
+        \\
+        ,
+    } }, "");
+}
+
 test "check type - record - opt - optional access on required field" {
     // spellchecker:off
     const source =
@@ -1855,6 +1904,23 @@ test "check type - record - opt - unconstrained literal field kind commits to re
     // rather than staying flex for the read boundaries to reinterpret.
     const source =
         \\x = { hello: 1 }
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+
+    const kind = try resolveOnlyFieldKindContent(&test_env, "x");
+    try testing.expectEqual(types.Content{ .field_presence = .required }, kind);
+}
+
+test "check type - record - opt - unconstrained instantiated field kind commits to required at finalize" {
+    // An instantiation copies `mk`'s still-flex literal kind into `x`'s type,
+    // outside every scheme, and nothing pins the copy. The finalize sweep
+    // commits it to `required` like the literal's own kind, so a module
+    // constant's type carries no undetermined kind (design.md "Field Kinds").
+    const source =
+        \\mk = |v| { a: v }
+        \\x = mk(1)
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
@@ -3362,14 +3428,30 @@ test "check type - def - forward ref" {
 }
 
 test "check type - def - nested lambda with wrong annotation" {
-
-    // Currently the below produces two errors instead of just one.
-    // NOTE: Num(a) syntax is deprecated - this test may need updating when it's re-enabled
     const source =
-        \\curried_add : Num(a), Num(a), Num(a), Num(a) -> Num(a)
+        \\curried_add : I64, I64, I64, I64 -> I64
         \\curried_add = |a| |b| |c| |d| a + b + c + d
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+test "check type - def - a body-free declaration with an erroneous annotation is not retired" {
+    {
+        var env = try TestEnv.init("Test",
+            \\missing : U64 -> Missing
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("missing")) == .e_anno_only);
+    }
+    {
+        var env = try TestEnv.initHosted("Effect",
+            \\Effect := [].{
+            \\    call! : U64 => Missing
+            \\}
+        );
+        defer env.deinit();
+        try testing.expect(env.module_env.store.getExpr(try env.defExpr("Effect.call!")) == .e_hosted_lambda);
+    }
 }
 
 test "check type - def - wrong arg" {
@@ -6806,7 +6888,7 @@ test "check type - recursive type - infinite" {
         \\```roc
         \\func = |a| func([a])
         \\```
-        \\^^^^^^^^^^^^^^^^^^^^
+        \\^^^^
         \\
         \\Here is my best effort at writing down the type. You will see `<RecursiveType>` for parts of the type that repeat infinitely.
         \\
@@ -6848,11 +6930,8 @@ test "check type - recursive type - anonymous recursion" {
         \\I am inferring a recursive type that has no name somewhere in `len`.
         \\```roc
         \\len = |linked_list|
-        \\  match linked_list {
-        \\    Cons(_a, rest) => 1 + len(rest)
-        \\    Nil => 0.U8
-        \\  }
         \\```
+        \\^^^
         \\
         \\Here is the type I'm inferring. You will see `<RecursiveType>` for parts of the type that repeat.
         \\
@@ -8491,7 +8570,7 @@ test "check type - mutually recursive functions - constraint propagation" {
     try checkTypesModuleDefs(
         source,
         &.{
-            .{ .def = "test", .expected = "(c -> { a: c, b: c }, d -> d)" },
+            .{ .def = "test", .expected = "((c -> { a: c, b: c }), (d -> d))" },
         },
     );
 }
@@ -16154,4 +16233,45 @@ test "methods on open rows - an annotation decides a built record before it is c
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertNoErrors();
+}
+
+test "methods on open rows - a held method a bounded result row cannot supply is a missing method" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T]
+        \\g = |n| if n == 0 1 + 2 else T
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorTitles(&.{ "Type Mismatch", "Missing Method" });
+}
+
+test "methods on open rows - a held comparison joining a bounded result row is the plain union's" {
+    var test_env = try TestEnv.init("Test",
+        \\g : U64 -> [T, U]
+        \\g = |n| {
+        \\    v = if n == 0 T else U
+        \\    if v == T v else U
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "issue 14495: a single pattern in parentheses is just that pattern" {
+    try checkTypesModuleDefs(
+        \\param = |(x)| Str.concat(x, "")
+        \\nested = |((x, (y)))| (Str.concat(x, ""), Str.concat(y, ""))
+        \\branch = |item| match item {
+        \\    One(("" as x)) => x
+        \\    One((x)) => Str.concat(x, "")
+        \\}
+        \\assigned = {
+        \\    (x) = "text"
+        \\    x
+        \\}
+    , &.{
+        .{ .def = "param", .expected = "Str -> Str" },
+        .{ .def = "nested", .expected = "(Str, Str) -> (Str, Str)" },
+        .{ .def = "branch", .expected = "[One(Str)] -> Str" },
+        .{ .def = "assigned", .expected = "Str" },
+    });
 }

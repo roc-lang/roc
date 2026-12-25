@@ -77,6 +77,9 @@ pub const StaticDescs = struct {
     restricted_scopes: std.AutoHashMapUnmanaged(struct { scope: ScopeId, ty: TypeId }, ScopeId) = .empty,
     /// Each argument-record descriptor, by its words and element types.
     args_descs: std.StringHashMapUnmanaged(Reserved) = .empty,
+    /// The byte size of the record each argument-record descriptor
+    /// describes, by its node.
+    args_desc_sizes: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// Each type table, by its worker and inputs.
     tables: std.StringHashMapUnmanaged(Reserved) = .empty,
     /// The tables reserved, in reservation order; those from `next_unfilled`
@@ -90,16 +93,25 @@ pub const StaticDescs = struct {
     /// (`tableRecord`) as a stored function's capture edge does.
     captured_tables: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     captured_records: std.ArrayList(CapturedRecord) = .empty,
+    /// Each retained capture-record descriptor's position in
+    /// `captured_records`, by its node.
+    captured_record_ordinals: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// The procedure each static callable enters, from its reservation on.
     callable_procs: std.AutoHashMapUnmanaged(ExportIndex, LIR.LirProcSpecId) = .empty,
     next_unfilled: usize = 0,
     /// The root callable of each static dictionary tree, by its root.
     dictionary_trees: std.StringHashMapUnmanaged(ExportIndex) = .empty,
-    /// Whether each type table ends with its position among the reserved
-    /// tables, which reading a stored function value's table names
-    /// (`StoredFn.Retained`), in a program that stores function values.
-    table_identities: bool = false,
-    table_owner: [32]u8 = @splat(0),
+    /// Whether the producer records of immutable capture edges are kept
+    /// (`captured_callables`, `captured_records`): in a program that stores
+    /// function values, and in a unit whose function metadata is recorded.
+    retain_captures: bool = false,
+    /// Whether each type table and capture-record descriptor ends with its
+    /// ordinal among the reserved tables or the retained records, which
+    /// reading a stored function value names (`StoredFn.Retained`), in a
+    /// program that stores function values. A unit's metadata names them by
+    /// their image symbols instead, so its data is the same whether or not
+    /// anything reads that metadata.
+    data_ordinals: bool = false,
     /// The words of each cyclic recipe group a table evaluated, by the
     /// group's content (`tables.Evaluation`), in the group's own order.
     groups: std.StringHashMapUnmanaged([]const CaptureWord) = .empty,
@@ -169,7 +181,7 @@ pub const StaticDescs = struct {
     pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
 
     pub const CapturedCallable = struct { identity: LIR.ProcIdentity, words: []const CaptureWord };
-    pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord };
+    pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord, reserved: Reserved };
 
     /// A descriptor to fill: the descriptor of `key`, or for a rest
     /// descriptor (`restDescriptor`) its record's with the fields `omit`
@@ -208,6 +220,7 @@ pub const StaticDescs = struct {
         freeKeys(self.allocator, &self.scope_ids);
         self.restricted_scopes.deinit(self.allocator);
         freeKeys(self.allocator, &self.args_descs);
+        self.args_desc_sizes.deinit(self.allocator);
         freeKeys(self.allocator, &self.tables);
         for (self.unfilled_tables.items) |unfilled| self.allocator.free(unfilled.inputs);
         self.unfilled_tables.deinit(self.allocator);
@@ -218,6 +231,7 @@ pub const StaticDescs = struct {
         self.captured_tables.deinit(self.allocator);
         for (self.captured_records.items) |record| self.allocator.free(record.elems);
         self.captured_records.deinit(self.allocator);
+        self.captured_record_ordinals.deinit(self.allocator);
         freeKeys(self.allocator, &self.dictionary_trees);
         var groups = self.groups.iterator();
         while (groups.next()) |entry| {
@@ -448,14 +462,18 @@ pub const StaticDescs = struct {
     /// declared order. `scope_id` supplies the overrides of the nominal types
     /// in the elements' reach that no static descriptor holds on its own.
     pub fn argsDescriptor(self: *StaticDescs, leading: u32, elems: []const TypeId, scope_id: ScopeId, capture_record: bool) Allocator.Error!Reserved {
-        const retain_capture = capture_record and self.table_identities;
+        const ends_with_ordinal = capture_record and self.data_ordinals;
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, leading);
-        if (self.table_identities) try appendKeyWord(self.allocator, &key, @intFromBool(capture_record));
+        if (self.data_ordinals) try appendKeyWord(self.allocator, &key, @intFromBool(capture_record));
         try appendKeyWord(self.allocator, &key, @backingInt(scope_id));
         for (elems) |ty| try appendKeyWord(self.allocator, &key, @backingInt(ty));
-        if (self.args_descs.get(key.items)) |existing| return existing;
+        if (self.args_descs.get(key.items)) |existing| {
+            if (capture_record) self.exports.items[existing.node].distinct = distinctId(existing);
+            if (capture_record) _ = try self.retainCaptureRecord(existing, leading, elems, scope_id);
+            return existing;
+        }
 
         const count = leading + @as(u32, @intCast(elems.len));
         const fields = try self.allocator.alloc(layout.StructField, count);
@@ -466,20 +484,12 @@ pub const StaticDescs = struct {
         };
         const committed = try self.result.layouts.putNominalStructFields(fields);
         const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (retain_capture) 36 else 0), desc_layout.alignment);
-        if (retain_capture) {
-            const words = try self.allocator.alloc(CaptureWord, elems.len);
-            errdefer self.allocator.free(words);
-            for (elems, words) |ty, *word| {
-                const scope = try self.restrictScope(scope_id, ty);
-                word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
-            }
-            const ordinal: u32 = @intCast(self.captured_records.items.len);
-            try self.captured_records.append(self.allocator, .{ .leading = leading, .elems = words });
-            const bytes = @constCast(self.exports.items[reserved.node].bytes);
-            @memcpy(bytes[desc_layout.size..][0..32], &self.table_owner);
-            writeU32(bytes, desc_layout.size + 32, ordinal);
-        }
+        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (ends_with_ordinal) @sizeOf(u32) else 0), desc_layout.alignment);
+        // A stored function's capture record names this descriptor by address.
+        self.exports.items[reserved.node].distinct = if (capture_record) distinctId(reserved) else null;
+        if (capture_record) if (try self.retainCaptureRecord(reserved, leading, elems, scope_id)) |ordinal| {
+            if (ends_with_ordinal) writeU32(@constCast(self.exports.items[reserved.node].bytes), desc_layout.size, ordinal);
+        };
         var pointers: std.ArrayList(Pointer) = .empty;
         defer pointers.deinit(self.allocator);
         var recursive = false;
@@ -500,7 +510,38 @@ pub const StaticDescs = struct {
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.args_descs.put(self.allocator, owned_key, reserved);
+        try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// The identity of the table or capture-record descriptor `reserved`: the
+    /// position of its own slot, which it alone was reserved with.
+    pub fn distinctId(reserved: Reserved) LirProgram.DistinctConstantId {
+        return @fromBackingInt(@backingInt(reserved.slot));
+    }
+
+    /// Keep the producer record of the capture-record descriptor `reserved`,
+    /// once, when capture edges are retained, and return its ordinal.
+    fn retainCaptureRecord(self: *StaticDescs, reserved: Reserved, leading: u32, elems: []const TypeId, scope_id: ScopeId) Allocator.Error!?u32 {
+        if (!self.retain_captures) return null;
+        if (self.captured_record_ordinals.get(reserved.node)) |ordinal| return ordinal;
+        const words = try self.allocator.alloc(CaptureWord, elems.len);
+        errdefer self.allocator.free(words);
+        for (elems, words) |ty, *word| {
+            const scope = try self.restrictScope(scope_id, ty);
+            word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
+        }
+        const ordinal: u32 = @intCast(self.captured_records.items.len);
+        try self.captured_record_ordinals.ensureUnusedCapacity(self.allocator, 1);
+        try self.captured_records.append(self.allocator, .{ .leading = leading, .elems = words, .reserved = reserved });
+        self.captured_record_ordinals.putAssumeCapacity(reserved.node, ordinal);
+        return ordinal;
+    }
+
+    /// The byte size of the record the argument-record descriptor at `node`
+    /// describes.
+    pub fn argsDescSize(self: *const StaticDescs, node: ExportIndex) u32 {
+        return self.args_desc_sizes.get(node) orelse types.invariant("a step slot's capture descriptor is no argument-record descriptor");
     }
 
     /// The type table of `worker` at the inputs `inputs`, reserved on first
@@ -516,6 +557,8 @@ pub const StaticDescs = struct {
         for (inputs) |word| try appendCaptureWordKey(self.allocator, &key, word);
         if (self.tables.get(key.items)) |existing| return existing;
         const reserved = try self.addSlotWithNode(0, self.ptrSize());
+        // A stored function's captures name this table by address.
+        self.exports.items[reserved.node].distinct = distinctId(reserved);
         const owned_inputs = try self.allocator.dupe(CaptureWord, inputs);
         errdefer self.allocator.free(owned_inputs);
         try self.unfilled_tables.ensureUnusedCapacity(self.allocator, 1);
@@ -542,21 +585,16 @@ pub const StaticDescs = struct {
     }
 
     /// Fill the reserved table `unfilled` with `words`, word `index` at
-    /// `tables.entryOffset(index, pointer width)`. With `table_identities`,
-    /// a trailer names the producing unit's content key (zero for the current
-    /// root program) and its explicit table ordinal. Ordinary runtime tables
-    /// have no trailer.
+    /// `tables.entryOffset(index, pointer width)`. With `data_ordinals`, the
+    /// table's ordinal follows them.
     pub fn fillTable(self: *StaticDescs, unfilled: UnfilledTable, words: []const CaptureWord) Allocator.Error!void {
         const node = unfilled.reserved.node;
         const item = &self.exports.items[node];
         if (item.bytes.len != 0) types.invariant("a type table was filled twice");
         const ordinary_bytes = words.len * self.ptrSize();
-        const bytes = try self.allocator.alloc(u8, ordinary_bytes + @as(usize, if (self.table_identities) 36 else 0));
+        const bytes = try self.allocator.alloc(u8, ordinary_bytes + @as(usize, if (self.data_ordinals) @sizeOf(u32) else 0));
         @memset(bytes, 0);
-        if (self.table_identities) {
-            @memcpy(bytes[ordinary_bytes..][0..32], &self.table_owner);
-            writeU32(bytes, @intCast(ordinary_bytes + 32), unfilled.index);
-        }
+        if (self.data_ordinals) writeU32(bytes, @intCast(ordinary_bytes), unfilled.index);
         self.allocator.free(item.bytes);
         item.bytes = bytes;
         var pointers: std.ArrayList(Pointer) = .empty;
@@ -921,7 +959,7 @@ pub const StaticDescs = struct {
         for (tree, 0..) |node, position| {
             switch (node.kind) {
                 .target => |target| {
-                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.methodEntryWorker(target.target);
+                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.targetEntry(target);
                     const entry = program_.worker(entries[position]).*;
                     modules[position] = entry.module;
                     for (target.children) |child| modules[child] = entry.module;
@@ -951,11 +989,7 @@ pub const StaticDescs = struct {
                     },
                     .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
                     .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
-                    .callable_eval => |entry| {
-                        self.extra_nodes += 1;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(entry).proc, &.{});
-                    },
-                    .target => types.invariant("a dictionary's target requirement is not a resolved node"),
+                    .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },
                 .back_edge => |head| nodes[position] = nodes[head],
             }
@@ -974,9 +1008,7 @@ pub const StaticDescs = struct {
                 .back_edge => |head| tree[head].kind.target,
                 .resolved => continue,
             };
-            const target_worker = program_.worker(target.target).*;
-            const own_fn = try program_.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-            const own_ty = try program_.substitute(self.allocator, own_fn, target.instance.bound);
+            const own_ty = try program_.substitute(self.allocator, try program_.targetFormal(target), target.instance.bound);
             switch (try program_.storageDifference(own_ty, requirement.callable)) {
                 .none => {},
                 .function => {
@@ -1044,7 +1076,7 @@ pub const StaticDescs = struct {
         const known = try self.callable_procs.getOrPut(self.allocator, node);
         if (known.found_existing and known.value_ptr.* != proc) types.invariant("a static callable was reserved for another procedure");
         known.value_ptr.* = proc;
-        if (self.table_identities) {
+        if (self.retain_captures) {
             const owned = try self.allocator.dupe(CaptureWord, words);
             errdefer self.allocator.free(owned);
             const entry = try self.captured_callables.getOrPut(self.allocator, node);
@@ -2565,12 +2597,16 @@ const TestFixture = struct {
     }
 };
 
-test "only function-storing capture record descriptors retain producer metadata" {
-    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for ([_]bool{ false, true }) |storing| {
+test "capture record descriptors retain producer records, and only a storing program's data names them" {
+    const Keeps = enum { nothing, unit, storing_program };
+    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for (std.enums.values(Keeps)) |keeps| {
+        const retains = keeps != .nothing;
+        const storing = keeps == .storing_program;
         var fixture: TestFixture = undefined;
         try fixture.init(width);
         defer fixture.deinit();
-        fixture.descs.table_identities = storing;
+        fixture.descs.retain_captures = retains;
+        fixture.descs.data_ordinals = storing;
         const ty = try fixture.store.primitive(.u64);
         // Identical shapes cannot confer capture-record purpose.
         const arguments = try fixture.descs.argsDescriptor(3, &.{ty}, .none, false);
@@ -2578,10 +2614,11 @@ test "only function-storing capture record descriptors retain producer metadata"
         const capture = try fixture.descs.argsDescriptor(3, &.{ty}, .none, true);
         const size = desc_format.TypeDesc.layout(fixture.descs.width).size;
         try std.testing.expectEqual(@as(usize, size), fixture.descs.exports.items[arguments.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, size + @as(u32, if (storing) 36 else 0)), fixture.descs.exports.items[capture.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, @intFromBool(storing)), fixture.descs.captured_records.items.len);
+        try std.testing.expectEqual(@as(usize, size + @as(u32, if (storing) @sizeOf(u32) else 0)), fixture.descs.exports.items[capture.node].bytes.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(retains)), fixture.descs.captured_records.items.len);
         if (!storing) try std.testing.expectEqual(arguments, capture);
         try std.testing.expectEqual(capture, try fixture.descs.argsDescriptor(3, &.{ty}, .none, true));
+        try std.testing.expectEqual(@as(usize, @intFromBool(retains)), fixture.descs.captured_records.items.len);
     };
 }
 

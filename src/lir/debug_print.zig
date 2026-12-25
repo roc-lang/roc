@@ -8,6 +8,7 @@ const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
 const layout_mod = @import("layout");
+const i128h = @import("builtins").compiler_rt_128;
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -85,7 +86,11 @@ const Printer = struct {
                         .list_reinterpret => try writer.print("ref.list_reinterpret l{d}", .{@backingInt(s.op.source)}),
                         .nominal => try writer.print("ref.nominal l{d}", .{@backingInt(s.op.source)}),
                     }
-                    if (self.store.stmtRowOrDefault(s.extra).take_kind == .take) try writer.writeAll(" take");
+                    switch (self.store.stmtRowOrDefault(s.extra).take_kind) {
+                        .none => {},
+                        .take => try writer.writeAll(" take"),
+                        .supply => try writer.writeAll(" supply"),
+                    }
                     if (self.store.stmtRowOrDefault(s.extra).releases_recursion_box) try writer.writeAll(" release_box");
                     const absent_fields = self.store.getU32Span(self.store.stmtRowOrDefault(s.extra).residual_shell_absent_fields);
                     if (absent_fields.len != 0) {
@@ -101,15 +106,17 @@ const Printer = struct {
                 },
                 .assign_literal => |s| {
                     try self.writeTarget(s.target, indent, writer);
+                    var text: [i128h.int_string_capacity(i128)]u8 = undefined;
+                    var float_text: [i128h.float_string_capacity]u8 = undefined;
                     switch (s.value) {
                         .i64_literal => |l| try writer.print("literal {d}", .{l.value}),
                         .i128_literal => |l_id| blk_l: {
                             const l = self.store.stmtRow(l_id);
-                            break :blk_l try writer.print("literal {d}", .{l.value});
+                            break :blk_l try writer.print("literal {s}", .{i128Text(&text, l.value)});
                         },
-                        .f64_literal => |f| try writer.print("literal f64 {d}", .{f}),
-                        .f32_literal => |f| try writer.print("literal f32 {d}", .{f}),
-                        .dec_literal => |d| try writer.print("literal dec {d}", .{d}),
+                        .f64_literal => |f| try writer.print("literal f64 {s}", .{i128h.f64_to_str(&float_text, f)}),
+                        .f32_literal => |f| try writer.print("literal f32 {s}", .{i128h.f32_to_str(&float_text, f)}),
+                        .dec_literal => |d| try writer.print("literal dec {s}", .{i128Text(&text, d)}),
                         .str_literal => try writer.writeAll("literal str"),
                         .static_data => |read| try writer.print("literal static_data s{d}", .{@backingInt(read.id)}),
                         .bytes_literal => try writer.writeAll("literal bytes"),
@@ -460,6 +467,7 @@ const Printer = struct {
                 try writer.print(" p{d}", .{@backingInt(closure.proc)});
                 if (closure.reuse != null and closure.reuse_unique) try writer.writeAll(" reuse_unique");
                 if (closure.frame) |frame| try writer.print(" frame=l{d}", .{@backingInt(frame)});
+                if (closure.heap_if_refcounted) try writer.writeAll(" heap_if_refcounted");
             },
             .call_erased => |call| {
                 if (call.reuse_closure) try writer.writeAll(" owned");
@@ -468,6 +476,7 @@ const Printer = struct {
                 if (call.drive != .none) try writer.print(" drive={s}", .{@tagName(call.drive)});
             },
             .table_entry => |entry| try writer.print(" #{d}", .{entry.index}),
+            .erased_slot => |slot| try writer.print(" capacity={d}", .{slot.capacity}),
             .field_addr => |field| switch (field.field_index) {
                 .immediate => |index| try writer.print(" #{d}", .{index}),
                 .local => {},
@@ -723,4 +732,12 @@ test "proc fingerprint ignores program numbering but not content" {
     const first_print = try procFingerprint(allocator, &first, &layouts, first_proc);
     try std.testing.expectEqual(first_print, try procFingerprint(allocator, &second, &layouts, second_proc));
     try std.testing.expect(first_print != try procFingerprint(allocator, &other_callee, &layouts, other_proc));
+}
+
+/// Decimal text for a 128-bit value. The interpreter shim prints LIR with this
+/// module and carries no compiler-rt for `std.fmt`'s 128-bit division, which
+/// its integer and float formatting both reach; the builtins' formatters use
+/// 64-bit arithmetic.
+fn i128Text(buffer: *[i128h.int_string_capacity(i128)]u8, value: i128) []const u8 {
+    return i128h.int_to_str(i128, buffer, value);
 }

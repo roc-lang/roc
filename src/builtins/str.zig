@@ -1141,7 +1141,7 @@ pub fn splitLast(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitLastR
         };
     }
 
-    const index = delimiter_search.Plan.initLast(delimiter_bytes).findLast(source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.findLast(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,

@@ -236,7 +236,7 @@ NOT IMPLEMENTED - fuzz_crash_027.md:74:7:74:12
 UNUSED VARIABLE - fuzz_crash_027.md:74:23:74:27
 UNUSED VARIABLE - fuzz_crash_027.md:76:1:76:4
 NOT IMPLEMENTED - fuzz_crash_027.md:81:7:81:12
-NAME NOT IN SCOPE - fuzz_crash_027.md:82:37:82:40
+INVALID VAR UPDATE TARGET - fuzz_crash_027.md:82:33:82:35
 UNUSED VARIABLE - fuzz_crash_027.md:82:21:82:27
 NOT IMPLEMENTED - fuzz_crash_027.md:89:18:89:23
 UNUSED VARIABLE - fuzz_crash_027.md:62:2:62:3
@@ -257,9 +257,8 @@ DECLARATION HAS NO VALUE - fuzz_crash_027.md:28:1:31:2
 TYPE MISMATCH - fuzz_crash_027.md:50:5:50:8
 NAME NOT BOUND IN EVERY ALTERNATIVE - fuzz_crash_027.md:64:17:64:20
 TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
-TYPE MISMATCH - fuzz_crash_027.md:68:3:68:8
+TYPE MISMATCH - fuzz_crash_027.md:70:3:70:8
 TYPE MISMATCH - fuzz_crash_027.md:64:2:64:2
-TYPE MISMATCH - fuzz_crash_027.md:106:3:106:6
 TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 # PROBLEMS
 ~~~clojure
@@ -1644,17 +1643,24 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(line-break)))
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 82 37) (end 82 40))
+		(title "Invalid Var Update Target")
+		(region (start 82 33) (end 82 35))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "add")
-			(reflow " in this scope."))
+			(reflow "The left side of ")
+			(annotated code "->")
+			(reflow " must be a ")
+			(annotated keyword "var")
+			(reflow " binding."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(source-region (file "fuzz_crash_027.md") (start 82 33) (end 82 35) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))
 			(line-break)
-			(line-break)
-			(source-region (file "fuzz_crash_027.md") (start 82 37) (end 82 40) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
+			(reflow "A var update call, like ")
+			(annotated code "$items->append(item)")
+			(reflow ", calls a method on a ")
+			(annotated keyword "var")
+			(reflow " binding and stores the result back into that binding. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow ".")))
 	(report
 		(severity warning)
 		(title "Unused Variable")
@@ -1988,11 +1994,11 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
-		(region (start 68 3) (end 68 8))
+		(region (start 70 3) (end 70 8))
 		(headline
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
-			(source-region (file "fuzz_crash_027.md") (start 68 3) (end 68 8) (annotation error) (line-text "\t\t\"foo\" => # ent"))
+			(source-region (file "fuzz_crash_027.md") (start 70 3) (end 70 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # Aftet"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
@@ -2065,44 +2071,6 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(line-break)
 			(line-break)
 			(reflow "These can never match! Either the pattern or expression has a problem.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 106 3) (end 106 6))
-		(headline
-			(reflow "This")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "does not match the function's return type."))
-		(document
-			(source-region (file "fuzz_crash_027.md") (start 106 3) (end 106 6) (annotation error) (line-text "\t\ttag"))
-			(line-break)
-			(reflow "It has the type:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "[Blue]")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(reflow "But the function's return type is:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "Try({}, _d)")
-			(annotation-end)
-			(line-break)
-			(line-break)
-			(annotated emphasis "Hint:")
-			(reflow " ")
-			(reflow "All")
-			(reflow " ")
-			(annotated code "return")
-			(reflow " ")
-			(reflow "statements and the final expression in a function must have the same type.")))
 	(report
 		(severity runtime_error)
 		(title "Too Few Args")
@@ -2518,10 +2486,10 @@ EndOfFile,
 								(field (name "bar") (rest false)
 									(p-int (raw "2")))
 								(field (name "rest") (rest true)))
-							(e-arrow-call
-								(e-int (raw "12"))
-								(e-apply
-									(e-ident (raw "add"))
+							(e-var-update-call (method "add")
+								(target
+									(e-int (raw "12")))
+								(args
 									(e-int (raw "34")))))
 						(branch
 							(p-record
@@ -2615,7 +2583,7 @@ EndOfFile,
 (can-ir
 	(d-let
 		(p-assign (ident "line"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-tuple
 				(ty-malformed)
@@ -2754,30 +2722,7 @@ EndOfFile,
 			(ty-rigid-var-lookup (ty-rigid-var (name "a")))
 			(ty-malformed)))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect # Commeneyword
-	blah == 1")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 944)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))))))))))
+		(e-runtime-error (tag "erroneous_value_expr"))))
 ~~~
 # TYPES
 ~~~clojure

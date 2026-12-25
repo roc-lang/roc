@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,118 @@ def validate(report, name, command):
             raise ValueError(f"{name}: missing coverage or mutation evidence: {goals}")
 
 
+def effective_specialize(opt, specialize):
+    if specialize is not None:
+        return specialize
+    return "yes" if opt == "speed" else "no"
+
+
+def oracle_policy(opt, specialize):
+    """Mirror `src/cli/lowering_policy.zig` and `src/cli/main.zig`."""
+    spec = effective_specialize(opt, specialize)
+    boxy = spec == "no"
+    return {
+        "enforce_lss_budgets": opt == "speed" and not boxy,
+        "in_place_list_map": boxy or opt != "dev",
+        "boxy_closures": boxy,
+        "dev_capture_prefix": 16 if opt == "dev" else 0,
+    }
+
+
+def needs_policy_staging(opt, specialize):
+    return opt != "speed" or effective_specialize(opt, specialize) != "yes"
+
+
+def render_oracle_policy(opt, specialize):
+    policy = oracle_policy(opt, specialize)
+    roc_bool = lambda b: "Bool.True" if b else "Bool.False"
+    strict = policy["enforce_lss_budgets"]
+    measured = "|count| count" if strict else "|_| 0"
+    lss_violated = "|failed| failed" if strict else "|_| Bool.False"
+    lss_ok = "|ok| ok" if strict else "|_| Bool.True"
+    when_lss = "|strict, _| strict" if strict else "|_, relaxed| relaxed"
+    check_lss_pure = "|action| action({})" if strict else "|_| {}"
+    check_lss = "|action!| action!({})" if strict else "|_| {}"
+    branch_lss = "|strict!, _| strict!({})" if strict else "|_, relaxed!| relaxed!({})"
+    allows_in_place = "|_| Bool.True" if policy["in_place_list_map"] else "|non_map| non_map"
+    when_boxy = "|boxy, _| boxy" if policy["boxy_closures"] else "|_, non_boxy| non_boxy"
+    check_non_boxy = "|_| {}" if policy["boxy_closures"] else "|action!| action!({})"
+    return (
+        "OraclePolicy :: {}.{\n"
+        "\tenforce_lss_budgets : Bool\n"
+        f"\tenforce_lss_budgets = {roc_bool(strict)}\n"
+        "\n"
+        "\tin_place_list_map : Bool\n"
+        f"\tin_place_list_map = {roc_bool(policy['in_place_list_map'])}\n"
+        "\n"
+        "\tboxy_closures : Bool\n"
+        f"\tboxy_closures = {roc_bool(policy['boxy_closures'])}\n"
+        "\n"
+        "\tdev_capture_prefix : U64\n"
+        f"\tdev_capture_prefix = {policy['dev_capture_prefix']}\n"
+        "\n"
+        "\tmeasured_allocations : U64 -> U64\n"
+        f"\tmeasured_allocations = {measured}\n"
+        "\n"
+        "\tlss_violated : Bool -> Bool\n"
+        f"\tlss_violated = {lss_violated}\n"
+        "\n"
+        "\tlss_ok : Bool -> Bool\n"
+        f"\tlss_ok = {lss_ok}\n"
+        "\n"
+        "\twhen_lss : a, a -> a\n"
+        f"\twhen_lss = {when_lss}\n"
+        "\n"
+        "\tcheck_lss : ({} -> {}) -> {}\n"
+        f"\tcheck_lss = {check_lss_pure}\n"
+        "\n"
+        "\tcheck_lss! : ({} => {}) => {}\n"
+        f"\tcheck_lss! = {check_lss}\n"
+        "\n"
+        "\tbranch_lss! : ({} => a), ({} => a) => a\n"
+        f"\tbranch_lss! = {branch_lss}\n"
+        "\n"
+        "\tallows_in_place : Bool -> Bool\n"
+        f"\tallows_in_place = {allows_in_place}\n"
+        "\n"
+        "\twhen_boxy : a, a -> a\n"
+        f"\twhen_boxy = {when_boxy}\n"
+        "\n"
+        "\tcheck_non_boxy! : ({} => {}) => {}\n"
+        f"\tcheck_non_boxy! = {check_non_boxy}\n"
+        "}\n"
+    )
+
+
+def stage_sources(root, dest, opt, specialize):
+    """Stage targets (and set-model if present) into `dest` with policy-matched OraclePolicy.roc."""
+    targets_src = root / "targets"
+    targets_dest = dest / "targets"
+    shutil.copytree(targets_src, targets_dest)
+    set_model_src = root / "set-model"
+    if set_model_src.is_dir():
+        shutil.copytree(set_model_src, dest / "set-model")
+    policy_text = render_oracle_policy(opt, specialize)
+    policy_paths = set(targets_dest.rglob("OraclePolicy.roc"))
+    policy_paths.add(targets_dest / "OraclePolicy.roc")
+    for path in sorted(policy_paths):
+        path.write_text(policy_text)
+    return dest
+
+
+def resolve_build_source(source, directory, args, root=ROOT, staged_root=None):
+    if not needs_policy_staging(args.opt, args.specialize):
+        return source
+    if staged_root is None:
+        staged_root = stage_sources(root, directory / "src", args.opt, args.specialize)
+    rel = source.relative_to(root)
+    staged_source = staged_root / rel
+    policy_file = staged_source.parent / "OraclePolicy.roc"
+    if not policy_file.exists():
+        policy_file.write_text(render_oracle_policy(args.opt, args.specialize))
+    return staged_source
+
+
 def build_command(roc, flags, source, binary, args):
     build = [str(roc), "build", f"--opt={args.opt}"]
     if args.specialize is not None:
@@ -240,10 +353,11 @@ def repro_command(roc, name, args, directory):
     return "\n".join(lines)
 
 
-def run_target(roc, flags, name, source, seed, directory, args):
+def run_target(roc, flags, name, source, seed, directory, args, staged_root=None):
     directory.mkdir()
     binary = directory / name
-    build = build_command(roc, flags, source, binary, args)
+    build_source = resolve_build_source(source, directory, args, staged_root=staged_root)
+    build = build_command(roc, flags, build_source, binary, args)
     (directory / "build.txt").write_text(shlex.join(build) + "\n")
     with (directory / "build.log").open("w") as log:
         subprocess.run(build, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
@@ -356,12 +470,15 @@ def main():
     (results / "build.txt").write_text(
         f"{revision}\n{roc}\n{version}\nmode={mode_name}\n--opt={args.opt}\n--specialize={spec_text}\n{PACKAGES}\n"
     )
+    staged_root = None
+    if needs_policy_staging(args.opt, args.specialize):
+        staged_root = stage_sources(ROOT, results / "_staged", args.opt, args.specialize)
     print(f"{version}, {revision}, reports in {results}", flush=True)
 
     def attempt(name):
         directory = results / name
         try:
-            status = run_target(roc, flags, name, *targets[name], directory, args)
+            status = run_target(roc, flags, name, *targets[name], directory, args, staged_root=staged_root)
             return name, status, None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             logs = [path.read_text(errors="replace")[-4000:]

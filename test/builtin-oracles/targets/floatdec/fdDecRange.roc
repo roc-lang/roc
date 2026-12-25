@@ -5,6 +5,7 @@ import pf.Fuzz
 import pf.Star
 import DecModel
 import DecRangeModel
+import OraclePolicy
 
 ## A lower bound, a step and a member count from which `DecRangeModel`
 ## places the upper bound, plus an independent upper bound and the
@@ -149,7 +150,7 @@ test! = |input| {
 		crash "Dec range iteration left a live allocation"
 	}
 	items = collect(iterator(c).take_first(limit))
-	verdict = judge(expected, items, stats.allocs + stats.reallocs + stats.requested_bytes)
+	verdict = judge(expected, items, OraclePolicy.measured_allocations(stats.allocs + stats.reallocs + stats.requested_bytes))
 	if verdict != Correct or walked.seen != items.len() or walked.mismatch != U64.highest {
 		crash "Dec range ${Str.inspect(verdict)} for ${Str.inspect(c)}: expected ${Str.inspect(expected.map(dec))}, got ${Str.inspect(items.map(dec))}, walk ${Str.inspect(walked)}"
 	}
