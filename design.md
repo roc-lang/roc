@@ -17687,7 +17687,8 @@ yet, because whatever inference learns about one applies to the other. It closes
 when the target's evidence parameters are all determined by its callable. A parameter is determined when its receiver has a
 path over the callable, or over the callable of a requirement whose receiver is
 itself determined: at the concrete repeated state, selecting that requirement's
-target is deterministic and fixes its callable, and with it the receiver. So a
+target is deterministic, and the target's signature together with its own
+requirements fixes the callable, and with it the receiver. So a
 method that recurses by dispatching on another method's result
 (`x.pred().is_odd()`) closes, because `pred`'s selected target fixes the
 receiver of `is_odd`. The edge reuses the ancestor's selected method instance; it
@@ -17696,7 +17697,8 @@ this recursive target explicitly, and call-edge evidence analysis emits a finite
 callable-based evidence recipe; Monotype derives the target's evidence from the
 concrete callable, relating each selected requirement target to its constraint
 callable to a fixpoint, which binds the receivers reached through those
-callables. The ancestor's other requirements must still check successfully. A
+callables (Compiler-generated edges, under Static Dispatch In Monotype). The
+ancestor's other requirements must still check successfully. A
 state equal to an ancestor's only up to renaming holds other variables, which
 inference may yet separate from the ancestor's, so its selection waits for them
 on the deferred queue: once they resolve, it is a new state or a concrete
@@ -21543,8 +21545,16 @@ each variable of the requirement's callable takes the type the method's type
 holds at its position. A method variable the callable names at two positions
 is one type, so a variable at one of them takes the type the other holds
 there: `List.map` at `(List(Bool), (Bool -> b)) -> List(U8)` fixes `b` to
-`U8`. A numeric variable nothing determines then takes its default, as
-checking defaults it, and the requirements determine what follows from it
+`U8`. A variable of the method that the callable leaves open is one the
+method's own requirements determine, the same way: `inner = |Wrap.W(x)|
+x.deep()` returns whatever `deep` returns. The relation is therefore over
+instances, each a scheme with what was known of its variables when a
+requirement reached it, solved once however many requirements reach it; an
+instance that determines more relates its readers again, so a recursion among
+methods is an instance that reads itself (`Program.RequirementRelation`). A
+numeric variable nothing determines then takes its default, as checking
+defaults it, the scheme's own before those of the methods it reaches, and the
+requirements determine what follows from it
 (the result of `map` with a function returning that literal is `List(Dec)`)
 before any remaining variable seals.
 
@@ -26765,7 +26775,18 @@ owner selects its target through the exact registry lookup, and that target's
 callable is related to the constraint's callable type (recorded on every
 evidence parameter) instantiated over the substitution, which binds the
 quantified variables only that callable reaches—the receivers of later
-requirements. A receiver still open after the fixpoint forwards to the
+requirements. The selected target's signature need not state all of that
+callable: `inner = |Wrap.W(x)| x.deep()` returns whatever `deep` returns, so
+its result is fixed by its own requirement. What a target's signature leaves
+open, its own requirements therefore determine the same way
+(`TargetRequirementRelation`). That relation is over instances, each a target
+and the callable a requirement reached it at, solved once however many
+requirements reach it; an instance that determines more relates its readers
+again, and a recursion among methods is an instance that reads itself. The
+work is bounded by the instances, not by the paths between them, and it ends
+as soon as the requested callable is determined. A target whose callable is
+still open after its relation relates again once another requirement's target
+has determined more of the substitution. A receiver still open after the fixpoint forwards to the
 enclosing frame's requirement on the cell it shares with an enclosing quantified
 variable, derives on a detached literal-default cell, or resolves structurally
 or vacuously for an ownerless shape. Because target relations and literal
