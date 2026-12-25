@@ -349,6 +349,8 @@ const Shape = enum {
     shared_result,
     /// Functions that each return a method result on one outer string.
     returned_results,
+    /// Functions that each return the string beside a method result on it.
+    returned_strings,
     /// Functions that each use one that matches a method result.
     uses,
     /// Outer strings a function each uses as a `Str`, after all of them.
@@ -364,6 +366,8 @@ const Work = struct {
     literals: usize,
     requirements: usize,
     schemes: usize,
+    reached: usize,
+    deduplicated: usize,
 };
 
 /// The work of checking `count` matches or functions.
@@ -372,7 +376,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     defer source.deinit();
     const w = &source.writer;
     switch (shape) {
-        .shared_string, .one_function, .shared_result, .returned_results, .uses => try w.writeAll("str = \"12\"\n\n"),
+        .shared_string, .one_function, .shared_result, .returned_results, .returned_strings, .uses => try w.writeAll("str = \"12\"\n\n"),
         .earlier_strings, .decided_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
         .own_strings, .parameter, .local_strings, .nested_functions => {},
     }
@@ -382,7 +386,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .one_function, .local_strings => try w.writeAll("f = |i| {\n"),
         .parameter => try w.writeAll("f = |str, i| {\n"),
         .nested_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
-        .shared_string, .own_strings, .earlier_strings, .returned_results, .decided_strings => {},
+        .shared_string, .own_strings, .earlier_strings, .returned_results, .returned_strings, .decided_strings => {},
     }
     for (0..count) |i| {
         switch (shape) {
@@ -394,17 +398,18 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
             .nested_functions => try w.print("    _f{d} = |j| match str.to_utf8().get(i + j)", .{i}),
             .shared_result => try w.print("f{d} = |_| match shared", .{i}),
             .returned_results => try w.print("f{d} = |i| str.to_utf8().get(i)\n", .{i}),
+            .returned_strings => try w.print("f{d} = |i| (str, str.to_utf8().get(i))\n", .{i}),
             .uses => try w.print("u{d} = |i| f(i)\n", .{i}),
             .decided_strings => try w.print("f{d} = |s| Str.concat(str{d}, s)\n", .{ i, i }),
         }
         switch (shape) {
             .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
-            .returned_results, .uses, .decided_strings => {},
+            .returned_results, .returned_strings, .uses, .decided_strings => {},
         }
     }
     switch (shape) {
         .one_function, .parameter, .local_strings, .nested_functions => try w.writeAll("    i\n}\n"),
-        .shared_string, .own_strings, .earlier_strings, .shared_result, .returned_results, .uses, .decided_strings => {},
+        .shared_string, .own_strings, .earlier_strings, .shared_result, .returned_results, .returned_strings, .uses, .decided_strings => {},
     }
 
     var env = try TestEnv.init("Test", source.written());
@@ -418,6 +423,8 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .literals = checker.test_pending_literal_visits,
         .requirements = checker.test_pending_requirement_visits,
         .schemes = checker.test_scheme_retirement_visits,
+        .reached = checker.test_reachable_visits,
+        .deduplicated = checker.test_deduplication_visits,
     };
 }
 

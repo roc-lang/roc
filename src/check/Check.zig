@@ -1367,6 +1367,8 @@ ambiguity_candidates_def_start: usize = 0,
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many types `collectReachableVars` has reached.
 test_reachable_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// The requirements `deduplicateGeneralizedDispatchRequirements` compared.
+test_deduplication_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending requirement copies draining them has looked at.
 test_pending_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending literals settling them has looked at.
@@ -2335,6 +2337,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
     .test_reachable_visits = .scratch,
+    .test_deduplication_visits = .scratch,
     .test_pending_requirement_visits = .scratch,
     .test_pending_literal_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
@@ -51749,6 +51752,10 @@ fn dispatchConstraintOriginFlag(origin: StaticDispatchConstraint.Origin) bool {
 /// Collapse requirements that ask for the same target with the same finalized
 /// callable shape. Variables exposed through the enclosing scheme remain fixed
 /// anchors; only requirement-private generalized variables may be renamed.
+/// A receiver the scheme does not quantify belongs to an enclosing scope and
+/// is no evidence parameter of this one: the requirements attached to it are
+/// those of every definition that uses it, whether or not this scheme's type
+/// mentions it, and stay as they are.
 /// The boundary has already related each generalized type's same-name
 /// requirements into one relation (`relateSameMethodRequirementsAtBoundary`),
 /// so a receiver's same-name callables share a class here; this keeps repeated
@@ -51883,6 +51890,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     // allocating the anchors and scratch needed to compare callable shapes.
     const has_receiver_candidates = for (identity_vars) |identity_var| {
         const resolved = self.types.resolveVar(identity_var);
+        if (resolved.desc.rank != .generalized) continue;
         const constraints = contentConstraintRange(resolved.desc.content) orelse continue;
         if (constraints.len() > 1) break true;
     } else false;
@@ -51925,9 +51933,11 @@ fn deduplicateGeneralizedDispatchRequirements(
         snapshot.clearRetainingCapacity();
         {
             const resolved = self.types.resolveVar(receiver_var);
+            if (resolved.desc.rank != .generalized) continue;
             const constraints_range = contentConstraintRange(resolved.desc.content) orelse continue;
             const constraints = self.types.sliceStaticDispatchConstraints(constraints_range);
             if (constraints.len <= 1) continue;
+            if (builtin.is_test) self.test_deduplication_visits += constraints.len;
             try snapshot.appendSlice(self.gpa, constraints);
         }
 
@@ -52016,6 +52026,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     var read: usize = 0;
     while (read < self.type_schemes.items[scheme_idx].dispatch_requirements.items.len) : (read += 1) {
         const requirement = self.type_schemes.items[scheme_idx].dispatch_requirements.items[read];
+        if (builtin.is_test) self.test_deduplication_visits += 1;
         // Literal metadata participates in defaulting and is intentionally
         // aggregated by the literal-specific path, not this method-target pass.
         if (requirement.constraint.origin == .from_literal) {

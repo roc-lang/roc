@@ -20321,7 +20321,12 @@ Other solved-graph mutations:
   Static Dispatch At The Checked Boundary ("Evidence params"). The duplicate
   callable is unified with the retained one through an ordinary committed
   probe before the receiver's constraint list is rewritten without it; a probe
-  that cannot establish the pair rolls back and keeps both. Deciding whether a
+  that cannot establish the pair rolls back and keeps both. Only a receiver the
+  scheme quantifies carries its evidence parameters. The requirements attached
+  to a receiver of an enclosing scope are those of every definition that uses
+  it, so they are left alone whether or not the scheme's type mentions the
+  receiver; the scheme's own requirements on it are in its requirement list,
+  which is collapsed. Deciding whether a
   scheme has anything to deduplicate is mechanism: the walk skips classes the
   type store records as settled (`TypeStore.markSettled`), which hold no
   identity with more than one constraint and no row, and when nothing can merge
