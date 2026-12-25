@@ -1742,8 +1742,9 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
 
                 switch (attempt) {
                     .finished => |result| {
+                        const parts = cfg.parts orelse return result;
                         const before = earlier orelse return result;
-                        return cfg.parts.?.mergeRerun(state.gpa, before, result);
+                        return parts.mergeRerun(state.gpa, before, result);
                     },
                     .lost => |lost| {
                         if (worker.*) |*running| running.stop(state.io);
