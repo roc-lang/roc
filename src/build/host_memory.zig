@@ -64,6 +64,17 @@ pub fn largestInTree(pid: posix.pid_t) ?Process {
     return null;
 }
 
+/// The most memory the Windows process behind this handle has held resident,
+/// or null when it cannot be read. The handle still states it after the
+/// process exits.
+pub fn windowsPeakResidentBytes(process: std.process.Child.Id) ?u64 {
+    if (comptime builtin.os.tag != .windows) return null;
+    var counters: ProcessMemoryCounters = undefined;
+    counters.cb = @sizeOf(ProcessMemoryCounters);
+    if (K32GetProcessMemoryInfo(process, &counters, counters.cb) == 0) return null;
+    return counters.PeakWorkingSetSize;
+}
+
 /// Makes this process and everything it forks the kernel's first choice to
 /// kill when the host runs out of memory, ahead of the program supervising it.
 pub fn volunteerForOomKill() void {
@@ -246,6 +257,21 @@ const MemoryStatusEx = extern struct {
 };
 
 extern "kernel32" fn GlobalMemoryStatusEx(status: *MemoryStatusEx) callconv(.winapi) i32;
+
+const ProcessMemoryCounters = extern struct {
+    cb: u32,
+    PageFaultCount: u32,
+    PeakWorkingSetSize: usize,
+    WorkingSetSize: usize,
+    QuotaPeakPagedPoolUsage: usize,
+    QuotaPagedPoolUsage: usize,
+    QuotaPeakNonPagedPoolUsage: usize,
+    QuotaNonPagedPoolUsage: usize,
+    PagefileUsage: usize,
+    PeakPagefileUsage: usize,
+};
+
+extern "kernel32" fn K32GetProcessMemoryInfo(process: std.process.Child.Id, counters: *ProcessMemoryCounters, size: u32) callconv(.winapi) i32;
 
 test "parseMeminfo reads the total, available, and free swap sizes" {
     const parsed = parseMeminfo(

@@ -1999,24 +1999,26 @@ fn retryFailedForAttribution(
             // Skip backends marked NOT_IMPLEMENTED / SKIP up front.
             if (attributed[bi].status == .not_implemented or attributed[bi].status == .skip) continue;
 
-            const outcome = Pool.spawnSingleWorker(
+            const worker_run = Pool.spawnSingleWorker(
                 io,
                 gpa,
                 worker_argv_template,
                 idx,
                 &.{ "--worker-backend", name },
                 hang_timeout_ms,
+                testMemoryBudget(tc),
             );
             // Dupe synthesized error strings into the gpa so the main()
             // cleanup loop (which frees `bd.value` via `gpa.free`) sees
             // uniformly gpa-owned strings and doesn't try to free a literal.
-            attributed[bi] = switch (outcome) {
+            attributed[bi] = switch (worker_run.outcome) {
                 .ok => |single| if (single.has_backend_details)
                     single.backends[bi]
                 else
                     BackendDetail{ .status = .fail, .value = gpa.dupe(u8, "no detail returned") catch null },
                 .crashed => BackendDetail{ .status = .fail, .value = gpa.dupe(u8, "isolated worker crashed") catch null },
                 .timed_out => BackendDetail{ .status = .timeout },
+                .over_budget => |failure| BackendDetail{ .status = .fail, .value = std.fmt.allocPrint(gpa, "{f}", .{failure}) catch null },
             };
         }
 

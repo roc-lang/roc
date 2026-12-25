@@ -5,7 +5,6 @@
 //! repro for https://github.com/roc-lang/roc/issues/12497
 
 const std = @import("std");
-const builtin = @import("builtin");
 const runner_options = @import("runner_options");
 const host_memory = @import("test_harness").host_memory;
 
@@ -23,8 +22,8 @@ fn reportsRss(output: []const u8) bool {
 }
 
 test "strategy differential fails an over-budget case by name with its peak RSS" {
-    // The case needs a 64-bit Linux host, like the CI runners it stands for.
-    if (builtin.os.tag != .linux or @sizeOf(usize) != 8) return error.SkipZigTest;
+    // The case holds 4 GiB at once, which only a 64-bit process can.
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
 
     const gpa = std.testing.allocator;
     const io = std.testing.io;

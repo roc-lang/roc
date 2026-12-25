@@ -562,8 +562,8 @@ pub const PoolSpan = struct {
     worker_index: usize,
     start_ns: u64,
     end_ns: u64,
-    /// Peak resident size of the test's largest process, on hosts whose
-    /// children the pool forks.
+    /// Peak resident size of the test's largest process. A persistent Windows
+    /// worker states it only for a test that raised the worker's own peak.
     peak_rss_bytes: ?u64 = null,
 
     pub fn durationNs(self: PoolSpan) u64 {
@@ -1173,6 +1173,12 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 default_timeout_ms;
         }
 
+        /// The most any one process of `spec` may hold resident.
+        fn budgetBytes(spec: Spec) u64 {
+            const budget = cfg.memory_budget orelse return std.math.maxInt(u64);
+            return budget.processBytes(spec);
+        }
+
         /// How many of `specs` to run at once: `requested` when the command
         /// line names a number, otherwise one per CPU, or fewer when that many
         /// tests at the largest of their memory budgets would not fit in the
@@ -1196,6 +1202,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 });
             }
             return count;
+        }
+
+        fn recordPeak(spans: ?[]?PoolSpan, test_index: usize, peak_rss_bytes: ?u64) void {
+            const target_spans = spans orelse return;
+            if (target_spans[test_index]) |*span| span.peak_rss_bytes = peak_rss_bytes;
         }
 
         fn recordSpan(
@@ -1309,7 +1320,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .buf = .empty,
                 .timed_out = false,
                 .seen_rss_bytes = 0,
-                .budget_bytes = if (cfg.memory_budget) |budget| budget.processBytes(specs[test_idx]) else std.math.maxInt(u64),
+                .budget_bytes = budgetBytes(specs[test_idx]),
                 .over_budget = false,
             };
             return true;
@@ -1338,9 +1349,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             }
 
             recordSpan(spans, s.test_index, s.worker_index, s.start_ns, monotonicNs() -| pool_start_ns);
-            if (spans) |target_spans| {
-                if (target_spans[s.test_index]) |*span| span.peak_rss_bytes = peak_rss_bytes;
-            }
+            recordPeak(spans, s.test_index, peak_rss_bytes);
             s.buf.deinit(std.heap.smp_allocator);
         }
 
@@ -1637,10 +1646,23 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             ok: Result,
             crashed: void,
             timed_out: void,
+            over_budget: MemoryFailure,
+        };
+
+        /// How a single worker ended, and the most memory it held resident
+        /// where the host states it.
+        pub const SingleWorkerRun = struct {
+            outcome: SingleWorkerOutcome,
+            peak_rss_bytes: ?u64 = null,
         };
 
         const ActiveChild = struct {
             job: windows_job.Handle,
+            process: std.process.Child.Id,
+            /// The worker's peak resident size before this test.
+            peak_before_bytes: u64,
+            budget_bytes: u64,
+            over_budget: bool,
             test_index: usize,
             worker_index: usize,
             start_ns: u64,
@@ -1770,6 +1792,11 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             for (threads[0..spawned]) |t| t.join();
         }
 
+        fn overBudgetResult(gpa: Allocator, failure: MemoryFailure) Result {
+            const budget = cfg.memory_budget orelse return cfg.default_result;
+            return budget.memoryFailureResult(gpa, failure);
+        }
+
         fn singleShotWorkerThread(state: *SingleShotChildPoolState, worker_index: usize) void {
             while (true) {
                 const idx = state.next_test.fetchAdd(1, .monotonic);
@@ -1780,12 +1807,15 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 const test_timeout_ms = timeoutForSpec(state.specs[idx], state.timeout_ms);
 
                 const runner_index = if (cfg.getWorkerIndex) |getIndex| getIndex(state.specs[idx]) else idx;
-                state.results[idx] = switch (spawnSingleWorker(state.io, state.gpa, state.template, runner_index, &.{}, test_timeout_ms)) {
+                const worker_run = spawnSingleWorker(state.io, state.gpa, state.template, runner_index, &.{}, test_timeout_ms, budgetBytes(state.specs[idx]));
+                state.results[idx] = switch (worker_run.outcome) {
                     .ok => |result| result,
                     .timed_out => cfg.timeout_result,
                     .crashed => cfg.default_result,
+                    .over_budget => |failure| overBudgetResult(state.gpa, failure),
                 };
                 recordSpan(state.spans, idx, worker_index, start_ns, monotonicNs() -| state.pool_start_ns);
+                recordPeak(state.spans, idx, worker_run.peak_rss_bytes);
             }
         }
 
@@ -1797,21 +1827,30 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// and exits cleanly. Amortizes Child-spawn + main-bootstrap +
         /// builtin-load cost across many tests on the same worker.
         ///
+        /// A process's peak resident size never falls, so a test that goes over
+        /// its memory budget ends its Child, and the thread spawns another.
+        ///
         /// Crash recovery is intentionally minimal: any I/O error mid-stream
         /// marks the in-flight test as crashed and exits the thread. Other
         /// workers continue; the runner's Phase-2 retry pass handles
         /// per-backend attribution for any test that lost its details.
         fn workerThread(state: *ChildPoolState, slot_idx: usize) void {
+            while (runPersistentChild(state, slot_idx) == .replace_child) {}
+        }
+
+        const ChildEnd = enum { done, replace_child };
+
+        fn runPersistentChild(state: *ChildPoolState, slot_idx: usize) ChildEnd {
             const gpa = state.gpa;
             const io = state.io;
 
-            const job = windows_job.create() catch return;
+            const job = windows_job.create() catch return .done;
             defer windows_job.close(job);
 
             var argv: std.ArrayListUnmanaged([]const u8) = .empty;
             defer argv.deinit(gpa);
-            argv.appendSlice(gpa, state.template) catch return;
-            argv.append(gpa, "--worker-stream") catch return;
+            argv.appendSlice(gpa, state.template) catch return .done;
+            argv.append(gpa, "--worker-stream") catch return .done;
 
             var child = std.process.spawn(io, .{
                 .argv = argv.items,
@@ -1819,15 +1858,15 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .stdout = .pipe,
                 .stderr = .inherit,
                 .start_suspended = true,
-            }) catch return;
+            }) catch return .done;
 
             windows_job.assign(job, child.id.?) catch {
                 child.kill(io);
-                return;
+                return .done;
             };
             windows_job.resumeChild(&child) catch {
                 child.kill(io);
-                return;
+                return .done;
             };
 
             defer {
@@ -1838,7 +1877,7 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
 
             while (true) {
                 const idx = state.next_test.fetchAdd(1, .monotonic);
-                if (idx >= state.specs.len) return;
+                if (idx >= state.specs.len) return .done;
 
                 const start_ns = monotonicNs() -| state.pool_start_ns;
                 if (cfg.onTestStarted) |cb| cb(state.specs[idx]);
@@ -1847,6 +1886,10 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 state.slots_mutex.lockUncancelable(io);
                 state.slots[slot_idx] = ActiveChild{
                     .job = job,
+                    .process = child.id.?,
+                    .peak_before_bytes = host_memory.windowsPeakResidentBytes(child.id.?) orelse 0,
+                    .budget_bytes = budgetBytes(state.specs[idx]),
+                    .over_budget = false,
                     .test_index = idx,
                     .worker_index = slot_idx,
                     .start_ns = start_ns,
@@ -1858,65 +1901,89 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
 
                 const runner_index = if (cfg.getWorkerIndex) |getIndex| getIndex(state.specs[idx]) else idx;
                 const cmd = std.fmt.allocPrint(gpa, "{d}\n", .{runner_index}) catch {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 };
                 defer gpa.free(cmd);
 
                 const child_stdin = child.stdin orelse {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 };
                 if (fileWriteAll(io, child_stdin, cmd)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 }
 
                 var length_bytes: [4]u8 = undefined;
                 const child_stdout = child.stdout orelse {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 };
                 if (fileReadExactly(io, child_stdout, &length_bytes)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 }
                 const length = std.mem.readInt(u32, &length_bytes, .little);
 
                 const payload = gpa.alloc(u8, length) catch {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 };
                 defer gpa.free(payload);
                 if (fileReadExactly(io, child_stdout, payload)) |_| {} else |_| {
-                    state.results[idx] = handleReadFailure(state, slot_idx);
-                    return;
+                    return failTest(state, slot_idx);
                 }
 
-                state.slots_mutex.lockUncancelable(io);
-                const timed_out = if (state.slots[slot_idx]) |s| s.timed_out else false;
-                state.slots[slot_idx] = null;
-                state.slots_mutex.unlock(io);
-
-                state.results[idx] = if (timed_out)
+                const slot = takeSlot(state, slot_idx);
+                const memory = finishedTestMemory(&slot);
+                state.results[idx] = if (slot.timed_out)
                     cfg.timeout_result
+                else if (memory.failure) |failure|
+                    overBudgetResult(gpa, failure)
                 else
                     cfg.deserialize(payload, gpa) orelse cfg.default_result;
                 recordSpan(state.spans, idx, slot_idx, start_ns, monotonicNs() -| state.pool_start_ns);
+                recordPeak(state.spans, idx, memory.peak_rss_bytes);
+                if (memory.failure != null) return .replace_child;
             }
         }
 
-        fn handleReadFailure(state: *ChildPoolState, slot_idx: usize) Result {
-            const io = state.io;
-            state.slots_mutex.lockUncancelable(io);
-            const maybe_slot = state.slots[slot_idx];
-            const timed_out = if (maybe_slot) |s| s.timed_out else false;
+        /// Ends the watchdog's hold on the slot's test.
+        fn takeSlot(state: *ChildPoolState, slot_idx: usize) ActiveChild {
+            state.slots_mutex.lockUncancelable(state.io);
+            defer state.slots_mutex.unlock(state.io);
+            const slot = state.slots[slot_idx].?;
             state.slots[slot_idx] = null;
-            state.slots_mutex.unlock(io);
-            if (maybe_slot) |slot| {
-                recordSpan(state.spans, slot.test_index, slot.worker_index, slot.start_ns, monotonicNs() -| state.pool_start_ns);
-            }
-            return if (timed_out) cfg.timeout_result else cfg.default_result;
+            return slot;
+        }
+
+        const TestMemory = struct {
+            /// Null when the test did not raise its worker's peak.
+            peak_rss_bytes: ?u64,
+            failure: ?MemoryFailure,
+        };
+
+        fn finishedTestMemory(slot: *const ActiveChild) TestMemory {
+            const peak = host_memory.windowsPeakResidentBytes(slot.process) orelse return .{ .peak_rss_bytes = null, .failure = null };
+            return .{
+                .peak_rss_bytes = if (peak > slot.peak_before_bytes) peak else null,
+                .failure = if (peak > slot.budget_bytes) .{
+                    .reason = .over_budget,
+                    .peak_rss_bytes = peak,
+                    .budget_bytes = slot.budget_bytes,
+                } else null,
+            };
+        }
+
+        /// Records the slot's test as failed because its Child stopped
+        /// answering.
+        fn failTest(state: *ChildPoolState, slot_idx: usize) ChildEnd {
+            const slot = takeSlot(state, slot_idx);
+            const memory = finishedTestMemory(&slot);
+            state.results[slot.test_index] = if (slot.timed_out)
+                cfg.timeout_result
+            else if (memory.failure) |failure|
+                overBudgetResult(state.gpa, failure)
+            else
+                cfg.default_result;
+            recordSpan(state.spans, slot.test_index, slot.worker_index, slot.start_ns, monotonicNs() -| state.pool_start_ns);
+            recordPeak(state.spans, slot.test_index, memory.peak_rss_bytes);
+            return if (memory.failure != null) .replace_child else .done;
         }
 
         fn fileWriteAll(io: std.Io, file: std.Io.File, bytes: []const u8) !void {
@@ -1946,10 +2013,14 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 defer state.slots_mutex.unlock(io);
                 for (state.slots) |*slot_opt| {
                     if (slot_opt.*) |*slot| {
+                        if (!slot.over_budget and (host_memory.windowsPeakResidentBytes(slot.process) orelse 0) > slot.budget_bytes) {
+                            slot.over_budget = true;
+                            windows_job.terminate(slot.job, 1);
+                        }
                         if (slot.timeout_ms == 0) continue;
                         const elapsed: u64 = @intCast(@max(0, now - slot.start_ms));
                         const kill_after_ms = slot.timeout_ms +| cfg.timeout_report_grace_ms;
-                        if (elapsed > kill_after_ms and !slot.timed_out) {
+                        if (elapsed > kill_after_ms and !slot.timed_out and !slot.over_budget) {
                             slot.timed_out = true;
                             windows_job.terminate(slot.job, 1);
                         }
@@ -1961,7 +2032,8 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
         /// Spawn one Child worker for a specific test index, with optional
         /// extra args (e.g. `--worker-backend dev`), and return its outcome.
         /// Used by runner Phase-2 retry: re-run a failing test once per
-        /// backend to attribute the crash.
+        /// backend to attribute the crash. A worker that holds more than
+        /// `budget_bytes` resident is killed.
         pub fn spawnSingleWorker(
             io: std.Io,
             gpa: Allocator,
@@ -1969,22 +2041,23 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             test_index: usize,
             extra_args: []const []const u8,
             timeout_ms: u64,
-        ) SingleWorkerOutcome {
+            budget_bytes: u64,
+        ) SingleWorkerRun {
             if (comptime builtin.os.tag != .windows) {
-                return .crashed; // Not supported off-Windows (POSIX uses fork path).
+                return .{ .outcome = .crashed }; // Not supported off-Windows (POSIX uses fork path).
             }
 
-            const idx_str = std.fmt.allocPrint(gpa, "{d}", .{test_index}) catch return .crashed;
+            const idx_str = std.fmt.allocPrint(gpa, "{d}", .{test_index}) catch return .{ .outcome = .crashed };
             defer gpa.free(idx_str);
 
             var argv: std.ArrayListUnmanaged([]const u8) = .empty;
             defer argv.deinit(gpa);
-            argv.appendSlice(gpa, template) catch return .crashed;
-            argv.append(gpa, "--worker") catch return .crashed;
-            argv.append(gpa, idx_str) catch return .crashed;
-            argv.appendSlice(gpa, extra_args) catch return .crashed;
+            argv.appendSlice(gpa, template) catch return .{ .outcome = .crashed };
+            argv.append(gpa, "--worker") catch return .{ .outcome = .crashed };
+            argv.append(gpa, idx_str) catch return .{ .outcome = .crashed };
+            argv.appendSlice(gpa, extra_args) catch return .{ .outcome = .crashed };
 
-            const job = windows_job.create() catch return .crashed;
+            const job = windows_job.create() catch return .{ .outcome = .crashed };
             defer windows_job.close(job);
 
             var child = std.process.spawn(io, .{
@@ -1992,33 +2065,55 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 .stdout = .pipe,
                 .stderr = .inherit,
                 .start_suspended = true,
-            }) catch return .crashed;
+            }) catch return .{ .outcome = .crashed };
 
             windows_job.assign(job, child.id.?) catch {
                 child.kill(io);
-                return .crashed;
+                return .{ .outcome = .crashed };
             };
             windows_job.resumeChild(&child) catch {
                 child.kill(io);
-                return .crashed;
+                return .{ .outcome = .crashed };
             };
 
             // Foreground watchdog: a thread that kills the worker's complete
-            // Job Object tree if it runs over budget. Pairs with the
-            // synchronous read-then-wait below.
+            // Job Object tree if it goes over its time or memory budget. Pairs
+            // with the synchronous read-then-wait below.
             const Watch = struct {
                 io: std.Io,
                 job: windows_job.Handle,
-                deadline_ms: i64,
+                /// Null once the worker is waited on, which closes the handle.
+                process: ?std.process.Child.Id,
+                process_mutex: std.Io.Mutex,
+                budget_bytes: u64,
+                /// Null when the worker has no time budget.
+                deadline_ms: ?i64,
                 timed_out: std.atomic.Value(bool),
                 done: std.atomic.Value(bool),
+
+                fn readPeak(self: *@This()) ?u64 {
+                    self.process_mutex.lockUncancelable(self.io);
+                    defer self.process_mutex.unlock(self.io);
+                    return host_memory.windowsPeakResidentBytes(self.process orelse return null);
+                }
+
+                fn forgetProcess(self: *@This()) void {
+                    self.process_mutex.lockUncancelable(self.io);
+                    defer self.process_mutex.unlock(self.io);
+                    self.process = null;
+                }
 
                 fn run(self: *@This()) void {
                     while (!self.done.load(.acquire)) {
                         // Swallow cancel: outer loop re-checks `done` and the deadline.
                         std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
                         if (self.done.load(.acquire)) return;
-                        if (milliTimestamp() >= self.deadline_ms) {
+                        if ((self.readPeak() orelse 0) > self.budget_bytes) {
+                            windows_job.terminate(self.job, 1);
+                            return;
+                        }
+                        const deadline_ms = self.deadline_ms orelse continue;
+                        if (milliTimestamp() >= deadline_ms) {
                             self.timed_out.store(true, .release);
                             windows_job.terminate(self.job, 1);
                             return;
@@ -2031,11 +2126,14 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             var watch = Watch{
                 .io = io,
                 .job = job,
-                .deadline_ms = milliTimestamp() + @as(i64, @intCast(kill_after_ms)),
+                .process = child.id.?,
+                .process_mutex = .init,
+                .budget_bytes = budget_bytes,
+                .deadline_ms = if (timeout_ms > 0) milliTimestamp() + @as(i64, @intCast(kill_after_ms)) else null,
                 .timed_out = std.atomic.Value(bool).init(false),
                 .done = std.atomic.Value(bool).init(false),
             };
-            const watch_thread = if (timeout_ms > 0)
+            const watch_thread = if (timeout_ms > 0 or cfg.memory_budget != null)
                 std.Thread.spawn(.{}, Watch.run, .{&watch}) catch null
             else
                 null;
@@ -2049,6 +2147,9 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
                 buf.appendSlice(gpa, read_buf[0..n]) catch break;
             }
 
+            // The worker has closed its output, so its peak is final.
+            const peak_rss_bytes = watch.readPeak();
+            watch.forgetProcess();
             const term = if (child.id != null)
                 child.wait(io) catch std.process.Child.Term{ .unknown = 0 }
             else
@@ -2057,15 +2158,22 @@ pub fn ProcessPool(comptime Spec: type, comptime Result: type, comptime cfg: Poo
             watch.done.store(true, .release);
             if (watch_thread) |t| t.join();
 
-            if (watch.timed_out.load(.acquire)) return .timed_out;
+            if (watch.timed_out.load(.acquire)) return .{ .outcome = .timed_out, .peak_rss_bytes = peak_rss_bytes };
+            if (peak_rss_bytes) |peak| {
+                if (peak > budget_bytes) return .{
+                    .outcome = .{ .over_budget = .{ .reason = .over_budget, .peak_rss_bytes = peak, .budget_bytes = budget_bytes } },
+                    .peak_rss_bytes = peak,
+                };
+            }
 
-            return switch (term) {
+            const outcome: SingleWorkerOutcome = switch (term) {
                 .exited => |code| if (code == 0) blk: {
                     const r = cfg.deserialize(buf.items, gpa) orelse break :blk SingleWorkerOutcome{ .crashed = {} };
                     break :blk SingleWorkerOutcome{ .ok = r };
                 } else .crashed,
                 .signal, .stopped, .unknown => .crashed,
             };
+            return .{ .outcome = outcome, .peak_rss_bytes = peak_rss_bytes };
         }
     };
 }
