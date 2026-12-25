@@ -460,7 +460,11 @@ pub const Constants = struct {
     /// 219: nominal declarations record whether their tag list ends with `..`.
     /// 220: reassignment statements record the source form that produced them
     /// (`=` or a var update call), and the var update call diagnostics.
-    pub const CACHE_VERSION = 220;
+    /// 221: a type store marks the tail a non-exhaustive nominal type's value
+    /// gives a plain tag row it becomes, and a rank is 13 bits.
+    /// 222: each module records which of its top-level expects record their
+    /// intermediate values.
+    pub const CACHE_VERSION = 222;
 };
 
 /// Configuration for the Roc cache system.

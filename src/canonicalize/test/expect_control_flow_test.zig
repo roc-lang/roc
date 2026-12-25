@@ -78,11 +78,6 @@ fn canonicalizeModule(source: []const u8) ExpectTestError!Outcome {
         const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(raw_node_idx));
         if (env.store.nodes.get(node_idx).tag == .expr_expect_err) outcome.expect_err_nodes += 1;
     }
-    // A diagrammed top-level expect reports its own failure through an
-    // `e_expect_err` too; only the ones a `?` made are counted.
-    for (env.expect_captures.items()) |capture| {
-        if (capture.kindOf() == .root_site) outcome.expect_err_nodes -= 1;
-    }
 
     return outcome;
 }

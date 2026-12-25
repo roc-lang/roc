@@ -157,6 +157,8 @@ pub const Problem = union(enum) {
     generalization_nesting_too_deep: GeneralizationNestingTooDeep,
     derived_parser_error_row: DerivedParserErrorRow,
     derived_codec_open_record: DerivedCodecOpenRecord,
+    row_kind_type_argument: RowKindTypeArgument,
+    row_kind_conflict: RowKindConflict,
 
     pub const Idx = enum(u32) { _ };
     pub const Tag = std.meta.Tag(@This());
@@ -447,7 +449,15 @@ pub const ComptimeOrigin = struct {
 /// A crash that occurred during compile-time evaluation
 pub const ComptimeCrash = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation crashed, or the crash
+    /// itself when it lies inside that definition's source.
     region: base.Region,
+    /// Where, in this module's source, the crash happened when that is
+    /// outside the definition's source (in a helper function the definition
+    /// called); the report shows it after the definition. Null when the
+    /// crash lies inside the definition, or in another module (see
+    /// `origin`).
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`.
     origin: ?ComptimeOrigin = null,
 
@@ -490,7 +500,11 @@ pub const ComptimeInvalidInterpolation = struct {
 /// An expect that failed during compile-time evaluation
 pub const ComptimeExpectFailed = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation failed the expect, or
+    /// the expect itself when it lies inside that definition's source.
     region: base.Region,
+    /// See `ComptimeCrash.failure_region`.
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`. Reachable cross-module: an inline `expect`
     /// inside a `??` field default fails while the consuming module's
     /// compile-time root evaluates the inlined copy.
@@ -762,6 +776,11 @@ pub const RecordTailRefusal = union(enum) {
     plain_record: PlainRow,
     /// A nominal type over a tag union met a committed plain tag union.
     plain_tag_union: PlainRow,
+    /// A non-exhaustive nominal type met a tag union whose row a match or
+    /// pattern closed: the union has exactly the tags its branches handle,
+    /// and the type may gain others (design.md "Non-Exhaustive Nominal Tag
+    /// Unions"). The payload is the nominal type.
+    closed_tags_non_exhaustive: Ident.Idx,
 
     /// Which refusal this is.
     pub const Kind = std.meta.Tag(RecordTailRefusal);
@@ -812,7 +831,7 @@ pub const RecordTailRefusal = union(enum) {
         return switch (self) {
             .padded_nominal => |padded| padded.taken_apart,
             .added_field => |added| added.taken_apart,
-            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => false,
+            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => false,
         };
     }
 };
@@ -879,12 +898,47 @@ pub const TypeMismatch = struct {
     /// clears this once every binding group is checked, before any report is
     /// built.
     pending_str_methods: ?PendingStrMethods = null,
+    /// Set when the relation failed because a row variable's kind refused
+    /// the type related to it (design.md "Record Row Variables").
+    row_kind_refusal: ?RowKindRefusal = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
     tag_tail_closing: ?TagTailClosing = null,
     /// Set when the actual value is a lambda whose body is effectful.
     effectful_body: ?EffectfulBody = null,
+};
+
+/// The two kinds of row a variable written after `..` can be (design.md
+/// "Record Row Variables").
+pub const RowKind = enum { record, tag_union };
+
+/// A row variable whose kind refused the type a relation gave it.
+pub const RowKindRefusal = struct {
+    /// The variable, as the report names it.
+    variable: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A nominal type's argument for a formal its backing uses as a row's
+/// extension is not a row of that kind, such as `T(U8)` for
+/// `T(b) := { x : U8, ..b }`.
+pub const RowKindTypeArgument = struct {
+    /// The argument as written.
+    region: base.Region,
+    type_name: Ident.Idx,
+    argument: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A variable an annotation or type declaration writes after one kind of
+/// row's `..` is already the extension of the other kind.
+pub const RowKindConflict = struct {
+    /// The variable, where it is written after this row's `..`.
+    region: base.Region,
+    variable: SnapshotContentIdx,
+    /// The kind of the row whose `..` is at `region`.
+    kind: RowKind,
 };
 
 /// A `match` that closed an inferred tag row to the tags its branches name.
@@ -1179,6 +1233,17 @@ pub const UndeterminedType = struct {
     /// can default to has `method_name`, so an annotation naming a built-in
     /// type cannot help. Always false for other subjects.
     builtin_candidates_lack_method: bool = false,
+    /// For a shared-literal subject: the two literals are arguments of two
+    /// calls to one mutable variable, which is why they share a type.
+    through_var: ?ThroughVar = null,
+
+    /// A mutable variable two literals of different kinds were passed to.
+    pub const ThroughVar = struct {
+        /// The variable's name.
+        ident: Ident.Idx,
+        /// The other literal, passed in another call to the variable.
+        other_literal_region: base.Region,
+    };
 
     pub const Subject = enum {
         number_literal,
@@ -1441,8 +1506,16 @@ pub const RecursiveWhereAlias = struct {
 /// variable introduced by a different annotation.
 pub const WhereClauseReceiverNotIntroduced = struct {
     type_var_name: base.Ident.Idx,
-    method_name: base.Ident.Idx,
+    requirement: Requirement,
     region: base.Region,
+
+    /// What the where clause tried to add to the receiver.
+    pub const Requirement = union(enum) {
+        /// A method constraint, by the method's name.
+        method: base.Ident.Idx,
+        /// A where alias reference, by the where alias's name.
+        where_alias: base.Ident.Idx,
+    };
 };
 
 /// Error when a where clause requires a method whose type is not a function.

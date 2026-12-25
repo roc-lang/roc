@@ -65,11 +65,13 @@ pub const Input = struct {
     /// instance-dependent literal is converted where it is.
     compile_time: bool = false,
     /// The program evaluates roots holding function values: each type table
-    /// names itself (`StaticDescs.table_identities`), and the lowering keeps
+    /// names itself (`StaticDescs.data_ordinals`), and the lowering keeps
     /// the program for reading those values (`Output.retained`).
     stored_functions: bool = false,
-    /// Only a demanded compiler-only unit has persistent capture/type metadata.
-    function_unit: ?[32]u8 = null,
+    /// The unit's function metadata is recorded (`StoredFn.encodeMetadata`):
+    /// the lowering keeps the program for encoding it (`Output.retained`).
+    /// The unit's code and data do not depend on it.
+    function_metadata: bool = false,
     /// What this lowering emits: one program, or one module's object.
     unit: Unit = .program,
     /// Receives step durations and worker counts when detailed timing is
@@ -178,6 +180,7 @@ pub const ExportInterface = struct {
     rc_ret_borrowed: bool = false,
     rc_ret_lenders: u64 = 0,
     rc_read_only_params: u64 = 0,
+    rc_checked_params: u64 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: []const u32 = &.{},
@@ -308,6 +311,7 @@ pub const ExportInterfaces = struct {
             .rc_ret_borrowed = spec.rc_ret_borrowed,
             .rc_ret_lenders = spec.rc_ret_lenders,
             .rc_read_only_params = spec.rc_read_only_params,
+            .rc_checked_params = spec.rc_checked_params,
             .rc_ret_unique = spec.rc_ret_unique,
             .rc_ret_unique_fields = spec.rc_ret_unique_fields,
             .rc_ret_conditions = conditions,
@@ -360,6 +364,7 @@ test "export interface snapshot owns the complete calling contract" {
         .rc_ret_borrowed = true,
         .rc_ret_lenders = 2,
         .rc_read_only_params = 1,
+        .rc_checked_params = 2,
         .rc_ret_unique = true,
         .rc_ret_unique_fields = 4,
         .rc_ret_conditions = &.{ 7, 8, 9 },
@@ -386,7 +391,8 @@ pub const Output = struct {
     lir_result: LirProgram.Result,
     static_data: []LirProgram.StaticDataExport,
     runtime_schemas: @import("../runtime_schemas.zig").RuntimeSchemaStore,
-    /// With `Input.stored_functions`, the program's types and workers.
+    /// With `Input.stored_functions` or `Input.function_metadata`, the
+    /// program's types and workers.
     retained: ?*StoredFn.Retained = null,
 };
 
@@ -965,9 +971,9 @@ pub const RequirementResolution = union(enum) {
 /// scheme takes and the requirements of its dictionaries.
 pub const TargetInstance = struct { bound: []const TypeId, requirements: []const DictRequirement };
 
-/// One entry of a dictionary's requirement tree (`Program.dictionaryTree`).
+/// One entry of a dictionary's requirement graph (`Program.dictionaryGraph`).
 pub const DictionaryNode = struct {
-    /// The requirement this entry resolves; null for a tree's root target.
+    /// The requirement this entry resolves; null for a graph's root target.
     requirement: ?DictRequirement,
     kind: Kind,
 
@@ -975,9 +981,11 @@ pub const DictionaryNode = struct {
         /// A requirement no method target resolves.
         resolved: RequirementResolution,
         target: Target,
-        /// A requirement resolving to the target instance at this node, which
-        /// is on the path from the root: the dictionaries capture one another.
-        back_edge: u32,
+        /// A requirement resolving to the target instance at this earlier
+        /// node. When that target is still open where this entry is reached,
+        /// the dictionaries capture one another
+        /// (`DictionaryGraph.completion_order`).
+        shared: u32,
     };
 
     pub const Target = struct {
@@ -987,12 +995,22 @@ pub const DictionaryNode = struct {
         instance: TargetInstance,
         /// The node of each of `instance.requirements`.
         children: []const u32,
-        /// Whether a back edge returns to this target.
+        /// Whether this target's own requirements lead back to it.
         recursive: bool = false,
     };
 };
 
-/// Where a dictionary's requirement tree starts.
+/// The requirement graph of a dictionary (`Program.dictionaryGraph`).
+pub const DictionaryGraph = struct {
+    /// Every entry, each after the target that requires it. The root is first.
+    nodes: []const DictionaryNode,
+    /// The position of every entry, each target after the entries of its own
+    /// requirements. An entry that shares a target appears after that target
+    /// unless the target requires the entry, directly or not.
+    completion_order: []const u32,
+};
+
+/// Where a dictionary's requirement graph starts.
 pub const DictionaryRoot = union(enum) {
     requirement: DictRequirement,
     target: struct { target: WorkerId, instance: TargetInstance },
@@ -1713,6 +1731,14 @@ pub const Program = struct {
         };
     }
 
+    /// Whether this lowering emits a library unit, whose object the other
+    /// objects of its link call into, rather than a program or the root unit
+    /// that calls into the library units.
+    pub fn libraryUnit(self: *const Program) bool {
+        const unit = self.moduleUnit() orelse return false;
+        return !unit.root;
+    }
+
     /// Note that a link's encoding of this unit (`StoredFn.LinkTemplates`)
     /// writes `identity` for template `template` of module `module_index`,
     /// which every reader resolves through the records of the objects it
@@ -1765,7 +1791,8 @@ pub const Program = struct {
         proc.rc_borrowed_params = interface.rc_borrowed_params;
         proc.rc_ret_borrowed = interface.rc_ret_borrowed;
         proc.rc_ret_lenders = interface.rc_ret_lenders;
-        proc.rc_read_only_params = interface.rc_read_only_params;
+        proc.rc_read_only_params = @intCast(interface.rc_read_only_params);
+        proc.rc_checked_params = @intCast(interface.rc_checked_params);
         proc.rc_ret_unique = interface.rc_ret_unique;
         proc.rc_ret_unique_fields = interface.rc_ret_unique_fields;
         proc.may_leave_pending = interface.may_leave_pending;
@@ -2565,7 +2592,7 @@ pub const Program = struct {
             break :blk try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
         } else try self.allocator.alloc(Related, 0);
         defer self.allocator.free(related);
-        if (!recorded and related.len != 0) try self.relateThroughTargetRequirements(callee, related);
+        if (!recorded and related.len != 0) try self.relateThroughTargetRequirementsDefaulting(callee, related);
         const site_types = self.module(site_module).types();
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
@@ -2745,8 +2772,8 @@ pub const Program = struct {
     }
 
     /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
-    /// the lambdas of a variant's body are the lambdas of the procedure it
-    /// varies, whose scope and tables are the variant's.
+    /// the lambdas and adapters of a variant's body are those of the
+    /// procedure it varies, whose scope and tables are the variant's.
     pub fn reuseOriginal(self: *Program, id: WorkerId) WorkerId {
         var original = self.worker(id).key;
         switch (original) {
@@ -3085,6 +3112,15 @@ pub const Program = struct {
     /// at each of `row_nodes`' positions, as a whole: a nominal type stays
     /// that nominal type (`Worker.row_nodes`).
     pub fn relateVariablesCapturing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related) Allocator.Error![]Related {
+        return try self.relateVariablesAgreeing(allocator, roots, count, row_vars, row_nodes, captured, null);
+    }
+
+    /// `relateVariablesCapturing`, also recording in `agreements` each
+    /// variable the types relate at a second position to a different type:
+    /// the variable keeps the type of its first position, and the pair of
+    /// the two types it is related to, which a well-typed relation makes
+    /// equal, is appended.
+    fn relateVariablesAgreeing(self: *Program, allocator: Allocator, roots: []const [2]TypeId, count: usize, row_vars: ?[]bool, row_nodes: []const RowNode, captured: ?[]Related, agreements: ?*std.ArrayList([2]TypeId)) Allocator.Error![]Related {
         const store = &self.store;
         const bound = try allocator.alloc(Related, count);
         defer allocator.free(bound);
@@ -3092,13 +3128,20 @@ pub const Program = struct {
         var pending: std.ArrayList([2]TypeId) = .empty;
         defer pending.deinit(allocator);
         try pending.appendSlice(allocator, roots);
+        if (std.debug.runtime_safety) for (row_nodes) |node| std.debug.assert(!store.isBindingFree(node.ty));
         while (pending.pop()) |pair| {
+            // Neither a variable nor a row node is below such a type.
+            if (store.isBindingFree(pair[0])) continue;
             if (captured) |out| for (row_nodes, out) |node, *slot| {
                 if (node.ty != pair[0] or slot.* != .none) continue;
                 slot.* = .some(pair[1]);
             };
             const formal = store.get(pair[0]);
             if (formal == .variable) {
+                if (agreements) |out| if (bound[formal.variable].get()) |first| {
+                    if (first != pair[1]) try out.append(allocator, .{ first, pair[1] });
+                    continue;
+                };
                 bound[formal.variable] = .some(pair[1]);
                 continue;
             }
@@ -3445,6 +3488,24 @@ pub const Program = struct {
     /// (`Store.tailNode`).
     const TailNodes = enum { keep, strip };
 
+    /// What each type of a rewrite in progress becomes. A binding-free type
+    /// (`Store.isBindingFree`) becomes itself, unless the rewrite also
+    /// replaces function types, which such a type can contain.
+    const Rewritten = struct {
+        store: *const types.Store,
+        done: *const collections.DenseMapUnmanaged(TypeId, TypeId),
+        keeps_binding_free: bool,
+
+        fn known(self: Rewritten, ty: TypeId) ?TypeId {
+            if (self.keeps_binding_free and self.store.isBindingFree(ty)) return ty;
+            return self.done.get(ty);
+        }
+
+        fn of(self: Rewritten, ty: TypeId) TypeId {
+            return self.known(ty).?;
+        }
+    };
+
     /// `rewriteType`, reading each of `row_nodes` as its variable.
     fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
@@ -3456,9 +3517,10 @@ pub const Program = struct {
         const stack = &scratch.stack;
         const ids = &scratch.ids;
         const gpa = self.allocator;
+        const read: Rewritten = .{ .store = &self.store, .done = done, .keeps_binding_free = function_as == null };
         try stack.append(gpa, .{ .ty = root, .expanded = false });
         while (stack.pop()) |frame| {
-            if (done.contains(frame.ty)) continue;
+            if (read.known(frame.ty) != null) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
                 const row_node = for (row_nodes) |candidate| {
@@ -3494,21 +3556,21 @@ pub const Program = struct {
             const result: TypeId = switch (node) {
                 .primitive, .empty_record => frame.ty,
                 .variable => |index| bound.get(index) orelse invariant("a substituted type names a variable past its bindings"),
-                .list => |elem| try self.store.intern(.{ .list = done.get(elem).? }),
-                .box => |payload| try self.store.intern(.{ .box = done.get(payload).? }),
+                .list => |elem| try self.store.intern(.{ .list = read.of(elem) }),
+                .box => |payload| try self.store.intern(.{ .box = read.of(payload) }),
                 .tuple => |items| blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.span(items)) |item| try ids.append(gpa, done.get(item).?);
+                    for (self.store.span(items)) |item| try ids.append(gpa, read.of(item));
                     break :blk try self.store.intern(.{ .tuple = ids.items });
                 },
                 .function => |function| function_as orelse blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.span(function.args)) |arg| try ids.append(gpa, done.get(arg).?);
-                    break :blk try self.store.intern(.{ .function = .{ .args = ids.items, .ret = done.get(function.ret).?, .effectful = function.effectful } });
+                    for (self.store.span(function.args)) |arg| try ids.append(gpa, read.of(arg));
+                    break :blk try self.store.intern(.{ .function = .{ .args = ids.items, .ret = read.of(function.ret), .effectful = function.effectful } });
                 },
                 .nominal => |nominal| blk: {
                     ids.clearRetainingCapacity();
-                    for (self.store.nominalArgs(nominal)) |arg| try ids.append(gpa, done.get(arg).?);
+                    for (self.store.nominalArgs(nominal)) |arg| try ids.append(gpa, read.of(arg));
                     var copy = nominal;
                     _ = &copy;
                     break :blk try self.store.intern(.{ .nominal = .{ .decl = nominal.decl, .args = ids.items, .name = nominal.name, .is_opaque = nominal.is_opaque, .builtin = nominal.builtin, .has_backing = nominal.has_backing } });
@@ -3517,7 +3579,7 @@ pub const Program = struct {
                     const fields = &scratch.fields;
                     fields.clearRetainingCapacity();
                     for (self.store.fieldSpan(record.fields)) |field| {
-                        const ty = done.get(field.ty).?;
+                        const ty = read.of(field.ty);
                         if (field.kind == .variable_slot) {
                             const slot_ty = bound.get(field.slot_variable) orelse invariant("a substituted field kind names a variable past its bindings");
                             try fields.append(gpa, self.store.instantiatedField(field.name, ty, slot_ty));
@@ -3527,7 +3589,7 @@ pub const Program = struct {
                             try fields.append(gpa, substituted);
                         }
                     }
-                    var ext: ?TypeId = if (record.ext.get()) |ext| done.get(ext).? else null;
+                    var ext: ?TypeId = if (record.ext.get()) |ext| read.of(ext) else null;
                     // The row's own fields stay sorted by label under
                     // substitution, and so do the remainder's, so a
                     // remainder that substituted to a record merges in.
@@ -3547,7 +3609,7 @@ pub const Program = struct {
                     // just as they would had the row been closed already.
                     if (record.declared.get()) |declared| {
                         ids.clearRetainingCapacity();
-                        for (self.store.span(declared.padding)) |ty| try ids.append(gpa, done.get(ty).?);
+                        for (self.store.span(declared.padding)) |ty| try ids.append(gpa, read.of(ty));
                         break :blk try self.store.intern(.{ .record = .{
                             .fields = fields.items,
                             .ext = ext,
@@ -3567,13 +3629,13 @@ pub const Program = struct {
                     const payloads = ids;
                     payloads.clearRetainingCapacity();
                     const own = self.store.tagSpan(tag_union.tags);
-                    for (own) |tag| for (self.store.span(tag.payloads)) |payload| try payloads.append(gpa, done.get(payload).?);
+                    for (own) |tag| for (self.store.span(tag.payloads)) |payload| try payloads.append(gpa, read.of(payload));
                     var at: usize = 0;
                     for (own) |tag| {
                         try tags.append(gpa, .{ .name = tag.name, .payloads = payloads.items[at..][0..tag.payloads.len] });
                         at += tag.payloads.len;
                     }
-                    var ext: ?TypeId = if (tag_union.ext) |ext| done.get(ext).? else null;
+                    var ext: ?TypeId = if (tag_union.ext) |ext| read.of(ext) else null;
                     if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                         .tag_union => |ext_union| {
                             for (self.store.tagSpan(ext_union.tags)) |tag| {
@@ -3587,8 +3649,9 @@ pub const Program = struct {
                         .variable => {},
                         .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder substituted to a non-tag type"),
                     };
-                    const store = &self.store;
-                    std.mem.sort(types.TagInput, tags.items, store, struct {
+                    // The row's own tags stay sorted by label under
+                    // substitution.
+                    if (tags.items.len != own.len) std.mem.sort(types.TagInput, tags.items, &self.store, struct {
                         fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
                             return s.nameLessThan(a.name, b.name);
                         }
@@ -3601,7 +3664,7 @@ pub const Program = struct {
             };
             try done.put(gpa, frame.ty, result);
         }
-        return done.get(root).?;
+        return read.of(root);
     }
 
     /// The override method entries a nominal type's descriptor carries, in
@@ -3814,13 +3877,14 @@ pub const Program = struct {
     }
 
     /// The requirements of the dictionary `root`, each method target's own
-    /// requirements resolved the same way, as a tree in pre-order. A target
-    /// instance appears once on a path: a requirement that resolves to one
-    /// already on its path is a back edge. Checking keeps the instances a
-    /// chain of requirements reaches finite, so the tree is too.
-    pub fn dictionaryTree(self: *Program, root: DictionaryRoot) Allocator.Error![]const DictionaryNode {
+    /// requirements resolved the same way. A target instance is one entry
+    /// however many requirements resolve to it, so methods that call one
+    /// another add an entry per call rather than one per path of calls.
+    /// Checking keeps the instances a chain of requirements reaches finite,
+    /// so the graph is too.
+    pub fn dictionaryGraph(self: *Program, root: DictionaryRoot) Allocator.Error!DictionaryGraph {
         var walk: DictionaryWalk = .{ .program = self };
-        defer walk.frames.deinit(self.allocator);
+        defer walk.deinit();
         switch (root) {
             .requirement => |requirement| try walk.visit(requirement),
             .target => |target| try walk.enter(null, target.target, null, target.instance),
@@ -3837,17 +3901,19 @@ pub const Program = struct {
             const done = walk.frames.pop().?;
             const entry = &walk.nodes.items[done.node];
             entry.kind.target.children = done.children.items;
+            try walk.complete(done.node);
         }
-        return walk.nodes.items;
+        return .{ .nodes = walk.nodes.items, .completion_order = walk.completion_order.items };
     }
 
     /// Whether the dictionary of `target` at the closed types `bound` holds a
     /// dictionary that captures itself.
     pub fn dictionaryCapturesItself(self: *Program, target: WorkerId, bound: []const TypeId) Allocator.Error!bool {
         const instance = try self.targetRequirements(target, bound);
-        for (try self.dictionaryTree(.{ .target = .{ .target = target, .instance = instance } })) |node| switch (node.kind) {
+        const graph = try self.dictionaryGraph(.{ .target = .{ .target = target, .instance = instance } });
+        for (graph.nodes) |node| switch (node.kind) {
             .target => |entry| if (entry.recursive) return true,
-            .resolved, .back_edge => {},
+            .resolved, .shared => {},
         };
         return false;
     }
@@ -3855,7 +3921,22 @@ pub const Program = struct {
     const DictionaryWalk = struct {
         program: *Program,
         nodes: std.ArrayList(DictionaryNode) = .empty,
+        completion_order: std.ArrayList(u32) = .empty,
         frames: std.ArrayList(Frame) = .empty,
+        /// The node of each target instance entered so far.
+        entered: std.HashMapUnmanaged(Instance, u32, InstanceContext, std.hash_map.default_max_load_percentage) = .empty,
+
+        const Instance = struct { target: WorkerId, bound: []const TypeId };
+
+        const InstanceContext = struct {
+            pub fn hash(_: InstanceContext, instance: Instance) u64 {
+                return std.hash.Wyhash.hash(@backingInt(instance.target), std.mem.sliceAsBytes(instance.bound));
+            }
+
+            pub fn eql(_: InstanceContext, a: Instance, b: Instance) bool {
+                return a.target == b.target and std.mem.eql(TypeId, a.bound, b.bound);
+            }
+        };
 
         const Frame = struct {
             node: u32,
@@ -3863,8 +3944,24 @@ pub const Program = struct {
             children: std.ArrayList(u32) = .empty,
         };
 
+        fn deinit(self: *DictionaryWalk) void {
+            self.frames.deinit(self.program.allocator);
+            self.entered.deinit(self.program.allocator);
+        }
+
         fn arena(self: *DictionaryWalk) Allocator {
             return self.program.arena.allocator();
+        }
+
+        /// Record that the entry at `node` and everything it requires has
+        /// been added.
+        fn complete(self: *DictionaryWalk, node: u32) Allocator.Error!void {
+            try self.completion_order.append(self.arena(), node);
+        }
+
+        /// Add an entry that requires nothing more.
+        fn addComplete(self: *DictionaryWalk, node: DictionaryNode) Allocator.Error!void {
+            try self.complete(try self.add(node));
         }
 
         /// Add `node`, a child of the target on top of the path.
@@ -3882,18 +3979,22 @@ pub const Program = struct {
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
                 .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
-                .structural, .crash, .scope_variable, .derived => _ = try self.add(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .structural, .crash, .scope_variable, .derived => try self.addComplete(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
         fn enter(self: *DictionaryWalk, requirement: ?DictRequirement, target: WorkerId, entry: ?WorkerId, instance: TargetInstance) Allocator.Error!void {
-            for (self.frames.items) |frame| {
-                const on_path = &self.nodes.items[frame.node].kind.target;
-                if (on_path.target != target or !std.mem.eql(TypeId, on_path.instance.bound, instance.bound)) continue;
-                on_path.recursive = true;
-                _ = try self.add(.{ .requirement = requirement, .kind = .{ .back_edge = frame.node } });
+            const entered = try self.entered.getOrPut(self.program.allocator, .{ .target = target, .bound = instance.bound });
+            if (entered.found_existing) {
+                const head = entered.value_ptr.*;
+                const is_open = for (self.frames.items) |frame| {
+                    if (frame.node == head) break true;
+                } else false;
+                if (is_open) self.nodes.items[head].kind.target.recursive = true;
+                try self.addComplete(.{ .requirement = requirement, .kind = .{ .shared = head } });
                 return;
             }
+            entered.value_ptr.* = @intCast(self.nodes.items.len);
             const node = try self.add(.{ .requirement = requirement, .kind = .{ .target = .{
                 .target = target,
                 .entry = entry,
@@ -3911,13 +4012,13 @@ pub const Program = struct {
         return try self.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
     }
 
-    /// The erased entry of the dictionary a requirement tree's target node
+    /// The erased entry of the dictionary a requirement graph's target node
     /// builds.
     pub fn targetEntry(self: *Program, target: DictionaryNode.Target) Allocator.Error!WorkerId {
         return target.entry orelse try self.methodEntryWorker(target.target);
     }
 
-    /// The function type of the dictionary a requirement tree's target node
+    /// The function type of the dictionary a requirement graph's target node
     /// builds, over the target's scheme variables.
     pub fn targetFormal(self: *Program, target: DictionaryNode.Target) Allocator.Error!TypeId {
         return try self.entryFormal(target.entry orelse target.target);
@@ -3943,7 +4044,9 @@ pub const Program = struct {
     /// requirement whose dispatcher is determined resolves to a method whose
     /// own type, related back to the requirement's callable, determines the
     /// variables that callable names, until no requirement determines more.
-    /// A variable nothing determines seals as a variable no use relates.
+    /// A numeric variable nothing determines takes its default, from which
+    /// the requirements determine more (`relateThroughTargetRequirementsDefaulting`);
+    /// any other variable nothing determines seals as a variable no use relates.
     pub fn instantiateTarget(self: *Program, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error!TargetInstance {
         const target_worker = self.worker(target).*;
         const count = target_worker.scheme_vars.len;
@@ -3952,7 +4055,7 @@ pub const Program = struct {
         @memset(captured, .none);
         const related = try self.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, count, null, target_worker.row_nodes, captured);
         defer self.allocator.free(related);
-        try self.relateThroughTargetRequirements(target, related);
+        try self.relateThroughTargetRequirementsDefaulting(target, related);
         const bound = try self.arena.allocator().alloc(TypeId, count);
         for (related, bound, target_worker.scheme_vars) |ty, *slot, variable| slot.* = ty.get() orelse try self.converter().sealedScheme(target_worker.module, variable);
         try self.fillRowNodes(target, bound, captured);
@@ -3975,6 +4078,28 @@ pub const Program = struct {
         defer self.allocator.free(params);
         for (target_worker.dictionary_params, params) |param_index, *param| param.* = all_params[param_index];
         try self.relateThroughRequirements(key.module, target_worker.scheme_vars, params, related);
+    }
+
+    /// `relateThroughTargetRequirements`, then each variable still
+    /// unrelated whose seal is its numeric default takes that default, and
+    /// the requirements relate what it determines, until no variable is
+    /// left to default: a literal whose type nothing fixes has its default
+    /// type, as checking defaults it, and a type built from that literal's
+    /// (the `List(b)` that `List.map` returns for a function returning the
+    /// literal) has that default inside it, never a seal of its own.
+    pub fn relateThroughTargetRequirementsDefaulting(self: *Program, target: WorkerId, related: []Related) Allocator.Error!void {
+        const target_worker = self.worker(target).*;
+        while (true) {
+            try self.relateThroughTargetRequirements(target, related);
+            var defaulted = false;
+            for (related, target_worker.scheme_vars[0..related.len]) |*slot, variable| {
+                if (slot.* != .none) continue;
+                const numeric = try self.converter().numericDefault(target_worker.module, variable) orelse continue;
+                slot.* = .some(numeric);
+                defaulted = true;
+            }
+            if (!defaulted) return;
+        }
     }
 
     /// Fill the variables of `vars` (of `module`) that `related` leaves
@@ -4009,8 +4134,15 @@ pub const Program = struct {
                 // rest stay placeholders.
                 const method_worker = self.worker(method_target).*;
                 const method_formal = try self.store.intern(.{ .function = .{ .args = method_worker.params, .ret = method_worker.ret, .effectful = false } });
-                const method_related = try self.relateVariablesPartial(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len);
+                var agreements: std.ArrayList([2]TypeId) = .empty;
+                defer agreements.deinit(self.allocator);
+                const method_related = try self.relateVariablesAgreeing(self.allocator, &.{.{ method_formal, callable }}, method_worker.scheme_vars.len, null, &.{}, null, &agreements);
                 defer self.allocator.free(method_related);
+                // A method variable the callable names at two positions is
+                // one type, so a placeholder at one of them is the type the
+                // other holds there: `List.map` at the callable
+                // `(List(Bool), (Bool -> e)) -> List(U8)` fixes `e` to `U8`.
+                if (try self.relatePlaceholders(agreements.items, related)) changed = true;
                 const method_bound = try self.allocator.alloc(TypeId, method_related.len);
                 defer self.allocator.free(method_bound);
                 for (method_related, method_bound, 0..) |ty, *slot, index| slot.* = ty.get() orelse try self.store.variable(placeholder_base + @as(u32, @intCast(count + index)));
@@ -4026,6 +4158,99 @@ pub const Program = struct {
                 }
             }
         }
+    }
+
+    /// Fill the variables `related` leaves unrelated from `pairs`, each a
+    /// pair of types that are equal: where one side holds a variable's
+    /// placeholder (`placeholder_base`), the variable is the type the other
+    /// side holds at that position, once that type names no placeholder.
+    /// Returns whether any variable was filled.
+    fn relatePlaceholders(self: *Program, pairs: []const [2]TypeId, related: []Related) Allocator.Error!bool {
+        const store = &self.store;
+        var filled = false;
+        var pending: std.ArrayList([2]TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.appendSlice(self.allocator, pairs);
+        while (pending.pop()) |pair| {
+            if (pair[0] == pair[1]) continue;
+            const lhs = store.get(pair[0]);
+            const rhs = store.get(pair[1]);
+            const placeholder: ?struct { index: u32, ty: TypeId } = if (lhs == .variable and lhs.variable >= placeholder_base)
+                .{ .index = lhs.variable - placeholder_base, .ty = pair[1] }
+            else if (rhs == .variable and rhs.variable >= placeholder_base)
+                .{ .index = rhs.variable - placeholder_base, .ty = pair[0] }
+            else
+                null;
+            if (placeholder) |found| {
+                if (found.index >= related.len) invariant("a placeholder names a variable past the relation");
+                if (related[found.index] != .none or try self.mentionsPlaceholder(found.ty)) continue;
+                related[found.index] = .some(found.ty);
+                filled = true;
+                continue;
+            }
+            if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs)) {
+                // A nominal shares its backing's representation, and Bool is
+                // the tag union `[False, True]`.
+                if (lhs == .nominal and lhs.nominal.has_backing) {
+                    try pending.append(self.allocator, .{ try self.converter().backing(pair[0]), pair[1] });
+                } else if (rhs == .nominal and rhs.nominal.has_backing) {
+                    try pending.append(self.allocator, .{ pair[0], try self.converter().backing(pair[1]) });
+                } else if (lhs == .primitive and lhs.primitive == .bool and rhs == .tag_union) {
+                    try pending.append(self.allocator, .{ try self.boolUnion(), pair[1] });
+                } else if (rhs == .primitive and rhs.primitive == .bool and lhs == .tag_union) {
+                    try pending.append(self.allocator, .{ pair[0], try self.boolUnion() });
+                }
+                continue;
+            }
+            switch (lhs) {
+                .list => |elem| try pending.append(self.allocator, .{ elem, rhs.list }),
+                .box => |payload| try pending.append(self.allocator, .{ payload, rhs.box }),
+                .tuple => |items| {
+                    const other = store.span(rhs.tuple);
+                    if (store.span(items).len == other.len) for (store.span(items), other) |a, b| try pending.append(self.allocator, .{ a, b });
+                },
+                .function => |function| {
+                    const other = rhs.function;
+                    if (store.span(function.args).len == store.span(other.args).len) {
+                        for (store.span(function.args), store.span(other.args)) |a, b| try pending.append(self.allocator, .{ a, b });
+                        try pending.append(self.allocator, .{ function.ret, other.ret });
+                    }
+                },
+                .nominal => |nominal| if (std.meta.eql(nominal.decl, rhs.nominal.decl)) {
+                    for (store.nominalArgs(nominal), store.nominalArgs(rhs.nominal)) |a, b| try pending.append(self.allocator, .{ a, b });
+                },
+                .record => |record| {
+                    const fields = store.fieldSpan(record.fields);
+                    const other = store.fieldSpan(rhs.record.fields);
+                    var matched: usize = 0;
+                    for (fields) |field| for (other) |candidate| {
+                        if (candidate.name != field.name) continue;
+                        try pending.append(self.allocator, .{ field.ty, candidate.ty });
+                        matched += 1;
+                    };
+                    // Rows naming the same fields have equal remainders.
+                    if (matched == fields.len and matched == other.len) {
+                        if (record.ext.get()) |ext| if (rhs.record.ext.get()) |other_ext| try pending.append(self.allocator, .{ ext, other_ext });
+                    }
+                },
+                .tag_union => |tag_union| {
+                    const tags = store.tagSpan(tag_union.tags);
+                    const other = store.tagSpan(rhs.tag_union.tags);
+                    var matched: usize = 0;
+                    for (tags) |tag| for (other) |candidate| {
+                        if (candidate.name != tag.name or store.span(candidate.payloads).len != store.span(tag.payloads).len) continue;
+                        for (store.span(tag.payloads), store.span(candidate.payloads)) |a, b| try pending.append(self.allocator, .{ a, b });
+                        matched += 1;
+                    };
+                    // Rows naming the same tags have equal remainders.
+                    if (matched == tags.len and matched == other.len) {
+                        if (tag_union.ext) |ext| if (rhs.tag_union.ext) |other_ext| try pending.append(self.allocator, .{ ext, other_ext });
+                    }
+                },
+                .primitive, .empty_record, .variable => {},
+            }
+        }
+        return filled;
     }
 
     /// Whether `root` names a placeholder variable (`placeholder_base`).
@@ -4179,8 +4404,10 @@ pub const Program = struct {
         return view.view.method_registry.lookup(.{ .owner = view_owner, .method = method });
     }
 
-    /// The worker of an adapter function value (see `WorkerKey.adapter`).
-    pub fn adapterWorker(self: *Program, outer: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+    /// The worker of an adapter function value (see `WorkerKey.adapter`) the
+    /// body of `outer_creator` packs.
+    pub fn adapterWorker(self: *Program, outer_creator: WorkerId, from: TypeId, to: TypeId) Allocator.Error!WorkerId {
+        const outer = self.reuseOriginal(outer_creator);
         const key: WorkerKey = .{ .adapter = .{ .outer = outer, .from = from, .to = to } };
         if (self.worker_ids.get(key)) |existing| return existing;
 
@@ -4540,7 +4767,7 @@ pub const Program = struct {
         const payload = compile_time_root.payloadFor(.boxy);
         if (argument.site.kind == .constant_instance and payload == .const_node)
             return try self.rootRestoreWorker(module_index, root, ty);
-        if (payload == .pending and !argument.validate_only and self.evaluatesRoot(module_index, root))
+        if ((payload == .pending or payload == .unevaluated) and !argument.validate_only and self.evaluatesRoot(module_index, root))
             return try self.rootSlotThunkWorker(module_index, root, ty);
         const wrapper = self.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
             invariant("a literal argument root has no entry wrapper");
@@ -4704,10 +4931,15 @@ pub const Program = struct {
     /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
     /// no checked edge names: a frame deriving its literal arguments from
     /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so any of them serves. A sealed root is one of
-    /// them: its type's variables no use fixes take their one sealed type
-    /// here, as they do in the reading frame (design.md "Literal
-    /// Arguments").
+    /// type holds one value, so the read takes the first whose value this
+    /// program has, stored or evaluated by this program. A root of a module
+    /// whose evaluation comes after this program's (an app's root, read by
+    /// the platform's evaluation) has neither, and is taken only where every
+    /// root is such a one: code this program lowers can read an instance it
+    /// does not evaluate, which the constant's wrapper computes where it is
+    /// reached (`rootThunkEntry`). A sealed root is one of them: its type's
+    /// variables no use fixes take their one sealed type here, as they do in
+    /// the reading frame (design.md "Literal Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
         if (self.constant_instances == null) {
@@ -4719,12 +4951,23 @@ pub const Program = struct {
                     if (argument.site.kind != .constant_instance) continue;
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
-                    if (!entry.found_existing) entry.value_ptr.* = .{ .module = view.index, .root = root.id };
+                    if (!entry.found_existing or (!self.hasRootValue(entry.value_ptr.*) and self.hasRootValue(.{ .module = view.index, .root = root.id })))
+                        entry.value_ptr.* = .{ .module = view.index, .root = root.id };
                 }
             }
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether this program has the value of compile-time root `key`: the
+    /// root stores it, or this program evaluates the root.
+    fn hasRootValue(self: *const Program, key: RootSlotKey) bool {
+        return switch (self.module(key.module).view.compile_time_roots.root(key.root).payloadFor(.boxy)) {
+            .const_node => true,
+            .pending, .unevaluated => self.evaluatesRoot(key.module, key.root),
+            .fn_value, .discarded, .expect, .runtime => false,
+        };
     }
 
     /// Whether this program evaluates compile-time root `root` of module
@@ -5457,8 +5700,8 @@ fn createProgram(allocator: Allocator, input: Input) Allocator.Error!*Program {
         .layouts = &program.result.layouts,
     };
     program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, input.target_usize);
-    program.static_descs.table_identities = input.stored_functions;
-    program.static_descs.table_owner = input.function_unit orelse @splat(0);
+    program.static_descs.retain_captures = input.stored_functions or input.function_metadata;
+    program.static_descs.data_ordinals = input.stored_functions;
     return program;
 }
 
@@ -5551,14 +5794,14 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     try initHosted(program);
     if (input.timing) |timing| step_started = timing.lap(step_started, .setup);
 
-    // A module unit lowers every worker of its modules as a root: the
+    // A library unit lowers every worker of its module as a root: the
     // workers other objects reach by symbol (design.md "Per-Module Output").
-    // A compile-time program's unit lowers only what its roots reach: nothing
-    // links against it.
+    // The root unit and a compile-time program's unit lower only what their
+    // roots reach: nothing links against them.
     // Seeding drains the worklist, which attributes its own time to worker
     // bodies and type tables; seeding keeps only the remainder.
     const drained_before: u64 = if (input.timing) |timing| timing.drainedNs() else 0;
-    if (program.moduleUnit() != null and !input.compile_time) try seedUnitWorkers(program);
+    if (program.libraryUnit() and !input.compile_time) try seedUnitWorkers(program);
     if (input.timing) |timing| {
         const finished = timing.now();
         const elapsed: u64 = @intCast(@max(0, finished - step_started));
@@ -5659,7 +5902,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     try program.fillStepSlots();
     // The worker's cross-unit ownership contract is independent of whether
     // this lowering produces separate objects or one program.
-    if (program.moduleUnit() == null) {
+    if (!program.libraryUnit()) {
         for (program.workers.items) |worker| {
             if (!Program.exportableKind(worker.key)) continue;
             program.result.store.getProcSpecPtr(worker.proc).module_worker = true;
@@ -5719,7 +5962,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     if (input.timing) |timing| step_started = timing.lap(step_started, .finish);
     const static_data = try program.static_descs.takeExports();
     if (input.timing) |timing| _ = timing.lap(step_started, .static_descriptors);
-    const kept = if (input.stored_functions) try StoredFn.retain(allocator, program) else null;
+    const kept = if (input.stored_functions or input.function_metadata) try StoredFn.retain(allocator, program) else null;
     retained = kept != null;
     return .{
         .lir_result = program.result,
@@ -5729,7 +5972,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     };
 }
 
-/// Queue every worker a module unit's modules define for other objects:
+/// Queue every worker a library unit's module defines for other objects:
 /// each template and its dictionary entry (a template is a function value
 /// wherever another module names it, and a method wherever one dispatches
 /// to it), and each `??` default expression (design.md "Per-Module
@@ -5782,11 +6025,17 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // "Loop Step Slots").
             if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
+        var seeded_local_procedures: collections.DenseMapUnmanaged(ExprId, void) = .empty;
+        defer seeded_local_procedures.deinit(program.allocator);
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
-                .local_proc, .structural, .callable_binding => continue,
+                .local_proc => |local| {
+                    try seedLocalMethod(program, view, local.expr, &seeded_local_procedures);
+                    continue;
+                },
+                .structural, .callable_binding => continue,
             };
             const owner = program.moduleByKey(.{ .bytes = template.artifact.bytes });
             if (try templateRejected(program, owner, owner.view.checked_procedure_templates.get(template.template))) continue;
@@ -5811,6 +6060,54 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
         try program.result.exported_procs.append(program.allocator, worker.proc);
     }
     try recordExports(program, stored_value_workers.items);
+}
+
+/// Set up the workers a function value of `method`, a local procedure that
+/// is a method of a type `view` declares in a function body, is built from
+/// in a declaration context. A caller of the declaring function in another
+/// module builds one when a dictionary it passes calls the method, as a
+/// lambda of the function's own worker capturing the instantiation of the
+/// method's scheme (`Builder.localProcDeclaration`), and with it the other
+/// local procedures the method refers to. `seeded` holds the local procedures
+/// of `view` already set up, so each is visited once however many methods
+/// refer to it.
+fn seedLocalMethod(program: *Program, view: *const types.ModuleView, method: ExprId, seeded: *collections.DenseMapUnmanaged(ExprId, void)) Allocator.Error!void {
+    const bodies = view.bodies();
+    var pending: std.ArrayList(ExprId) = .empty;
+    defer pending.deinit(program.allocator);
+    try pending.append(program.allocator, method);
+    while (pending.pop()) |procedure| {
+        if ((try seeded.getOrPut(program.allocator, procedure)).found_existing) continue;
+        if (try program.hasError(view.index, bodies.exprType(procedure))) continue;
+        const site_index = (try program.nestedProcSite(view.index, procedure)) orelse
+            invariant("a local procedure has no nested procedure site");
+        const site = view.view.nested_proc_sites.sites.items()[site_index];
+        // A default's own local procedures are reached only in its body.
+        const owner = switch (site.owner) {
+            .template => |ref| ref,
+            .default_root => continue,
+        };
+        if (try templateRejected(program, view, view.view.checked_procedure_templates.get(owner.template))) continue;
+        for (try program.siteCaptures(view.index, procedure)) |capture| {
+            const local = (try program.localProcBinding(view.index, capture.pattern)) orelse continue;
+            try pending.append(program.allocator, local.expr);
+        }
+        // A procedure only direct calls reach has no function value.
+        if (site.direct_calls_only) continue;
+        // Its own scheme is the only generalized local it stands in, so the
+        // template's scope is its whole scope (`Body.localProcWorker`).
+        switch (site.lexical_scope) {
+            .root => {},
+            .generalized => |scope| if (try program.localScope(view.index, procedure) != scope)
+                invariant("a local type's method is declared in a generalized local"),
+        }
+        const lambda_expr = if (bodies.exprDataKind(procedure) == .closure) bodies.exprDataOf(procedure, .closure).lambda else procedure;
+        const outer = try program.templateRefScope(owner);
+        var builder = try Body.Builder.init(program, outer);
+        defer builder.deinit();
+        _ = try builder.storedLambdaWorker(outer, lambda_expr, false);
+        _ = try builder.storedLambdaWorker(outer, lambda_expr, true);
+    }
 }
 
 /// Set up the workers the stored function values of `view`'s compile-time
@@ -6067,9 +6364,19 @@ fn recordScopeTemplates(program: *Program) Allocator.Error!void {
 }
 
 /// Whether checking rejected `template`'s signature: it has no type to lower
-/// at, and every use of it is a runtime error of its own.
+/// at, and every use of it is a runtime error of its own. The signature is
+/// the function type together with its where clause's method signatures
+/// (the evidence parameters' callable and dispatcher types), every type
+/// `Program.templateScope` converts; a rejected method signature makes the
+/// whole annotation erroneous (design.md "Every Rejection Is Explicit
+/// Recovery").
 fn templateRejected(program: *Program, view: *const types.ModuleView, template: checked.CheckedProcedureTemplate) Allocator.Error!bool {
-    return try program.hasError(view.index, template.checked_fn_root);
+    if (try program.hasError(view.index, template.checked_fn_root)) return true;
+    for (view.view.checked_procedure_templates.templateEvidenceParams(&template)) |param| {
+        if (try program.hasError(view.index, param.callable_ty)) return true;
+        if (try program.hasError(view.index, param.dispatcher_ty)) return true;
+    }
+    return false;
 }
 
 /// Whether a module unit emits `template` (design.md "Per-Module Output"):
