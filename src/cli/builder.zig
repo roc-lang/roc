@@ -1016,8 +1016,8 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         LLVMCodeModelDefault,
         true, // function_sections
         true, // data_sections
-        .ZigLLVMABITypeDefault, // float_abi
-        null, // abi_name
+        if (config.target.toCpuArch() == .thumb) .ZigLLVMABITypeSoft else .ZigLLVMABITypeDefault, // float_abi
+        if (config.target == .riscv32hazard3) "ilp32" else null, // abi_name
         false, // emulated_tls
     );
     if (target_machine == null) {

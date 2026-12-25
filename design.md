@@ -31261,9 +31261,18 @@ copies its arguments into static storage, records its callee as pending and
 returns, and every ordinary call to a tail-group member is followed by a call
 to the group's driver with the address of the call's result.
 
-Both driver schemes carry `.boxy` values the way a frame-replacing call does
+LLVM has no such convention for RISC-V either, and makes no tail calls in
+Thumb-1 code, so `riscv32hazard3` and `arm32cortexm0plus` use the driver scheme
+too, without its static storage. A native host may run Roc on several threads
+or cores, or from an interrupt, and one chain must not see the call another
+left pending. There a pending call goes in the tail group's shared block, which
+the caller that enters the group allocates in its own frame and members pass
+along, as they do for `musttail`. That caller records that nothing is pending
+before the call and hands the block to the driver after it.
+
+The driver schemes carry `.boxy` values the way a frame-replacing call does
 everywhere else. The call leaves the planned addresses and, if the callee
-takes one, their carry in static storage for the driver to pass on.
+takes one, their carry with the pending call for the driver to pass on.
 A dynamic result is written to the storage the entry call passed,
 so that one address reaches every member of the chain: the LLVM driver already
 has it as the address of the call's result, and the WebAssembly backend's
@@ -37735,7 +37744,9 @@ every other exception continues to the next handler. The FreeBSD and NetBSD
 runtimes install no handlers.
 
 A native object the LLVM backend builds needs nothing from its platform but
-the `roc_*` symbols. LLVM's code generator lowers some operations to calls
+the `roc_*` symbols, except on the MCU targets, whose objects also leave the
+compiler's helper routines to the final link (see "The MCU targets" below).
+LLVM's code generator lowers some operations to calls
 after optimization: block copies and fills to `memcpy`, `memmove` and
 `memset` (`bzero` for a zero fill on Darwin), a float remainder to `fmod`,
 rounding on a CPU without rounding instructions to `floor` and its siblings,
@@ -37758,7 +37769,9 @@ asking for it. The CLI test "roc build --opt=speed and --opt=size objects
 call only private runtime routines" builds
 test/cli/LlvmPrivateRuntimeRoutines.roc for every native target and checks that the program's own code calls each routine, that
 the object defines it locally, and that nothing but `roc_*` is left
-undefined.
+undefined. The MCU targets have a CLI test of their own, "roc build
+--opt=speed microcontroller objects leave only roc_ symbols and compiler
+helpers".
 
 A freestanding default platform (Linux, FreeBSD, NetBSD) links no C runtime,
 so it also owns a compiler-rt carrier: one target-specific object defining
@@ -37854,6 +37867,46 @@ linked or loaded by a host application instead.
 The output that static archives previously stood in for on wasm (a linked,
 loadable, no-entry module) is `Shared`, not `Archive`; `Archive` is never a
 linked module.
+
+The MCU targets (`arm32cortexm0plus`, `arm32cortexm33`, and `riscv32hazard3`)
+are freestanding ELF32 targets that only the LLVM backend builds, as Archive or
+Exe output. Both contain ELF32 object code with exported functions and data
+symbols. LLVM emits provided data as read-only globals alongside private frozen
+data. The object code uses the static relocation model. The `arm32cortexm33`
+code requires the optional single-precision FPU and DSP extension.
+
+The consumer links Archive output into an executable, and supplies any required
+host callbacks and target runtime symbols. Roc links Exe output itself, with
+`ld.lld`, and the platform's `inputs` supply the same symbols. The inputs also
+include a linker script, which names the entry point and places every section in
+the chip's memory. LLD recognizes a script by its contents, so it is an ordinary
+input file. Roc adds no startup code, default script, or runtime library. The
+linker removes unused sections, starting from the script's entry point and its
+`KEEP` sections.
+
+The check for missing host symbols reads the inputs' ELF32 symbol tables and any
+linker script named `*.ld`. A symbol that the script mentions counts as defined.
+If a script names further inputs, the check leaves the result to the linker.
+
+Those target runtime symbols are the helper routines LLVM calls for operations
+it does not lower to instructions. Their names all start with the reserved
+prefix `__`:
+
+- On both Arm targets, the Arm EABI routines: `__aeabi_*` for 64-bit integer
+  and floating-point arithmetic, division, and block copies and fills, and
+  `__aeabi_unwind_cpp_pr0` and `__aeabi_unwind_cpp_pr1`, which unwind tables
+  refer to.
+- On `arm32cortexm0plus`, also `__clzsi2` and the `__atomic_*` routines, since
+  the CPU has no count-leading-zeros or atomic read-modify-write instruction.
+- On `riscv32hazard3`, compiler-rt routines such as `__adddf3` and `__udivdi3`.
+
+Unlike on every other native target, they stay undefined, so the consumer
+chooses them: an RP2040 host can route `__aeabi_*` to the floating-point
+routines in the chip's ROM, and can make the `__atomic_*` routines safe against
+its own interrupts and second core. A consumer with no such needs links its
+toolchain's runtime library, such as compiler-rt. The C library routines are not
+among them: the private runtime defines `memcpy`, `fmod` and the rest inside the
+object, as on every other native target.
 
 For wasm targets, `exports:` is the complete final host-visible function ABI.
 Every named function is a link root and is emitted in the module export

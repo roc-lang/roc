@@ -640,6 +640,54 @@ jobs:
             exit 1
           fi
 
+  # Builds an archive for each microcontroller target at --opt=speed and
+  # --opt=size, links each into a freestanding consumer, and runs the results
+  # under QEMU user-mode emulation of the target's own CPU. MiniCI's `build-ci`
+  # builds and links the same consumers, but no MiniCI job runs them, because
+  # that would make QEMU a requirement for running MiniCI locally.
+  mcu-archives:
+    needs: check-changes
+    if: needs.check-changes.outputs.heavy == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - name: Enlarge swap (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/enlarge-linux-swap
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # See the same step in .github/actions/minici-build.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: install qemu for arm and riscv32
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+          qemu-arm --version
+          qemu-riscv32 --version
+
+      - name: build test-mcu-archives
+        uses: ./.github/actions/flaky-retry
+        with:
+          command: zig build build-test-mcu-archives
+          retry_count: 3
+
+      - name: run test-mcu-archives
+        run: zig build run-test-mcu-archives
+
   # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
   # them), so the BSD smoke test cross-compiles test/echo/all_syntax_test.roc,
   # a builtin platform app, on Linux with the LLVM and dev backends, and runs
@@ -864,6 +912,7 @@ jobs:
       - minici-build-windows
       - minici-windows
       - arm64-linux-hello-world
+      - mcu-archives
       - bsd-build-all-syntax
       - bsd-all-syntax
       - builtin-oracles
@@ -894,6 +943,7 @@ jobs:
           BUILD_WINDOWS: ${{ needs.minici-build-windows.result }}
           MINICI_WINDOWS: ${{ needs.minici-windows.result }}
           ARM64_HELLO_WORLD: ${{ needs.arm64-linux-hello-world.result }}
+          MCU_ARCHIVES: ${{ needs.mcu-archives.result }}
           BSD_BUILD_ALL_SYNTAX: ${{ needs.bsd-build-all-syntax.result }}
           BSD_ALL_SYNTAX: ${{ needs.bsd-all-syntax.result }}
           BUILTIN_ORACLES: ${{ needs.builtin-oracles.result }}
@@ -921,6 +971,7 @@ jobs:
             expect minici-build-linux "$BUILD_LINUX" success
             expect minici-linux "$MINICI_LINUX" success
             expect arm64-linux-hello-world "$ARM64_HELLO_WORLD" success
+            expect mcu-archives "$MCU_ARCHIVES" success
             expect bsd-build-all-syntax "$BSD_BUILD_ALL_SYNTAX" success
             expect bsd-all-syntax "$BSD_ALL_SYNTAX" success
             expect builtin-oracles "$BUILTIN_ORACLES" success

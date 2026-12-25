@@ -35,7 +35,7 @@ fn isaOfCpuArch(arch: std.Target.Cpu.Arch) ?Isa {
     return switch (roc_target.classifyCpuArch(arch)) {
         .x86_64 => .x86_64,
         .aarch64 => .aarch64,
-        .aarch64_be, .arm, .wasm32, .other => null,
+        .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => null,
     };
 }
 
@@ -103,7 +103,7 @@ pub fn abiOfOrNull(target: RocTarget) ?Abi {
             .aarch64 => .aarch64_aapcs,
             .aarch64_macho => .aarch64_apple,
             .aarch64_windows => .aarch64_windows,
-            .x86_64_sysv, .x86_64_windows, .wasm32, .wasm32v1, .wasm64 => unreachable, // aarch64Target returns only AArch64 ABIs
+            .arm_aapcs, .riscv32_ilp32, .x86_64_sysv, .x86_64_windows, .wasm32, .wasm32v1, .wasm64 => unreachable, // aarch64Target returns only AArch64 ABIs
         },
     };
 }

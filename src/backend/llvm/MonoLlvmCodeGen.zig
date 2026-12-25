@@ -125,6 +125,10 @@ fn tableAtomicity(atomicity: RcAtomicity) LowLevelBuiltins.RcAtomicity {
     };
 }
 
+fn isThumbEabi(target: std.Target) bool {
+    return target.cpu.arch == .thumb and target.os.tag == .freestanding and target.abi == .eabi;
+}
+
 fn getLlvmTriple(target: std.Target) []const u8 {
     const arch = target.cpu.arch;
     if (arch == .x86_64) {
@@ -176,6 +180,10 @@ fn getLlvmTriple(target: std.Target) []const u8 {
         };
     }
     if (arch == .arm or arch == .armeb or arch == .thumb or arch == .thumbeb) {
+        if (isThumbEabi(target)) {
+            if (target.cpu.model == &std.Target.arm.cpu.cortex_m0plus) return roc_target.RocTarget.arm32cortexm0plus.toTriple();
+            if (target.cpu.model == &std.Target.arm.cpu.cortex_m33) return roc_target.RocTarget.arm32cortexm33.toTriple();
+        }
         return switch (target.os.tag) {
             .linux => if (target.abi == .musleabihf)
                 "arm-unknown-linux-musleabihf"
@@ -203,13 +211,15 @@ fn getLlvmTriple(target: std.Target) []const u8 {
             .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .linux, .plan9, .rtems, .serenity, .dragonfly, .freebsd, .netbsd, .openbsd, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos, .windows, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => "wasm64-unknown-unknown",
         };
     }
-    if (arch == .riscv32) return "riscv32-unknown-unknown";
+    if (arch == .riscv32) return roc_target.RocTarget.riscv32hazard3.toTriple();
     if (arch == .riscv64) return "riscv64-unknown-unknown";
     return "unknown-unknown-unknown";
 }
 
 fn getLlvmDataLayout(target: std.Target) []const u8 {
     if (target.cpu.arch == .wasm32) return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20";
+    if (isThumbEabi(target)) return "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
+    if (target.cpu.arch == .riscv32) return "e-m:e-p:32:32-i64:64-n32-S128";
     if (target.cpu.arch == .x86_64) {
         return switch (target.os.tag) {
             .windows => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
@@ -392,11 +402,13 @@ pub const MonoLlvmCodeGen = struct {
     /// function those slots belong to.
     tail_scratch_slots: std.ArrayList(?LlvmBuilder.Value) = .empty,
     tail_scratch_slots_owner: ?LlvmBuilder.Function.Index = null,
-    /// WebAssembly has no guaranteed tail call between functions of different
-    /// signatures, so there a frame-replacing call records its callee and
-    /// arguments in static storage and returns, and a driver function run
-    /// after every ordinary call into the tail group calls whatever is
-    /// pending. One driver per tail group and result layout.
+    /// Where LLVM guarantees no tail call between functions of different
+    /// signatures (`usesTailDrivers`), a frame-replacing call records its
+    /// callee and arguments and returns, and a driver function run after
+    /// every ordinary call into the tail group calls whatever is pending. One
+    /// driver per tail group and result layout. WebAssembly records the call
+    /// in the static storage these pointers name; other targets record it in
+    /// the group's storage (`usesStaticTailArea`).
     tail_drivers: std.ArrayList(TailDriver) = .empty,
     tail_pending_ptr: ?LlvmBuilder.Value = null,
     tail_args_ptr: ?LlvmBuilder.Value = null,
@@ -1312,8 +1324,9 @@ pub const MonoLlvmCodeGen = struct {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
         const w = &aw.writer;
+        // Arm assembly reads the `@` of `@progbits` as a comment.
         w.writeAll(
-            \\.pushsection ".debug_gdb_scripts","MS",@progbits,1
+            \\.pushsection ".debug_gdb_scripts","MS",%progbits,1
             \\.byte 4
             \\.ascii "roc-formatters\n"
             \\
@@ -2134,11 +2147,15 @@ pub const MonoLlvmCodeGen = struct {
     /// How a procedure's arguments use its tail group's shared storage. A
     /// frame-replacing call writes every argument passed in memory there, at
     /// `offsets`. A `stored` argument has no parameter: every call writes it
-    /// there and the callee copies it out on entry.
+    /// there and the callee copies it out on entry. When a pending call is
+    /// recorded in that storage, every argument has an offset, the pending
+    /// member's number comes first, and `carry_offset` is where the callee's
+    /// tail carry and, a word later, its pending cell go.
     const TailArgs = struct {
         offsets: []const u32,
         stored: []const bool,
         scratch: TailScratch,
+        carry_offset: u32,
     };
 
     /// The register-passing signature `declareFastProcSpec` built for `proc_id`.
@@ -2163,10 +2180,10 @@ pub const MonoLlvmCodeGen = struct {
             break :blk self.tail_scratch.items[@backingInt(group)];
         } else .{};
         const tail_args = try self.tailArgs(arena, proc, lowered, owned, group_scratch.size > 0);
-        // Under tail drivers, and for a procedure outside every tail group,
-        // each call's stored arguments live in storage its caller owns, sized
-        // for this procedure alone.
-        const scratch: TailScratch = if (self.usesTailDrivers() or proc.tail_group == .none) tail_args.scratch else group_scratch;
+        // With a static tail area, and for a procedure outside every tail
+        // group, each call's stored arguments live in storage its caller
+        // owns, sized for this procedure alone.
+        const scratch: TailScratch = if (self.usesStaticTailArea() or proc.tail_group == .none) tail_args.scratch else group_scratch;
         var cursor: u32 = if (lowered.ret == .indirect) 1 else 0;
         const args_start = cursor;
         for (lowered.args, tail_args.stored) |placement, stored| {
@@ -2221,7 +2238,7 @@ pub const MonoLlvmCodeGen = struct {
         // the storage pointer follow the arguments, so their registers are
         // reserved up front.
         const trailing_pointers: u32 = @as(u32, @intFromBool(proc.dyn_result != .none)) + @intFromBool(proc.takesTailCarry()) + @intFromBool(proc.takesPendingCell());
-        if (self.usesTailDrivers()) {
+        if (self.usesStaticTailArea()) {
             // Only a signature past the wasm parameter limit takes a storage
             // pointer, which then counts against the limit too.
             layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers, stored);
@@ -2241,16 +2258,21 @@ pub const MonoLlvmCodeGen = struct {
                 layout.abi.markRegisterOverflow(self.abiTarget(), lowered, trailing_pointers + 1, stored);
             }
         }
-        const own_storage = self.usesTailDrivers() or proc.tail_group == .none;
+        const own_storage = self.usesStaticTailArea() or proc.tail_group == .none;
+        const records_pending = proc.tail_group != .none and self.recordsPendingInGroupStorage();
         var cursor: TailScratchCursor = .{};
+        if (records_pending) _ = cursor.place(4, 4); // the pending member's number
         for (lowered.args, arg_layouts, offsets, stored) |placement, arg_layout, *offset, is_stored| {
-            if (!is_stored and (placement != .indirect or own_storage)) continue;
+            if (!records_pending and !is_stored and (placement != .indirect or own_storage)) continue;
             offset.* = cursor.place(self.layoutDataSize(arg_layout), @intCast(@max(self.sizeAlignOf(arg_layout).alignment.toByteUnits(), 1)));
         }
+        const word = self.targetWordSize();
+        const carry_offset = if (records_pending) cursor.place(2 * word, word) else 0;
         return .{
             .offsets = offsets,
             .stored = stored,
             .scratch = .{ .size = cursor.offset, .alignment = cursor.alignment },
+            .carry_offset = carry_offset,
         };
     }
 
@@ -2270,7 +2292,8 @@ pub const MonoLlvmCodeGen = struct {
     /// member. A group needs storage when a member passes an argument in
     /// memory or has one its registers cannot hold even without a storage
     /// pointer; only then does every member reserve a register for that
-    /// pointer, which can leave further arguments to the storage.
+    /// pointer, which can leave further arguments to the storage. A group
+    /// that records its pending calls there always needs it.
     fn computeTailScratch(self: *MonoLlvmCodeGen, procs: []const LirProcSpec) Error!void {
         self.tail_scratch.clearRetainingCapacity();
         self.clearFastSignatures();
@@ -2279,8 +2302,8 @@ pub const MonoLlvmCodeGen = struct {
             if (proc.tail_group.get()) |group| group_count = @max(group_count, @as(usize, @backingInt(group)) + 1);
         }
         self.tail_scratch.appendNTimes(self.allocator, .{}, group_count) catch return error.OutOfMemory;
-        // Under tail drivers the arguments travel through static storage.
-        if (self.usesTailDrivers()) return;
+        // The arguments of a pending call travel through static storage.
+        if (self.usesStaticTailArea()) return;
         const needs_storage = self.allocator.alloc(bool, group_count) catch return error.OutOfMemory;
         defer self.allocator.free(needs_storage);
         @memset(needs_storage, false);
@@ -2322,8 +2345,27 @@ pub const MonoLlvmCodeGen = struct {
         self.tail_args_ptr = null;
     }
 
+    /// Whether frame-replacing calls go through tail drivers. LLVM has no
+    /// calling convention that guarantees a tail call between functions of
+    /// different signatures on WebAssembly or RISC-V, and makes no tail calls
+    /// at all in Thumb-1 code.
     fn usesTailDrivers(self: *const MonoLlvmCodeGen) bool {
+        const cpu = self.target.cpu;
+        return cpu.arch.isWasm() or cpu.arch == .riscv32 or
+            (cpu.arch == .thumb and !cpu.has(.arm, .thumb2));
+    }
+
+    /// Whether tail drivers find a pending call in static storage.
+    fn usesStaticTailArea(self: *const MonoLlvmCodeGen) bool {
         return self.target.cpu.arch.isWasm();
+    }
+
+    /// Whether tail drivers find a pending call in the tail group's storage,
+    /// in the frame of the call that entered the group. A native host may run
+    /// Roc on several threads or cores, or from an interrupt, and each such
+    /// chain of calls must keep its own pending call.
+    fn recordsPendingInGroupStorage(self: *const MonoLlvmCodeGen) bool {
+        return self.usesTailDrivers() and !self.usesStaticTailArea();
     }
 
     fn isTailDriverMember(proc: LirProcSpec) bool {
@@ -2351,6 +2393,15 @@ pub const MonoLlvmCodeGen = struct {
         return offset;
     }
 
+    /// Where a pending call to `proc_id` keeps its arguments, as
+    /// `tailArgOffsets` describes, in whichever storage this target records it.
+    fn pendingArgOffsets(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, arg_layouts: []const layout.Idx, offsets: []u32) u32 {
+        if (self.usesStaticTailArea()) return self.tailArgOffsets(arg_layouts, offsets);
+        const tail_args = self.fastSignatureOf(proc_id).tail_args;
+        @memcpy(offsets, tail_args.offsets);
+        return tail_args.carry_offset;
+    }
+
     fn tailMemberNumber(driver: *const TailDriver, proc_id: LirProcSpecId) u32 {
         for (driver.members.items, 0..) |member, index| {
             if (member == proc_id) return @intCast(index + 1);
@@ -2359,9 +2410,10 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Declare and define every tail driver. A driver takes the address of
-    /// the result an ordinary call into its group produced. While a member
-    /// has left a call pending, it calls that callee with the arguments and
-    /// tail carry in static storage and has it write to the same address,
+    /// the result an ordinary call into its group produced and, unless the
+    /// tail area is static, the group storage that call passed. While a member
+    /// has left a call pending, it calls that callee with the recorded
+    /// arguments and tail carry and has it write to the same address,
     /// which is also the address of a dynamic result: a frame-replacing call
     /// passes its callee the result storage its own caller passed.
     fn emitTailDrivers(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, order: []const u32) Error!void {
@@ -2375,7 +2427,8 @@ pub const MonoLlvmCodeGen = struct {
             defer self.allocator.free(arg_layouts);
             area_size = @max(area_size, self.tailArgOffsets(arg_layouts, null) + 2 * self.targetWordSize());
             const driver = self.tailDriverFor(proc) orelse blk: {
-                const fn_ty = builder.fnType(.void, &.{ptr_ty}, .normal) catch return error.OutOfMemory;
+                const driver_params: []const LlvmBuilder.Type = if (self.usesStaticTailArea()) &.{ptr_ty} else &.{ ptr_ty, ptr_ty };
+                const fn_ty = builder.fnType(.void, driver_params, .normal) catch return error.OutOfMemory;
                 const name = builder.strtabStringFmt("{s}roc_tail_driver.{d}", .{ self.static_symbol_prefix, self.tail_drivers.items.len }) catch return error.OutOfMemory;
                 const function = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
                 function.setLinkage(.internal, builder);
@@ -2390,7 +2443,12 @@ pub const MonoLlvmCodeGen = struct {
             driver.members.append(self.allocator, @fromBackingInt(@as(u32, @intCast(i)))) catch return error.OutOfMemory;
         }
         if (self.tail_drivers.items.len == 0) return;
+        if (self.usesStaticTailArea()) try self.declareStaticTailArea(area_size);
+        for (self.tail_drivers.items) |*driver| try self.emitTailDriverBody(driver);
+    }
 
+    fn declareStaticTailArea(self: *MonoLlvmCodeGen, area_size: u32) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
         const pending_var = builder.addVariable(
             builder.strtabStringFmt("{s}roc_tail_pending", .{self.static_symbol_prefix}) catch return error.OutOfMemory,
             .i32,
@@ -2411,8 +2469,6 @@ pub const MonoLlvmCodeGen = struct {
         args_var.setAlignment(LlvmBuilder.Alignment.fromByteUnits(16), builder);
         args_var.setInitializer(builder.zeroInitConst(args_ty) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
         self.tail_args_ptr = args_var.toValue(builder);
-
-        for (self.tail_drivers.items) |*driver| try self.emitTailDriverBody(driver);
     }
 
     fn emitTailDriverBody(self: *MonoLlvmCodeGen, driver: *const TailDriver) Error!void {
@@ -2427,8 +2483,9 @@ pub const MonoLlvmCodeGen = struct {
             try self.beginGeneratedFunctionDebugInfo(name, name, .none);
         }
         const ptr_ty = try self.ptrType();
-        const pending_ptr = self.tail_pending_ptr.?;
-        const args_ptr = self.tail_args_ptr.?;
+        const static_area = self.usesStaticTailArea();
+        const pending_ptr = if (static_area) self.tail_pending_ptr.? else wip.arg(1);
+        const args_ptr = if (static_area) self.tail_args_ptr.? else wip.arg(1);
         const result_ptr = wip.arg(0);
         const i32_align = LlvmBuilder.Alignment.fromByteUnits(4);
 
@@ -2472,7 +2529,7 @@ pub const MonoLlvmCodeGen = struct {
             const sig = self.fastSignatureOf(member);
             const offsets = try self.allocator.alloc(u32, sig.arg_layouts.len);
             defer self.allocator.free(offsets);
-            const carry_offset = self.tailArgOffsets(sig.arg_layouts, offsets);
+            const carry_offset = self.pendingArgOffsets(member, sig.arg_layouts, offsets);
 
             var param_types = std.ArrayList(LlvmBuilder.Type).empty;
             defer param_types.deinit(self.allocator);
@@ -2485,10 +2542,11 @@ pub const MonoLlvmCodeGen = struct {
                 try param_types.append(self.allocator, ptr_ty);
                 try call_args.append(self.allocator, result_ptr);
             }
-            const scratch: ?LlvmBuilder.Value = if (sig.scratch_index != null) try self.wasmStoredArgs(sig) else null;
+            const scratch: ?LlvmBuilder.Value = if (sig.scratch_index == null) null else if (static_area) try self.wasmStoredArgs(sig) else args_ptr;
             for (sig.lowered.args, sig.arg_layouts, offsets, 0..) |placement, arg_layout, offset, i| {
                 if (sig.tail_args.stored[i]) {
-                    _ = try self.writeTailArg(scratch.?, sig, i, try self.offsetPtr(args_ptr, offset));
+                    // Group storage already holds it where the member reads it.
+                    if (static_area) _ = try self.writeTailArg(scratch.?, sig, i, try self.offsetPtr(args_ptr, offset));
                     continue;
                 }
                 switch (placement) {
@@ -2527,13 +2585,24 @@ pub const MonoLlvmCodeGen = struct {
 
     /// After an ordinary call to a tail-group member has written its result
     /// to `result_ptr`, run whatever frame-replacing call it left pending.
-    fn emitTailDrive(self: *MonoLlvmCodeGen, proc: LirProcSpec, result_ptr: LlvmBuilder.Value) Error!void {
+    /// `scratch` is the group storage that call passed, if it takes any.
+    fn emitTailDrive(self: *MonoLlvmCodeGen, proc: LirProcSpec, result_ptr: LlvmBuilder.Value, scratch: ?LlvmBuilder.Value) Error!void {
         const driver = self.tailDriverFor(proc) orelse return;
         const wip = self.wip orelse return error.CompilationFailed;
-        _ = wip.call(.normal, self.fastCallConv(proc), .none, driver.function.typeOf(self.builder.?), driver.function.toValue(self.builder.?), &.{result_ptr}, "") catch return error.OutOfMemory;
+        const args: []const LlvmBuilder.Value = if (self.usesStaticTailArea()) &.{result_ptr} else &.{ result_ptr, scratch.? };
+        _ = wip.call(.normal, self.fastCallConv(proc), .none, driver.function.typeOf(self.builder.?), driver.function.toValue(self.builder.?), args, "") catch return error.OutOfMemory;
     }
 
-    /// The WebAssembly form of a frame-replacing call: leave the callee and
+    /// Before an ordinary call passes `scratch` to a tail-group member, record
+    /// in it that no call is pending. Static storage starts out that way, and
+    /// a driver leaves it so.
+    fn clearPendingTailCall(self: *MonoLlvmCodeGen, proc: LirProcSpec, scratch: LlvmBuilder.Value) Error!void {
+        if (proc.tail_group == .none or !self.recordsPendingInGroupStorage()) return;
+        const wip = self.wip orelse return error.CompilationFailed;
+        _ = wip.store(.normal, try self.intValue(.i32, 0), scratch, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
+    }
+
+    /// The tail-driver form of a frame-replacing call: leave the callee and
     /// its arguments pending for the group's driver and return. The value
     /// returned is never read; the driver writes the callee's result over it.
     fn emitPendingTailCall(self: *MonoLlvmCodeGen, proc_id: LirProcSpecId, args: LocalSpan, plan: lir.LIR.FrameCall) Error!void {
@@ -2549,13 +2618,15 @@ pub const MonoLlvmCodeGen = struct {
         if (arg_layouts.len != arg_locals.len) return error.CompilationFailed;
         const offsets = try self.allocator.alloc(u32, arg_layouts.len);
         defer self.allocator.free(offsets);
-        const carry_offset = self.tailArgOffsets(arg_layouts, offsets);
+        const carry_offset = self.pendingArgOffsets(proc_id, arg_layouts, offsets);
+        const args_ptr = if (self.usesStaticTailArea()) self.tail_args_ptr.? else self.ownTailScratch();
+        const pending_ptr = if (self.usesStaticTailArea()) self.tail_pending_ptr.? else self.ownTailScratch();
         const moved = try self.allocator.alloc(LlvmBuilder.Value, arg_locals.len);
         defer self.allocator.free(moved);
         const carry = try self.tailCallStorage(plan, proc, arg_locals, moved);
         const param_locals = self.store.getLocalSpan(proc.args);
         for (arg_layouts, offsets, 0..) |arg_layout, offset, i| {
-            const dst = try self.offsetPtr(self.tail_args_ptr.?, offset);
+            const dst = try self.offsetPtr(args_ptr, offset);
             const arg_local = GuardedList.at(arg_locals, i);
             if (self.localDyn(GuardedList.at(param_locals, i)) != null) {
                 try self.storePointer(dst, moved[i]);
@@ -2568,11 +2639,11 @@ pub const MonoLlvmCodeGen = struct {
             if (size == 0) continue;
             try self.storeLocalToMemory(dst, arg_local, size, self.alignmentForLayout(arg_layout));
         }
-        if (carry) |storage| try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset), storage);
-        if (proc.takesPendingCell()) try self.storePointer(try self.offsetPtr(self.tail_args_ptr.?, carry_offset + self.targetWordSize()), self.pending_cell orelse
+        if (carry) |storage| try self.storePointer(try self.offsetPtr(args_ptr, carry_offset), storage);
+        if (proc.takesPendingCell()) try self.storePointer(try self.offsetPtr(args_ptr, carry_offset + self.targetWordSize()), self.pending_cell orelse
             llvmInvariantFmt("frame-replacing call to proc {d} without a pending cell", .{@backingInt(proc_id)}));
         if (plan != .transfer) try self.emitFreeCarry();
-        _ = wip.store(.normal, try self.intValue(.i32, tailMemberNumber(driver, proc_id)), self.tail_pending_ptr.?, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
+        _ = wip.store(.normal, try self.intValue(.i32, tailMemberNumber(driver, proc_id)), pending_ptr, LlvmBuilder.Alignment.fromByteUnits(4)) catch return error.OutOfMemory;
         if (self.fast_ret_registers) |registers| {
             const ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
             _ = wip.ret((builder.zeroInitConst(ret_ty) catch return error.OutOfMemory).toValue()) catch return error.OutOfMemory;
@@ -2583,14 +2654,14 @@ pub const MonoLlvmCodeGen = struct {
 
     /// The calling convention of `proc`'s register-passing function. `tailcc`
     /// guarantees a `musttail` call between functions of different
-    /// signatures, which only tail-group members make or receive;
-    /// WebAssembly has no such convention. Every other procedure uses
+    /// signatures, which only tail-group members make or receive; under tail
+    /// drivers none do. Every other procedure uses
     /// `fastcc`, whose caller pops any stack-passed arguments: a `tailcc`
     /// callee pops them itself, and LLVM's AArch64 backend can address a
     /// spill reload placed between that call and the caller's stack
     /// readjustment from the stack pointer before the pop (#12191).
     fn fastCallConv(self: *const MonoLlvmCodeGen, proc: LirProcSpec) LlvmBuilder.CallConv {
-        if (self.target.cpu.arch.isWasm() or proc.tail_group == .none) return .fastcc;
+        if (self.usesTailDrivers() or proc.tail_group == .none) return .fastcc;
         return .tailcc;
     }
 
@@ -2599,7 +2670,7 @@ pub const MonoLlvmCodeGen = struct {
     /// for that group in its frame.
     fn tailScratchArg(self: *MonoLlvmCodeGen, callee: LirProcSpec, sig: *const FastSignature) Error!LlvmBuilder.Value {
         const group = callee.tail_group.get() orelse return self.wasmStoredArgs(sig);
-        if (self.usesTailDrivers()) return self.wasmStoredArgs(sig);
+        if (self.usesStaticTailArea()) return self.wasmStoredArgs(sig);
         if (self.current_tail_scratch) |own| {
             if (self.current_tail_group == group) return own;
         }
@@ -2616,8 +2687,8 @@ pub const MonoLlvmCodeGen = struct {
         return storage.*.?;
     }
 
-    /// Storage in this frame for the stored arguments of a call under tail
-    /// drivers or to a procedure outside every tail group. The callee reads a
+    /// Storage in this frame for the stored arguments of a call on
+    /// WebAssembly or to a procedure outside every tail group. The callee reads a
     /// parameter it never writes in place and copies out the rest on entry.
     fn wasmStoredArgs(self: *MonoLlvmCodeGen, sig: *const FastSignature) Error!LlvmBuilder.Value {
         return self.allocEntryBlockSlot(.i8, sig.scratch.size, LlvmBuilder.Alignment.fromByteUnits(sig.scratch.alignment), "stored_args");
@@ -2869,6 +2940,7 @@ pub const MonoLlvmCodeGen = struct {
             try call_args.append(self.allocator, cell);
         }
         if (scratch) |storage| {
+            try self.clearPendingTailCall(proc, storage);
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, storage);
         }
@@ -2876,7 +2948,7 @@ pub const MonoLlvmCodeGen = struct {
         if (sig.lowered.ret == .registers) {
             try self.storeCAbiRegisterResult(builder, sig.lowered.ret.registers, result, ret_ptr, proc.ret_layout);
         }
-        try self.emitTailDrive(proc, ret_ptr);
+        try self.emitTailDrive(proc, ret_ptr, scratch);
         if (pending_cell) |cell| try self.callBuiltinVoid(.native_callable_drive, &.{ ptr_ty, ptr_ty }, &.{ cell, ret_ptr });
         _ = wip.retVoid() catch return error.OutOfMemory;
         try self.finishCurrentWipFunction();
@@ -3468,6 +3540,7 @@ pub const MonoLlvmCodeGen = struct {
             .registers => |registers| {
                 ret_registers = registers;
                 ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
+                try self.addCAbiReturnAttrs(builder, &attrs_wip, registers);
             },
         }
 
@@ -5804,6 +5877,7 @@ pub const MonoLlvmCodeGen = struct {
             try call_args.append(self.allocator, try self.pendingCell());
         }
         if (scratch) |storage| {
+            try self.clearPendingTailCall(proc, storage);
             try param_types.append(self.allocator, ptr_ty);
             try call_args.append(self.allocator, storage);
         }
@@ -5820,7 +5894,7 @@ pub const MonoLlvmCodeGen = struct {
                 try self.storeCAbiRegisterResult(builder, sig.lowered.ret.registers, result, target_storage orelse self.slot(target).ptr, proc.ret_layout);
             }
         }
-        if (self.tailDriverFor(proc) != null) try self.emitTailDrive(proc, target_storage orelse self.slot(target).ptr);
+        if (self.tailDriverFor(proc) != null) try self.emitTailDrive(proc, target_storage orelse self.slot(target).ptr, scratch);
         if (call_storage) |storage| try self.emitLifetimeMarker(.@"lifetime.end", storage);
     }
 
@@ -10781,17 +10855,19 @@ pub const MonoLlvmCodeGen = struct {
         for (self.static_data_exports, variables) |data_export, *variable| {
             const image = (try self.frozenExportImage(data_export, false)) orelse
                 llvmInvariantFmt("materialized frozen data must have an LLVM constant representation", .{});
-            variable.* = builder.addVariable(
-                builder.strtabStringFmt(".roc.frozen.{s}", .{data_export.symbol_name}) catch return error.OutOfMemory,
-                image.ty,
-                .default,
-            ) catch return error.OutOfMemory;
-            variable.ptrConst(builder).global.setLinkage(.internal, builder);
+            // Provided values start at offset zero. Their backing nodes may have interior symbols.
+            std.debug.assert(!data_export.is_exported or data_export.symbol_offset == 0);
+            const name = if (data_export.is_exported)
+                builder.strtabString(data_export.symbol_name) catch return error.OutOfMemory
+            else
+                builder.strtabStringFmt(".roc.frozen.{s}", .{data_export.symbol_name}) catch return error.OutOfMemory;
+            variable.* = builder.addVariable(name, image.ty, .default) catch return error.OutOfMemory;
+            variable.ptrConst(builder).global.setLinkage(if (data_export.is_exported) .external else .internal, builder);
             // LLVM places constant zero arrays in rodata, storing every byte.
             // Frozen zero-fill allocations are semantically immutable but use
             // ordinary global storage so object emission can reserve BSS.
             const zero_fill = data_export.relocations.len == 0 and std.mem.allEqual(u8, data_export.bytes, 0);
-            variable.setMutability(if (zero_fill) .global else .constant, builder);
+            variable.setMutability(if (zero_fill and !data_export.is_exported) .global else .constant, builder);
             variable.setAlignment(LlvmBuilder.Alignment.fromByteUnits(data_export.alignment), builder);
             std.debug.assert(data_export.symbol_offset <= data_export.bytes.len);
             const offset = builder.intConst(self.ptrSizedIntType(), data_export.symbol_offset) catch return error.OutOfMemory;
@@ -15515,6 +15591,10 @@ pub const MonoLlvmCodeGen = struct {
             return layout.abi.aarch64Target(self.target.os.tag);
         } else if (arch == .x86_64) {
             return if (self.target.os.tag == .windows) .x86_64_windows else .x86_64_sysv;
+        } else if (isThumbEabi(self.target)) {
+            return .arm_aapcs;
+        } else if (arch == .riscv32) {
+            return .riscv32_ilp32;
         } else if (arch == .wasm32) {
             // WebAssembly 1.0 has no vector values, so a target without
             // simd128 passes vectors by lane, as the other backends do.
@@ -15550,12 +15630,51 @@ pub const MonoLlvmCodeGen = struct {
     /// and returns travel as i32 values with explicit extension/truncation at
     /// the ABI boundary.
     fn cAbiPieceLlvmType(self: *MonoLlvmCodeGen, builder: *LlvmBuilder, piece: layout.abi.RegPiece) Error!LlvmBuilder.Type {
+        // Arm can pass an aggregate piece in a carrier wider than its payload.
+        if (piece.carrier_size) |bytes| {
+            return builder.intType(@as(u24, bytes) * 8) catch return error.OutOfMemory;
+        }
         if ((self.abiTarget() == .wasm32 or self.abiTarget() == .wasm32v1 or self.abiTarget() == .wasm64) and
             piece.class == .integer and piece.size < 4)
         {
             return .i32;
         }
         return pieceLlvmType(builder, piece);
+    }
+
+    /// The Arm and RISC-V C ABI carriers leave promotion to LLVM's attributes.
+    fn narrowCAbiAttr(
+        self: *const MonoLlvmCodeGen,
+        piece: layout.abi.RegPiece,
+    ) ?LlvmBuilder.Attribute {
+        return switch (self.abiTarget()) {
+            .arm_aapcs, .riscv32_ilp32 => switch (piece.extend) {
+                .none => null,
+                .zero => .zeroext,
+                .sign => .signext,
+            },
+            .aarch64,
+            .aarch64_macho,
+            .aarch64_windows,
+            .x86_64_sysv,
+            .x86_64_windows,
+            .wasm32,
+            .wasm32v1,
+            .wasm64,
+            => null,
+        };
+    }
+
+    fn addCAbiReturnAttrs(
+        self: *const MonoLlvmCodeGen,
+        builder: *LlvmBuilder,
+        attrs: *LlvmBuilder.FunctionAttributes.Wip,
+        registers: layout.abi.RegisterPlacement,
+    ) Error!void {
+        if (registers.pieces.len != 1) return;
+        if (self.narrowCAbiAttr(registers.pieces[0])) |attr| {
+            try attrs.addReturnAttr(attr, builder);
+        }
     }
 
     fn cAbiPieceIsSigned(self: *MonoLlvmCodeGen, layout_idx: layout.Idx) bool {
@@ -15652,6 +15771,9 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!void {
         switch (registers.carrier) {
             .piecewise => for (registers.pieces) |piece| {
+                if (self.narrowCAbiAttr(piece)) |attr| {
+                    try attrs.addParamAttr(param_types.items.len, attr, builder);
+                }
                 try param_types.append(self.allocator, try self.cAbiPieceLlvmType(builder, piece));
             },
             .structure, .integer, .array => {
@@ -16113,6 +16235,7 @@ pub const MonoLlvmCodeGen = struct {
             .registers => |registers| {
                 ret_registers = registers;
                 ret_ty = try self.cAbiRegisterCarrierType(builder, registers);
+                try self.addCAbiReturnAttrs(builder, &attrs_wip, registers);
             },
         }
 
@@ -16128,7 +16251,15 @@ pub const MonoLlvmCodeGen = struct {
                         try attrs_wip.addParamAttr(param_types.items.len, .{ .byval = a_ty }, builder);
                     }
                     try param_types.append(self.allocator, ptr_ty);
-                    try call_args.append(self.allocator, arg_ptr);
+                    const pointer = if (self.abiTarget() == .riscv32_ilp32) copy: {
+                        // A C callee can modify a by-value argument passed by reference.
+                        const sa = self.sizeAlignOf(arg_layout);
+                        const alignment = self.llvmAlignment(sa.alignment);
+                        const slot_ptr = try self.allocEntryBlockSlot(.i8, sa.size, alignment, "abi_arg_copy");
+                        try self.copyBytes(slot_ptr, arg_ptr, sa.size, alignment);
+                        break :copy slot_ptr;
+                    } else arg_ptr;
+                    try call_args.append(self.allocator, pointer);
                 },
                 .registers => |registers| try self.appendCAbiRegisterCallArg(
                     builder,
@@ -16166,6 +16297,13 @@ pub const MonoLlvmCodeGen = struct {
         return self.emitBuiltinCall(f, ret_type, param_types, args);
     }
 
+    fn useColdBuiltinShim(self: *const MonoLlvmCodeGen) bool {
+        // ARM M-profile and RISC-V do not use the preserve_most convention
+        // for builtin shims. Use each builtin's ordinary C signature there.
+        return self.cold_depth > 0 and !isThumbEabi(self.target) and
+            self.target.cpu.arch != .riscv32;
+    }
+
     /// Call a builtin that returns void. On a cold path, a builtin that writes
     /// a list or string result through its first parameter
     /// (`writesResultWordTriple`) is called through a shim that returns the
@@ -16176,7 +16314,7 @@ pub const MonoLlvmCodeGen = struct {
     /// the pointer dissolves. The slow arm of a backend-emitted inline fast
     /// path counts as a cold path (`enterInlineSlowArm`).
     fn callBuiltinVoid(self: *MonoLlvmCodeGen, f: BuiltinSymbol, param_types: []const LlvmBuilder.Type, args: []const LlvmBuilder.Value) Error!void {
-        if (self.cold_depth == 0 or !f.writesResultWordTriple()) {
+        if (!self.useColdBuiltinShim() or !f.writesResultWordTriple()) {
             _ = try self.emitBuiltinCall(f, .void, param_types, args);
             return;
         }
@@ -16199,7 +16337,7 @@ pub const MonoLlvmCodeGen = struct {
     ) Error!LlvmBuilder.Value {
         const wip = self.wip orelse return error.CompilationFailed;
         const builder = self.builder orelse return error.CompilationFailed;
-        if (self.cold_depth > 0) {
+        if (self.useColdBuiltinShim()) {
             // A call on a cold path still clobbers the whole caller-saved
             // register set, which forces the register allocator to spill any
             // loop-carried value alive across it -- in the hot loop, not the
@@ -16997,9 +17135,9 @@ test "embedded frozen data declares cycles offsets and callable edges at both wi
         };
         const cycle = [_]lir.Program.StaticDataRelocation{.{ .offset = 1, .target_symbol_name = "root", .addend = 1 }};
         var exports = [_]lir.Program.StaticDataExport{
-            .{ .symbol_name = "root", .bytes = &@as([24]u8, @splat(0)), .alignment = word, .relocations = &edges },
-            .{ .symbol_name = "backing", .bytes = &@as([16]u8, @splat(0)), .symbol_offset = 1, .alignment = word, .relocations = &cycle },
-            .{ .symbol_name = "zero", .bytes = &@as([4096]u8, @splat(0)), .alignment = 16 },
+            .{ .symbol_name = "root", .bytes = &@as([24]u8, @splat(0)), .alignment = word, .is_exported = false, .relocations = &edges },
+            .{ .symbol_name = "backing", .bytes = &@as([16]u8, @splat(0)), .symbol_offset = 1, .alignment = word, .is_exported = false, .relocations = &cycle },
+            .{ .symbol_name = "zero", .bytes = &@as([4096]u8, @splat(0)), .alignment = 16, .is_exported = false },
         };
         // The root is this program's only static value, and static values are
         // exported densely in root order, so its id is its export position.
@@ -17067,18 +17205,21 @@ test "standalone LLVM modules define cyclic frozen data and procedure pointers" 
             .bytes = &(@as([16]u8, @splat(0))),
             .symbol_offset = 8,
             .alignment = 8,
+            .is_exported = false,
             .relocations = &.{.{ .offset = 8, .target_symbol_name = "second" }},
         },
         .{
             .symbol_name = "second",
             .bytes = &(@as([8]u8, @splat(0))),
             .alignment = 8,
+            .is_exported = false,
             .relocations = &.{.{ .offset = 0, .target_symbol_name = "first" }},
         },
         .{
             .symbol_name = "callable",
             .bytes = &(@as([8]u8, @splat(0))),
             .alignment = 8,
+            .is_exported = false,
             .relocations = &.{.{ .offset = 0, .target_symbol_name = "unused_symbol_spelling", .kind = .function_pointer, .procedure = .some(proc) }},
         },
     };

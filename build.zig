@@ -604,7 +604,7 @@ fn withoutSha256Floor(b: *std.Build, target: ResolvedTarget) ResolvedTarget {
     switch (roc_target.classifyCpuArch(target.result.cpu.arch)) {
         .x86_64 => query.cpu_features_add.removeFeature(@backingInt(std.Target.x86.Feature.sha)),
         .aarch64 => query.cpu_features_add.removeFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .aarch64_be, .arm, .wasm32, .other => return target,
+        .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => return target,
     }
     return b.resolveTargetQuery(query);
 }
@@ -675,7 +675,7 @@ fn addSha256Floor(query: *std.Target.Query) void {
     const arch = query.cpu_arch orelse builtin.target.cpu.arch;
     switch (roc_target.classifyCpuArch(arch)) {
         .aarch64 => query.cpu_features_add.addFeature(@backingInt(std.Target.aarch64.Feature.sha2)),
-        .x86_64, .aarch64_be, .arm, .wasm32, .other => {},
+        .x86_64, .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => {},
     }
 }
 
@@ -2400,6 +2400,8 @@ pub fn build(b: *std.Build) void {
     const run_test_dylib_step = b.step("run-test-dylib", "Build a Roc shared library and run it through the loader test");
     const build_test_archive_step = b.step("build-test-archive", "Build the Roc static archive consumer and the archive checks");
     const run_test_archive_step = b.step("run-test-archive", "Build a Roc static archive, link a consumer against it, and run it");
+    const build_test_mcu_archives_step = b.step("build-test-mcu-archives", "Build and link freestanding microcontroller archives");
+    const run_test_mcu_archives_step = b.step("run-test-mcu-archives", "Run the freestanding MCU archive consumers under QEMU user-mode emulation");
     const run_check_machine_code_shim_archive_step = b.step("run-check-machine-code-shim-archive", "Check that the machine-code and interpreter shims keep compiler-private support local");
     const build_coverage_tools_step = b.step("build-coverage-tools", "Build parser coverage tools");
     const run_coverage_parser_step = b.step("run-coverage-parser", "Run parser tests with kcov code coverage");
@@ -4585,6 +4587,68 @@ pub fn build(b: *std.Build) void {
         run_wasm_pic_check_llvm.addFileArg(wasm_archive_llvm_output);
         run_wasm_pic_check_llvm.step.dependOn(&build_wasm_archive_app_llvm.step);
         run_test_archive_step.dependOn(&run_wasm_pic_check_llvm.step);
+    }
+
+    // Link a freestanding consumer with a Roc app for each MCU target. The target's
+    // compiler-rt supplies machine libcalls, with no board SDK or emulator. Zig
+    // links Roc's Archive outputs, and Roc links its own Exe outputs with the
+    // consumer and a linker script as platform inputs.
+    {
+        const mcu_archive_fixture = b.addWriteFiles();
+        const mcu_archive_app = mcu_archive_fixture.addCopyFile(b.path("test/archive/mcu/app.roc"), "app.roc");
+        _ = mcu_archive_fixture.addCopyFile(b.path("test/archive/mcu/platform/Host.roc"), "platform/Host.roc");
+        _ = mcu_archive_fixture.addCopyFile(b.path("test/archive/mcu/platform/archive_main.roc"), "platform/main.roc");
+        const mcu_exe_fixture = b.addWriteFiles();
+        const mcu_exe_app = mcu_exe_fixture.addCopyFile(b.path("test/archive/mcu/app.roc"), "app.roc");
+        _ = mcu_exe_fixture.addCopyFile(b.path("test/archive/mcu/platform/Host.roc"), "platform/Host.roc");
+        _ = mcu_exe_fixture.addCopyFile(b.path("test/archive/mcu/platform/main.roc"), "platform/main.roc");
+        // Emulate each target's own CPU, so an instruction it lacks traps.
+        const McuTarget = struct { target: roc_target.RocTarget, emulator: []const []const u8 };
+        const mcu_targets = [_]McuTarget{
+            .{ .target = .arm32cortexm0plus, .emulator = &.{ "qemu-arm", "-cpu", "cortex-m0" } },
+            .{ .target = .arm32cortexm33, .emulator = &.{ "qemu-arm", "-cpu", "cortex-m33" } },
+            .{ .target = .riscv32hazard3, .emulator = &.{ "qemu-riscv32", "-cpu", "rv32,zfa=off,f=off,d=off,zba=on,zbb=on,zbs=on" } },
+        };
+        for (mcu_targets) |mcu| {
+            const mcu_target = mcu.target;
+            const resolved = b.resolveTargetQuery(mcu_target.llvmTargetQuery());
+            const exe_consumer = b.addLibrary(.{
+                .name = "consumer",
+                .linkage = .static,
+                .root_module = createMcuConsumerModule(b, resolved, true),
+            });
+            exe_consumer.bundle_compiler_rt = true;
+            const inputs_dir = b.fmt("platform/targets/{s}", .{mcu_target.toName()});
+            _ = mcu_exe_fixture.addCopyFile(exe_consumer.getEmittedBin(), b.fmt("{s}/libconsumer.a", .{inputs_dir}));
+            _ = mcu_exe_fixture.addCopyFile(b.path("test/archive/mcu/memory.ld"), b.fmt("{s}/memory.ld", .{inputs_dir}));
+
+            for ([_][]const u8{ "speed", "size" }) |opt| {
+                const name = b.fmt("{s}-{s}", .{ mcu_target.toName(), opt });
+                const archive = addMcuRocBuild(b, roc_exe, build_roc_step, mcu_target, opt);
+                archive.addFileArg(mcu_archive_app);
+                const output = archive.addPrefixedOutputFileArg("--output=", b.fmt("{s}.a", .{name}));
+
+                const consumer = b.addExecutable(.{
+                    .name = b.fmt("mcu-archive-{s}", .{name}),
+                    .root_module = createMcuConsumerModule(b, resolved, false),
+                });
+                consumer.root_module.addObjectFile(output);
+                consumer.entry = .{ .symbol_name = "_start" };
+                consumer.bundle_compiler_rt = true;
+
+                const exe = addMcuRocBuild(b, roc_exe, build_roc_step, mcu_target, opt);
+                exe.addFileArg(mcu_exe_app);
+                const linked_by_roc = exe.addPrefixedOutputFileArg("--output=", b.fmt("mcu-exe-{s}", .{name}));
+
+                for ([_]std.Build.LazyPath{ consumer.getEmittedBin(), linked_by_roc }) |executable| {
+                    executable.addStepDependencies(build_test_mcu_archives_step);
+                    const run_consumer = b.addSystemCommand(mcu.emulator);
+                    run_consumer.addFileArg(executable);
+                    run_test_mcu_archives_step.dependOn(&run_consumer.step);
+                }
+            }
+        }
+        build_test_archive_step.dependOn(build_test_mcu_archives_step);
     }
 
     // Check fx platform test coverage convenience step
@@ -8006,6 +8070,43 @@ fn install_and_run_ex(
         run_step.dependOn(&run.step);
         return install_step;
     }
+}
+
+/// The freestanding host in test/archive/mcu. `linked_by_roc` says whether Roc links
+/// it with the fixture's linker script, whose placement the host then checks.
+fn createMcuConsumerModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    linked_by_roc: bool,
+) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "linked_by_roc", linked_by_roc);
+    const module = b.createModule(.{
+        .root_source_file = b.path("test/archive/mcu/consumer.zig"),
+        .target = target,
+        .optimize = .small,
+    });
+    module.addOptions("options", options);
+    return module;
+}
+
+/// A `roc build` for a microcontroller target. The caller adds the app and the output.
+fn addMcuRocBuild(
+    b: *std.Build,
+    roc_exe: *std.Build.Step.Compile,
+    build_roc_step: *std.Build.Step,
+    target: roc_target.RocTarget,
+    opt: []const u8,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(roc_exe);
+    run.step.dependOn(build_roc_step);
+    run.addArgs(&.{
+        "build",
+        b.fmt("--opt={s}", .{opt}),
+        "--specialize=yes",
+        b.fmt("--target={s}", .{target.toName()}),
+    });
+    return run;
 }
 
 fn createTestHarnessModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {

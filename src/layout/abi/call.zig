@@ -42,6 +42,8 @@ pub const RegPiece = struct {
     class: RegClass,
     offset: u32,
     size: u8,
+    /// Width of an integer carrier that also transports the aggregate's padding.
+    carrier_size: ?u8 = null,
     /// Exact lane shape for a vector-register piece. Keeping this in the ABI
     /// lowering prevents consumers from reconstructing vector type information
     /// from byte size, which would lose the natural C signature.
@@ -152,6 +154,10 @@ pub const Target = enum {
     aarch64_windows,
     x86_64_sysv,
     x86_64_windows,
+    /// The base Arm procedure call standard, also used with softfp.
+    arm_aapcs,
+    /// RISC-V integer calling convention (32-bit registers and pointers).
+    riscv32_ilp32,
     wasm32,
     /// WebAssembly 1.0 C ABI, with vector arguments scalarized by lane.
     wasm32v1,
@@ -210,7 +216,7 @@ pub fn aarch64Target(os: std.Target.Os.Tag) Target {
 fn isAarch64(target: Target) bool {
     return switch (target) {
         .aarch64, .aarch64_macho, .aarch64_windows => true,
-        .x86_64_sysv, .x86_64_windows, .wasm32, .wasm32v1, .wasm64 => false,
+        .x86_64_sysv, .x86_64_windows, .arm_aapcs, .riscv32_ilp32, .wasm32, .wasm32v1, .wasm64 => false,
     };
 }
 
@@ -344,6 +350,28 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                 }
             }
         },
+        .arm_aapcs, .riscv32_ilp32 => {
+            var used: u32 = @as(u32, @intFromBool(lowered.ret == .indirect)) +
+                @intFromBool(lowered.leading_ops);
+            const limit = @as(u32, if (target == .arm_aapcs) 4 else 8) -| trailing_pointers;
+            for (lowered.args, overflow) |placement, *overflows| {
+                var start = used;
+                const bytes: u32 = switch (placement) {
+                    .none => continue,
+                    .indirect => 4,
+                    .registers => |registers| blk: {
+                        const first = registers.pieces[0];
+                        if (target == .arm_aapcs and (first.carrier_size orelse first.size) >= 8) {
+                            start = std.mem.alignForward(u32, start, 2);
+                        }
+                        const last = registers.pieces[registers.pieces.len - 1];
+                        break :blk last.offset + (last.carrier_size orelse last.size);
+                    },
+                };
+                const words = std.math.divCeil(u32, bytes, 4) catch unreachable; // divisor is 4
+                if (words <= limit -| start) used = start + words else overflows.* = true;
+            }
+        },
         .wasm32, .wasm32v1, .wasm64 => {
             var used: u32 = @as(u32, @intFromBool(lowered.ret == .indirect)) + @intFromBool(lowered.leading_ops) + trailing_pointers;
             for (lowered.args, overflow) |placement, *overflows| {
@@ -456,7 +484,7 @@ pub fn assignPhysicalArgs(
     arg_idxs: []const Idx,
 ) std.mem.Allocator.Error!PhysicalCall {
     std.debug.assert(lowered.args.len == arg_idxs.len);
-    std.debug.assert(target != .wasm32 and target != .wasm32v1 and target != .wasm64);
+    std.debug.assert(target != .arm_aapcs and target != .riscv32_ilp32 and target != .wasm32 and target != .wasm32v1 and target != .wasm64);
 
     const args = try arena.alloc(PhysicalArg, lowered.args.len);
     var gp_used: u32 = 0;
@@ -470,7 +498,7 @@ pub fn assignPhysicalArgs(
             win_position = 1;
         },
         .aarch64, .aarch64_macho, .aarch64_windows => {}, // AAPCS64 uses the dedicated x8 indirect-result register.
-        .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+        .arm_aapcs, .riscv32_ilp32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion excludes these ABIs
     };
     if (lowered.leading_ops) switch (target) {
         .x86_64_windows => {
@@ -478,7 +506,7 @@ pub fn assignPhysicalArgs(
             win_position += 1;
         },
         .x86_64_sysv, .aarch64, .aarch64_macho, .aarch64_windows => gp_used += 1,
-        .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+        .arm_aapcs, .riscv32_ilp32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion excludes these ABIs
     };
 
     for (lowered.args, arg_idxs, args) |placement, arg_idx, *assigned| {
@@ -513,7 +541,7 @@ pub fn assignPhysicalArgs(
                     win_position += 1;
                     gp_used = win_position;
                 },
-                .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+                .arm_aapcs, .riscv32_ilp32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion excludes these ABIs
             },
             .registers => |registers| switch (target) {
                 .x86_64_windows => {
@@ -589,7 +617,7 @@ pub fn assignPhysicalArgs(
                         }
                     }
                 },
-                .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion rejects wasm targets
+                .arm_aapcs, .riscv32_ilp32, .wasm32, .wasm32v1, .wasm64 => unreachable, // the entry assertion excludes these ABIs
             },
         }
     }
@@ -637,9 +665,82 @@ fn placementFor(
         .aarch64, .aarch64_macho, .aarch64_windows => placementAarch64(arena, store, target, idx, ctx, extend),
         .x86_64_sysv => placementSysV(arena, store, idx, ctx, extend),
         .x86_64_windows => placementWin64(arena, store, idx, ctx, extend),
+        .arm_aapcs => placementArm(arena, store, idx, ctx, extend),
+        .riscv32_ilp32 => placementRiscv32(arena, store, idx, extend),
         .wasm32, .wasm64 => placementWasm(arena, store, idx, ctx, true),
         .wasm32v1 => placementWasm(arena, store, idx, ctx, false),
     };
+}
+
+fn placementArm(
+    arena: std.mem.Allocator,
+    store: *const Store,
+    idx: Idx,
+    ctx: Context,
+    extend: RegExtension,
+) std.mem.Allocator.Error!Placement {
+    const payload_idx = unwrapTransparentUnion(store, idx);
+    const lay = store.getLayout(payload_idx);
+    const sa = store.layoutSizeAlign(lay);
+    // The Zig C ABI passes i128 arguments as scalars and returns them via sret.
+    if (ctx == .ret and isCAbiI128Scalar(store, payload_idx)) return .indirect;
+    const composite = isCAbiAggregate(store, payload_idx) or switch (lay.tag) {
+        .list, .list_of_zst => true,
+        .scalar => lay.getScalar().tag == .str,
+        .struct_, .closure, .erased_callable, .tag_union, .box, .box_of_zst, .zst, .hole, .ptr, .dynamic => false,
+    };
+    if (!composite or (lay.tag == .tag_union and extend != .none)) {
+        if (lay.tag == .scalar) {
+            const scalar = lay.getScalar();
+            if (scalar.tag == .frac) return onePiece(arena, .float, 0, @intCast(sa.size), .none);
+            if (scalar.tag == .vector) {
+                const pieces = try arena.alloc(RegPiece, 1);
+                pieces[0] = .{ .class = .vector, .offset = 0, .size = @intCast(sa.size), .vector_kind = scalar.getVector() };
+                return .{ .registers = .{ .pieces = pieces } };
+            }
+        }
+        return onePiece(arena, .integer, 0, @intCast(sa.size), extend);
+    }
+
+    // The base standard returns composites larger than one word indirectly.
+    // Arguments use an LLVM array of words with the object's ABI alignment.
+    if (ctx == .ret and sa.size > 4) return .indirect;
+    const word: u8 = if (sa.alignment.toByteUnits() > 4) 8 else 4;
+    const count = std.math.divCeil(u32, sa.size, word) catch unreachable; // word is 4 or 8
+    const pieces = try arena.alloc(RegPiece, count);
+    for (pieces, 0..) |*piece, i| {
+        const offset: u32 = @as(u32, @intCast(i)) * word;
+        piece.* = .{
+            .class = .integer,
+            .offset = offset,
+            .size = @intCast(@min(word, sa.size - offset)),
+            .carrier_size = if (ctx == .arg or sa.size == 3) word else null,
+        };
+    }
+    return .{ .registers = .{ .pieces = pieces, .carrier = if (ctx == .arg) .{ .array = null } else .piecewise } };
+}
+
+fn placementRiscv32(
+    arena: std.mem.Allocator,
+    store: *const Store,
+    idx: Idx,
+    extend: RegExtension,
+) std.mem.Allocator.Error!Placement {
+    const payload_idx = unwrapTransparentUnion(store, idx);
+    const lay = store.getLayout(payload_idx);
+    const sa = store.layoutSizeAlign(lay);
+    // ILP32 passes values wider than two XLEN registers by reference.
+    if (sa.size > 8) return .indirect;
+    if (lay.tag == .scalar and lay.getScalar().tag == .frac) {
+        return onePiece(arena, .float, 0, @intCast(sa.size), .none);
+    }
+    if (sa.size <= 4 or sa.alignment.toByteUnits() >= 8 or !isCAbiAggregate(store, payload_idx)) {
+        return onePiece(arena, .integer, 0, @intCast(sa.size), extend);
+    }
+    const pieces = try arena.alloc(RegPiece, 2);
+    pieces[0] = .{ .class = .integer, .offset = 0, .size = 4 };
+    pieces[1] = .{ .class = .integer, .offset = 4, .size = @intCast(sa.size - 4) };
+    return .{ .registers = .{ .pieces = pieces, .carrier = .{ .array = null } } };
 }
 
 /// The widening a C caller owes `idx`'s value. C integer types narrower than
@@ -955,11 +1056,70 @@ fn expectRegisters(expected: []const RegPiece, actual: Placement) error{ TestUne
     try testing.expectEqualSlices(RegPiece, expected, actual.registers.pieces);
 }
 
+test "base Arm ABI preserves narrow scalars and pads aggregate carriers" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = collections.SingleThreadArena.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const three_bytes = try testStruct(&store, &.{ .u8, .u8, .u8 });
+    const args = [_]Idx{ .u8, .f64, three_bytes, .str };
+    const call = try lower(arena, &store, .arm_aapcs, &args, three_bytes, false);
+    try expectRegisters(&.{.{ .class = .integer, .offset = 0, .size = 1, .extend = .zero }}, call.args[0]);
+    try expectRegisters(&.{.{ .class = .float, .offset = 0, .size = 8 }}, call.args[1]);
+    try expectRegisters(&.{.{ .class = .integer, .offset = 0, .size = 3, .carrier_size = 4 }}, call.args[2]);
+    try testing.expectEqual(RegisterCarrier{ .array = null }, call.args[2].registers.carrier);
+    try testing.expectEqual(@as(usize, 3), call.args[3].registers.pieces.len);
+    try expectRegisters(&.{.{ .class = .integer, .offset = 0, .size = 3, .carrier_size = 4 }}, call.ret);
+    try testing.expectEqual(RegisterCarrier.piecewise, call.ret.registers.carrier);
+
+    var overflow: [args.len]bool = undefined;
+    markRegisterOverflow(.arm_aapcs, call, 0, &overflow);
+    try testing.expectEqualSlices(bool, &.{ false, false, true, true }, &overflow);
+    const string_result = try lower(arena, &store, .arm_aapcs, &.{}, .str, false);
+    try testing.expectEqual(Placement.indirect, string_result.ret);
+
+    const with_spill = try lower(arena, &store, .arm_aapcs, &.{ .u8, .f64, .u8 }, .zst, false);
+    markRegisterOverflow(.arm_aapcs, with_spill, 2, overflow[0..3]);
+    try testing.expectEqualSlices(bool, &.{ false, true, false }, overflow[0..3]);
+
+    for ([_]Idx{ .u128, .i128 }) |wide| {
+        const wide_call = try lower(arena, &store, .arm_aapcs, &.{wide}, wide, false);
+        try expectRegisters(&.{.{ .class = .integer, .offset = 0, .size = 16 }}, wide_call.args[0]);
+        try testing.expectEqual(Placement.indirect, wide_call.ret);
+    }
+}
+
 test "AArch64 ABI target preserves operating-system variants" {
     try testing.expectEqual(Target.aarch64, aarch64Target(.linux));
     try testing.expectEqual(Target.aarch64_macho, aarch64Target(.macos));
     try testing.expectEqual(Target.aarch64_macho, aarch64Target(.ios));
     try testing.expectEqual(Target.aarch64_windows, aarch64Target(.windows));
+}
+
+test "RISC-V ILP32 uses up to two words and passes larger values by reference" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = collections.SingleThreadArena.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const five_bytes = try testStruct(&store, &.{ .u8, .u8, .u8, .u8, .u8 });
+    const args = [_]Idx{ .i8, .f64, five_bytes, .str, .i128 };
+    const call = try lower(arena, &store, .riscv32_ilp32, &args, five_bytes, false);
+    try expectRegisters(&.{.{ .class = .integer, .offset = 0, .size = 1, .extend = .sign }}, call.args[0]);
+    try expectRegisters(&.{.{ .class = .float, .offset = 0, .size = 8 }}, call.args[1]);
+    try expectRegisters(&.{ .{ .class = .integer, .offset = 0, .size = 4 }, .{ .class = .integer, .offset = 4, .size = 1 } }, call.args[2]);
+    try testing.expectEqual(RegisterCarrier{ .array = null }, call.ret.registers.carrier);
+    try testing.expectEqual(Placement.indirect, call.args[3]);
+    try testing.expectEqual(Placement.indirect, call.args[4]);
+
+    for ([_]Idx{ .u128, .i128 }) |wide| {
+        const wide_call = try lower(arena, &store, .riscv32_ilp32, &.{wide}, wide, false);
+        try testing.expectEqual(Placement.indirect, wide_call.args[0]);
+        try testing.expectEqual(Placement.indirect, wide_call.ret);
+    }
 }
 
 test "lower aarch64: random_plant(i32) -> Plant is all registers, no ops" {

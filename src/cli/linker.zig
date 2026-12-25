@@ -93,6 +93,7 @@ pub const TargetAbi = enum {
                 .mingw => .mingw,
             };
         }
+        if (target.isMicrocontroller()) return .freestanding;
         return if (target.isStatic()) .musl else .gnu;
     }
 };
@@ -965,7 +966,24 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append(interpreter);
             }
         },
-        .freestanding => {
+        .freestanding => bare: {
+            if (config.target_format == .elf) {
+                // A microcontroller executable. The platform's own linker
+                // script, one of its inputs, names the entry point and places
+                // every section in the chip's memory.
+                if (is_shared_lib) return LinkError.InvalidArguments;
+                try args.append("ld.lld");
+                try args.append("-o");
+                try args.append(output_path);
+                try args.append("-static");
+                // Remove unused sections, so firmware holds only what it uses.
+                try args.append("--gc-sections");
+                if (suppress_linker_warnings) {
+                    try args.append("-w");
+                }
+                break :bare;
+            }
+
             // WebAssembly linker (wasm-ld) for freestanding wasm32 target
             try args.append("wasm-ld");
 
@@ -2226,6 +2244,39 @@ test "freestanding BSD executables have no program interpreter" {
         const args = try buildLinkArgs(&ctx, config);
 
         _ = findArg(args.items, "-static") orelse return error.MissingStaticFlag;
+        try std.testing.expectEqual(@as(?usize, null), findArg(args.items, "-dynamic-linker"));
+    }
+}
+
+test "microcontroller executables link with ld.lld and the platform's linker script" {
+    const cases = [_]RocTarget{ .arm32cortexm0plus, .arm32cortexm33, .riscv32hazard3 };
+
+    for (cases) |target| {
+        var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+        defer arena_instance.deinit();
+
+        var io = Io.create(std.testing.io);
+        var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+        ctx.initIo();
+        defer ctx.deinit();
+
+        const config = LinkConfig{
+            .target_format = .elf,
+            .target_abi = TargetAbi.fromRocTarget(target),
+            .target_os = target.toOsTag(),
+            .target_arch = target.toCpuArch(),
+            .output_path = "firmware",
+            .platform_files_pre = &.{"libhost.a"},
+            .object_files = &.{"roc_app.o"},
+            .platform_files_post = &.{"memory.ld"},
+        };
+
+        const args = try buildLinkArgs(&ctx, config);
+
+        try std.testing.expectEqualStrings("ld.lld", args.items[0]);
+        try std.testing.expect(hasArgPair(args.items, "-o", "firmware"));
+        _ = findArg(args.items, "--gc-sections") orelse return error.MissingGcSections;
+        _ = findArg(args.items, "memory.ld") orelse return error.MissingLinkerScript;
         try std.testing.expectEqual(@as(?usize, null), findArg(args.items, "-dynamic-linker"));
     }
 }

@@ -100,6 +100,35 @@ fn cString(bytes: []const u8, offset: u64) Error![]const u8 {
     return rest[0..end];
 }
 
+/// The global symbols a 32-bit little-endian ELF object, such as one built for
+/// a microcontroller target, refers to but does not define. Every returned name
+/// is allocated in `arena`.
+pub fn undefinedInElf32(arena: Allocator, bytes: []const u8) Error![]const []const u8 {
+    const elf = std.elf;
+    if (bytes.len < elf.EI_NIDENT or !std.mem.eql(u8, bytes[0..4], "\x7fELF")) return error.UnsupportedObject;
+    if (bytes[elf.EI_CLASS] != elf.ELFCLASS32 or bytes[elf.EI_DATA] != elf.ELFDATA2LSB) return error.UnsupportedObject;
+    const header = try value(elf.Elf32_Ehdr, bytes, 0);
+    if (header.e_shentsize != @sizeOf(elf.Elf32_Shdr)) return error.MalformedObject;
+    const sections = try arena.alloc(elf.Elf32_Shdr, header.e_shnum);
+    for (sections, 0..) |*section, index| {
+        section.* = try value(elf.Elf32_Shdr, bytes, @as(u64, header.e_shoff) + index * @sizeOf(elf.Elf32_Shdr));
+    }
+
+    var undefined_names: std.ArrayList([]const u8) = .empty;
+    for (sections) |section| {
+        if (section.sh_type != elf.SHT_SYMTAB) continue;
+        if (section.sh_link >= sections.len) return error.MalformedObject;
+        const strings = sections[section.sh_link];
+        for (0..section.sh_size / @sizeOf(elf.Elf32_Sym)) |index| {
+            const symbol = try value(elf.Elf32_Sym, bytes, @as(u64, section.sh_offset) + index * @sizeOf(elf.Elf32_Sym));
+            if (symbol.st_shndx != elf.SHN_UNDEF or symbol.st_info >> 4 == elf.STB_LOCAL) continue;
+            const name = try cString(bytes, @as(u64, strings.sh_offset) + symbol.st_name);
+            if (name.len != 0) try undefined_names.append(arena, name);
+        }
+    }
+    return undefined_names.items;
+}
+
 fn readElf(arena: Allocator, bytes: []const u8) Error!Object {
     const elf = std.elf;
     const header = try value(elf.Elf64_Ehdr, bytes, 0);

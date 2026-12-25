@@ -644,8 +644,8 @@ const EmbeddedTargetObjects = struct {
     /// Extern-symbol-mode builtins: host operations are linker-resolved
     /// symbols (the symbol ABI) instead of RocOps vtable calls. Used by
     /// `roc build --opt=dev` to link the app object with builtins.
-    builtins_extern: []const u8,
-    builtins_extern_digest: [32]u8,
+    builtins_extern: ?[]const u8 = null,
+    builtins_extern_digest: ?[32]u8 = null,
     /// The Boxy runtime (`roc_desc_*`), which a `--specialize=no` program
     /// the dev backend compiled links next to the builtins. Null for targets
     /// whose backend emits no calls to it.
@@ -822,6 +822,7 @@ const EmbeddedTargetObjects = struct {
             .x64elf => hostOnlyElfAlias(.x64musl, .runtime_and_compiler_rt),
             .x64v1elf => hostOnlyElfAlias(.x64v1musl, .runtime_and_compiler_rt),
             .arm32linux, .arm32musl => native,
+            .arm32cortexm0plus, .arm32cortexm33, .riscv32hazard3 => .{},
         };
     }
 
@@ -5856,6 +5857,9 @@ fn defaultRunShimTarget(native: RocTarget) RocTarget {
         .arm64v1mingw,
         .arm32linux,
         .arm32musl,
+        .arm32cortexm0plus,
+        .arm32cortexm33,
+        .riscv32hazard3,
         .wasm32,
         .wasm32v1,
         => native,
@@ -9479,7 +9483,7 @@ fn writeDevWasmObject(
     timing.codegen_ns += WasmBuildTiming.since(ctx, &started);
 
     const target_objects = EmbeddedTargetObjects.forTarget(target);
-    const builtins_bytes = if (stack_checks) target_objects.builtins_extern_stack_checked.? else target_objects.builtins_extern;
+    const builtins_bytes = if (stack_checks) target_objects.builtins_extern_stack_checked.? else target_objects.builtins_extern.?;
     if (builtins_bytes.len > 0) {
         var builtins_module = backend.wasm.WasmModule.preload(ctx.gpa, builtins_bytes, .relocatable_for_merge) catch |err| {
             std.log.err("Failed to preload wasm builtins: {}", .{err});
@@ -10268,6 +10272,8 @@ fn compileLlvmAppObject(
             .speed => .speed,
         };
         codegen.stack_checks = stack_checks;
+        // The native data-only object writer does not emit these ELF32 objects.
+        codegen.embed_static_data = target.isMicrocontroller();
         codegen.debug_producer = "roc " ++ @import("compiler_version").compiler_version;
         defer codegen.deinit();
 
@@ -10296,8 +10302,9 @@ fn compileLlvmAppObject(
 
     const target_name = @tagName(target);
     const opt_name = @tagName(args.opt);
-    // Archives must also remain linkable into relocatable executables and libraries.
-    const kind_suffix = "_pic";
+    // Hosted archives may link into relocatable executables and libraries.
+    const pic = !target.isMicrocontroller();
+    const kind_suffix = if (pic) "_pic" else "_static";
     const debug_suffix: []const u8 = if (emit_debug_info) "_debug" else "";
     var tuning_hash = std.hash.Crc32.init();
     tuning_hash.update(llvm_cpu);
@@ -10366,7 +10373,7 @@ fn compileLlvmAppObject(
             .utf8_kernel = Utf8Kernel.forCpu(std_target.cpu),
             .stack_checked = stack_checks,
         },
-        .pic = true,
+        .pic = pic,
         .no_target_libcalls = noTargetLibcallsForLlvmBuild(target),
         .private_runtime = true,
         .time_report = if (reporter != null and args.timings) &time_report else null,
@@ -11648,6 +11655,8 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     const platform_dir, const selected = try resolveBuildCommandPlatform(ctx, args, &build_env, &reporter);
     const target = selected.target;
     const link_type = selected.output;
+    const runtime_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
+    const microcontroller = target.isMicrocontroller();
 
     if (args.fuzz and target.toCpuArch() == .wasm32) {
         try ctx.io.stderr().writeAll("Error: `roc build --fuzz` does not support WebAssembly targets.\n");
@@ -11664,7 +11673,20 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         return error.UnsupportedCrossCompilation;
     }
 
-    if (target.toCpuArch() != .wasm32 and target.ptrBitWidth() != 64) {
+    if (microcontroller) {
+        if (link_type == .shared) {
+            try ctx.io.stderr().print("Error: {s} does not support Shared output.\n", .{@tagName(target)});
+            return error.UnsupportedTarget;
+        }
+        if (runtime_strategy != .lss) {
+            try ctx.io.stderr().print("Error: {s} requires --specialize=yes.\n", .{@tagName(target)});
+            return error.UnsupportedTarget;
+        }
+        if (args.fuzz) {
+            try ctx.io.stderr().print("Error: {s} does not support --fuzz.\n", .{@tagName(target)});
+            return error.UnsupportedTarget;
+        }
+    } else if (target.toCpuArch() != .wasm32 and target.ptrBitWidth() != 64) {
         try ctx.io.stderr().print(
             "Error: roc build --opt={s} requires a 64-bit native host target, but {s} has {d}-bit pointers.\n",
             .{ @tagName(args.opt), @tagName(target), target.ptrBitWidth() },
@@ -11674,7 +11696,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 
     const target_arch = target.toCpuArch();
     const target_os = target.toOsTag();
-    if (target_arch != .x86_64 and target_arch != .aarch64 and target_arch != .wasm32) {
+    if (!microcontroller and target_arch != .x86_64 and target_arch != .aarch64 and target_arch != .wasm32) {
         try ctx.io.stderr().print(
             "Error: roc build --opt={s} does not support the '{s}' architecture.\n",
             .{ @tagName(args.opt), @tagName(target_arch) },
@@ -11693,7 +11715,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     build_env.setRuntimeLowering(checkedRuntimeLoweringConfig(
         .linked_output,
         args.opt,
-        currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
+        runtime_strategy,
         target,
     ));
     build_env.setValidateTargetFilesForSelectedTarget(true);
@@ -11714,7 +11736,6 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 
     const static_data_exports = try buildCommandStaticData(ctx, &reporter, root_artifact, imported_artifacts, relation_artifacts, &lowered, target);
     defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
-
     if (entrypoints.len == 0 and static_data_exports.len == 0) {
         base.invariant("LLVM build invariant violated: no exported platform entrypoints or data symbols", .{});
     }
@@ -11757,7 +11778,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         defer if (!args.keep_temp) std.Io.Dir.cwd().deleteTree(ctx.io.std_io, app_object.artifact_dir) catch {};
 
         var static_data_obj_path: ?[]const u8 = null;
-        if (static_data_exports.len > 0) {
+        if (static_data_exports.len > 0 and !microcontroller) {
             var object_compiler = backend.ObjectFileCompiler.init(ctx.gpa);
             const static_obj_filename = try std.fmt.allocPrint(ctx.arena, "roc_static_data_{s}.o", .{@tagName(target)});
             const static_obj_path = try std.fs.path.join(ctx.arena, &.{ app_object.artifact_dir, static_obj_filename });
@@ -11805,7 +11826,8 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
                 static_data_exports,
                 enable_default_platform_runtime and args.debug,
             );
-            const target_format = linker.TargetFormat.detectFromOs(target_os);
+            // Wasm and the microcontroller targets both have no OS.
+            const target_format: linker.TargetFormat = if (microcontroller) .elf else .detectFromOs(target_os);
             // The app references hosted functions weakly (see declareHostSymbol),
             // and a weak reference alone never extracts an archive member. Worse,
             // LLD's COFF symbol table discards a lazy archive entry when a weak
@@ -11871,7 +11893,7 @@ fn fastDevLinkFormat(target: RocTarget) ?fast_dev_link.Format {
         .arm64musl, .arm64glibc, .arm64linux, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .elf,
         .arm64mac, .x64mac, .x64v1mac => .macho,
         .x64win, .x64mingw, .arm64win, .arm64mingw, .x64v1win, .x64v1mingw, .arm64v1win, .arm64v1mingw => .coff,
-        .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
+        .arm32linux, .arm32musl, .arm32cortexm0plus, .arm32cortexm33, .riscv32hazard3, .wasm32, .wasm32v1 => null,
         // Zig links libc into everything it builds for OpenBSD
         // (`std.os.targetRequiresLibC`), so the builtins' compiler-rt imports
         // libc's pthread functions for emulated thread-local storage, and a
@@ -11975,7 +11997,7 @@ const WasmFastLink = struct {
         for (&variants, [_]bool{ false, true }) |*variant, stack_checks| {
             const objects = try ctx.arena.alloc(wasm_host_image.SupportObject, 3);
             objects[0] = .{ .name = "roc_compiler_rt_support.o", .bytes = WasmCompilerRtObject.forTarget(target) };
-            objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern };
+            objects[1] = .{ .name = "roc_builtins.o", .bytes = if (stack_checks) embedded.builtins_extern_stack_checked.? else embedded.builtins_extern.? };
             objects[2] = .{ .name = "roc_boxy_runtime.o", .bytes = (if (stack_checks) embedded.boxy_runtime_stack_checked else embedded.boxy_runtime) orelse return error.UnsupportedTarget };
             variant.* = objects;
         }
@@ -13132,7 +13154,8 @@ fn linkNativeBuild(
     const objects_started = std.Io.Timestamp.now(ctx.io.std_io, .awake);
     const paths_ns: u64 = @intCast(objects_started.nanoseconds - paths_started.nanoseconds);
     const embedded = EmbeddedTargetObjects.forTarget(target);
-    const builtins_path = objects.materializeKnown(embedded.builtins_extern, .{ .digest = embedded.builtins_extern_digest, .size = embedded.builtins_extern.len }) catch return error.BuiltinsExtractionFailed;
+    const builtins_bytes = embedded.builtins_extern.?;
+    const builtins_path = objects.materializeKnown(builtins_bytes, .{ .digest = embedded.builtins_extern_digest.?, .size = builtins_bytes.len }) catch return error.BuiltinsExtractionFailed;
 
     var object_files = try std.array_list.Managed([]const u8).initCapacity(ctx.arena, 4);
     try object_files.append(obj_path);
@@ -13277,8 +13300,12 @@ fn rocBuildEmbedded(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildRe
     if (target != native_target) {
         const stderr = ctx.io.stderr();
         try stderr.print("Error: The interpreter backend only supports building for the native target ({s}).\n\n", .{@tagName(native_target)});
-        try stderr.print("To cross-compile for {s}, use the dev backend:\n\n", .{@tagName(target)});
-        try stderr.print("    roc build --opt=dev --target={s} {s}\n\n", .{ @tagName(target), args.path });
+        // The dev backend generates no code for the microcontroller targets.
+        const microcontroller = target.isMicrocontroller();
+        const backend_name = if (microcontroller) "LLVM" else "dev";
+        const opt_name = if (microcontroller) "speed" else "dev";
+        try stderr.print("To cross-compile for {s}, use the {s} backend:\n\n", .{ @tagName(target), backend_name });
+        try stderr.print("    roc build --opt={s} --target={s} {s}\n\n", .{ opt_name, @tagName(target), args.path });
         return error.UnsupportedCrossCompilation;
     }
 
