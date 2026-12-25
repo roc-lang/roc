@@ -221,8 +221,8 @@ swap = |pair| {
 }
 ```
 
-Like tuples themselves, tuple patterns have at least two elements. See
-[Destructuring Tuples](tuples#destructuring-tuples).
+Like tuples themselves, tuple patterns have at least two elements. A single pattern in parentheses
+is just that pattern. See [Destructuring Tuples](tuples#destructuring-tuples).
 
 ### Lists {#list-patterns}
 
