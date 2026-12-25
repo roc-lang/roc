@@ -39,7 +39,7 @@ fn countWork(counter: *u64) void {
 
 /// Deterministic cross-object symbol for an atomic generated RC helper.
 pub fn atomicRcHelperSymbolName(allocator: Allocator, layouts: *const layout.Store, helper: layout.RcHelperKey) Allocator.Error![]u8 {
-    return try layout.rc_helper.symbolName(allocator, layouts, helper, .atomic);
+    return try layout.rc_helper.symbolName(allocator, layouts, helper, .atomic, .any);
 }
 
 /// Collect the distinct explicit RC-helper requirements in a static-data graph.

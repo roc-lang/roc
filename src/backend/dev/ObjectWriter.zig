@@ -74,7 +74,7 @@ pub fn generateObjectFileWithDebug(
         .addend = rel.addend,
     };
     const rodata_piece = [1]UnitImage.SectionPiece{.{ .offset = 0, .bytes = rodata }};
-    return generateIndexedObjectFileWithDebug(allocator, target, code, .whole(&rodata_piece), 0, symbols, indexed.items, indexed_data, .{}, debug, output);
+    return generateIndexedObjectFileWithDebug(allocator, target, code, .whole(&rodata_piece), 0, symbols, indexed.items, indexed_data, .{}, .unguarded, debug, output);
 }
 
 /// Write producer-resolved relocations. Every target indexes the supplied symbol column.
@@ -94,10 +94,11 @@ pub fn generateIndexedObjectFileWithDebug(
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
     unwind: Unwind,
+    branch_targets: BranchTargets,
     debug: ?DebugSections,
     output: *std.ArrayList(u8),
 ) (Allocator.Error || error{UnsupportedTarget})!void {
-    emitIndexed(allocator, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, debug, .{ .bytes = output }) catch |err| switch (err) {
+    emitIndexed(allocator, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, branch_targets, debug, .{ .bytes = output }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => return error.UnsupportedTarget,
         // Only reading an object into its image form fails these ways.
@@ -126,13 +127,31 @@ pub fn indexedImageObject(
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
     unwind: Unwind,
+    branch_targets: BranchTargets,
     debug: ?DebugSections,
     keep_debug: bool,
 ) (UnitImage.BuildError || error{UnsupportedTarget})!UnitImage.Object {
     var out: UnitImage.Object = undefined;
-    try emitIndexed(arena, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, debug, .{ .image_object = .{ .arena = arena, .keep_debug = keep_debug, .out = &out } });
+    try emitIndexed(arena, target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, unwind, branch_targets, debug, .{ .image_object = .{ .arena = arena, .keep_debug = keep_debug, .out = &out } });
     return out;
 }
+
+/// Whether an object claims AArch64 Branch Target Identification (design.md
+/// "Branch Target Identification"). A linker keeps the claim in its output
+/// only when every input makes it, so an object without code claims it too
+/// on a target that uses BTI.
+pub const BranchTargets = enum {
+    /// The object makes no claim: its target does not use BTI.
+    unguarded,
+    /// Every indirect branch into the object's code lands on a landing pad,
+    /// and so does every one its code makes that BTI checks.
+    guarded,
+
+    /// The claim of the dev backend's code for `target`.
+    pub fn of(target: RocTarget) BranchTargets {
+        return if (target.usesBranchTargetIdentification()) .guarded else .unguarded;
+    }
+};
 
 /// What code generation recorded about the frames of the code it emitted.
 pub const Unwind = struct {
@@ -161,9 +180,10 @@ const EncodedEhFrame = struct {
         var functions: std.ArrayList(object.eh_frame.Function) = .empty;
         for (unwind.functions) |function| {
             if (function.start_offset == function.end_offset) continue;
-            // Every function the dev backend emits builds a frame, whose
-            // prologue records marks.
-            std.debug.assert(function.marks_len != 0);
+            // A function either builds a frame, whose prologue records
+            // marks, or is frameless (a Branch Target Identification
+            // landing-pad thunk) and stays in the entry state throughout.
+            std.debug.assert(function.marks_len != 0 or (function.frame_size == 0 and function.callee_saved_mask == 0));
             try functions.append(arena, .{
                 .start = function.start_offset,
                 .end = function.end_offset,
@@ -213,9 +233,11 @@ fn emitIndexed(
     relocations: []const IndexedRelocation,
     rodata_relocations: []const IndexedDataRelocation,
     unwind: Unwind,
+    branch_targets: BranchTargets,
     debug: ?DebugSections,
     emit: Emit,
 ) (UnitImage.BuildError || error{UnsupportedTarget})!void {
+    std.debug.assert(branch_targets == .unguarded or target.usesBranchTargetIdentification());
     const target_indices = try allocator.alloc(u32, symbols.len);
     defer allocator.free(target_indices);
     const isa = isaOfOrNull(target) orelse return error.UnsupportedTarget;
@@ -233,6 +255,7 @@ fn emitIndexed(
             elf.setCode(code);
             elf.setRodata(rodata);
             elf.setZeroFill(zero_fill_size);
+            elf.branch_target_identification = branch_targets == .guarded;
             if (debug) |d| elf.debug = d;
             var eh = try EncodedEhFrame.init(allocator, ehIsa(isa), .pcrel_sdata4, unwind);
             defer eh.deinit(allocator);
@@ -750,7 +773,7 @@ test "x86_64 windows object covers recorded helper ranges without symbols" {
     }) |case| {
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(allocator);
-        try generateIndexedObjectFileWithDebug(allocator, .x64win, code, .{}, 0, symbols, &.{}, &.{}, .{ .functions = case.recorded }, null, &output);
+        try generateIndexedObjectFileWithDebug(allocator, .x64win, code, .{}, 0, symbols, &.{}, &.{}, .{ .functions = case.recorded }, .unguarded, null, &output);
 
         // No .rdata, so .pdata is the second section header; each x64 entry is 12 bytes.
         const num_sections = std.mem.readInt(u16, output.items[2..4], .little);
@@ -1126,7 +1149,7 @@ test "indexed object relocations preserve targets through format symbol ordering
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(allocator);
         const zero_piece = [1]UnitImage.SectionPiece{.{ .offset = 0, .bytes = &(@as([32]u8, @splat(0))) }};
-        try generateIndexedObjectFileWithDebug(allocator, target, &(@as([32]u8, @splat(0))), .whole(&zero_piece), 0, &symbols, &relocations, &data_relocations, .{}, null, &output);
+        try generateIndexedObjectFileWithDebug(allocator, target, &(@as([32]u8, @splat(0))), .whole(&zero_piece), 0, &symbols, &relocations, &data_relocations, .{}, .unguarded, null, &output);
         const decoded = try TestObjectTables.read(target, output.items);
         const expected = [_][]const u8{ "local_data", "external_function", "local_data", "global_data" };
         try std.testing.expectEqual(@as(usize, 4), decoded.text.len / decoded.relocation_size);

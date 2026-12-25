@@ -15,6 +15,7 @@ const DataRelocationKind = @import("../Relocation.zig").DataRelocationKind;
 const object = @import("mod.zig");
 const DebugReloc = object.DebugReloc;
 const UnitImage = @import("../UnitImage.zig");
+const gnu_property = @import("gnu_property.zig");
 
 /// ELF file header constants
 const ELF = struct {
@@ -217,6 +218,11 @@ pub const ElfWriter = struct {
     debug: object.DebugSections = .{},
     /// The text's call frame information.
     eh_frame: object.EhFrame = .{},
+    /// Whether the text carries AArch64 Branch Target Identification
+    /// landing pads at every place an indirect branch can land, which the
+    /// object declares in a `.note.gnu.property` section (design.md "Branch
+    /// Target Identification").
+    branch_target_identification: bool = false,
 
     // String tables
     shstrtab: std.ArrayList(u8),
@@ -410,7 +416,9 @@ pub const ElfWriter = struct {
         const SHIDX_DEBUG_INFO = 10;
         const SHIDX_BSS = 13;
         const SHIDX_EH_FRAME = 14;
-        const NUM_SECTIONS = 17;
+        // `.note.gnu.property` follows the fixed sections when the object
+        // declares a property.
+        const NUM_SECTIONS: u16 = if (self.branch_target_identification) 18 else 17;
 
         // Add section names to shstrtab
         const shname_text = try self.addString(&self.shstrtab, ".text");
@@ -433,6 +441,7 @@ pub const ElfWriter = struct {
         const shname_eh_frame = try self.addString(&self.shstrtab, ".eh_frame");
         const shname_rela_eh_frame = try self.addString(&self.shstrtab, ".rela.eh_frame");
         const shname_gnu_stack = try self.addString(&self.shstrtab, ".note.GNU-stack");
+        const shname_gnu_property: u32 = if (self.branch_target_identification) try self.addString(&self.shstrtab, gnu_property.section_name) else 0;
 
         const debug_target_sections = [_]u16{ SHIDX_TEXT, SHIDX_DEBUG_LINE, SHIDX_DEBUG_ABBREV };
         const WRITER_SYMBOL_OFFSET: u32 = 1 + debug_target_sections.len;
@@ -488,6 +497,9 @@ pub const ElfWriter = struct {
         offset = eh_frame_offset + self.eh_frame.bytes.len;
         const rela_eh_frame_offset = alignUp(offset, 8);
         offset = rela_eh_frame_offset + rela_eh_frame_size;
+        const gnu_property_offset = alignUp(offset, 8);
+        const gnu_property_size: u64 = if (self.branch_target_identification) gnu_property.bti_note.len else 0;
+        offset = gnu_property_offset + gnu_property_size;
 
         const shdr_offset = alignUp(offset, 8);
 
@@ -642,6 +654,10 @@ pub const ElfWriter = struct {
             };
             output.appendSliceAssumeCapacity(std.mem.asBytes(&elf_rela));
         }
+        if (self.branch_target_identification) {
+            padTo(output, gnu_property_offset);
+            output.appendSliceAssumeCapacity(&gnu_property.bti_note);
+        }
 
         // Pad to section headers
         padTo(output, shdr_offset);
@@ -700,6 +716,11 @@ pub const ElfWriter = struct {
         // needs no executable stack. A linker that finds an object without
         // this section gives the linked program an executable stack.
         appendShdr(output, .{ .sh_name = shname_gnu_stack, .sh_type = ELF.SHT_PROGBITS, .sh_offset = shdr_offset, .sh_size = 0, .sh_addralign = 1 });
+
+        // 17: .note.gnu.property
+        if (self.branch_target_identification) {
+            appendShdr(output, .{ .sh_name = shname_gnu_property, .sh_type = gnu_property.SHT_NOTE, .sh_flags = ELF.SHF_ALLOC, .sh_offset = gnu_property_offset, .sh_size = gnu_property_size, .sh_addralign = 8 });
+        }
         std.debug.assert(output.items.len == object_size);
     }
 
@@ -716,7 +737,7 @@ pub const ElfWriter = struct {
             }
         }.of;
         const skipped: UnitImage.Section = .{ .class = .skip, .bytes = &.{}, .size = 0, .addralign = 1 };
-        const sections = try arena.alloc(UnitImage.Section, 17);
+        const sections = try arena.alloc(UnitImage.Section, if (self.branch_target_identification) 18 else 17);
         sections[0] = skipped;
         sections[1] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
         sections[2] = .{ .class = if (pointer_bearing) .data else .rodata, .bytes = &.{}, .pieced = self.rodata, .size = self.rodata.len, .addralign = 16 };
@@ -730,6 +751,8 @@ pub const ElfWriter = struct {
         sections[14] = .{ .class = .eh_frame, .bytes = self.eh_frame.bytes, .size = self.eh_frame.bytes.len, .addralign = 8 };
         sections[15] = skipped;
         sections[16] = skipped;
+        // `.note.gnu.property`, read into the object's claim below.
+        if (self.branch_target_identification) sections[17] = skipped;
 
         // The null symbol, the section symbols DWARF relocations name, then
         // the writer's symbols in order.
@@ -796,7 +819,7 @@ pub const ElfWriter = struct {
         // form unit images hold.
         var all_relocs: std.ArrayList(UnitImage.Reloc) = .fromOwnedSlice(relocs);
         try UnitImage.addNormalizedEhFrame(arena, sections, 14, text_section_symbol, self.eh_frame.sites, &all_relocs);
-        return .{ .sections = sections, .symbols = symbols, .relocs = all_relocs.items, .text_section = 1, .static_data_section = 2, .x86_64 = self.arch == .x86_64 };
+        return .{ .sections = sections, .symbols = symbols, .relocs = all_relocs.items, .text_section = 1, .static_data_section = 2, .x86_64 = self.arch == .x86_64, .branch_target_identification = self.branch_target_identification };
     }
 
     fn appendShdr(output: *std.ArrayList(u8), shdr: Elf64_Shdr) void {
@@ -980,4 +1003,42 @@ test "elf object marks the stack non-executable with .note.GNU-stack" {
     try std.testing.expectEqual(ELF.SHT_PROGBITS, note.sh_type);
     try std.testing.expectEqual(@as(u64, 0), note.sh_flags);
     try std.testing.expectEqual(@as(u64, 0), note.sh_size);
+}
+
+test "an AArch64 elf object for a BTI target carries the GNU property note" {
+    var writer = try ElfWriter.init(std.testing.allocator, .aarch64, .none);
+    defer writer.deinit();
+    writer.branch_target_identification = true;
+
+    writer.setCode(&[_]u8{ 0x5f, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6 });
+    _ = try writer.addSymbol(.{
+        .name = "test_func",
+        .section = .text,
+        .offset = 0,
+        .size = 8,
+        .is_global = true,
+        .is_function = true,
+    });
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(std.testing.allocator);
+    try writer.write(&output);
+
+    const ehdr = std.mem.bytesToValue(Elf64_Ehdr, output.items[0..@sizeOf(Elf64_Ehdr)]);
+    const shdr_size = @sizeOf(Elf64_Shdr);
+    const shstrtab_hdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * shdr_size ..][0..shdr_size]);
+    const shstrtab = output.items[shstrtab_hdr.sh_offset..][0..shstrtab_hdr.sh_size];
+
+    var found: ?Elf64_Shdr = null;
+    var i: u64 = 0;
+    while (i < ehdr.e_shnum) : (i += 1) {
+        const shdr = std.mem.bytesToValue(Elf64_Shdr, output.items[ehdr.e_shoff + i * shdr_size ..][0..shdr_size]);
+        const name = std.mem.sliceTo(shstrtab[shdr.sh_name..], 0);
+        if (std.mem.eql(u8, name, gnu_property.section_name)) found = shdr;
+    }
+
+    const note = found orelse return error.MissingGnuPropertyNote;
+    try std.testing.expectEqual(@as(u32, gnu_property.SHT_NOTE), note.sh_type);
+    try std.testing.expectEqual(@as(u64, 8), note.sh_addralign);
+    try std.testing.expect(try gnu_property.claimsBti(output.items[note.sh_offset..][0..note.sh_size]));
 }

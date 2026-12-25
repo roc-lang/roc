@@ -940,7 +940,7 @@ const Task = struct {
             if (!jump_window.importNeedsVeneer(view, import, atoms_reached)) continue;
             const address = place.veneers + index * jump_window.veneer_size;
             // The app region is within 4 GiB of the host.
-            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], context.image_base + address, context.image_base + target)) {
+            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], context.image_base + address, context.image_base + target, .checked)) {
                 base.invariant("fast dev link invariant violated: the veneer for {s} cannot reach its target", .{view.name(import.name)});
             }
         }

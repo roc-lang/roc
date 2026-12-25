@@ -96,6 +96,23 @@ TRAMPOLINE:
 	CFI(.cfi_endproc)
 	SEH(.seh_endproc)
 
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && defined(__ELF__)
+/* Compiled for Branch Target Identification (design.md "Branch Target Identification"):
+ * only direct calls reach the trampoline, so it needs no landing pad, and the object
+ * claims the property so a program that links it can still enforce BTI. */
+	.pushsection .note.gnu.property, "a"
+	.p2align 3
+	.word 4
+	.word 16
+	.word 5
+	.asciz "GNU"
+	.word 0xc0000000
+	.word 4
+	.word 1
+	.word 0
+	.popsection
+#endif
+
 #elif defined(__x86_64__)
 
 .global TRAMPOLINE

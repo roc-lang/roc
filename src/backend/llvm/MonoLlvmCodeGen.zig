@@ -14154,7 +14154,7 @@ pub const MonoLlvmCodeGen = struct {
         const is_static_data_helper = self.proc_symbol_mode == .lir_symbol and
             self.staticDataRequiresRcHelper(helper_key, atomicity);
         const fn_name = if (is_static_data_helper) blk: {
-            const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, .atomic) catch return error.OutOfMemory;
+            const symbol = layout.rc_helper.symbolName(self.allocator, self.layout_store.?, helper_key, .atomic, .any) catch return error.OutOfMemory;
             defer self.allocator.free(symbol);
             break :blk builder.strtabStringFmt("{s}{s}", .{ self.static_symbol_prefix, symbol }) catch return error.OutOfMemory;
         } else builder.strtabStringFmt("roc_llvm_rc_{s}_{d}{s}", .{

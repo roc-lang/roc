@@ -342,6 +342,168 @@ fn splitCompilerSections(step: *Step.Compile) void {
     step.link_data_sections = true;
 }
 
+/// Branch Target Identification for the objects Zig compiles into Roc
+/// programs (design.md "Branch Target Identification"). Zig has no
+/// branch-protection option, so on a target that uses BTI each such object is
+/// emitted as LLVM bitcode and compiled by `src/build/bti_object.zig`, which
+/// adds the landing pads and the property note while it runs LLVM's code
+/// generation. On every other target an object is Zig's own.
+const BtiObjects = struct {
+    b: *std.Build,
+    dependency_source: DependencySource,
+    tool: ?*Step.Compile = null,
+
+    /// The object file `obj` contributes to a program. `obj` holds only the
+    /// code of its own module, and when it bundles compiler-rt, compiler-rt
+    /// as Zig bundles it.
+    fn bin(self: *BtiObjects, obj: *Step.Compile) std.Build.LazyPath {
+        const resolved = obj.root_module.resolved_target.?;
+        if (!roc_target.usesBranchTargetIdentification(resolved.result)) return obj.getEmittedBin();
+        const b = self.b;
+        std.debug.assert(obj.kind == .obj);
+        // The bitcode holds the modules' own code and nothing they link.
+        for (moduleGraph(b, obj.root_module)) |module| std.debug.assert(module.link_objects.items.len == 0);
+        const compiled = self.compile(obj);
+        if (!(obj.bundle_compiler_rt orelse false)) return compiled;
+        const merge = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-r", "-o" });
+        const merged = merge.addOutputFileArg(b.fmt("{s}.o", .{obj.name}));
+        merge.addFileArg(compiled);
+        merge.addFileArg(self.compile(self.compilerRt(resolved, b.fmt("{s}_compiler_rt", .{obj.name}))));
+        return merged;
+    }
+
+    /// The static library `lib` contributes to a program. Every module in its
+    /// graph is complete when this is called: its code comes from `lib`'s
+    /// bitcode, and the files those modules link are carried into the archive,
+    /// C and assembly sources compiled with landing pads.
+    fn archive(self: *BtiObjects, lib: *Step.Compile) std.Build.LazyPath {
+        const resolved = lib.root_module.resolved_target.?;
+        if (!roc_target.usesBranchTargetIdentification(resolved.result)) return lib.getEmittedBin();
+        const b = self.b;
+        std.debug.assert(lib.kind == .lib and lib.linkage == .static);
+        // The C and assembly members compile with `lib`'s own settings, so
+        // a stripped archive carries no debug information naming the build
+        // directory.
+        const out = b.addLibrary(.{
+            .name = lib.name,
+            .root_module = b.createModule(.{
+                .target = resolved,
+                .optimize = lib.root_module.optimize,
+                .strip = lib.root_module.strip,
+                .pic = lib.root_module.pic,
+                .omit_frame_pointer = lib.root_module.omit_frame_pointer,
+                .unwind_tables = lib.root_module.unwind_tables,
+            }),
+            .linkage = .static,
+        });
+        out.bundle_compiler_rt = false;
+        out.root_module.addObjectFile(self.compile(lib));
+        for (moduleGraph(b, lib.root_module)) |module| {
+            for (module.link_objects.items) |link_object| switch (link_object) {
+                .static_path => |path| out.root_module.addObjectFile(path),
+                .other_step => |step| out.root_module.addObjectFile(self.bin(step)),
+                .assembly_file => |path| out.root_module.addCSourceFile(.{ .file = path, .flags = &bti_c_flags }),
+                .c_source_file => |source| out.root_module.addCSourceFile(.{
+                    .file = source.file,
+                    .flags = std.mem.concat(b.allocator, []const u8, &.{ source.flags, &bti_c_flags }) catch @panic("OOM"),
+                    .language = source.language,
+                }),
+                .c_source_files => |sources| out.root_module.addCSourceFiles(.{
+                    .root = sources.root,
+                    .files = sources.files,
+                    .flags = std.mem.concat(b.allocator, []const u8, &.{ sources.flags, &bti_c_flags }) catch @panic("OOM"),
+                    .language = sources.language,
+                }),
+                // A static archive holds no system library.
+                .system_lib => {},
+                .win32_resource_file => unreachable,
+            };
+        }
+        if (lib.bundle_compiler_rt orelse false) {
+            out.root_module.addObjectFile(self.compile(self.compilerRt(resolved, b.fmt("{s}_compiler_rt", .{lib.name}))));
+        }
+        return out.getEmittedBin();
+    }
+
+    const bti_c_flags = [_][]const u8{"-mbranch-protection=bti"};
+
+    /// `root` and every module it imports, directly or not. Unlike
+    /// `Module.getGraph` this caches nothing, so imports added afterwards
+    /// still reach the compilation.
+    fn moduleGraph(b: *std.Build, root: *std.Build.Module) []const *std.Build.Module {
+        var graph: std.array_hash_map.Auto(*std.Build.Module, void) = .empty;
+        graph.put(b.allocator, root, {}) catch @panic("OOM");
+        var next: usize = 0;
+        while (next < graph.count()) : (next += 1) {
+            for (graph.keys()[next].import_table.values()) |imported| graph.put(b.allocator, imported, {}) catch @panic("OOM");
+        }
+        return graph.keys();
+    }
+
+    /// `obj`'s bitcode compiled with landing pads.
+    fn compile(self: *BtiObjects, obj: *Step.Compile) std.Build.LazyPath {
+        const b = self.b;
+        const target = obj.root_module.resolved_target.?.result;
+        obj.use_llvm = true;
+        std.debug.assert(obj.link_function_sections == obj.link_data_sections);
+        const run = b.addRunArtifact(self.toolArtifact());
+        run.addArgs(&.{
+            roc_target.llvmCpuName(target),
+            roc_target.llvmFeatureString(b.allocator, target) catch @panic("OOM"),
+            if (obj.root_module.optimize.? == .debug) "none" else "aggressive",
+            if (obj.root_module.pic orelse false) "pic" else "static",
+            if (obj.link_function_sections) "sections" else "merged",
+        });
+        run.addFileArg(obj.getEmittedLlvmBc());
+        return run.addOutputFileArg(b.fmt("{s}.o", .{obj.name}));
+    }
+
+    /// Compiler-rt for `target` as Zig compiles it to bundle into an object.
+    fn compilerRt(self: *BtiObjects, target: ResolvedTarget, name: []const u8) *Step.Compile {
+        const b = self.b;
+        const obj = b.addObject(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+                .target = target,
+                .optimize = .fast,
+                .strip = true,
+                .pic = true,
+                .no_builtin = true,
+            }),
+        });
+        obj.bundle_compiler_rt = false;
+        obj.link_function_sections = true;
+        obj.link_data_sections = true;
+        return obj;
+    }
+
+    fn toolArtifact(self: *BtiObjects) *Step.Compile {
+        if (self.tool) |tool| return tool;
+        const b = self.b;
+        const target = hostToolTarget(b, .ReleaseFast);
+        const tool = b.addExecutable(.{
+            .name = "bti_object",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/build/bti_object.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .link_libc = true,
+                .link_libcpp = true,
+            }),
+        });
+        configureBackend(tool, target);
+        const llvm_paths = llvmPaths(b, target, self.dependency_source);
+        tool.root_module.addLibraryPath(llvm_paths.lib);
+        tool.root_module.addIncludePath(llvm_paths.include);
+        addStaticLlvmOptionsToModule(b, tool.root_module, llvm_paths.include);
+        // LLVM's compression support calls zstd.
+        tool.root_module.linkLibrary(b.dependency("zstd", .{ .target = target, .optimize = .fast }).artifact("zstd"));
+        self.tool = tool;
+        return tool;
+    }
+};
+
 fn configureBackend(step: *Step.Compile, target: ResolvedTarget) void {
     if (mustUseLlvm(target)) {
         step.use_llvm = true;
@@ -7164,6 +7326,7 @@ fn addMainExe(
     // links -lSystem (which provides libm) and `-fcompiler-rt` for a macOS
     // target crashes the Zig compiler under the build server (--listen).
     const builtins_extern_obj = addBuiltinsObject(b, roc_modules, "roc_builtins_extern", "src/builtins/extern_static_lib.zig", builtins_target, optimize, target.result.os.tag != .macos, false);
+    var bti_objects: BtiObjects = .{ .b = b, .dependency_source = dependency_source };
 
     const shim_host_abi_module = b.createModule(.{
         .root_source_file = b.path("src/shim_host_abi.zig"),
@@ -7187,6 +7350,10 @@ fn addMainExe(
     configureBackend(archive_checker, b.graph.host);
 
     const interpreter_shim_lib = addInterpreterShimLib(b, roc_modules, target, optimize, shim_host_abi_module, compiled_builtins_module, write_compiled_builtins);
+    // Add tracy support (required by parse/can/check modules). The archive
+    // `bti_objects` makes reads the module graph, so it is complete here.
+    add_tracy(b, roc_modules.build_options, interpreter_shim_lib, b.graph.host, false, flag_enable_tracy);
+    const interpreter_shim_archive = bti_objects.archive(interpreter_shim_lib);
     // The link inputs `roc` embeds are digested once here (see
     // src/build/embedded_digests.zig), so `roc run` never rehashes them.
     //
@@ -7219,20 +7386,20 @@ fn addMainExe(
     const embedded_digests_source = embedded_digests.addOutputFileArg("embedded_digests.zig");
     const interpreter_shim_filename = if (target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a";
     // A Tracy build links the profiler's C++ client into this archive (see
-    // `add_tracy` below), with its own globals and C++ runtime dependency.
+    // `add_tracy` above), with its own globals and C++ runtime dependency.
     // That build is for profiling and never ships, so the shipped symbol
     // contract checks every other build's archive.
     const check_interpreter_archive: ?*Step.Run = if (flag_enable_tracy == null) blk: {
         const check = b.addRunArtifact(archive_checker);
         check.addArg("interpreter");
         check.addArg(@tagName(target.result.os.tag));
-        check.addFileArg(interpreter_shim_lib.getEmittedBin());
+        check.addFileArg(interpreter_shim_archive);
         break :blk check;
     } else null;
     const checked_interpreter_shim = if (check_interpreter_archive) |check|
         check.addOutputFileArg(interpreter_shim_filename)
     else
-        interpreter_shim_lib.getEmittedBin();
+        interpreter_shim_archive;
     // `roc` embeds the archive, so strip its member names first.
     const bare_interpreter_shim = bareArchiveMemberNames(b, target.result.os.tag, checked_interpreter_shim, interpreter_shim_filename);
     embedded_digests.addArg("interpreter_shim");
@@ -7323,7 +7490,7 @@ fn addMainExe(
     const check_archive = b.addRunArtifact(archive_checker);
     check_archive.addArg("machine_code");
     check_archive.addArg(@tagName(target.result.os.tag));
-    check_archive.addFileArg(machine_code_shim_lib.getEmittedBin());
+    check_archive.addFileArg(bti_objects.archive(machine_code_shim_lib));
     const machine_code_shim_filename = if (target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a";
     const checked_machine_code_shim = check_archive.addOutputFileArg(machine_code_shim_filename);
     machine_code_shim_archive_check_for_registry = &check_archive.step;
@@ -7375,7 +7542,7 @@ fn addMainExe(
                 const check_cross_interpreter = b.addRunArtifact(archive_checker);
                 check_cross_interpreter.addArg("interpreter");
                 check_cross_interpreter.addArg(@tagName(cross_target.result.os.tag));
-                check_cross_interpreter.addFileArg(cross_interpreter_shim.getEmittedBin());
+                check_cross_interpreter.addFileArg(bti_objects.archive(cross_interpreter_shim));
                 _ = check_cross_interpreter.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_interpreter_shim.lib" else "libroc_interpreter_shim.a");
                 checks.dependOn(&check_cross_interpreter.step);
             }
@@ -7383,7 +7550,7 @@ fn addMainExe(
             const check_cross = b.addRunArtifact(archive_checker);
             check_cross.addArg("machine_code");
             check_cross.addArg(@tagName(cross_target.result.os.tag));
-            check_cross.addFileArg(cross_shim.getEmittedBin());
+            check_cross.addFileArg(bti_objects.archive(cross_shim));
             const checked_cross = check_cross.addOutputFileArg(if (cross_target.result.os.tag == .windows) "roc_machine_code_shim.lib" else "libroc_machine_code_shim.a");
             checks.dependOn(&check_cross.step);
             if (cross_target.result.os.tag == .linux and
@@ -7471,20 +7638,19 @@ fn addMainExe(
 
     const copy_builtins_extern = embedded_assets;
     const host_builtins_extern_filename = if (target.result.os.tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o";
-    _ = copy_builtins_extern.addCopyFile(builtins_extern_obj.getEmittedBin(), b.pathJoin(&.{ "", host_builtins_extern_filename }));
+    const builtins_extern_bin = bti_objects.bin(builtins_extern_obj);
+    _ = copy_builtins_extern.addCopyFile(builtins_extern_bin, b.pathJoin(&.{ "", host_builtins_extern_filename }));
     embedded_digests.addArg("builtins_extern_native");
-    embedded_digests.addFileArg(builtins_extern_obj.getEmittedBin());
+    embedded_digests.addFileArg(builtins_extern_bin);
 
     // The Boxy runtime object a `--specialize=no` program compiled by the
     // dev backend links next to the builtins.
     const boxy_runtime_native_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_native", "src/boxy_runtime/static_lib.zig", builtins_target, false);
     const host_boxy_runtime_filename = if (target.result.os.tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
-    _ = embedded_assets.addCopyFile(boxy_runtime_native_obj.getEmittedBin(), b.pathJoin(&.{ "", host_boxy_runtime_filename }));
+    const boxy_runtime_native_bin = bti_objects.bin(boxy_runtime_native_obj);
+    _ = embedded_assets.addCopyFile(boxy_runtime_native_bin, b.pathJoin(&.{ "", host_boxy_runtime_filename }));
     embedded_digests.addArg("boxy_runtime_native");
-    embedded_digests.addFileArg(boxy_runtime_native_obj.getEmittedBin());
-
-    // Add tracy support (required by parse/can/check modules)
-    add_tracy(b, roc_modules.build_options, interpreter_shim_lib, b.graph.host, false, flag_enable_tracy);
+    embedded_digests.addFileArg(boxy_runtime_native_bin);
 
     // Dev objects for every target in `dev_object_targets`, each compiled for
     // its target's CPU contract. `roc build --opt=dev --target=X` links them
@@ -7570,15 +7736,17 @@ fn addMainExe(
         // `__stack_chk_guard`. Zig turns the protector on in safe build modes
         // for the targets it assumes always link libc, the BSDs among them.
         cross_builtins_extern_obj.root_module.stack_protector = false;
+        const cross_builtins_extern_bin = bti_objects.bin(cross_builtins_extern_obj);
 
         const builtins_extern_ext = if (cross_target.query.os_tag == .windows) "roc_builtins_extern.obj" else "roc_builtins_extern.o";
         {
             const cross_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, b.fmt("roc_boxy_runtime_{s}", .{cross_target.name}), "src/boxy_runtime/static_lib.zig", cross_resolved_target, false);
+            const cross_boxy_runtime_bin = bti_objects.bin(cross_boxy_runtime_obj);
             const boxy_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_boxy_runtime.obj" else "roc_boxy_runtime.o";
             embedded_digests.addArg(b.fmt("boxy_runtime_{s}", .{cross_target.name}));
-            embedded_digests.addFileArg(cross_boxy_runtime_obj.getEmittedBin());
+            embedded_digests.addFileArg(cross_boxy_runtime_bin);
             _ = embedded_assets.addCopyFile(
-                cross_boxy_runtime_obj.getEmittedBin(),
+                cross_boxy_runtime_bin,
                 b.pathJoin(&.{ "targets", cross_target.name, boxy_runtime_ext }),
             );
             // A fast dev link of a 64-bit x86 or ARM executable (Linux,
@@ -7591,16 +7759,16 @@ fn addMainExe(
             if (fast_dev_link_target) {
                 const convert = b.addRunArtifact(support_image_tool);
                 const image = convert.addOutputFileArg("roc_support.rbxu");
-                convert.addFileArg(cross_builtins_extern_obj.getEmittedBin());
-                convert.addFileArg(cross_boxy_runtime_obj.getEmittedBin());
+                convert.addFileArg(cross_builtins_extern_bin);
+                convert.addFileArg(cross_boxy_runtime_bin);
                 _ = embedded_assets.addCopyFile(image, b.pathJoin(&.{ "targets", cross_target.name, "roc_support.rbxu" }));
             }
         }
         const copy_cross_builtins_extern = embedded_assets;
         embedded_digests.addArg(b.fmt("builtins_extern_{s}", .{cross_target.name}));
-        embedded_digests.addFileArg(cross_builtins_extern_obj.getEmittedBin());
+        embedded_digests.addFileArg(cross_builtins_extern_bin);
         _ = copy_cross_builtins_extern.addCopyFile(
-            cross_builtins_extern_obj.getEmittedBin(),
+            cross_builtins_extern_bin,
             b.pathJoin(&.{ "targets", cross_target.name, builtins_extern_ext }),
         );
 
@@ -7663,15 +7831,16 @@ fn addMainExe(
             default_platform_runtime_obj.link_function_sections = true;
             default_platform_runtime_obj.link_data_sections = true;
             configureBackend(default_platform_runtime_obj, cross_resolved_target);
+            const default_platform_runtime_bin = bti_objects.bin(default_platform_runtime_obj);
 
             const copy_default_platform_runtime = embedded_assets;
             const default_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_default_runtime.obj" else "roc_default_runtime.o";
             _ = copy_default_platform_runtime.addCopyFile(
-                default_platform_runtime_obj.getEmittedBin(),
+                default_platform_runtime_bin,
                 b.pathJoin(&.{ "targets", cross_target.name, default_runtime_ext }),
             );
             embedded_digests.addArg(b.fmt("default_runtime_{s}", .{cross_target.name}));
-            embedded_digests.addFileArg(default_platform_runtime_obj.getEmittedBin());
+            embedded_digests.addFileArg(default_platform_runtime_bin);
 
             // The synthetic default platform is freestanding on Linux, FreeBSD
             // and NetBSD: it links no libc and has no external platform host,
@@ -7703,14 +7872,15 @@ fn addMainExe(
                 default_platform_compiler_rt_obj.link_function_sections = true;
                 default_platform_compiler_rt_obj.link_data_sections = true;
                 configureBackend(default_platform_compiler_rt_obj, cross_resolved_target);
+                const default_platform_compiler_rt_bin = bti_objects.bin(default_platform_compiler_rt_obj);
 
                 const copy_default_platform_compiler_rt = embedded_assets;
                 _ = copy_default_platform_compiler_rt.addCopyFile(
-                    default_platform_compiler_rt_obj.getEmittedBin(),
+                    default_platform_compiler_rt_bin,
                     b.pathJoin(&.{ "targets", cross_target.name, "roc_default_compiler_rt.o" }),
                 );
                 embedded_digests.addArg(b.fmt("default_compiler_rt_{s}", .{cross_target.name}));
-                embedded_digests.addFileArg(default_platform_compiler_rt_obj.getEmittedBin());
+                embedded_digests.addFileArg(default_platform_compiler_rt_bin);
             }
 
             // OpenBSD only lets libc make system calls, so its default
@@ -7760,13 +7930,14 @@ fn addMainExe(
             default_platform_executable_obj.link_function_sections = true;
             default_platform_executable_obj.link_data_sections = true;
             configureBackend(default_platform_executable_obj, cross_resolved_target);
+            const default_platform_executable_bin = bti_objects.bin(default_platform_executable_obj);
 
             const copy_default_platform_executable = embedded_assets;
             embedded_digests.addArg(b.fmt("default_platform_{s}", .{cross_target.name}));
-            embedded_digests.addFileArg(default_platform_executable_obj.getEmittedBin());
+            embedded_digests.addFileArg(default_platform_executable_bin);
             const default_platform_ext = if (cross_target.query.os_tag == .windows) "roc_default_platform.obj" else "roc_default_platform.o";
             _ = copy_default_platform_executable.addCopyFile(
-                default_platform_executable_obj.getEmittedBin(),
+                default_platform_executable_bin,
                 b.pathJoin(&.{ "targets", cross_target.name, default_platform_ext }),
             );
         }

@@ -31,6 +31,7 @@
 const std = @import("std");
 const compiler_identity = @import("compiler_identity");
 const eh_frame = @import("backend").dev.object.eh_frame;
+const gnu_property = @import("backend").dev.object.gnu_property;
 const eh_frame_link = @import("eh_frame_link.zig");
 const Allocator = std.mem.Allocator;
 
@@ -130,23 +131,31 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const []const u
     const symtab_size = out.items.len - symtab_offset;
     const strtab_offset = out.items.len;
     try out.appendSlice(allocator, strtab.items);
-    const shstrtab = "\x00" ++ reserve_section_name ++ "\x00.symtab\x00.strtab\x00.shstrtab\x00";
+    const shstrtab = "\x00" ++ reserve_section_name ++ "\x00.symtab\x00.strtab\x00.shstrtab\x00" ++ gnu_property.section_name ++ "\x00";
     const name_reserve = 1;
     const name_symtab = name_reserve + reserve_section_name.len + 1;
     const name_strtab = name_symtab + ".symtab".len + 1;
     const name_shstrtab = name_strtab + ".strtab".len + 1;
+    const name_property = name_shstrtab + ".shstrtab".len + 1;
     const shstrtab_offset = out.items.len;
     try out.appendSlice(allocator, shstrtab);
+    // An AArch64 host's objects claim Branch Target Identification, and so
+    // does this one: the procedure windows a link writes start with a
+    // landing pad (`jump_window.writeJump`).
+    const property_offset = if (arm64) try appendPropertyNote(allocator, &out) else 0;
     while (out.items.len % 8 != 0) try out.append(allocator, 0);
     const shoff = out.items.len;
     const ObjectHeader = struct { name: u32, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64, entsize: u64 };
-    const headers = [_]ObjectHeader{
+    const all_headers = [_]ObjectHeader{
         std.mem.zeroes(ObjectHeader),
         .{ .name = name_reserve, .type = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_GNU_RETAIN, .offset = reserve_offset, .size = reserve_size, .link = 0, .info = 0, .addralign = 8, .entsize = 0 },
         .{ .name = name_symtab, .type = SHT_SYMTAB, .flags = 0, .offset = symtab_offset, .size = symtab_size, .link = 3, .info = 1, .addralign = 8, .entsize = 24 },
         .{ .name = name_strtab, .type = SHT_STRTAB, .flags = 0, .offset = strtab_offset, .size = strtab.items.len, .link = 0, .info = 0, .addralign = 1, .entsize = 0 },
         .{ .name = name_shstrtab, .type = SHT_STRTAB, .flags = 0, .offset = shstrtab_offset, .size = shstrtab.len, .link = 0, .info = 0, .addralign = 1, .entsize = 0 },
+        propertyHeader(ObjectHeader, name_property, property_offset),
     };
+    const shstrndx = all_headers.len - 2;
+    const headers = if (arm64) all_headers[0..] else all_headers[0 .. all_headers.len - 1];
     for (headers) |header| {
         var entry: [64]u8 = undefined;
         std.mem.writeInt(u32, entry[0..4], header.name, .little);
@@ -172,9 +181,23 @@ pub fn linkObject(allocator: Allocator, arm64: bool, provides: []const []const u
     std.mem.writeInt(u64, ehdr[40..48], shoff, .little);
     std.mem.writeInt(u16, ehdr[52..54], 64, .little);
     std.mem.writeInt(u16, ehdr[58..60], 64, .little);
-    std.mem.writeInt(u16, ehdr[60..62], headers.len, .little);
-    std.mem.writeInt(u16, ehdr[62..64], headers.len - 1, .little);
+    std.mem.writeInt(u16, ehdr[60..62], @intCast(headers.len), .little);
+    std.mem.writeInt(u16, ehdr[62..64], shstrndx, .little);
     return try out.toOwnedSlice(allocator);
+}
+
+/// Append the property note claiming Branch Target Identification to a
+/// generated object, 8-byte aligned, and return its offset.
+fn appendPropertyNote(allocator: Allocator, out: *std.ArrayList(u8)) Allocator.Error!usize {
+    while (out.items.len % 8 != 0) try out.append(allocator, 0);
+    const offset = out.items.len;
+    try out.appendSlice(allocator, &gnu_property.bti_note);
+    return offset;
+}
+
+/// The section header of a note `appendPropertyNote` appended at `offset`.
+fn propertyHeader(comptime ObjectHeader: type, name: u32, offset: usize) ObjectHeader {
+    return .{ .name = name, .type = gnu_property.SHT_NOTE, .flags = SHF_ALLOC, .offset = offset, .size = gnu_property.bti_note.len, .link = 0, .info = 0, .addralign = 8, .entsize = 0 };
 }
 
 /// The section of a position-independent host's procedure windows.
@@ -268,7 +291,7 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
     const symtab_size = out.items.len - symtab_offset;
     const strtab_offset = out.items.len;
     try out.appendSlice(allocator, strtab.items);
-    const shstrtab = "\x00" ++ reserve_section_name ++ "\x00" ++ procedure_section_name ++ "\x00" ++ value_section_name ++ "\x00.rocanchor\x00.rela.rocanchor\x00.symtab\x00.strtab\x00.shstrtab\x00";
+    const shstrtab = "\x00" ++ reserve_section_name ++ "\x00" ++ procedure_section_name ++ "\x00" ++ value_section_name ++ "\x00.rocanchor\x00.rela.rocanchor\x00.symtab\x00.strtab\x00.shstrtab\x00" ++ gnu_property.section_name ++ "\x00";
     const name_reserve = 1;
     const name_procedures = name_reserve + reserve_section_name.len + 1;
     const name_values = name_procedures + procedure_section_name.len + 1;
@@ -277,13 +300,16 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
     const name_symtab = name_rela + ".rela.rocanchor".len + 1;
     const name_strtab = name_symtab + ".symtab".len + 1;
     const name_shstrtab = name_strtab + ".strtab".len + 1;
+    const name_property = name_shstrtab + ".shstrtab".len + 1;
     const shstrtab_offset = out.items.len;
     try out.appendSlice(allocator, shstrtab);
+    // See `linkObject`.
+    const property_offset = if (arm64) try appendPropertyNote(allocator, &out) else 0;
     while (out.items.len % 8 != 0) try out.append(allocator, 0);
     const shoff = out.items.len;
     const ObjectHeader = struct { name: u32, type: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, addralign: u64, entsize: u64 };
     const symtab_index = 6;
-    const headers = [_]ObjectHeader{
+    const all_headers = [_]ObjectHeader{
         std.mem.zeroes(ObjectHeader),
         .{ .name = name_reserve, .type = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_GNU_RETAIN, .offset = reserve_offset, .size = reserve_size, .link = 0, .info = 0, .addralign = 8, .entsize = 0 },
         .{ .name = name_procedures, .type = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_EXECINSTR | SHF_GNU_RETAIN, .offset = procedure_offset, .size = procedure_size, .link = 0, .info = 0, .addralign = window_align, .entsize = 0 },
@@ -293,7 +319,10 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
         .{ .name = name_symtab, .type = SHT_SYMTAB, .flags = 0, .offset = symtab_offset, .size = symtab_size, .link = 7, .info = 2, .addralign = 8, .entsize = 24 },
         .{ .name = name_strtab, .type = SHT_STRTAB, .flags = 0, .offset = strtab_offset, .size = strtab.items.len, .link = 0, .info = 0, .addralign = 1, .entsize = 0 },
         .{ .name = name_shstrtab, .type = SHT_STRTAB, .flags = 0, .offset = shstrtab_offset, .size = shstrtab.len, .link = 0, .info = 0, .addralign = 1, .entsize = 0 },
+        propertyHeader(ObjectHeader, name_property, property_offset),
     };
+    const shstrndx = all_headers.len - 2;
+    const headers = if (arm64) all_headers[0..] else all_headers[0 .. all_headers.len - 1];
     for (headers) |header| {
         var entry: [64]u8 = undefined;
         std.mem.writeInt(u32, entry[0..4], header.name, .little);
@@ -319,8 +348,8 @@ pub fn linkPositionIndependentObject(allocator: Allocator, arm64: bool, provides
     std.mem.writeInt(u64, ehdr[40..48], shoff, .little);
     std.mem.writeInt(u16, ehdr[52..54], 64, .little);
     std.mem.writeInt(u16, ehdr[58..60], 64, .little);
-    std.mem.writeInt(u16, ehdr[60..62], headers.len, .little);
-    std.mem.writeInt(u16, ehdr[62..64], headers.len - 1, .little);
+    std.mem.writeInt(u16, ehdr[60..62], @intCast(headers.len), .little);
+    std.mem.writeInt(u16, ehdr[62..64], shstrndx, .little);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -408,7 +437,7 @@ fn hashList(hasher: *std.crypto.hash.sha2.Sha256, list: []const []const u8) void
 }
 
 /// The record format; bumped whenever `finish`'s output changes.
-pub const format_version: u32 = 8;
+pub const format_version: u32 = 9;
 const magic = "RHST".*;
 /// The offset of the host's bytes in a record, so they can be copied by
 /// file range from a page boundary.
@@ -486,6 +515,11 @@ const Header = extern struct {
     /// (`eh_frame_link.HostFde`).
     eh_index_offset: u32,
     eh_fde_count: u32,
+    /// The offset in the host's bytes of its
+    /// `GNU_PROPERTY_AARCH64_FEATURE_1_AND` word when that word claims
+    /// Branch Target Identification, which a link whose app region does not
+    /// clears; 0 when the host makes no claim.
+    bti_feature_offset: u64,
     total_size: u64,
     /// BLAKE3 of the host's bytes: what identifies the host in a link's
     /// build id, whatever compiler or key produced it.
@@ -560,6 +594,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     // Section-backed windows, by their address and file offset.
     var procedure_section: ?[2]u64 = null;
     var value_section: ?[2]u64 = null;
+    var bti_feature_offset: u64 = 0;
     for (0..shnum) |index| {
         const at: usize = @intCast(shoff + index * 64);
         const name_offset = readU32(exe, at);
@@ -576,6 +611,13 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
             procedure_section = .{ addr, offset };
         } else if (std.mem.eql(u8, name, value_section_name)) {
             value_section = .{ addr, offset };
+        } else if (section_type == gnu_property.SHT_NOTE and std.mem.eql(u8, name, gnu_property.section_name)) {
+            const notes = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
+            if (machine == EM_AARCH64) {
+                if (gnu_property.aarch64FeatureWord(notes) catch return error.UnexpectedHostLayout) |word| {
+                    if (readU32(notes, word) & gnu_property.GNU_PROPERTY_AARCH64_FEATURE_1_BTI != 0) bti_feature_offset = offset + word;
+                }
+            }
         } else if (std.mem.eql(u8, name, ".note.gnu.build-id")) {
             const note = sliceAt(exe, offset, size) orelse return error.UnexpectedHostLayout;
             if (note.len < 12) return error.UnexpectedHostLayout;
@@ -837,6 +879,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
         .eh_move_count = @intCast(eh_moves.len),
         .eh_index_offset = @intCast(eh_index_offset),
         .eh_fde_count = @intCast(eh_index.len),
+        .bti_feature_offset = bti_feature_offset,
         .total_size = total,
         .host_digest = @splat(0),
     };
@@ -918,6 +961,7 @@ pub const View = struct {
         if (header.phnum < 2 or header.first_spare > header.phnum - 2) return error.InvalidRecord;
         if (header.sht_offset % 8 != 0 or !fits(bytes.len, header.sht_offset, @as(u64, header.shnum) * 64)) return error.InvalidRecord;
         if (!fits(header.host_size, header.build_id_offset, header.build_id_size)) return error.InvalidRecord;
+        if (header.bti_feature_offset != 0 and !fits(header.host_size, header.bti_feature_offset, 4)) return error.InvalidRecord;
         if (header.host_end_vaddr > app_base) return error.InvalidRecord;
         const kind = std.enums.fromInt(Kind, header.kind) orelse return error.InvalidRecord;
         if (kind.positionIndependent()) {
@@ -960,6 +1004,24 @@ pub const View = struct {
     fn sectionInHost(self: View, index: u32) bool {
         const header = self.section(index);
         return header.type == SHT_NOBITS or fits(self.header.host_size, header.offset, header.size);
+    }
+
+    /// The offset in the host's bytes of its AArch64 feature word when it
+    /// claims Branch Target Identification (design.md "Branch Target
+    /// Identification").
+    pub fn btiFeatureOffset(self: View) ?u64 {
+        return if (self.header.bti_feature_offset == 0) null else self.header.bti_feature_offset;
+    }
+
+    /// The four bytes of code at the address of one of the host's functions.
+    pub fn instructionAt(self: View, vaddr: u64) *const [4]u8 {
+        for (0..self.header.shnum) |index| {
+            const record = self.section(@intCast(index));
+            if (record.type == SHT_NOBITS or vaddr < record.addr or vaddr - record.addr >= record.size) continue;
+            if (record.flags & SHF_ALLOC == 0) continue;
+            return self.host()[@intCast(record.offset + (vaddr - record.addr))..][0..4];
+        }
+        @import("base").invariant("fast dev link invariant violated: no section of the host holds its function at 0x{x}", .{vaddr});
     }
 
     /// Whether the host is an AArch64 executable rather than an x86_64 one.
@@ -1226,7 +1288,16 @@ test "the host link object defines each provide at its window" {
     const aarch64 = try linkObject(allocator, true, &.{ "roc_answer", "roc_main" });
     defer allocator.free(aarch64);
     try std.testing.expectEqual(@as(u16, EM_AARCH64), readU16(aarch64, 18));
-    try std.testing.expectEqualSlices(u8, object[20..], aarch64[20..]);
+    // The AArch64 object is the x86_64 one plus a property note claiming
+    // Branch Target Identification, its section header last.
+    try std.testing.expectEqual(@as(u16, 6), readU16(aarch64, 60));
+    const symtab_size = readU64(object, symtab + 32);
+    const arm_symtab: usize = @intCast(readU64(aarch64, 40) + 2 * 64);
+    try std.testing.expectEqualSlices(u8, entries, aarch64[@intCast(readU64(aarch64, arm_symtab + 24))..][0..@intCast(symtab_size)]);
+    const note_header: usize = @intCast(readU64(aarch64, 40) + 5 * 64);
+    try std.testing.expectEqual(@as(u32, gnu_property.SHT_NOTE), readU32(aarch64, note_header + 4));
+    const note = aarch64[@intCast(readU64(aarch64, note_header + 24))..][0..@intCast(readU64(aarch64, note_header + 32))];
+    try std.testing.expect(try gnu_property.claimsBti(note));
 }
 
 test "a position-independent host object defines section windows and anchors a relocation" {

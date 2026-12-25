@@ -41,11 +41,12 @@ const std = @import("std");
 const checks_contents = @import("builtin").mode == .debug;
 const builtin = @import("builtin");
 const eh_frame = @import("object/eh_frame.zig");
+const gnu_property = @import("object/gnu_property.zig");
 const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 11;
+pub const format_version: u32 = 12;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -380,6 +381,9 @@ const Header = extern struct {
     /// The call frame information's sites, which end the sites
     /// (`View.ehFrameSites`).
     eh_frame_site_count: u32,
+    /// 1 when every object the image was built from claims AArch64 Branch
+    /// Target Identification (`Object.branch_target_identification`), else 0.
+    branch_target_identification: u32,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
     /// image in a link and identifies its content, whatever compiler or key
     /// produced it.
@@ -457,6 +461,13 @@ pub const View = struct {
     pub fn blockAlign(self: View) u32 {
         return self.header.block_align;
     }
+    /// Whether every object the image was built from claims AArch64 Branch
+    /// Target Identification: every indirect branch into its code lands on
+    /// a landing pad (design.md "Branch Target Identification").
+    pub fn branchTargetIdentification(self: View) bool {
+        return self.header.branch_target_identification != 0;
+    }
+
     pub fn textSize(self: View) u32 {
         return self.header.text_size;
     }
@@ -686,9 +697,9 @@ pub const BuildOptions = struct {
     atoms: union(enum) {
         /// One atom: the image is placed whole.
         whole,
-        /// One atom per symbol in the text and per datum in the static data,
-        /// with every reference between them a relocation or a patched code
-        /// reference.
+        /// One atom per symbol and stub in the text and per datum in the
+        /// static data, with every reference between them a relocation or a
+        /// patched code reference.
         symbols: SymbolAtoms,
     },
     /// The names of the stored constants' images the object references and
@@ -696,16 +707,21 @@ pub const BuildOptions = struct {
     pool_names: []const []const u8 = &.{},
 };
 
-/// The atoms of a block built from one object: the text's symbols start
-/// its atoms, and the read-only data's atoms are the data the object laid
-/// out, whose symbols may sit inside them (a refcounted datum's symbol
-/// follows its header).
+/// The atoms of a block built from one object: the text's symbols and
+/// stubs start its atoms, and the read-only data's atoms are the data the
+/// object laid out, whose symbols may sit inside them (a refcounted datum's
+/// symbol follows its header).
 pub const SymbolAtoms = struct {
     /// The code references the object's assembly resolved in place.
     edges: []const CodeEdge,
     /// The offset in the object's static data section
     /// (`Object.static_data_section`) where each datum starts, ascending.
     data_starts: []const u64,
+    /// The offset in the text of each piece of code no symbol names: the
+    /// veneers and stubs of branches too far from their targets, which lie
+    /// between procedures. Each is reached only through the branches that
+    /// take it.
+    stub_starts: []const u64 = &.{},
 };
 
 /// Build one image from `objects`, linking them to each other: a symbol one
@@ -917,6 +933,14 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .symbols => |symbol_atoms| {
             for (symbol_records.items) |symbol| {
                 if (symbol.region == @backingInt(Region.block) and symbol.value < text_size) try atom_starts.append(arena, symbol.value);
+            }
+            if (symbol_atoms.stub_starts.len != 0) {
+                const text_index = parsed[0].text_section orelse return error.InvalidObject;
+                const text_place = places[0][text_index] orelse return error.InvalidObject;
+                for (symbol_atoms.stub_starts) |start| {
+                    if (start >= parsed[0].sections[text_index].size) return error.InvalidObject;
+                    try atom_starts.append(arena, std.math.cast(u32, text_place.offset + start) orelse return error.ImageTooLarge);
+                }
             }
             if (symbol_atoms.data_starts.len != 0) {
                 const data_index = parsed[0].static_data_section orelse return error.InvalidObject;
@@ -1198,6 +1222,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
+    // A linker keeps the claim only when every input makes it.
+    var branch_target_identification = parsed.len != 0;
+    for (parsed) |object| branch_target_identification = branch_target_identification and object.branch_target_identification;
+
     const out = try allocator.alignedAlloc(u8, alignment, @intCast(total));
     @memset(out, 0);
     const header: Header = .{
@@ -1250,6 +1278,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
         .eh_frame_site_count = @intCast(eh_frame_site_count),
+        .branch_target_identification = @intFromBool(branch_target_identification),
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
@@ -1981,6 +2010,10 @@ pub const Object = struct {
     /// Whether the object is x86_64 code, whose `pc32` displacements count
     /// from the end of their field.
     x86_64: bool,
+    /// Whether the object claims AArch64 Branch Target Identification: an
+    /// ELF object whose `.note.gnu.property` sets
+    /// `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`.
+    branch_target_identification: bool = false,
 
     fn parse(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildError!Object {
         if (bytes.len < 4) return error.InvalidObject;
@@ -2031,6 +2064,13 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
     const sections = try arena.alloc(Section, shnum);
     var text_section: ?u32 = null;
     var static_data_section: ?u32 = null;
+    var branch_target_identification = false;
+    for (raw) |section| {
+        if (section.type != gnu_property.SHT_NOTE or !std.mem.eql(u8, section.name, gnu_property.section_name)) continue;
+        if (machine == EM_AARCH64) {
+            branch_target_identification = gnu_property.claimsBti(bytes[@intCast(section.offset)..][0..@intCast(section.size)]) catch return error.InvalidObject;
+        }
+    }
     for (raw, sections, 0..) |section, *out, index| {
         const class = try classifyElf(section.name, section.type, section.flags, section.addralign, options);
         if (class == .text and text_section == null and std.mem.eql(u8, section.name, ".text")) text_section = @intCast(index);
@@ -2126,7 +2166,7 @@ fn parseElf(arena: Allocator, bytes: []const u8, options: BuildOptions) BuildErr
         }
     }
     try normalizeEhFrames(arena, sections, eh_pointers.items, &relocs);
-    return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64 };
+    return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = text_section, .static_data_section = static_data_section, .x86_64 = machine == EM_X86_64, .branch_target_identification = branch_target_identification };
 }
 
 /// The relocation kind of an x86_64 ELF relocation type.
@@ -2157,10 +2197,12 @@ pub fn classifyAarch64Reloc(r_type: u32) BuildError!RelocKind {
 fn classifyElf(name: []const u8, section_type: u32, flags: u64, addralign: u64, options: BuildOptions) BuildError!SectionClass {
     const consumed = section_type == SHT_NULL or section_type == SHT_SYMTAB or section_type == SHT_STRTAB or section_type == SHT_RELA;
     // Call frame information is typed on x86_64 and named on AArch64; the
-    // address-significance table is not placed.
+    // address-significance table and AArch64 build attributes are not placed.
     if (section_type == SHT_X86_64_UNWIND or std.mem.eql(u8, name, ".eh_frame")) return .eh_frame;
-    const dropped = section_type == SHT_LLVM_ADDRSIG;
+    const dropped = section_type == SHT_LLVM_ADDRSIG or (section_type == SHT_AARCH64_ATTRIBUTES and flags & SHF_ALLOC == 0);
     if (consumed or dropped) return .skip;
+    // Program properties are read by `parseElf`, not placed.
+    if (section_type == gnu_property.SHT_NOTE and std.mem.eql(u8, name, gnu_property.section_name)) return .skip;
     if (flags & SHF_TLS != 0) return error.UnsupportedSection;
     if (flags & SHF_ALLOC != 0) {
         if (addralign > page_size) return error.UnsupportedSection;
@@ -3017,6 +3059,9 @@ const SHT_RELA = 4;
 const SHT_NOBITS = 8;
 const SHT_X86_64_UNWIND = 0x70000001;
 const SHT_LLVM_ADDRSIG = 0x6fff4c03;
+/// AArch64 build attributes (`.ARM.attributes`): the object's feature
+/// claims, which LLVM writes alongside the GNU property note.
+const SHT_AARCH64_ATTRIBUTES = 0x70000003;
 const SHF_WRITE = 0x1;
 const SHF_ALLOC = 0x2;
 const SHF_EXECINSTR = 0x4;
@@ -3874,6 +3919,39 @@ test "an AArch64 ELF object becomes an image with its explicit addends" {
     try std.testing.expectEqual(@as(u32, 16), local[1].offset);
 }
 
+test "an AArch64 image claims Branch Target Identification only when every object does" {
+    const allocator = std.testing.allocator;
+    const text = words(&.{ gnu_property_bti_c, ret_instruction });
+    const note: TestObject.TestSection = .{ .name = gnu_property.section_name, .type = gnu_property.SHT_NOTE, .flags = SHF_ALLOC, .bytes = &gnu_property.bti_note, .addralign = 8 };
+    const guarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+        note,
+    }, &.{.{ .name = "guarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(guarded);
+    const unguarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+    }, &.{.{ .name = "unguarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(unguarded);
+    const also_guarded = try TestObject.encodeAarch64(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+        note,
+    }, &.{.{ .name = "also_guarded", .section = 1, .value = 0, .size = 8, .global = true, .func = true }}, &.{});
+    defer allocator.free(also_guarded);
+
+    const both = try build(allocator, &.{ guarded, also_guarded }, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(both);
+    const both_view = try View.init(both);
+    try std.testing.expect(both_view.branchTargetIdentification());
+    // The note is a property of each object, never code or data in the image.
+    try std.testing.expect(std.mem.find(u8, both_view.block(), "GNU") == null);
+
+    const mixed = try build(allocator, &.{ guarded, unguarded }, .{ .keep_debug = false, .atoms = .whole });
+    defer allocator.free(mixed);
+    try std.testing.expect(!(try View.init(mixed)).branchTargetIdentification());
+}
+
+const gnu_property_bti_c: u32 = 0xd503245f;
+
 test "an x86_64 Mach-O object becomes an image with its field addends" {
     const allocator = std.testing.allocator;
     // _entry: call _roc_alloc; lea rax, [rip + _table + 4]; mov dword ptr [rip + _counter + 8], 7; ret
@@ -4148,6 +4226,33 @@ test "atoms by symbol record every reference between them" {
     try std.testing.expectEqualSlices(Ref, &.{.{ .offset = 12, .target = 3, .addend = -4, .kind = @backingInt(RefKind.pc32) }}, view.atomRefs(1));
     try std.testing.expectEqualSlices(Ref, &.{.{ .offset = 17, .target = 0, .addend = -4, .kind = @backingInt(RefKind.pc32) }}, view.atomRefs(2));
     try std.testing.expectEqualSlices(Ref, &.{}, view.atomRefs(3));
+}
+
+test "a stub between procedures is an atom of its own" {
+    const allocator = std.testing.allocator;
+    var text: [24]u8 = @splat(0x90);
+    const object = try TestObject.encode(allocator, &.{
+        .{ .name = ".text", .flags = SHF_ALLOC | SHF_EXECINSTR, .bytes = &text },
+    }, &.{
+        .{ .name = "first", .section = 1, .value = 0, .size = 8, .func = true },
+        .{ .name = "second", .section = 1, .value = 16, .size = 8, .func = true },
+    }, &.{});
+    defer allocator.free(object);
+    // first calls the stub at 8, which branches to second.
+    const image = try build(allocator, &.{object}, .{ .keep_debug = false, .atoms = .{ .symbols = .{
+        .edges = &.{
+            .{ .site = 1, .target = 8, .kind = .pc32, .addend = -4 },
+            .{ .site = 9, .target = 16, .kind = .pc32, .addend = -4 },
+        },
+        .data_starts = &.{},
+        .stub_starts = &.{8},
+    } } });
+    defer allocator.free(image);
+    const view = try View.init(image);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 8, 16 }, view.atoms());
+    try std.testing.expectEqualSlices(u32, &.{1}, view.atomEdges(0));
+    try std.testing.expectEqualSlices(u32, &.{2}, view.atomEdges(1));
+    try std.testing.expectEqualSlices(u32, &.{}, view.atomEdges(2));
 }
 
 test "a PC-relative address sequence takes a new distance and keeps its registers" {
