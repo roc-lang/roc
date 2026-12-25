@@ -337,6 +337,8 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "issue 14447: rename rewrites a name in the platform header's provides", .run = renameRewritesPlatformProvides },
     .{ .name = "issue 14447: rename refuses a name the app header provides", .run = renameRefusesAppProvidedName },
     .{ .name = "issue 14447: rename rewrites a name in a default field value", .run = renameRewritesDefaultFieldValue },
+    .{ .name = "rename finds every form a name is written in", .run = renameFindsEveryWrittenForm },
+    .{ .name = "rename refuses the main! of a headerless app", .run = renameRefusesHeaderlessMain },
     .{ .name = "inlay hints show inferred types and skip annotated bindings", .run = inlayHintsShowInferredTypes },
     .{ .name = "inlay hints stay within the requested range and truncate long types", .run = inlayHintsRespectRangeAndLength },
     .{ .name = "inlay hints survive an out-of-range end line", .run = inlayHintsSurviveOutOfRangeEndLine },
@@ -2212,6 +2214,152 @@ pub fn renameRewritesDefaultFieldValue() integration_spec.SpecError!void {
         \\main! = |_| Ok({})
         \\
     , renamed);
+}
+
+/// Every form in which a source spells a variable, as a document with the
+/// variable named `old` and the same document once it is renamed to `new_one`.
+const written_name_forms = [_]struct { name: []const u8, before: []const u8, after: []const u8 }{
+    .{
+        .name = "record builder field",
+        .before =
+        \\Cli(a) := { value : a }.{
+        \\    map2 : Cli(a), Cli(b), (a, b -> c) -> Cli(c)
+        \\    map2 = |a, b, f| Cli.{ value: f(a.value, b.value) }
+        \\}
+        \\
+        \\old : Cli(U8)
+        \\old = Cli.{ value: 1 }
+        \\
+        \\built = { old, other: old }.Cli
+        \\
+        ,
+        .after =
+        \\Cli(a) := { value : a }.{
+        \\    map2 : Cli(a), Cli(b), (a, b -> c) -> Cli(c)
+        \\    map2 = |a, b, f| Cli.{ value: f(a.value, b.value) }
+        \\}
+        \\
+        \\new_one : Cli(U8)
+        \\new_one = Cli.{ value: 1 }
+        \\
+        \\built = { old: new_one, other: new_one }.Cli
+        \\
+        ,
+    },
+    .{
+        .name = "nominal record construction and destructure",
+        .before =
+        \\Point := { old : U8, y : U8 }
+        \\
+        \\flip : Point -> Point
+        \\flip = |Point.{ old, y }| Point.{ old, y }
+        \\
+        ,
+        .after =
+        \\Point := { old : U8, y : U8 }
+        \\
+        \\flip : Point -> Point
+        \\flip = |Point.{ old: new_one, y }| Point.{ old: new_one, y }
+        \\
+        ,
+    },
+    .{
+        .name = "as pattern",
+        .before =
+        \\both : (U8, U8) -> ((U8, U8), U8)
+        \\both = |(first, _) as old| (old, first)
+        \\
+        ,
+        .after =
+        \\both : (U8, U8) -> ((U8, U8), U8)
+        \\both = |(first, _) as new_one| (new_one, first)
+        \\
+        ,
+    },
+    .{
+        .name = "record rest",
+        .before =
+        \\drop : { a : U8, b : U8 } -> { b : U8 }
+        \\drop = |{ a: _, ..old }| old
+        \\
+        ,
+        .after =
+        \\drop : { a : U8, b : U8 } -> { b : U8 }
+        \\drop = |{ a: _, ..new_one }| new_one
+        \\
+        ,
+    },
+    .{
+        .name = "match alternatives that bind the name in different ways",
+        .before =
+        \\pick : [Plain(U8), Field({ old : U8 }), Whole(U8)] -> U8
+        \\pick = |tag| match tag {
+        \\    Plain(old) | Field({ old }) | Whole(_ as old) if old > 1 => old
+        \\    _ => 0
+        \\}
+        \\
+        ,
+        .after =
+        \\pick : [Plain(U8), Field({ old : U8 }), Whole(U8)] -> U8
+        \\pick = |tag| match tag {
+        \\    Plain(new_one) | Field({ old: new_one }) | Whole(_ as new_one) if new_one > 1 => new_one
+        \\    _ => 0
+        \\}
+        \\
+        ,
+    },
+    .{
+        .name = "associated value read by a shorthand field",
+        .before =
+        \\Shop := [].{
+        \\    old : U8
+        \\    old = 10
+        \\
+        \\    prices : {} -> { old : U8 }
+        \\    prices = |{}| { old }
+        \\}
+        \\
+        ,
+        .after =
+        \\Shop := [].{
+        \\    new_one : U8
+        \\    new_one = 10
+        \\
+        \\    prices : {} -> { old : U8 }
+        \\    prices = |{}| { old: new_one }
+        \\}
+        \\
+        ,
+    },
+};
+
+/// Verifies a rename finds every form a name is written in.
+pub fn renameFindsEveryWrittenForm() integration_spec.SpecError!void {
+    const allocator = test_env.allocator;
+    for (written_name_forms) |form| {
+        errdefer std.debug.print("\nrename failed for: {s}\n", .{form.name});
+        const source = try std.fmt.allocPrint(allocator, "main! = |_| Ok({{}})\n\n{s}", .{form.before});
+        defer allocator.free(source);
+        const expected = try std.fmt.allocPrint(allocator, "main! = |_| Ok({{}})\n\n{s}", .{form.after});
+        defer allocator.free(expected);
+
+        // The last place each form names the variable is a use of it.
+        const last = std.mem.findLast(u8, source, "old") orelse return error.TestUnexpectedResult;
+        const line_start = (std.mem.findScalarLast(u8, source[0..last], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const line: u32 = @intCast(std.mem.countScalar(u8, source[0..last], '\n'));
+        const renamed = try renamedSource(source, line, @intCast(last - line_start), "new_one") orelse
+            return error.TestUnexpectedResult;
+        defer allocator.free(renamed);
+        try std.testing.expectEqualStrings(expected, renamed);
+    }
+}
+
+/// Verifies a headerless app's `main!` keeps the name its platform looks for.
+pub fn renameRefusesHeaderlessMain() integration_spec.SpecError!void {
+    if (try renamedSource("main! = |_| Ok({})\n", 0, 0, "start!")) |renamed| {
+        defer test_env.allocator.free(renamed);
+        return error.TestUnexpectedResult;
+    }
 }
 
 /// Verifies rename refuses a binding whose declaration is not written as a
