@@ -138,7 +138,9 @@ test "every comparison of a type with an incomparable component is rejected" {
     try testing.expect(try env.typeProblemCount() >= 1);
     // Neither comparison is lowered, whether or not its report is a repeat.
     for ([_][]const u8{ "first", "second" }) |name| {
-        try testing.expect(try env.lambdaBodyFinalExpr(name) == .e_runtime_error);
+        const store = &env.module_env.store;
+        const lambda = store.getExpr(try env.defExpr(name));
+        try testing.expect(store.getExpr(lambda.e_lambda.body) == .e_runtime_error);
     }
 }
 
