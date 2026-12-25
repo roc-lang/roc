@@ -32,8 +32,10 @@ const issue_13802_tests = @import("issue_13802_test.zig");
 const issue_13783_tests = @import("issue_13783_test.zig");
 const issue_14416_tests = @import("issue_14416_test.zig");
 const issue_14444_tests = @import("issue_14444_test.zig");
+const issue_14448_tests = @import("issue_14448_test.zig");
+const rename_safety_tests = @import("rename_safety_test.zig");
 const completion_current_build_tests = @import("completion_current_build_test.zig");
 
 pub const Spec = integration_spec.Spec;
 pub const SpecError = integration_spec.SpecError;
-pub const specs = parse_error_tests.specs ++ syntax_tests.specs ++ handler_integration_tests.specs ++ issue_10161_tests.specs ++ missing_import_tests.specs ++ issue_11302_tests.specs ++ issue_11521_tests.specs ++ issue_11523_tests.specs ++ issue_11974_tests.specs ++ issue_12292_tests.specs ++ issue_12407_tests.specs ++ issue_12654_tests.specs ++ issue_12832_tests.specs ++ issue_13366_tests.specs ++ issue_13544_tests.specs ++ issue_13730_tests.specs ++ issue_13783_tests.specs ++ issue_13802_tests.specs ++ issue_14416_tests.specs ++ issue_14444_tests.specs ++ completion_current_build_tests.specs;
+pub const specs = parse_error_tests.specs ++ syntax_tests.specs ++ handler_integration_tests.specs ++ issue_10161_tests.specs ++ missing_import_tests.specs ++ issue_11302_tests.specs ++ issue_11521_tests.specs ++ issue_11523_tests.specs ++ issue_11974_tests.specs ++ issue_12292_tests.specs ++ issue_12407_tests.specs ++ issue_12654_tests.specs ++ issue_12832_tests.specs ++ issue_13366_tests.specs ++ issue_13544_tests.specs ++ issue_13730_tests.specs ++ issue_13783_tests.specs ++ issue_13802_tests.specs ++ issue_14416_tests.specs ++ issue_14444_tests.specs ++ issue_14448_tests.specs ++ rename_safety_tests.specs ++ completion_current_build_tests.specs;
