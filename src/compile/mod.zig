@@ -168,6 +168,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12706_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13009_hash_order_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13780_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13674_test.zig"));
     std.testing.refAllDecls(@import("test/spec_constr_call_pattern_copies_test.zig"));
     std.testing.refAllDecls(@import("test/size_build_recursive_group_test.zig"));
@@ -236,6 +237,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/wide_capture_arc_test.zig"));
     std.testing.refAllDecls(@import("test/arc_owned_equivalenced_projection_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11449_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13609_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11158_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11199_test.zig"));
     std.testing.refAllDecls(@import("test/structural_codec_worker_test.zig"));
@@ -379,6 +381,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/platform_box_update_lir_test.zig"));
     std.testing.refAllDecls(@import("test/provided_callable_boundary_test.zig"));
     std.testing.refAllDecls(@import("test/match_lowering_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13762_test.zig"));
     std.testing.refAllDecls(@import("test/specialization_epoch_test.zig"));
     std.testing.refAllDecls(@import("test/range_prove_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13035_test.zig"));
@@ -436,6 +439,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13757_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13758_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13800_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13822_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14025_test.zig"));
     std.testing.refAllDecls(@import("test/literal_pattern_equality_rejected_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13839_test.zig"));

@@ -875,9 +875,46 @@ procedure's `ProcIdentity` and of its symbol. Lowering records it for every
 procedure that has one, beside the procedure's source location
 (`LirStore.setProcDebugName`, `LirStore.procLoc`), in every build: recording
 it is not an option a consumer turns on, so no consumer can be handed LIR
-without names. A procedure the compiler generates has no source name, and a
-Boxy worker that is not a template's is named for what it is (`boxy.adapter`,
+without names. A procedure the compiler generates has no source name. A Boxy
+worker that evaluates a defaulted field's expression is named for the field,
+`<type>.<field>.default`, and any other Boxy worker that is neither a
+template's nor a lambda's is named for what it is (`boxy.adapter`,
 `boxy.codec.runtime`).
+
+A top-level definition's source name is its export name. A local function or
+lambda is named by checking, beside its nested procedure site
+(`NestedProcSite.source_name`) or, for a promoted local procedure, its template
+(`PromotedProcedureTemplateEntry.source_name`): the source name of the
+nearest enclosing procedure that has a name of its own, a dot, and then the
+name a declaration binds it to or, for a lambda bound to no name,
+`lambda@<line>:<column>` of the lambda, both counted from 1. So when
+
+```roc
+scaled = |xs, k| {
+    f = |x| x * k
+    xs.map(|x| f(x) + 1)
+}
+```
+
+begins a module, the local function is `scaled.f` and the lambda
+`scaled.lambda@3:12`. A defaulted field's expression has no enclosing
+procedure, so in its place the field supplies the beginning of the name:
+`<type>.<field>`, the type named relative to its module. The lambda in
+`Pt := { x : U64, f : U64 -> U64 ?? |v| v + 1 }` on a module's first line is
+`Pt.f.lambda@1:36`. A top-level constant is no procedure, but it supplies its
+binder as the beginning of the names inside it, as a function does: the lambda
+a constant `handler = { k = 3; |x| x + k }` evaluates to is
+`handler.lambda@..`. `var` binders and reassignments name their lambdas as
+declarations do. A top-level value that always crashes is evaluated by both
+its constant's root and a hoisted root, and the procedures in it take the
+names the constant gives them. Checking hoists no expression out of a
+procedure that contains a lambda, so the procedures any other hoisted root's
+expression declares, such as a top-level destructure's, are reached by that
+root alone and named by it. A lambda a top-level destructure binds directly is
+a top-level definition, named by its binder. Any other procedure inside a
+top-level `expect`, a destructuring top-level definition, or a REPL expression
+has no enclosing name, and its name is the part after the dot alone. Every
+consumer reads these names; none derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no
@@ -2022,11 +2059,22 @@ checker recovery. The recovery rules:
   `match`; the branch patterns after it are checked for their own errors but
   not related to the scrutinee. A branch pattern never binds a `var`
   (canonicalization rejects one), so the pattern's class is its own.
+- A `match` owns the relation between the names its alternatives bind the
+  same way. Once an alternative is related to the scrutinee, its names share
+  the scrutinee's class, so relating two alternatives' names poisons neither.
+  A rejected alternative binds nothing, so its names are related to no other
+  alternative's. When two valid alternatives give one name conflicting types,
+  the conflict is reported and retires the `match`, and no later pattern is
+  related to the scrutinee.
 - A pattern can also be rejected by a judgment made after its check: a
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested
   record pattern missing a field, or a binder whose uses demand another
-  type). The binder judgment relates the binder to the field without
+  type before its field kind is decided). A binder whose field kind is
+  decided where the pattern meets its value is bound to its field there
+  (related pattern destructure binding, under Field Kinds), so a use that
+  demands another type is an ordinary mismatch reported at that use, and
+  the pattern's owner stays live. The binder judgment relates the binder to the field without
   poisoning either side, because the field is the destructured value's own
   type and the binder's class is shared with every use of the name, and it
   reports with the `record_destructure` context. Such a judgment can run at a
@@ -2042,6 +2090,11 @@ checker recovery. The recovery rules:
   literal expression whose conversion fails is not a pattern owner: it
   becomes a runtime error itself, like the source of any other rejected
   dispatch.
+- A list pattern whose item patterns' types do not unify is rejected: they
+  state no one item type, so no list type built from them is related to the
+  matched value. The value keeps its own type, so a name matched this way stays
+  usable, and the report about the items is not withdrawn as the consequence
+  of an erroneous value.
 - A source literal's conversion, and every requirement derived from it, fails
   at the literal's own occurrences (every literal merged into its relation),
   whichever unification grounded the literal's type and whichever queued
@@ -2155,6 +2208,10 @@ checker recovery. The recovery rules:
   `apply : p -> Str where [p.to_str : p -> Str]` a use `apply(crash "boom")`
   that leaves `p` undetermined is the crash while `apply(5.U8)` elsewhere
   still runs `apply`'s body.
+  The use is the innermost expression that instantiated the scheme, never an
+  expression enclosing it, even one whose value is discarded: in
+  `_ = if c apply(crash "boom") else ""` only the `apply` call is the crash, so
+  the statement completes when `c` is false.
 - Rejecting a static-dispatch constraint never writes `.err` into the
   receiver's solved class. A concrete receiver's class is shared with every
   expression and definition that mentions its type, so the rejection marks the
@@ -5960,8 +6017,9 @@ retired with its explicit subtree invalidation state.
 
 The compile coordinator records phase progress separately from user diagnostics.
 A source module that reaches checking has no user-error `Failure` outcome. It
-must produce its complete `ModuleEnv`, final content identity, and sealed
-solver store, which importers read. Checking seals its solver store when it
+must produce its complete `ModuleEnv`, final content identity, published
+checking interface, which importers' checking reads, and sealed solver store,
+which every later stage reads. Checking seals its solver store when it
 finishes, and the sealed store stays alive until every consumer of the module
 is done ("The Live Checked Module"). Every module provides its complete
 parametric checked interface and selected roots. Platform/app composition
@@ -6452,9 +6510,11 @@ on a miss parse) →
 canonicalization (enqueued as soon as the parse result is handled, never
 waiting on an import; canonicalize, store the entry, then read the file imports
 before the module leaves the task) → `WaitingOnImports` (canonicalized, waiting
-for every direct import to complete) → `WaitingOnPlatformRequirements` (app
-roots only) → `TypeCheck` (compute content identity, probe checked cache, on
-miss drain the worklist then check) → `Done`. No phase before
+for every direct import to publish its interface, or with a cache to complete)
+→ `WaitingOnPlatformRequirements` (app roots only) → `TypeCheck` (compute
+content identity, probe checked cache, on miss drain the worklist then check) →
+`WaitingToFinish` (only when an import is still not complete; then `TypeCheck`
+again for the rest, "Publishing An Interface Early") → `Done`. No phase before
 `WaitingOnImports` depends on any other module. The package-qualified display
 identity is recorded on the env when the canonicalized result is handled,
 before the hosted transform, on a cache hit exactly as on a miss, and again on
@@ -6655,6 +6715,89 @@ combine existing fingerprints rather than rehashing dependency source graphs.
 They are native-code identity inputs, not a second serialized inference result
 or a payload-integrity checksum. Changing this independent native-code reuse
 contract requires its own correctness and performance evaluation.
+
+The interface also carries the types themselves. Publishing copies every type
+the fingerprint covers into one self-contained store (`can.ModuleInterface`) with
+the identifiers and module identities those types name, a table from each
+published source node to its variable, the codec relations of published schemes,
+and each platform requirement's identity variables in canonical slot order. The
+copy is canonicalized and sealed like a module's own store, so a row is read in
+one piece, and is packed into one block that holds exactly its entries. It lives
+in the module's environment, is persisted with it, and is rebound with it when a
+restored environment's owners or source nodes have moved.
+
+Besides types, the interface holds every fact an importer looks up while it
+resolves its references and checks: exposed names, method bindings, what each
+published definition is, and each type declaration's kind, name, alias target
+and parameters. Import resolution and checking read an imported module only
+through `can.ModuleView`, which reads its interface; the only things read from
+the module itself are the ones its checking never changes: its name, kind, role
+and content identity. Asking an interface for something its producer did not
+publish is a compiler bug, not a reason to read the producer's own data. Builtin
+publishes no interface: it is complete before any module that imports it is
+checked, so importers read it directly. Tests check importers with everything
+else in their imports taken away (`HiddenModules` in `TestEnv`).
+
+#### Publishing An Interface Early
+
+A module's importers need its interface to start, not its checked bodies, so a
+module publishes its interface as soon as nothing left to check can change it.
+Checking a module has three parts, run in this order for every module:
+
+1. `Check.checkInterface` generates declarations and annotations, checks the
+   definitions whose bodies the interface depends on, and publishes.
+2. `Check.checkBodies` checks everything else. Like the first part, it reads
+   imports only through their interfaces.
+3. `Check.finishChecking` does what needs facts about imported bodies: whether a
+   foreign callable's result can be stored, which host function an imported
+   function's error comes from, whether an imported default was rejected. Every
+   import must be completely checked. It ends by computing the module's checking
+   dependency digest, which covers the interface, those facts about its own
+   published definitions, and the types of published record defaults.
+
+An interface is published early only when it is settled: no problem has been
+reported, every published variable is quantified by a scheme, no published type
+is erroneous, no published scheme has a relation still recorded only in the
+checker, and the end of checking would leave every published type as it is
+(`Check.publishedTypesAreFinal`). The end of checking rejects a type that
+contains itself, and normalizes or rejects a row that repeats a label or holds
+what a row of its kind cannot, so an interface with one of those is not settled.
+An importer can therefore rely on every type it reads being finite: it freezes
+their ground parts (Shared Ground Types), and no ground part has a cycle.
+Otherwise the module publishes in its third part and its importers wait for it to
+complete. Which one happens is a function of the module's own source
+and its imports' interfaces, never of scheduling. An app or platform root never
+publishes early, because no module checked at the same time imports it.
+
+The first part checks the body of every published definition whose declared type
+has a variable, since a body can add relations its scheme's uses must satisfy
+and decides which `where` methods they need, and of every published definition
+without a declared type. A definition that is neither declared nor generalized has
+one type which all its uses refine, so what a use finds depends on the uses
+checked before it. The first part therefore also checks every earlier group that
+reaches such a definition (`Check.closeInterfaceGroups`), which keeps the
+relative order of all groups that can affect one another. What an early group
+reports is held until the second part reaches that group. Checking a module
+gives the same result, and the same reports in the same order, as checking its
+groups in dependency order.
+
+Checking a module's bodies merges equal types into one class: every definition
+that mentions a module's `State` record ends up holding the same one. An
+interface published early is written before that, so writing an interface shares
+equal finished types itself (`copy_import.FinishedTypes`), and an importer copies
+and relates each of them once. A finished type reaches no variable, no error, no
+undecided effect and no row a use can still decide. Only a type with parts is
+shared: a record, tag union, tuple, applied nominal type, or an alias of one. The
+end of a row, a function, and a type that is just a name each keep the class
+they have in the module, because a relation can mark or reject such a class on
+behalf of the positions that share it.
+
+The coordinator starts a module once every import has published its interface. If
+an import is not complete when the module's second part ends, the module waits as
+a `ModuleCheck` and its third part is a task of its own. That task goes ahead of
+every queued one, because the waiting module holds its whole checker until it
+runs. A build with a cache starts each module once its imports are complete,
+because a cached entry's address covers their digests.
 
 Stored-constant eligibility of a foreign callable is a producer result. Checking
 scans the own body of each module-global definition and of each method
@@ -8432,7 +8575,7 @@ sealed. It consists of exactly these parts:
 - The solver type store (`types.Store`). Checking seals it when it finishes
   (`seal()`), and every write funnel of the store asserts that the store is
   unsealed in debug builds. The sealed store stays alive, unchanged, until
-  every consumer of the module is done: importers' checking, lowering under
+  every consumer of the module is done: lowering under
   either strategy, compile-time evaluation, glue, bump and the LSP. Nothing
   releases or replaces a module's solver store while a build runs.
 - The checker's recorded outputs, kept in `ModuleEnv` side lists and in the
@@ -8579,8 +8722,8 @@ module is complete. It reads the module through the same readers every later
 stage uses and writes only the evaluation output. Lowering for compile-time
 evaluation is ordinary post-check lowering of the sealed module; it has no
 separate view of in-progress checked data, and nothing it does is visible to
-importers' checking, which reads only the sealed store and the checker's
-recorded outputs.
+importers' checking, which reads only the module's published checking
+interface, its CIR and the checker's recorded outputs.
 
 The checked module stores checked-stage constant values in `ConstStore` and
 checked procedure templates for promoted callables. It does not store
@@ -9720,7 +9863,11 @@ local functions and globally resolvable patterns from captures. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
-declaration's canonical lambda or closure. A promoted
+declaration's canonical lambda or closure. A candidate whose lambda checking
+discarded is never promoted. The strict value cycle and effectful `expect`
+rejections need the settled module, so they run after promotion and root
+pruning; when either discards an expression, both sets are decided again from
+the surviving tree, before any stage consumes them. A promoted
 local procedure outputs a `promoted_proc` checked statement in place of its
 binding, its own procedure template (`ProcBaseKind.promoted_local`), and its
 pattern's scheme; references resolve to `promoted_top_level_proc`, so it
@@ -18217,8 +18364,11 @@ instance made for a host-boundary annotation has its tag rows marked as the
 host's, so it is copied whole from the declaration (`Instantiator.copy_frozen`),
 marked, and only then frozen, and later host-boundary annotations share it.
 
-Checking a module ends by thawing every frozen class, so no later stage,
-serialized store, or import sees the mark.
+A freeze belongs to the check that made it. Checking a module ends by thawing
+every frozen class, and an interface published before that (Publishing An
+Interface Early) has one unfrozen class for each frozen class it copies, so no
+later stage, serialized store, or importer sees the mark. An importer freezes
+the ground parts of each scheme it copies out of an interface itself.
 
 Builds with runtime safety record what each class holds when it is frozen, by
 whichever mechanism (`Store.FrozenRecord`), after checking that it is no row
@@ -18416,16 +18566,27 @@ The kind rules:
   Subsumption, "Deferred result relations"), so the owner's judgment,
   including a kind another statement of the owner makes optional, is what
   the relation sees.
-  Scheme alias destructure binding: a declaration whose value generalized
-  on its own (a value alias, local or top level; Value Bindings Generalize
-  By Expression) is a commitment point for its own pattern. The value is a
-  scheme before the pattern meets it, so the pattern is the generalized
-  binding (Procedure Aliases) and no later boundary owns it: every
-  destructure of that pattern whose kind the scheme's row decides is bound
-  right after the pattern is related to the value, before any use of its
-  name (`Check.bindSchemeAliasDestructs`, called from `resumeStatement` and
-  `finishDef`, which binds only when the value's variable is a binding
-  scheme). The name's type is then part of the scheme, and a
+  Related pattern destructure binding: a construct that relates a pattern
+  to the value it matches is a commitment point for that pattern's decided
+  destructures. The constructs are a declaration (local or top level) and
+  its value, a function's parameters and its annotation or the function
+  type its position supplies (Lambda Parameters Seeded From Context), and a
+  `match` branch's patterns and the scrutinee. Every destructure of the
+  pattern whose kind the relation decided is bound right after the
+  relation, before any use of its name (`Check.bindRelatedPatternDestructs`,
+  called from `resumeStatement`, `finishDef`, `resumeLambdaCheck` and
+  `beginMatchBranch`). The name then has the field's type while its uses
+  are checked, as a name a tuple pattern binds does: a method called on it
+  is resolved before the call's arguments are checked, so each argument is
+  checked against the method's parameter type exactly as when the method
+  is called on a parameter of the field's type (`|{ thing }|
+  thing.pick(["Red", First])` with `thing : Thing` accepts the literal
+  where `pick` takes `List(Opt)` and `Opt` converts from a string).
+  A declaration whose value generalized on its own (a value alias, local
+  or top level; Value Bindings Generalize By Expression) is a scheme before
+  the pattern meets it, so the pattern is the generalized binding
+  (Procedure Aliases) and no later boundary owns it. The name's type is
+  then part of the scheme, and a
   use instantiates it, exactly as it instantiates a name a tuple pattern
   binds. For a `required` or `defaulted` field that type is the scheme's
   own field type. For an `optional` field it is `Try(payload,
@@ -18442,21 +18603,25 @@ The kind rules:
   bind alike), a kind the value leaves undetermined still waits for the
   boundary that owns it, and so does every other pattern's destructure. A
   use that does not fit the field's type is an ordinary mismatch at that
-  use and does not reject the declaration. A value that did not generalize
-  (a weak value, or a lookup of one) is not a scheme: its destructures are
-  judged at the commitment points above and the name has one type, shared
-  by every use. This is a policy: a record-destructured name of a scheme is
-  accepted at more than one type, and a bare literal passed to one is
-  settled by its use, where binding at a later commitment point rejects the
-  first and leaves the second unsettled. `destructured_scheme_alias_test.zig`
+  use and does not reject the construct. A value that did not generalize
+  (a weak value, a lookup of one, a parameter, a scrutinee) is not a
+  scheme: the name has one type, shared by every use. This is a policy: a
+  record-destructured name of a scheme is accepted at more than one type,
+  a bare literal passed to one is settled by its use, and a method called
+  on any destructured name whose kind is decided takes its arguments'
+  types from the method, where binding at a later commitment point rejects
+  the first and the third and leaves the second unsettled.
+  `destructured_scheme_alias_test.zig`
   pins the accepted side (a required and an optional field's name used at
   two types, a nested pattern, a pattern over a local name for the
   constant, a top-level pattern, a bare literal argument) and the rejected
   side (a weak value's name used at two types, for a tuple pattern, a
   record pattern and an optional field, and a misuse reported at the use
-  alone).
-  In particular a shared, undetermined field kind is not a shared
-  payload type. A destructuring alias of a scheme must instantiate its
+  alone); `issue_13959_test.zig` pins method calls on names a parameter, a
+  statement and a `match` branch destructure, and a name whose kind is
+  still undetermined.
+  In particular, in a scheme alias a shared, undetermined field kind is
+  not a shared payload type. A destructuring alias of a scheme must instantiate its
   generalized payload independently at each use, including when another
   consumer of the record settles the kind later. The declaration and its
   uses agree on whether to wrap the payload in `Try`. They share only
@@ -19728,13 +19893,14 @@ Other solved-graph mutations:
   succeeded and was discarded, to read the conflict's description or the
   method type's finiteness from the types as they were, is related again
   directly, where it succeeds as it did in the probe.
-- `bindSchemeAliasDestructs` / `optionalDestructBinderType` /
-  `instantiatePendingDestruct`—policy: Field
-  Kinds, scheme alias destructure binding (above). A probe of whether a
-  declaration's value is a binding scheme, and of whether each field kind of
-  its pattern is decided, gates the ordinary binder unification
-  `judgeRecordDestructBinds` runs at its commitment points, run at the
-  declaration instead. Over a generalized field value an optional kind's
+- `bindRelatedPatternDestructs` / `optionalDestructBinderType` /
+  `instantiatePendingDestruct`—policy: Field Kinds, related pattern
+  destructure binding (above). A probe of whether each field kind of a
+  pattern is decided gates the ordinary binder unification
+  `judgeRecordDestructBinds` runs at its commitment points, run where the
+  pattern is related to its value instead; for a declaration, a probe of
+  whether its value is a binding scheme selects the scheme alias handling of
+  undetermined kinds. Over a generalized field value an optional kind's
   `Try(payload, [MissingField])` is created generalized
   (`Store.freshFromContentWithRank`) before that unification. While the
   kind is pending, a use instantiates the generalized payload and awaits
@@ -21062,6 +21228,15 @@ reaches such an override, through its structure or its nominals' backings,
 is described by a recipe of the body even when it is closed. The override is
 the local procedure's function value at the method's interface, an immortal
 callable, since the descriptor holding it lives for the program's lifetime.
+
+A nominal whose argument is phantom (`Token(who) := { access : Str }`) has one
+committed layout even where the argument is one of a body's type variables,
+but its overrides are still instantiated at that argument: a hand-written
+`is_eq` on `Token(who)` captures the descriptor of `who`, which only the body's
+inputs give. A type whose descriptor reaches an override whose scheme takes a
+type without one committed layout is likewise described by a recipe of the
+body, which the type table evaluates at each instantiation
+(`Program.composedInBody`).
 
 Two descriptors of the same type may be distinct static data (one without
 override scope, one carrying a body's overrides); no consumer compares
