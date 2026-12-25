@@ -635,7 +635,7 @@ fn requiresPureMethod(self: *const TypeWriter, dispatcher: Var, method_var: Var)
         .alias, .structure, .field_presence, .err => return false,
     };
     for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-        if (self.types.resolveVar(constraint.fn_var).var_ != method_var) continue;
+        if (!self.types.callableHasRoot(constraint.fn_var, method_var)) continue;
         if (!std.mem.endsWith(u8, self.getIdent(constraint.fn_name), "!")) return true;
     }
     return false;
