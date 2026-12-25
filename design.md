@@ -17999,8 +17999,9 @@ arguments, and relates each type variable and each nominal with its own method
 exactly as a direct comparison of that component would, `where` clause included.
 `Str`, `Bool`, and the builtin number types make no relation: their methods have
 the derived type, no `where` clause, and no reference to the module being
-checked. A backing is opened even inside another backing, so `{ handlers :
-List(U64 -> U64) }` is no more comparable inside a nominal than on its own. One
+checked. A backing is opened even inside another backing, so
+`{ handlers : List(U64 -> U64) }` is no more comparable inside a nominal than on
+its own. One
 root comparison derives the components of a nominal application, named by its
 declaration and its arguments' resolved roots, once: a later occurrence, such as
 a recursive type reached again through the `where` clause of `List`'s method, is
