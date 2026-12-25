@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const runner_options = @import("runner_options");
+const host_memory = @import("test_harness").host_memory;
 
 const over_budget_case = "issue 12497: case holds four gibibytes";
 
@@ -30,7 +31,7 @@ test "strategy differential fails an over-budget case by name with its peak RSS"
 
     // Children inherit this score, so a host that runs out of memory kills the
     // case instead of an unrelated process such as the CI runner's agent.
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "/proc/self/oom_score_adj", .data = "1000" });
+    host_memory.volunteerForOomKill();
 
     const result = try std.process.run(gpa, io, .{
         .argv = &.{ runner_options.runner_path, "--threads", "1", "--filter", over_budget_case },
