@@ -66246,10 +66246,11 @@ const BodyContext = struct {
             checked_call.checked.method_role,
         )) return false;
 
+        const checked_target = try self.checkedCodecCallTarget(checked_call);
         const target_node = checked_call.callable_node;
         try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
         const target = try self.prepareCheckedCodecCallTarget(
-            try self.checkedCodecCallTarget(checked_call),
+            checked_target,
             target_node,
             .{ .anchored = .{
                 .view = active.view,
@@ -66402,9 +66403,7 @@ const BodyContext = struct {
             active.derivation,
             checked_call.checked.method_role,
         )) return false;
-        const target_node = checked_call.callable_node;
-        try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
-        const target = try self.prepareCheckedCodecCallTarget(switch (supplied) {
+        const checked_target: CheckedCodecCallTarget = switch (supplied) {
             .target => |selected| .{ .method = .{
                 .lookup = try self.methodLookupForEvidencePurpose(.{
                     .view = selected.view,
@@ -66419,7 +66418,10 @@ const BodyContext = struct {
                 },
             } },
             .crash => |reason| .{ .crash = reason },
-        }, target_node, .independent);
+        };
+        const target_node = checked_call.callable_node;
+        try self.relateCustomCodecTarget(kind, shape_node, boundary_callable_node, target_node);
+        const target = try self.prepareCheckedCodecCallTarget(checked_target, target_node, .independent);
         try self.draft.prepared_codec_calls.append(self.allocator, .{
             .boundary_expr = boundary_expr,
             .kind = kind,
