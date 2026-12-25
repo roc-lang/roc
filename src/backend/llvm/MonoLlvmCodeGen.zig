@@ -4375,9 +4375,10 @@ pub const MonoLlvmCodeGen = struct {
     /// no call to a leaf: it counts as the statements it adds. LLVM's cost
     /// model cannot make that distinction, because it charges the copy's
     /// call at full price although it is never on the common path. To a
-    /// wrapper it is the one operation wrapped, like any other builtin. A helper is a leaf whether an earlier stage
-    /// inlined its callees into it or this selection does. A proc on a cycle
-    /// of direct calls always keeps a call, so it is never a leaf.
+    /// wrapper it is the one operation wrapped, like any other builtin. A
+    /// helper is a leaf whether an earlier stage inlined its callees into it
+    /// or this selection does. A proc on a cycle of direct calls always keeps
+    /// a call, so it is never a leaf.
     fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         self.inline_everywhere.clearRetainingCapacity();
         try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
