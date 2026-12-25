@@ -1580,8 +1580,9 @@ relations before choosing defaults and after each commitment. A receiver's
 commitment can ground a copied relation held outside the deferred queue; that
 relation must constrain its arguments before the next literal round.
 
-A call of a function whose scheme is instantiated for that call depends on
-the instance's dependencies rather than on the instance
+A call of a function whose type is copied for that call, by instantiating its
+scheme or by copying the ground type of a checked top-level definition, depends
+on the copy's dependencies rather than on the copy
 (`recordFreshCalleeEffectDependencies`). Nothing but the call holds the fresh
 copy, so its own effect-polymorphic kind is never related to anything and
 never becomes effectful: the call is effectful exactly when one of the copy's
@@ -1589,6 +1590,19 @@ dependencies is. Depending on the copy instead would carry the callee's whole
 formula into the caller's scheme, so nested definitions that each call the
 next would carry formulas whose total size grows with the square of the
 nesting depth.
+
+A boundary gives each function it generalizes the smallest formula with the
+same meaning (`reduceBoundaryEffectFormulas`): each dependency once, and none
+already pure. Two calls record the same dependency when both reach one
+callback or one method requirement, and since a call contributes a copy of the
+callee's dependencies, a repeated one would double in every function that
+calls the previous one twice. A dependency on a function of the same boundary,
+which a recursive call records, is replaced by that function's own
+dependencies, because each use of the scheme would otherwise hold its own copy
+of the function. A function that the scheme's types also reach (one passed to a
+method it requires, say) stays a dependency: a use can relate its copy of those
+types to an effectful function. The boundary does this once every relation that
+can make two dependencies the same has settled.
 
 Effect solving assigns sparse, dense slots to the reachable formula graph and
 propagates unresolved and effectful states along reverse caller edges using an
@@ -4037,7 +4051,18 @@ Parsing is a token-first stage. Tokenization produces the only cursor input for
 the parser, and the parser walks that token buffer directly. The parser does not
 use recursive grammar functions, and it does not keep source substrings as an
 implicit parsing cursor. Source text may be consulted only through token
-metadata, for diagnostics, literal decoding, and identifier interning.
+metadata, for diagnostics, literal decoding, identifier interning, and
+recognizing header keywords.
+
+Header keywords (`Token.header_keywords`: `app`, `module`, `platform`,
+`provides` and the rest) are reserved only in a module header. The tokenizer
+emits them as `LowerIdent`, so they are ordinary names everywhere else in a
+file. The header parser recognizes one by its token's spelling where the header
+grammar expects it, and retags that token with the keyword's tag, so the token
+buffer records exactly which occurrences are header keywords for every later
+reader (the formatter, highlighting, diagnostics). A file whose first token is
+a header word followed by `=` or `:` has no header; that word names a value.
+Every other keyword (`Token.keywords`) is reserved everywhere.
 
 Tokenization decodes each number token's value while it scans the digits: the
 token carries a record (`NumericLiteral.Scanned`) holding up to 19 significant
@@ -8196,7 +8221,13 @@ A use whose instance no edge names (a frame that derives its literal
 arguments from its types, a dictionary entry) reads the root of some module
 holding that constant at that closed type (`Program.constantInstance`,
 Monotype's instance index): every root of one constant at one type holds
-one value.
+one value, so the read takes the first such root whose value the reading
+program has, stored or evaluated by that program. A root of a module whose
+evaluation comes later has neither: the platform's evaluation, which runs
+before the app's, passes over the app's root of a platform constant the app
+also reads at that type. Under `.boxy` a program can lower code reading an
+instance none of whose roots has a value there; that read's callable is the
+root's entry wrapper, which computes the instance where the code is reached.
 
 An instance root's value is stored whatever it holds: an image for data, and
 nodes for a value holding a function. The evaluator of the compilation's own
@@ -11903,7 +11934,7 @@ cursor** `(contract_view, contract_derivation, checked_ty)`:
   `(target_view, target_derivation, target_derivation.shape_ty)`.
 - Phase A walks `CheckedCodecCursor` in lockstep with the specialization graph
   for preparation, `ParserPrecomputedPlan`, `SerializationPlanInputs`, and
-  `codecFieldTypeIsSupported`, keying every `seen_types` set and cycle stack by
+  `assertCodecTypeIsSupported`, keying every `seen_types` set and cycle stack by
   checked cursor modulo transparent aliases rather than by sealed `TypeId`. An
   active contract recursion stack keyed by derivation and forwarded evidence
   identity terminates nested structural activation on cycles.
@@ -11998,9 +12029,9 @@ distinct cursor-specialized helpers separate. For a self-recursive nominal such
 as `Tree(k)` (or mutually recursive nominals), a recursive occurrence inside the
 backing encounters its `.nested_transition` to `(target_view, target_derivation,
 target_derivation.shape_ty)`—the exact cursor of the helper already reserved on
-entry—and emits a call to that reserved helper definition. Structural support
-checks (`codec_support_path`) and precomputed-plan walks likewise key visited
-sets and paths by checked cursor modulo transparent aliases, terminating on
+entry—and emits a call to that reserved helper definition. The debug-only
+structural support check (`assertCodecTypeIsSupported`) and precomputed-plan
+walks likewise key visited sets by checked cursor modulo transparent aliases, terminating on
 recursive cycles while keeping distinct cursors at equal sealed shapes
 independent. A parser's optional field slot and the value it holds are at one
 checked cursor, so these walks unwrap the slot before they record the cursor.
@@ -13693,7 +13724,9 @@ or constructor specialization.
 Worker admission is a code-generation budget with a structural termination
 proof. Each original source function admits call-pattern workers only while
 its sealed source body is within the body-size threshold and it holds fewer
-than `spec_constr_specialization_count` (three) workers. Every path that
+than its worker budget: `spec_constr_specialization_count` (three) workers
+under `CallPatternCopies.beside_original`, one under `.replacing_original`
+(below). Every path that
 records a pattern (syntactic collection, coordinator admission of discovery
 requests, and patterns found while cloning a worker) first deduplicates
 against the exact recorded patterns and then consults that one admission
@@ -13703,12 +13736,12 @@ can discover new patterns (a body that rebuilds its argument one constructor
 deeper on each recursive call yields a strictly deeper pattern every round,
 and the active inline stack that stops infinite inlining sends exactly that
 call down the residual path), so the specialization drain terminates because
-the total number of workers is at most three per original function, not
+the total number of workers is at most the budget per original function, not
 because the shape lattice is finite. The budget is not a limit on
 compile-time evaluation in the sense of "Release builds of the compiler must
 never impose artificial resource limits": it never decides whether a program
 compiles or what it computes, only how many specialized copies of a function
-are emitted, and it is the same constant in every build mode.
+are emitted, and it depends only on the build's optimization level.
 `ParallelMetrics.spec_count_denials` counts refusals by the worker budget and
 `workers_written` counts emitted workers, so the `--timings` breakdown shows
 how often the budget binds.
@@ -13721,6 +13754,25 @@ always has strictly more constructor nodes, and the selected worker is never
 strictly less specialized than another accepting worker. Both the clone-time
 call decision and the in-place redirection of calls in emitted workers use
 this order.
+
+Whether a worker may stay beside the function it copies is the build's
+`CallPatternCopies` policy. Speed builds select `.beside_original`: calls with
+a worker's pattern run the specialized copy and the original stays for every
+other use. Size builds select `.replacing_original`, under which the program
+holds one copy of every function body: a worker is kept only when it replaces
+its function. Each function admits at most one worker, and once every rewrite
+is done (after loop-result projection, before single-use workers are
+localized), the procedure-use inventory that localization reads finds which
+functions the program's roots reach, recording as it counts them the calls to
+functions SpecConstr added, so no extra walk looks for them. A worker whose
+source function is still reached has every recorded call to it turned back
+into a call to the source function, passing the worker's pattern with
+its constructors rebuilt around the call's arguments, which are the pattern's
+leaves in order; the worker is then unreached and never lowered. Each
+redirected call targets a function the roots already reach, so a kept
+worker's function stays unreached and the step needs no iteration. Under this
+policy a worker never runs beside the body it copies, so making a worker does
+not split tag-independent statement runs into prefix functions.
 
 Analysis exhaustion is explicit. A bounded query returns `proven`,
 `disproven`, or `unknown_budget_exhausted`; only `proven` authorizes a rewrite.
@@ -14697,7 +14749,14 @@ siblings fixed: in `apply(ask, { plan: |a| ... })` with
 `apply : a, { plan : a -> b } -> b`, the record is checked knowing `a` is the
 type of `ask`, so a method call on the callback's parameter resolves while its
 arguments are checked and a record literal among them may omit defaulted
-fields. The flow is one-directional. An argument learns nothing from a sibling
+fields. The dispatch requirements an argument's relation determines settle
+before the next argument is checked, so a later argument is also checked
+with the types a method gave its formal slot: in `wrap(Table.Table, [{ name:
+"Ada" }])` with the unannotated `wrap = |t, rows| t.insert(rows)`, relating
+`Table.Table` resolves `insert`, so the list is checked against
+`List(Owner)` and its record may omit `Owner`'s defaulted fields, exactly as
+in the direct call `Table.Table.insert([{ name: "Ada" }])`. The flow is
+one-directional. An argument learns nothing from a sibling
 to its right until both relations have run, exactly as a deferred dispatch
 does.
 
@@ -18597,11 +18656,20 @@ field-kind axis (see Field Kinds above):
 Kind unification treats `optional` as layout-incompatible with the two inline
 kinds and treats a default identity as construction-only information:
 
-- In an ordinary value relation, `required ~ defaulted → required`. A shared
+- In an ordinary value relation, `required ~ defaulted` is accepted, and the
+  supplied side stays `required`. A shared
   field is already supplied, so there is no omission site at which that default
   could be selected. Keeping the identity would taint an ordinary
   `{ a: value }` with whichever defaulted type it encountered first, making a
-  later use against an otherwise layout-identical defaulted type fail. A direct
+  later use against an otherwise layout-identical defaulted type fail. The
+  relation merges neither kind into the other: the defaulted kind is a class
+  of the nominal declaration's backing, which every opening of the backing
+  shares, so merging it to `required` would take the default from every
+  later construction of the nominal in the module. For the same reason an
+  exact-width relation of a committed value, whose field kind is still a
+  variable, gives that variable `required` and leaves the defaulted kind
+  unmerged. A defaulted kind's class therefore never changes once decided.
+  Pinned by `src/check/test/issue_14027_test.zig`. A direct
   required `.field` access uses an explicit access-demand relation instead: it
   accepts either inline kind while preserving an existing defaulted
   declaration. The default identity otherwise survives exactly on the
@@ -31222,6 +31290,18 @@ adapt to the owned position as to any other, retaining an argument they keep
 and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
+
+A borrowed position that a same-SCC tail call reaches with an argument that
+does not outlive frame replacement in its caller's base emission is owned by
+the base signature too. That tail call selects the mandatory owned variant
+(Tail calls, above), and the caller's base always exists, so the owned body
+always exists; a borrowed base would serve only the group's outside callers,
+saving each one a retain at entry, at the price of a second copy of a body
+that loops through the group (a JSON skipper whose entry borrows its input
+but whose recursive steps pass freshly trimmed slices). The tail call then
+reaches the base. Owning a caller's parameter can end the borrowed entry
+lifetime its own tail arguments relied on, so this settles to a fixpoint over
+the component; it obeys the same exclusions as the rule above.
 
 A field a borrowed parameter's read carries to the procedure's borrowed
 return is an owned-only take of that field: the owned variant owns its
