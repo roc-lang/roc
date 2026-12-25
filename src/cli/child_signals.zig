@@ -81,8 +81,10 @@ pub const Child = struct {
     pub fn spawnFailed(self: *Child) void {
         const mask = lock();
         defer unlock(mask);
-        self.unlink();
+        // Still registered, so that a held back signal is treated as one for
+        // this kind of child.
         finishSpawn();
+        self.unlink();
         if (state.first == null) unclaimSignals();
     }
 
@@ -177,7 +179,9 @@ pub fn endBySignal(signal: posix.SIG) noreturn {
     // only makes it pending.
     posix.sigprocmask(posix.SIG.UNBLOCK, &set, null);
     _ = std.c.raise(signal);
-    unreachable; // the signal is unblocked with its default action, which ends the process
+    // Only the first process of a container gets here: signals with their
+    // default action do not end it.
+    std.c._exit(128 + @as(c_int, @intCast(@backingInt(signal))));
 }
 
 const State = struct {
@@ -277,14 +281,19 @@ fn unclaimSignals() void {
 
 const Recipient = enum { only_roc, process_group };
 
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
 /// The kernel itself sends these signals only on behalf of a terminal, to its
-/// whole foreground process group. That includes the children.
-fn recipientOf(info: *const posix.siginfo_t) Recipient {
+/// whole foreground process group. That includes the children. But when the
+/// terminal goes away, SIGHUP goes to the leader of its session alone, and to
+/// the process group only once the leader has ended.
+fn recipientOf(signal: posix.SIG, info: *const posix.siginfo_t) Recipient {
     const from_kernel = if (comptime builtin.os.tag.isDarwin() or builtin.os.tag == .freebsd)
         info.pid == 0
     else
         info.code > 0;
-    return if (from_kernel) .process_group else .only_roc;
+    if (!from_kernel) return .only_roc;
+    return if (signal == .HUP and getsid(0) == std.c.getpid()) .only_roc else .process_group;
 }
 
 fn handleSignal(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
@@ -302,7 +311,7 @@ fn handleSignal(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque)
         state.held_back[indexOf(signal).?] = true;
         return;
     }
-    act(signal, recipientOf(info));
+    act(signal, recipientOf(signal, info));
 }
 
 /// Do what a signal asks for. Requires the lock. When that ends Roc, the lock
@@ -416,59 +425,70 @@ const Terminal = struct {
     const exit_process_group = 10;
     const exit_only_roc = 11;
 
-    fn reportRecipient(_: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
-        std.c._exit(switch (recipientOf(info)) {
+    fn reportRecipient(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+        std.c._exit(switch (recipientOf(signal, info)) {
             .process_group => exit_process_group,
             .only_roc => exit_only_roc,
         });
     }
 
     /// Runs in a forked process: take over the terminal, say so on it, and
-    /// exit with who the first SIGINT was sent to.
-    fn waitForInterrupt(path: [*:0]const u8) noreturn {
+    /// exit with who the first signal was sent to.
+    fn waitForSignal(path: [*:0]const u8) noreturn {
         if (std.c.setsid() == -1) std.c._exit(1);
         const fd = std.c.open(path, .{ .ACCMODE = .RDWR });
         if (fd == -1) std.c._exit(2);
         if (std.c.ioctl(fd, posix.T.IOCSCTTY, @as(c_int, 0)) == -1) std.c._exit(3);
-        posix.sigaction(.INT, &.{
+        for ([_]posix.SIG{ .INT, .HUP }) |signal| posix.sigaction(signal, &.{
             .handler = .{ .sigaction = &reportRecipient },
             .mask = posix.sigemptyset(),
             .flags = posix.SA.SIGINFO,
         }, null);
         if (std.c.write(fd, "r", 1) != 1) std.c._exit(4);
-        // Never outlive a test that failed to interrupt this process.
+        // Never outlive a test that failed to signal this process.
         _ = std.c.alarm(30);
         while (true) _ = pause();
     }
 };
 
-test "an interrupt typed in a terminal is told apart from one sent to Roc alone" {
+test "a signal is passed on only when the terminal did not send it to the children too" {
     if (comptime is_windows) return error.SkipZigTest;
 
-    for ([_]Recipient{ .process_group, .only_roc }) |recipient| {
-        const master = Terminal.posix_openpt(@bitCast(posix.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
+    const Source = enum { typed_interrupt, sent_interrupt, closed_terminal };
+    for ([_]Source{ .typed_interrupt, .sent_interrupt, .closed_terminal }) |source| {
+        const master = Terminal.posix_openpt(@bitCast(posix.O{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }));
         try std.testing.expect(master != -1);
-        defer _ = std.c.close(master);
+        var master_open = true;
+        defer if (master_open) {
+            _ = std.c.close(master);
+        };
         try std.testing.expectEqual(0, Terminal.grantpt(master));
         try std.testing.expectEqual(0, Terminal.unlockpt(master));
         const path = Terminal.ptsname(master).?;
 
         const pid = std.c.fork();
         try std.testing.expect(pid != -1);
-        if (pid == 0) Terminal.waitForInterrupt(path);
+        if (pid == 0) {
+            _ = std.c.close(master);
+            Terminal.waitForSignal(path);
+        }
 
         var ready: [1]u8 = undefined;
         try std.testing.expectEqual(1, std.c.read(master, &ready, 1));
-        switch (recipient) {
-            .process_group => try std.testing.expectEqual(1, std.c.write(master, "\x03", 1)),
-            .only_roc => try posix.kill(pid, .INT),
+        switch (source) {
+            .typed_interrupt => try std.testing.expectEqual(1, std.c.write(master, "\x03", 1)),
+            .sent_interrupt => try posix.kill(pid, .INT),
+            .closed_terminal => {
+                _ = std.c.close(master);
+                master_open = false;
+            },
         }
 
         var status: c_int = undefined;
         try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
-        const expected: u8 = switch (recipient) {
-            .process_group => Terminal.exit_process_group,
-            .only_roc => Terminal.exit_only_roc,
+        const expected: u8 = switch (source) {
+            .typed_interrupt => Terminal.exit_process_group,
+            .sent_interrupt, .closed_terminal => Terminal.exit_only_roc,
         };
         try std.testing.expect(posix.W.IFEXITED(@bitCast(status)));
         try std.testing.expectEqual(expected, posix.W.EXITSTATUS(@bitCast(status)));

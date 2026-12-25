@@ -638,6 +638,7 @@ const CustomCase = enum {
     issue_14415_signal_ends_app_dev,
     issue_14415_signal_ends_app_speed,
     issue_14415_signal_ends_watch_child,
+    issue_14415_signal_ends_effectful_test,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -1032,6 +1033,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_14415_signal_ends_app_dev,
         .issue_14415_signal_ends_app_speed,
         .issue_14415_signal_ends_watch_child,
+        .issue_14415_signal_ends_effectful_test,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -3929,9 +3931,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by SIGTERM or SIGHUP (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by SIGTERM or SIGHUP (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by SIGTERM or SIGHUP", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (dev)", .backend = .dev, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the app ends when roc is ended by a signal (speed)", .backend = .speed, .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_app_speed } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running check ends when roc check --watch is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_watch_child } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14415: the running effectful test ends when roc test is ended by a signal", .skip = .{ .windows = "Windows has no SIGTERM or SIGHUP" }, .body = .{ .custom = .issue_14415_signal_ends_effectful_test } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -8469,6 +8472,7 @@ fn runCustomCase(
         .issue_14415_signal_ends_app_dev => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=dev" }),
         .issue_14415_signal_ends_app_speed => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .{ .run = "--opt=speed" }),
         .issue_14415_signal_ends_watch_child => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .watch_check),
+        .issue_14415_signal_ends_effectful_test => customIssue14415SignalEndsChild(io, allocator, &env, &timer, timeout_ms, .effectful_test),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -9341,11 +9345,32 @@ const Issue14415Command = union(enum) {
     run: []const u8,
     /// `roc check --watch main.roc`
     watch_check,
+    /// `roc test main.roc`, running an effectful expect
+    effectful_test,
 };
 
+/// Whether an effectful expect that `roc test` is running has printed `text`.
+/// Its output is collected in a file in the scratch directory of its `roc`.
+fn issue14415EffectfulTestPrinted(io: std.Io, allocator: Allocator, cache_root: []const u8, text: []const u8) bool {
+    const tmp_path = std.fs.path.join(allocator, &.{ cache_root, "tmp" }) catch return false;
+    defer allocator.free(tmp_path);
+    var tmp_dir = std.Io.Dir.cwd().openDir(io, tmp_path, .{ .iterate = true }) catch return false;
+    defer tmp_dir.close(io);
+    var entries = tmp_dir.iterate();
+    while (entries.next(io) catch return false) |entry| {
+        const stdout_path = std.fs.path.join(allocator, &.{ entry.name, "isolated-0", "stdout" }) catch return false;
+        defer allocator.free(stdout_path);
+        const printed = tmp_dir.readFileAlloc(io, stdout_path, allocator, .limited(1024 * 1024)) catch continue;
+        defer allocator.free(printed);
+        if (std.mem.find(u8, printed, text) != null) return true;
+    }
+    return false;
+}
+
 // Repro for https://github.com/roc-lang/roc/issues/14415
-// When `roc` is ended by SIGTERM or SIGHUP, the process it started (the app of
-// `roc main.roc`, or the check of `roc check --watch`) must end too.
+// When `roc` is ended by a signal, the process it started (the app of
+// `roc main.roc`, the check of `roc check --watch`, or the effectful test of
+// `roc test`) must end too.
 fn customIssue14415SignalEndsChild(
     io: std.Io,
     allocator: Allocator,
@@ -9368,10 +9393,12 @@ fn customIssue14415SignalEndsChild(
         return customInfraFailure(allocator, timer, "failed to allocate wrapper path: {}", .{err});
     defer allocator.free(wrapper_path);
 
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = switch (command) {
-        .run => issue_14415_app_source,
-        .watch_check => issue_14415_endless_check_source,
-    } }) catch |err| return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+    const platform_absolute = absoluteFromProjectRoot(allocator, "test/fx-open/platform/main.roc") catch |err|
+        return customInfraFailure(allocator, timer, "failed to locate platform: {}", .{err});
+    defer allocator.free(platform_absolute);
+    const platform_path = std.fs.path.relative(allocator, project_root_path, null, work_dir, platform_absolute) catch |err|
+        return customInfraFailure(allocator, timer, "failed to locate platform: {}", .{err});
+    defer allocator.free(platform_path);
 
     if (command == .watch_check) {
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wrapper_path, .data = issue_14415_watch_wrapper_source }) catch |err|
@@ -9383,11 +9410,16 @@ fn customIssue14415SignalEndsChild(
 
     const run_argv = [_][]const u8{ roc_binary_path, if (command == .run) command.run else "", "--no-cache", app_path };
     const watch_argv = [_][]const u8{ wrapper_path, "check", "--watch", "--no-cache", app_path };
-    const argv: []const []const u8 = if (command == .run) &run_argv else &watch_argv;
+    const test_argv = [_][]const u8{ roc_binary_path, "test", "--no-cache", app_path };
+    const argv: []const []const u8 = switch (command) {
+        .run => &run_argv,
+        .watch_check => &watch_argv,
+        .effectful_test => &test_argv,
+    };
 
-    var survived_term = false;
-    var survived_hup = false;
-    for ([_]posix.SIG{ .TERM, .HUP }, [_]*bool{ &survived_term, &survived_hup }) |signal, survived| {
+    const signals = [_]posix.SIG{ .TERM, .HUP, .INT };
+    var survived: [signals.len]bool = @splat(false);
+    for (signals, &survived) |signal, *child_survived| {
         const started_path = std.fmt.allocPrint(allocator, "{s}/started-{t}", .{ work_dir, signal }) catch |err|
             return customInfraFailure(allocator, timer, "failed to allocate started path: {}", .{err});
         defer allocator.free(started_path);
@@ -9397,12 +9429,46 @@ fn customIssue14415SignalEndsChild(
         case_env_map.put("ROC_WATCH_CHILD_STARTED", started_path) catch |err|
             return customInfraFailure(allocator, timer, "failed to set started path: {}", .{err});
 
+        // The path names this case and signal, so no other test prints it.
+        const effectful_source = std.fmt.allocPrint(allocator,
+            \\app [main!] {{ pf: platform "{s}" }}
+            \\
+            \\import pf.Stdout
+            \\
+            \\main! = |_args| Ok({{}})
+            \\
+            \\expect! {{
+            \\    Stdout.line!("{s}")
+            \\    var $n = 0.U64
+            \\    while True {{ $n = $n.plus_wrap(1) }}
+            \\    True
+            \\}}
+            \\
+        , .{ platform_path, started_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to render app: {}", .{err});
+        defer allocator.free(effectful_source);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = switch (command) {
+            .run => issue_14415_app_source,
+            .watch_check => issue_14415_endless_check_source,
+            .effectful_test => effectful_source,
+        } }) catch |err| return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
         const started_file = std.Io.Dir.cwd().createFile(io, started_path, .{}) catch |err|
             return customInfraFailure(allocator, timer, "failed to create started file: {}", .{err});
         defer started_file.close(io);
         const stderr_file = std.Io.Dir.cwd().createFile(io, stderr_path, .{}) catch |err|
             return customInfraFailure(allocator, timer, "failed to create stderr file: {}", .{err});
         defer stderr_file.close(io);
+
+        // Every process that `roc` starts inherits this pipe's read end, so it
+        // has no reader left exactly when `roc` and all of them have ended.
+        var pipe_fds: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&pipe_fds) != 0)
+            return customInfraFailure(allocator, timer, "failed to create stdin pipe", .{});
+        const stdin_reader: std.Io.File = .{ .handle = pipe_fds[0], .flags = .{ .nonblocking = false } };
+        const stdin_pipe: std.Io.File = .{ .handle = pipe_fds[1], .flags = .{ .nonblocking = false } };
+        defer stdin_pipe.close(io);
+        _ = std.c.fcntl(stdin_pipe.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
 
         // An ignored signal stays ignored across exec, so `roc` must start
         // with the default action even when this runner ignores the signal.
@@ -9416,19 +9482,16 @@ fn customIssue14415SignalEndsChild(
             .argv = argv,
             .cwd = .{ .path = work_dir },
             .environ_map = &case_env_map,
-            .stdin = .pipe,
+            .stdin = .{ .file = stdin_reader },
             .stdout = if (command == .run) .{ .file = started_file } else .ignore,
             .stderr = .{ .file = stderr_file },
             .pgid = 0,
         });
         posix.sigaction(signal, &inherited_action, null);
+        stdin_reader.close(io);
         const child = spawned catch |err|
             return customInfraFailure(allocator, timer, "roc spawn error: {}", .{err});
 
-        // `roc` and the process it starts share the read end of this pipe, so
-        // it has no reader left exactly when both have ended.
-        const stdin_pipe = child.stdin.?;
-        defer stdin_pipe.close(io);
         const roc_pid = child.id.?;
         var roc_reaped = false;
         defer {
@@ -9441,6 +9504,7 @@ fn customIssue14415SignalEndsChild(
                 return customInfraFailure(allocator, timer, "failed to read started file: {}", .{err});
             defer allocator.free(started);
             if (std.mem.find(u8, started, "started") != null) break;
+            if (command == .effectful_test and issue14415EffectfulTestPrinted(io, allocator, caseCacheRoot(env.dirs), started_path)) break;
 
             roc_reaped = harness.waitpid(roc_pid, std.c.W.NOHANG).pid == roc_pid;
             if (roc_reaped or childCommandTimeoutMs(timer, timeout_ms) == null) {
@@ -9467,11 +9531,11 @@ fn customIssue14415SignalEndsChild(
         var poll_fds = [_]posix.pollfd{.{ .fd = stdin_pipe.handle, .events = 0, .revents = 0 }};
         const ready = posix.poll(&poll_fds, grace_ms) catch |err|
             return customInfraFailure(allocator, timer, "failed to poll stdin pipe: {}", .{err});
-        survived.* = ready == 0;
+        child_survived.* = ready == 0;
     }
 
-    if (survived_term or survived_hup) {
-        return customFailure(allocator, timer, "the process started by roc kept running after roc was ended (by SIGTERM: {}, by SIGHUP: {})", .{ survived_term, survived_hup });
+    for (signals, survived) |signal, child_survived| {
+        if (child_survived) return customFailure(allocator, timer, "the process started by roc kept running after roc was ended by SIG{t}", .{signal});
     }
     return null;
 }

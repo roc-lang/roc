@@ -38907,7 +38907,7 @@ hot-reloading host; until launch, Ctrl+C still interrupts compilation.
 SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
 when it is sent to Roc's process ID alone. The app does not receive such a
 signal by itself, so Roc passes it on. Roc does not pass on a signal the
-terminal sent, because the app already has it. SIGKILL cannot be handled, so it
+terminal sent to the whole process group, because the app already has it. SIGKILL cannot be handled, so it
 ends only Roc.
 
 ## Signals And Child Processes
