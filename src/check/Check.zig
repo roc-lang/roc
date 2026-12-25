@@ -1425,8 +1425,11 @@ scratch_replay_shape: std.ArrayListUnmanaged(u8) = .empty,
 scratch_replay_shape_vars: collections.DenseMapUnmanaged(Var, u32) = .empty,
 /// Replay sources whose whole nested requirement tree has settled.
 dispatch_replay_ready: std.AutoHashMapUnmanaged(u32, void) = .empty,
-/// Edges whose target concrete dispatch replay selected.
+/// Edges whose target concrete dispatch replay selected, in edge order.
 dispatch_replayed_edges: std.ArrayListUnmanaged(u32) = .empty,
+/// The edge each of `dispatch_replayed_edges` replayed, whose nested
+/// requirements are also its own.
+dispatch_replayed_edge_sources: std.ArrayListUnmanaged(u32) = .empty,
 /// Whole-use replay (design.md): every value use of a constrained scheme
 /// instantiated outside a probe, and the use owning each relation callable
 /// those uses copied or derived.
@@ -1597,12 +1600,17 @@ component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = 
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
-/// The set maps each to the root relation it descends from (`comparisonRoot`).
 component_derived_relations: std.ArrayListUnmanaged(Var) = .empty,
-component_derived_relation_set: std.AutoHashMapUnmanaged(Var, Var) = .empty,
+component_derived_relation_set: std.AutoHashMapUnmanaged(Var, DerivedRelation) = .empty,
 /// The nominal applications whose backing each root comparison or hash has
 /// already derived its component obligations from.
 derived_backings: DerivedBackings = .{},
+/// The closed nominal applications whose every component comparison or hash is
+/// known to succeed wherever it is made (`shareSettledBackings`). Written only
+/// outside solver probes, so never rewound.
+settled_backings: DerivedBackings = .{},
+scratch_settled_relations: std.ArrayListUnmanaged(Var) = .empty,
+scratch_settled_roots: std.AutoHashMapUnmanaged(Var, bool) = .empty,
 /// Scratch for one `derivedBackingKey`, read before the next is written.
 scratch_derived_backing_key: std.ArrayListUnmanaged(u32) = .empty,
 /// The scheme that created each dispatch relation, keyed by the relation's
@@ -2336,6 +2344,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_replay_shape_vars = .scratch,
     .dispatch_replay_ready = .keyed,
     .dispatch_replayed_edges = .keyed,
+    .dispatch_replayed_edge_sources = .keyed,
     .use_instances = .keyed,
     .use_owned_fns = .keyed,
     .use_instance_by_fn_var = .keyed,
@@ -2412,6 +2421,9 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .component_derived_relations = .keyed,
     .component_derived_relation_set = .keyed,
     .derived_backings = .keyed,
+    .settled_backings = .keyed,
+    .scratch_settled_relations = .scratch,
+    .scratch_settled_roots = .scratch,
     .scratch_derived_backing_key = .scratch,
     .dispatch_relation_owners = .keyed,
     .dispatch_relation_owner_log = .keyed,
@@ -3241,14 +3253,24 @@ const DispatchDerivation = struct {
     parent_fn_var: Var,
 };
 
-/// The nominal applications whose derived `is_eq` or `to_hash` a root
-/// comparison or hash already resolves the components of. An application is
-/// named by its declaration and its arguments' resolved roots, so two
-/// occurrences share an entry only when they are the same type over the same
-/// variables. In insertion order, so that a solver probe can rewind them.
+/// A structural comparison or hash whose component obligations have been
+/// derived.
+const DerivedRelation = struct {
+    /// The root relation it descends from (`comparisonRoot`).
+    root: Var,
+    /// The range of `component_derivations` it derived.
+    components_start: u32,
+    components_end: u32,
+};
+
+/// Nominal applications whose derived `is_eq` or `to_hash` has its components
+/// resolved. An application is named by its declaration and its arguments, so
+/// two occurrences share an entry only when they are the same type over the
+/// same variables. In insertion order, so that a solver probe can rewind them.
 const DerivedBackings = struct {
-    /// Every entry's words, end to end: the root relation, the derivation,
-    /// the declaration, and the argument roots.
+    /// Every entry's words, end to end: the root relation whose components
+    /// include them (`derived_backings` only), the derivation, the
+    /// declaration, and each argument's `DerivedBackingArg`.
     words: std.ArrayListUnmanaged(u32) = .empty,
     entries: std.ArrayListUnmanaged(Entry) = .empty,
     index: std.HashMapUnmanaged(u32, void, Context, std.hash_map.default_max_load_percentage) = .empty,
@@ -60436,6 +60458,7 @@ fn replayDispatchTarget(
     });
     self.dispatch_target_instantiation_by_fn_var.putAssumeCapacityNoClobber(constraint.fn_var, raw_index);
     try self.dispatch_replayed_edges.append(self.gpa, raw_index);
+    try self.dispatch_replayed_edge_sources.append(self.gpa, pending_source.edge);
     return method_var;
 }
 
@@ -61433,6 +61456,7 @@ const StaticDispatchDrain = struct {
     /// later, when maybe they've been resolved.
     scratch_top: u32,
     settled_relations_before: usize,
+    derived_backings_before: usize,
     is_numeric_default_pass: bool,
     /// The children a stopped relation appended, which inherit its failure
     /// expression again once the derived-parser validations it queued have
@@ -61756,6 +61780,7 @@ fn beginStaticDispatchDrain(self: *Self, is_numeric_default_pass: bool, start: u
         .index = start,
         .scratch_top = self.scratch_deferred_static_dispatch_constraints.top(),
         .settled_relations_before = self.settled_static_dispatch_constraint_fns.count(),
+        .derived_backings_before = self.derived_backings.len(),
         .is_numeric_default_pass = is_numeric_default_pass,
     };
 }
@@ -61928,6 +61953,9 @@ fn resumeStaticDispatchDrain(
         self.settled_static_dispatch_constraint_fns.count() != drain.settled_relations_before)
     {
         try self.retireResolvedTypeSchemeRequirements();
+    }
+    if (self.probe_depth == 0 and !self.commit_probe_active) {
+        try self.shareSettledBackings(drain.derived_backings_before);
     }
     return .done;
 }
@@ -63446,7 +63474,8 @@ fn deriveStructuralEqHashComponentObligations(
     try self.component_derived_relations.ensureUnusedCapacity(self.gpa, 1);
     const derived = try self.component_derived_relation_set.getOrPut(self.gpa, parent_constraint.fn_var);
     if (derived.found_existing) return;
-    derived.value_ptr.* = root;
+    const components_start: u32 = @intCast(self.component_derivations.items.len);
+    derived.value_ptr.* = .{ .root = root, .components_start = components_start, .components_end = components_start };
     self.component_derived_relations.appendAssumeCapacity(parent_constraint.fn_var);
     const saved_scheme_root = self.active_scheme_root;
     self.active_scheme_root = self.dispatchRelationOwner(parent_constraint.fn_var);
@@ -63454,6 +63483,7 @@ fn deriveStructuralEqHashComponentObligations(
     var visited = self.reach_marks.acquire();
     defer self.reach_marks.release(&visited);
     try self.varDeriveComponentObligations(dispatcher_var, derivation, &visited, env, region, parent_constraint, root, owner);
+    self.component_derived_relation_set.getPtr(parent_constraint.fn_var).?.components_end = @intCast(self.component_derivations.items.len);
 }
 
 /// The relation at the root of `fn_var`'s derivation lineage. Everything
@@ -63464,14 +63494,25 @@ fn comparisonRoot(self: *const Self, fn_var: Var) Var {
     while (true) {
         guard.tick();
         // A relation whose components are derived recorded its root then.
-        if (self.component_derived_relation_set.get(current)) |root| return root;
+        if (self.component_derived_relation_set.get(current)) |derived| return derived.root;
         current = self.dispatchDerivationParent(current) orelse return current;
     }
 }
 
-/// Write to `key` the words naming `nominal`'s entry in
-/// `derived_backings` for the comparison or hash at `root`, or return null for
-/// a nominal with no declaration.
+/// How a `DerivedBackings` entry names one argument of its application, as a
+/// kind word and an identity word.
+const DerivedBackingArg = enum(u32) {
+    /// A nominal type without arguments, named by its declaration, so every
+    /// occurrence of the type has the same name.
+    closed,
+    /// Any other type, named by its resolved root.
+    root,
+};
+
+/// Write to `key` the words naming `nominal`'s entry in `derived_backings` for
+/// the comparison or hash at `root`, or return null for a nominal with no
+/// declaration. The words after the first name its entry in
+/// `settled_backings`.
 fn derivedBackingKey(
     self: *Self,
     root: Var,
@@ -63482,17 +63523,109 @@ fn derivedBackingKey(
     const decl_idx = self.types.lookupNominalDecl(nominal) orelse return null;
     key.clearRetainingCapacity();
     try key.appendSlice(self.gpa, &.{ @backingInt(root), @backingInt(derivation), @backingInt(decl_idx) });
-    for (self.types.sliceNominalArgs(nominal)) |arg| try key.append(self.gpa, @backingInt(self.types.resolveVar(arg).var_));
+    for (self.types.sliceNominalArgs(nominal)) |arg| {
+        const words: [2]u32 = if (self.closedNominalDecl(arg)) |decl|
+            .{ @backingInt(DerivedBackingArg.closed), @backingInt(decl) }
+        else
+            .{ @backingInt(DerivedBackingArg.root), @backingInt(self.types.resolveVar(arg).var_) };
+        try key.appendSlice(self.gpa, &words);
+    }
     return key.items;
 }
 
-/// Whether the comparison or hash `fn_var` descends from already resolves
-/// every component of `nominal`'s derived method. A recursive type reaches
-/// itself this way through a component with its own method (`List`), whose
-/// `where` clause requires the recursive type's derived method again.
+/// The declaration of the nominal type without arguments that `var_` is, or
+/// null for any other type.
+fn closedNominalDecl(self: *const Self, var_: Var) ?types_mod.NominalDecl.Idx {
+    const content = self.types.resolveThroughAliases(var_).desc.content;
+    const nominal = content.unwrapNominalType() orelse return null;
+    if (types_mod.Store.getNominalArgsRange(nominal).count != 0) return null;
+    return self.types.lookupNominalDecl(nominal);
+}
+
+/// Whether every argument the `derived_backings` entry `key` names is a type
+/// without variables.
+fn derivedBackingIsClosed(key: []const u32) bool {
+    var index: usize = 3;
+    while (index < key.len) : (index += 2) {
+        if (key[index] != @backingInt(DerivedBackingArg.closed)) return false;
+    }
+    return true;
+}
+
+/// Whether every component of `nominal`'s derived method is already resolved
+/// for the comparison or hash `fn_var` descends from: by that comparison
+/// itself, or by an earlier one that settled every component for every site. A
+/// recursive type reaches itself this way through a component with its own
+/// method (`List`), whose `where` clause requires the recursive type's derived
+/// method again.
 fn derivedBackingIsCovered(self: *Self, fn_var: Var, derivation: EqHashDerivation, nominal: types_mod.NominalType) Allocator.Error!bool {
     const key = try self.derivedBackingKey(self.comparisonRoot(fn_var), derivation, nominal, &self.scratch_derived_backing_key) orelse return false;
-    return self.derived_backings.contains(key);
+    return self.settled_backings.contains(key[1..]) or self.derived_backings.contains(key);
+}
+
+/// Let later comparisons and hashes skip the closed nominal applications whose
+/// components were resolved since `derived_backings` had `start` entries, when
+/// every relation of the root that resolved them succeeded without selecting a
+/// method of this module. A closed application's components are the same
+/// relations at every site, so they succeed there too. A rejected relation is
+/// reported and retired at each site, a method of this module is referenced by
+/// each site that selects it, and a method that performs effects makes each
+/// site effectful, so those roots' applications are derived again.
+fn shareSettledBackings(self: *Self, start: usize) Allocator.Error!void {
+    std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
+    const end = self.derived_backings.len();
+    if (end <= start) return;
+    const roots = &self.scratch_settled_roots;
+    roots.clearRetainingCapacity();
+    for (start..end) |entry| {
+        const key = self.derived_backings.wordsOf(@intCast(entry));
+        if (!derivedBackingIsClosed(key) or self.settled_backings.contains(key[1..])) continue;
+        const root: Var = @fromBackingInt(key[0]);
+        const judged = try roots.getOrPut(self.gpa, root);
+        if (!judged.found_existing) judged.value_ptr.* = try self.comparisonSettledElsewhere(root);
+        if (judged.value_ptr.*) _ = try self.settled_backings.add(self.gpa, key[1..]);
+    }
+}
+
+/// Whether the comparison or hash at `root` and every relation derived beneath
+/// it have settled without rejection, each selecting a derived method or a
+/// method of another module that performs no effects. The relations form a
+/// tree, so each is visited once.
+fn comparisonSettledElsewhere(self: *Self, root: Var) Allocator.Error!bool {
+    const pending = &self.scratch_settled_relations;
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |fn_var| {
+        if (!self.settled_static_dispatch_constraint_fns.contains(fn_var)) return false;
+        if (self.types.varStaticDispatchRejected(fn_var)) return false;
+        if (self.component_derived_relation_set.get(fn_var)) |derived| {
+            for (self.component_derivations.items[derived.components_start..derived.components_end]) |component| {
+                try pending.append(self.gpa, component.child_fn_var);
+            }
+        }
+        if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
+            if (self.dispatch_target_instantiations.items[raw_index].target_env == self.cir) return false;
+            if (self.types.resolveThroughAliases(fn_var).desc.content.unwrapFuncFull()) |func| {
+                if (func.ext == .effectful) return false;
+            }
+            const requirements = self.dispatch_target_instantiations.items[self.replayedEdgeSource(raw_index)];
+            for (self.dispatch_derivations.items[requirements.derivations_start..requirements.derivations_end]) |requirement| {
+                try pending.append(self.gpa, requirement.child_fn_var);
+            }
+        }
+    }
+    return true;
+}
+
+/// The edge that instantiated the target of edge `raw_index`: the one it
+/// replayed, or itself.
+fn replayedEdgeSource(self: *const Self, raw_index: u32) u32 {
+    const found = std.sort.binarySearch(u32, self.dispatch_replayed_edges.items, raw_index, compareEdges) orelse return raw_index;
+    return self.dispatch_replayed_edge_sources.items[found];
+}
+
+fn compareEdges(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
 }
 
 fn varDeriveComponentObligations(
@@ -63585,6 +63718,7 @@ fn varDeriveComponentObligations(
                     }
                     if (self.nominalIsBuiltinDecl(nominal, .box)) break :blk;
                     if (try self.derivedBackingKey(comparison_root, derivation, nominal, &self.scratch_derived_backing_key)) |key| {
+                        if (self.settled_backings.contains(key[1..])) break :blk;
                         if (!try self.derived_backings.add(self.gpa, key)) break :blk;
                     }
                     const nominal_args = types_mod.Store.getNominalArgsRange(nominal);

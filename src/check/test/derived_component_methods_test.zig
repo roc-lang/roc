@@ -233,3 +233,111 @@ test "a comparison derives each mutually recursive type's components once" {
     }
     for (counts, derived) |count, components| try testing.expectEqual(3 * count, components);
 }
+
+/// How many component relations checking `types` with `count` comparisons,
+/// each in its own function, derives.
+fn componentsDerived(types: []const u8, comparison_type: []const u8, count: usize) TestEnv.TestEnvError!usize {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, types);
+    for (0..count) |i| {
+        try source.print(testing.allocator, "\nsame{d} : {s} -> Bool\nsame{d} = |x| x == x\n", .{ i, comparison_type, i });
+    }
+    var env = try TestEnv.init("Test", source.items);
+    defer env.deinit();
+    try env.assertNoErrors();
+    return env.checker.component_derivations.items.len;
+}
+
+test "comparisons of a type whose components are known to succeed derive them once" {
+    const types =
+        \\Expr(a) := [Leaf(a), Block(List(Stmt(a)))].{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Stmt(a) := [Run(Expr(a)), Names(List(a))].{
+        \\    is_eq : _
+        \\}
+        \\
+    ;
+    const once = try componentsDerived(types, "Expr(Str)", 1);
+    try testing.expect(once > 0);
+    try testing.expectEqual(once, try componentsDerived(types, "Expr(Str)", 5));
+    try testing.expectEqual(once, try componentsDerived(types, "{ expr : Expr(Str), name : Str }", 5));
+}
+
+test "each comparison that selects a method of this module derives its components" {
+    const types =
+        \\Id := { raw : U64 }.{
+        \\    is_eq : Id, Id -> Bool
+        \\    is_eq = |a, b| a.raw == b.raw
+        \\}
+        \\
+        \\User := { ids : List(Id) }.{
+        \\    is_eq : _
+        \\}
+        \\
+    ;
+    const once = try componentsDerived(types, "User", 1);
+    try testing.expect(once > 0);
+    try testing.expectEqual(3 * once, try componentsDerived(types, "User", 3));
+}
+
+test "a comparison is rejected after another comparison of its components succeeds" {
+    var env = try TestEnv.init("Test",
+        \\Fine := { names : List(Str) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Holder(a) := { fine : Fine, values : List(a) }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\Plain := [Plain]
+        \\
+        \\same_fine : Fine -> Bool
+        \\same_fine = |x| x == x
+        \\
+        \\same_names : Holder(Str) -> Bool
+        \\same_names = |x| x == x
+        \\
+        \\same_plain : Holder(Plain) -> Bool
+        \\same_plain = |x| x == x
+    );
+    defer env.deinit();
+    try testing.expectEqual(1, try env.typeProblemCount());
+}
+
+test "every expect that compares a component whose is_eq performs effects is reported" {
+    var noisy = try TestEnv.init("Noisy",
+        \\Noisy := { s : Str }.{
+        \\    make : Str -> Noisy
+        \\    make = |s| { s: s }
+        \\
+        \\    ping! : Str => Str
+        \\    ping! = |s| s
+        \\
+        \\    is_eq : Noisy, Noisy => Bool
+        \\    is_eq = |a, b| Noisy.ping!(a.s) == b.s
+        \\}
+    );
+    defer noisy.deinit();
+    try testing.expectEqual(0, try noisy.typeProblemCount());
+
+    var env = try TestEnv.initWithImport("Test",
+        \\import Noisy
+        \\
+        \\Outer := { noisy : Noisy }.{
+        \\    is_eq : _
+        \\}
+        \\
+        \\outer : Outer
+        \\outer = { noisy: Noisy.make("a") }
+        \\
+        \\expect outer == outer
+        \\
+        \\expect outer == outer
+    , "Noisy", &noisy);
+    defer env.deinit();
+    try testing.expectEqual(2, try env.typeProblemCount());
+}

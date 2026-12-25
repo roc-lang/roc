@@ -18010,9 +18010,14 @@ clause of `List`'s method, is covered by the first, whose relations are
 evaluated by the same root and fail at the same site. The work is therefore
 linear in the components of the types a comparison reaches, where a walk that
 stopped only at repeats on its own lineage would visit every path through a
-group of mutually recursive types. Coverage is never shared between roots,
-because each root's failure and its references to local procedures belong to
-its own site. Growing declarations are invalid and have no backing to open, so
+group of mutually recursive types. A later root skips an application whose
+arguments are all nominal types without arguments of their own once an earlier
+root has resolved it and every relation of that root has settled without
+rejection, selecting no method that performs effects and no method of the
+module being checked: such an application's components are the same relations at
+every site, so they succeed at each. Any other coverage belongs to one root,
+because each root's failure, its effects, and its references to local
+procedures belong to its own site. Growing declarations are invalid and have no backing to open, so
 the applications one walk opens are finitely many. Pinned by
 `src/check/test/derived_component_methods_test.zig`.
 
