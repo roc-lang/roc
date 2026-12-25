@@ -116,9 +116,18 @@ parse_rec = |state| {
 	Shape.parser_for(Fmt.Default)(state)
 }
 
+# The alias spells the record out, and the parser it makes is called at once.
+parse_spelled_out : { name : Str } -> Try({ value : { name : Str }, rest : { name : Str } }, ParseError)
+parse_spelled_out = |state| {
+	Shape : { name : Str }
+	Shape.parser_for(Fmt.Default)(state)
+}
+
 # Every record field is reported missing, as this format lists none.
 expect parse_rec({ name: "x" }) == Err(MissingRequiredField("name"))
 
 expect make_parser(5.U64)({ name: "x" }) == Err(MissingRequiredField("name"))
 
 expect make_parser("y")({ name: "x" }) == Err(MissingRequiredField("name"))
+
+expect parse_spelled_out({ name: "x" }) == Err(MissingRequiredField("name"))

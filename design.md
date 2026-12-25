@@ -9850,7 +9850,11 @@ every application of the type the scheme holds, including those in a
 requirement the scheme carries (a codec requirement naming a body-local
 format), and the generalizer ranks an application over all its arguments, so
 an application inside the body is no more general than the body's
-variables. Source types never write context arguments and printed types and
+variables. A body-local alias lists no context: its backing names the
+enclosing functions' variables directly, and the generalizer ranks an alias
+over its backing as well as its arguments. An alias of a function's variable is
+therefore generalized exactly when that variable is, and each use of the
+function's scheme owns its copy of both. Source types never write context arguments and printed types and
 diagnostics never show them (`Store.nominalDeclaredArgs`); arity checks and
 argument positions read the declared arguments, and a context argument is an
 invariant position. The escape rule (Body-Local Types Stay In Their Context)

@@ -608,16 +608,13 @@ pub const Generalizer = struct {
             // owns its copy (design.md "Uncommitted Tag Tails"). Every
             // other empty record or tag union is ground.
             .field_presence, .empty_record, .empty_tag_union => return try self.settledRank(desc_idx, if (word.flags().uncommitted_tag_tail) group_rank else .outermost),
-            // THEORY: we don't need to descend into the backing type. Everything
-            // in the alias RHS is either a reference to an arg (already visited
-            // via the args below) or a concrete type (which resolves to
-            // `outermost` on its own, so it can't raise the rank). Traversing the
-            // backing var would therefore be redundant—the rank is just the max
-            // over the args.
-            .alias => return try self.pushOverArgs(fill, self.store.sliceAliasAllArgs(self.store.aliasAt(desc_idx))),
+            // An alias declared in a function body can name the function's own
+            // type variables in its backing without listing them as args, so
+            // an alias ranks over its backing as well as its args.
+            .alias => return try self.pushOverArgs(fill, self.store.sliceVars(self.store.aliasAt(desc_idx).vars.nonempty)),
             .tuple => return try self.pushOverArgs(fill, self.store.sliceVars(self.store.tupleAt(desc_idx).elems)),
-            // Same as .alias: don't descend into the backing type, take
-            // the max over the args.
+            // Everything a nominal type's backing names is one of its args,
+            // context variables included, or a concrete type.
             .nominal_type => return try self.pushOverArgs(fill, self.store.sliceNominalArgs(self.store.nominalAt(desc_idx))),
             .fn_pure, .fn_effectful, .fn_unbound => {
                 const func = self.store.funcAt(desc_idx);
@@ -652,7 +649,7 @@ pub const Generalizer = struct {
 
     /// Rank reduction shared by applied containers (aliases, nominal types,
     /// tuples): the container contributes nothing itself, so its rank is the
-    /// max over its args. Seed at `generalized` (the max-identity) and let the
+    /// max over its args, among which an alias counts its backing. Seed at `generalized` (the max-identity) and let the
     /// args raise it—seeding at `outermost` would floor the result there even
     /// when every arg is already generalized, wrongly blocking generalization of
     /// the type that uses the container. No args means a ground type, which sits
@@ -1083,6 +1080,35 @@ test "issue 13204 - structural rank adjustment does not quantify an escaped cont
     try std.testing.expectEqual(Rank.generalized, store.resolveVar(owned).desc.rank);
 }
 
+test "issue 14378 - an alias ranks over the variables only its backing names" {
+    const gpa = std.testing.allocator;
+    var store = try TypesStore.initCapacity(gpa, 16, 8);
+    defer store.deinit();
+    var pool = try VarPool.init(gpa);
+    defer pool.deinit();
+    try pool.pushRank();
+    try pool.pushRank();
+    var gen = try Generalizer.init(gpa, &store);
+    defer gen.deinit(gpa);
+
+    const ident: types.TypeIdent = .{ .ident_idx = @bitCast(@as(u32, 1)) };
+    const captured = try store.freshFromContentWithRank(.{ .flex = types.Flex.init() }, .outermost);
+    const own = try store.freshFromContentWithRank(.{ .flex = types.Flex.init() }, pool.current_rank);
+    const ground = try store.freshFromContentWithRank(.{ .structure = .empty_record }, pool.current_rank);
+    const over_captured = try store.freshFromContentWithRank(try store.mkAlias(ident, captured, &.{}, @fromBackingInt(1)), pool.current_rank);
+    const over_own = try store.freshFromContentWithRank(try store.mkAlias(ident, own, &.{}, @fromBackingInt(1)), pool.current_rank);
+    const over_ground = try store.freshFromContentWithRank(try store.mkAlias(ident, ground, &.{}, @fromBackingInt(1)), pool.current_rank);
+    try pool.addVarToRank(captured, .outermost);
+    for ([_]Var{ own, ground, over_captured, over_own, over_ground }) |var_| {
+        try pool.addVarToRank(var_, pool.current_rank);
+    }
+
+    try gen.generalize(&pool, pool.current_rank);
+    try std.testing.expectEqual(Rank.outermost, store.resolveVar(over_captured).desc.rank);
+    try std.testing.expectEqual(Rank.generalized, store.resolveVar(over_own).desc.rank);
+    try std.testing.expectEqual(Rank.outermost, store.resolveVar(over_ground).desc.rank);
+}
+
 test "generalize - effect cycles inherit the enclosing traversal rank" {
     const gpa = std.testing.allocator;
     const outer: Rank = @fromBackingInt(@intCast(2));
@@ -1136,7 +1162,7 @@ test "generalize - effect cycles inherit the enclosing traversal rank" {
 // Depth pin for rank adjustment. Generalization visits every var the
 // instantiator produced, and instantiation depth is bounded only by heap, so
 // this walk must be too. A 40,000-element chain of tuples—a position rank
-// adjustment does descend, unlike alias and nominal backing vars—is past what
+// adjustment does descend, unlike nominal backing vars—is past what
 // a per-node native frame can hold on any ordinary 8 MiB stack: the recursive
 // walk this replaced segfaulted on exactly this chain.
 test "generalize - adjusts a spine deeper than any native-stack budget" {

@@ -69106,10 +69106,16 @@ fn stepParseSettle(
                 const dispatcher = self.instantiation_dispatchers.items[idx];
                 if (dispatcher.deferred_enqueued or dispatcher.constraints.len() == 0) continue;
                 if (self.types.resolveVar(dispatcher.dispatcher_var).desc.content == .flex) continue;
+                // A copied requirement belongs to the use that copied it.
+                // Unification attributes the copies it grounds the same way
+                // (`adoptUnifyScratch`), so a copy both queue settles once.
                 try self.enqueueDeferredDispatchConstraint(env, .{
                     .var_ = dispatcher.dispatcher_var,
                     .constraints = dispatcher.constraints,
-                    .failure_expr = failure_expr_idx,
+                    .failure_expr = if (dispatcher.instantiation_expr.get()) |expr_idx|
+                        .some(@backingInt(expr_idx))
+                    else
+                        failure_expr_idx,
                 }, .{ .recorded = dispatcher.owner_group_index.get() });
                 self.instantiation_dispatchers.items[idx].deferred_enqueued = true;
                 settle.appended = true;
