@@ -17,7 +17,7 @@ Lib :: [].{
         parser_for : _
     }
 
-    Message(a) :: { body : a, note : Loud }.{
+    Message(a) :: Box(Loud).{
         encoder_for : _
     }
 }
