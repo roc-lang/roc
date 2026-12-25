@@ -2059,6 +2059,13 @@ checker recovery. The recovery rules:
   `match`; the branch patterns after it are checked for their own errors but
   not related to the scrutinee. A branch pattern never binds a `var`
   (canonicalization rejects one), so the pattern's class is its own.
+- A `match` owns the relation between the names its alternatives bind the
+  same way. Once an alternative is related to the scrutinee, its names share
+  the scrutinee's class, so relating two alternatives' names poisons neither.
+  A rejected alternative binds nothing, so its names are related to no other
+  alternative's. When two valid alternatives give one name conflicting types,
+  the conflict is reported and retires the `match`, and no later pattern is
+  related to the scrutinee.
 - A pattern can also be rejected by a judgment made after its check: a
   literal pattern whose conversion fails, or a record-destructure binder that
   the kind-directed judgment cannot relate to its field (a closed nested
@@ -2083,6 +2090,11 @@ checker recovery. The recovery rules:
   literal expression whose conversion fails is not a pattern owner: it
   becomes a runtime error itself, like the source of any other rejected
   dispatch.
+- A list pattern whose item patterns' types do not unify is rejected: they
+  state no one item type, so no list type built from them is related to the
+  matched value. The value keeps its own type, so a name matched this way stays
+  usable, and the report about the items is not withdrawn as the consequence
+  of an erroneous value.
 - A source literal's conversion, and every requirement derived from it, fails
   at the literal's own occurrences (every literal merged into its relation),
   whichever unification grounded the literal's type and whichever queued
