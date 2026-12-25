@@ -196,3 +196,29 @@ test "unannotated methods that pass on call results select targets in proportion
     // Six methods make five times the calls of three.
     try std.testing.expect(large <= 10 * small);
 }
+
+/// How many targets checking selects for the method `name` in `source`.
+fn selectionsOf(source: []const u8, name: []const u8) TestEnv.TestEnvError!usize {
+    var env = try TestEnv.initOpen("Test", source);
+    defer env.deinit();
+    try env.assertNoErrors();
+    var count: usize = 0;
+    for (env.checker.dispatch_target_instantiations.items) |edge| {
+        if (std.mem.eql(u8, env.checker.cir.getIdent(edge.method_name), name)) count += 1;
+    }
+    return count;
+}
+
+test "every encoder of a nested list whose element literal is undecided selects its target" {
+    const annotated = try selectionsOf(
+        \\nested : List(List(List(Str)))
+        \\nested = [[["deep"]]]
+        \\result = Json.to_str(nested)
+    , "encoder_for");
+    const undecided = try selectionsOf(
+        \\result = Json.to_str([[["deep"]]])
+    , "encoder_for");
+    // One for each of the three lists.
+    try std.testing.expect(annotated >= 3);
+    try std.testing.expectEqual(annotated, undecided);
+}
