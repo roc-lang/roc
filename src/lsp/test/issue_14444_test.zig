@@ -186,7 +186,7 @@ fn expectOnlyFreeNameAccepted(
         },
         .rejected => |reason| switch (reason) {
             .name_already_in_scope, .changes_resolution => {},
-            else => {
+            .not_a_local_binding, .bad_new_name, .scope_unavailable, .declaration_not_isolated, .ambiguous_method => {
                 std.debug.print("rename refused for an unrelated reason: {any}\n", .{reason});
                 return error.TestUnexpectedResult;
             },

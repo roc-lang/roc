@@ -455,7 +455,7 @@ pub const SyntaxChecker = struct {
         const drained = session.drained_reports orelse return &.{};
         for (drained) |entry| {
             if (std.mem.eql(u8, entry.abs_path, session.absolute_path)) {
-                return source_symbols.ErrorSite.fromReports(self.allocator, entry.reports);
+                return source_symbols.ErrorSite.fromReports(self.allocator, entry.abs_path, entry.reports);
             }
         }
         return &.{};

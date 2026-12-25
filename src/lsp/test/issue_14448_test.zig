@@ -92,7 +92,7 @@ fn expectRenameRefused(source: []const u8, expected_warnings: usize) integration
         },
         .rejected => |reason| switch (reason) {
             .ambiguous_method, .changes_resolution => {},
-            else => {
+            .not_a_local_binding, .bad_new_name, .name_already_in_scope, .scope_unavailable, .declaration_not_isolated => {
                 std.debug.print("rename refused for an unrelated reason: {any}\n", .{reason});
                 return error.TestUnexpectedResult;
             },

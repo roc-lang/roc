@@ -55,14 +55,26 @@ pub const ErrorSite = struct {
     title: []const u8,
     /// Null for an error that is about the document as a whole.
     region: ?base.RegionInfo,
+    /// Whether `region` is in the document, not in the source of another
+    /// module the error highlights, such as its platform's.
+    in_document: bool,
 
-    /// The errors among `reports`. Caller owns the result.
-    pub fn fromReports(allocator: Allocator, reports: []const reporting.Report) Allocator.Error![]ErrorSite {
+    /// The errors among the `reports` about the document at `path`. Caller
+    /// owns the result.
+    pub fn fromReports(allocator: Allocator, path: []const u8, reports: []const reporting.Report) Allocator.Error![]ErrorSite {
         var result: std.ArrayList(ErrorSite) = .empty;
         errdefer result.deinit(allocator);
         for (reports) |*report| {
             if (!report.severity.isError()) continue;
-            try result.append(allocator, .{ .title = report.title, .region = report.getRegionInfo() });
+            const location = report.getLocation() orelse {
+                try result.append(allocator, .{ .title = report.title, .region = null, .in_document = false });
+                continue;
+            };
+            try result.append(allocator, .{
+                .title = report.title,
+                .region = location.region,
+                .in_document = if (location.filename) |filename| std.mem.eql(u8, filename, path) else false,
+            });
         }
         return result.toOwnedSlice(allocator);
     }
@@ -305,40 +317,53 @@ pub const Index = struct {
         const new = try sortedErrors(self.allocator, candidate.env.common.source, after, null);
         defer self.allocator.free(new);
         for (old, new) |a, b| {
-            if (a.start != b.start or a.end != b.end or !std.mem.eql(u8, a.title, b.title)) return false;
+            if (LocatedError.order(a, b) != .eq) return false;
         }
         return true;
     }
 
     const LocatedError = struct {
-        start: u32,
-        end: u32,
+        in_document: bool,
+        /// Byte offsets in the document, or a line and a column elsewhere.
+        start: [2]u32,
+        end: [2]u32,
         title: []const u8,
 
+        fn order(a: LocatedError, b: LocatedError) std.math.Order {
+            return std.math.order(@intFromBool(a.in_document), @intFromBool(b.in_document))
+                .differ() orelse std.mem.order(u32, &a.start, &b.start)
+                .differ() orelse std.mem.order(u32, &a.end, &b.end)
+                .differ() orelse std.mem.order(u8, a.title, b.title);
+        }
+
         fn lessThan(_: void, a: LocatedError, b: LocatedError) bool {
-            if (a.start != b.start) return a.start < b.start;
-            if (a.end != b.end) return a.end < b.end;
-            return std.mem.lessThan(u8, a.title, b.title);
+            return order(a, b) == .lt;
         }
     };
 
-    /// `errors` in source order, moved to where `edit_` puts them.
+    /// `errors` in a fixed order, those in the document moved to where `edit_`
+    /// puts them.
     fn sortedErrors(allocator: Allocator, source: []const u8, errors: []const ErrorSite, edit_: ?*const Edit) Allocator.Error![]LocatedError {
         var line_starts = try base.RegionInfo.findLineStarts(allocator, source);
         defer line_starts.deinit(allocator);
+        const lines = line_starts.items();
         const result = try allocator.alloc(LocatedError, errors.len);
         for (errors, result) |err, *located| {
-            var region = Region.zero();
-            if (err.region) |info| {
-                // Report positions count lines and columns from 1.
-                const lines = line_starts.items();
-                region = Region.from_raw_offsets(
-                    lines[info.start_line_idx - 1] + info.start_col_idx - 1,
-                    lines[info.end_line_idx - 1] + info.end_col_idx - 1,
-                );
-                if (edit_) |change| region = change.mapRegion(region);
+            located.* = .{ .in_document = err.in_document, .start = .{ 0, 0 }, .end = .{ 0, 0 }, .title = err.title };
+            const info = err.region orelse continue;
+            if (!err.in_document) {
+                located.start = .{ info.start_line_idx, info.start_col_idx };
+                located.end = .{ info.end_line_idx, info.end_col_idx };
+                continue;
             }
-            located.* = .{ .start = region.start.offset, .end = region.end.offset, .title = err.title };
+            // Report positions count lines and columns from 1.
+            var region = Region.from_raw_offsets(
+                lines[info.start_line_idx - 1] + info.start_col_idx - 1,
+                lines[info.end_line_idx - 1] + info.end_col_idx - 1,
+            );
+            if (edit_) |change| region = change.mapRegion(region);
+            located.start = .{ 0, region.start.offset };
+            located.end = .{ 0, region.end.offset };
         }
         std.mem.sort(LocatedError, result, {}, LocatedError.lessThan);
         return result;
