@@ -650,10 +650,10 @@ pub const Generalizer = struct {
     /// Rank reduction shared by applied containers (aliases, nominal types,
     /// tuples): the container contributes nothing itself, so its rank is the
     /// max over its args, among which an alias counts its backing. Seed at
-    /// `generalized` (the max-identity) and let the args raise it—seeding at `outermost` would floor the result there even
-    /// when every arg is already generalized, wrongly blocking generalization of
-    /// the type that uses the container. No args means a ground type, which sits
-    /// at `outermost`.
+    /// `generalized` (the max-identity) and let the args raise it—seeding at
+    /// `outermost` would floor the result there even when every arg is already
+    /// generalized, wrongly blocking generalization of the type that uses the
+    /// container. No args means a ground type, which sits at `outermost`.
     fn pushOverArgs(self: *Self, fill: RankFill, args: []const Var) std.mem.Allocator.Error!?Rank {
         if (args.len == 0) return try self.settledRank(fill.desc_idx, Rank.outermost);
         self.rank_frames.appendAssumeCapacity(.{ .over_args = .{ .fill = fill, .args = args } });
