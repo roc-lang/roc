@@ -100,7 +100,7 @@ EndOfFile,
 		(e-num (value "42")))
 	(s-let
 		(p-assign (ident "a"))
-		(e-call (constraint-fn-var 222)
+		(e-call (constraint-fn-var 230)
 			(e-lookup-external
 				(builtin))
 			(e-lookup-local

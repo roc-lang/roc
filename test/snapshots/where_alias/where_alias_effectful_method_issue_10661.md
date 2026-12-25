@@ -120,7 +120,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "value")))
-			(e-dispatch-call (method "run!") (constraint-fn-var 254)
+			(e-dispatch-call (method "run!") (constraint-fn-var 265)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "value"))))

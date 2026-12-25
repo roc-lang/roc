@@ -236,7 +236,7 @@ NO CHANGE
 				(ty-lookup (name "I64") (builtin)))))
 	(d-let
 		(p-assign (ident "count"))
-		(e-call (constraint-fn-var 295)
+		(e-call (constraint-fn-var 304)
 			(e-lookup-external
 				(builtin))
 			(e-lookup-local

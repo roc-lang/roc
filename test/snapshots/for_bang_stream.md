@@ -410,7 +410,7 @@ top_level = {
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 331)
+							(e-dispatch-call (method "plus") (constraint-fn-var 340)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -468,7 +468,7 @@ top_level = {
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 391)
+							(e-dispatch-call (method "plus") (constraint-fn-var 394)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))

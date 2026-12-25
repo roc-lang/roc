@@ -89,7 +89,7 @@ NO CHANGE
 						(p-assign (ident "robot"))))
 				(fields
 					(field (name "y")
-						(e-dispatch-call (method "plus") (constraint-fn-var 234)
+						(e-dispatch-call (method "plus") (constraint-fn-var 249)
 							(receiver
 								(e-field-access
 									(receiver
@@ -113,7 +113,7 @@ NO CHANGE
 	(s-expect
 		(e-structural-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 236)
+				(e-call (constraint-fn-var 252)
 					(e-lookup-local
 						(p-assign (ident "advance")))
 					(e-record

@@ -100,8 +100,8 @@ pub const StaticDescs = struct {
     /// The procedure each static callable enters, from its reservation on.
     callable_procs: std.AutoHashMapUnmanaged(ExportIndex, LIR.LirProcSpecId) = .empty,
     next_unfilled: usize = 0,
-    /// The root callable of each static dictionary tree, by its root.
-    dictionary_trees: std.StringHashMapUnmanaged(ExportIndex) = .empty,
+    /// The root callable of each static dictionary graph, by its root.
+    dictionary_graphs: std.StringHashMapUnmanaged(ExportIndex) = .empty,
     /// Whether the producer records of immutable capture edges are kept
     /// (`captured_callables`, `captured_records`): in a program that stores
     /// function values, and in a unit whose function metadata is recorded.
@@ -233,7 +233,7 @@ pub const StaticDescs = struct {
         for (self.captured_records.items) |record| self.allocator.free(record.elems);
         self.captured_records.deinit(self.allocator);
         self.captured_record_ordinals.deinit(self.allocator);
-        freeKeys(self.allocator, &self.dictionary_trees);
+        freeKeys(self.allocator, &self.dictionary_graphs);
         var groups = self.groups.iterator();
         while (groups.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -918,16 +918,16 @@ pub const StaticDescs = struct {
     }
 
     /// An immortal erased callable of `override`'s entry, through
-    /// `staticDictionaryTree`.
+    /// `staticDictionaryGraph`.
     fn staticCallable(self: *StaticDescs, owner: u32, index: u32, override: @FieldType(lower.NominalOverride, "procedure")) Allocator.Error!ExportIndex {
-        return try self.staticDictionaryTree(owner, index, .{ .target = .{
+        return try self.staticDictionaryGraph(owner, index, .{ .target = .{
             .target = override.target,
             .instance = .{ .bound = override.bound, .requirements = override.dicts },
         } }, override.entry);
     }
 
-    /// The static dictionary of the closed requirement tree `root`
-    /// (`Program.dictionaryTree`): each target an immortal erased callable of
+    /// The static dictionary of the closed requirement graph `root`
+    /// (`Program.dictionaryGraph`): each target an immortal erased callable of
     /// its dictionary entry (`root_entry` for a target root, which may name
     /// another entry than the target's own), each resolved requirement a
     /// static callable of its structural or crashing method. A target's
@@ -935,11 +935,11 @@ pub const StaticDescs = struct {
     /// its scheme's types, then its dictionaries, then its literal thunks.
     ///
     /// Every callable is reserved before any is filled, so the dictionaries
-    /// of a requirement that reaches itself capture one another. The tree is
+    /// of a requirement that reaches itself capture one another. The graph is
     /// a function of its closed root, so it is emitted once per root: a
     /// dictionary capturing itself is the same static data wherever its root
     /// is asked for, and so are the tables keyed by it.
-    pub fn staticDictionaryTree(self: *StaticDescs, owner: u32, index: u32, root: lower.DictionaryRoot, root_entry: ?WorkerId) Allocator.Error!ExportIndex {
+    pub fn staticDictionaryGraph(self: *StaticDescs, owner: u32, index: u32, root: lower.DictionaryRoot, root_entry: ?WorkerId) Allocator.Error!ExportIndex {
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, @backingInt(collections.OptionalId(WorkerId).of(root_entry)));
@@ -957,29 +957,29 @@ pub const StaticDescs = struct {
                 for (target.instance.requirements) |requirement| try appendRequirementKey(self.allocator, &key, requirement);
             },
         }
-        if (self.dictionary_trees.get(key.items)) |existing| return existing;
+        if (self.dictionary_graphs.get(key.items)) |existing| return existing;
 
         const program_ = self.program();
-        const tree = try program_.dictionaryTree(root);
-        const nodes = try self.allocator.alloc(ExportIndex, tree.len);
+        const graph = (try program_.dictionaryGraph(root)).nodes;
+        const nodes = try self.allocator.alloc(ExportIndex, graph.len);
         defer self.allocator.free(nodes);
-        const thunks = try self.allocator.alloc([]const WorkerId, tree.len);
+        const thunks = try self.allocator.alloc([]const WorkerId, graph.len);
         @memset(thunks, &.{});
         defer {
             for (thunks) |worker_thunks| self.allocator.free(worker_thunks);
             self.allocator.free(thunks);
         }
-        const entries = try self.allocator.alloc(WorkerId, tree.len);
+        const entries = try self.allocator.alloc(WorkerId, graph.len);
         defer self.allocator.free(entries);
-        // Parents precede their children, so each node's module is known by
+        // A target precedes the entries it requires, so each node's module is known by
         // the time its requirements resolve; a requirement root's is its own.
-        const modules = try self.allocator.alloc(types.ModuleIndex, tree.len);
+        const modules = try self.allocator.alloc(types.ModuleIndex, graph.len);
         defer self.allocator.free(modules);
         switch (root) {
             .requirement => |requirement| modules[0] = requirement.module,
             .target => {},
         }
-        for (tree, 0..) |node, position| {
+        for (graph, 0..) |node, position| {
             switch (node.kind) {
                 .target => |target| {
                     entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.targetEntry(target);
@@ -1010,25 +1010,25 @@ pub const StaticDescs = struct {
                         const worker = program_.worker(try program_.crashDictionaryWorker(modules[position], kind)).*;
                         nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
                     },
-                    .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
-                    .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
+                    .derived => types.invariant("a closed requirement graph names a derived codec or map, which checking records with its plan at the dispatch it serves"),
+                    .scope_variable => types.invariant("a closed requirement graph names a scope variable"),
                     .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },
-                .back_edge => |head| nodes[position] = nodes[head],
+                .shared => |head| nodes[position] = nodes[head],
             }
         }
         // A target's dictionary, at the callable type its requirement names:
         // an adapter around the target's entry where the two store the
         // method's signature differently (`Program.storageDifference`), as
         // a body's dictionary of the same requirement is adapted.
-        const adapted = try self.allocator.alloc(ExportIndex, tree.len);
+        const adapted = try self.allocator.alloc(ExportIndex, graph.len);
         defer self.allocator.free(adapted);
-        for (tree, adapted, 0..) |node, *adapted_node, position| {
+        for (graph, adapted, 0..) |node, *adapted_node, position| {
             adapted_node.* = nodes[position];
             const requirement = node.requirement orelse continue;
             const target = switch (node.kind) {
                 .target => |target| target,
-                .back_edge => |head| tree[head].kind.target,
+                .shared => |head| graph[head].kind.target,
                 .resolved => continue,
             };
             const own_ty = try program_.substitute(self.allocator, try program_.targetFormal(target), target.instance.bound);
@@ -1051,10 +1051,10 @@ pub const StaticDescs = struct {
                 .rows => types.invariant("two callable types of a dictionary differ outside the signature of the function it is"),
             }
         }
-        for (tree, 0..) |node, position| {
+        for (graph, 0..) |node, position| {
             const target = switch (node.kind) {
                 .target => |target| target,
-                .resolved, .back_edge => continue,
+                .resolved, .shared => continue,
             };
             var words: std.ArrayList(CaptureWord) = .empty;
             defer words.deinit(self.allocator);
@@ -1075,7 +1075,7 @@ pub const StaticDescs = struct {
         }
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
-        try self.dictionary_trees.put(self.allocator, owned_key, adapted[0]);
+        try self.dictionary_graphs.put(self.allocator, owned_key, adapted[0]);
         return adapted[0];
     }
 

@@ -12920,8 +12920,14 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
         .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
         .str_contains => {
-            // Check if string a contains substring b
-            try self.generateLLStrSearch(args, .contains);
+            // The builtin's Two-Way search keeps the work linear in both strings.
+            const haystack = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+            const needle = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
+            const haystack_fields = try self.loadRocStrFields(haystack);
+            const needle_fields = try self.loadRocStrFields(needle);
+            try self.emitRocStrFields(haystack_fields);
+            try self.emitRocStrFields(needle_fields);
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_contains)));
         },
         .str_starts_with => {
             try self.generateLLStrSearch(args, .starts_with);
@@ -15593,7 +15599,7 @@ fn emitFloatRemainder(self: *Self, vt: ValType) Allocator.Error!void {
     }
 }
 
-const StrSearchMode = enum { contains, starts_with, ends_with };
+const StrSearchMode = enum { starts_with, ends_with };
 
 fn generateLLStrStaticSmallWordCaselessEq(self: *Self, args: anytype) Allocator.Error!void {
     if (args.len != 4) wasmInvariantFmt("WASM/codegen invariant violated: static small-word caseless string compare takes 4 args, got {d}", .{args.len});
@@ -15744,74 +15750,6 @@ fn generateLLStrSearch(self: *Self, args: anytype, mode: StrSearchMode) Allocato
             try self.emitBytewiseCompare(a_end_ptr, b_ptr, b_len, result_local);
 
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-        },
-        .contains => {
-            // contains: search for b as a substring of a
-            // Naive O(n*m): for each position i in [0..a_len-b_len], compare b_len bytes
-            try self.emitSetI32Local(result_local, 0);
-
-            // if b_len == 0, result = true (empty string is always contained)
-            try self.emitLocalGet(b_len);
-            self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            // if a_len >= b_len, search
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            // search_end = a_len - b_len + 1
-            const search_end = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_end);
-
-            const search_i = try self.emitI32ConstToNewLocal(0);
-
-            // block { loop {
-            try self.emitVoidBlock();
-            try self.emitVoidLoop();
-
-            // if search_i >= search_end: break
-            try self.emitLocalGets(.{ search_i, search_end });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitBrIf(1);
-
-            // Compare b_len bytes at a_ptr+search_i vs b_ptr
-            const cand_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_ptr, search_i });
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(cand_ptr);
-
-            const match_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitBytewiseCompare(cand_ptr, b_ptr, b_len, match_local);
-
-            // if match: result = 1, break
-            try self.emitLocalGet(match_local);
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.br) catch return error.OutOfMemory;
-            WasmModule.leb128WriteU32(self.allocator, self.currentCode(), 3) catch return error.OutOfMemory; // break out of block (past loop + block)
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            // search_i++
-            try self.emitLocalGet(search_i);
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_i);
-
-            // br loop
-            try self.emitBr(0);
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end loop
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end block
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if a_len >= b_len
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if b_len == 0
         },
     }
 

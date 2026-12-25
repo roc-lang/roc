@@ -5858,6 +5858,39 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // Checks every snapshot program and a set of generated ones with ground type
+    // sharing on and off (design.md "Shared Ground Types"). Only full CI runs
+    // and people run it: no other step depends on it.
+    const ground_sharing_differential_exe = b.addExecutable(.{
+        .name = "ground-sharing-differential",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzzing/ground_sharing_differential.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(ground_sharing_differential_exe, target);
+    roc_modules.addAll(ground_sharing_differential_exe);
+    ground_sharing_differential_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    ground_sharing_differential_exe.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    ground_sharing_differential_exe.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
+    ground_sharing_differential_exe.step.dependOn(&write_compiled_builtins.step);
+    const run_test_ground_sharing_differential_step = b.step("run-test-ground-sharing-differential", "Check every snapshot and generated program with ground type sharing on and off and require the same reports and types");
+    if (no_bin) {
+        run_test_ground_sharing_differential_step.dependOn(&ground_sharing_differential_exe.step);
+    } else {
+        const run_ground_sharing_differential = b.addRunArtifact(ground_sharing_differential_exe);
+        run_ground_sharing_differential.setCwd(b.path("."));
+        run_ground_sharing_differential.addArg("--scratch-dir");
+        _ = run_ground_sharing_differential.addOutputDirectoryArg("ground-sharing-differential");
+        run_ground_sharing_differential.addArgs(run_args);
+        run_ground_sharing_differential.addPassthruArgs();
+        // The snapshots it reads are not inputs the Run step hashes.
+        run_ground_sharing_differential.has_side_effects = true;
+        run_test_ground_sharing_differential_step.dependOn(&run_ground_sharing_differential.step);
+    }
+
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});
 
     // After every suite is registered, so each report precedes the separator.

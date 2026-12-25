@@ -52543,14 +52543,21 @@ const BodyContext = struct {
             if (!try self.graph.typeIsResolved(request_node)) {
                 try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
             }
+            // Every root of the constant at this type holds one value, so
+            // the read takes the first whose value this program has: stored,
+            // or evaluated by this program. A root of a module whose
+            // evaluation comes after this program's (an app's root, read by
+            // the platform's evaluation) has neither.
+            var found_root = false;
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
                 const root_ty = try self.constantInstanceRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+                found_root = true;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
-                Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
             }
+            if (found_root) Common.invariant("no instance root of a polymorphic constant at a read's type is evaluated before a program that reads it");
         }
         return switch (read) {
             .open_inspect_override => null,

@@ -182,7 +182,7 @@ main = run(Wrap.W(42.U8))
 		(e-lambda
 			(args
 				(p-assign (ident "v")))
-			(e-dispatch-call (method "unwrap") (constraint-fn-var 253)
+			(e-dispatch-call (method "unwrap") (constraint-fn-var 262)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "v"))))

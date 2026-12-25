@@ -52,10 +52,10 @@ NO CHANGE
 		(e-nominal-external
 			(builtin)
 			(e-tag (name "False")))
-		(e-call (constraint-fn-var 248)
+		(e-call (constraint-fn-var 257)
 			(e-lookup-associated-resolved (source "Bool.not") (builtin))
 			(e-tag (name "True")))
-		(e-call (constraint-fn-var 253)
+		(e-call (constraint-fn-var 261)
 			(e-lookup-associated-resolved (source "Bool.not") (builtin))
 			(e-tag (name "False")))
 		(e-if
@@ -70,14 +70,14 @@ NO CHANGE
 		(e-if
 			(if-branches
 				(if-branch
-					(e-call (constraint-fn-var 270)
+					(e-call (constraint-fn-var 277)
 						(e-lookup-associated-resolved (source "Bool.not") (builtin))
 						(e-tag (name "True")))
 					(e-nominal-external
 						(builtin)
 						(e-tag (name "True")))))
 			(if-else
-				(e-call (constraint-fn-var 281)
+				(e-call (constraint-fn-var 287)
 					(e-lookup-associated-resolved (source "Bool.not") (builtin))
 					(e-tag (name "True")))))))
 ~~~
