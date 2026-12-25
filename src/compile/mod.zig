@@ -419,11 +419,14 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13728_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13727_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13580_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14871_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13749_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14067_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13676_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13565_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13611_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13620_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14018_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13753_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13708_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13752_test.zig"));
