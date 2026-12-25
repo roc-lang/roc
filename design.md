@@ -19081,6 +19081,13 @@ identities match; otherwise (a failure inside an inlined FOREIGN
 default) the report highlights the consuming compile-time root locally
 and names the declaring module—display name, or qualified name when
 the bare names collide—with its resolved line/column (`ComptimeOrigin`).
+A crash or a failed `expect` in the finalized module leads with the
+definition whose evaluation failed, because the failing statement may be in
+a function many definitions call. When that statement lies outside the
+definition's own source, the report shows it second (`failure_region`);
+when it lies inside, the report shows only the statement. A hoisted
+pattern root's source is both its pattern and the expression that pattern
+matches. A literal's rejection is reported at the literal alone.
 All four comptime problem kinds route through this one resolution:
 `comptime_crash`; `comptime_expect_failed` (reachable cross-module: an
 inline `expect` in a `??` default fails inside the consumer's root);
@@ -32219,6 +32226,14 @@ access-path mark lands on a representative a deferred read was already
 settled against.
 A root therefore never commits a take on a read that is emitted as an alias of
 a container already holding the root's unit.
+A materialized alias reads the stored unit its representative reads, so it is
+an observation of that unit for every container whose borrowed field read
+lends to the representative, whichever container the alias read is itself
+attributed to: an owned alias observes the field at its definition, where it
+retains the unit, and a borrowed alias at every mention of its own borrow
+forest. The field-take and field-death flows of that container include these
+observations, so neither moves nor releases the field before an alias reads
+it.
 The borrow solve runs before dismantle, so the solution adopts each
 materialized alias before emission: a borrowed alias borrows through its
 representative as a pure same-value alias, and it and every borrow anchored

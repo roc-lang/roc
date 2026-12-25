@@ -22307,6 +22307,74 @@ test "RC field takes through a nested complete projection whose outer read repea
     try testing.expectEqual(first_middle, second_projection_stmt.assign_ref.op.source);
 }
 
+test "RC field death keeps a union field a later owned complete read folds into a taking read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A record of a scalar and a union whose second variant carries a record
+    // of a list and a string. A match on the union takes the list out of
+    // the payload into a join parameter; after the join the union is read
+    // again, owned because it is moved into the result, and so is the
+    // scalar. The second union read is materialized as an owned alias of
+    // the first, which retains the stored union at its definition, so the
+    // record observes the union there and must not release it in the
+    // match's arms although it still reads the scalar afterwards.
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .str },
+    });
+    const tagged_layout = try f.layouts.putTagUnion(&.{ .str, payload_layout });
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tagged_layout },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = tagged_layout },
+        .{ .index = 1, .layout = .i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const record = try f.local(record_layout);
+    const first_union = try f.local(tagged_layout);
+    const discriminant = try f.local(.u32);
+    const payload = try f.local(payload_layout);
+    const taken = try f.local(f.list_i64);
+    const empty = try f.local(f.list_i64);
+    const parts = try f.local(f.list_i64);
+    const second_union = try f.local(tagged_layout);
+    const scalar = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(result);
+    const make_result = try f.assignStruct(result, &.{ second_union, scalar, parts }, ret);
+    const read_scalar = try f.assignRefField(scalar, record, 0, make_result);
+    const project_again = try f.assignRefField(second_union, record, 1, read_scalar);
+    const jump = struct {
+        fn to(fix: *ArcTest, id: LIR.JoinPointId) Allocator.Error!LIR.CFStmtId {
+            return fix.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+        }
+    }.to;
+    const take_arm = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(first_union, 1, 1),
+        .next = try f.assignRefField(taken, payload, 0, try f.setLocal(parts, taken, .initialize_join_param, try jump(&f, join_id))),
+    } }, .test_fixture);
+    const empty_arm = try f.assignList(empty, &.{}, try f.setLocal(parts, empty, .initialize_join_param, try jump(&f, join_id)));
+    const branch = try f.switchStmt(discriminant, take_arm, empty_arm, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, first_union, branch);
+    const project_first = try f.assignRefField(first_union, record, 1, read_discriminant);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{parts}),
+        .body = project_again,
+        .remainder = project_first,
+    } }, .test_fixture);
+    const body = try f.assignCall(record, &.{}, join);
+    _ = try f.addProc(&.{}, body, result_layout);
+
+    try f.run();
+}
+
 test "RC repeated union projections keep their field across a result join" {
     // `model.map(first)` and later `model.map(second)` over a captured
     // `[Fixed(record), Varies(Str)]`: the first match lends the record to
