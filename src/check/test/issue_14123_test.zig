@@ -474,9 +474,11 @@ test "issue 14123: matches on outer method results take linear work" {
         const large = try workOf(shape, 128);
         inline for (@typeInfo(Work).@"struct".field_names) |pass| {
             const works = [_]usize{ @field(small, pass), @field(middle, pass), @field(large, pass) };
-            if (works[2] - works[1] == 2 * (works[1] - works[0])) continue;
-            linear = false;
-            std.debug.print("{t}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ shape, pass, works[0], works[1], works[2] });
+            // Each count can only grow with the program.
+            if (works[2] - works[1] != 2 * (works[1] - works[0])) {
+                linear = false;
+                std.debug.print("{t}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ shape, pass, works[0], works[1], works[2] });
+            }
         }
     }
     try std.testing.expect(linear);
