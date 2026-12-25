@@ -736,8 +736,9 @@ fn compileWithCodeGen(
             gop.value_ptr.* = helper.key;
         }
     }
-    const starts = CodeExcerpt.assembleArranged(CodeGen, allocator, &final, &canonical.set, &procs_by_identity, &helper_keys) catch return CompilationError.OutOfMemory;
-    defer allocator.free(starts);
+    var assembled = CodeExcerpt.assembleArranged(CodeGen, allocator, &final, &canonical.set, &procs_by_identity, &helper_keys) catch return CompilationError.OutOfMemory;
+    defer assembled.deinit(allocator);
+    const starts = assembled.starts;
 
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);
@@ -1030,7 +1031,7 @@ fn encodeObject(
         relocations,
         rodata_relocations,
         .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() },
-        .of(target, codegen.hasRegisterBranches()),
+        .of(target),
         .{
             .line = dwarf_sections.debug_line,
             .abbrev = dwarf_sections.debug_abbrev,
@@ -1102,7 +1103,7 @@ fn buildCompositionImage(
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .of(target, codegen.hasRegisterBranches()), .{
+    const object = ObjectWriter.indexedImageObject(arena_state.allocator(), target, code, rodata, zero_fill_size, symbols, relocations, rodata_relocations, .{ .functions = codegen.getUnwindFunctions(), .marks = codegen.getUnwindMarks() }, .of(target), .{
         .line = dwarf_sections.debug_line,
         .abbrev = dwarf_sections.debug_abbrev,
         .info = dwarf_sections.debug_info,
@@ -1683,8 +1684,9 @@ fn composeWithCodeGen(
     defer procs_by_identity.deinit();
     var helper_keys = CodeExcerpt.HelperKeys.init(allocator);
     defer helper_keys.deinit();
-    const starts = CodeExcerpt.assembleArranged(CodeGen, allocator, &final, &canonical.set, &procs_by_identity, &helper_keys) catch return CompilationError.OutOfMemory;
-    defer allocator.free(starts);
+    var assembled = CodeExcerpt.assembleArranged(CodeGen, allocator, &final, &canonical.set, &procs_by_identity, &helper_keys) catch return CompilationError.OutOfMemory;
+    defer assembled.deinit(allocator);
+    const starts = assembled.starts;
     // A unit image needs every code reference the assembly patched in place
     // rather than emitting a relocation for (an excerpt's references to
     // other excerpts of the object) to know what each piece of code reaches.
@@ -1697,13 +1699,19 @@ fn composeWithCodeGen(
             for (excerpt.refs) |ref| {
                 const edges = final.codeRefEdges(start + ref.site, switch (ref.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 }, starts[ref.target] + ref.delta);
                 patched.edges.appendSlice(allocator, edges.slice()) catch return CompilationError.OutOfMemory;
             }
         }
+        for (assembled.bound_calls) |call| {
+            const edges = final.codeRefEdges(call.site, .call, starts[call.target] + canonical.set.excerpts[call.target].entry);
+            patched.edges.appendSlice(allocator, edges.slice()) catch return CompilationError.OutOfMemory;
+        }
+        const landing_edges = final.landingStubEdges(allocator) catch return CompilationError.OutOfMemory;
+        defer allocator.free(landing_edges);
+        patched.edges.appendSlice(allocator, landing_edges) catch return CompilationError.OutOfMemory;
     }
     var symbols = std.ArrayList(SymbolDefinition).empty;
     defer symbols.deinit(allocator);

@@ -97,7 +97,7 @@ pub fn Emit(comptime machine_abi: Abi) type {
         }
 
         /// Emit a 32-bit instruction (little-endian)
-        fn emit32(self: *Self, inst: u32) Allocator.Error!void {
+        pub fn emit32(self: *Self, inst: u32) Allocator.Error!void {
             try self.buf.appendSlice(self.allocator, &@as([4]u8, @bitCast(inst)));
         }
 
@@ -789,6 +789,18 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emit32(encodeMovz64(scratch, lo16, 0));
             try self.emit32(encodeMovk64(scratch, hi16, 1));
             try self.emit32(encodeAddSubRegRegReg64(dst, dst, scratch, subtract));
+        }
+
+        /// The encoding of `BR Xn`.
+        pub fn encodeBr(rn: GeneralReg) u32 {
+            return 0xD61F0000 | (@as(u32, rn.enc()) << 5);
+        }
+
+        /// The encoding of `RET Xn`: a branch to the address in a register
+        /// that Branch Target Identification never checks, so it may land
+        /// where there is no landing pad.
+        pub fn encodeRetReg(rn: GeneralReg) u32 {
+            return 0xD65F0000 | (@as(u32, rn.enc()) << 5);
         }
 
         /// BR Xn (branch to the address in a register)

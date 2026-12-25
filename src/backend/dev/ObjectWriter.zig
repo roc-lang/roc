@@ -141,18 +141,15 @@ pub fn indexedImageObject(
 /// only when every input makes it, so an object without code claims it too
 /// on a target that uses BTI.
 pub const BranchTargets = enum {
-    /// The object makes no claim: its target does not use BTI, or its code
-    /// holds a register-routed branch whose target may lack a landing pad.
+    /// The object makes no claim: its target does not use BTI.
     unguarded,
     /// Every indirect branch into the object's code lands on a landing pad,
-    /// and the code branches through a register to none that lacks one.
+    /// and so does every one its code makes that BTI checks.
     guarded,
 
-    /// The claim for code on `target` that holds a register-routed branch
-    /// sequence (veneer, extern stub, far inline call) when
-    /// `register_branches`.
-    pub fn of(target: RocTarget, register_branches: bool) BranchTargets {
-        return if (target.usesBranchTargetIdentification() and !register_branches) .guarded else .unguarded;
+    /// The claim of the dev backend's code for `target`.
+    pub fn of(target: RocTarget) BranchTargets {
+        return if (target.usesBranchTargetIdentification()) .guarded else .unguarded;
     }
 };
 

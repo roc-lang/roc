@@ -19209,9 +19209,48 @@ fn aarch64ExecutableClaimsBti(bytes: []const u8) ElfReadError!bool {
     return false;
 }
 
+/// Refcounted lists and strings, closures called through values, recursion,
+/// and builtin callbacks: every kind of call the dev backend makes.
+const issue_13939_calls_app =
+    \\Tree : [Leaf, Node(Tree, I64, Tree)]
+    \\
+    \\insert : Tree, I64 -> Tree
+    \\insert = |tree, n|
+    \\    match tree {
+    \\        Leaf => Node(Leaf, n, Leaf)
+    \\        Node(left, value, right) =>
+    \\            if n < value {
+    \\                Node(insert(left, n), value, right)
+    \\            } else {
+    \\                Node(left, value, insert(right, n))
+    \\            }
+    \\    }
+    \\
+    \\to_list : Tree -> List(I64)
+    \\to_list = |tree|
+    \\    match tree {
+    \\        Leaf => []
+    \\        Node(left, value, right) => to_list(left).append(value).concat(to_list(right))
+    \\    }
+    \\
+    \\adders : List(I64) -> List((I64 -> I64))
+    \\adders = |amounts| amounts.map(|amount| |n| n + amount)
+    \\
+    \\main! = |_| {
+    \\    names = ["seven", "three", "nine"].map(|name| name.concat("!"))
+    \\    sorted = to_list([7, 3, 9, 1].fold(Leaf, insert))
+    \\    total = adders(sorted).fold(0.I64, |sum, add| add(sum))
+    \\    echo!("${Str.join_with(names, " ")} ${Str.join_with(sorted.map(|n| n.to_str()), ",")} ${total.to_str()}")
+    \\    Ok({})
+    \\}
+    \\
+;
+
 /// Every way `roc build` makes an AArch64 Linux executable (LLVM, the dev
 /// backend's object linked by LLD, and the fast dev link) gives it the BTI
-/// property, so the loader enforces landing pads. Where the program can run
+/// property, so the loader enforces landing pads. The dev backend's do too
+/// when code is too large for direct branches, which a compiler with
+/// developer diagnostics is told every program is. Where the program can run
 /// (natively, or under `qemu-aarch64 -cpu max` on an x86_64 host with QEMU
 /// installed) it runs with enforcement on.
 fn customAarch64ElfBtiExecutables(
@@ -19224,14 +19263,17 @@ fn customAarch64ElfBtiExecutables(
     if (!DefaultPlatformTarget.arm64musl.canBuildOnHost()) return null;
     const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "issue_13939_bti_run.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = issue_13939_calls_app }) catch |err|
         return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
 
-    const Mode = struct { name: []const u8, args: []const []const u8 };
+    const Mode = struct { name: []const u8, args: []const []const u8, env: []const EnvPair = &.{} };
+    const short_reach: []const EnvPair = &.{.{ .name = "ROC_ARM64_BRANCH_REACH", .value = "4096" }};
     const modes = [_]Mode{
         .{ .name = "speed", .args = &.{"--opt=speed"} },
         .{ .name = "dev_fast_link", .args = &.{"--opt=dev"} },
         .{ .name = "dev_object", .args = &.{ "--opt=dev", "--specialize=yes" } },
+        .{ .name = "dev_fast_link_far", .args = &.{"--opt=dev"}, .env = short_reach },
+        .{ .name = "dev_object_far", .args = &.{ "--opt=dev", "--specialize=yes" }, .env = short_reach },
     };
     for (modes) |mode| {
         const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, mode.name }) catch |err|
@@ -19243,6 +19285,7 @@ fn customAarch64ElfBtiExecutables(
         if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
             .args = args,
             .roc_file = app_path,
+            .env = mode.env,
             .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
         })) |failure| return failure;
 
@@ -19255,14 +19298,16 @@ fn customAarch64ElfBtiExecutables(
         const argv: []const []const u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64)
             &.{output_path}
         else if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
-            &.{ "qemu-aarch64", "-cpu", "max", output_path }
+            // QEMU places a static PIE's heap where it cannot grow unless
+            // it reserves the address space.
+            &.{ "qemu-aarch64", "-R", "0x4000000000", "-cpu", "max", output_path }
         else
             continue;
         const run = std.process.run(allocator, io, .{ .argv = argv }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return customInfraFailure(allocator, timer, "{s}: failed to run the executable: {}", .{ mode.name, err }),
         };
-        if (run.term != .exited or run.term.exited != 0 or !std.mem.eql(u8, run.stdout, "Hello, World!")) {
+        if (run.term != .exited or run.term.exited != 0 or !std.mem.eql(u8, run.stdout, "seven! three! nine! 1,3,7,9 20")) {
             return customFailure(allocator, timer, "{s}: with BTI enforced the executable ended {any}, stdout {s}, stderr {s}", .{ mode.name, run.term, run.stdout, run.stderr });
         }
     }

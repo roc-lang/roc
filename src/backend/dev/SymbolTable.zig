@@ -11,12 +11,18 @@ pub const Id = enum(u32) { _ };
 
 /// Whether a symbol's name means the same thing in every program, which
 /// decides whether code referring to it can be cached and linked into
-/// another program. See design.md, "Object Symbol Names".
+/// another program, and whether it is known to start with a landing pad.
+/// See design.md, "Object Symbol Names" and "Branch Target Identification".
 pub const Scope = enum {
     /// Named by content or by a fixed interface: procedures, refcount
-    /// helpers, builtins, host and hosted functions, compile-time hooks, and
-    /// data named by content.
+    /// helpers, host and hosted functions, compile-time hooks, and data
+    /// named by content.
     shared,
+    /// A function of the objects Roc's own build compiles for programs: a
+    /// builtin or a Boxy runtime entry point. Its name is a fixed interface,
+    /// and on a target that uses Branch Target Identification it starts
+    /// with a landing pad.
+    support,
     /// Meaningful only in the program whose code declared it: the value in a
     /// static-data slot and the evaluator's cell holding its address.
     program,

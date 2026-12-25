@@ -1013,6 +1013,17 @@ pub const View = struct {
         return if (self.header.bti_feature_offset == 0) null else self.header.bti_feature_offset;
     }
 
+    /// The four bytes of code at the address of one of the host's functions.
+    pub fn instructionAt(self: View, vaddr: u64) *const [4]u8 {
+        for (0..self.header.shnum) |index| {
+            const record = self.section(@intCast(index));
+            if (record.type == SHT_NOBITS or vaddr < record.addr or vaddr - record.addr >= record.size) continue;
+            if (record.flags & SHF_ALLOC == 0) continue;
+            return self.host()[@intCast(record.offset + (vaddr - record.addr))..][0..4];
+        }
+        @import("base").invariant("fast dev link invariant violated: no section of the host holds its function at 0x{x}", .{vaddr});
+    }
+
     /// Whether the host is an AArch64 executable rather than an x86_64 one.
     pub fn arm64(self: View) bool {
         return readU16(self.host(), 18) == EM_AARCH64;

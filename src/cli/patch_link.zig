@@ -7,8 +7,8 @@
 //!
 //! The app region is two segments: one read-and-execute segment holding
 //! the `provides` windows and every image's code block (text, then its
-//! read-only data, without the atoms the program does not reach, then on
-//! AArch64 a veneer per import, `jump_window`, then the call frame
+//! read-only data, without the atoms the program does not reach, after a
+//! veneer per import on AArch64, `jump_window`), then the call frame
 //! information of the host and the placed code with its index,
 //! `eh_frame_link.zig`), and one read-write segment
 //! holding every image's data and zero-fill. Every reference left in an
@@ -221,23 +221,35 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer gpa.free(places);
     @memset(places, .{});
     defer for (places) |place| if (place.atoms.len != 0) gpa.free(place.atoms);
+    // The output keeps the host's Branch Target Identification claim only
+    // when every placed image makes it too (design.md "Branch Target
+    // Identification"). Stored pool images hold only data.
+    const guarded = host.btiFeatureOffset() != null and for (order.items) |index| {
+        if (!images.items[index].view.branchTargetIdentification()) break false;
+    } else true;
+    const branch_reach = assumedBranchReach();
+    var landings: Landings = .{};
+    defer landings.deinit(gpa);
+    if (guarded) try landings.plan(gpa, images.items, walk.states, order.items, branch_reach);
     // Fixed provide windows open the app region; section-backed windows
     // are in the host, independently of whether it is an executable.
     var rx_size: u64 = if (host.hasWindowSections()) 0 else std.mem.alignForward(u64, provide_count * host_prelink.provide_window, page_size);
     for (order.items) |index| {
         const view = images.items[index].view;
-        rx_size = std.mem.alignForward(u64, rx_size, page_size);
+        // An image's veneers and landing stubs end where its block starts,
+        // which is where its code does, so the size of its data never puts
+        // them out of its branches' reach.
+        const veneers_size: u64 = if (arm64) view.imports().len * jump_window.veneer_size else 0;
+        const landings_size = landings.countOf(index) * jump_window.landing_stub_size;
+        rx_size = std.mem.alignForward(u64, rx_size + veneers_size + landings_size, page_size);
         places[index].block = host_prelink.app_base + rx_size;
+        places[index].landings = places[index].block - landings_size;
+        places[index].veneers = places[index].landings - veneers_size;
         const compact = try compactAtoms(gpa, view, reached_atoms[index]);
         places[index].atoms = compact.offsets;
         places[index].block_size = compact.size;
         timing.hole_bytes += view.block().len - compact.size;
         rx_size += compact.size;
-        if (arm64) {
-            rx_size = std.mem.alignForward(u64, rx_size, 4);
-            places[index].veneers = host_prelink.app_base + rx_size;
-            rx_size += view.imports().len * jump_window.veneer_size;
-        }
     }
     // A position-independent image's dynamic relocation table, the host's entries then
     // one relative relocation per absolute word the app holds, follows the
@@ -484,10 +496,13 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     // every symbol entry, then every patch site, which writes into bytes
     // the first wave copied.
     const fan_out_started = now(std_io);
-    var veneered_app_branch: std.atomic.Value(bool) = .init(false);
     const context: Context = .{
         .out = mapped,
-        .veneered_app_branch = &veneered_app_branch,
+        .host = host,
+        .states = walk.states,
+        .guarded = guarded,
+        .landings = &landings,
+        .branch_reach = branch_reach,
         .images = images.items,
         .places = places,
         .resolved = resolved,
@@ -581,6 +596,11 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         }
         @memcpy(records_out[records_out.len - eh_frame_link.terminator.len ..], &eh_frame_link.terminator);
     }
+    for (landings.slots.keys(), landings.slots.values()) |target, slot| {
+        const place = places[target.image];
+        const address = place.landings + @as(u64, slot) * jump_window.landing_stub_size;
+        jump_window.writeLandingStub(mapped[@intCast(context.fileOffsetOf(address))..][0..jump_window.landing_stub_size], address, place.symbolAddress(images.items[target.image].view, target.symbol));
+    }
     try fanout.runTasks(gpa, executor, Task, copies.items);
     try fanout.runTasks(gpa, executor, Task, patches.items);
     for (copies.items) |task| timing.bytes_written += task.bytes;
@@ -664,15 +684,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         std.mem.writeInt(u64, entry[40..48], eh_frame_hdr_size, .little);
         std.mem.writeInt(u64, entry[48..56], 4, .little);
     }
-    // The output keeps the host's Branch Target Identification claim only
-    // when every placed image makes it too and no veneer branches through a
-    // register into the app region's code, which a dev backend procedure
-    // reached only by direct branches enters without a landing pad
-    // (design.md "Branch Target Identification"). Stored pool images hold
-    // only data.
     if (host.btiFeatureOffset()) |feature_offset| {
-        var guarded = !veneered_app_branch.load(.monotonic);
-        for (order.items) |index| guarded = guarded and images.items[index].view.branchTargetIdentification();
         if (!guarded) {
             const word = mapped[@intCast(feature_offset)..][0..4];
             std.mem.writeInt(u32, word, std.mem.readInt(u32, word, .little) & ~@as(u32, gnu_property.GNU_PROPERTY_AARCH64_FEATURE_1_BTI), .little);
@@ -716,6 +728,75 @@ const BlockCode = struct {
     }
 };
 
+/// The direct branch reach the link assumes. The developer-diagnostic
+/// variable `ROC_ARM64_BRANCH_REACH` lowers it so that programs of any size
+/// link through veneers and landing stubs.
+fn assumedBranchReach() u64 {
+    const text = base.dev_diagnostics.get(.arm64_branch_reach) orelse return jump_window.branch_reach;
+    const bytes = std.fmt.parseInt(u64, text, 10) catch std.debug.panic("ROC_ARM64_BRANCH_REACH must be an unsigned integer, not {s}", .{text});
+    return @min(bytes, jump_window.branch_reach);
+}
+
+/// The landing stubs of a program that claims Branch Target Identification
+/// and is too large for every branch between its images to be direct: one
+/// beside the block of the image that defines it for each function without
+/// a landing pad that another image branches to, where that function's far
+/// callers' veneers land.
+const Landings = struct {
+    /// Each such function's stub among its image's.
+    slots: std.AutoArrayHashMapUnmanaged(SymbolRef, u32) = .empty,
+    /// How many each image has, by image; empty when the program needs none.
+    counts: []u32 = &.{},
+
+    fn plan(self: *Landings, gpa: Allocator, images: []const ImageInput, states: []const ?unit_walk.Walk.State, order: []const u32, branch_reach: u64) Allocator.Error!void {
+        // Each import adds at most one landing stub, to some image.
+        var span: u64 = 0;
+        for (order) |index| {
+            const view = images[index].view;
+            span += view.block().len + view.imports().len * (jump_window.veneer_size + jump_window.landing_stub_size) + 2 * page_size;
+        }
+        if (span < branch_reach) return;
+        self.counts = try gpa.alloc(u32, images.len);
+        @memset(self.counts, 0);
+        for (order) |index| {
+            const view = images[index].view;
+            const state = states[index].?;
+            for (state.targets, view.imports()) |target, import| {
+                const found = switch (target) {
+                    .app => |found| found,
+                    .host, .missing, .pool => continue,
+                };
+                if (!jump_window.importNeedsVeneer(view, import, state.atoms)) continue;
+                const target_view = images[found.image].view;
+                if (startsWithLandingPad(target_view, found.symbol)) continue;
+                // An image with this much code has functions a stub beside
+                // its block cannot reach.
+                if (target_view.textSize() >= jump_window.branch_reach / 2) continue;
+                const slot = try self.slots.getOrPut(gpa, found);
+                if (slot.found_existing) continue;
+                slot.value_ptr.* = self.counts[found.image];
+                self.counts[found.image] += 1;
+            }
+        }
+    }
+
+    fn deinit(self: *Landings, gpa: Allocator) void {
+        self.slots.deinit(gpa);
+        gpa.free(self.counts);
+    }
+
+    fn countOf(self: *const Landings, image: u32) u64 {
+        return if (self.counts.len == 0) 0 else self.counts[image];
+    }
+};
+
+/// Whether the function `symbol_index` of an image starts with a landing pad.
+fn startsWithLandingPad(view: UnitImage.View, symbol_index: u32) bool {
+    const symbol = view.symbols()[symbol_index];
+    std.debug.assert(@as(UnitImage.Region, @fromBackingInt(symbol.region)) == .block); // a branch's target is code
+    return jump_window.isLandingPad(view.block()[@intCast(symbol.value)..][0..4]);
+}
+
 const Place = struct {
     block: u64 = 0,
     /// The size of the image's compacted block: its reached atoms, in
@@ -726,6 +807,8 @@ const Place = struct {
     atoms: []collections.OptionalU32 = &.{},
     /// On AArch64, the image's veneers, one per import in import order.
     veneers: u64 = 0,
+    /// On AArch64, the landing stubs of the image's functions (`Landings`).
+    landings: u64 = 0,
     data: u64 = 0,
     bss: u64 = 0,
     /// The address of the image's kept call frame records
@@ -811,9 +894,13 @@ fn atomAlign(start: u64, block_align: u64) u64 {
 
 const Context = struct {
     out: []u8,
-    /// Set once a branch takes an import's veneer to a target in the app
-    /// region: a register branch to code that may lack a landing pad.
-    veneered_app_branch: *std.atomic.Value(bool),
+    host: host_prelink.View,
+    states: []const ?unit_walk.Walk.State,
+    /// Whether the output claims Branch Target Identification.
+    guarded: bool,
+    landings: *const Landings,
+    /// The direct reach assumed of a `B` or `BL`.
+    branch_reach: u64,
     images: []const ImageInput,
     places: []const Place,
     resolved: []const []u64,
@@ -830,6 +917,31 @@ const Context = struct {
     /// For each placed image, each symbol's position among the image's
     /// entries in the output symbol table, absent for an omitted one.
     symbol_slots: []const []const collections.OptionalU32,
+
+    /// Where the veneer of import `import` of a placed image goes, and how
+    /// it enters there.
+    fn veneerTarget(self: *const Context, image: u32, import: usize) struct { address: u64, entry: jump_window.Entry } {
+        const address = self.resolved[image][import];
+        if (!self.guarded) return .{ .address = address, .entry = .checked };
+        const marked = switch (self.states[image].?.targets[import]) {
+            .app => |found| marked: {
+                if (self.landings.slots.get(found)) |slot| return .{
+                    .address = self.places[found.image].landings + @as(u64, slot) * jump_window.landing_stub_size,
+                    .entry = .checked,
+                };
+                break :marked startsWithLandingPad(self.images[found.image].view, found.symbol);
+            },
+            .host => |vaddr| jump_window.isLandingPad(self.host.instructionAt(vaddr)),
+            .missing => unreachable, // a missing host symbol failed the link before layout
+            .pool => unreachable, // a stored constant is never branched to
+        };
+        return .{ .address = address, .entry = if (marked) .checked else .unmarked };
+    }
+
+    /// Whether a branch at `site` takes a direct branch to `target`.
+    fn branchReaches(self: *const Context, site: u64, target: u64) bool {
+        return jump_window.branchReaches(site, target) and @max(site, target) - @min(site, target) < self.branch_reach;
+    }
 
     /// The file offset of an address in the app region's file-backed bytes.
     fn fileOffsetOf(self: *const Context, address: u64) u64 {
@@ -888,11 +1000,12 @@ const Task = struct {
         const place = context.places[image];
         const view = context.images[image].view;
         const atoms_reached = context.reached_atoms[image];
-        for (context.resolved[image], view.imports(), 0..) |target, import, index| {
+        for (view.imports(), 0..) |import, index| {
             if (!jump_window.importNeedsVeneer(view, import, atoms_reached)) continue;
             const address = place.veneers + index * jump_window.veneer_size;
+            const target = context.veneerTarget(image, index);
             // The app region is within 4 GiB of the host.
-            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], address, target)) {
+            if (!jump_window.writeVeneer(context.out[@intCast(context.fileOffsetOf(address))..][0..jump_window.veneer_size], address, target.address, target.entry)) {
                 base.invariant("fast dev link invariant violated: the veneer for {s} cannot reach its target", .{view.name(import.name)});
             }
         }
@@ -969,9 +1082,8 @@ const Task = struct {
             // veneer; the app region is within reach of the host and of
             // itself for every other kind, and debug sections within 32-bit
             // offsets.
-            if (kind == .branch26 and imported and !jump_window.branchReaches(site_address, @intCast(value))) {
+            if (kind == .branch26 and imported and !context.branchReaches(site_address, @intCast(value))) {
                 if (site.addend != 0) base.invariant("fast dev link invariant violated: a veneered branch has an addend", .{});
-                if (value >= host_prelink.app_base) context.veneered_app_branch.store(true, .monotonic);
                 value = @intCast(place.veneers + site.target * jump_window.veneer_size);
             }
             if (!UnitImage.applySite(field, kind, value, site_address)) {

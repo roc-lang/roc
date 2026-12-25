@@ -338,7 +338,14 @@ pub const SymbolicRefTarget = union(enum) {
 /// Producer-selected encoding, preserved rather than recovered from machine bytes.
 /// `jump` is an AArch64 `B` to a procedure's entry: the branch a
 /// frame-replacing call ends with.
-pub const SymbolicRefForm = enum { call, inline_call, addr, jump };
+pub const SymbolicRefForm = enum { call, addr, jump };
+
+/// The most bytes placing code can add for one branch to a target out of
+/// direct reach: a veneer behind its own branch over it.
+pub const max_far_branch_bytes = 4 + aarch64.CodeGen(.aarch64_aapcs).pcrel_veneer_bytes;
+/// The bytes of one landing stub.
+pub const landing_stub_bytes = aarch64.CodeGen(.aarch64_aapcs).landing_stub_bytes;
+
 /// An unresolved code reference with placement-relative metadata.
 pub const SymbolicReference = struct {
     site: u32,
@@ -12565,27 +12572,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// code is shifted by deferred-prologue proc compilation.
         fn emitCallToOffset(self: *Self, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
             const current = self.codegen.currentOffset();
-
-            // Record this call so we can re-patch it after body shifts
-            try self.internal_call_patches.append(self.allocator, .{
-                .call_offset = current,
-                .target_offset = target_offset,
-            });
-            const form: CodeRefForm = switch (isa) {
-                .aarch64 => switch (try self.codegen.emitDirectCall(target_offset)) {
-                    .call => .call,
-                    .inline_call => .inline_call,
-                },
+            const direct = switch (isa) {
+                .aarch64 => try self.codegen.emitDirectCall(target_offset),
                 .x86_64 => block: {
                     // x86_64: CALL rel32
                     // Offset is relative to instruction after the call (current + 5)
                     const rel_offset: i32 = @intCast(@as(i64, @intCast(target_offset)) - @as(i64, @intCast(current)));
                     const call_rel = rel_offset - 5;
                     try self.codegen.emit.call(@bitCast(call_rel));
-                    break :block .call;
+                    break :block true;
                 },
             };
-            try self.code_refs.append(self.allocator, .{ .site = current, .form = form, .target = ref_target });
+            if (direct) {
+                // Record this call so we can re-patch it after body shifts
+                try self.internal_call_patches.append(self.allocator, .{
+                    .call_offset = current,
+                    .target_offset = target_offset,
+                });
+            } else switch (isa) {
+                .aarch64 => {
+                    // The code generator re-patches a far call itself.
+                    try self.codegen.emitFarCall(target_offset);
+                    try self.logBranchIsland(current + 4);
+                },
+                .x86_64 => unreachable, // an x86_64 call always reaches its target directly
+            }
+            try self.code_refs.append(self.allocator, .{ .site = current, .form = .call, .target = ref_target });
         }
 
         /// After deferred-prologue proc compilation shifts its body by prepending a prologue,
@@ -17066,7 +17078,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         fn builtinSymbol(self: *Self, function: BuiltinFn) Allocator.Error!SymbolTable.Id {
             if (self.builtin_symbols.get(function)) |symbol| return symbol;
-            const symbol = try self.codegen.symbols.intern(self.allocator, function.symbolName(), .shared);
+            const symbol = try self.codegen.symbols.intern(self.allocator, function.symbolName(), .support);
             try self.builtin_symbols.put(function, symbol);
             return symbol;
         }
@@ -18625,7 +18637,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.spillAllVectorLocals();
             switch (self.generation_mode) {
                 .native_execution => try builder.call(@intFromPtr(&@field(boxy_runtime.exports, name))),
-                .shim_execution, .object_file => try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, name, .shared), &self.codegen),
+                .shim_execution, .object_file => try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, name, .support), &self.codegen),
             }
             self.last_call_return_offset = builder.return_offset.?;
         }
@@ -24979,7 +24991,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .site = reference.site,
                 .form = switch (reference.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 },
@@ -24997,7 +25008,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .aarch64 => switch (reference.form) {
                     .call => try self.codegen.registerAssembledBranchVeneer(reference.site, .call, if (reference.veneer) |veneer| @as(usize, veneer) else null),
                     .jump => try self.codegen.registerAssembledBranchVeneer(reference.site, .jump, if (reference.veneer) |veneer| @as(usize, veneer) else null),
-                    .inline_call, .addr => {},
+                    .addr => {},
                 },
                 .x86_64 => {},
             }
@@ -25021,12 +25032,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .rc_helper => |name| self.spliced_helper_offsets.get(name) orelse
                         base.invariant("unresolved independent machine-code fragment target: helper {s}", .{name}),
                 };
-                try self.patchAssembledRef(reference.site, switch (reference.form) {
-                    .call => .call,
-                    .inline_call => .inline_call,
-                    .addr => .addr,
-                    .jump => .jump,
-                }, .{ .offset = offset }, offset);
+                try self.patchAssembledRef(reference.site, reference.form, .{ .offset = offset }, offset);
             }
             self.assembled_symbolic_refs.clearRetainingCapacity();
         }
@@ -25040,30 +25046,69 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return null;
         }
 
-        /// Whether the code in [start, end) holds a register-routed branch
-        /// sequence (see `aarch64.CodeGen.register_branch_locs`).
-        pub fn regionHasRegisterBranch(self: *const Self, start: usize, end: usize) bool {
+        /// Whether an image of at most `byte_bound` more bytes, counting
+        /// every veneer and stub it may need, can hold a branch too far
+        /// from its target for a direct one, on a target where the veneer
+        /// such a branch goes through needs a landing stub (design.md
+        /// "Branch Target Identification"). Always false elsewhere.
+        pub fn needsLandingStubs(self: *const Self, byte_bound: usize) bool {
             return switch (isa) {
-                .aarch64 => self.codegen.hasRegisterBranchIn(start, end),
+                .aarch64 => @TypeOf(self.codegen).uses_landing_pads and
+                    self.codegen.currentOffset() + byte_bound >= self.codegen.branch_reach_limit,
                 .x86_64 => false,
             };
         }
 
-        /// Whether the code buffer holds a register-routed branch sequence,
-        /// which keeps the object from claiming Branch Target Identification.
-        pub fn hasRegisterBranches(self: *const Self) bool {
+        /// Whether a branch may be up to `distance` bytes from its target
+        /// and so need a veneer, in an image `needsLandingStubs` answers
+        /// yes for.
+        pub fn mayNeedVeneer(self: *const Self, distance: usize) bool {
             return switch (isa) {
-                .aarch64 => self.codegen.hasRegisterBranches(),
-                .x86_64 => false,
+                .aarch64 => distance >= self.codegen.branch_reach_limit,
+                .x86_64 => unreachable, // only an image `needsLandingStubs` answers yes for asks
             };
         }
 
-        /// An assembled excerpt starting at `start` holds a register-routed
-        /// branch sequence (`CodeExcerpt.Excerpt.register_branches`).
-        pub fn noteAssembledRegisterBranch(self: *Self, start: usize) Allocator.Error!void {
+        /// Place the landing stub of the region appended next, as a region
+        /// of its own. `bindLandingStub` gives it its target.
+        pub fn appendLandingStub(self: *Self) Allocator.Error!usize {
             switch (isa) {
-                .aarch64 => try self.codegen.noteRegisterBranch(start),
-                .x86_64 => {},
+                .aarch64 => {
+                    const stub = try self.codegen.emitLandingStub();
+                    try self.logBranchIsland(stub);
+                    return stub;
+                },
+                .x86_64 => unreachable, // only an image `needsLandingStubs` answers yes for places one
+            }
+        }
+
+        pub fn bindLandingStub(self: *Self, stub: usize, target_offset: usize) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => try self.codegen.bindLandingStub(stub, target_offset),
+                .x86_64 => unreachable, // only an image `needsLandingStubs` answers yes for places one
+            }
+        }
+
+        /// Have the veneer of the assembled call or jump at `site`, if
+        /// placement gives it one, land on its target's landing stub.
+        pub fn setAssembledRefLanding(self: *Self, site: usize, landing: usize) void {
+            switch (isa) {
+                .aarch64 => self.codegen.setBranchLanding(site, landing),
+                .x86_64 => unreachable, // only an image `needsLandingStubs` answers yes for places one
+            }
+        }
+
+        /// The branches of the landing stubs placed in the buffer, which no
+        /// `CodeRef` names.
+        pub fn landingStubEdges(self: *const Self, allocator: Allocator) Allocator.Error![]UnitImage.CodeEdge {
+            switch (isa) {
+                .aarch64 => {
+                    const stubs = self.codegen.landing_stubs.items;
+                    const edges = try allocator.alloc(UnitImage.CodeEdge, stubs.len);
+                    for (stubs, edges) |stub, *edge| edge.* = .{ .site = stub.stub + 4, .target = stub.target, .kind = .branch26, .addend = 0 };
+                    return edges;
+                },
+                .x86_64 => return try allocator.alloc(UnitImage.CodeEdge, 0),
             }
         }
 
@@ -25073,7 +25118,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .aarch64 => switch (form) {
                     .call => try self.codegen.registerAssembledBranchVeneer(site, .call, veneer),
                     .jump => try self.codegen.registerAssembledBranchVeneer(site, .jump, veneer),
-                    .inline_call, .addr => unreachable, // only call and jump references reserve veneers
+                    .addr => unreachable, // only call and jump references reserve veneers
                 },
                 .x86_64 => {},
             }
@@ -25172,10 +25217,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                     .x86_64 => base.invariant("LIR/codegen invariant violated: procedure jump references exist only in aarch64 code", .{}),
                 },
-                .inline_call => switch (isa) {
-                    .aarch64 => self.codegen.patchDirectCall(site, target_offset),
-                    .x86_64 => base.invariant("LIR/codegen invariant violated: inline-call references exist only in aarch64 code", .{}),
-                },
                 .addr => self.patchInternalCodeAddress(site, target_offset),
             }
             try self.code_refs.append(self.allocator, .{ .site = site, .form = form, .target = ref_target });
@@ -25246,17 +25287,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// `form` to `target_offset` that the assembly resolved in place
         /// (`UnitImage.CodeEdge`): the reference's own field, or for an
         /// AArch64 call through its veneer, the branch to the veneer and
-        /// the veneer's address sequence.
+        /// the veneer's address sequence, which names the target's landing
+        /// stub when it has one.
         pub fn codeRefEdges(self: *const Self, site: usize, form: CodeRefForm, target_offset: usize) CodeRefEdges {
             switch (isa) {
                 .aarch64 => switch (form) {
                     .addr => return .one(.{ .site = site, .target = target_offset, .kind = .pc_sequence, .addend = 0 }),
-                    .inline_call => return .one(.{ .site = site, .target = target_offset, .kind = if (self.codegen.directCallBranches(site)) .branch26 else .pc_sequence, .addend = 0 }),
                     .call, .jump => {
                         const veneer = self.codegen.branchVeneerTaken(site, target_offset) orelse return .one(.{ .site = site, .target = target_offset, .kind = .branch26, .addend = 0 });
                         return .{ .edges = .{
                             .{ .site = site, .target = veneer, .kind = .branch26, .addend = 0 },
-                            .{ .site = veneer, .target = target_offset, .kind = .pc_sequence, .addend = 0 },
+                            .{ .site = veneer, .target = self.codegen.branchLanding(site) orelse target_offset, .kind = .pc_sequence, .addend = 0 },
                         }, .len = 2 };
                     },
                 },
@@ -25266,7 +25307,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .site = site + switch (form) {
                         .call => @as(usize, 1),
                         .addr => 3,
-                        .inline_call, .jump => unreachable, // only aarch64 code records the inline-call and jump forms
+                        .jump => unreachable, // only aarch64 code records the jump form
                     },
                     .target = target_offset,
                     .kind = .pc32,
@@ -25300,7 +25341,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .aarch64 => {
                     const EmitT = aarch64.Emit(machine_abi);
                     switch (form) {
-                        .call, .inline_call, .jump => {
+                        .call, .jump => {
                             const word = std.mem.readInt(u32, bytes[site..][0..4], .little);
                             std.mem.writeInt(u32, bytes[site..][0..4], word & 0xFC000000, .little);
                         },
@@ -25312,13 +25353,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             writePcRelSelf(bytes, site, EmitT, dst, scratch);
                         },
                     }
-                    if (veneer) |offset| writePcRelSelf(bytes, offset, EmitT, .IP0, .IP1);
+                    if (veneer) |offset| {
+                        writePcRelSelf(bytes, offset, EmitT, .IP0, .IP1);
+                        const Arm64CodeGen = aarch64.CodeGen(machine_abi);
+                        std.mem.writeInt(u32, bytes[offset + Arm64CodeGen.pcrel_veneer_bytes - 4 ..][0..4], Arm64CodeGen.farBranchInst(false), .little);
+                    }
                 },
                 .x86_64 => {
                     switch (form) {
                         .call => @memset(bytes[site + 1 ..][0..4], 0),
                         .addr => @memset(bytes[site + 3 ..][0..4], 0),
-                        .inline_call, .jump => unreachable, // only aarch64 code records the inline-call and jump forms
+                        .jump => unreachable, // only aarch64 code records the jump form
                     }
                 },
             }

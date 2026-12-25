@@ -40,14 +40,13 @@ pub const SymbolScope = SymbolTable.Scope;
 const Allocator = std.mem.Allocator;
 const IndexedRelocation = RelocationMod.IndexedRelocation;
 
-/// Producer-selected encoding: direct call, inline address-plus-call,
-/// address, or direct jump (the `B` ending an AArch64 frame-replacing call).
-pub const Form = enum { call, inline_call, addr, jump };
+/// Producer-selected encoding: call, address, or jump (the `B` ending an
+/// AArch64 frame-replacing call).
+pub const Form = enum { call, addr, jump };
 
 fn codeRefForm(form: Form) LirCodeGenMod.SymbolicRefForm {
     return switch (form) {
         .call => .call,
-        .inline_call => .inline_call,
         .addr => .addr,
         .jump => .jump,
     };
@@ -263,11 +262,6 @@ pub const Excerpt = struct {
     symbolic_refs: []const SymbolicReference = &.{},
     lines: []const LineEntry = &.{},
     failure_sites: []const FailureSite = &.{},
-    /// Whether `code` holds a register-routed branch sequence: a veneer, an
-    /// extern stub, or a far inline call. An AArch64 object holding one
-    /// does not claim Branch Target Identification (design.md "Branch
-    /// Target Identification").
-    register_branches: bool = false,
     relocations: []const NamedRelocation,
     data: []const DataItem,
     data_graph: ?DataGraphView = null,
@@ -1394,7 +1388,6 @@ pub fn extractPrepared(
                     .site = @intCast(ref.site - region.start),
                     .form = switch (ref.form) {
                         .call => .call,
-                        .inline_call => .inline_call,
                         .addr => .addr,
                         .jump => .jump,
                     },
@@ -1422,7 +1415,6 @@ pub fn extractPrepared(
                     .site = @intCast(ref.site - region.start),
                     .form = switch (ref.form) {
                         .call => .call,
-                        .inline_call => .inline_call,
                         .addr => .addr,
                         .jump => .jump,
                     },
@@ -1435,7 +1427,6 @@ pub fn extractPrepared(
                 .site = @intCast(ref.site - region.start),
                 .form = switch (ref.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 },
@@ -1514,7 +1505,6 @@ pub fn extractPrepared(
             .symbolic_refs = try symbolic_refs.toOwnedSlice(arena_allocator),
             .lines = try lines.toOwnedSlice(arena_allocator),
             .failure_sites = try failure_sites.toOwnedSlice(arena_allocator),
-            .register_branches = codegen.regionHasRegisterBranch(region.start, region.end),
             .relocations = try region_relocations.toOwnedSlice(arena_allocator),
             .data = &.{},
             .data_graph = region_graph,
@@ -2140,7 +2130,14 @@ pub fn canonicalRank(kind: Kind) u8 {
 /// generator, in set order, and resolve every reference. A procedure
 /// the program declares lands as that procedure, and a helper whose key the
 /// program knows as that helper; any other lands as spliced code, as a
-/// splice places it. Returns each excerpt's start; the caller owns it.
+/// splice places it.
+///
+/// In an image large enough to hold a branch too far from its target for a
+/// direct one, on a target where that matters (`LirCodeGen.needsLandingStubs`),
+/// an excerpt some branch may be too far from gets a landing stub right
+/// before it, and a call by symbol to an excerpt of the image is resolved
+/// here like any other reference, so that it too takes a direct branch or
+/// lands on the stub (design.md "Branch Target Identification").
 pub fn assembleArranged(
     comptime CG: type,
     allocator: Allocator,
@@ -2148,10 +2145,14 @@ pub fn assembleArranged(
     set: *const Set,
     procs_by_identity: *const std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId),
     helper_keys: *const HelperKeys,
-) Allocator.Error![]usize {
+) Allocator.Error!Assembled {
     const starts = try allocator.alloc(usize, set.excerpts.len);
     errdefer allocator.free(starts);
-    for (set.excerpts, starts) |excerpt, *start| {
+    var plan = try FarPlan.init(CG, allocator, codegen, set);
+    defer plan.deinit(allocator);
+    var bound_calls: std.ArrayList(BoundCall) = .empty;
+    errdefer bound_calls.deinit(allocator);
+    for (set.excerpts, starts, 0..) |excerpt, *start, index| {
         const kind: CG.CodeRegionKind = switch (excerpt.kind) {
             .proc => |identity| if (procs_by_identity.get(identity)) |proc_id| .{ .proc = proc_id } else .{ .spliced_proc = identity },
             .rc_helper => |name| if (helper_keys.get(name)) |key| .{ .rc_helper = key } else .spliced_helper,
@@ -2159,9 +2160,20 @@ pub fn assembleArranged(
             .message_pool_run => .{ .message_pool_run = 0 },
             .branch_island => .branch_island,
         };
+        const stub: ?usize = if (plan.needsStub(index)) try codegen.appendLandingStub() else null;
         start.* = try codegen.appendAssembledRegion(excerpt.code, kind, excerpt.entry, excerpt.frame);
+        if (stub) |offset| {
+            try codegen.bindLandingStub(offset, start.* + excerpt.entry);
+            plan.stubs[index] = offset;
+        }
         try appendMetadata(CG, codegen, excerpt, start.*, .same_domain);
         for (excerpt.relocations) |relocation| {
+            if (plan.boundTarget(relocation)) |target| {
+                const site = start.* + relocation.offset;
+                try codegen.registerAssembledRefVeneer(site, .call, null);
+                try bound_calls.append(allocator, .{ .site = site, .target = target });
+                continue;
+            }
             const symbol = try codegen.internSymbolName(relocation.name, relocation.scope);
             const offset: u64 = start.* + relocation.offset;
             try codegen.appendAssembledRelocation(switch (relocation.kind) {
@@ -2173,6 +2185,12 @@ pub fn assembleArranged(
     for (set.excerpts, starts) |excerpt, start| {
         for (excerpt.refs) |ref| {
             const target_start = starts[ref.target];
+            switch (ref.form) {
+                .call, .jump => if (ref.delta == set.excerpts[ref.target].entry) {
+                    if (plan.stubOf(ref.target)) |stub| codegen.setAssembledRefLanding(start + ref.site, stub);
+                },
+                .addr => {},
+            }
             const target: CG.CodeRefTarget = switch (set.excerpts[ref.target].kind) {
                 .proc => |identity| if (procs_by_identity.get(identity)) |proc_id| .{ .proc = proc_id } else .{ .offset = target_start + ref.delta },
                 .rc_helper => |name| if (helper_keys.get(name)) |key| .{ .rc_helper = key } else .{ .offset = target_start + ref.delta },
@@ -2182,7 +2200,6 @@ pub fn assembleArranged(
                 start + ref.site,
                 switch (ref.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 },
@@ -2191,9 +2208,126 @@ pub fn assembleArranged(
             );
         }
     }
+    for (bound_calls.items) |call| {
+        if (plan.stubOf(call.target)) |stub| codegen.setAssembledRefLanding(call.site, stub);
+        const offset = starts[call.target] + set.excerpts[call.target].entry;
+        try codegen.patchAssembledRef(call.site, .call, .{ .offset = offset }, offset);
+    }
     try codegen.resolveAssembledSymbolicRefs();
-    return starts;
+    return .{ .starts = starts, .bound_calls = try bound_calls.toOwnedSlice(allocator) };
 }
+
+/// A call by symbol that `assembleArranged` resolved to the entry of an
+/// excerpt of the image, by the call's offset in the code buffer.
+pub const BoundCall = struct { site: usize, target: u32 };
+
+/// Where `assembleArranged` placed an image.
+pub const Assembled = struct {
+    /// Each excerpt's start.
+    starts: []const usize,
+    bound_calls: []const BoundCall,
+
+    pub fn deinit(self: *Assembled, allocator: Allocator) void {
+        allocator.free(self.starts);
+        allocator.free(self.bound_calls);
+    }
+};
+
+/// What an image too large for every branch in it to be direct needs before
+/// its first excerpt is placed. Empty, after one sum over the excerpts, for
+/// any other image.
+const FarPlan = struct {
+    /// Whether some branch to the excerpt may need a veneer.
+    far: []bool = &.{},
+    /// Each excerpt's landing stub, once placed.
+    stubs: []?usize = &.{},
+    /// The excerpts a call by symbol may name.
+    by_name: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The names of `by_name`'s procedures.
+    names: []u8 = &.{},
+
+    fn init(comptime CG: type, allocator: Allocator, codegen: *const CG, set: *const Set) Allocator.Error!FarPlan {
+        // Each reference and each relocation can add one veneer or stub,
+        // behind its own branch over it, and each excerpt a landing stub.
+        var code_bytes: usize = 0;
+        var added_bytes: usize = 0;
+        for (set.excerpts) |excerpt| {
+            code_bytes += excerpt.code.len;
+            added_bytes += (excerpt.refs.len + excerpt.symbolic_refs.len + excerpt.relocations.len) * max_far_branch_bytes + landing_stub_bytes;
+        }
+        if (!codegen.needsLandingStubs(code_bytes + added_bytes)) return .{};
+
+        var plan: FarPlan = .{};
+        errdefer plan.deinit(allocator);
+        plan.far = try allocator.alloc(bool, set.excerpts.len);
+        @memset(plan.far, false);
+        plan.stubs = try allocator.alloc(?usize, set.excerpts.len);
+        @memset(plan.stubs, null);
+        const name_len = lir.ProcIdentity.symbol_name_len;
+        plan.names = try allocator.alloc(u8, set.excerpts.len * name_len);
+        for (set.excerpts, 0..) |excerpt, index| switch (excerpt.kind) {
+            .proc => |identity| {
+                const name = identity.writeSymbolName(plan.names[index * name_len ..][0..name_len]);
+                try plan.by_name.put(allocator, name, @intCast(index));
+            },
+            .rc_helper => |name| try plan.by_name.put(allocator, name, @intCast(index)),
+            .entrypoint, .message_pool_run, .branch_island => {},
+        };
+
+        // `ends[i]` is where excerpt `i` ends counting code alone. Every
+        // added byte may land between a branch and its target, so the
+        // distance between the two is at most the code from the first
+        // excerpt's start to the last one's end plus all of them.
+        const ends = try allocator.alloc(usize, set.excerpts.len);
+        defer allocator.free(ends);
+        var end: usize = 0;
+        for (set.excerpts, ends) |excerpt, *out| {
+            end += excerpt.code.len;
+            out.* = end;
+        }
+        for (set.excerpts, 0..) |excerpt, index| {
+            for (excerpt.refs) |ref| switch (ref.form) {
+                .call, .jump => plan.noteBranch(CG, codegen, set, ends, added_bytes, index, ref.target),
+                .addr => {},
+            };
+            for (excerpt.relocations) |relocation| {
+                if (plan.boundTarget(relocation)) |target| plan.noteBranch(CG, codegen, set, ends, added_bytes, index, target);
+            }
+        }
+        return plan;
+    }
+
+    fn noteBranch(self: *FarPlan, comptime CG: type, codegen: *const CG, set: *const Set, ends: []const usize, added_bytes: usize, from: usize, target: u32) void {
+        const first = @min(from, target);
+        const last = @max(from, target);
+        const span = ends[last] - (ends[first] - set.excerpts[first].code.len);
+        if (codegen.mayNeedVeneer(span + added_bytes)) self.far[target] = true;
+    }
+
+    fn deinit(self: *FarPlan, allocator: Allocator) void {
+        allocator.free(self.far);
+        allocator.free(self.stubs);
+        self.by_name.deinit(allocator);
+        allocator.free(self.names);
+    }
+
+    fn needsStub(self: *const FarPlan, index: usize) bool {
+        return self.far.len != 0 and self.far[index];
+    }
+
+    fn stubOf(self: *const FarPlan, index: u32) ?usize {
+        return if (self.stubs.len != 0) self.stubs[index] else null;
+    }
+
+    /// The excerpt of the image a call by symbol names.
+    fn boundTarget(self: *const FarPlan, relocation: NamedRelocation) ?u32 {
+        if (self.by_name.count() == 0 or relocation.kind != .function) return null;
+        return self.by_name.get(relocation.name);
+    }
+
+    const max_far_branch_bytes = LirCodeGenMod.max_far_branch_bytes;
+    const landing_stub_bytes = LirCodeGenMod.landing_stub_bytes;
+};
 
 /// Why an excerpt set could not be placed into a program.
 pub const AssembleError = Allocator.Error || error{
@@ -2289,7 +2423,6 @@ pub fn appendPrepared(
                 starts[index] + ref.site,
                 switch (ref.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 },
@@ -2336,7 +2469,7 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
         switch (ref.form) {
             .call => try codegen.registerAssembledRefVeneer(start + ref.site, .call, if (ref.veneer.get()) |veneer| start + veneer else null),
             .jump => try codegen.registerAssembledRefVeneer(start + ref.site, .jump, if (ref.veneer.get()) |veneer| start + veneer else null),
-            .inline_call, .addr => {},
+            .addr => {},
         }
     }
     for (excerpt.lines) |line| {
@@ -2355,7 +2488,6 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
         };
         try codegen.appendAssembledLineEntry(.{ .offset = @intCast(start + line.offset), .loc = loc, .region = line.region });
     }
-    if (excerpt.register_branches) try codegen.noteAssembledRegisterBranch(start);
     for (excerpt.failure_sites) |site| {
         try codegen.appendAssembledFailureSite(.{ .offset = @intCast(start + site.offset), .meaning = site.meaning });
     }
@@ -2761,7 +2893,6 @@ pub fn splice(
                 start + ref.site,
                 switch (ref.form) {
                     .call => .call,
-                    .inline_call => .inline_call,
                     .addr => .addr,
                     .jump => .jump,
                 },
@@ -2855,6 +2986,123 @@ test "excerpt local calls reserve veneers before later regions exceed reach" {
     try std.testing.expectEqual(@as(?usize, bytes.len - 4), image.codegen.branch_sites.items[0].target);
     // The target is beyond the direct-call reach, not merely a nearby veneer.
     try std.testing.expect(bytes.len > gap.len);
+}
+
+/// The instruction word at `at`.
+fn testWord(bytes: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, bytes[at..][0..4], .little);
+}
+
+/// Where control entering `bytes` through the branch at `site` ends up:
+/// follow a direct branch, and through a veneer the address it computes,
+/// checking that a `BR` there lands on a landing pad.
+fn testBranchDestination(bytes: []const u8, site: usize) error{ TestUnexpectedResult, TestExpectedEqual }!usize {
+    const word = testWord(bytes, site);
+    try std.testing.expect(word >> 26 == 0b100101 or word >> 26 == 0b000101);
+    const words: i26 = @bitCast(@as(u26, @truncate(word)));
+    const at: usize = @intCast(@as(i64, @intCast(site)) + @as(i64, words) * 4);
+    if (testWord(bytes, at) & 0x9F00001F != 0x10000010) return at; // not `ADR x16`
+    const lo: u64 = @as(u16, @truncate(testWord(bytes, at + 4) >> 5));
+    const hi: u64 = @as(u16, @truncate(testWord(bytes, at + 8) >> 5));
+    const delta: i64 = @intCast(lo | hi << 16);
+    const subtract = testWord(bytes, at + 12) >> 30 & 1 == 1;
+    const target: usize = @intCast(if (subtract) @as(i64, @intCast(at)) - delta else @as(i64, @intCast(at)) + delta);
+    switch (testWord(bytes, at + 16)) {
+        0xD65F0200 => return target, // RET x16
+        0xD61F0200 => { // BR x16
+            try std.testing.expectEqual(@as(u32, 0xD503245F), testWord(bytes, target)); // BTI c
+            return try testBranchDestination(bytes, target + 4);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "an arranged image past the branch reach lands its far branches on stubs, and one within it has none" {
+    const allocator = std.testing.allocator;
+    const CG = LirCodeGenMod.LirCodeGen(abiOf(.arm64linux));
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const first = lir.ProcIdentity.forTest(1);
+    const last = lir.ProcIdentity.forTest(2);
+    var last_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+    const filler = @as([8192]u8, @splat(0));
+    // Two procedures that call each other, by reference and by symbol, and
+    // the second also itself.
+    const bl = "\x00\x00\x00\x94";
+    const ret = "\xc0\x03\x5f\xd6";
+    var set = Set{
+        .arena = collections.SingleThreadArena.init(allocator),
+        .excerpts = &.{
+            .{
+                .kind = .{ .proc = first },
+                .code = bl ++ bl ++ ret,
+                .entry = 0,
+                .frame = null,
+                .refs = &.{.{ .site = 0, .form = .call, .target = 2, .delta = 0 }},
+                .relocations = &.{.{ .offset = 4, .name = last.writeSymbolName(&last_name), .scope = .shared, .kind = .{ .function = .aarch64_call26 } }},
+                .data = &.{},
+            },
+            .{ .kind = .{ .entrypoint = "filler" }, .code = &filler, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} },
+            .{
+                .kind = .{ .proc = last },
+                .code = bl ++ bl ++ ret,
+                .entry = 0,
+                .frame = null,
+                .refs = &.{ .{ .site = 0, .form = .call, .target = 0, .delta = 0 }, .{ .site = 4, .form = .call, .target = 2, .delta = 0 } },
+                .relocations = &.{},
+                .data = &.{},
+            },
+        },
+    };
+    defer set.deinit();
+    var helpers = HelperKeys.init(allocator);
+    defer helpers.deinit();
+    var procs = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
+    defer procs.deinit();
+
+    var near = try CG.init(allocator, &store, &layouts, .{}, .default);
+    defer near.deinit();
+    near.codegen.branch_reach_limit = 1 << 27;
+    var near_placed = try assembleArranged(CG, allocator, &near, &set, &procs, &helpers);
+    defer near_placed.deinit(allocator);
+    try near.finishImage();
+    // No byte is added, and the call by symbol stays the linker's.
+    try std.testing.expectEqual(filler.len + 24, near.getGeneratedCode().len);
+    try std.testing.expectEqual(@as(usize, 0), near.codegen.landing_stubs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), near_placed.bound_calls.len);
+    try std.testing.expectEqual(@as(usize, 1), near.getRelocations().len);
+
+    var far = try CG.init(allocator, &store, &layouts, .{}, .default);
+    defer far.deinit();
+    far.codegen.branch_reach_limit = 4096;
+    var far_placed = try assembleArranged(CG, allocator, &far, &set, &procs, &helpers);
+    defer far_placed.deinit(allocator);
+    try far.finishImage();
+    const bytes = far.getGeneratedCode();
+    const starts = far_placed.starts;
+    try std.testing.expectEqual(@as(usize, 2), far.codegen.landing_stubs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), far_placed.bound_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), far.getRelocations().len);
+    try std.testing.expectEqual(starts[2], try testBranchDestination(bytes, starts[0]));
+    try std.testing.expectEqual(starts[2], try testBranchDestination(bytes, starts[0] + 4));
+    try std.testing.expectEqual(starts[0], try testBranchDestination(bytes, starts[2]));
+    // Every far call lands on a stub, so none takes the unchecked branch.
+    for (0..bytes.len / 4) |word| try std.testing.expect(testWord(bytes, word * 4) != 0xD65F0200);
+    // The near call goes straight to its target.
+    try std.testing.expectEqual(@as(u32, 0x97FFFFFF), testWord(bytes, starts[2] + 4));
+
+    // A unit image follows a far call through its veneer and its target's
+    // landing stub.
+    const edges = far.codeRefEdges(starts[0], .call, starts[2]);
+    try std.testing.expectEqual(@as(usize, 2), edges.slice().len);
+    const landing_edges = try far.landingStubEdges(allocator);
+    defer allocator.free(landing_edges);
+    const landing = for (landing_edges) |edge| {
+        if (edge.target == starts[2]) break edge;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(landing.site - 4, edges.slice()[1].target);
 }
 
 test "excerpt combination owns all fields and rebases only local references" {
@@ -2970,7 +3218,6 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
             self.lines_len += 1;
         }
         pub fn appendAssembledFailureSite(_: *Self, _: FailureSite) Allocator.Error!void {}
-        pub fn noteAssembledRegisterBranch(_: *Self, _: usize) Allocator.Error!void {}
     };
     var recorder = Recorder{};
     const excerpt = Excerpt{

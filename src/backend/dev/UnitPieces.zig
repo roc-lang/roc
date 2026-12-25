@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 10;
+pub const format_version: u32 = 11;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -195,7 +195,6 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
             try writer.word(site.offset);
             try writeFailureMeaning(&writer, site.meaning);
         }
-        try writer.byte(@intFromBool(excerpt.register_branches));
         try writer.word(@intCast(excerpt.relocations.len));
         for (excerpt.relocations) |relocation| {
             try writer.word(relocation.offset);
@@ -351,7 +350,6 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
         for (0..try reader.word()) |_| {
             try failure_sites_list.append(sa, .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) });
         }
-        const register_branches = try reader.flag();
         var relocations_list = std.ArrayList(CodeExcerpt.NamedRelocation).empty;
         for (0..try reader.word()) |_| {
             const offset = try reader.word();
@@ -386,7 +384,6 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             .symbolic_refs = symbolic_refs_list.items,
             .lines = lines_list.items,
             .failure_sites = failure_sites_list.items,
-            .register_branches = register_branches,
             .relocations = relocations_list.items,
             .data = &.{},
             .data_graph = if (roots.len == 0) null else .{ .graph = graph.graph, .roots = roots },
@@ -420,8 +417,7 @@ fn formByte(form: CodeExcerpt.Form) u8 {
     return switch (form) {
         .call => 0,
         .addr => 1,
-        .inline_call => 2,
-        .jump => 3,
+        .jump => 2,
     };
 }
 
@@ -429,8 +425,7 @@ fn readForm(reader: *Reader) ReadError!CodeExcerpt.Form {
     return switch (try reader.byte()) {
         0 => .call,
         1 => .addr,
-        2 => .inline_call,
-        3 => .jump,
+        2 => .jump,
         else => if (checks) error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
 }
