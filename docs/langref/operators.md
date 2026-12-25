@@ -6,6 +6,9 @@ Most of Roc's operators are syntax sugar for calling a [method](static-dispatch#
 example, `a + b` is sugar for `a.plus(b)`, and `-x` is sugar for `x.negate()`. This means that
 you can use these operators on any type that has the right method, including your own types.
 
+The method has to be a [pure function](static-dispatch#methods-called-by-syntax-must-be-pure). Using an
+operator whose method is effectful gives an error at compile time.
+
 | Operator | Method |
 | --- | --- |
 | `a + b` | `a.plus(b)` |

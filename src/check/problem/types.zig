@@ -362,8 +362,7 @@ pub const EffectCause = struct {
     region: base.Region,
 
     pub const Kind = enum(u8) {
-        /// A call of an effectful function, including a method call and an
-        /// operator or literal whose method is effectful.
+        /// A call of an effectful function, including a method call.
         effectful_call,
         /// A `for!` loop, which pulls each item with an effectful `next!`.
         stream_for_loop,

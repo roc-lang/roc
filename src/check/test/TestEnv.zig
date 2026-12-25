@@ -778,7 +778,7 @@ pub fn assertLastDefTypeWithWarnings(
 /// Construct a ReportBuilder wired to this TestEnv's allocator, module env,
 /// checker snapshots and problems. All test call sites are
 /// identical, so this single helper avoids repeating the nine arguments.
-fn initReportBuilder(self: *TestEnv) Allocator.Error!report_mod.ReportBuilder {
+pub fn initReportBuilder(self: *TestEnv) Allocator.Error!report_mod.ReportBuilder {
     return report_mod.ReportBuilder.init(
         self.gpa,
         self.module_env,
@@ -1276,7 +1276,7 @@ pub fn assertFirstTypeError(self: *TestEnv, expected: []const u8) TestEnvError!v
     try testing.expectEqualStrings(expected, report.title);
 }
 
-fn renderReportToMarkdownBuffer(buf: *std.array_list.Managed(u8), report: anytype) (Allocator.Error || error{WriteFailed})!void {
+pub fn renderReportToMarkdownBuffer(buf: *std.array_list.Managed(u8), report: anytype) (Allocator.Error || error{WriteFailed})!void {
     buf.clearRetainingCapacity();
     var unmanaged = buf.moveToUnmanaged();
     defer buf.* = unmanaged.toManaged(buf.allocator);
@@ -1290,7 +1290,7 @@ fn renderReportToMarkdownBuffer(buf: *std.array_list.Managed(u8), report: anytyp
     };
 }
 
-fn assertNoParseProblems(self: *TestEnv) TestEnvError!void {
+pub fn assertNoParseProblems(self: *TestEnv) TestEnvError!void {
     if (self.parse_ast.hasErrors()) {
         var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
         defer report_buf.deinit();

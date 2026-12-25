@@ -1475,7 +1475,9 @@ An effectful call is one of:
 
 - a direct call to a checked effectful function
 - a call through a function-typed value whose checked function type is effectful
-- a static-dispatch call whose selected implementation is checked effectful
+- a static-dispatch call that the source writes, whose selected implementation
+  is checked effectful (syntax that calls a method, such as an operator, accepts
+  only a pure one: see "Methods Called By Syntax Are Pure")
 
 Creating a function value is not an effectful call, even when that function's
 body is effectful. The effect propagates only when the function value is called.
@@ -2285,8 +2287,8 @@ Effect propagation uses directed slots and edges:
   edge
 - a call through a function-typed value consumes the checked function effect
   kind
-- an unresolved static-dispatch call records a watcher from the dispatch
-  variable to the active slot
+- an unresolved static-dispatch call that the source writes records a watcher
+  from the dispatch variable to the active slot
 - dispatch resolution updates the watched slot from the selected checked method
   effect
 
@@ -10438,6 +10440,34 @@ THE COMPILER MUST PRESERVE THIS CHOICE THROUGH EVERY STAGE:
 ANY COMPONENT THAT CONFLATES THESE FORMS VIOLATES THE LANGUAGE. THE FIX BELONGS
 AT THE FIRST COMPONENT THAT LOST THE SYNTAX DISTINCTION; DOWNSTREAM PRIORITY
 RULES, TYPE-DIRECTED DISAMBIGUATION, RETRIES, AND FALLBACKS ARE FORBIDDEN.
+
+### Methods Called By Syntax Are Pure
+
+A method that syntax calls must be pure. The calls are every operator's (the
+arithmetic, ordering, and equality operators, the range operators, and unary
+`-`), a number, string, or interpolated string literal's conversion, a literal
+pattern's conversion and `is_eq` comparison, a `for` loop's `iter` and `next`,
+an interpolation's `iter` and `append`, and the `is_eq` or `to_hash` of each
+component that a structural or derived comparison or hash decomposes into. The
+source writes no call there, so nothing at the site could show an effect, and
+no name that these forms look up can carry the `!` an effectful function's name
+ends in. Literal conversions also run at compile time, where an effect can
+never run.
+
+The rule is part of the call's constraint: its function type is `fn_pure`, so
+relating a selected effectful method to it fails as any other incompatible
+method type does, and the report says that the function is effectful and a pure
+one is expected. This holds in an effectful function as in a pure one, and for a
+method a `where` clause declares with `=>`. No such call adds an effect
+dependency to the function around it, waits on an effect slot, or gives an
+`expect` a dispatch watcher, because its effect is settled where the constraint
+is made.
+
+A method call the source writes (`a.plus(b)`, `T.from_numeral(n)`) has the
+selected method's effect, whatever the method's name. A `for!` loop's `stream`
+and `next!` calls are the exception among syntax: the `!` is the visible
+effect, and the loop always reports one. The accepted and rejected sides are
+pinned for every form in `syntax_method_purity_test.zig`.
 
 ### Static Dispatch At The Checked Boundary
 

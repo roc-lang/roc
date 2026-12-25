@@ -89,6 +89,49 @@ These aren't interfaces or traits that a type "implements." A type just has a me
 right name and type, and then code that calls that method works with it. Packages can use any
 method names they like in the same way, using [`where` clauses](#where-clauses).
 
+### Methods Called by Syntax Must Be Pure
+
+When it's syntax that calls a method, the method has to be a
+[pure function](functions#pure-functions). That goes for all of the operators, number and string
+literals (including when they're used as patterns), and `for` loops:
+
+```roc
+Money := { cents : U64 }.{
+    plus : Money, Money => Money
+    plus = |a, b| {
+        echo!("adding")
+        { cents: a.cents + b.cents }
+    }
+}
+
+add! : Money, Money => Money
+add! = |a, b| a + b # ERROR! `+` needs a pure `plus`, and this one is effectful.
+```
+
+This gives an error at compile time even inside an effectful function, like `add!` here. That's
+because when you see an effectful function get called, the `!` in its name tells you that it might
+perform [side effects](functions#side-effects). There's no `!` in `a + b`, so if `+` could perform
+side effects, there'd be no way to tell by looking at it.
+
+A method you call yourself can be effectful, and then its name should end in `!` like any other
+effectful function's:
+
+```roc
+Money := { cents : U64 }.{
+    add! : Money, Money => Money
+    add! = |a, b| {
+        echo!("adding")
+        { cents: a.cents + b.cents }
+    }
+}
+
+total! : Money, Money => Money
+total! = |a, b| a.add!(b)
+```
+
+`for!` loops are the one kind of syntax that calls effectful methods, which is why they have a `!`
+in them. [Looping over Streams](loops#looping-over-streams-with-for) goes into more detail.
+
 ### Compiler-Derived Methods
 
 For some of these methods, the compiler can write the implementation for you, based on the shape

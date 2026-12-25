@@ -16545,7 +16545,7 @@ fn mkFlexWithFromNumeralConstraint(
 
     const func_content = types_mod.Content{
         .structure = types_mod.FlatType{
-            .fn_unbound = types_mod.Func{
+            .fn_pure = types_mod.Func{
                 .args = try self.types.appendVars(&.{arg_var}),
                 .ret = ret_var,
             },
@@ -16561,7 +16561,6 @@ fn mkFlexWithFromNumeralConstraint(
         .extra = .ofNumeral(try self.types.appendNumeralInfo(num_literal_info)),
     };
     if (source_node != null) {
-        try self.recordCurrentExpectDispatchWatcher(fn_var);
         try self.noteLiteralDispatchSite(flex_var, constraint.fn_name, fn_var);
     }
 
@@ -16632,7 +16631,7 @@ fn mkFlexWithFromQuoteConstraint(
 
     const func_content = types_mod.Content{
         .structure = types_mod.FlatType{
-            .fn_unbound = types_mod.Func{
+            .fn_pure = types_mod.Func{
                 .args = try self.types.appendVars(&.{arg_var}),
                 .ret = ret_var,
             },
@@ -16649,7 +16648,6 @@ fn mkFlexWithFromQuoteConstraint(
         .origin = .{ .from_literal = .quote },
     };
     if (source_node != null) {
-        try self.recordCurrentExpectDispatchWatcher(fn_var);
         try self.noteLiteralDispatchSite(flex_var, constraint.fn_name, fn_var);
     }
 
@@ -39325,8 +39323,12 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
         .iter => "iter",
         .stream => "stream",
     }));
+    const dispatch_effect: DispatchEffect = switch (state.kind) {
+        .iter => .pure,
+        .stream => .from_method,
+    };
     const iter_fn_var = if (iterable_is_erroneous)
-        try self.mkRejectedSyntheticReceiverDispatchFn(iterable_var, &.{}, iterator_var, env, iterable_region)
+        try self.mkRejectedSyntheticReceiverDispatchFn(iterable_var, &.{}, iterator_var, env, iterable_region, dispatch_effect)
     else
         try self.mkSyntheticReceiverDispatchConstraint(
             iterable_var,
@@ -39335,6 +39337,7 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
             iter_method,
             env,
             iterable_region,
+            dispatch_effect,
         );
 
     const step = try self.mkIteratorStepContent(item_var, iterator_var, env);
@@ -39344,7 +39347,7 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
         .stream => "next!",
     }));
     const next_fn_var = if (iterable_is_erroneous)
-        try self.mkRejectedSyntheticReceiverDispatchFn(iterator_var, &.{}, step_var, env, loop_region)
+        try self.mkRejectedSyntheticReceiverDispatchFn(iterator_var, &.{}, step_var, env, loop_region, dispatch_effect)
     else
         try self.mkSyntheticReceiverDispatchConstraint(
             iterator_var,
@@ -39353,6 +39356,7 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
             next_method,
             env,
             loop_region,
+            dispatch_effect,
         );
 
     if (!iterable_is_erroneous) {
@@ -40518,8 +40522,8 @@ fn resumeInterpolationCheck(self: *Self, task: *ExprTask, state: *InterpolationC
         const seed_list_var = try self.freshFromContent(try self.mkListContent(item_var), env, expr_region);
         const iter_method = try @constCast(self.cir).insertIdent(base.Ident.for_text("iter"));
         const append_method = try @constCast(self.cir).insertIdent(base.Ident.for_text("append"));
-        const iter_fn_var = try self.mkSyntheticReceiverDispatchConstraint(seed_list_var, &.{}, iterator_var, iter_method, env, expr_region);
-        const append_fn_var = try self.mkSyntheticReceiverDispatchConstraint(iterator_var, &.{item_var}, iterator_var, append_method, env, expr_region);
+        const iter_fn_var = try self.mkSyntheticReceiverDispatchConstraint(seed_list_var, &.{}, iterator_var, iter_method, env, expr_region, .pure);
+        const append_fn_var = try self.mkSyntheticReceiverDispatchConstraint(iterator_var, &.{item_var}, iterator_var, append_method, env, expr_region, .pure);
         try self.recordLoopDispatch(iter_fn_var, expr_idx);
         try self.recordLoopDispatch(append_fn_var, expr_idx);
         try self.cir.store.replaceExprWithInterpolationConstraint(
@@ -44812,7 +44816,7 @@ fn classifyOperatorMethodSignature(
         .operand => lhs_var,
         .bool => try self.freshBool(env, region),
     };
-    const contract_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const contract_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = try self.types.appendVars(&.{ lhs_var, lhs_var }),
         .ret = contract_ret,
     } } }, env, region);
@@ -44955,7 +44959,7 @@ fn reportMissingNominalMethodForBinopConstraint(
 ) Allocator.Error!void {
     const args_range = try self.types.appendVars(&.{ lhs_var, rhs_var });
     const ret_var = try self.fresh(env, region);
-    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = args_range,
         .ret = ret_var,
     } } }, env, region);
@@ -45016,7 +45020,7 @@ fn mkBinopConstraint(
     const args_range = try self.types.appendVars(&.{ lhs_var, rhs_var });
 
     // Create the constraint function type
-    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = args_range,
         .ret = ret_var,
     } } }, env, region);
@@ -45029,7 +45033,6 @@ fn mkBinopConstraint(
         .provenance = constraintProvenance(binop_expr_idx),
     };
     try self.recordOwnDispatch(constraint);
-    try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(lhs_var, method_name, constraint_fn_var);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
     if (binop_expr_idx) |expr_idx| {
@@ -45116,7 +45119,7 @@ fn mkUnaryOp(
     const args_range = try self.types.appendVars(&.{arg_var});
 
     // Create the constraint function type
-    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = args_range,
         .ret = ret_var,
     } } }, env, region);
@@ -45129,7 +45132,6 @@ fn mkUnaryOp(
         .provenance = constraintProvenance(unary_expr_idx),
     };
     try self.recordOwnDispatch(constraint);
-    try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(arg_var, method_name, constraint_fn_var);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
     if (unary_expr_idx) |expr_idx| {
@@ -45474,6 +45476,7 @@ fn mkMethodCallConstraint(
         env,
         region,
         method_expr_idx,
+        .from_method,
     );
 }
 
@@ -45490,6 +45493,15 @@ fn constraintProvenance(intro_expr: ?CIR.Expr.Idx) StaticDispatchConstraint.Prov
     };
 }
 
+/// Whether a dispatch may select an effectful method.
+const DispatchEffect = enum {
+    /// Syntax makes the call, so the method must be pure (design.md "Methods
+    /// Called By Syntax Are Pure").
+    pure,
+    /// The call has the selected method's effect.
+    from_method,
+};
+
 fn mkSyntheticReceiverDispatchConstraint(
     self: *Self,
     receiver_var: Var,
@@ -45498,6 +45510,7 @@ fn mkSyntheticReceiverDispatchConstraint(
     method_name: Ident.Idx,
     env: *Env,
     region: Region,
+    effect: DispatchEffect,
 ) Allocator.Error!Var {
     return try self.mkReceiverDispatchConstraint(
         receiver_var,
@@ -45507,6 +45520,7 @@ fn mkSyntheticReceiverDispatchConstraint(
         env,
         region,
         null,
+        effect,
     );
 }
 
@@ -45517,8 +45531,9 @@ fn mkRejectedSyntheticReceiverDispatchFn(
     ret_var: Var,
     env: *Env,
     region: Region,
+    effect: DispatchEffect,
 ) Allocator.Error!Var {
-    const fn_var = try self.mkReceiverDispatchFnVar(receiver_var, arg_vars, ret_var, env, region);
+    const fn_var = try self.mkReceiverDispatchFnVar(receiver_var, arg_vars, ret_var, env, region, effect);
     try self.markStaticDispatchFnRejected(fn_var);
     return fn_var;
 }
@@ -45530,6 +45545,7 @@ fn mkReceiverDispatchFnVar(
     ret_var: Var,
     env: *Env,
     region: Region,
+    effect: DispatchEffect,
 ) Allocator.Error!Var {
     var all_args_sfa_buffer: [16 * @sizeOf(Var)]u8 align(@alignOf(usize)) = undefined;
     var all_args_sfa = std.heap.BufferFirstAllocator.init(&all_args_sfa_buffer, self.gpa);
@@ -45540,10 +45556,11 @@ fn mkReceiverDispatchFnVar(
     @memcpy(all_args[1..], arg_vars);
 
     const args_range = try self.types.appendVars(all_args);
-    return self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
-        .args = args_range,
-        .ret = ret_var,
-    } } }, env, region);
+    const func = Func{ .args = args_range, .ret = ret_var };
+    return self.freshFromContent(.{ .structure = switch (effect) {
+        .pure => .{ .fn_pure = func },
+        .from_method => .{ .fn_unbound = func },
+    } }, env, region);
 }
 
 fn mkReceiverDispatchConstraint(
@@ -45555,8 +45572,9 @@ fn mkReceiverDispatchConstraint(
     env: *Env,
     region: Region,
     method_expr_idx: ?CIR.Expr.Idx,
+    effect: DispatchEffect,
 ) Allocator.Error!Var {
-    const constraint_fn_var = try self.mkReceiverDispatchFnVar(receiver_var, arg_vars, ret_var, env, region);
+    const constraint_fn_var = try self.mkReceiverDispatchFnVar(receiver_var, arg_vars, ret_var, env, region, effect);
 
     const constraint = StaticDispatchConstraint{
         .fn_name = method_name,
@@ -45565,7 +45583,7 @@ fn mkReceiverDispatchConstraint(
         .provenance = constraintProvenance(method_expr_idx),
     };
     try self.recordOwnDispatch(constraint);
-    try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
+    if (effect == .from_method) try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(receiver_var, method_name, constraint_fn_var);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
@@ -45684,7 +45702,7 @@ fn mkInterpolationConstraint(
     const try_var = try self.freshFromContent(try self.mkTryContent(assembler_var, err_var), env, region);
 
     const args_range = try self.types.appendVars(&.{segments_var});
-    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = args_range,
         .ret = try_var,
     } } }, env, region);
@@ -45696,7 +45714,6 @@ fn mkInterpolationConstraint(
         .provenance = constraintProvenance(expr_idx),
         .extra = .ofInterpolation(try self.types.appendInterpolationMetadata(try self.mkInterpolationMetadata(expr_idx, item_var))),
     };
-    try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(dispatcher_var, method_name, constraint_fn_var);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
@@ -55741,7 +55758,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             // exception: it never widens, so it is equated with the result
             // and a wider result is a mismatch (design.md "Row Joins").
             const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
-                self.types.resolveVar(gathered.tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_;
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
             if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));
@@ -63485,7 +63502,7 @@ fn mkDerivedComponentConstraint(
         .hash => arg1_var,
     };
     const args_range = try self.types.appendVars(&.{ component_var, arg1_var });
-    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
+    const constraint_fn_var = try self.freshFromContent(.{ .structure = .{ .fn_pure = Func{
         .args = args_range,
         .ret = ret_var,
     } } }, env, region);
@@ -63497,7 +63514,6 @@ fn mkDerivedComponentConstraint(
         .extra = .ofNumeral(parent_constraint.numeralIdx()),
         .provenance = parent_constraint.provenance,
     };
-    try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
     try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
     self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var });
@@ -64685,7 +64701,7 @@ fn satisfyDerivedEqHashForShape(
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.resolveVar(blocking_var).var_ == self.types.resolveVar(receiver).var_)
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
             null
         else
             blocking_var;
