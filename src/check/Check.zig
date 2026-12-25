@@ -18085,8 +18085,7 @@ pub fn finishChecking(self: *Self) std.mem.Allocator.Error!void {
 /// Publish the interface before any body that cannot decide it is checked.
 ///
 /// An annotated definition whose type has no variables is its declared scheme.
-/// Every other definition is checked here, with every group it depends on: a
-/// body can add relations to its scheme's variables that each use must satisfy
+/// Every other definition is checked here (`closeInterfaceGroups`): a body can add relations to its scheme's variables that each use must satisfy
 /// (`BindingSchemeCodecRequirement`), and decides which `where` methods a use
 /// needs (`markWhereClauseBodyRequired`).
 fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
@@ -18105,10 +18104,11 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
         try self.noteInterfaceGroup(def_idx, &needed);
     }
     for (self.cir.method_defs.entries.items()) |entry| try self.noteInterfaceGroup(entry.value.def_idx, &needed);
+    try self.closeInterfaceGroups(&needed);
     // Groups are numbered in dependency order.
     var groups = needed.iterator(.{});
     while (groups.next()) |group_index| {
-        _ = try self.runCheckActivities(.{ .ensure_group = .{ .group_index = @intCast(group_index), .with_dependencies = true } }, env);
+        try self.ensureGroupChecked(@intCast(group_index), env);
         std.debug.assert(env.rank() == .outermost);
     }
     // A rejected definition can still be marked erroneous for its importers.
@@ -18130,6 +18130,54 @@ fn noteInterfaceGroup(self: *Self, def_idx: CIR.Def.Idx, needed: *std.DynamicBit
         if (try self.varIsGround(scheme_var)) return;
     }
     if (self.defGroupIndex(def_idx)) |group_index| needed.set(group_index);
+}
+
+/// Add every group that has to be checked before the last of `needed` is.
+///
+/// Those are the groups `needed` depends on, and the ones that could change
+/// what checking `needed` finds. A definition whose type is neither declared
+/// nor generalized has one type that all its uses share and refine, so what a
+/// use sees depends on which uses were checked before it. Every group that
+/// reaches such a definition therefore keeps its place among the others that
+/// do.
+fn closeInterfaceGroups(self: *Self, needed: *std.DynamicBitSetUnmanaged) std.mem.Allocator.Error!void {
+    const order = &self.check_order.?;
+    const end = 1 + (needed.findLastSet() orelse return);
+    // Whether each group reaches a needed definition whose uses share a type.
+    var reaches_shared = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, end);
+    defer reaches_shared.deinit(self.gpa);
+    while (true) {
+        // A group's dependencies are numbered before it.
+        var dependent = end;
+        while (dependent > 0) {
+            dependent -= 1;
+            if (!needed.isSet(dependent)) continue;
+            for (order.dependenciesOf(@intCast(dependent))) |dependency| needed.set(dependency);
+        }
+        var added = false;
+        for (0..end) |group_index| {
+            const reaches = (needed.isSet(group_index) and self.groupUsesShareType(order.sccs[group_index].defs)) or
+                for (order.dependenciesOf(@intCast(group_index))) |dependency| {
+                    if (reaches_shared.isSet(dependency)) break true;
+                } else false;
+            if (!reaches) continue;
+            reaches_shared.set(group_index);
+            if (needed.isSet(group_index)) continue;
+            needed.set(group_index);
+            added = true;
+        }
+        if (!added) return;
+    }
+}
+
+/// Whether a group has a definition whose uses can share, rather than
+/// instantiate, a type its own body does not determine.
+fn groupUsesShareType(self: *const Self, defs: []const CIR.Def.Idx) bool {
+    for (defs) |def_idx| {
+        if (self.predeclaredSchemeVar(def_idx) != null) continue;
+        if (!isFunctionDef(&self.cir.store, self.cir.store.getDef(def_idx).expr)) return true;
+    }
+    return false;
 }
 
 /// The definition whose type a source node carries, if it is one's.
