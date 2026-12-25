@@ -6649,8 +6649,8 @@ const Inserter = struct {
                 const position = @ctz(remaining);
                 const consumed = GuardedList.at(locals, position);
                 if (!self.localContainsRefcounted(consumed)) continue;
-                const lender = self.ownershipPlaceLeader(borrower);
-                if (self.ownershipPlaceLeader(consumed) != lender) continue;
+                const lender = self.ownershipPlaceLeader(consumed);
+                if (!self.localInOwnershipPlace(borrower, lender)) continue;
                 lent |= argMaskBit(position);
                 target_lends = target_lends or lender == target;
             }
@@ -6863,7 +6863,7 @@ const Inserter = struct {
             if (other >= GuardedList.borrowLen(locals)) break;
             const borrower = GuardedList.at(locals, other);
             if (!self.localContainsRefcounted(borrower)) continue;
-            if (self.ownershipPlaceLeader(borrower) == place) return true;
+            if (self.localInOwnershipPlace(borrower, place)) return true;
         }
         return false;
     }
@@ -7068,9 +7068,17 @@ const Inserter = struct {
     /// such binding reads the place's stored allocation without holding a
     /// unit of its own, so its RC-bearing use needs that allocation alive.
     /// An owned binding holds its own retained unit and is its own leader,
-    /// so its later uses never depend on the place.
+    /// so its later uses never depend on the place. A borrow with several
+    /// lenders reads through each of them, so it lives in the place of every
+    /// one (design.md "Borrows Beyond One Lender").
     fn localInOwnershipPlace(self: *const Inserter, local: LIR.LocalId, place: LIR.LocalId) bool {
-        return self.ownershipPlaceLeader(local) == place;
+        if (self.ownershipPlaceLeader(local) == place) return true;
+        const extra_anchors = self.solution.extraAnchorsOf(local);
+        if (extra_anchors.len == 0 or !self.isBindingBorrowed(local)) return false;
+        for (extra_anchors) |anchor| {
+            if (self.ownershipPlaceLeader(anchor) == place) return true;
+        }
+        return false;
     }
 
     /// Settle the emission's ownership places from its installed owned
@@ -7240,9 +7248,23 @@ const Inserter = struct {
         const rebinds = try allocator.alloc(collections.OptionalId(LIR.LocalId), node_count);
         var every_place = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, node_count);
         const PlaceUser = struct { slot: u32, node: u32 };
-        var place_user_list = std.ArrayList(PlaceUser).empty;
-        var place_slots = collections.DenseMap(LIR.LocalId, u32).init(allocator);
-        var place_slot_counts = std.ArrayList(u32).empty;
+        const PlaceUsers = struct {
+            allocator: Allocator,
+            list: std.ArrayList(PlaceUser) = .empty,
+            slots: collections.DenseMap(LIR.LocalId, u32),
+            slot_counts: std.ArrayList(u32) = .empty,
+
+            fn add(users: *@This(), place: LIR.LocalId, node: u32) Allocator.Error!void {
+                const slot = try users.slots.getOrPut(place);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = @intCast(users.slot_counts.items.len);
+                    try users.slot_counts.append(users.allocator, 0);
+                }
+                users.slot_counts.items[slot.value_ptr.*] += 1;
+                try users.list.append(users.allocator, .{ .slot = slot.value_ptr.*, .node = node });
+            }
+        };
+        var place_use_list = PlaceUsers{ .allocator = allocator, .slots = .init(allocator) };
         var uses = std.ArrayList(LIR.LocalId).empty;
         for (graph.nodes.items, 0..) |node, node_index| {
             uses.clearRetainingCapacity();
@@ -7250,16 +7272,17 @@ const Inserter = struct {
             if (facts.uses_every_place) every_place.set(node_index);
             rebinds[node_index] = .of(facts.rebinds);
             for (uses.items) |local| {
-                const leader = self.ownershipPlaceLeader(local);
-                const slot = try place_slots.getOrPut(leader);
-                if (!slot.found_existing) {
-                    slot.value_ptr.* = @intCast(place_slot_counts.items.len);
-                    try place_slot_counts.append(allocator, 0);
-                }
-                place_slot_counts.items[slot.value_ptr.*] += 1;
-                try place_user_list.append(allocator, .{ .slot = slot.value_ptr.*, .node = @intCast(node_index) });
+                try place_use_list.add(self.ownershipPlaceLeader(local), @intCast(node_index));
+                // A borrow with several lenders uses the place of every one,
+                // as `localInOwnershipPlace` counts it.
+                const extra_anchors = self.solution.extraAnchorsOf(local);
+                if (extra_anchors.len == 0 or !self.isBindingBorrowed(local)) continue;
+                for (extra_anchors) |anchor| try place_use_list.add(self.ownershipPlaceLeader(anchor), @intCast(node_index));
             }
         }
+        const place_user_list = place_use_list.list;
+        const place_slots = place_use_list.slots;
+        const place_slot_counts = place_use_list.slot_counts;
         // Rebound roots are numbered in statement-node order, so a loop's row
         // spans the roots this procedure rebinds rather than every local.
         var rebind_slots = collections.DenseMap(LIR.LocalId, u32).init(allocator);
@@ -19682,18 +19705,20 @@ test "RC outcome restitution retains a live value once for a call that takes it 
     try testing.expectEqual(@as(usize, 1), f.countRc(first_argument, .incref) + f.countRc(second_argument, .incref) + f.countRc(list, .incref));
 }
 
-test "RC outcome restitution keeps a list that a borrow from two lists reads on success" {
+test "RC outcome restitution keeps a list that a borrow from two lists still reads" {
     // `either = if cond { list } else { other }` borrows from both lists.
-    // When the success arm of `match f(list)` reads `either`, the list is
-    // still read after the call whichever of its lenders it is, so the callee
-    // gets a retained unit and the borrow never observes its mutation.
-    for ([_]bool{ false, true }) |list_lends_first| for ([_]bool{ false, true }) |through_alias| {
+    // When the success arm of `match f(list, either)` reads `either`, or the
+    // call itself does, the list is still read whichever of its lenders it
+    // is, so the callee gets a retained unit and the borrow never observes
+    // its mutation.
+    for ([_]bool{ false, true }) |list_is_older| for ([_]bool{ false, true }) |list_lends_first| for ([_]bool{ false, true }) |through_alias| for ([_]bool{ false, true }) |read_in_call| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
         const try_list = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), f.list_str });
 
         const param = try f.local(f.list_str);
         const choose_success = try f.local(.i64);
+        const seen = try f.local(f.list_str);
         const changed = try f.local(f.list_str);
         const callee_result = try f.local(try_list);
         const success_ret = try f.ret(callee_result);
@@ -19707,11 +19732,17 @@ test "RC outcome restitution keeps a list that a borrow from two lists reads on 
         } }, .test_fixture);
         const failure_ret = try f.ret(callee_result);
         const failure_tag = try f.assignTag(callee_result, 0, null, failure_ret);
-        const callee_body = try f.switchStmt(choose_success, mutate, failure_tag, null);
-        const callee = try f.addProc(&.{ param, choose_success }, callee_body, try_list);
+        const read_seen = try f.assignLowLevel(try f.local(.i64), &.{seen}, .{}, failure_tag);
+        const success_read_seen = try f.assignLowLevel(try f.local(.i64), &.{seen}, .{}, mutate);
+        const callee_body = try f.switchStmt(choose_success, success_read_seen, read_seen, null);
+        const callee = try f.addProc(&.{ param, choose_success, seen }, callee_body, try_list);
 
-        const list = try f.local(f.list_str);
-        const other = try f.local(f.list_str);
+        // The older local leads the borrow's place, and the other is an extra
+        // anchor of it.
+        const older = try f.local(f.list_str);
+        const newer = try f.local(f.list_str);
+        const list = if (list_is_older) older else newer;
+        const other = if (list_is_older) newer else older;
         const either = try f.local(f.list_str);
         const argument = if (through_alias) try f.local(f.list_str) else list;
         const cond = try f.local(.i64);
@@ -19721,7 +19752,7 @@ test "RC outcome restitution keeps a list that a borrow from two lists reads on 
         const output = try f.local(.i64);
         const caller_ret = try f.ret(output);
         const success_done = try f.assignI64(output, 1, caller_ret);
-        const success = try f.assignLowLevel(try f.local(.i64), &.{either}, .{}, success_done);
+        const success = if (read_in_call) success_done else try f.assignLowLevel(try f.local(.i64), &.{either}, .{}, success_done);
         const failure_done = try f.assignI64(output, 0, caller_ret);
         const failure = try f.assignLowLevel(try f.local(.i64), &.{list}, .{}, failure_done);
         const refine = try f.switchStmt(discriminant, success, failure, null);
@@ -19729,7 +19760,7 @@ test "RC outcome restitution keeps a list that a borrow from two lists reads on 
         const call = try f.store.addCFStmt(.{ .assign_call = .{
             .target = call_result,
             .proc = callee,
-            .args = try f.span(&.{ argument, caller_choose }),
+            .args = try f.span(&.{ argument, caller_choose, if (read_in_call) either else other }),
             .next = read_discriminant,
         } }, .test_fixture);
         const body = if (through_alias) try f.assignRefLocal(argument, list, call) else call;
@@ -19756,6 +19787,51 @@ test "RC outcome restitution keeps a list that a borrow from two lists reads on 
         try testing.expectEqual(base_proc_count, f.store.procSpecCount());
         try testing.expectEqual(@as(usize, 1), f.countRc(list, .incref) + if (through_alias) f.countRc(argument, .incref) else 0);
     };
+}
+
+test "RC a consuming operation keeps a list that its other operand borrows from two lists" {
+    // `either = if cond { list } else { other }` borrows from both lists, and
+    // `op(list, either)` consumes one while it reads the other. The operand
+    // needs the list's allocation throughout the operation, whichever of its
+    // lenders the list is.
+    for ([_]bool{ false, true }) |list_is_older| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const older = try f.local(f.list_str);
+        const newer = try f.local(f.list_str);
+        const list = if (list_is_older) older else newer;
+        const other = if (list_is_older) newer else older;
+        const either = try f.local(f.list_str);
+        const cond = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const ret = try f.ret(changed);
+        const change = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = changed,
+            .op = .list_concat,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+            .args = try f.span(&.{ list, either }),
+            .next = ret,
+        } }, .test_fixture);
+        const join_id = f.freshJoinPointId();
+        const jump_list = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_list = try f.setLocal(either, list, .initialize_join_param, jump_list);
+        const jump_other = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_other = try f.setLocal(either, other, .initialize_join_param, jump_other);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{either}),
+            .body = change,
+            .remainder = try f.switchStmt(cond, init_list, init_other, null),
+        } }, .test_fixture);
+        const make_newer = try f.assignList(newer, &.{}, join);
+        const make_older = try f.assignList(older, &.{}, make_newer);
+        const caller = try f.addProc(&.{cond}, make_older, f.list_str);
+
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+        try f.expectRc(either, 0, 0, 0);
+        try f.expectRc(list, 1, 1, 0);
+        try f.expectRc(other, 0, 1, 0);
+    }
 }
 
 test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {

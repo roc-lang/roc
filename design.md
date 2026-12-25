@@ -32260,6 +32260,10 @@ match likewise uses only its source:
 a borrowed capture view reaches the source's place through its borrow link,
 and an owned capture retains through the source at the match. Only releases
 use every place.
+A borrow with several lenders lives in the place of every one of them, so its
+use is a use of each of those places (see Borrows Beyond One Lender): a list
+such a borrow still reads never moves into a call, whichever of the lenders it
+is.
 
 Each emission settles its ownership places once, before it plans anything
 (`OwnershipPlan`). For every local of the procedure's frame the plan records
