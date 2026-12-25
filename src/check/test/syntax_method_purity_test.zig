@@ -71,6 +71,7 @@ const numeral_type = "Try(T, [InvalidNumeral(Str)])";
 const quote_type = "Try(T, [BadQuotedBytes(Str)])";
 const pure_eq = "    is_eq : T, T -> Bool\n    is_eq = |a, b| a.n == b.n\n";
 const pure_numeral = "    from_numeral : Numeral -> " ++ numeral_type ++ "\n    from_numeral = |_| Ok(T.{ n: 1 })\n";
+const pure_iter = "    iter : T -> T\n    iter = |a| a\n";
 const pure_quote = "    from_quote : Str -> " ++ quote_type ++ "\n    from_quote = |_| Ok(T.{ n: 1 })\n";
 
 fn operator(comptime method: []const u8, comptime ret: []const u8, comptime body: []const u8, comptime use: []const u8) Syntax {
@@ -154,6 +155,15 @@ const syntaxes = [_]Syntax{
         .ret = "Iter(U64)",
         .args = "a",
         .body = "[a.n].iter()",
+        .use = "{\n    var $sum = b.n\n    for item in a {\n        $sum = $sum + item\n    }\n    $sum\n}",
+    },
+    .{
+        .method = "next",
+        .params = "T",
+        .ret = "[One({ item : U64, rest : T }), Skip({ rest : T }), Done]",
+        .args = "a",
+        .body = "if a.n == 0 Done else One({ item: a.n, rest: T.{ n: a.n - 1 } })",
+        .also = pure_iter,
         .use = "{\n    var $sum = b.n\n    for item in a {\n        $sum = $sum + item\n    }\n    $sum\n}",
     },
 };
