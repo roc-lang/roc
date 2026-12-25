@@ -9854,8 +9854,8 @@ variables. A body-local alias lists no context: its backing names the
 enclosing functions' variables directly, and the generalizer ranks an alias
 over its backing as well as its arguments. An alias of a function's variable is
 therefore generalized exactly when that variable is, and each use of the
-function's scheme owns its copy of both. Source types never write context arguments and printed types and
-diagnostics never show them (`Store.nominalDeclaredArgs`); arity checks and
+function's scheme owns its copy of both. Source types never write context
+arguments and printed types and diagnostics never show them (`Store.nominalDeclaredArgs`); arity checks and
 argument positions read the declared arguments, and a context argument is an
 invariant position. The escape rule (Body-Local Types Stay In Their Context)
 keeps a value of such a type inside the functions it depends on, so no
