@@ -34,7 +34,7 @@ expect {
 }
 ~~~
 # EXPECTED
-PARSER ERROR TYPE MISMATCH - parser_format_owned_payload_error_rejected.md:27:10:27:37
+PARSER ERROR TYPE MISMATCH - parser_format_owned_payload_error_rejected.md:22:10:22:37
 # PROBLEMS
 ~~~clojure
 (reports

@@ -14758,22 +14758,22 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     // The container and scalar format methods must share their List.append,
     // list_append_unsafe, and list_reserve_for_append specializations;
     // an enclosing codec contract must not split those ordinary helpers.
-    // Checked-cursor codec lowering routes encoder roots through `.helper_call`
-    // (`+2` defs, `+22` exprs, `+12` locals for encoder_for_value + restore).
+    // Every function here is specialized exactly once: the format's methods
+    // are called step by step, so writing a record needs no nested function.
     const allocator = std.testing.allocator;
     const stats = try structuralJsonMonotypeStatsForSource(allocator, stored_encoder_optional_gate_source);
     // Pin specialization, not expression/local bookkeeping within a worker.
-    try std.testing.expectEqual(@as(usize, 23), stats.functions);
-    try std.testing.expectEqual(@as(usize, 18), stats.definitions);
+    try std.testing.expectEqual(@as(usize, 16), stats.functions);
+    try std.testing.expectEqual(@as(usize, 20), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
     // graph slots do not add helper workers; the counts above and below pin
     // sharing. A restored Value is its stored image, one static datum.
-    try std.testing.expectEqual(@as(usize, 228), stats.expressions);
+    try std.testing.expectEqual(@as(usize, 249), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
-    try std.testing.expectEqual(@as(usize, 83), stats.locals);
-    try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
-    try std.testing.expectEqual(@as(u64, 1), stats.nested_misses);
+    try std.testing.expectEqual(@as(usize, 91), stats.locals);
+    try std.testing.expectEqual(@as(u64, 24), stats.template_misses);
+    try std.testing.expectEqual(@as(u64, 0), stats.nested_misses);
 }
 
 test "issue 11470: tagged shared error composition executes in both strategies" {
