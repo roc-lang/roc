@@ -455,9 +455,7 @@ pub const RocStr = extern struct {
     /// Grow for a concatenation that appends bytes to this string. Unlike an
     /// explicit reserve, an append takes at least the next geometric capacity
     /// step so a sequence of multi-byte appends remains amortized-linear.
-    /// Inline because an append with room to spare goes through here too, and a
-    /// rendering makes one per piece it writes.
-    inline fn reallocateForAppend(
+    fn reallocateForAppend(
         self: RocStr,
         new_length: usize,
         update_mode: UpdateMode,
@@ -2686,12 +2684,14 @@ pub fn reserveForAppendC(
     const spare: usize = @intCast(@min(spare_u64, @as(u64, std.math.maxInt(usize))));
     const old_length = string.len();
     const desired_length = old_length +| spare;
-    if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
-        return string.uniqueResult(roc_ops);
-    }
-    var output = string.reallocateForAppend(desired_length, update_mode, roc_ops);
-    output.setLen(old_length);
-    return output.uniqueResult(roc_ops);
+    const capacity = string.getCapacity();
+    const exclusive = string.isExclusive(update_mode);
+    if (capacity >= desired_length and exclusive) return string.uniqueResult(roc_ops);
+
+    // The spare capacity of a string something else holds is not the copy's.
+    const held = if (exclusive) capacity else string.copyCapacity();
+    const new_capacity = if (desired_length <= held) desired_length else @max(desired_length, utils.geometricGrowth(held, 1));
+    return reserve(string, new_capacity - old_length, update_mode, roc_ops);
 }
 
 /// The text `Str.inspect` renders for a string: the string wrapped in double
