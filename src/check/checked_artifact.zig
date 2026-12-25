@@ -4850,7 +4850,7 @@ pub const CheckedTypeStoreView = struct {
     /// The module's source types, read from its sealed solver store; null
     /// for a store holding only synthesized types.
     sealed: ?sealed_type_view.SealedTypeView = null,
-    /// The key slots of the module's source types.
+    /// The keys of the module's source types.
     sealed_keys: ?*sealed_type_keys.SealedTypeKeys = null,
     /// The key slots of the store's synthesized types.
     synthesized_keys: ?*SynthesizedTypeKeys = null,
@@ -7067,6 +7067,13 @@ pub const CheckedTypeStore = struct {
         root: CheckedTypeId,
     ) Allocator.Error!CheckedTypeSchemeId {
         return try self.internScheme(allocator, .synthetic, root);
+    }
+
+    /// Free the walk scratch, whose position column alone has a word for
+    /// every variable of the module's solver store.
+    fn releaseReachScratch(self: *CheckedTypeStore, allocator: Allocator) void {
+        self.reach_scratch.deinit(allocator);
+        self.reach_scratch = .{};
     }
 
     pub fn deinit(self: *CheckedTypeStore, allocator: Allocator) void {
@@ -40603,12 +40610,14 @@ pub fn publishFromTypedModule(
         artifact.evaluation_state = .finalized;
         try artifact.verifyComplete();
     }
-    // The key slots keep every key publication computed. The writers'
+    // The module keeps every key publication computed. The writers'
     // descriptions only share work between computations, so they are not
     // kept alive for the rest of the build; a later request starts a fresh
     // writer.
     sealed_keys.releaseWriter();
     if (artifact.checked_types.synthesized_keys) |keys| keys.releaseWriter();
+    // Only publication walks the source types to mark what it reaches.
+    artifact.checked_types.releaseReachScratch(allocator);
     analyses_owned = false;
     clock.lap(.finish);
     return artifact;

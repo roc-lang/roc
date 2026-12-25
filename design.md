@@ -8792,8 +8792,9 @@ A type content key is the content identity of a type: alpha-invariant over
 its variables, equal across modules for equal types, and stable across
 compilations. Keys exist because procedure identities, evidence digests,
 generated-codec content digests and the constant store need an identity with
-exactly those properties. A key is computed on first demand for one root,
-through that root's key slot, and never eagerly for a whole module. A
+exactly those properties. A key is computed on first demand for one root and
+never eagerly for a whole module. A module's source types keep their computed
+keys in one dense list ("On-Demand Analyses And Write-Once Slots"). A
 synthesized-type store keeps its key slots in pages of 64 behind a
 write-once page directory, so a page is allocated only when a key of one of
 its roots is first requested.
@@ -8922,42 +8923,32 @@ and `unreachable` in release builds:
   module imports are acyclic: a claim in the imported module never waits on
   the importer.
 
-On native compiler hosts, the first source-key request reserves one contiguous
-OS-zeroed mapping for the module's key slots. Linux, macOS and supported BSD
-hosts use fresh private anonymous mappings; Windows reserves and commits fresh
-virtual memory. Storage is obtained directly from `PageAllocator.map`, whose
-zero guarantee the implementation requires, and released by direct unmap.
-Generic allocator storage is not assumed to be zero. No bulk initialization,
-debug poisoning, slot destruction scan, huge-page advice or custom fault handler
-touches the mapping. Compile-time checks require the empty slot state to be
-encoded as zero and the atomic state representation to remain compatible.
-A slot's result is read only after its claimant writes it and stores `done` with release ordering.
-The identity array and key computation remain unchanged.
+A module's source type keys are not `OnceSlot`s. A build asks for the keys of
+a few percent of a module's solver variables, scattered over all of them, so a
+slot per variable that could hold a key would make most of its pages resident
+to store very little. Each variable instead owns one word
+(`sealed_type_keys.KeyRowSlot`), in a column of fresh zero pages: zero while
+its key is not computed, and afterwards one more than the key's row in the
+module's dense list of computed keys (`KeyRows`). A consumer that finds a row
+reads it with an acquire load and no lock. Any other consumer takes the
+module's writer lock, under which every source key is computed, checks the word
+again, computes the key, appends its row and publishes the row's number with a
+release store. Rows live in chunks that double in size and never move, so a
+reader needs no lock while another key is appended. A failed computation
+publishes nothing, and the next request computes the key.
 
-Compiler-WASM selects a different storage backend at compile time: a directory
-of fixed 64-slot heap pages, each explicitly initialized before readers can access it.
-WASM linear memory and its recycling allocator do not provide independent,
-releasable OS mappings. Unsupported native hosts require an explicit backend.
-An allocation failure never changes backends. Storage initialization completes
-before the request claims a key or locks the shared writer. Directory, page
-and key claims have distinct kinds where present. Slot addresses never move,
-and their owner releases storage only after all readers finish. Native mapping
-size arithmetic is checked; overflow or mapping failure reports OutOfMemory.
-
-The existing trace_boxy_work report separates allocator-requested heap bytes
-from reserved virtual key bytes. Neither measures resident RAM. It counts
-successful key computations under the existing writer lock, incrementing only
-after the key writer succeeds. Key hits do no extra work, and tracing does not
-scan the native mapping. A concurrent snapshot can count a successful result
-before its slot reaches `done`; quiescent counts equal completed keys. No key
-storage, diagnostic counter or derived result is serialized.
+The `trace_boxy_work` report counts a module's computed keys and separates the
+memory of their rows from the word column, whose untouched pages are not
+resident.
 
 A module's key writers (the source-key writer and the synthesized-key writer)
 keep the descriptions, classes and keys of every type they have digested, so
 later requests share that work. Publication ends by freeing both writers
-(`releaseWriter`): the slots keep every key it computed, and a request made
+(`releaseWriter`): the module keeps every key they computed, and a request made
 after publication starts a fresh writer under the same lock. The writers'
 descriptions therefore never outlive publication alongside the module.
+Publication also frees the scratch of its reachability walks, whose position
+column has a word for every solver variable of the module.
 
 There is no scheduling edge between modules. A module's analyses are never
 ordered after its importers, nothing waits for demand to flow top-down, and
