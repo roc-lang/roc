@@ -39,7 +39,7 @@ write_all : List(Str), Str -> List(Str)
 write_all = |strs, item| {
 	count = strs.len()
 	var $strs = strs
-	var $failed = Bool.False
+	var $failed = False
 	var $index = 0
 	while $index < count and !$failed {
 		match $strs.set($index, item) {
@@ -47,7 +47,7 @@ write_all = |strs, item| {
 				$strs = next
 			}
 			Err(OutOfBounds) => {
-				$failed = Bool.True
+				$failed = True
 			}
 		}
 		$index = $index + 1
