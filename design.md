@@ -38917,20 +38917,20 @@ hot-reloading host; until launch, Ctrl+C still interrupts compilation.
 SIGTERM, SIGHUP and SIGQUIT work the same way, and so does any of the four
 when it is sent to Roc's process ID alone. The app does not receive such a
 signal by itself, so Roc passes it on. Roc does not pass on a signal the
-terminal sent to the whole process group, because the app already has it. SIGKILL cannot be handled, so it
-ends only Roc.
+terminal sent to the whole process group, because the app already has it.
+SIGKILL cannot be handled, so it ends only Roc.
 
 ## Signals And Child Processes
 
 Every process the `roc` command starts is registered in
-`src/cli/child_signals.zig` while it runs, so that none outlives a Roc that was
-asked to end by SIGINT, SIGTERM, SIGHUP or SIGQUIT. An app gets the signal, as
-described above. Any other child works for Roc alone (the `roc` processes of
-`--watch`, and the executables `roc test` runs), so Roc ends all of them and
-then terminates by the signal it received. The exception is an interrupt while
-the interactive REPL runs an effectful input: it ends the input, not the REPL.
-Roc handles these signals only while
-a child is registered, and leaves alone any that it inherited as ignored.
+`src/cli/child_signals.zig` while it runs, so that none outlives a Roc that
+was asked to end by SIGINT, SIGTERM, SIGHUP or SIGQUIT. An app gets the
+signal, as described above. Any other child works for Roc alone (the `roc`
+processes of `--watch`, and the executables `roc test` runs), so Roc ends all
+of them and then terminates by the signal it received. The exception is an
+interrupt while the interactive REPL runs an effectful input: it ends the
+input, not the REPL. Roc handles these signals only while a child is
+registered, and leaves alone any that it inherited as ignored.
 
 ## Relationship To Cor LSS
 
