@@ -485,8 +485,9 @@ fn withRocMacosDeploymentTarget(b: *std.Build, target: ResolvedTarget) ResolvedT
 /// portability for speed. With neither flag, the defaults are:
 /// - Linux: Uses musl for fully static binaries
 /// - macOS: Targets `compiler_host.macos_min` and links no file from the host SDK
-/// - x86_64 and aarch64: Uses the baseline CPU, so a single released binary
-///   runs on every CPU of that architecture
+/// - x86_64 and aarch64: Uses the baseline CPU plus
+///   `compiler_host.requiredCpuFeatures`, so a single released binary runs on
+///   every CPU docs/supported-systems.md lists for that architecture
 ///
 /// What that floor costs the parts of this binary which aren't declared as
 /// dependencies in build.zig.zon:
@@ -543,7 +544,8 @@ fn getReleaseTargetQuery(b: *std.Build, target: ResolvedTarget) std.Target.Query
             // x86_64_v3 requires AVX2 and BMI2, which excludes Intel's Celeron
             // and Pentium Silver lines along with everything pre-Haswell.
             query.cpu_model = .baseline;
-            // Baseline aarch64 is armv8.0-a, which every aarch64 device supports.
+            // Baseline aarch64 is armv8.0-a, which every aarch64 device
+            // supports; `addSha256Floor` adds the one extension roc requires.
             // Building natively on an armv9 CI runner emitted SVE (plus LSE and
             // RCPC) instructions, which crashed with SIGILL on older phones and
             // Raspberry Pis. On macOS, baseline is apple_m1, i.e. all Apple Silicon.

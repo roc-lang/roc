@@ -39406,7 +39406,7 @@ The compiler's own floor is separate from every target's. `compiler_host` in
 `src/target/mod.zig` declares the oldest macOS a released compiler runs on and
 the CPU features it uses beyond the architecture baseline, which are SHA-256 on
 AArch64 and nothing elsewhere. `build.zig` compiles for that declaration, and
-`main` asks the OS about the same features before anything else, so a CPU
+`main` asks the OS about the same features before running any command, so a CPU
 without them gets an error naming the missing instructions instead of `Illegal
 instruction`. The query is one OS lookup on AArch64 Linux and Windows and is
 not compiled in anywhere else.

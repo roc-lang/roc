@@ -166,8 +166,8 @@ pub fn level() CpuLevel {
 /// Whether this CPU has the instructions `roc` itself is built to use beyond
 /// the architecture baseline (`compiler_host.requiredCpuFeatures`).
 ///
-/// `main` asks before anything else, because a CPU without them kills the
-/// process at the first one it reaches.
+/// `main` asks before it runs any command, because a CPU without them kills
+/// the process at the first one it reaches.
 pub fn canRunCompiler() bool {
     const required = comptime compiler_host.requiredCpuFeatures(builtin.cpu.arch);
     if (comptime required.isEmpty()) return true;
