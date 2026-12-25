@@ -601,6 +601,8 @@ const CaptureBinding = struct {
     symbol: Common.Symbol,
     ty: Type.TypeId,
     storage_ty: Type.TypeId,
+    /// Whether the slot holds a pointer to the value (`Local.capture_pointed`).
+    pointed: bool,
 };
 
 const TypedLiftedLocal = struct {
@@ -3423,6 +3425,7 @@ const Lowerer = struct {
                 .symbol = capture.symbol,
                 .ty = field.ty,
                 .storage_ty = field.storage_ty,
+                .pointed = field.storage_ty != field.ty and self.solved.lifted.getLocal(capture.local).capture_pointed,
             });
         }
     }
@@ -3529,6 +3532,23 @@ const Lowerer = struct {
         const record_local = switch (capture.source) {
             .record => |local| local,
         };
+        // The record owns the allocation for the whole body, so a read
+        // through the slot's pointer borrows the value.
+        if (capture.pointed) {
+            const slot_layout = self.localFieldLayout(record_local, field_index);
+            const slot_content = self.result.layouts.getLayout(slot_layout);
+            if (slot_content.tag == .box and self.layoutsShareRepresentation(slot_content.getIdx(), self.result.store.getLocal(target).layout_idx)) {
+                const slot = try self.addLocalForLayout(slot_layout);
+                try self.local_types.put(slot, capture.storage_ty);
+                return try self.assignRefRead(
+                    where,
+                    slot,
+                    slot_layout,
+                    LIR.RefOp.field(record_local, field_index),
+                    try self.assignUnaryLowLevel(where, target, .box_unbox_borrowed, slot, next),
+                );
+            }
+        }
         return try self.assignTypedRefRead(
             where,
             target,
