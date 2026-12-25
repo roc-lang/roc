@@ -452,13 +452,13 @@ pub const SyntaxChecker = struct {
 
     /// The errors `session` reported in its own document. Caller owns the result.
     fn documentErrors(self: *SyntaxChecker, session: *const BuildSession) Allocator.Error![]source_symbols.ErrorSite {
-        const drained = session.drained_reports orelse return &.{};
-        for (drained) |entry| {
-            if (std.mem.eql(u8, entry.abs_path, session.absolute_path)) {
-                return source_symbols.ErrorSite.fromReports(self.allocator, entry.abs_path, entry.reports);
-            }
+        var sites: std.ArrayList(source_symbols.ErrorSite) = .empty;
+        errdefer sites.deinit(self.allocator);
+        for (session.drained_reports orelse &.{}) |entry| {
+            if (!std.mem.eql(u8, entry.abs_path, session.absolute_path)) continue;
+            try source_symbols.ErrorSite.appendFromReports(self.allocator, &sites, entry.abs_path, entry.reports);
         }
-        return &.{};
+        return sites.toOwnedSlice(self.allocator);
     }
 
     fn prepareDocumentBuild(self: *SyntaxChecker, uri: []const u8, override_text: ?[]const u8) SyntaxPrepareDocumentError!DocumentBuild {

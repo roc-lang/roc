@@ -59,24 +59,20 @@ pub const ErrorSite = struct {
     /// module the error highlights, such as its platform's.
     in_document: bool,
 
-    /// The errors among the `reports` about the document at `path`. Caller
-    /// owns the result.
-    pub fn fromReports(allocator: Allocator, path: []const u8, reports: []const reporting.Report) Allocator.Error![]ErrorSite {
-        var result: std.ArrayList(ErrorSite) = .empty;
-        errdefer result.deinit(allocator);
+    /// Append the errors among the `reports` about the document at `path`.
+    pub fn appendFromReports(allocator: Allocator, sites: *std.ArrayList(ErrorSite), path: []const u8, reports: []const reporting.Report) Allocator.Error!void {
         for (reports) |*report| {
             if (!report.severity.isError()) continue;
             const location = report.getLocation() orelse {
-                try result.append(allocator, .{ .title = report.title, .region = null, .in_document = false });
+                try sites.append(allocator, .{ .title = report.title, .region = null, .in_document = false });
                 continue;
             };
-            try result.append(allocator, .{
+            try sites.append(allocator, .{
                 .title = report.title,
                 .region = location.region,
                 .in_document = if (location.filename) |filename| std.mem.eql(u8, filename, path) else false,
             });
         }
-        return result.toOwnedSlice(allocator);
     }
 };
 
