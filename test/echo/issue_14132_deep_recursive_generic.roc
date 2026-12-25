@@ -23,15 +23,16 @@ build_tree = |key, n| {
 	$t
 }
 
-tree_depth : Tree(k) -> U64
-tree_depth = |tree| {
+# How deep the tree is, counting only the levels that kept `key`.
+tree_depth : Tree(k), k -> U64 where [k.is_eq : k, k -> Bool]
+tree_depth = |tree, key| {
 	var $kids = tree.kids
 	var $depth = 0
 	while !$kids.is_empty() {
 		$kids =
 			match $kids {
-				[kid, ..] => kid.kids
-				[] => []
+				[kid, ..] if kid.key == key => kid.kids
+				_ => return $depth
 			}
 		$depth = $depth + 1
 	}
@@ -57,7 +58,7 @@ run = |op, n| {
 			nums : Try(Tree(U64), [InvalidJson(Str)])
 			nums = Json.parse(tree_json("7", n))
 			match (strs, nums) {
-				(Ok(a), Ok(b)) => "depth ${tree_depth(a).to_str()} ${tree_depth(b).to_str()}"
+				(Ok(a), Ok(b)) => "depth ${tree_depth(a, text).to_str()} ${tree_depth(b, 7).to_str()}"
 				_ => "wrong"
 			}
 		}

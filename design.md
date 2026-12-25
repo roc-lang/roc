@@ -33112,9 +33112,10 @@ the stack. So does a cycle through a program's custom method.
 
 **The rewrite.** Each member is cut at its calls into the cycle, into segments.
 Each segment is a procedure that runs from one cut to the next. At a cut it
-writes the locals a later segment reads, and the point to resume at, into the
-activation's record, and replaces its own frame with the callee's
-(Frame-Replacing Calls). A segment that finishes the member pops the record and
+writes the locals the rest of the activation reads, and the point to resume at,
+into the activation's record, and replaces its own frame with the callee's
+(Frame-Replacing Calls). The rest of the activation can be the same segment
+again, when a loop holds the cut. A segment that finishes the member pops the record and
 replaces its frame with the segment that the record below names, passing the
 result on. The segments share one tail group, so native stack use is constant.
 A struct whose later segments only read fields of it has those fields in the

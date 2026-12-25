@@ -527,7 +527,9 @@ const Cycle = struct {
         const arena = self.arena;
         const segment_count = body.heads.len + 1;
 
-        // A local only one segment mentions never leaves it.
+        // A local only one segment mentions never leaves it, unless a statement
+        // reads it only if it has a value. The segment can then give it that
+        // value, wait, and read it once it resumes at its own start.
         const Mentions = struct { first_segment: u32, writes: u32 = 0, read_whole: bool = false };
         const Alias = struct { name: LocalId, source: LocalId };
         var mentions = collections.DenseMap(LocalId, Mentions).init(arena);
@@ -572,6 +574,12 @@ const Cycle = struct {
         for (body.nodes, 0..) |_, index| {
             var sharing: Sharing = .{ .mentions = &mentions, .shared = &shared_set, .aliases = &aliases, .arena = arena, .segment = body.segment_of[index] };
             try self.forEachUse(body, @intCast(index), args, &sharing);
+            if (index == 0) continue;
+            switch (self.store.getCFStmt(body.nodes[index].stmt)) {
+                .switch_initialized_payload => |s| try shared_set.put(s.payload, {}),
+                .decref_if_initialized => |s| try shared_set.put(s.value, {}),
+                else => {},
+            }
         }
         // The names one statement gives another local, whose every use reads a
         // field in the same segment: such a read is of the other local. The
@@ -2321,6 +2329,49 @@ test "a join parameter only some jumps give a value crosses a cut" {
         .remainder = early_join,
     } });
     f.define(proc, body);
+    const before = f.store.procSpecCount();
+
+    try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
+
+    try f.expectConstantStack(arena, before);
+    try expectAssignedBeforeRead(&f, arena, proc);
+    for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
+}
+
+test "a value given only if a flag says so crosses the cut its one segment loops through" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const param = try f.local(.u64);
+    const present = try f.local(.u64);
+    const payload = try f.local(.u64);
+    const nested = try f.local(.u64);
+    const proc = try f.declare(&.{param}, .derived);
+    const loop_id: LIR.JoinPointId = @fromBackingInt(1);
+
+    // Each turn waits for the cycle. Then it returns `payload` if `present`,
+    // and otherwise gives `payload` its value for the next turn.
+    const again = try f.set(present, nested, try f.set(payload, nested, try f.stmt(.{ .jump = .{ .target = loop_id } })));
+    const waits = try f.call(nested, proc, &.{param}, .ordinary, try f.stmt(.{ .switch_initialized_payload = .{
+        .cond = present,
+        .cond_mask = 1,
+        .payload = payload,
+        .initialized_branch = try f.ret(payload),
+        .uninitialized_branch = again,
+    } }));
+    f.define(proc, try f.unlessZero(param, try f.stmt(.{ .join = .{
+        .id = loop_id,
+        .params = try f.store.addLocalSpan(&.{ present, payload }),
+        .extra = try f.store.addOptionalStmtRow(LIR.JoinExtra, .{
+            .maybe_uninitialized_params = try f.store.addLocalSpan(&.{payload}),
+            .maybe_uninitialized_conditions = try f.store.addLocalSpan(&.{present}),
+            .maybe_uninitialized_condition_masks = try f.store.addU64Span(&.{1}),
+        }),
+        .body = waits,
+        .remainder = try f.set(present, param, try f.stmt(.{ .jump = .{ .target = loop_id } })),
+    } })));
     const before = f.store.procSpecCount();
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena));
