@@ -30,7 +30,7 @@ pub const MAGIC: u32 = 0x56454452;
 /// v11: an image composed from COFF unit images carries its function table
 /// and unwind information.
 /// v12: a data symbol lives in its image's data section or the static pool.
-pub const FORMAT_VERSION: u32 = 12;
+pub const FORMAT_VERSION: u32 = 13;
 
 /// Maximum bytes reserved per host jump stub on the supported dev-shim hosts.
 /// The machine-code shim owns the per-arch emitted sizes and asserts at compile
@@ -104,6 +104,11 @@ pub const Header = extern struct {
     /// the start of the image's code, the base the loader registers the
     /// table with. Empty for every other image.
     function_table: ArrayRef,
+    /// A composed image's DWARF call frame information: an `.eh_frame`
+    /// section ending with its terminator, in its executable pages, which
+    /// the loader registers with the process's unwinder. Empty for every
+    /// other image.
+    call_frames: ArrayRef,
 };
 
 /// One host symbol a composed image references: the loader resolves its
@@ -261,6 +266,7 @@ pub const ProgramView = struct {
     host_sites: []const HostSite = &.{},
     rebases: []const Rebase = &.{},
     function_table: []const u8 = &.{},
+    call_frames: []const u8 = &.{},
 
     /// The sites of one of the image's host imports.
     pub fn hostImportSites(self: *const ProgramView, import: HostImport) ImageError![]const HostSite {
@@ -581,6 +587,7 @@ pub fn writeToSharedMemory(
         .host_sites = ArrayRef.empty(),
         .rebases = ArrayRef.empty(),
         .function_table = ArrayRef.empty(),
+        .call_frames = ArrayRef.empty(),
     };
 
     return header;
@@ -697,6 +704,9 @@ pub const ComposedLayout = struct {
     function_table_len: usize,
     /// Bytes of the unwind information those entries name.
     unwind_info_len: usize,
+    /// Bytes of the call frame information of the images that carry DWARF
+    /// unwind tables, with its terminator.
+    call_frames_len: usize,
     /// Bytes of the writable region: every placed image's data and zero-fill.
     writable_len: usize,
     /// The largest alignment anything in the writable region needs.
@@ -723,6 +733,7 @@ pub const Composed = struct {
     code: []u8,
     function_table: []u8,
     unwind_info: []u8,
+    call_frames: []u8,
     /// The writable region, on pages of its own after the executable ones.
     writable: []u8,
     /// The distance from the start of `code` to the start of `writable`.
@@ -747,11 +758,13 @@ pub fn composedCapacityFromOffset(page_size: usize, initial_offset: usize, layou
 
 /// Where a composed image's executable parts start, counted from the start
 /// of its code: the host jump stubs after the code, one per import, then
-/// the function table, then the unwind information.
+/// the function table, then the unwind information, then the call frame
+/// information.
 pub const ComposedExecutableOffsets = struct {
     stubs: usize,
     function_table: usize,
     unwind_info: usize,
+    call_frames: usize,
     end: usize,
 };
 
@@ -762,11 +775,13 @@ pub fn composedExecutableOffsets(layout: ComposedLayout) ImageError!ComposedExec
     // each image's unwind information keeps its own 16-byte placement.
     const function_table = std.mem.alignForward(usize, try addNoOverflow(stubs, try mulNoOverflow(layout.host_import_count, max_jump_stub_size)), 16);
     const unwind_info = std.mem.alignForward(usize, try addNoOverflow(function_table, layout.function_table_len), 16);
+    const call_frames = std.mem.alignForward(usize, try addNoOverflow(unwind_info, layout.unwind_info_len), 16);
     return .{
         .stubs = stubs,
         .function_table = function_table,
         .unwind_info = unwind_info,
-        .end = try addNoOverflow(unwind_info, layout.unwind_info_len),
+        .call_frames = call_frames,
+        .end = try addNoOverflow(call_frames, layout.call_frames_len),
     };
 }
 
@@ -800,6 +815,7 @@ pub fn allocComposed(image_allocator: Allocator, base_ptr: [*]align(1) u8, page_
     const function_stubs = executable_bytes[offsets.stubs..][0 .. layout.host_import_count * max_jump_stub_size];
     const function_table = executable_bytes[offsets.function_table..][0..layout.function_table_len];
     const unwind_info = executable_bytes[offsets.unwind_info..][0..layout.unwind_info_len];
+    const call_frames = executable_bytes[offsets.call_frames..][0..layout.call_frames_len];
     const executable = executable_bytes.ptr[0..std.mem.alignForward(usize, @max(executable_len, 1), page_size)];
     const image_size = std.mem.alignForward(usize, maxEnd(base_ptr, &.{
         bytesOf(header),
@@ -833,6 +849,7 @@ pub fn allocComposed(image_allocator: Allocator, base_ptr: [*]align(1) u8, page_
         .host_sites = try arrayRef(base_ptr, bytesOfSlice(host_sites)),
         .rebases = try arrayRef(base_ptr, bytesOfSlice(rebases)),
         .function_table = try arrayRef(base_ptr, function_table),
+        .call_frames = try arrayRef(base_ptr, call_frames),
     };
     return .{
         .header = header,
@@ -844,6 +861,7 @@ pub fn allocComposed(image_allocator: Allocator, base_ptr: [*]align(1) u8, page_
         .code = code,
         .function_table = function_table,
         .unwind_info = unwind_info,
+        .call_frames = call_frames,
         .writable = writable,
         .writable_offset = if (writable.len == 0) std.mem.alignForward(usize, executable.len, page_size) else @intFromPtr(writable.ptr) - @intFromPtr(code.ptr),
     };
@@ -882,6 +900,7 @@ pub fn viewMappedImage(header: *const Header, base_ptr: [*]align(1) u8, image_bo
         .host_sites = try sliceFromRef(HostSite, base_ptr, image_size, header.host_sites),
         .rebases = try sliceFromRef(Rebase, base_ptr, image_size, header.rebases),
         .function_table = try bytesFromRef(base_ptr, image_size, header.function_table),
+        .call_frames = try bytesFromRef(base_ptr, image_size, header.call_frames),
     };
 }
 
@@ -994,6 +1013,7 @@ fn sliceFromRef(comptime T: type, base_ptr: [*]align(1) u8, image_size: usize, r
     const bytes = try bytesFromRef(base_ptr, image_size, ref);
     if (bytes.len % @sizeOf(T) != 0) return error.InvalidDevRunImage;
     if (bytes.len == 0) return &.{};
+    if (!std.mem.isAligned(@intFromPtr(bytes.ptr), @alignOf(T))) return error.InvalidDevRunImage;
     const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr));
     return ptr[0 .. bytes.len / @sizeOf(T)];
 }
@@ -1015,6 +1035,16 @@ test "run image offsets reject values outside the host buffer" {
     if (@sizeOf(usize) == 4) {
         try std.testing.expectError(error.InvalidDevRunImage, asBoundedLen(@as(u64, 1) << 32));
     }
+}
+
+test "run image slices reject unaligned offsets" {
+    var buf: [64]u8 align(16) = @splat(0);
+    try std.testing.expectError(
+        error.InvalidDevRunImage,
+        sliceFromRef(u64, &buf, buf.len, .{ .offset = 1, .len = @sizeOf(u64) }),
+    );
+    const ok = try sliceFromRef(u64, &buf, buf.len, .{ .offset = 8, .len = @sizeOf(u64) });
+    try std.testing.expectEqual(@as(usize, 1), ok.len);
 }
 
 fn bytesOf(ptr: anytype) []u8 {

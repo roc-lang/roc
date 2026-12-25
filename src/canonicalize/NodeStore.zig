@@ -448,9 +448,13 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
+    .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
     .{ .cir = "crash_expects_string", .tag = .diag_crash_expects_string, .payload = null, .names = &.{} },
     .{ .cir = "f64_pattern_literal", .tag = .diag_f64_pattern_literal, .payload = null, .names = &.{} },
     .{ .cir = "break_outside_loop", .tag = .diag_break_outside_loop, .payload = null, .names = &.{} },
+    .{ .cir = "effectful_expect_not_top_level", .tag = .diag_effectful_expect_not_top_level, .payload = null, .names = &.{} },
     .{ .cir = "infinite_loop_never_exits", .tag = .diag_infinite_loop_never_exits, .payload = null, .names = &.{} },
     .{ .cir = "trailing_try_suffix", .tag = .diag_trailing_try_suffix, .payload = null, .names = &.{} },
     .{ .cir = "redundant_return", .tag = .diag_redundant_return, .payload = null, .names = &.{} },
@@ -458,14 +462,14 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "range_op_chained", .tag = .diag_range_op_chained, .payload = null, .names = &.{} },
     .{ .cir = "ident_already_in_scope", .tag = .diag_ident_already_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "provided_value_is_required", .tag = .diag_provided_value_is_required, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "local_reference_before_definition", .tag = .diag_local_reference_before_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "erroneous_value_use", .tag = .diag_erroneous_value_use, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "qualified_ident_does_not_exist", .tag = .diag_qualified_ident_does_not_exist, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "unused_variable", .tag = .diag_unused_variable, .payload = "diag_two_idents", .names = &.{ "ident", "binder" } },
     .{ .cir = "used_underscore_variable", .tag = .diag_used_underscore_variable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "exposed_but_not_implemented", .tag = .diagnostic_exposed_but_not_implemented, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "mutually_recursive_local_definitions", .tag = .diag_mutually_recursive_local_definitions, .payload = "diag_two_idents", .names = &.{ "ident1", "ident2" } },
@@ -1051,6 +1055,9 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_update_call_target_immutable,
+    diag_var_update_call_target_field,
+    diag_var_update_call_target_not_binding,
     diag_shadowing_warning,
     diag_binding_name_does_not_match_mutability,
     diag_var_in_binder_pattern,
@@ -1110,6 +1117,7 @@ const DiagnosticNodeTag = enum {
     diag_type_var_starting_with_dollar,
     diag_underscore_in_type_declaration,
     diag_break_outside_loop,
+    diag_effectful_expect_not_top_level,
     diag_infinite_loop_never_exits,
     diag_trailing_try_suffix,
     diag_return_outside_fn,
@@ -1622,7 +1630,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 97;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -2095,9 +2103,10 @@ inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: S
             };
         },
         .statement_expect => {
-            const p = payload.statement_single_expr;
+            const p = payload.statement_expect;
             return .{
-                .body = @fromBackingInt(@intCast(p.expr)),
+                .body = @fromBackingInt(@intCast(p.body)),
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .statement_import => {
@@ -3255,6 +3264,23 @@ pub fn replaceStatementWithRuntimeError(
     try store.replaceSourceNodeWithRuntimeError(@fromBackingInt(@backingInt(stmt_idx)), diagnostic_idx, evaluated);
 }
 
+/// Replaces the declaration of a capture slot the checker rejected
+/// (design.md "Expect Failure Diagrams") with the expression statement
+/// `expr_idx`. The declaration is synthesized, so no source node is kept.
+pub fn replaceExpectSlotDeclWithExprStatement(
+    store: *NodeStore,
+    stmt_idx: CIR.Statement.Idx,
+    expr_idx: CIR.Expr.Idx,
+) void {
+    const node_idx: Node.Idx = @fromBackingInt(@backingInt(stmt_idx));
+    std.debug.assert(store.nodes.get(node_idx).tag == .statement_var);
+    var node = Node.init(.statement_expr);
+    node.setPayload(.{ .statement_single_expr = .{
+        .expr = @backingInt(expr_idx),
+    } });
+    store.nodes.set(node_idx, node);
+}
+
 /// Replace a rejected literal leaf while retaining the surrounding definition
 /// pattern and its binder identities. Retire the leaf's evidence atomically.
 /// The pattern as written stays readable through `getSourcePattern`.
@@ -3271,7 +3297,10 @@ pub fn replacePatternWithRuntimeError(
 /// Keep the node being replaced in `replaced_source_nodes` and put a runtime
 /// error in its place. Callers retire the node's checked metadata first, so
 /// the kept node carries only source structure. Replacing a node that is
-/// already a runtime error keeps the source node it was replaced from.
+/// already a runtime error keeps the source node it was replaced from. A
+/// runtime error canonicalization wrote with operands is source structure
+/// itself (`isSourceRuntimeErrorWithOperands`), so it is kept like any other
+/// source node.
 fn replaceSourceNodeWithRuntimeError(
     store: *NodeStore,
     node_idx: Node.Idx,
@@ -3279,7 +3308,9 @@ fn replaceSourceNodeWithRuntimeError(
     evaluated: CIR.Expr.Span,
 ) Allocator.Error!void {
     const replaced = store.nodes.get(node_idx);
-    const source_node: collections.OptionalU32 = if (replaced.tag == .malformed)
+    const keeps_own_source = replaced.tag == .malformed and
+        (replaced.getPayload().malformed.source_node != .none or replaced.getPayload().malformed.evaluated_len == 0);
+    const source_node: collections.OptionalU32 = if (keeps_own_source)
         replaced.getPayload().malformed.source_node
     else
         .some(@backingInt(try store.replaced_source_nodes.append(store.gpa, replaced)));
@@ -3329,6 +3360,17 @@ pub fn settleDeferredPatternAsRuntimeError(
         .source_node = source_node,
     } });
     store.nodes.set(node_idx, node);
+}
+
+/// Whether `expr` is a runtime error canonicalization wrote with the operands
+/// it evaluates, such as an access with nothing after its dot, which keeps
+/// its receiver. Checking has not replaced it, so its operands are the ones
+/// written in source.
+pub fn isSourceRuntimeErrorWithOperands(store: *const NodeStore, expr: CIR.Expr.Idx) bool {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(expr))));
+    if (node.tag != .malformed) return false;
+    const malformed = node.getPayload().malformed;
+    return malformed.source_node == .none and malformed.evaluated_len != 0;
 }
 
 /// The node at `node_idx` as written in source: the node a runtime error
@@ -3848,8 +3890,9 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         },
         .s_expect => |s| {
             node.tag = .statement_expect;
-            node.setPayload(.{ .statement_single_expr = .{
-                .expr = @backingInt(s.body),
+            node.setPayload(.{ .statement_expect = .{
+                .body = @backingInt(s.body),
+                .kind = @backingInt(s.kind),
             } });
         },
         .s_import => |s| {
@@ -5688,6 +5731,31 @@ pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR
     return store.sliceFromSpan(CIR.Expr.Capture.Idx, span.span);
 }
 
+/// Removes from every closure's captures each capture whose binder
+/// `context.retiresCapture(binder)` names, keeping the others in order. Checking
+/// calls this when it retires every use of such a binder: the closure's body no
+/// longer reads the binder, so constructing the closure reads nothing for it.
+/// A closure that changes gets a fresh capture span, so a span another closure
+/// shares is never rewritten.
+pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
+    try store.ensureScratch();
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
+        const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
+        } else false;
+        if (!retires_any) continue;
+        const scratch_start = store.scratchTop("captures");
+        for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
+            try store.addScratchCapture(capture_idx);
+        }
+        const kept = try store.capturesSpanFrom(scratch_start);
+        entry.captures_start = kept.span.start;
+        entry.captures_len = kept.span.len;
+    }
+}
+
 /// Returns a slice of statements from the store.
 pub fn sliceStatements(store: *const NodeStore, span: CIR.Statement.Span) []CIR.Statement.Idx {
     return store.sliceFromSpan(CIR.Statement.Idx, span.span);
@@ -5909,6 +5977,9 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_update_call_target_immutable,
+        .var_update_call_target_field,
+        .var_update_call_target_not_binding,
         .shadowing_warning,
         .binding_name_does_not_match_mutability,
         .var_in_binder_pattern,
@@ -5959,6 +6030,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .underscore_in_type_declaration,
         .type_var_starting_with_dollar,
         .break_outside_loop,
+        .effectful_expect_not_top_level,
         .infinite_loop_never_exits,
         .trailing_try_suffix,
         .redundant_return,
@@ -5993,9 +6065,22 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
 /// IMPORTANT: You should not use this function directly! Instead, use it's
 /// corresponding function in `ModuleEnv`.
 pub fn addMalformed(store: *NodeStore, diagnostic_idx: CIR.Diagnostic.Idx, region: Region) Allocator.Error!Node.Idx {
+    return store.addMalformedAfter(diagnostic_idx, region, .{ .span = .{ .start = 0, .len = 0 } });
+}
+
+/// Adds a runtime error node that evaluates `evaluated`
+/// (`CIR.Expr.e_runtime_error.evaluated`) before it crashes.
+pub fn addMalformedAfter(
+    store: *NodeStore,
+    diagnostic_idx: CIR.Diagnostic.Idx,
+    region: Region,
+    evaluated: CIR.Expr.Span,
+) Allocator.Error!Node.Idx {
     var malformed_node = Node.init(.malformed);
     malformed_node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
+        .evaluated_start = evaluated.span.start,
+        .evaluated_len = evaluated.span.len,
     } });
     const malformed_nid = try store.nodes.append(store.gpa, malformed_node);
     _ = try store.regions.append(store.gpa, region);
@@ -6076,6 +6161,9 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_update_call_target_immutable,
+        .diag_var_update_call_target_field,
+        .diag_var_update_call_target_not_binding,
         .diag_shadowing_warning,
         .diag_binding_name_does_not_match_mutability,
         .diag_var_in_binder_pattern,
@@ -6134,6 +6222,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_type_var_starting_with_dollar,
         .diag_underscore_in_type_declaration,
         .diag_break_outside_loop,
+        .diag_effectful_expect_not_top_level,
         .diag_infinite_loop_never_exits,
         .diag_trailing_try_suffix,
         .diag_return_outside_fn,

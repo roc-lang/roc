@@ -1,19 +1,17 @@
-//! Unbundle functionality for Roc packages using Zig's standard library
+//! Unbundle functionality for Roc packages
 //!
 //! This module provides functionality to:
 //! - Unbundle compressed tar archives (.tar.zst files)
 //! - Validate and decode base58-encoded hashes
 //! - Extract files with security and cross-platform path validation
 //! - Download and extract bundled archives from HTTPS URLs
-//!
-//! This module uses Zig's std.compress.zstandard for decompression,
-//! making it compatible with WebAssembly targets.
 
 const std = @import("std");
 
 pub const unbundle = @import("unbundle.zig");
 pub const download = @import("download.zig");
 pub const localhost = @import("localhost.zig");
+pub const tar = @import("tar.zig");
 
 /// Shared `.tar.zst` format constants, referenced by both `unbundle` and `bundle`.
 pub const format = @import("format.zig");
@@ -26,6 +24,8 @@ pub const unbundleFiles = unbundle.unbundle;
 pub const unbundleStream = unbundle.unbundleStream;
 pub const validateBase58Hash = unbundle.validateBase58Hash;
 pub const pathHasUnbundleErr = unbundle.pathHasUnbundleErr;
+pub const linkTargetUnbundleErr = unbundle.linkTargetUnbundleErr;
+pub const isPortableFileName = unbundle.isPortableFileName;
 
 // Re-export error types
 pub const UnbundleError = unbundle.UnbundleError;
@@ -45,6 +45,7 @@ pub const downloadAndExtract = download.downloadAndExtract;
 test {
     const tests = @import("test_unbundle.zig");
     std.testing.refAllDecls(tests);
+    std.testing.refAllDecls(tar);
 }
 
 // `base.url.isBase58Char` re-expresses `base58.base58_alphabet` as character

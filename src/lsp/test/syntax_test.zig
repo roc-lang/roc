@@ -4,6 +4,7 @@ const std = @import("std");
 const SyntaxChecker = @import("lsp").syntax.SyntaxChecker;
 const uri_util = @import("lsp").uri;
 const completion_handler = @import("lsp").handlers.completion;
+const completion_builder = @import("lsp").completion.builder;
 const CompletionItem = completion_handler.CompletionItem;
 const document_symbol_handler = @import("lsp").handlers.document_symbol;
 const integration_spec = @import("integration_spec.zig");
@@ -69,7 +70,7 @@ const TestHarness = struct {
         self.uri = try uri_util.pathToUri(self.allocator, self.file_path.?);
     }
 
-    /// Build the file to populate the snapshot env. Discards diagnostics.
+    /// Check the file, as opening or editing it does. Discards diagnostics.
     fn check(self: *TestHarness, override_text: ?[]const u8) integration_spec.SpecError!void {
         const publish_sets = try self.checker.check(self.uri.?, override_text, null, null);
         for (publish_sets) |*set| set.deinit(self.allocator);
@@ -144,6 +145,7 @@ pub const specs = [_]integration_spec.Spec{
     .{ .name = "record field completion with partial field name", .run = recordFieldCompletionWithPartialFieldName },
     .{ .name = "static dispatch completion for nominal type methods", .run = staticDispatchCompletionForNominalTypeMethods },
     .{ .name = "static dispatch completion for chained call", .run = staticDispatchCompletionForChainedCall },
+    .{ .name = "method completion examines each method's definition a constant number of times", .run = methodCompletionExaminesEachDefinitionOnce },
     .{ .name = "completion includes doc comments from source", .run = completionIncludesDocCommentsFromSource },
     .{ .name = "hover shows documentation for function definition", .run = hoverShowsDocumentationForFunctionDefinition },
     .{ .name = "hover shows documentation for local function call", .run = hoverShowsDocumentationForLocalFunctionCall },
@@ -375,7 +377,7 @@ pub fn getDocumentSymbolsReturnsTypeDeclarationsForTypeOnlyModule() integration_
         }
         if (std.mem.eql(u8, sym.name, "User")) {
             found_user = true;
-            try std.testing.expectEqual(document_symbol_handler.SymbolKind.class, sym.kind);
+            try std.testing.expectEqual(document_symbol_handler.SymbolKind.@"struct", sym.kind);
         }
     }
     try std.testing.expect(found_color);
@@ -586,13 +588,14 @@ pub fn optionalRecordFieldCompletionInsertsOptionalAccess() integration_spec.Spe
     const incomplete = try h.formatSource(
         \\app [main] {{ pf: platform "{s}" }}
         \\
-        \\get_fields = |r| r.
+        \\get_fields = |r| {{ a: r.?a, b: r.b, c: r. }}
         \\main = "ok"
         \\
     );
     defer h.allocator.free(incomplete);
 
-    const items = try h.getCompletions(incomplete, 2, 19);
+    // Line 2, right after the dot in `c: r.`
+    const items = try h.getCompletions(incomplete, 2, 41);
     defer h.freeCompletions(items);
     try TestHarness.expectHasLabels(items, &.{ "a", "b" });
 
@@ -619,7 +622,7 @@ pub fn tupleIndexCompletionWorks() integration_spec.SpecError!void {
     const clean = try h.formatSource(
         \\app [main, get_first] {{ pf: platform "{s}" }}
         \\
-        \\my_tuple = ("hello", 42, Bool.true)
+        \\my_tuple = ("hello", 42, Bool.True)
         \\
         \\get_first = my_tuple.0
         \\
@@ -632,7 +635,7 @@ pub fn tupleIndexCompletionWorks() integration_spec.SpecError!void {
     const incomplete = try h.formatSource(
         \\app [main, get_first] {{ pf: platform "{s}" }}
         \\
-        \\my_tuple = ("hello", 42, Bool.true)
+        \\my_tuple = ("hello", 42, Bool.True)
         \\
         \\get_first = my_tuple.
         \\
@@ -679,8 +682,9 @@ pub fn recordFieldCompletionWithPartialFieldName() integration_spec.SpecError!vo
     );
     defer h.allocator.free(partial);
 
-    // Both fields returned—client-side filtering narrows to "of" prefix
-    const items = try h.getCompletions(partial, 5, 23);
+    // After `of` on line 6. Both fields returned—client-side filtering narrows
+    // to "of" prefix
+    const items = try h.getCompletions(partial, 6, 22);
     defer h.freeCompletions(items);
 
     try TestHarness.expectHasLabels(items, &.{ "foo", "bar" });
@@ -735,6 +739,61 @@ pub fn staticDispatchCompletionForNominalTypeMethods() integration_spec.SpecErro
     try TestHarness.expectHasLabels(items, &.{"to_str"});
 }
 
+/// Definitions and statements examined to resolve the methods offered when
+/// completing a value of a type with `method_count` methods.
+fn methodResolutionVisitsForMethodCount(method_count: usize) integration_spec.SpecError!usize {
+    var h = try TestHarness.init();
+    defer h.deinit();
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(h.allocator);
+    try source.print(h.allocator, "app [main] {{ pf: platform \"{s}\" }}\n\nBasic := [Val(Str)].{{\n", .{h.platform_path});
+    for (0..method_count) |i| {
+        try source.print(h.allocator, "  m{d} : Basic -> Str\n  m{d} = |Basic.Val(s)| s\n", .{ i, i });
+    }
+    try source.appendSlice(h.allocator, "}\n\nval : Basic\nval = Basic.Val(\"hello\")\n\nmain = val.m0()\n");
+    const clean_len = source.items.len;
+
+    try h.writeFile("method_scaling.roc", source.items);
+    try h.check(source.items);
+
+    try source.appendSlice(h.allocator, "\nresult = val.\n");
+    const line: u32 = @intCast(std.mem.count(u8, source.items[0..clean_len], "\n") + 1);
+
+    const before = @atomicLoad(usize, &completion_builder.method_resolution_visits, .monotonic);
+    const items = try h.getCompletions(source.items, line, 13);
+    defer h.freeCompletions(items);
+    const visits = @atomicLoad(usize, &completion_builder.method_resolution_visits, .monotonic) - before;
+
+    var offered: usize = 0;
+    for (items) |item| {
+        if (item.label.len > 1 and item.label[0] == 'm' and std.ascii.isDigit(item.label[1])) offered += 1;
+    }
+    try std.testing.expectEqual(method_count, offered);
+    return visits;
+}
+
+/// Completing a value offers each of its type's methods with the method's
+/// type and documentation. Doubling the methods must at most double the
+/// definitions examined to find them, so resolving one method cannot scan
+/// every definition in the module.
+pub fn methodCompletionExaminesEachDefinitionOnce() integration_spec.SpecError!void {
+    const small = try methodResolutionVisitsForMethodCount(16);
+    const medium = try methodResolutionVisitsForMethodCount(32);
+    const large = try methodResolutionVisitsForMethodCount(64);
+
+    const first_increase = medium - small;
+    const second_increase = large - medium;
+    std.testing.expect(second_increase <= 2 * first_increase) catch |err| {
+        std.debug.print(
+            "method completion examined {d} / {d} / {d} definitions for 16 / 32 / 64 methods; " ++
+                "increases {d} then {d}\n",
+            .{ small, medium, large, first_increase, second_increase },
+        );
+        return err;
+    };
+}
+
 /// Verifies static-dispatch methods complete after chained method calls.
 pub fn staticDispatchCompletionForChainedCall() integration_spec.SpecError!void {
     var h = try TestHarness.init();
@@ -777,8 +836,8 @@ pub fn staticDispatchCompletionForChainedCall() integration_spec.SpecError!void 
     );
     defer h.allocator.free(incomplete);
 
-    // Line 12: "result = val.step()."—character 21 is right after the dot
-    const items = try h.getCompletions(incomplete, 12, 21);
+    // Line 12: "result = val.step()."—character 20 is right after the dot
+    const items = try h.getCompletions(incomplete, 12, 20);
     defer h.freeCompletions(items);
 
     try TestHarness.expectHasLabels(items, &.{"step"});

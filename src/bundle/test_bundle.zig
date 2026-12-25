@@ -328,7 +328,7 @@ test "bundle and unbundle roundtrip" {
     defer bundle_list.deinit(allocator);
 
     var stream_reader = std.Io.Reader.fixed(bundle_list.items);
-    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null);
+    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null, .{});
 
     // Verify all files exist with correct content
     const file1_content = try dst_dir.readFileAlloc(io, "file1.txt", allocator, .limited(1024));
@@ -500,7 +500,7 @@ test "bundle and unbundle over socket stream" {
     var stream_buffer: [1024]u8 = undefined;
     var buffered_reader = stream.reader(io, &stream_buffer);
     const socket_reader = &buffered_reader.interface;
-    try unbundle_mod.unbundleFiles(allocator, socket_reader, dst_dir, io, filename, null);
+    try unbundle_mod.unbundleFiles(allocator, socket_reader, dst_dir, io, filename, null, .{});
 
     // Wait for server to finish
     try server_ctx.done.wait(io);
@@ -559,7 +559,7 @@ test "minimal bundle unbundle" {
     defer bundle_list.deinit(allocator);
 
     var stream_reader = std.Io.Reader.fixed(bundle_list.items);
-    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null);
+    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null, .{});
 
     // Read and verify content
     const content = try dst_dir.readFileAlloc(io, "test.txt", allocator, .limited(1024));
@@ -617,7 +617,7 @@ test "bundle stores an archive path distinct from its source path" {
     defer bundle_list.deinit(allocator);
 
     var stream_reader = std.Io.Reader.fixed(bundle_list.items);
-    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null);
+    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null, .{});
 
     // Verify files exist WITHOUT the prefix
     const main_content = try dst_dir.readFileAlloc(io, "main.txt", allocator, .limited(1024));
@@ -665,7 +665,7 @@ test "blake3 hash verification failure" {
     defer bundle_list.deinit(allocator);
 
     var stream_reader = std.Io.Reader.fixed(bundle_list.items);
-    const result = unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, wrong_filename, null);
+    const result = unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, wrong_filename, null, .{});
 
     try testing.expectError(error.InvalidFilename, result);
 }
@@ -711,7 +711,7 @@ test "unbundle tolerates a pre-existing directory named after the archive" {
     defer output_list.deinit(allocator);
 
     var stream_reader = std.Io.Reader.fixed(output_list.items);
-    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null);
+    try unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null, .{});
 
     // Verify the roundtrip content is intact
     const content = try dst_dir.readFileAlloc(io, "test.txt", allocator, .limited(1024));
@@ -761,7 +761,7 @@ test "blake3 hash detects corruption" {
 
     // Try to unbundle corrupted data - should fail with HashMismatch or DecompressionFailed
     var stream_reader = std.Io.Reader.fixed(bundle_list.items);
-    const result = unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null);
+    const result = unbundle_mod.unbundleFiles(allocator, &stream_reader, dst_dir, io, filename, null, .{});
 
     // Corruption can cause either hash mismatch (if decompression succeeds but data is wrong)
     // or decompression failure (if the compressed stream structure is corrupted)
@@ -861,7 +861,7 @@ test "double roundtrip bundle -> unbundle -> bundle -> unbundle" {
 
         var reader_buffer: [4096]u8 = undefined;
         var bundle_reader = bundle_file.reader(io, &reader_buffer);
-        try unbundle_mod.unbundleFiles(allocator, &bundle_reader.interface, extract_dir, io, filename1, null);
+        try unbundle_mod.unbundleFiles(allocator, &bundle_reader.interface, extract_dir, io, filename1, null, .{});
     }
 
     // Second bundle (from first extraction)
@@ -905,7 +905,7 @@ test "double roundtrip bundle -> unbundle -> bundle -> unbundle" {
 
         var reader_buffer: [4096]u8 = undefined;
         var bundle_reader = bundle_file.reader(io, &reader_buffer);
-        try unbundle_mod.unbundleFiles(allocator, &bundle_reader.interface, extract_dir, io, filename2, null);
+        try unbundle_mod.unbundleFiles(allocator, &bundle_reader.interface, extract_dir, io, filename2, null, .{});
     }
 
     // Verify all files match original content
@@ -1003,6 +1003,42 @@ test "unbundleStream with BufferExtractWriter (WASM simulation)" {
 
 // Test large file unbundle - verifies multi-block zstd streaming works correctly
 // zstd block_size_max is ~128KB, so we test with a 256KB file
+test "a package bundled at any compression level unbundles" {
+    const testing = std.testing;
+    var allocator = testing.allocator;
+    const io = std.testing.io;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+
+    // Larger than one block, so the compressor does not know the package's
+    // size when it chooses a window. Its second half repeats its first.
+    const half = 150 * 1024;
+    const contents = try allocator.alloc(u8, 2 * half);
+    defer allocator.free(contents);
+    var prng = std.Random.DefaultPrng.init(0);
+    prng.random().bytes(contents[0..half]);
+    @memcpy(contents[half..], contents[0..half]);
+    try src_tmp.dir.writeFile(io, .{ .sub_path = "large.bin", .data = contents });
+
+    for ([_]c_int{ 1, 3, 19, 20, 21, 22 }) |level| {
+        var file_iter = FilePathIterator{ .paths = &.{"large.bin"} };
+        var bundle_writer: std.Io.Writer.Allocating = .init(allocator);
+        defer bundle_writer.deinit();
+        const filename = (try bundle.bundle(&file_iter, level, &allocator, io, &bundle_writer.writer, src_tmp.dir, null)).filename;
+        defer allocator.free(filename);
+        const expected_hash = (try unbundle_mod.validateBase58Hash(filename[0 .. filename.len - ".tar.zst".len])).?;
+
+        var arena = collections.SingleThreadArena.init(allocator);
+        defer arena.deinit();
+        var stream_reader = std.Io.Reader.fixed(bundle_writer.written());
+        var buffer_writer = BufferExtractWriter.init(arena.allocator());
+        defer buffer_writer.deinit();
+        _ = try unbundle_mod.unbundleStream(arena.allocator(), &stream_reader, buffer_writer.extractWriter(), &expected_hash, null, .{});
+        try testing.expectEqualSlices(u8, contents, buffer_writer.files.get("large.bin").?.items);
+    }
+}
+
 test "unbundleStream with large file (multi-block zstd)" {
     const testing = std.testing;
     var allocator = testing.allocator;

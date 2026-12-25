@@ -19,6 +19,7 @@ pub const Store = store.Store;
 // Re-export all problem data types
 pub const ExtraStringIdx = types.ExtraStringIdx;
 pub const MissingPatternsRange = types.MissingPatternsRange;
+pub const UnlistedMissingPatterns = types.UnlistedMissingPatterns;
 pub const RelationOwner = types.RelationOwner;
 
 // Type mismatch types
@@ -28,6 +29,8 @@ pub const TypePair = types.TypePair;
 pub const InterpolationTie = types.InterpolationTie;
 pub const MethodConflict = types.MethodConflict;
 pub const StrConversion = types.StrConversion;
+pub const StrMethod = types.StrMethod;
+pub const PendingStrMethods = types.PendingStrMethods;
 pub const IncompatiblePlatformRequirement = types.IncompatiblePlatformRequirement;
 pub const CrossModuleImport = types.CrossModuleImport;
 
@@ -38,6 +41,7 @@ pub const DispatcherDoesNotImplMethod = types.DispatcherDoesNotImplMethod;
 pub const CopiedRequirement = types.CopiedRequirement;
 pub const SharedMethodUses = types.SharedMethodUses;
 pub const TypeDoesNotSupportEquality = types.TypeDoesNotSupportEquality;
+pub const DeriveBlocker = types.DeriveBlocker;
 pub const TypeDoesNotSupportMap = types.TypeDoesNotSupportMap;
 pub const UndeterminedCodecType = types.UndeterminedCodecType;
 pub const UndeterminedType = types.UndeterminedType;
@@ -97,6 +101,7 @@ pub const HostedUnboxedFunction = types.HostedUnboxedFunction;
 pub const PolymorphicRecursion = types.PolymorphicRecursion;
 pub const HostedFunctionNotEffectful = types.HostedFunctionNotEffectful;
 pub const HostedTypeVariableNotBoxed = types.HostedTypeVariableNotBoxed;
+pub const HostedTypeVariableWithoutSource = types.HostedTypeVariableWithoutSource;
 pub const HostBoundaryOpenRow = types.HostBoundaryOpenRow;
 pub const HostBoundaryOptionalField = types.HostBoundaryOptionalField;
 pub const PolymorphicProvidedFunction = types.PolymorphicProvidedFunction;
@@ -114,6 +119,9 @@ pub const EffectfulTopLevel = types.EffectfulTopLevel;
 pub const EffectfulComptimeExpression = types.EffectfulComptimeExpression;
 pub const EffectfulExpect = types.EffectfulExpect;
 pub const EffectfulFunctionName = types.EffectfulFunctionName;
+pub const EffectCause = types.EffectCause;
+pub const FunctionEffectCause = types.FunctionEffectCause;
+pub const EffectfulBody = types.EffectfulBody;
 
 // Comptime errors
 pub const ComptimeOrigin = types.ComptimeOrigin;
@@ -129,4 +137,8 @@ pub const VarWithSnapshot = types.VarWithSnapshot;
 pub const LocalTypeEscape = types.LocalTypeEscape;
 pub const LocalTypeEscapeCause = types.LocalTypeEscapeCause;
 pub const RecordTailRefusal = types.RecordTailRefusal;
+pub const RowKind = types.RowKind;
+pub const RowKindRefusal = types.RowKindRefusal;
+pub const RowKindTypeArgument = types.RowKindTypeArgument;
+pub const RowKindConflict = types.RowKindConflict;
 pub const TagTailClosing = types.TagTailClosing;

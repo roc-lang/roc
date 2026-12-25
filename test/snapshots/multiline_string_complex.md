@@ -74,15 +74,11 @@ TYPE MISMATCH - multiline_string_complex.md:37:7:37:9
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "json: \"../json/main.roc\"")
 			(annotation-end)
-			(line-break)
-			(line-break)
-			(text "I found ")
-			(annotated code "\\\\Multiline")
-			(text " here.")
 			(line-break)
 			(line-break)
 			(source-region (file "multiline_string_complex.md") (start 4 6) (end 4 17) (annotation error) (line-text "\t\tx: \\\\Multiline"))))
@@ -95,13 +91,23 @@ TYPE MISMATCH - multiline_string_complex.md:37:7:37:9
 		(document
 			(source-region (file "multiline_string_complex.md") (start 40 6) (end 40 8) (annotation error) (line-text "\te: !\\\\"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "Bool")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -263,6 +269,7 @@ value5 = {
 	],
 	d: (
 		0 - \\
+		,
 	),
 	e: !\\
 }
@@ -290,7 +297,7 @@ x = {
 				(p-assign (ident "#interp_0"))
 				(e-lookup-local
 					(p-assign (ident "value1"))))
-			(e-interpolation (constraint-fn-var 276) (dispatcher-var 16)
+			(e-interpolation (constraint-fn-var 271) (dispatcher-var 16)
 				(first
 					(e-literal (string "This is a string
 With multiple lines
@@ -306,7 +313,7 @@ With multiple lines
 				(p-assign (ident "#interp_1"))
 				(e-lookup-local
 					(p-assign (ident "value2"))))
-			(e-interpolation (constraint-fn-var 301) (dispatcher-var 26)
+			(e-interpolation (constraint-fn-var 294) (dispatcher-var 26)
 				(first
 					(e-literal (string "This is a string
 With multiple lines
@@ -335,14 +342,14 @@ With multiple lines
 							(e-string
 								(e-literal (string "multiline"))))))
 				(field (name "d")
-					(e-dispatch-call (method "minus") (constraint-fn-var 307)
+					(e-dispatch-call (method "minus") (constraint-fn-var 300)
 						(receiver
 							(e-runtime-error (tag "erroneous_value_expr")))
 						(args
 							(e-runtime-error (tag "erroneous_value_expr")))))
 				(field (name "e")
-					(e-call (constraint-fn-var 318)
-						(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19211") (target-def "19211"))
+					(e-call (constraint-fn-var 309)
+						(e-lookup-associated-resolved (source "Bool.not") (builtin))
 						(e-runtime-error (tag "erroneous_value_expr")))))))
 	(d-let
 		(p-assign (ident "x"))

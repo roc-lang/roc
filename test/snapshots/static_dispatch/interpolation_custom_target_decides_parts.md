@@ -158,7 +158,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -241,13 +241,13 @@ NO CHANGE
 (inferred-types
 	(defs
 		(patt (type "Str => {}"))
-		(patt (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(patt (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(patt (type "_arg -> [Ok({})]")))
 	(type_decls
 		(nominal (type "Html")
 			(ty-header (name "Html"))))
 	(expressions
 		(expr (type "Str => {}"))
-		(expr (type "List(Str) -> Try(Iter(Error) -> Html, [InvalidInterpolation(Str)])"))
+		(expr (type "List(Str) -> Try(Iter(Html) -> Html, [InvalidInterpolation(Str)])"))
 		(expr (type "_arg -> [Ok({})]"))))
 ~~~

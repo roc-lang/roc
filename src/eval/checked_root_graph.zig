@@ -45,6 +45,10 @@ pub const Graph = struct {
 
 const RootKey = struct { module: [32]u8, root: checked.ComptimeRootId };
 
+/// A polymorphic constant, by its module and root, as the module `module`
+/// holds instance roots of it.
+const InstanceKey = struct { module: [32]u8, constant_module: [32]u8, constant: checked.ComptimeRootId };
+
 /// A dependency on a producer's value. `through_wrapper` means that the
 /// reference also reaches the producer's own template: the graph shares
 /// that row instead of copying the template's reads into its reader.
@@ -173,6 +177,9 @@ pub const Walker = struct {
     /// The first listed module of each checked identity.
     by_key: std.AutoHashMapUnmanaged([32]u8, u32),
     root_ordinals: std.AutoHashMapUnmanaged(RootKey, u32),
+    /// The ordinals of the listed instance roots each module holds of each
+    /// polymorphic constant.
+    instance_ordinals: std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32)),
     /// Per module, the walk that last reached each of its templates.
     visited: [][]u32,
     /// Per module, the summary that last reached each of its evidence nodes.
@@ -185,6 +192,9 @@ pub const Walker = struct {
     /// can share evidence, and each summary must include all its references.
     evidence_visit: u32 = 0,
     summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
+    /// Each template's dispatch targets alone (`walkTemplateEvidence`),
+    /// decoded once into the same arrays as `summaries`.
+    evidence_summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
     summary_templates: std.ArrayList(TemplateKey) = .empty,
     summary_reads: std.ArrayList(Read) = .empty,
     pending: std.ArrayList(TemplateKey) = .empty,
@@ -215,9 +225,19 @@ pub const Walker = struct {
         }
         var root_ordinals = std.AutoHashMapUnmanaged(RootKey, u32).empty;
         errdefer root_ordinals.deinit(allocator);
+        var instance_ordinals = std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32)).empty;
+        errdefer deinitInstanceOrdinals(allocator, &instance_ordinals);
         for (roots, 0..) |root, ordinal| {
-            const entry = try root_ordinals.getOrPut(allocator, .{ .module = modules[root.module].key.digest().bytes, .root = root.root });
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(ordinal);
+            const module_key = modules[root.module].key.digest().bytes;
+            const entry = try root_ordinals.getOrPut(allocator, .{ .module = module_key, .root = root.root });
+            // A root listed again is read as its first listing.
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = @intCast(ordinal);
+            const argument = modules[root.module].compile_time_roots.root(root.root).literal_argument orelse continue;
+            if (argument.site.kind != .constant_instance) continue;
+            const instances = try instance_ordinals.getOrPut(allocator, .{ .module = module_key, .constant_module = argument.site.module.bytes, .constant = argument.site.constantRoot() });
+            if (!instances.found_existing) instances.value_ptr.* = .empty;
+            try instances.value_ptr.append(allocator, @intCast(ordinal));
         }
         const visited = try walkStamps(allocator, modules, struct {
             fn count(module: *const checked.ImportedModuleView) usize {
@@ -237,7 +257,13 @@ pub const Walker = struct {
             }
         }.count);
         errdefer freeStamps(allocator, visited_derivations);
-        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .visited = visited, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
+        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .instance_ordinals = instance_ordinals, .visited = visited, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
+    }
+
+    fn deinitInstanceOrdinals(allocator: Allocator, instance_ordinals: *std.AutoHashMapUnmanaged(InstanceKey, std.ArrayList(u32))) void {
+        var it = instance_ordinals.valueIterator();
+        while (it.next()) |ordinals| ordinals.deinit(allocator);
+        instance_ordinals.deinit(allocator);
     }
 
     /// Per module, a zeroed walk stamp per item `count` counts.
@@ -268,11 +294,13 @@ pub const Walker = struct {
         freeStamps(self.allocator, self.visited_nodes);
         freeStamps(self.allocator, self.visited_derivations);
         self.summaries.deinit(self.allocator);
+        self.evidence_summaries.deinit(self.allocator);
         self.summary_templates.deinit(self.allocator);
         self.summary_reads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.derivations.deinit(self.allocator);
         self.root_ordinals.deinit(self.allocator);
+        deinitInstanceOrdinals(self.allocator, &self.instance_ordinals);
         self.by_key.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.reads.deinit(self.allocator);
@@ -286,10 +314,10 @@ pub const Walker = struct {
         const wrapper = root.request.procedure_template orelse
             base.invariant("compile-time finalization invariant violated: a compile-time root has no checked wrapper template", .{});
         try self.pushTemplate(wrapper);
-        if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| {
-            try self.walkLiteralEdge(root.module, argument.edge);
-            if (argument.site.kind == .constant_instance) try self.walkConstantInstance(root.module, argument);
-        }
+        if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| switch (argument.site.kind) {
+            .numeral, .quote, .interpolation => try self.walkLiteralEdge(root.module, argument.edge),
+            .constant_instance => try self.walkConstantInstance(root.module, argument),
+        };
         while (self.pending.pop()) |next| try self.walkTemplate(next);
         std.sort.pdq(Read, self.reads.items, {}, Read.lessThan);
         var count: usize = 0;
@@ -323,22 +351,93 @@ pub const Walker = struct {
     }
 
     /// A polymorphic constant's instance root `argument` of `module`: its
-    /// evaluation runs the constant's entry wrapper in the frame of the
-    /// scheme its edge instantiates. When that scheme is the constant's own,
-    /// the wrapper's body reads the other instances the edge supplies, the
-    /// ones it forwards (`mk(empty)` for `wrap = mk(empty)`), so the root
-    /// reads every other root the edge names. An instance the edge supplies
-    /// to a scheme it is forwarded through reads none of its siblings.
+    /// evaluation runs the constant's entry wrapper at the instance's type,
+    /// in the frames its edge enters. When the edge's scheme is the
+    /// constant's own and the edge names its arguments (a use or a
+    /// dispatch), the wrapper's body reads exactly the other instances the
+    /// edge supplies, the ones it forwards (`mk(empty)` for
+    /// `wrap = mk(empty)`). Otherwise the frame derives the instances of the
+    /// other polymorphic constants the wrapper's scheme requires from its
+    /// types (a canonical instance's sealed types, or the frames of the
+    /// scheme requiring this instance), and checking made a root in
+    /// `module` for each: the root reads every instance `module` holds of
+    /// each such constant, which includes that one. Constants require one
+    /// another only as their definitions read one another, which checking
+    /// keeps acyclic, so these reads close no cycle.
+    ///
+    /// The scheme a derived instance's edge instantiates only supplies its
+    /// frame: none of that scheme's body runs, and none of the values it
+    /// reads are read, so the root walks only the dispatch targets its
+    /// body passes along (`walkTemplateEvidence`).
     fn walkConstantInstance(self: *Walker, module: u32, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
         const site_module = self.moduleOf(argument.site.module) orelse return;
         const wrapper = self.rootWrapper(site_module, argument.site.constantRoot()) orelse return;
         try self.pending.append(self.allocator, wrapper);
-        const callee = self.edgeCallee(module, argument.edge) orelse return;
-        if (callee.module != wrapper.module or callee.template != wrapper.template) return;
-        for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
-            .root => |id| try self.readRoot(module, id),
-            .forwarded, .unbound => {},
+        const callee = self.edgeCallee(module, argument.edge);
+        const own_frame = if (callee) |key| key.module == wrapper.module and key.template == wrapper.template else false;
+        if (own_frame) switch (argument.edge) {
+            .use, .pattern_base, .node => {
+                for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
+                    .root => |id| try self.readRoot(module, id),
+                    .forwarded, .unbound => {},
+                };
+                return;
+            },
+            .canonical, .requirement, .literal => {},
+        } else if (callee) |key| try self.walkTemplateEvidence(key);
+        const module_key = self.modules[module].key.digest().bytes;
+        const templates = self.modules[wrapper.module].checked_procedure_templates;
+        for (templates.templateLiteralRequirements(&templates.templates.items()[@backingInt(wrapper.template)])) |requirement| {
+            if (requirement.site.kind != .constant_instance) continue;
+            if (requirement.site.module.eql(argument.site.module) and requirement.site.node == argument.site.node) continue;
+            const instances = self.instance_ordinals.get(.{ .module = module_key, .constant_module = requirement.site.module.bytes, .constant = requirement.site.constantRoot() }) orelse continue;
+            for (instances.items) |ordinal| try self.reads.append(self.allocator, .{ .producer = ordinal });
+        }
+    }
+
+    /// The dispatch targets template `key`'s body supplies to the calls it
+    /// makes, and the targets of its dispatch plans, without the values it
+    /// reads: what a frame of the template passes to the schemes its edges
+    /// enter, as `walkTemplate` walks them.
+    fn walkTemplateEvidence(self: *Walker, key: TemplateKey) Allocator.Error!void {
+        if (self.evidence_summaries.get(key)) |summary| {
+            try self.pending.appendSlice(self.allocator, self.summary_templates.items[summary.templates_start..][0..summary.templates_len]);
+            try self.reads.appendSlice(self.allocator, self.summary_reads.items[summary.reads_start..][0..summary.reads_len]);
+            return;
+        }
+        const templates_start = self.pending.items.len;
+        const reads_start = self.reads.items.len;
+        self.evidence_visit += 1;
+        const module = self.modules[key.module];
+        const template = module.checked_procedure_templates.get(key.template);
+        const refs = template.resolved_value_refs;
+        for (module.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]) |ref_id| {
+            const record = module.resolved_value_refs.get(ref_id);
+            if (module.static_dispatch_plans.siteEvidence(record.expr)) |evidence| {
+                try self.walkEntries(key.module, evidence);
+                try self.drainNodes(key.module);
+            }
+        }
+        const plans = module.static_dispatch_plans;
+        const plan_span = template.static_dispatch_plans;
+        for (plans.template_refs.items()[plan_span.start..][0..plan_span.len]) |plan_id| {
+            const plan = plans.plans.items()[@backingInt(plan_id)];
+            switch (plan.resolution) {
+                .direct_closed, .direct_parametric => |direct| try self.nodes.append(self.allocator, direct.evidence),
+                .structural => if (plan.generated_codec_derivation.get()) |id| try self.derivations.append(self.allocator, id),
+                .evidence_dependent, .checked_error, .@"unreachable", .direct_pending => {},
+            }
+            try self.drainNodes(key.module);
+        }
+        const summary: DirectDependencies = .{
+            .templates_start = @intCast(self.summary_templates.items.len),
+            .templates_len = @intCast(self.pending.items.len - templates_start),
+            .reads_start = @intCast(self.summary_reads.items.len),
+            .reads_len = @intCast(self.reads.items.len - reads_start),
         };
+        try self.summary_templates.appendSlice(self.allocator, self.pending.items[templates_start..]);
+        try self.summary_reads.appendSlice(self.allocator, self.reads.items[reads_start..]);
+        try self.evidence_summaries.put(self.allocator, key, summary);
     }
 
     /// The template of a listed module that `ref` names.
@@ -368,7 +467,8 @@ pub const Walker = struct {
                 },
                 .local_proc, .structural => null,
             },
-            .use => |expr| blk: {
+            .use, .pattern_base => blk: {
+                const expr = edge.useExpr(artifact.compile_time_roots);
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse break :blk null;
                 break :blk switch (artifact.resolved_value_refs.ref(ref_id)) {
                     .top_level_const, .imported_const => |const_use| self.constWrapper(const_use),
@@ -549,7 +649,8 @@ pub const Walker = struct {
                 .callable_binding => |binding| try self.readCallableBinding(binding),
                 .local_proc, .structural => {},
             },
-            .use => |expr| {
+            .use, .pattern_base => {
+                const expr = edge.useExpr(artifact.compile_time_roots);
                 const ref_id = artifact.resolved_value_refs.lookupIdByExpr(expr) orelse return;
                 try self.walkRef(artifact.resolved_value_refs.ref(ref_id));
             },

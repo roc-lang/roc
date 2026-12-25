@@ -21,6 +21,7 @@ const unicode = std.unicode;
 const testing = std.testing;
 const rcNone = @import("utils.zig").rcNone;
 const utf8 = @import("utf8.zig");
+const delimiter_search = @import("delimiter.zig");
 
 const InPlace = enum(u8) {
     InPlace,
@@ -369,43 +370,6 @@ pub const RocStr = extern struct {
         return bytesEqualFast(self.asU8ptr(), slice.ptr, self_len);
     }
 
-    /// Compare this RocStr against up to 24 static bytes packed little-endian
-    /// into three u64 words. This is an internal compiler/runtime helper for
-    /// generated record-field dispatch; it is not a user-facing primitive.
-    ///
-    /// The static side is already known by the compiler. The runtime side may be
-    /// small, heap-backed, or a seamless slice, so all fixed-width loads stay
-    /// inside the logical `self.len()` range. Short slices below one full word
-    /// use a bounded byte build instead of over-reading past their allocation.
-    pub fn eqlStaticSmall(self: RocStr, static_len: usize, word0: u64, word1: u64, word2: u64) bool {
-        if (static_len > 24) return false;
-
-        const self_len = self.len();
-        if (self_len != static_len) return false;
-
-        return bytesEqualStaticSmall(self.asU8ptr(), static_len, word0, word1, word2);
-    }
-
-    /// Compare one packed static word lane against this RocStr. This is an
-    /// internal discriminator for generated field-name dispatch. It is separate
-    /// from `eqlStaticSmall` so generated code can cheaply reject most fields
-    /// with one selected lane before doing full verification on a rare hit.
-    ///
-    /// `active_len` says how many low byte lanes in `word` are meaningful. The
-    /// runtime string may be small, heap-backed, or a seamless slice; every load
-    /// is either proven in-bounds or assembled byte-by-byte.
-    pub fn staticSmallWordEq(self: RocStr, offset: usize, active_len: usize, word: u64) bool {
-        if (active_len > @sizeOf(u64)) return false;
-
-        const self_len = self.len();
-        if (offset > self_len) return false;
-        if (active_len > self_len - offset) return false;
-
-        const mask = lowBytesMask64(active_len);
-        const runtime_word = staticSmallRuntimeWord(self, offset, active_len);
-        return (runtime_word & mask) == (word & mask);
-    }
-
     /// Compare one packed static word lane against this RocStr using the same
     /// ASCII-caseless semantics as `strCaselessAsciiEquals`.
     ///
@@ -699,6 +663,18 @@ pub const RocStr = extern struct {
         return update_mode == .InPlace or self.isUnique();
     }
 
+    /// This string as the result of an op whose `RcEffect` claims
+    /// `result_unique` (`base/LowLevel.zig`), checked against the runtime
+    /// count in debug builds; see `RocList.uniqueResult`.
+    pub inline fn uniqueResult(self: RocStr, roc_ops: *RocOps) RocStr {
+        if (comptime builtin.mode == .debug) {
+            if (!self.isUnique()) {
+                utils.builtinInvariant(roc_ops, "an op whose row claims result_unique returned a string another reference still holds");
+            }
+        }
+        return self;
+    }
+
     /// Returns true when this string is a big string holding the only
     /// reference to its allocation, so allocation-resize/reuse paths are safe.
     /// The allocation can extend past the visible value: a string shortened
@@ -785,24 +761,6 @@ inline fn bytesEqualFast(left: [*]const u8, right: [*]const u8, len: usize) bool
     return true;
 }
 
-inline fn bytesEqualStaticSmall(bytes: [*]const u8, len: usize, word0: u64, word1: u64, word2: u64) bool {
-    const static_words = [3]u64{ word0, word1, word2 };
-    const word_size = @sizeOf(u64);
-
-    var index: usize = 0;
-    while (index + word_size <= len) : (index += word_size) {
-        const runtime_word = std.mem.readInt(u64, bytes[index..][0..word_size], .little);
-        if (runtime_word != static_words[index / word_size]) return false;
-    }
-
-    const tail_len = len - index;
-    if (tail_len == 0) return true;
-
-    const mask = lowBytesMask64(tail_len);
-    const runtime_tail = readTailU64(bytes, len, index, tail_len);
-    return (runtime_tail & mask) == (static_words[index / word_size] & mask);
-}
-
 inline fn staticSmallRuntimeWord(str: RocStr, offset: usize, active_len: usize) u64 {
     if (str.isSmallStr()) {
         const bytes: [@sizeOf(RocStr)]u8 = std.mem.asBytes(&str).*;
@@ -875,16 +833,6 @@ pub fn init(
 /// TODO: Document strEqual.
 pub fn strEqual(self: RocStr, other: RocStr) callconv(.c) bool {
     return self.eql(other);
-}
-
-/// Internal helper for compiler-generated static small string comparison.
-pub fn strEqualStaticSmall(self: RocStr, static_len: u64, word0: u64, word1: u64, word2: u64) callconv(.c) bool {
-    return self.eqlStaticSmall(@intCast(static_len), word0, word1, word2);
-}
-
-/// Internal helper for generated static small word-lane comparison.
-pub fn strStaticSmallWordEq(self: RocStr, offset: u64, active_len: u64, word: u64) callconv(.c) bool {
-    return self.staticSmallWordEq(@intCast(offset), @intCast(active_len), word);
 }
 
 /// Internal helper for generated static small ASCII-caseless word-lane comparison.
@@ -992,17 +940,19 @@ pub fn strSplitOnHelp(
         return;
     }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
+    const source = string.asSlice();
+    const needle = delimiter.asSlice();
+    const plan = delimiter_search.Plan.init(needle);
 
     var i: usize = 0;
     var offset: usize = 0;
-
-    while (it.next()) |zig_slice| : (i += 1) {
-        const slice_offset = @intFromPtr(zig_slice.ptr) - @intFromPtr(string.asSlice().ptr);
-        const roc_slice = substringUnsafe(string, slice_offset, zig_slice.len, roc_ops);
-        array[i] = roc_slice;
-        offset = slice_offset + zig_slice.len + delimiter.len();
+    while (true) : (i += 1) {
+        const end = plan.find(source, offset, needle);
+        array[i] = substringUnsafe(string, offset, end - offset, roc_ops);
+        if (end == source.len) break;
+        offset = end + needle.len;
     }
+    i += 1;
 
     // Correct refcount for all of the splits made.
     string.incref(i, roc_ops); // i == array.len()
@@ -1018,12 +968,17 @@ pub fn countSegments(string: RocStr, delimiter: RocStr) callconv(.c) usize {
         return 1;
     }
 
-    var it = std.mem.splitSequence(u8, string.asSlice(), delimiter.asSlice());
-    var count: usize = 0;
+    const source = string.asSlice();
+    const needle = delimiter.asSlice();
+    const plan = delimiter_search.Plan.init(needle);
 
-    while (it.next()) |_| : (count += 1) {}
-
-    return count;
+    var count: usize = 1;
+    var offset: usize = 0;
+    while (true) : (count += 1) {
+        const end = plan.find(source, offset, needle);
+        if (end == source.len) return count;
+        offset = end + needle.len;
+    }
 }
 
 /// TODO: Document countUtf8Bytes.
@@ -1108,6 +1063,36 @@ fn smallStringFromPtr(bytes: [*]const u8, length: usize) RocStr {
     return result;
 }
 
+/// Fast inline byte equality using overlapping 8-byte / 4-byte unaligned word loads
+/// so single-CU `roc_builtins.o` avoids out-of-line `std.mem.eql` calls in tight loops.
+/// Proven equivalent to byte-by-byte equality by Z3 rule #82.
+inline fn bytesEqual(a: [*]const u8, b: [*]const u8, len: usize) bool {
+    if (len >= 8) {
+        var i: usize = 0;
+        while (i + 8 <= len) : (i += 8) {
+            const wa = @as(*align(1) const u64, @ptrCast(a + i)).*;
+            const wb = @as(*align(1) const u64, @ptrCast(b + i)).*;
+            if (wa != wb) return false;
+        }
+        const tail_a = @as(*align(1) const u64, @ptrCast(a + len - 8)).*;
+        const tail_b = @as(*align(1) const u64, @ptrCast(b + len - 8)).*;
+        return tail_a == tail_b;
+    }
+    if (len >= 4) {
+        const wa = @as(*align(1) const u32, @ptrCast(a)).*;
+        const wb = @as(*align(1) const u32, @ptrCast(b)).*;
+        if (wa != wb) return false;
+        const tail_a = @as(*align(1) const u32, @ptrCast(a + len - 4)).*;
+        const tail_b = @as(*align(1) const u32, @ptrCast(b + len - 4)).*;
+        return tail_a == tail_b;
+    }
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
 /// Find the first delimiter occurrence and return seamless slices around it.
 pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirstResult {
     const source_bytes = source.asSlice();
@@ -1121,7 +1106,7 @@ pub fn splitFirst(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitFirs
         };
     }
 
-    const index = std.mem.find(u8, source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.findFirst(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1156,7 +1141,7 @@ pub fn splitLast(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitLastR
         };
     }
 
-    const index = std.mem.findLast(u8, source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.findLast(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1225,7 +1210,7 @@ pub fn startsWith(string: RocStr, prefix: RocStr) callconv(.c) bool {
     }
 
     // we won't exceed bytes_len due to the previous check
-    return std.mem.eql(u8, bytes_ptr[0..prefix_len], prefix_ptr[0..prefix_len]);
+    return bytesEqual(bytes_ptr, prefix_ptr, prefix_len);
 }
 
 /// Str.drop_prefix - Returns string with prefix removed, or original if no match.
@@ -1438,7 +1423,7 @@ pub fn strConcat(
         // here would break the op's `result_unique` claim (`base/LowLevel.zig`)
         // and let ARC treat a shared allocation as freshly owned; a shared
         // first argument falls through to the copying path below.
-        return arg1;
+        return arg1.uniqueResult(roc_ops);
     } else {
         const combined_length = arg1.len() +| arg2.len();
 
@@ -1462,7 +1447,7 @@ pub fn strConcat(
         // `arg2` may be a seamless slice into the buffer `result` reuses.
         @memmove(dest, src);
 
-        return result;
+        return result.uniqueResult(roc_ops);
     }
 }
 
@@ -1569,7 +1554,9 @@ inline fn smallShiftedUpBytes(words: SmallWords, byte_count: usize) SmallWords {
 
 /// Str.contains
 pub fn strContains(haystack: RocStr, needle: RocStr) callconv(.c) bool {
-    return std.mem.find(u8, haystack.asSlice(), needle.asSlice()) != null;
+    const needle_bytes = needle.asSlice();
+    if (needle_bytes.len == 0) return true;
+    return delimiter_search.findFirst(haystack.asSlice(), needle_bytes) != null;
 }
 
 /// TODO: Document RocListStr.
@@ -1602,21 +1589,22 @@ pub fn strJoinWithC(
 
     const result = @call(.always_inline, strJoinWith, .{ roc_list_str, separator, roc_ops });
 
-    // Decref the consumed list. The list owns each element string, so when it is
-    // unique we decref the elements before freeing the backing allocation.
+    // Release the consumed list. The list owns each element string, so the
+    // release that drops the last reference decrefs the elements before
+    // freeing the backing allocation. That decision comes from the release's
+    // own decrement: two threads holding the last two references could both
+    // read a count of two ahead of releasing, and neither would tear down the
+    // elements.
     //
-    // We do this inline with direct `RocStr.decref` calls rather than handing a
+    // The element loop calls `RocStr.decref` directly rather than handing a
     // `&strDecref` callback to `RocList.decref`. Taking the address of that
     // internal builtin and calling it through a pointer is misresolved by the
     // COFF linker: the function pointer ends up aimed into `.rdata` instead of
     // `.text`, so the element loop never runs and every heap element string
-    // leaks (verified on x64win). Direct calls relocate correctly, and this
-    // mirrors `RocList.decref`'s own element-teardown logic for `List Str`.
+    // leaks (verified on x64win). Direct calls relocate correctly.
     // Full teardown is slice-correct because getAllocationElementCount(true)
-    // returns the whole backing allocation length for seamless slices. This is
-    // intentionally kept as direct RocStr.decref calls rather than a callback
-    // into RocList.decref because COFF misresolved that callback on x64win.
-    if (list.isExclusive(.Immutable, roc_ops)) {
+    // returns the whole backing allocation length for seamless slices.
+    if (list.releaseAllocation(.atomic, roc_ops)) {
         if (list.getAllocationDataPtr(roc_ops)) |source| {
             const count = list.getAllocationElementCount(true, roc_ops);
             const elems: [*]RocStr = utils.alignedPtrCast([*]RocStr, source, @src());
@@ -1625,18 +1613,8 @@ pub fn strJoinWithC(
                 elems[i].decref(roc_ops);
             }
         }
+        list.freeAllocation(@alignOf(RocStr), true, roc_ops);
     }
-    // Free the list's backing allocation. We pass elements_refcounted=true so the
-    // allocation header is located the same way it was at allocation time; the
-    // elements themselves were already decref'd above.
-    utils.decref(
-        list.getAllocationDataPtr(roc_ops),
-        list.capacity_or_alloc_ptr,
-        @alignOf(RocStr),
-        true,
-        .atomic,
-        roc_ops,
-    );
 
     return result;
 }
@@ -1969,7 +1947,9 @@ const REPLACEMENT_UTF8 = "\u{FFFD}";
 
 /// Lossy UTF-8 output of `bytes`, whose first ill-formed sequence starts at
 /// `first_error`. Returns the output length, and writes the output to `out`
-/// when it is given.
+/// when it is given. Each replacement can triple a byte, so the length
+/// saturates rather than wrapping; a saturated length is too large to
+/// allocate, so no output is ever written for it.
 fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     if (out) |o| @memcpy(o[0..first_error], bytes[0..first_error]);
     var written = first_error;
@@ -1977,12 +1957,12 @@ fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     while (i < bytes.len) {
         i += lossyReplacedLen(bytes, i);
         if (out) |o| @memcpy(o[written..][0..REPLACEMENT_UTF8.len], REPLACEMENT_UTF8);
-        written += REPLACEMENT_UTF8.len;
+        written +|= REPLACEMENT_UTF8.len;
 
         const rest = bytes[i..];
         const valid_len = if (validateUtf8(rest)) |err| err.index else rest.len;
         if (out) |o| @memcpy(o[written..][0..valid_len], rest[0..valid_len]);
-        written += valid_len;
+        written +|= valid_len;
         i += valid_len;
     }
     return written;
@@ -2301,7 +2281,7 @@ inline fn strWithAsciiCase(
     for (new_str_bytes) |*c| {
         c.* = convert(c.*);
     }
-    return new_str;
+    return new_str.uniqueResult(roc_ops);
 }
 
 /// Str.with_ascii_lowercased
@@ -2684,11 +2664,11 @@ pub fn reserve(
     // op's `result_unique` claim (`base/LowLevel.zig`) lets ARC treat it as
     // freshly owned, and static data records capacity it has no room for.
     if (string.getCapacity() >= desired_length and string.isExclusive(update_mode)) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else {
         var output = string.reallocate(desired_length, update_mode, roc_ops);
         output.setLen(old_length);
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2709,7 +2689,9 @@ pub fn strEscapeAndQuote(
         if (ch == '\\' or ch == '"') extra += 1;
     }
 
-    const result_len = slice.len + extra + 2;
+    // Saturating: a string of `"` and backslashes doubles, and a saturated
+    // length is too large to allocate.
+    const result_len = slice.len +| extra +| 2;
     const small_string_size = @sizeOf(RocStr);
 
     if (result_len < small_string_size) {
@@ -2792,7 +2774,7 @@ pub fn strReleaseExcessCapacity(
         // SmallStr has no excess capacity.
         return string;
     } else if (string.canReuseAllocation(update_mode) and string.getCapacity() == old_length) {
-        return string;
+        return string.uniqueResult(roc_ops);
     } else if (old_length == 0) {
         string.decref(roc_ops);
         return RocStr.empty();
@@ -2804,7 +2786,7 @@ pub fn strReleaseExcessCapacity(
         @memcpy(dest_ptr[0..old_length], source_ptr[0..old_length]);
         string.decref(roc_ops);
 
-        return output;
+        return output.uniqueResult(roc_ops);
     }
 }
 
@@ -2884,104 +2866,6 @@ fn packStaticSmallForTest(text: []const u8) [3]u64 {
         words[index / @sizeOf(u64)] |= @as(u64, byte) << @intCast((index % @sizeOf(u64)) * 8);
     }
     return words;
-}
-
-test "RocStr.eqStaticSmall: all static lengths compare by bytes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    var buf: [24]u8 = undefined;
-    for (&buf, 0..) |*byte, index| {
-        byte.* = @as(u8, @intCast('A' + (index % 26)));
-    }
-
-    for (0..25) |len| {
-        const text = buf[0..len];
-        const words = packStaticSmallForTest(text);
-        const roc_str = RocStr.init(text.ptr, text.len, test_env.getOps());
-        defer roc_str.decref(test_env.getOps());
-
-        try std.testing.expect(roc_str.eqlStaticSmall(len, words[0], words[1], words[2]));
-
-        if (len > 0) {
-            var changed = buf;
-            changed[len - 1] ^= 1;
-            const changed_words = packStaticSmallForTest(changed[0..len]);
-            try std.testing.expect(!roc_str.eqlStaticSmall(len, changed_words[0], changed_words[1], changed_words[2]));
-        }
-    }
-}
-
-test "RocStr.eqStaticSmall: short seamless slice at allocation end" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const backing_text = "abcdefghijklmnopqrstuvxy";
-    var backing = RocStr.init(backing_text, backing_text.len, test_env.getOps());
-    defer backing.decref(test_env.getOps());
-
-    const slice = substringUnsafe(backing, backing_text.len - 2, 2, test_env.getOps());
-
-    const words = packStaticSmallForTest("xy");
-    const mismatch = packStaticSmallForTest("xz");
-
-    try std.testing.expect(slice.eqlStaticSmall(2, words[0], words[1], words[2]));
-    try std.testing.expect(!slice.eqlStaticSmall(2, mismatch[0], mismatch[1], mismatch[2]));
-}
-
-test "RocStr.eqStaticSmall: rejects long static metadata" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const text = "abcdefghijklmnopqrstuvwx";
-    const roc_str = RocStr.init(text, text.len, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    try std.testing.expect(!roc_str.eqlStaticSmall(25, 0, 0, 0));
-}
-
-test "RocStr.staticSmallWordEq: compares selected full lanes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const text = "cacheControlUserIdValue";
-    const roc_str = RocStr.init(text, text.len, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    const words = packStaticSmallForTest(text);
-    try std.testing.expect(roc_str.staticSmallWordEq(0, 8, words[0]));
-    try std.testing.expect(roc_str.staticSmallWordEq(8, 8, words[1]));
-    try std.testing.expect(roc_str.staticSmallWordEq(16, text.len - 16, words[2]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(8, 8, words[1] ^ 0x01));
-}
-
-test "RocStr.staticSmallWordEq: short seamless slice at allocation end" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const backing_text = "abcdefghijklmnopqrstuvxyz";
-    var backing = RocStr.init(backing_text, backing_text.len, test_env.getOps());
-    defer backing.decref(test_env.getOps());
-
-    const slice = substringUnsafe(backing, backing_text.len - 3, 3, test_env.getOps());
-    const words = packStaticSmallForTest("xyz");
-    const mismatch = packStaticSmallForTest("xyZ");
-
-    try std.testing.expect(slice.staticSmallWordEq(0, 3, words[0]));
-    try std.testing.expect(!slice.staticSmallWordEq(0, 3, mismatch[0]));
-}
-
-test "RocStr.staticSmallWordEq: rejects out-of-range lanes" {
-    var test_env = TestEnv.init(std.testing.allocator);
-    defer test_env.deinit();
-
-    const roc_str = RocStr.init("abc", 3, test_env.getOps());
-    defer roc_str.decref(test_env.getOps());
-
-    const words = packStaticSmallForTest("abc");
-    try std.testing.expect(!roc_str.staticSmallWordEq(0, 9, words[0]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(4, 1, words[0]));
-    try std.testing.expect(!roc_str.staticSmallWordEq(2, 2, words[0]));
 }
 
 test "RocStr.staticSmallWordCaselessEq: compares selected lanes" {
@@ -5845,4 +5729,68 @@ test "Str.reserve hands back only a string nobody else holds" {
     const kept = reserve(unique, 50, .Immutable, ops);
     defer kept.decref(ops);
     try std.testing.expect(kept.bytes == unique.bytes);
+}
+
+/// Bytes compared by `Str.contains`, `Str.split_on` (counting and splitting),
+/// `Str.split_first` and `Str.split_last` on a haystack of `len` copies of
+/// one byte and delimiters of `len / 4` bytes that differ from the haystack
+/// only in their first or only in their last byte, so every alignment matches
+/// all but one delimiter byte.
+fn searchComparisonsForLength(len: usize) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    const gpa = std.testing.allocator;
+
+    const haystack_bytes = try gpa.alloc(u8, len);
+    defer gpa.free(haystack_bytes);
+    @memset(haystack_bytes, 'a');
+    const forward_bytes = try gpa.alloc(u8, len / 4);
+    defer gpa.free(forward_bytes);
+    @memset(forward_bytes, 'a');
+    forward_bytes[forward_bytes.len - 1] = 'b';
+    const backward_bytes = try gpa.alloc(u8, len / 4);
+    defer gpa.free(backward_bytes);
+    @memset(backward_bytes, 'a');
+    backward_bytes[0] = 'b';
+
+    const haystack = RocStr.init(haystack_bytes.ptr, haystack_bytes.len, ops);
+    defer haystack.decref(ops);
+    const forward = RocStr.init(forward_bytes.ptr, forward_bytes.len, ops);
+    defer forward.decref(ops);
+    const backward = RocStr.init(backward_bytes.ptr, backward_bytes.len, ops);
+    defer backward.decref(ops);
+
+    const before = delimiter_search.test_byte_comparisons;
+    for ([_]RocStr{ forward, backward }) |delimiter| {
+        try std.testing.expect(!strContains(haystack, delimiter));
+        try std.testing.expectEqual(1, countSegments(haystack, delimiter));
+        var segment: [1]RocStr = undefined;
+        strSplitOnHelp(&segment, haystack, delimiter, ops);
+        segment[0].decref(ops);
+        try std.testing.expect(!splitFirst(haystack, delimiter, ops).found);
+        try std.testing.expect(!splitLast(haystack, delimiter, ops).found);
+    }
+    return delimiter_search.test_byte_comparisons - before;
+}
+
+// Reproduces the quadratic substring search from the tooling scaling report.
+// Each search must cost time linear in the haystack, so doubling the haystack
+// and the delimiter at most doubles the bytes compared.
+test "substring searches compare a number of bytes linear in the haystack" {
+    const small = try searchComparisonsForLength(1024);
+    const medium = try searchComparisonsForLength(2048);
+    const large = try searchComparisonsForLength(4096);
+
+    try std.testing.expect(small > 0);
+    const first_increase = medium - small;
+    const second_increase = large - medium;
+    std.testing.expect(second_increase <= 2 * first_increase) catch |err| {
+        std.debug.print(
+            "substring searches compared {d} / {d} / {d} bytes for haystacks of 1024 / 2048 / 4096 bytes; " ++
+                "increases {d} then {d}\n",
+            .{ small, medium, large, first_increase, second_increase },
+        );
+        return err;
+    };
 }

@@ -965,8 +965,9 @@ pub const CheckedBodies = struct {
     pub fn quoteIsCustom(self: *const CheckedBodies, raw_node: u32) bool {
         const plan = self.env.quoteDispatchPlanForNode(@fromBackingInt(@intCast(raw_node))) orelse return false;
         return switch (plan.dispatchResolution()) {
-            .builtin_direct, .checked_error => false,
+            .builtin_direct => false,
             .custom_dispatch, .specialization_dispatch => true,
+            .checked_error => invariant("a checked-error quote literal reached a checked body"),
             .unresolved => invariant("an unresolved quote literal reached a checked body"),
         };
     }
@@ -1257,10 +1258,11 @@ pub const CheckedBodies = struct {
         return self.analyses.exprEvaluationMayBeElidedForInspect(self, id);
     }
 
-    /// The binders an `if`, `match`, or `for` expression reassigns anywhere
-    /// inside it, in source order with each binder's first occurrence kept.
-    /// An `expect` body can reassign only vars declared inside it, so the
-    /// set is the same whether or not inline expects run.
+    /// The binders an `if`, `match`, or `for` expression, or a `match`'s
+    /// scrutinee or guard, reassigns anywhere inside it, in source order with
+    /// each binder's first occurrence kept. An `expect` body can reassign
+    /// only vars declared inside it, so the set is the same whether or not
+    /// inline expects run.
     pub fn stateMergeBinders(self: *const CheckedBodies, control_flow: ExprId) Allocator.Error![]const BinderId {
         return self.analyses.stateMergeBinders(self, @backingInt(control_flow));
     }

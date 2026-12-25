@@ -1468,12 +1468,16 @@ test "an append per iteration keeps a length lower bound that proves a read back
         countMarkedShape,
     );
     try std.testing.expect(marked_shape.found);
-    try std.testing.expectEqual(@as(usize, 2), marked_shape.get_unsafe);
-    // Four `<` tests remain: the entry guard, the `lens` read's bounds test
-    // (nothing bounds `cur` by that length), the `this_len < 3` guard, and
-    // the candidate loop's head. The read back from the end of the growing
-    // table proved, so its bounds test is gone.
-    try std.testing.expectEqual(@as(usize, 4), marked_shape.is_lt);
+    // The outer loop counts `cur` down to zero and appends once per pass,
+    // so a test of the table's spare capacity guards a copy of its body
+    // whose append is unchecked. Each version reads unchecked twice.
+    try std.testing.expectEqual(@as(usize, 4), marked_shape.get_unsafe);
+    // Seven `<` tests remain: the entry guard, and in each version of the
+    // outer body the `lens` read's bounds test (nothing bounds `cur` by
+    // that length), the `this_len < 3` guard, and the candidate loop's
+    // head. The read back from the end of the growing table proved in
+    // both versions, so its bounds test is gone.
+    try std.testing.expectEqual(@as(usize, 7), marked_shape.is_lt);
 }
 
 // `i <= n` and `i != n` together place `i` strictly below `n`, which the
@@ -1586,15 +1590,19 @@ test "a length invariant survives an inner loop that never touches the table" {
         countMarkedShape,
     );
     try std.testing.expect(marked_shape.found);
-    // The inner loop stops at a literal, so a test of `lens` against it
-    // guards a copy of that loop that reads `lens` unchecked. The rest of
-    // the outer pass runs after the inner loop has exited, so both
-    // versions share it: `lens` is read twice and the table once.
-    try std.testing.expectEqual(@as(usize, 3), marked_shape.get_unsafe);
-    // Four `<` tests remain: the entry guard, the inner loop's head in
-    // both versions, and the `lens` read's bounds test in the loop as
-    // written. The read one back from the end of the table proved.
-    try std.testing.expectEqual(@as(usize, 4), marked_shape.is_lt);
+    // The outer loop counts `cur` down to zero and appends once per pass,
+    // so a test of the table's spare capacity guards a copy of its body
+    // whose append is unchecked. In each version of the outer body, the
+    // inner loop stops at a literal, so a test of `lens` against it guards
+    // a copy of that loop that reads `lens` unchecked, and the rest of the
+    // pass runs after the inner loop has exited, so both inner versions
+    // share it: each outer version reads `lens` twice and the table once.
+    try std.testing.expectEqual(@as(usize, 6), marked_shape.get_unsafe);
+    // Seven `<` tests remain: the entry guard, and in each version of the
+    // outer body the inner loop's head in both inner versions and the
+    // `lens` read's bounds test in the inner loop as written. The read one
+    // back from the end of the table proved.
+    try std.testing.expectEqual(@as(usize, 7), marked_shape.is_lt);
 }
 
 // A guard on `pos + span` against the length, with `span` known to be at
@@ -3381,7 +3389,7 @@ test "a bound against a length read inside the loop is not assumed of the loop's
     try std.testing.expect(marked_shape.found);
     try std.testing.expectEqual(@as(usize, 0), work.capped_refreshes);
     // The app's procedures prove in seven rounds between them; assuming the
-    // bound costs the loop an eighth, in which thirty refreshes are capped.
+    // bound costs an extra round in which thirty refreshes are capped.
     try std.testing.expectEqual(@as(usize, 7), work.rounds);
 }
 
@@ -3411,7 +3419,7 @@ test "a bound against the loop's own list read where the loop is left is not ass
     try std.testing.expect(marked_shape.found);
     // Assuming the bound caps thirteen refreshes.
     try std.testing.expectEqual(@as(usize, 0), work.capped_refreshes);
-    try std.testing.expectEqual(@as(usize, 6), work.rounds);
+    try std.testing.expectEqual(@as(usize, 5), work.rounds);
 }
 
 // The list starts at `start` items and only grows, so every edge into the

@@ -36,9 +36,9 @@ UNUSED VARIABLE - type_var_namespace.md:7:5:7:9
 			(annotated symbol-unqualified "item")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_item")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_namespace.md") (start 7 5) (end 7 9) (annotation error) (line-text "    item = 42")))))
 ~~~
@@ -141,9 +141,9 @@ main! = |_| {}
 					(e-num (value "42")))
 				(s-let
 					(p-assign (ident "result"))
-					(e-dispatch-call (method "ok_or") (constraint-fn-var 258)
+					(e-dispatch-call (method "ok_or") (constraint-fn-var 251)
 						(receiver
-							(e-call (constraint-fn-var 256)
+							(e-call (constraint-fn-var 249)
 								(e-lookup-external
 									(builtin))
 								(e-lookup-local

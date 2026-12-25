@@ -13,37 +13,20 @@ value : GoodAlias
 value = "test"
 ~~~
 # EXPECTED
-UNDERSCORE IN TYPE ALIAS - test_error_propagation.md:1:12:1:13
-TYPE MISMATCH - test_error_propagation.md:6:9:6:15
+UNDERSCORE IN NOMINAL TYPE - test_error_propagation.md:1:12:1:13
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 1 12) (end 1 13))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "test_error_propagation.md") (start 1 12) (end 1 13) (annotation error) (line-text "BadBase := _"))
 			(line-break)
-			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 6 9) (end 6 15))
-		(headline
-			(reflow "This string literal is being used where a non-string type is needed."))
-		(document
-			(source-region (file "test_error_propagation.md") (start 6 9) (end 6 15) (annotation error) (line-text "value = \"test\""))
-			(line-break)
-			(reflow "The type was determined to be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "GoodAlias")
-			(annotation-end))))
+			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -87,7 +70,7 @@ NO CHANGE
 			(ty-lookup (name "GoodAlias") (local))))
 	(s-nominal-decl
 		(ty-header (name "BadBase"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "GoodAlias"))
 		(ty-lookup (name "BadBase") (local))))
@@ -96,12 +79,12 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "GoodAlias")))
+		(patt (type "Error")))
 	(type_decls
-		(nominal (type "BadBase")
+		(nominal (type "Error")
 			(ty-header (name "BadBase")))
-		(nominal (type "GoodAlias")
+		(nominal (type "Error")
 			(ty-header (name "GoodAlias"))))
 	(expressions
-		(expr (type "GoodAlias"))))
+		(expr (type "Error"))))
 ~~~

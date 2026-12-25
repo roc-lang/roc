@@ -70,10 +70,6 @@ occurrence_counts_root: ?Var = null,
 /// Children collected for the occurrence-counting frames in flight, one
 /// contiguous run per frame.
 count_pending: std.array_list.Managed(Var),
-/// While set, the occurrence count does not descend into this variable's own
-/// static-dispatch constraints (see `countVarOccurrencesOutsideOwnConstraints`).
-count_skips_own_constraints: ?Var = null,
-occurrence_counts_skipped_constraints: ?Var = null,
 /// While a requirement a row variable holds is written, the record or tag
 /// union it is about, written as the row variable's name (design.md "Methods
 /// On Open Rows").
@@ -789,7 +785,7 @@ fn requestVar(self: *TypeWriter, writer: *ByteWrite, var_: Var, context: TypeCon
     }
 
     if (self.row_value_display) |display| {
-        if (display.value == resolved.var_) {
+        if (resolved.isRootedAt(display.value)) {
             try self.writeRowName(writer, display.row, root_var);
             return true;
         }
@@ -849,7 +845,9 @@ fn writeContentHead(
             return false;
         },
         .structure => |flat_type| {
-            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
+            // A function type in a tuple needs its own parens as well:
+            // `(a, b -> c)` is the type of a function with two arguments.
+            const should_wrap_in_parens = ((context == .FunctionArgument or context == .FunctionReturn or context == .TupleFieldContent) and (flat_type == .fn_effectful or flat_type == .fn_pure or flat_type == .fn_unbound));
             if (should_wrap_in_parens) {
                 try writer.writeAll("(");
             }
@@ -1258,16 +1256,16 @@ fn stepTagUnion(self: *TypeWriter, writer: *ByteWrite, frame: *TagUnionFrame, ro
                                 if (name.len > 0 and name[0] != '#') {
                                     // A name says nothing an anonymous
                                     // extension here would not: hide it too.
-                                    if (implicit_openness and (try self.countVarOccurrencesOutsideOwnConstraints(flex.var_, root_var)) <= 1) break :blk .hidden;
+                                    if (implicit_openness and (try self.countVarOccurrences(flex.var_, root_var)) <= 1) break :blk .hidden;
                                     break :blk .source_name;
                                 }
                                 // A compiler-internal name (#others from `..`)
                                 // is suppressed; the `..` itself is kept in
                                 // input positions.
-                                if (implicit_openness and (try self.countVarOccurrencesOutsideOwnConstraints(flex.var_, root_var)) <= 1) break :blk .hidden;
+                                if (implicit_openness and (try self.countVarOccurrences(flex.var_, root_var)) <= 1) break :blk .hidden;
                                 break :blk .anonymous;
                             }
-                            if (implicit_openness and (try self.countVarOccurrencesOutsideOwnConstraints(flex.var_, root_var)) <= 1) break :blk .hidden;
+                            if (implicit_openness and (try self.countVarOccurrences(flex.var_, root_var)) <= 1) break :blk .hidden;
                             // A shown tail's constraints name it in the
                             // `where` clause, so it is named here too.
                             if ((try self.countVarOccurrences(flex.var_, root_var)) > 1) break :blk .generated_name;
@@ -1486,7 +1484,7 @@ pub fn writeTagGet(self: *TypeWriter, tag: Tag, root_var: Var) error{ OutOfMemor
 fn collectLiteralDispatcher(self: *TypeWriter, root: Var, literal: types_mod.Flex.Literal) error{OutOfMemory}!void {
     if (self.omit_literal_conversion_constraints or self.omitted_dispatcher == root) return;
     for (self.literal_dispatchers.items) |existing| {
-        if (existing.var_ == root) return;
+        if (types_mod.sameOccurrence(existing.var_, root)) return;
     }
     try self.literal_dispatchers.append(.{ .var_ = root, .literal = literal });
 }
@@ -1507,7 +1505,7 @@ fn appendStaticDispatchConstraint(self: *TypeWriter, dispatcher_var: Var, constr
     if (@import("builtin").is_test) self.test_work += 1;
     if (self.omit_literal_conversion_constraints and constraint_to_add.origin == .from_literal) return;
     if (self.omitted_dispatcher) |omitted| {
-        if (self.types.resolveVar(dispatcher_var).var_ == omitted) return;
+        if (self.types.classHasRoot(dispatcher_var, omitted)) return;
     }
     const key = (@as(u64, @as(u32, @bitCast(constraint_to_add.fn_name))) << 32) | @backingInt(constraint_to_add.fn_var);
     if ((try self.constraint_keys.getOrPutContext(self.gpa, key, .{ .writer = self })).found_existing) return;
@@ -1568,12 +1566,11 @@ pub fn writeFlexVarName(self: *TypeWriter, writer: *ByteWrite, var_: Var, contex
 /// counts every var it reaches, and later questions about the same root read
 /// those counts.
 fn countVarOccurrences(self: *TypeWriter, search_var: Var, root_var: Var) std.mem.Allocator.Error!usize {
-    if (self.occurrence_counts_root != root_var or self.occurrence_counts_skipped_constraints != self.count_skips_own_constraints) {
+    if (self.occurrence_counts_root != root_var) {
         self.occurrence_counts_root = null;
         self.occurrence_counts.clearRetainingCapacity();
         try self.countAllOccurrences(root_var);
         self.occurrence_counts_root = root_var;
-        self.occurrence_counts_skipped_constraints = self.count_skips_own_constraints;
     }
     return self.occurrence_counts.get(search_var) orelse 0;
 }
@@ -1617,15 +1614,6 @@ fn countAllOccurrences(self: *TypeWriter, root_var: Var) std.mem.Allocator.Error
     }
 }
 
-/// Occurrences of `search_var` under `root_var`, not counting the ones its
-/// own constraints' signatures contribute (`a.is_eq : a, a -> Bool` mentions
-/// `a` only to describe `a`).
-fn countVarOccurrencesOutsideOwnConstraints(self: *TypeWriter, search_var: Var, root_var: Var) std.mem.Allocator.Error!usize {
-    self.count_skips_own_constraints = search_var;
-    defer self.count_skips_own_constraints = null;
-    return self.countVarOccurrences(search_var, root_var);
-}
-
 /// Visit one var of the occurrence count: tally it, then either finish it
 /// outright (returning true) or push the frame that will visit its children
 /// (returning false).
@@ -1654,8 +1642,6 @@ fn countRequest(self: *TypeWriter, current_var: Var) std.mem.Allocator.Error!boo
     // Check if we've already seen this var on the path we are on
     // This avoids infinite recursion
     if (self.seen_count_set.contains(resolved.var_)) return true;
-
-    if (self.count_skips_own_constraints == resolved.var_) return true;
 
     // Record that we've seen this var
     try self.pushSeenCount(resolved.var_);
@@ -1762,13 +1748,9 @@ fn holdsOpenRowValue(self: *const TypeWriter, var_: Var) bool {
     return false;
 }
 
-/// The record or tag union a requirement a row variable holds is about: its
-/// method's first argument.
+/// The record or tag union a requirement a row variable holds is about.
 fn openRowValueOf(self: *const TypeWriter, constraint: types_mod.StaticDispatchConstraint) ?Var {
-    const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return self.types.resolveVar(args[0]).var_;
+    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
 }
 
 /// Write the name of a row variable that holds requirements: the name an
@@ -2105,7 +2087,8 @@ test "TypeWriter renders every shape the walk descends through" {
     const tag_union = try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{ .tags = tags, .ext = empty_tag_union } } });
     try env.expectRender(tag_union, "[A, Z({}, [])]");
 
-    // Functions wrap in parens exactly in argument and return position.
+    // Functions wrap in parens exactly in argument, return and tuple item
+    // position.
     const inner_fn = try env.types.freshFromContent(try env.types.mkFuncPure(&.{empty_record}, empty_tag_union));
     try env.expectRender(inner_fn, "{} -> []");
     try env.expectRender(
@@ -2116,7 +2099,15 @@ test "TypeWriter renders every shape the walk descends through" {
         try env.types.freshFromContent(try env.types.mkFuncEffectful(&.{}, empty_record)),
         "() => {}",
     );
-    try env.expectRender(try env.tuple(&.{inner_fn}), "({} -> [])");
+    try env.expectRender(try env.tuple(&.{ inner_fn, empty_record }), "(({} -> []), {})");
+    try env.expectRender(try env.tuple(&.{ empty_record, inner_fn }), "({}, ({} -> []))");
+    try env.expectRender(
+        try env.types.freshFromContent(.{ .structure = .{ .tag_union = .{
+            .tags = try env.types.appendTags(&.{.{ .name = tag_z, .args = try env.types.appendVars(&.{ empty_record, inner_fn }) }}),
+            .ext = empty_tag_union,
+        } } }),
+        "[Z({}, {} -> [])]",
+    );
 
     // Aliases and nominals render their name plus their arguments.
     const alias_name = try env.ident("Al");

@@ -28,10 +28,10 @@ Action := [Run((U64 => U64))]
 Service :: { primary : Action, fallback : Action }.{
 	new = Service.({ primary: Action.(Run(|n| n)), fallback: Action.(Run(|n| n)) })
 
-	with_primary = |Service.(service), run!| Service.({ primary: Action.(Run(run!)), fallback: service.fallback })
+	with_primary = |Service.(svc), run!| Service.({ primary: Action.(Run(run!)), fallback: svc.fallback })
 
-	call! = |Service.(service), input| {
-		attempt = Action.(Run(|x| perform!(service.primary, x)))
+	call! = |Service.(svc), input| {
+		attempt = Action.(Run(|x| perform!(svc.primary, x)))
 		perform!(attempt, input)
 	}
 }

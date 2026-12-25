@@ -26,17 +26,15 @@ DECLARATION HAS NO VALUE - fuzz_crash_042.md:1:12:1:22
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "answer = 42")
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(text "I found ")
 			(annotated code "}")
-			(text " here.")
-			(line-break)
-			(reflow "This closes the current construct, so the parser was looking for the missing item before it.")
+			(reflow " closes the current construct, so the parser was looking for the missing item before it.")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_042.md") (start 1 11) (end 1 12) (annotation error) (line-text "import u.R}g:r->R.a.E"))))
@@ -91,7 +89,7 @@ g : r -> R.a.E
 (can-ir
 	(d-let
 		(p-assign (ident "g"))
-		(e-runtime-error (tag "erroneous_value_expr"))
+		(e-anno-only)
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "r"))

@@ -28,6 +28,7 @@
 //! modules differently.
 
 const std = @import("std");
+const base = @import("base");
 const collections = @import("collections");
 const check = @import("check");
 const layout = @import("layout");
@@ -455,12 +456,13 @@ pub const Retained = struct {
         };
     }
 
-    /// Whether `ty` holds no type variable.
-    pub fn typeIsClosed(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
+    /// Whether `ty` holds no type variable, a function type's included:
+    /// its stored type names every type it holds.
+    pub fn typeIsVariableFree(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
         const program = self.program;
         program.result = result.*;
         defer result.* = program.result;
-        return program.store.isClosed(ty);
+        return program.store.isVariableFree(ty);
     }
 
     /// The stored type of a part of type `ty` holding no function, in
@@ -470,6 +472,13 @@ pub const Retained = struct {
         program.result = result.*;
         defer result.* = program.result;
         return try const_schema.constTypeOf(program, ty);
+    }
+
+    /// The producer of the table or capture-record descriptor at `address`,
+    /// or null for one of the retained program's own.
+    fn importedData(self: *const Retained, address: [*]const u8) ?MetadataSource.DataOrigin {
+        const source = self.metadata orelse return null;
+        return source.dataAt(source.context, @intFromPtr(address));
     }
 
     fn importMetadata(self: *Retained, owner: [32]u8) Allocator.Error!*ImportedMetadata {
@@ -528,26 +537,24 @@ pub const Retained = struct {
         var roots: []const u32 = &.{};
         var domain: [32]u8 = @splat(0);
         if (table) |address| {
-            const table_words = switch (source) {
-                .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
-                .imported => |foreign| foreign.function.table_words,
-            };
-            const offset = LIR.tableEntryOffset(table_words, program.static_descs.width.bytes());
-            const origin = address[offset..][0..32];
-            domain = origin.*;
-            const index = std.mem.readInt(u32, address[offset + 32 ..][0..4], @import("builtin").cpu.arch.endian());
-            if (std.mem.allEqual(u8, origin, 0)) {
+            if (self.importedData(address)) |origin| {
+                const metadata = try self.importMetadata(origin.owner);
+                if (origin.ordinal >= metadata.tables.len or metadata.tables[origin.ordinal].len != shape.inputs) invariant("an imported table has no matching producer inputs");
+                domain = origin.owner;
+                roots = metadata.tables[origin.ordinal];
+                graph = metadata.graph;
+            } else {
+                const table_words = switch (source) {
+                    .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
+                    .imported => |foreign| foreign.function.table_words,
+                };
+                const index = readOrdinal(address + LIR.tableEntryOffset(table_words, program.static_descs.width.bytes()));
                 const tables = program.static_descs.unfilled_tables.items;
                 if (index >= tables.len) invariant("a captured table has no producer record");
                 const inputs = tables[index].inputs;
                 if (inputs.len != shape.inputs) invariant("a captured table has the wrong input arity");
                 roots = try local_graph.span(inputs);
                 graph = local_graph.nodes.items;
-            } else {
-                const metadata = try self.importMetadata(origin.*);
-                if (index >= metadata.tables.len or metadata.tables[index].len != shape.inputs) invariant("a cached table has no matching producer inputs");
-                roots = metadata.tables[index];
-                graph = metadata.graph;
             }
             bound = try captureBinding(allocator, graph, roots, shape.scope);
         }
@@ -567,21 +574,20 @@ pub const Retained = struct {
         var capture_descs: []const u32 = &.{};
         if (open) {
             const address: [*]const u8 = @ptrCast(readWord(capture));
-            const offset = TypeDesc.layout(program.static_descs.width).size;
-            const origin = address[offset..][0..32];
-            const index = std.mem.readInt(u32, address[offset + 32 ..][0..4], @import("builtin").cpu.arch.endian());
-            selected.domain = origin.*;
-            const record: ImportedRecord = if (std.mem.allEqual(u8, origin, 0)) blk: {
+            const record: ImportedRecord = if (self.importedData(address)) |origin| blk: {
+                const metadata = try self.importMetadata(origin.owner);
+                if (origin.ordinal >= metadata.records.len) invariant("an imported capture record descriptor has no producer record");
+                selected.domain = origin.owner;
+                selected.source = metadata.graph;
+                break :blk metadata.records[origin.ordinal];
+            } else blk: {
+                const index = readOrdinal(address + TypeDesc.layout(program.static_descs.width).size);
                 const records = program.static_descs.captured_records.items;
                 if (index >= records.len) invariant("a capture record descriptor has no producer record");
                 const refs = try local_graph.span(records[index].elems);
+                selected.domain = @splat(0);
                 selected.source = local_graph.nodes.items;
                 break :blk .{ .leading = records[index].leading, .elems = refs };
-            } else blk: {
-                const metadata = try self.importMetadata(origin.*);
-                if (index >= metadata.records.len) invariant("a cached capture record descriptor has no producer record");
-                selected.source = metadata.graph;
-                break :blk metadata.records[index];
             };
             if (record.leading != body.Builder.capture_record_leading_words + word_count or record.elems.len != shape.values.len) invariant("a captured record has the wrong producer shape");
             capture_descs = try selected.span(record.elems);
@@ -608,10 +614,16 @@ pub const Retained = struct {
 /// A callable and its exact symbol index in the producer's native image.
 pub const CompiledFunction = struct { identity: LIR.ProcIdentity, symbol: u32 };
 
-/// Validated view of one compiler-only unit's portable producer records.
-/// Validation performs no allocation and follows only the encoded counts.
+/// View of one unit's portable producer records, which only this compiler
+/// writes. Debug builds check that the bytes are records it
+/// wrote (design.md "Cache storage"); checking performs no allocation and
+/// follows only the encoded counts.
 pub const MetadataView = struct {
     bytes: []const u8,
+    tables_at: usize,
+    table_count: u32,
+    records_at: usize,
+    record_count: u32,
     functions_at: usize,
     function_count: u32,
 
@@ -620,7 +632,7 @@ pub const MetadataView = struct {
         input.modules = try input.word();
         _ = try input.takeProduct(input.modules, 32);
         const count = try input.word();
-        if (count > input.remaining()) return error.InvalidMetadata;
+        if (checks and count > input.remaining()) return error.InvalidMetadata;
         for (0..count) |index| {
             input.types = @intCast(index);
             try input.typeEntry();
@@ -628,16 +640,22 @@ pub const MetadataView = struct {
         input.types = count;
         const graph_count = try input.captureGraph();
         const tables = try input.word();
-        if (tables > input.remaining() / 4) return error.InvalidMetadata;
-        for (0..tables) |_| try input.captureRefs(graph_count);
+        if (checks and tables > input.remaining() / 8) return error.InvalidMetadata;
+        const tables_at = input.at;
+        for (0..tables) |_| {
+            _ = try input.word(); // native image symbol
+            try input.captureRefs(graph_count);
+        }
         const records = try input.word();
-        if (records > input.remaining() / 8) return error.InvalidMetadata;
+        if (checks and records > input.remaining() / 12) return error.InvalidMetadata;
+        const records_at = input.at;
         for (0..records) |_| {
+            _ = try input.word(); // native image symbol
             _ = try input.word(); // leading opaque words
             try input.captureRefs(graph_count);
         }
         const function_count = try input.word();
-        if (function_count > input.remaining() / 57) return error.InvalidMetadata;
+        if (checks and function_count > input.remaining() / 57) return error.InvalidMetadata;
         const at = input.at;
         for (0..function_count) |_| {
             _ = try input.take(32);
@@ -645,22 +663,53 @@ pub const MetadataView = struct {
             try input.typeSpan();
             _ = try input.word(); // table input count
             const levels = try input.word();
-            if (levels > input.remaining() / 12) return error.InvalidMetadata;
+            if (checks and levels > input.remaining() / 12) return error.InvalidMetadata;
             for (0..levels) |_| {
                 _ = try input.word(); // whether the table reads its creator's
                 _ = try input.word(); // the creator's scope's variables
                 _ = try input.word(); // the variables the table's own inputs describe
             }
-            _ = try input.word(); // table words before its producer identity
+            _ = try input.word(); // table words
             try input.boolean();
             const len = try input.word();
-            var worker = MetadataReader{ .bytes = try input.take(len), .modules = input.modules, .types = input.types };
-            try worker.worker();
-            if (worker.remaining() != 0) return error.InvalidMetadata;
+            const worker_bytes = try input.take(len);
+            if (checks) {
+                var worker = MetadataReader{ .bytes = worker_bytes, .modules = input.modules, .types = input.types };
+                try worker.worker();
+                if (worker.remaining() != 0) return error.InvalidMetadata;
+            }
         }
-        if (input.remaining() != 0) return error.InvalidMetadata;
-        return .{ .bytes = bytes, .functions_at = at, .function_count = function_count };
+        if (checks and input.remaining() != 0) return error.InvalidMetadata;
+        return .{ .bytes = bytes, .tables_at = tables_at, .table_count = tables, .records_at = records_at, .record_count = records, .functions_at = at, .function_count = function_count };
     }
+
+    /// The image symbol of each type table the unit describes, by ordinal.
+    pub fn tableSymbols(self: MetadataView) DataSymbolIterator {
+        return .{ .input = .{ .bytes = self.bytes, .at = self.tables_at }, .left = self.table_count, .leading_words = 0 };
+    }
+
+    /// The image symbol of each capture-record descriptor the unit
+    /// describes, by ordinal.
+    pub fn recordSymbols(self: MetadataView) DataSymbolIterator {
+        return .{ .input = .{ .bytes = self.bytes, .at = self.records_at }, .left = self.record_count, .leading_words = 1 };
+    }
+
+    pub const DataSymbolIterator = struct {
+        input: MetadataReader,
+        left: u32,
+        /// The words between an entry's symbol and its graph references.
+        leading_words: u32,
+
+        pub fn next(self: *DataSymbolIterator) ?u32 {
+            if (self.left == 0) return null;
+            self.left -= 1;
+            const symbol = self.input.word() catch unreachable; // MetadataView.init read every entry's symbol
+            _ = self.input.takeProduct(self.leading_words, 4) catch unreachable; // MetadataView.init read every entry's leading words
+            const refs = self.input.word() catch unreachable; // MetadataView.init read every entry's reference count
+            _ = self.input.takeProduct(refs, 4) catch unreachable; // MetadataView.init read every entry's references
+            return symbol;
+        }
+    };
 
     pub fn functions(self: MetadataView) FunctionIterator {
         return .{ .input = .{ .bytes = self.bytes, .at = self.functions_at }, .left = self.function_count };
@@ -688,6 +737,9 @@ pub const MetadataView = struct {
     };
 };
 
+/// Whether `MetadataReader` checks the records it reads.
+const checks = base.checks_cache_contents;
+
 const MetadataReader = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -698,13 +750,13 @@ const MetadataReader = struct {
         return self.bytes.len - self.at;
     }
     fn take(self: *MetadataReader, len: usize) error{InvalidMetadata}![]const u8 {
-        if (len > self.remaining()) return error.InvalidMetadata;
+        if (checks and len > self.remaining()) return error.InvalidMetadata;
         const bytes = self.bytes[self.at..][0..len];
         self.at += len;
         return bytes;
     }
     fn takeProduct(self: *MetadataReader, count: u32, size: usize) error{InvalidMetadata}![]const u8 {
-        if (count > self.remaining() / size) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / size) return error.InvalidMetadata;
         return try self.take(@as(usize, count) * size);
     }
     fn word(self: *MetadataReader) error{InvalidMetadata}!u32 {
@@ -714,10 +766,12 @@ const MetadataReader = struct {
         return (try self.take(1))[0];
     }
     fn boolean(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.byte() > 1) return error.InvalidMetadata;
+        const value = try self.byte();
+        if (checks and value > 1) return error.InvalidMetadata;
     }
     fn tag(self: *MetadataReader, comptime T: type) error{InvalidMetadata}!T {
         const value = try self.byte();
+        if (!checks) return @fromBackingInt(@intCast(value));
         inline for (@typeInfo(T).@"enum".field_values) |field| if (value == field) return @fromBackingInt(field);
         return error.InvalidMetadata;
     }
@@ -735,7 +789,7 @@ const MetadataReader = struct {
         _ = try self.tag(types.FieldKind);
         _ = try self.word();
         const has_default = try self.byte();
-        if (has_default > 1) return error.InvalidMetadata;
+        if (checks and has_default > 1) return error.InvalidMetadata;
         if (has_default == 1) {
             try self.module();
             _ = try self.word();
@@ -748,7 +802,7 @@ const MetadataReader = struct {
     /// below `padding` appears, and no entry appears twice.
     fn declaredEntries(self: *MetadataReader, fields_at: usize, field_count: u32, padding: u32) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 5) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 5) return error.InvalidMetadata;
         const entries_at = self.at;
         var paddings: u32 = 0;
         for (0..count) |_| {
@@ -756,18 +810,21 @@ const MetadataReader = struct {
             switch (try self.tag(std.meta.Tag(types.DeclaredEntry))) {
                 .named => {
                     const label = try self.nameBytes();
+                    if (!checks) continue;
                     var record_fields = self.*;
                     record_fields.at = fields_at;
                     const found = for (0..field_count) |_| {
                         if (std.mem.eql(u8, try record_fields.recordField(), label)) break true;
                     } else false;
-                    if (!found) return error.InvalidMetadata;
+                    if (checks and !found) return error.InvalidMetadata;
                 },
                 .padding => {
-                    if (try self.word() >= padding) return error.InvalidMetadata;
+                    const position = try self.word();
+                    if (checks and position >= padding) return error.InvalidMetadata;
                     paddings += 1;
                 },
             }
+            if (!checks) continue;
             const entry = self.bytes[entry_at..self.at];
             var earlier = MetadataReader{ .bytes = self.bytes, .at = entries_at };
             while (earlier.at < entry_at) {
@@ -776,52 +833,58 @@ const MetadataReader = struct {
                     .named => _ = try earlier.nameBytes(),
                     .padding => _ = try earlier.word(),
                 }
-                if (std.mem.eql(u8, self.bytes[earlier_at..earlier.at], entry)) return error.InvalidMetadata;
+                if (checks and std.mem.eql(u8, self.bytes[earlier_at..earlier.at], entry)) return error.InvalidMetadata;
             }
         }
-        if (paddings != padding) return error.InvalidMetadata;
+        if (checks and paddings != padding) return error.InvalidMetadata;
     }
     fn module(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.word() >= self.modules) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= self.modules) return error.InvalidMetadata;
     }
     fn typeRef(self: *MetadataReader) error{InvalidMetadata}!void {
-        if (try self.word() >= self.types) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= self.types) return error.InvalidMetadata;
     }
     fn typeSpan(self: *MetadataReader) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 4) return error.InvalidMetadata;
         for (0..count) |_| try self.typeRef();
     }
     fn captureRef(self: *MetadataReader, count: u32) error{InvalidMetadata}!void {
-        if (try self.word() >= count) return error.InvalidMetadata;
+        const index = try self.word();
+        if (checks and index >= count) return error.InvalidMetadata;
     }
     fn captureRefs(self: *MetadataReader, nodes: u32) error{InvalidMetadata}!void {
         const count = try self.word();
-        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        if (checks and count > self.remaining() / 4) return error.InvalidMetadata;
         for (0..count) |_| try self.captureRef(nodes);
     }
     fn captureGraph(self: *MetadataReader) error{InvalidMetadata}!u32 {
         const count = try self.word();
-        if (count > self.remaining()) return error.InvalidMetadata;
+        if (checks and count > self.remaining()) return error.InvalidMetadata;
         for (0..count) |_| switch (try self.tag(std.meta.Tag(CaptureNode))) {
             .desc => {
                 try self.typeRef();
                 const scoped = try self.word();
-                if (scoped > self.remaining() / 7) return error.InvalidMetadata;
+                if (checks and scoped > self.remaining() / 7) return error.InvalidMetadata;
                 for (0..scoped) |_| {
                     try self.typeRef();
                     for (0..3) |_| {
                         const present = try self.byte();
-                        if (present > 1) return error.InvalidMetadata;
+                        if (checks and present > 1) return error.InvalidMetadata;
                         if (present != 0) try self.captureRef(count);
                     }
                 }
             },
             .callable, .table => {
                 const len = try self.word();
-                var worker_input = MetadataReader{ .bytes = try self.take(len), .modules = self.modules, .types = self.types };
-                try worker_input.worker();
-                if (worker_input.remaining() != 0) return error.InvalidMetadata;
+                const worker_bytes = try self.take(len);
+                if (checks) {
+                    var worker_input = MetadataReader{ .bytes = worker_bytes, .modules = self.modules, .types = self.types };
+                    try worker_input.worker();
+                    if (worker_input.remaining() != 0) return error.InvalidMetadata;
+                }
                 try self.captureRefs(count);
             },
             .zero => {},
@@ -830,7 +893,7 @@ const MetadataReader = struct {
     }
     fn ext(self: *MetadataReader) error{InvalidMetadata}!void {
         const id = @as(OptionalTypeIndex, @fromBackingInt(try self.word())).get() orelse return;
-        if (id >= self.types) return error.InvalidMetadata;
+        if (checks and id >= self.types) return error.InvalidMetadata;
     }
     fn typeEntry(self: *MetadataReader) error{InvalidMetadata}!void {
         switch (try self.tag(std.meta.Tag(types.Node))) {
@@ -840,15 +903,15 @@ const MetadataReader = struct {
             .empty_record => {},
             .record => {
                 const fields = try self.word();
-                if (fields > self.remaining() / 14) return error.InvalidMetadata;
+                if (checks and fields > self.remaining() / 14) return error.InvalidMetadata;
                 const fields_at = self.at;
                 for (0..fields) |_| _ = try self.recordField();
                 try self.ext();
                 const declared = try self.byte();
-                if (declared > 1) return error.InvalidMetadata;
+                if (checks and declared > 1) return error.InvalidMetadata;
                 if (declared == 1) {
                     const padding = try self.word();
-                    if (padding > self.remaining() / 4) return error.InvalidMetadata;
+                    if (checks and padding > self.remaining() / 4) return error.InvalidMetadata;
                     for (0..padding) |_| try self.typeRef();
                     try self.declaredEntries(fields_at, fields, padding);
                 }
@@ -856,7 +919,7 @@ const MetadataReader = struct {
             .tuple => try self.typeSpan(),
             .tag_union => {
                 const tags = try self.word();
-                if (tags > self.remaining() / 8) return error.InvalidMetadata;
+                if (checks and tags > self.remaining() / 8) return error.InvalidMetadata;
                 for (0..tags) |_| {
                     try self.name();
                     try self.typeSpan();
@@ -871,12 +934,12 @@ const MetadataReader = struct {
                 try self.name();
                 try self.boolean();
                 const builtin = try self.byte();
-                if (builtin != 0) {
+                if (checks and builtin != 0) {
                     var valid = false;
                     inline for (@typeInfo(checked.CheckedBuiltinNominal).@"enum".field_values) |field| if (builtin - 1 == field) {
                         valid = true;
                     };
-                    if (!valid) return error.InvalidMetadata;
+                    if (checks and !valid) return error.InvalidMetadata;
                 }
                 try self.boolean();
             },
@@ -918,10 +981,11 @@ const MetadataReader = struct {
                         try self.module();
                         _ = try self.word();
                     },
-                    else => return error.InvalidMetadata,
+                    else => if (checks) return error.InvalidMetadata else unreachable, // only this compiler writes these bytes, which only Debug builds check
                 }
                 _ = try self.word();
-                if (try self.word() > 1) return error.InvalidMetadata;
+                const flag = try self.word();
+                if (checks and flag > 1) return error.InvalidMetadata;
             },
             .adapter => {
                 try self.typeRef();
@@ -932,7 +996,7 @@ const MetadataReader = struct {
                 try self.typeRef();
                 _ = try self.word();
             },
-            .root_slot, .root_restore => {
+            .root_slot, .constant_instance => {
                 try self.module();
                 _ = try self.word();
                 try self.typeRef();
@@ -959,7 +1023,8 @@ const MetadataReader = struct {
                 try self.name();
                 _ = try self.word();
                 _ = try self.word();
-                if (try self.word() > 1) return error.InvalidMetadata;
+                const flag = try self.word();
+                if (checks and flag > 1) return error.InvalidMetadata;
                 return;
             },
             .codec => {
@@ -992,6 +1057,12 @@ const MetadataReader = struct {
 
 /// The unit owning `owner` supplies validated, immutable metadata bytes.
 pub const MetadataSource = struct {
+    /// The table or capture record a unit's metadata lists at `ordinal` among
+    /// its own kind.
+    pub const DataOrigin = struct { owner: [32]u8, ordinal: u32 };
+
+    /// The unit data at an address, or null for an address in no loaded unit.
+    dataAt: *const fn (*anyopaque, usize) ?DataOrigin,
     context: *anyopaque,
     get: *const fn (*anyopaque, [32]u8) []const u8,
 };
@@ -1027,10 +1098,14 @@ const ImportedMetadata = struct {
         result.graph = try decodeCaptureGraph(&input);
         const table_count = input.word();
         const tables = try arena.alloc([]const u32, table_count);
-        for (tables) |*table| table.* = try decodeCaptureRefs(&input);
+        for (tables) |*table| {
+            _ = input.word(); // native symbol belongs to the loader
+            table.* = try decodeCaptureRefs(&input);
+        }
         result.tables = tables;
         const records = try arena.alloc(ImportedRecord, input.word());
         for (records) |*record| {
+            _ = input.word(); // native symbol belongs to the loader
             const leading = input.word();
             record.* = .{ .leading = leading, .elems = try decodeCaptureRefs(&input) };
         }
@@ -1054,30 +1129,58 @@ const ImportedMetadata = struct {
     }
 };
 
-/// Record only callable workers the backend emitted and immutable inputs of
-/// the tables explicitly filled by their producer. Ordinary objects never request this table. `compiled`
-/// is the backend producer's procedure list, not a guessed reachability scan.
-pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled: []const CompiledFunction) Allocator.Error![]const u8 {
+/// Whether a worker of `key` can be a function value, whose code a stored
+/// function names.
+fn isFunctionValueWorker(key: lower.WorkerKey) bool {
+    return switch (key) {
+        .template, .default, .root, .static_data, .inline_literal, .convert => false,
+        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => true,
+    };
+}
+
+/// The unit image's symbol of each type table and capture-record descriptor
+/// it holds, by identity (`StaticDescs.distinctId`). One it does not hold is
+/// absent: nothing the unit emits reaches it.
+pub const ImageSymbols = collections.DenseMapUnmanaged(LirProgram.DistinctConstantId, u32);
+
+/// Record what reading a function value of the unit needs: the callable
+/// workers the backend emitted, and the immutable inputs of the type tables
+/// and capture-record descriptors its image holds. `compiled` is the backend
+/// producer's procedure list, not a guessed reachability scan, and `symbols`
+/// names the data its image holds.
+pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled: []const CompiledFunction, symbols: *const ImageSymbols) Allocator.Error![]const u8 {
     const program = retained.program;
     program.result = result.*;
     defer result.* = program.result;
     const allocator = program.allocator;
-    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true };
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .link_templates = .exported };
     defer encoder.deinit();
     // Encoding copies these graph roots and edges into its owned result.
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     var graph = CaptureGraphBuilder{ .retained = retained, .scratch = scratch.allocator() };
     defer graph.deinit();
-    const tables = try scratch.allocator().alloc([]const u32, program.static_descs.unfilled_tables.items.len);
-    for (program.static_descs.unfilled_tables.items, tables) |table, *inputs| inputs.* = try graph.span(table.inputs);
-    const records = try scratch.allocator().alloc(ImportedRecord, program.static_descs.captured_records.items.len);
-    for (program.static_descs.captured_records.items, records) |record, *out| out.* = .{ .leading = record.leading, .elems = try graph.span(record.elems) };
+    const Table = struct { symbol: u32, inputs: []const u32 };
+    const Record = struct { symbol: u32, leading: u32, elems: []const u32 };
+    var tables: std.ArrayList(Table) = .empty;
+    for (program.static_descs.unfilled_tables.items) |table| {
+        const symbol = symbols.get(StaticDescs.distinctId(table.reserved)) orelse continue;
+        try tables.append(scratch.allocator(), .{ .symbol = symbol, .inputs = try graph.span(table.inputs) });
+    }
+    var records: std.ArrayList(Record) = .empty;
+    for (program.static_descs.captured_records.items) |record| {
+        const symbol = symbols.get(StaticDescs.distinctId(record.reserved)) orelse continue;
+        try records.append(scratch.allocator(), .{ .symbol = symbol, .leading = record.leading, .elems = try graph.span(record.elems) });
+    }
     try encodeCaptureGraph(&encoder, graph.nodes.items);
-    try encoder.word(@intCast(tables.len));
-    for (tables) |inputs| try encodeCaptureRefs(&encoder, inputs);
-    try encoder.word(@intCast(records.len));
-    for (records) |record| {
+    try encoder.word(@intCast(tables.items.len));
+    for (tables.items) |table| {
+        try encoder.word(table.symbol);
+        try encodeCaptureRefs(&encoder, table.inputs);
+    }
+    try encoder.word(@intCast(records.items.len));
+    for (records.items) |record| {
+        try encoder.word(record.symbol);
         try encoder.word(record.leading);
         try encodeCaptureRefs(&encoder, record.elems);
     }
@@ -1092,10 +1195,7 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
     for (compiled) |function| {
         const id = retained.workers.get(function.identity) orelse continue;
         const record = program.worker(id);
-        switch (record.key) {
-            .template, .default, .root, .static_data, .inline_literal, .convert => continue,
-            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => {},
-        }
+        if (!isFunctionValueWorker(record.key)) continue;
         const shape = try captureShape(program, id);
         try encoder.bytes.appendSlice(allocator, &function.identity.bytes);
         try encoder.word(function.symbol);
@@ -1130,6 +1230,12 @@ pub fn retain(allocator: Allocator, program: *Program) Allocator.Error!*Retained
         try retained.workers.put(allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, @fromBackingInt(@intCast(index)));
     }
     return retained;
+}
+
+/// The ordinal a table or capture-record descriptor of a program storing
+/// function values ends with (`StaticDescs.data_ordinals`).
+fn readOrdinal(ptr: [*]const u8) u32 {
+    return std.mem.readInt(u32, ptr[0..4], @import("builtin").cpu.arch.endian());
 }
 
 fn readWord(ptr: [*]const u8) *const anyopaque {
@@ -1176,9 +1282,16 @@ const Tag = enum(u8) {
     /// the module and template, then one byte naming the item type
     /// (`lower.ListIntItem`).
     template_list_int,
-    /// A polymorphic constant instance's restore thunk
-    /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
-    root_restore,
+    /// A polymorphic constant's instance: the constant's module, its
+    /// compile-time root there, and the instance's type. It names the
+    /// constant rather than an instance root, which can lie in any module
+    /// reading the constant at that type, outside the import closure of the
+    /// module storing the recipe. A lowering reading it takes the instance
+    /// root its own modules hold (`Program.constantInstance`), as any read
+    /// whose instance no edge names does. Written for a root restore thunk
+    /// (`lower.WorkerKey.root_restore`) and for a root slot thunk of an
+    /// instance root.
+    constant_instance,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -1220,6 +1333,13 @@ const Encoder = struct {
     /// they do until its lowering finishes: a template's identity is then
     /// read from its procedure rather than hashed again.
     proc_identities: bool = false,
+    /// For a link's encoding that a unit exports (a needs list in an
+    /// export record, its function metadata) or encodes to find the
+    /// templates its object records (`recordExportedLinkTemplates`): every
+    /// template it names is noted as it is written
+    /// (`Program.noteLinkTemplate`), so the unit's records are exactly what
+    /// its encodings name.
+    link_templates: ?lower.LinkTemplateUse = null,
     bytes: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Encoder) void {
@@ -1266,6 +1386,16 @@ const Encoder = struct {
         try self.bytes.append(self.allocator, @backingInt(value));
     }
 
+    /// Polymorphic constant `site`'s instance at `ty`, by the constant
+    /// (`Tag.constant_instance`).
+    fn constantInstance(self: *Encoder, site: checked.LiteralSite, ty: TypeId) Allocator.Error!void {
+        std.debug.assert(site.kind == .constant_instance);
+        try self.tag(.constant_instance);
+        try self.module(self.program.moduleByKey(site.module).index);
+        try self.word(site.node);
+        try self.typeOf(ty);
+    }
+
     fn module(self: *Encoder, index: types.ModuleIndex) Allocator.Error!void {
         try self.word(try self.moduleEntry(index));
     }
@@ -1286,6 +1416,7 @@ const Encoder = struct {
         try self.module(module_index);
         if (self.link_names) {
             const bytes = identity orelse self.program.templateIdentity(module_index, template, binding).bytes;
+            if (self.link_templates) |use| try self.program.noteLinkTemplate(module_index, template, .{ .bytes = bytes }, use);
             try self.bytes.appendSlice(self.allocator, &bytes);
             return;
         }
@@ -1495,7 +1626,7 @@ const Encoder = struct {
                 try self.word(input.word());
                 try self.importWorker(input);
             },
-            .root_slot, .root_restore => {
+            .root_slot, .constant_instance => {
                 try self.module(input.module());
                 try self.word(input.word());
                 try self.typeOf(input.typeOf());
@@ -1590,16 +1721,21 @@ const Encoder = struct {
                 try self.worker(key.target);
             },
             .root_slot => |key| {
-                try self.tag(.root_slot);
-                try self.module(key.module);
-                try self.word(@backingInt(key.root));
-                try self.typeOf(record.ret);
+                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                    invariant("a root slot thunk's root records no literal argument");
+                if (argument.site.kind == .constant_instance) {
+                    try self.constantInstance(argument.site, record.ret);
+                } else {
+                    try self.tag(.root_slot);
+                    try self.module(key.module);
+                    try self.word(@backingInt(key.root));
+                    try self.typeOf(record.ret);
+                }
             },
             .root_restore => |key| {
-                try self.tag(.root_restore);
-                try self.module(key.module);
-                try self.word(@backingInt(key.root));
-                try self.typeOf(record.ret);
+                const argument = program.module(key.module).view.compile_time_roots.root(key.root).literal_argument orelse
+                    invariant("a root restore thunk's root records no literal argument");
+                try self.constantInstance(argument.site, record.ret);
             },
             .structural => |method| {
                 try self.tag(.structural);
@@ -1921,24 +2057,31 @@ const Decoder = struct {
                 };
                 return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
-            // The compile-time program read the root's slot; its value is
-            // stored now: a polymorphic constant's instance is restored by
-            // the reader's own thunk, any other root's by its wrapper.
+            // The compile-time program read the root's slot; the root is
+            // no polymorphic constant's instance, which is written as one
+            // (`Tag.constant_instance`). It is restored by its wrapper.
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                const ty = self.typeOf();
-                const compile_time_root = program.module(module_index).view.compile_time_roots.root(root);
-                const argument = compile_time_root.literal_argument orelse invariant("a root slot thunk's root records no literal argument");
-                if (argument.site.kind == .constant_instance) return try program.rootRestoreWorker(module_index, root, ty);
+                _ = self.typeOf();
                 const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
             },
-            .root_restore => {
+            // A polymorphic constant's instance is read as any reader of it
+            // reads it (`rootThunkEntry`) through the instance root this
+            // lowering's modules hold: restored once stored, read from its
+            // slot where this program evaluates it again because the
+            // program that read its slot did not complete it, and computed
+            // by its wrapper otherwise.
+            .constant_instance => {
                 const module_index = self.module();
-                const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                return try program.rootRestoreWorker(module_index, root, self.typeOf());
+                const node = self.word();
+                const ty = self.typeOf();
+                const site: checked.LiteralSite = .{ .module = program.module(module_index).key, .node = node, .kind = .constant_instance };
+                const instance = try program.constantInstance(site, ty) orelse
+                    invariant("a stored polymorphic constant instance has no instance root in the lowering reading it");
+                return try program.rootThunkEntry(instance.module, instance.root, ty);
             },
             .structural => {
                 const module_index = self.module();
@@ -2095,7 +2238,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
         reader.types += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), reader.remaining());
-    for (0..encoder.table.items.len) |len| {
+    if (base.checks_cache_contents) for (0..encoder.table.items.len) |len| {
         var truncated: MetadataReader = .{ .bytes = encoder.table.items[0..len], .modules = 1 };
         const result: error{InvalidMetadata}!void = blk: {
             for (0..encoder.table_len) |_| {
@@ -2104,7 +2247,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
             }
         };
         try std.testing.expectError(error.InvalidMetadata, result);
-    }
+    };
 
     var decoder: Decoder = .{ .program = destination, .bytes = bytes };
     decoder.readModules();
@@ -2118,7 +2261,8 @@ test "stored type metadata preserves field defaults across module reindexing" {
     try std.testing.expectEqual(@as(u32, 10), restored_default.ordinal);
 }
 
-test "function unit metadata validates the integer list template tag, its single module reference, and its item type" {
+test "Debug builds check function unit metadata for the integer list template tag, its single module reference, and its item type" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u8, 11), @backingInt(Tag.callable_eval_entry));
     try std.testing.expectEqual(@as(u8, 12), @backingInt(Tag.template_list_int));
     // An integer list template recipe has one module, the worker's
@@ -2194,7 +2338,8 @@ fn paddedRecordEntry(out: *std.ArrayList(u8), entries: []const EncodedDeclaredEn
     };
 }
 
-test "function unit metadata validates a padded record's declaration entries" {
+test "Debug builds check function unit metadata for a padded record's declaration entries" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const Case = struct { entries: []const EncodedDeclaredEntry, valid: bool };
     const cases = [_]Case{
@@ -2223,7 +2368,8 @@ test "function unit metadata validates a padded record's declaration entries" {
     }
 }
 
-test "function unit metadata validates both callable eval entry module references" {
+test "Debug builds check function unit metadata for both callable eval entry module references" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     var bytes = [_]u8{ @backingInt(Tag.callable_eval_entry), 0, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0 };
     var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
     try reader.worker();
@@ -2241,7 +2387,7 @@ test "function unit metadata validates both callable eval entry module reference
     }
 }
 
-test "function unit metadata rejects truncated records and invalid type and module references" {
+test "function unit metadata reads its callables, and Debug builds reject truncated records and invalid type and module references" {
     const allocator = std.testing.allocator;
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(allocator);
@@ -2276,10 +2422,12 @@ test "function unit metadata rejects truncated records and invalid type and modu
         try Write.word(&bytes, ref);
     }
     try Write.word(&bytes, 1); // one producer table
+    try Write.word(&bytes, 29); // native image symbol
     try Write.word(&bytes, 1); // one descriptor input
     const origin_ref = bytes.items.len;
     try Write.word(&bytes, 0);
     try Write.word(&bytes, 1); // one capture-record descriptor
+    try Write.word(&bytes, 31); // native image symbol
     try Write.word(&bytes, 3); // leading opaque words
     try Write.word(&bytes, 1); // one element descriptor
     try Write.word(&bytes, 0);
@@ -2302,6 +2450,13 @@ test "function unit metadata rejects truncated records and invalid type and modu
     var functions = view.functions();
     try std.testing.expectEqual(CompiledFunction{ .identity = identity, .symbol = 23 }, functions.next().?);
     try std.testing.expectEqual(@as(?CompiledFunction, null), functions.next());
+    var table_symbols = view.tableSymbols();
+    try std.testing.expectEqual(@as(?u32, 29), table_symbols.next());
+    try std.testing.expectEqual(@as(?u32, null), table_symbols.next());
+    var record_symbols = view.recordSymbols();
+    try std.testing.expectEqual(@as(?u32, 31), record_symbols.next());
+    try std.testing.expectEqual(@as(?u32, null), record_symbols.next());
+    if (!base.checks_cache_contents) return;
     for (0..bytes.items.len) |len| try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items[0..len]));
     bytes.items[origin_ref] = 3;
     try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
@@ -2319,12 +2474,37 @@ test "function unit metadata rejects truncated records and invalid type and modu
     try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
 }
 
+/// Note every template of `program`'s unit that a link's encoding of one of
+/// the workers it exports names (`Program.noteLinkTemplate`), by encoding
+/// each as one is encoded and discarding the bytes. Every worker another
+/// unit imports is one of these, so another unit's encoding naming one of
+/// this unit's templates names it through such an encoding.
+pub fn recordExportedLinkTemplates(program: *Program) Allocator.Error!void {
+    var encoder = Encoder{ .allocator = program.allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = .collected };
+    defer encoder.deinit();
+    var index: usize = 0;
+    while (index < program.workers.items.len) : (index += 1) {
+        const record = program.workers.items[index];
+        if (record.imported or !record.lowered or !Program.exportableKind(record.key)) continue;
+        if (std.debug.runtime_safety and !program.result.store.getProcSpecImmediate(record.proc).exported) invariant("an exportable worker the unit lowered is not exported");
+        encoder.bytes.clearRetainingCapacity();
+        try encoder.worker(@fromBackingInt(@intCast(index)));
+    }
+}
+
+/// What an encoded needs list is for: an export record another unit reads,
+/// or a comparison of two lists within one lowering.
+pub const NeedsUse = enum { exported, compared };
+
 /// A worker's needs list (`tables.Needs`) as bytes another unit reads, in
 /// the encoding of a stored function's recipe: its types and workers named
 /// by module link identities, never by this lowering's ids or a checked
 /// snapshot that can change while the native object stays reusable. Caller frees.
-pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs) Allocator.Error![]const u8 {
-    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true };
+pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs, use: NeedsUse) Allocator.Error![]const u8 {
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true, .link_templates = switch (use) {
+        .exported => .exported,
+        .compared => null,
+    } };
     defer encoder.deinit();
     try encoder.word(needs.input_count);
     try encoder.word(@intCast(needs.recipes.len));
@@ -2376,6 +2556,11 @@ pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs)
                 try encodeOperand(&encoder, plan.to);
             },
             .names_block => |block| try encodeOperand(&encoder, block.desc),
+            .rest_desc => |rest| {
+                try encodeOperand(&encoder, rest.desc);
+                try encoder.word(@intCast(rest.names.len));
+                for (rest.names) |name| try encoder.name(name);
+            },
         }
     }
     try encoder.word(@intCast(needs.slots.len));
@@ -2473,6 +2658,12 @@ pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.
                 break :blk .{ .adapt_plan = .{ .from = from, .to = try decodeOperand(&decoder) } };
             },
             .names_block => .{ .names_block = .{ .desc = try decodeOperand(&decoder) } },
+            .rest_desc => blk: {
+                const desc = try decodeOperand(&decoder);
+                const names = try arena.alloc(types.NameId, decoder.word());
+                for (names) |*name| name.* = try decoder.name();
+                break :blk .{ .rest_desc = .{ .desc = desc, .names = names } };
+            },
         };
     }
     const slots = try arena.alloc(Tables.RecipeId, decoder.word());
@@ -2524,6 +2715,7 @@ fn selectedCaptureMetadataForTest(allocator: Allocator, retained: *Retained) (Al
     defer encoder.deinit();
     try encodeCaptureGraph(&encoder, selected.nodes.items);
     try encoder.word(1);
+    try encoder.word(0); // native image symbol
     try encodeCaptureRefs(&encoder, inputs);
     try encoder.word(0); // capture records
     try encoder.word(0); // compiled functions
@@ -2557,26 +2749,35 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
     producer.unfilled_tables.appendAssumeCapacity(.{
         .worker = worker_id,
         .inputs = try setup.dupe(StaticDescs.CaptureWord, &.{ desc, .{ .table = 5 } }),
-        .reserved = undefined,
+        .reserved = .{ .slot = @fromBackingInt(5), .node = 5 },
         .index = 0,
     });
     try producer.captured_tables.put(setup, 5, 0);
     try producer.captured_callables.ensureUnusedCapacity(setup, 1);
     producer.captured_callables.putAssumeCapacity(7, .{ .identity = identity, .words = try setup.dupe(StaticDescs.CaptureWord, &.{.{ .table = 5 }}) });
     try producer.captured_records.ensureUnusedCapacity(setup, 1);
-    producer.captured_records.appendAssumeCapacity(.{ .leading = 2, .elems = try setup.dupe(StaticDescs.CaptureWord, &.{desc}) });
+    producer.captured_records.appendAssumeCapacity(.{ .leading = 2, .elems = try setup.dupe(StaticDescs.CaptureWord, &.{desc}), .reserved = .{ .slot = @fromBackingInt(6), .node = 6 } });
+    // The unit's image holds both.
+    var symbols: ImageSymbols = .empty;
+    defer symbols.deinit(setup);
+    try symbols.put(setup, @fromBackingInt(5), 2);
+    try symbols.put(setup, @fromBackingInt(6), 3);
 
     // Failure injection covers serialization, after producer setup completes.
     program.allocator = allocator;
     defer program.allocator = setup;
     for (0..3) |_| {
-        const bytes = encodeMetadata(&retained, &program.result, &.{}) catch |err| {
+        const bytes = encodeMetadata(&retained, &program.result, &.{}, &symbols) catch |err| {
             try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
             return err;
         };
         defer allocator.free(bytes);
         // This is checked after the operation's local arena is destroyed.
-        _ = try MetadataView.init(bytes);
+        const view = try MetadataView.init(bytes);
+        var table_symbols = view.tableSymbols();
+        try std.testing.expectEqual(@as(?u32, 2), table_symbols.next());
+        var record_symbols = view.recordSymbols();
+        try std.testing.expectEqual(@as(?u32, 3), record_symbols.next());
         try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
         const selected = selectedCaptureMetadataForTest(allocator, &retained) catch |err| {
             try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());

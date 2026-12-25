@@ -118,6 +118,9 @@ pub const Context = union(enum) {
     early_return,
     /// Statement expression (should be {})
     statement_value,
+    /// The reassignment a var update call desugars to (design.md "Var
+    /// Update Calls")
+    var_update_call: VarUpdateCallContext,
     /// Nominal type constructor (tag, record, tuple, or value)
     nominal_constructor: NominalConstructorContext,
     /// Function arguments bound by same type variable have incompatible types
@@ -162,6 +165,10 @@ pub const Context = union(enum) {
         fn_name: ?Ident.Idx,
         /// The whole call expr
         call_expr: CIR.Expr.Idx,
+        /// The mutable variable the callee reads, when it reads one. Recorded
+        /// while checking, because a call whose argument fails is replaced
+        /// by a runtime error before the report is built.
+        callee_var: ?CIR.Pattern.Idx = null,
         /// 0-based index of the argument
         arg_index: u32,
         /// Total number of arguments
@@ -258,6 +265,9 @@ pub const Context = union(enum) {
         /// The binary operator expression (for source highlighting)
         binop_expr: CIR.Expr.Idx,
 
+        /// `and` and `or` need `Bool` operands; an arithmetic operator's
+        /// operand is reported when the other operand is a number literal and
+        /// this one's type can't be a number.
         pub const Binop = enum {
             @"and",
             @"or",
@@ -265,12 +275,8 @@ pub const Context = union(enum) {
             minus,
             times,
             div,
-            eq,
-            neq,
-            lt,
-            lte,
-            gt,
-            gte,
+            rem,
+            div_trunc,
         };
     };
 
@@ -308,6 +314,22 @@ pub const Context = union(enum) {
         list_length: u32,
         /// The last element node (for highlighting)
         last_elem_idx: CIR.Node.Idx,
+    };
+
+    /// A var update call `$x->f(args)` whose method's result does not fit
+    /// the reassignment it desugars to.
+    pub const VarUpdateCallContext = struct {
+        /// How the call is written, which decides its reassignment.
+        form: Form,
+        /// The `var` binding the call updates.
+        var_ident: Ident.Idx,
+
+        pub const Form = enum(u8) {
+            /// Written as a statement: `$x = $x.f(args)`.
+            statement,
+            /// Used as a value: `(returned, $x) = $x.f(args)`.
+            expression,
+        };
     };
 
     /// Context for a `?` early return that does not match the function body
@@ -375,9 +397,6 @@ pub const Context = union(enum) {
         requirement_fn_var: ?Var = null,
         /// The expression that owns the obligation, where a copy fails.
         owner_expr: ?CIR.Expr.Idx = null,
-        /// Set when the check failed and the requirement is a copy a use made
-        /// out of another definition's type.
-        copied: ?CopiedRequirement = null,
     };
 
     /// Context for method type mismatch (where clause)

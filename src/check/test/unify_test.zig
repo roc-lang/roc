@@ -448,6 +448,46 @@ test "unify - a row made of the younger operand's unshared entries holds nothing
     }
 }
 
+test "unify - a row created at generalized rank leaves a shared child at its own rank" {
+    // A pattern meets a value alias's scheme directly. The row made for the
+    // scheme's unshared entries is created at generalized rank, and a child
+    // the scheme shares with its uses (a weak constant's numeral) keeps its
+    // ordinary rank rather than becoming quantified (design.md "Def Checking
+    // Order").
+    for ([_]RowShape{ .tag_union, .record }) |shape| {
+        for ([_]bool{ false, true }) |scheme_first| {
+            var env = try TestEnv.init(std.testing.allocator);
+            defer env.deinit();
+            const store = &env.module_env.types;
+            const shared_payload = try flexAt(&env, old_rank);
+            const shared_value = try store.freshFromContentWithRank(.{ .structure = .empty_record }, .generalized);
+            const scheme_ext = try flexAt(&env, .generalized);
+            const pattern_ext = try flexAt(&env, old_rank);
+            const scheme_content, const pattern_content = switch (shape) {
+                .tag_union => blk: {
+                    const shared = try env.mkTag("Shared", &.{shared_value});
+                    break :blk .{
+                        (try env.mkTagUnion(&.{ shared, try env.mkTag("Own", &.{shared_payload}) }, scheme_ext)).content,
+                        (try env.mkTagUnion(&.{shared}, pattern_ext)).content,
+                    };
+                },
+                .record => blk: {
+                    const shared = try env.mkRecordField("shared", shared_value);
+                    break :blk .{
+                        (try env.mkRecord(&.{ shared, try env.mkRecordField("own", shared_payload) }, scheme_ext)).content,
+                        (try env.mkRecord(&.{shared}, pattern_ext)).content,
+                    };
+                },
+            };
+            const scheme = try store.freshFromContentWithRank(scheme_content, .generalized);
+            const pattern = try store.freshFromContentWithRank(pattern_content, old_rank);
+            const result = if (scheme_first) try env.unify(scheme, pattern) else try env.unify(pattern, scheme);
+            try std.testing.expectEqual(.unified, result);
+            try std.testing.expectEqual(old_rank, rankOf(&env, shared_payload));
+        }
+    }
+}
+
 test "unify - a nested younger payload under a created row is reached through its lowered parent" {
     // Only the created row's direct children are lowered: a younger payload
     // nested inside one keeps its rank, and the generalization that visits
@@ -3217,7 +3257,7 @@ test "unify - numeral literal with unchanged facts keeps the receiver's requirem
         .fn_name = from_numeral,
         .fn_var = try types.freshFromContent(try env.mkFuncPure(&.{argument}, result_var)),
         .origin = .{ .from_literal = .numeral },
-        .numeral = try types.appendNumeralInfo(facts),
+        .extra = .ofNumeral(try types.appendNumeralInfo(facts)),
     };
     const comparison = types_mod.StaticDispatchConstraint{
         .fn_name = is_eq,
@@ -3228,7 +3268,7 @@ test "unify - numeral literal with unchanged facts keeps the receiver's requirem
         .fn_name = from_numeral,
         .fn_var = try types.freshFromContent(try env.mkFuncPure(&.{argument}, result_var)),
         .origin = .{ .from_literal = .numeral },
-        .numeral = try types.appendNumeralInfo(facts),
+        .extra = .ofNumeral(try types.appendNumeralInfo(facts)),
     };
 
     const receiver_range = try types.appendStaticDispatchConstraints(&.{ retained_numeral, comparison });
@@ -3507,7 +3547,7 @@ test "unify - rigid with from_numeral flex retains constraints on resolved rigid
         .fn_name = try env.module_env.getIdentStore().insert(env.module_env.gpa, Ident.for_text("to_str")),
         .fn_var = to_str_fn,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try env.module_env.types.appendNumeralInfo(types_mod.NumeralInfo.testOnlyInt(12345, false, base.Region.zero())),
+        .extra = .ofNumeral(try env.module_env.types.appendNumeralInfo(types_mod.NumeralInfo.testOnlyInt(12345, false, base.Region.zero()))),
     };
     const constraints = try env.module_env.types.appendStaticDispatchConstraints(&[_]types_mod.StaticDispatchConstraint{to_str_constraint});
 

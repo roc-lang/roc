@@ -364,6 +364,10 @@ pub const RcReason = enum(u8) {
     /// signature (`RcSig` param mode owned) demands ownership of an argument
     /// that stays live after the call.
     owned_param_demand,
+    /// `ArcPlanStep.pre_retain` of a whole-move site (`wholeMoveRetain`): the
+    /// fields an aggregate keeps across the call, struct, or binding its
+    /// original unit moves into, raised through supply reads.
+    moved_aggregate_kept_fields,
     /// `ArcPlanStep.pre_retain` of the closure of a deferred erased call that
     /// does not transfer it: the pending call's own reference.
     closure_call_capture,
@@ -403,9 +407,6 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
-    /// `ArcPlanStep.pre_release_extra` (`wholeMoveResidual`): the fields of a
-    /// retained aggregate that nothing reads after the call it is moved into.
-    moved_aggregate_dead_fields,
     /// The allocation a consuming dead-lender read takes its result out of:
     /// the box of a consuming unbox, the reuse argument of a consuming
     /// capture load.
@@ -419,7 +420,9 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanTerminal.join.releases`: owned state minus the join entry keep.
     join_entry_balance,
     /// `ArcPlan.entry_releases`: owned state a control-split successor never
-    /// reads.
+    /// reads, and the fields of a held container that nothing observes from
+    /// the start of a plan (a split successor, a procedure body receiving
+    /// its parameters, a join body receiving its join parameters).
     branch_entry,
     /// `ArcPlanTerminal.terminal.releases`: owned state not kept past a
     /// terminal statement.
@@ -578,11 +581,23 @@ pub const ProductShape = struct {
     /// value out of the slot and releases the box (`RefExtra`). Empty when
     /// no field's slot can be boxed.
     boxable: U32Span = .empty(),
+    /// Empty for a closed row's record or a tuple, whose field `i` is the
+    /// descriptor's field `i`. For an open row's record, one local per
+    /// field: each field the row names is at the descriptor position its
+    /// `u32` local holds, and the last field is the rest of the record, the
+    /// record's own bytes described by its `opaque_ptr` local, the record's
+    /// descriptor with the fields the row names as padding (also the last
+    /// of `descriptors`).
+    positions: LocalSpan = .empty(),
 };
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
 /// bytes described by the runtime descriptor in `desc`, a local defined
-/// before the dynamic local's storage is allocated or addressed.
+/// before the dynamic local's storage is allocated and before any statement
+/// reads the local through it, `incref` and `decref` included. A `param`
+/// local may be addressed earlier through an explicit descriptor operand: a
+/// per-call argument record reads its type table, which its descriptor
+/// composes from, that way.
 pub const DynLocal = struct {
     desc: LocalId,
     storage: DynStorage,
@@ -855,6 +870,16 @@ pub const TakeKind = enum(u8) {
     /// Field take: the read consumes the dying container's stored unit for
     /// this field, and this emission pays no retain.
     take,
+    /// Field supply: the read borrows the field like an ordinary read, and
+    /// the `incref` of its result that ARC emits next gives the container one
+    /// more unit of that field rather than giving the result a unit of its
+    /// own. ARC raises the fields a container keeps across a whole-move site
+    /// this way, so the container holds one further unit missing exactly the
+    /// fields it gives up (design.md "Field Takes From Dying Aggregates"). A
+    /// supply read of a struct field, when only some of that struct's fields
+    /// are raised, is the source of the supply reads of those fields, and is
+    /// not retained itself.
+    supply,
 };
 
 /// Reference-producing operation lowered by `assign_ref`. Which fields carry
@@ -1020,6 +1045,19 @@ pub const RcAtomicity = enum(u1) {
     single_thread,
 };
 
+/// Where the join parameter an `initialize_join_param` write defines gets its
+/// ownership unit.
+pub const JoinParamUnit = enum(u8) {
+    /// The value's own unit moves into the parameter. A value read out of a
+    /// container leaves that container.
+    moved,
+    /// The retain ARC emits after the write supplies it. The value keeps its
+    /// own unit, and a container it was read out of stays whole.
+    retained,
+    /// The parameter has none: it borrows the value.
+    borrowed,
+};
+
 /// Why a `set_local` writes its target.
 pub const SetLocalWriteMode = enum {
     replace_existing,
@@ -1128,10 +1166,9 @@ pub const PendingDrive = enum(u8) {
 /// frame-replacing calls. It names the group only; it is not a procedure id.
 pub const TailGroupId = enum(u32) { _ };
 
-/// Producer-proven sites and their reserved loop identity, consumed before ARC.
+/// Producer-proven self-tail sites, consumed by TRMC before ARC.
 pub const TailCalls = struct {
     head: CFStmtId,
-    loop: JoinPointId,
     /// The statement the loop begins at, when it is not the body's first:
     /// the statements before it run once per call.
     entry: collections.OptionalId(CFStmtId) = .none,
@@ -1281,6 +1318,10 @@ pub const RefExtra = struct {
     /// source's descriptor: a slot that is a recursion box gives up its
     /// allocation, and any other slot holds nothing further.
     releases_recursion_box: bool = false,
+    /// Set by ARC on a `.field` read of a concrete struct yielding a closed
+    /// list (`isRepresentationListField`) whose every use reads only the saved
+    /// list descriptor representation after its buffer may already be released.
+    representation_list_field: bool = false,
 };
 
 /// The fields of `CFStmt.assign_low_level` that only particular operations
@@ -1295,14 +1336,18 @@ pub const LowLevelExtra = struct {
     /// is live here. Consumers may take the in-place path, or answer a
     /// count check with true, without inspecting the count; the runtime
     /// check is always sound, so a zero mask reproduces fully checked
-    /// behavior.
+    /// behavior. The proof covers a unique seamless slice and a list with no
+    /// allocation, so `list_owned_unique` carries the bit only where
+    /// `owned_query_gate.zig` shows that nothing the answer selects can tell
+    /// such a list from one the runtime check answers true for.
     unique_args: u64 = 0,
     /// For `list_map_can_reuse`: whether the input and output element
     /// layouts are interchangeable in one allocation, computed per pointer
     /// width. Resolved at codegen for the target being built—a `false`
     /// width forces the op to a constant `0` (reuse statically impossible),
     /// so the in-place branch is never taken there. Target-independent
-    /// because both widths are stored; ignored by every other op.
+    /// because both widths are stored; ignored by every other op, and by
+    /// the `dyn_elem_desc` form, which compares descriptors where it runs.
     interchangeable: layout.WidthValues(bool) = layout.WidthValues(bool).both(true, true),
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
@@ -1313,7 +1358,8 @@ pub const LowLevelExtra = struct {
     /// supplies the element width, alignment, and reference counting the
     /// monomorphic form reads from a static element layout. List arguments
     /// and results of such an operation may be dynamic locals (addresses of
-    /// the list values).
+    /// the list values). `list_map_can_reuse` takes the output list's element
+    /// descriptor as well, between the list and its own element descriptor.
     dyn_elem_desc: bool = false,
     /// Exact in-range byte alignment count proved by range analysis.
     /// Only `simd_concat_shift_bytes` uses this; null retains the dynamic
@@ -1635,7 +1681,27 @@ pub const DynOp = union(enum) {
     /// the callable is built in its storage with the frame marker as its
     /// reference count, and its capture record stays with `capture`, which
     /// releases it where the callable dies. Such a closure has no `reuse`.
-    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null },
+    ///
+    /// With `heap_if_refcounted`, the placement is decided at run time from
+    /// the capture record's descriptor: the callable is built in `frame`
+    /// when the record holds no reference-counted data, and as a fresh
+    /// allocation otherwise, which takes over the record's references. Every
+    /// retain, release and transfer ARC placed for the callable stays, so a
+    /// heap callable is handled exactly as one built without `frame`; on a
+    /// frame callable they find the frame marker and do nothing. Such a
+    /// closure has no `reuse`.
+    closure: struct { proc: LirProcSpecId, capture: LocalId, reuse: ?LocalId = null, reuse_unique: bool = false, frame: ?LocalId = null, heap_if_refcounted: bool = false },
+    /// A `for` loop's step slot (design.md "Loop Step Slots"): the target, an
+    /// owned `erased_callable` local, is an empty erased callable in storage
+    /// of the statement's own, which the backend reserves in the frame with
+    /// room for `capacity` capture bytes (the hot-reload header included),
+    /// laid out as a frame callable's. Its refcount word is
+    /// `utils.REFCOUNT_SLOT_UNIQUE` and the word before it holds the
+    /// capacity. The loop hands the slot to the call producing its iterator
+    /// as that call's reuse allocation; a packing that does not fit it
+    /// allocates on the heap and releases it. Releasing a slot's last
+    /// reference drops its capture and frees nothing.
+    erased_slot: struct { capacity: u32 },
     /// A `view` dynamic target over the bytes at `address` (an `opaque_ptr`
     /// local), which the target's descriptor describes; it borrows from
     /// whatever owns those bytes: `owner`, the local holding an ownership
@@ -1732,6 +1798,10 @@ pub const CFStmt = union(enum) {
         /// One per field in checked field order; none when the target's
         /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
+        /// Set by ARC when the aggregate is a borrow of its single
+        /// refcounted operand: it holds no unit, and the operand keeps its
+        /// own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     assign_tag: struct {
@@ -1739,6 +1809,9 @@ pub const CFStmt = union(enum) {
         variant_index: u32,
         discriminant: u32,
         payload: ?LocalId,
+        /// Set by ARC when the tag is a borrow of its refcounted payload: it
+        /// holds no unit, and the payload keeps its own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     store_struct: struct {
@@ -1759,6 +1832,8 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
+        /// Set by ARC on an `initialize_join_param` write.
+        param_unit: JoinParamUnit = .moved,
         next: CFStmtId,
     },
     debug: struct {
@@ -1998,9 +2073,16 @@ pub const ProcShapes = packed struct(u32) {
     /// An erased call, whose reuse source is resolved once every rewrite
     /// before ARC has run.
     erased_call: bool = false,
-    /// A function value packing, which may be built in its frame.
+    /// A function value packing, which may be built in its frame, or a loop
+    /// step slot, which is.
     erased_pack: bool = false,
-    reserved: u14 = 0,
+    /// A 128-bit division, remainder or modulo, or a Dec multiplication,
+    /// whose operand may be a literal (`LirStore.isLiteralOperandCandidate`).
+    literal_operand_arithmetic: bool = false,
+    /// A 128-bit integer or Dec literal, which such an operation may take as
+    /// an operand.
+    wide_literal: bool = false,
+    reserved: u12 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
@@ -2132,10 +2214,23 @@ pub const LirProcSpec = struct {
     /// object-cache entry carries them, and a body-less `external` proc gets
     /// them back, so callers of a cached proc compile as they would against
     /// its body.
-    rc_read_only_params: u64 = 0,
+    rc_read_only_params: u16 = 0,
+    /// The owned parameter positions whose unit may reach a runtime
+    /// uniqueness check in the body (`arc_sig.RcSig.checked_params`). A
+    /// caller holding a borrow of such an argument across the call detaches
+    /// the borrow so the argument arrives unshared; an object-cache entry
+    /// carries the mask so callers of a cached proc detach as they would
+    /// against its body.
+    rc_checked_params: u16 = 0,
     rc_ret_unique: bool = false,
     rc_ret_unique_fields: u64 = 0,
     rc_ret_conditions: U32Span = U32Span.empty(),
+    /// The refcounted ownership slots of borrowed struct parameters that the
+    /// body never reads, which a caller may have given away before the call
+    /// (design.md "Borrowed Read Slots"): for each such position, the
+    /// position, the slot count, then the slots. Positions this procedure's
+    /// `rc_borrowed_params` names owned ignore their group.
+    rc_param_unread_slots: U32Span = U32Span.empty(),
     /// The outcome table of the outcome-restitution variant this procedure's
     /// object publishes (design.md "Outcome-Conditioned Argument
     /// Restitution", emission units), as one discriminant word and one

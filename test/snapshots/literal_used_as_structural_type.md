@@ -40,7 +40,7 @@ TYPE MISMATCH - literal_used_as_structural_type.md:15:6:15:18
 		(document
 			(source-region (file "literal_used_as_structural_type.md") (start 2 6) (end 2 7) (annotation error) (line-text "\tn = 5"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "literal_used_as_structural_type.md") (start 3 2) (end 3 6) (annotation error) (line-text "\tn(1)"))
 			(line-break)
@@ -60,7 +60,7 @@ TYPE MISMATCH - literal_used_as_structural_type.md:15:6:15:18
 		(document
 			(source-region (file "literal_used_as_structural_type.md") (start 6 6) (end 6 7) (annotation error) (line-text "\tn = 5"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "literal_used_as_structural_type.md") (start 7 7) (end 7 10) (annotation error) (line-text "\tn == Foo"))
 			(line-break)
@@ -80,13 +80,23 @@ TYPE MISMATCH - literal_used_as_structural_type.md:15:6:15:18
 		(document
 			(source-region (file "literal_used_as_structural_type.md") (start 10 6) (end 10 10) (annotation error) (line-text "\ts = \"hi\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{ a: _field, .. }")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -96,13 +106,23 @@ TYPE MISMATCH - literal_used_as_structural_type.md:15:6:15:18
 		(document
 			(source-region (file "literal_used_as_structural_type.md") (start 15 6) (end 15 18) (annotation error) (line-text "\ts = \"Hi ${name}\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{ a: _field, .. }")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_interpolation")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -213,7 +233,7 @@ interpolation_as_record = {
 			(s-let
 				(p-assign (ident "n"))
 				(e-runtime-error (tag "erroneous_value_expr")))
-			(e-call (constraint-fn-var 264)
+			(e-call (constraint-fn-var 261)
 				(e-lookup-local
 					(p-assign (ident "n")))
 				(e-num (value "1")))))

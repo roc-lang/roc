@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compile = @import("compile");
 const reporting = @import("reporting");
-const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 const CoreCtx = @import("ctx").CoreCtx;
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -23,7 +23,6 @@ const CirVisitor = @import("cir_visitor.zig").CirVisitor;
 const VisitAction = @import("cir_visitor.zig").VisitAction;
 const module_lookup = @import("module_lookup.zig");
 const completion_context = @import("completion/context.zig");
-const completion_builtins = @import("completion/builtins.zig");
 const completion_builder = @import("completion/builder.zig");
 const BuildEnvHandle = @import("build_env_handle.zig").BuildEnvHandle;
 const doc_comments = @import("doc_comments.zig");
@@ -44,7 +43,7 @@ pub const DebugFlags = @import("debug.zig").DebugFlags;
 /// Errors that can occur while preparing the syntax check build environment.
 pub const SyntaxBuildEnvError = Allocator.Error || std.Io.Dir.RealPathFileAllocError || eval.BuiltinModules.InitError;
 /// Errors that can occur while preparing a document for syntax checking.
-pub const SyntaxPrepareDocumentError = SyntaxBuildEnvError;
+pub const SyntaxPrepareDocumentError = SyntaxBuildEnvError || uri_util.UriToPathError;
 /// Errors that can occur while checking syntax for a document.
 pub const SyntaxCheckError = SyntaxPrepareDocumentError || error{WriteFailed};
 /// Errors that can occur while answering syntax-backed LSP queries.
@@ -58,17 +57,14 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.AccessDenied,
         error.AntivirusInterference,
         error.BadPathName,
-        error.BuiltinArtifactVersionMismatch,
         error.Canceled,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
         error.DeviceBusy,
         error.FileBusy,
         error.FileNotFound,
         error.FileSystem,
         error.FileTooBig,
         error.InputOutput,
+        error.InvalidUri,
         error.IsDir,
         error.NameTooLong,
         error.NetworkNotFound,
@@ -80,7 +76,6 @@ pub fn queryFailureName(err: SyntaxQueryError) Allocator.Error![]const u8 {
         error.PermissionDenied,
         error.PipeBusy,
         error.ProcessFdQuotaExceeded,
-        error.StaleEmbeddedBuiltins,
         error.SymLinkLoop,
         error.SystemFdQuotaExceeded,
         error.SystemResources,
@@ -192,13 +187,11 @@ pub const SyntaxChecker = struct {
     allocator: std.mem.Allocator,
     std_io: std.Io,
     mutex: std.Io.Mutex = std.Io.Mutex.init,
-    /// Current build environment owned by the live check path.
+    /// The most recent build, of whichever document was last checked or
+    /// queried. A query about a document is answered from it when it was
+    /// built from that document's exact text, and builds the document
+    /// otherwise.
     build_env: ?*BuildEnvHandle = null,
-    /// Previous successful BuildEnv kept for module lookups (e.g., semantic tokens).
-    /// This is swapped with build_env after each successful build.
-    previous_build_env: ?*BuildEnvHandle = null,
-    /// Snapshot of the most recent successful build per module (kept for completions).
-    snapshot_envs: std.StringHashMapUnmanaged(*BuildEnvHandle) = .{},
     /// Pre-published Builtin module reused by each fresh LSP BuildEnv.
     builtin_modules: ?*eval.BuiltinModules = null,
     /// Content hash of the last text built for each absolute document path,
@@ -230,8 +223,6 @@ pub const SyntaxChecker = struct {
 
     // Owner tags used for BuildEnvHandle debugging.
     const owner_build = "build_env";
-    const owner_previous = "previous_build_env";
-    const owner_snapshot = "snapshot";
     const owner_semantic_tokens = "semantic_tokens";
     pub const CheckError = SyntaxCheckError;
     pub const QueryError = SyntaxQueryError;
@@ -306,21 +297,11 @@ pub const SyntaxChecker = struct {
 
     pub fn deinit(self: *SyntaxChecker) void {
         if (self.check_inputs) |taken| taken.deinit(self.allocator);
-        // Release live handles first, then snapshots.
-        // Handles guarantee the BuildEnv is freed exactly once.
+        // The handle guarantees the BuildEnv is freed exactly once.
         if (self.build_env) |handle| {
             handle.release(owner_build);
             self.build_env = null;
         }
-        if (self.previous_build_env) |handle| {
-            handle.release(owner_previous);
-            self.previous_build_env = null;
-        }
-
-        self.clearSnapshots();
-
-        // Free hashmap allocations
-        self.snapshot_envs.deinit(self.allocator);
 
         if (self.workspace_root) |root| {
             self.allocator.free(root);
@@ -478,7 +459,7 @@ pub const SyntaxChecker = struct {
         }
     }
 
-    fn documentIdentityFromText(self: *SyntaxChecker, uri: []const u8, text: []const u8) std.mem.Allocator.Error!DocumentIdentity {
+    fn documentIdentityFromText(self: *SyntaxChecker, uri: []const u8, text: []const u8) uri_util.UriToPathError!DocumentIdentity {
         const path = try uri_util.uriToPath(self.allocator, uri);
         defer self.allocator.free(path);
 
@@ -493,18 +474,6 @@ pub const SyntaxChecker = struct {
 
     fn matchingBuildEnvHandle(self: *SyntaxChecker, absolute_path: []const u8, content_hash: [32]u8) ?*BuildEnvHandle {
         if (self.build_env) |handle| {
-            if (handle.matchesDocumentContent(absolute_path, content_hash)) {
-                return handle;
-            }
-        }
-
-        if (self.snapshot_envs.get(absolute_path)) |handle| {
-            if (handle.matchesDocumentContent(absolute_path, content_hash)) {
-                return handle;
-            }
-        }
-
-        if (self.previous_build_env) |handle| {
             if (handle.matchesDocumentContent(absolute_path, content_hash)) {
                 return handle;
             }
@@ -633,22 +602,22 @@ pub const SyntaxChecker = struct {
     }
 
     /// Drop what was kept for a document the client closed: its last-built
-    /// content hash and its completion snapshot, which holds a whole build.
+    /// content hash.
     pub fn forget(self: *SyntaxChecker, uri: []const u8) std.mem.Allocator.Error!void {
         self.mutex.lockUncancelable(self.std_io);
         defer self.mutex.unlock(self.std_io);
 
-        const path = try uri_util.uriToPath(self.allocator, uri);
+        // A URI with no path was never checked, so nothing was kept for it.
+        const path = uri_util.uriToPath(self.allocator, uri) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidUri => return,
+        };
         defer self.allocator.free(path);
         const abs_path = try self.realAbsolutePath(path);
         defer if (abs_path) |a| self.allocator.free(a);
         const key: []const u8 = abs_path orelse path;
 
         if (self.content_hashes.fetchRemove(key)) |removed| self.allocator.free(removed.key);
-        if (self.snapshot_envs.fetchRemove(key)) |removed| {
-            removed.value.release(owner_snapshot);
-            self.allocator.free(removed.key);
-        }
     }
 
     /// Check the document and return the diagnostics to publish, grouped by
@@ -765,10 +734,6 @@ pub const SyntaxChecker = struct {
             publish_list.deinit(self.allocator);
         }
         if (session.drained_reports) |drained_reports| {
-            // if the build succeeded, consider snapshotting the BuildEnv for completions
-            if (self.shouldSnapshotBuild(env, session.absolute_path, drained_reports)) {
-                try self.storeSnapshotEnv(env_handle, session.absolute_path);
-            }
             for (drained_reports) |entry| {
                 const mapped_path = if (entry.abs_path.len == 0) session.absolute_path else entry.abs_path;
 
@@ -898,53 +863,31 @@ pub const SyntaxChecker = struct {
         var keys = self.content_hashes.keyIterator();
         while (keys.next()) |key| self.allocator.free(key.*);
         self.content_hashes.clearRetainingCapacity();
-        self.clearSnapshots();
-        if (self.previous_build_env) |handle| {
-            handle.release(owner_previous);
-            self.previous_build_env = null;
-        }
         if (self.build_env) |handle| {
             handle.release(owner_build);
             self.build_env = null;
         }
     }
 
-    /// Creates a fresh BuildEnv for a new build.
-    /// The previous build_env is moved to previous_build_env for module lookups.
+    /// Creates a fresh BuildEnv for a new build and makes it the current one.
     fn createFreshBuildEnv(self: *SyntaxChecker) SyntaxBuildEnvError!*BuildEnvHandle {
         const handle = try self.createBuildEnv();
         self.installBuildEnv(handle);
         return handle;
     }
 
-    /// Make `handle`, created by `createBuildEnv`, the current build_env.
-    /// The current one becomes previous_build_env for module lookups.
+    /// Make `handle`, created by `createBuildEnv`, the current build_env,
+    /// releasing the one it replaces.
     fn installBuildEnv(self: *SyntaxChecker, handle: *BuildEnvHandle) void {
-        if (self.previous_build_env) |old_prev| {
-            old_prev.release(owner_previous);
-            self.previous_build_env = null;
-        }
-
-        // Move build_env to previous_build_env, transferring ownership tag.
-        if (self.build_env) |current| {
-            current.retain(owner_previous);
-            current.release(owner_build);
-            self.previous_build_env = current;
-        }
+        if (self.build_env) |current| current.release(owner_build);
         self.build_env = handle;
     }
 
     /// Create a fresh BuildEnv owned under `owner_build` but not yet
-    /// installed. previous_build_env is released first, since installing
-    /// the new one replaces it, so at most two builds are retained while
-    /// this one runs.
+    /// installed. The current build stays installed until this one replaces
+    /// it, so a canceled build leaves it in place.
     fn createBuildEnv(self: *SyntaxChecker) SyntaxBuildEnvError!*BuildEnvHandle {
-        self.logDebug(.build, "createBuildEnv: prev_build_env={any} build_env={any}", .{ self.previous_build_env != null, self.build_env != null });
-
-        if (self.previous_build_env) |old_prev| {
-            old_prev.release(owner_previous);
-            self.previous_build_env = null;
-        }
+        self.logDebug(.build, "createBuildEnv: build_env={any}", .{self.build_env != null});
 
         // Create a fresh BuildEnv. The LSP reuses one pre-published Builtin
         // across checks; each BuildEnv borrows it and never deinitializes it.
@@ -963,7 +906,7 @@ pub const SyntaxChecker = struct {
             .boxy,
         );
         errdefer env.deinit();
-        env.compiler_version = build_options.compiler_compatibility_id;
+        env.compiler_version = compiler_identity.compatibilityId();
         env.source_pin_version = @import("compiler_version").compiler_version;
         env.setFinalizeExecutableArtifacts(false);
         env.after_resolution = self.after_resolution;
@@ -989,129 +932,8 @@ pub const SyntaxChecker = struct {
         return builtin_modules;
     }
 
-    fn shouldSnapshotBuild(self: *SyntaxChecker, env: *BuildEnv, absolute_path: []const u8, drained: []BuildEnv.DrainedModuleReports) bool {
-        // Check if module was processed - if not, don't snapshot
-        if (self.getModuleEnvByPathInEnv(env, absolute_path) == null) {
-            return false;
-        }
-
-        // Check for any error-level reports for this file - warnings/info are OK to snapshot
-        for (drained) |entry| {
-            if (std.mem.eql(u8, entry.abs_path, absolute_path)) {
-                for (entry.reports) |report| {
-                    if (report.severity.isError()) return false;
-                }
-            }
-        }
-
-        // Module processed with no reports → snapshot
-        return true;
-    }
-
-    fn storeSnapshotEnv(self: *SyntaxChecker, env_handle: *BuildEnvHandle, absolute_path: []const u8) std.mem.Allocator.Error!void {
-        self.logDebug(.completion, "storeSnapshotEnv: path={s}", .{absolute_path});
-        if (self.snapshot_envs.fetchRemove(absolute_path)) |removed| {
-            self.logDebug(.completion, "storeSnapshotEnv: replacing existing snapshot", .{});
-            removed.value.release(owner_snapshot);
-            self.allocator.free(removed.key);
-        }
-
-        const owned_path = try self.allocator.dupe(u8, absolute_path);
-        self.snapshot_envs.put(self.allocator, owned_path, env_handle) catch |err| {
-            self.allocator.free(owned_path);
-            return err;
-        };
-        env_handle.retain(owner_snapshot);
-        self.logDebug(.completion, "storeSnapshotEnv: stored snapshot count={d}", .{self.snapshot_envs.count()});
-    }
-
-    fn clearSnapshots(self: *SyntaxChecker) void {
-        // Collect all handles and keys before clearing the map so we can
-        // release snapshot ownership without mutating the map mid-iteration.
-        const count = self.snapshot_envs.count();
-        var envs: std.ArrayListUnmanaged(*BuildEnvHandle) = .empty;
-        defer envs.deinit(self.allocator);
-        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer keys.deinit(self.allocator);
-
-        // Pre-reserve so the appends below cannot fail. If reserving fails we
-        // fall back to releasing each entry as we iterate; this still avoids
-        // leaking the handle refcount and key on OOM.
-        const reserved = blk: {
-            envs.ensureTotalCapacity(self.allocator, count) catch break :blk false;
-            keys.ensureTotalCapacity(self.allocator, count) catch break :blk false;
-            break :blk true;
-        };
-
-        if (!reserved) {
-            // OOM path: release/free directly while iterating, then clear.
-            var it = self.snapshot_envs.iterator();
-            while (it.next()) |entry| {
-                entry.value_ptr.*.release(owner_snapshot);
-                self.allocator.free(entry.key_ptr.*);
-            }
-            self.snapshot_envs.clearRetainingCapacity();
-            return;
-        }
-
-        var it = self.snapshot_envs.iterator();
-        while (it.next()) |entry| {
-            envs.appendAssumeCapacity(entry.value_ptr.*);
-            keys.appendAssumeCapacity(entry.key_ptr.*);
-        }
-
-        // Clear the map FIRST so snapshot ownership is only represented by handles.
-        self.snapshot_envs.clearRetainingCapacity();
-
-        // Now release all handles (with empty snapshot_envs map)
-        for (envs.items) |handle| {
-            handle.release(owner_snapshot);
-        }
-
-        // Free all keys
-        for (keys.items) |key| {
-            self.allocator.free(key);
-        }
-    }
-
-    /// Get the BuildEnv that should be used for module lookups (semantic tokens, etc.).
-    /// Prefers the current build_env if it has modules, otherwise falls back to previous_build_env.
-    pub fn getModuleLookupEnv(self: *SyntaxChecker) ?*BuildEnv {
-        const handle = self.getModuleLookupHandle() orelse return null;
-        return handle.envPtr();
-    }
-
-    /// The handle owning `getModuleLookupEnv`'s env.
-    fn getModuleLookupHandle(self: *SyntaxChecker) ?*BuildEnvHandle {
-        // Prefer current build_env if it exists and has modules
-        if (self.build_env) |handle| {
-            if (handle.envPtr().hasCompiledModules()) {
-                return handle;
-            }
-        }
-        // Fall back to previous_build_env
-        return self.previous_build_env;
-    }
-
-    /// Get the cached snapshot BuildEnv for completions.
-    /// Returns the first available snapshot env if any exist.
-    pub fn getSnapshotEnv(self: *SyntaxChecker) ?*BuildEnv {
-        var it = self.snapshot_envs.iterator();
-        if (it.next()) |entry| {
-            return entry.value_ptr.*.envPtr();
-        }
-        return null;
-    }
-
-    /// Look up a ModuleEnv by its file path from the cached BuildEnv.
-    /// Returns null if no matching module is found.
-    pub fn getModuleEnvByPath(self: *SyntaxChecker, path: []const u8) ?*ModuleEnv {
-        const env = self.getModuleLookupEnv() orelse return null;
-        return self.getModuleEnvByPathInEnv(env, path);
-    }
-
-    /// Return checked CIR only when a retained build was produced from these
-    /// exact document bytes.
+    /// The document's module from the build of these exact document bytes,
+    /// kept alive until `deinit`.
     pub const CheckedModule = struct {
         module_env: *ModuleEnv,
         handle: *BuildEnvHandle,
@@ -1121,21 +943,27 @@ pub const SyntaxChecker = struct {
         }
     };
 
+    /// The checked module of the document as `text` has it, building the
+    /// document when the current build is of other text. Null when that
+    /// build has no module for the document.
     pub fn getCheckedModuleForDocument(
         self: *SyntaxChecker,
         uri: []const u8,
         text: []const u8,
-    ) Allocator.Error!?CheckedModule {
+    ) QueryError!?CheckedModule {
         self.mutex.lockUncancelable(self.std_io);
         defer self.mutex.unlock(self.std_io);
 
-        var document = try self.documentIdentityFromText(uri, text);
-        defer document.deinit(self.allocator);
+        // A URI naming no local file is never checked, so it has no checked module.
+        var build = self.prepareDocumentBuild(uri, text) catch |err| switch (err) {
+            error.InvalidUri => return null,
+            else => |e| return e,
+        };
+        defer build.deinit();
 
-        const handle = self.matchingBuildEnvHandle(document.absolute_path, document.content_hash) orelse return null;
-        const module_env = self.getModuleEnvByPathInEnv(handle.envPtr(), document.absolute_path) orelse return null;
-        handle.retain(owner_semantic_tokens);
-        return .{ .module_env = module_env, .handle = handle };
+        const module_env = self.getModuleEnvByPathInEnv(build.env, build.absolute_path) orelse return null;
+        build.handle.retain(owner_semantic_tokens);
+        return .{ .module_env = module_env, .handle = build.handle };
     }
 
     /// Look up a ModuleEnv by its file path from a specific BuildEnv.
@@ -1350,55 +1178,51 @@ pub const SyntaxChecker = struct {
             lookup_result_opt = cir_queries.findLookupNoWiderThan(module_env, result.region.start.offset, result.region);
         }
 
-        var hover_type_var = if (lookup_result_opt) |lookup_result|
+        const lookup_type_var = if (lookup_result_opt) |lookup_result|
             lookup_result.typeVar()
         else
             result.type_var;
 
+        // A method call shows the type the method is declared with. That type
+        // belongs to the module declaring the method, which for a builtin or an
+        // imported type is not this one, so it is written with that module's
+        // types.
+        var hover_type_var = lookup_type_var;
+        var hover_type_env = module_env;
         if (lookup_result_opt) |lookup_result| {
             switch (lookup_result) {
                 .expr => |lookup_expr_idx| {
                     const lookup_expr = module_env.store.getSourceExpr(lookup_expr_idx);
-                    if (lookup_expr == .e_method_call) {
-                        const method_call = lookup_expr.e_method_call;
-                        const receiver_type_var = ModuleEnv.varFrom(method_call.receiver);
-                        if (resolveMethodOwnerForLookup(module_env, receiver_type_var)) |method_owner| {
-                            if (findMethodQualifiedIdent(module_env, method_owner.owner, method_call.method_name)) |qualified_ident| {
-                                if (findTypeForQualifiedIdent(module_env, qualified_ident)) |method_type_var| {
-                                    hover_type_var = method_type_var;
-                                }
-                            }
-                        }
-                    } else if (lookup_expr == .e_dispatch_call) {
-                        const method_call = lookup_expr.e_dispatch_call;
-                        const receiver_type_var = ModuleEnv.varFrom(method_call.receiver);
-                        if (resolveMethodOwnerForLookup(module_env, receiver_type_var)) |method_owner| {
-                            if (findMethodQualifiedIdent(module_env, method_owner.owner, method_call.method_name)) |qualified_ident| {
-                                if (findTypeForQualifiedIdent(module_env, qualified_ident)) |method_type_var| {
-                                    hover_type_var = method_type_var;
-                                }
-                            }
-                        }
+                    const method_type: ?EnvType = if (lookup_expr == .e_method_call)
+                        methodDeclaredType(env, module_env, lookup_expr.e_method_call.receiver, lookup_expr.e_method_call.method_name)
+                    else if (lookup_expr == .e_dispatch_call)
+                        methodDeclaredType(env, module_env, lookup_expr.e_dispatch_call.receiver, lookup_expr.e_dispatch_call.method_name)
+                    else
+                        null;
+                    if (method_type) |declared| {
+                        hover_type_var = declared.type_var;
+                        hover_type_env = declared.module_env;
                     }
                 },
                 .field_access => {},
             }
         }
 
-        // Format the type as a string
-        var type_writer = try module_env.initTypeWriter();
+        // Format the type, moving a `where` clause too long for one line onto
+        // lines of its own
+        var type_writer = try hover_type_env.initTypeWriter();
         defer type_writer.deinit();
 
-        try type_writer.write(hover_type_var, .one_line);
+        try type_writer.write(hover_type_var, .wrap);
         const type_str = type_writer.get();
 
         // Extract documentation for the definition/pattern at this location.
         // When we already have a lookup expression, resolve directly to avoid
         // region/offset ambiguity around delimiters.
         const documentation = if (lookup_result_opt) |lookup_result|
-            try self.resolveDocForLookup(env, build.handle, module_env, build.absolute_path, lookup_result, hover_type_var)
+            try self.resolveDocForLookup(env, build.handle, module_env, build.absolute_path, lookup_result, lookup_type_var)
         else
-            try self.findDocumentationForDeclarationName(env, build.handle, module_env, target_offset, hover_type_var);
+            try self.findDocumentationForDeclarationName(env, build.handle, module_env, target_offset, lookup_type_var);
 
         defer if (documentation) |doc| self.allocator.free(doc);
 
@@ -1617,6 +1441,23 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
+    /// A type, and the checked environment it belongs to.
+    const EnvType = struct {
+        module_env: *ModuleEnv,
+        type_var: types.Var,
+    };
+
+    /// The declared type of the method `method_name` (an ident in
+    /// `module_env`) that a call on `receiver` dispatches to.
+    fn methodDeclaredType(env: *BuildEnv, module_env: *ModuleEnv, receiver: CIR.Expr.Idx, method_name: base.Ident.Idx) ?EnvType {
+        const method_owner = resolveMethodOwnerForLookup(module_env, ModuleEnv.varFrom(receiver)) orelse return null;
+        const owner_env = methodOwnerModuleEnv(env, module_env, method_owner) orelse return null;
+        const owner_method_name = owner_env.common.findIdentFrom(&module_env.common, method_name) orelse return null;
+        const qualified_ident = findMethodQualifiedIdent(owner_env, method_owner.owner, owner_method_name) orelse return null;
+        const type_var = findTypeForQualifiedIdent(owner_env, qualified_ident) orelse return null;
+        return .{ .module_env = owner_env, .type_var = type_var };
+    }
+
     /// Documentation of the method `method_name` (an ident in `module_env`)
     /// that a call on `receiver` dispatches to, read from the declaration of
     /// the receiver's checked nominal type.
@@ -1634,22 +1475,13 @@ pub const SyntaxChecker = struct {
         return try findDocForQualifiedIdent(self.allocator, owner_env, qualified_ident);
     }
 
+    const moduleEnvForIdentity = module_lookup.moduleEnvForIdentity;
+    const findModuleByContentIdentity = module_lookup.findModuleByContentIdentity;
+
     /// The checked environment of the module declaring a method owner.
     fn methodOwnerModuleEnv(env: *BuildEnv, module_env: *ModuleEnv, method_owner: MethodOwnerLookup) ?*ModuleEnv {
         if (method_owner.builtin_origin) return env.builtin_modules.builtin_module.env;
         return moduleEnvForIdentity(env, module_env, method_owner.origin_module);
-    }
-
-    /// The checked environment of the module `module_env` names by `identity`.
-    fn moduleEnvForIdentity(env: *BuildEnv, module_env: *ModuleEnv, identity: base.ModuleIdentity.Idx) ?*ModuleEnv {
-        if (identity == module_env.selfModuleIdentity()) return module_env;
-        const target_hash = module_env.moduleIdentityHash(identity);
-        const builtin_env = env.builtin_modules.builtin_module.env;
-        if (builtin_env.contentIdentityHash()) |builtin_hash| {
-            if (std.mem.eql(u8, builtin_hash, target_hash)) return builtin_env;
-        }
-        const mod_state = findModuleByContentIdentity(env, target_hash) orelse return null;
-        return mod_state.moduleEnv();
     }
 
     /// Documentation of the value an exposed-value node names: a def, or a
@@ -2081,24 +1913,6 @@ pub const SyntaxChecker = struct {
         }
     }
 
-    fn findModuleByContentIdentity(env: *BuildEnv, target_hash: *const [32]u8) ?*compile.coordinator.ModuleState {
-        const coord = env.coordinator orelse return null;
-        var pkg_it = coord.packages.iterator();
-        while (pkg_it.next()) |entry| {
-            const pkg = entry.value_ptr.*;
-            for (pkg.modules.items) |*mod| {
-                if (mod.moduleEnv()) |mod_env| {
-                    if (mod_env.contentIdentityHash()) |hash| {
-                        if (std.mem.eql(u8, hash, target_hash)) {
-                            return mod;
-                        }
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
     fn findTagInTypeAnno(store: *const can.NodeStore, common: *const base.CommonEnv, type_anno_idx: CIR.TypeAnno.Idx, tag_name: []const u8) ?Region {
         switch (store.typeAnnoKind(type_anno_idx)) {
             .tag_union => {
@@ -2321,23 +2135,16 @@ pub const SyntaxChecker = struct {
         };
         self.allocator.free(cache_dir);
 
-        // Write file if it doesn't exist
+        // Write the file if it doesn't exist. Other `roc lsp` processes may
+        // write it at the same time, so each writes a whole unnamed file and
+        // links it into place; the path only ever names a complete copy.
         if (std.Io.Dir.cwd().access(self.std_io, builtin_cache_path, .{})) |_| {
             // Already exists
         } else |_| {
-            // Create parent dirs and write embedded source
-            if (std.fs.path.dirname(builtin_cache_path)) |dir| {
-                std.Io.Dir.cwd().createDirPath(self.std_io, dir) catch {};
+            if (!self.writeBuiltinSource(builtin_cache_path)) {
+                self.allocator.free(builtin_cache_path);
+                return null;
             }
-            const file = std.Io.Dir.cwd().createFile(self.std_io, builtin_cache_path, .{}) catch {
-                self.allocator.free(builtin_cache_path);
-                return null;
-            };
-            defer file.close(self.std_io);
-            file.writeStreamingAll(self.std_io, compiled_builtins.builtin_source) catch {
-                self.allocator.free(builtin_cache_path);
-                return null;
-            };
         }
 
         const module_uri = self.uriForPath(builtin_cache_path) catch |err| {
@@ -2348,6 +2155,19 @@ pub const SyntaxChecker = struct {
         self.allocator.free(builtin_cache_path);
 
         return module_uri;
+    }
+
+    /// Create `path` holding the embedded Builtin source, unless another
+    /// process creates it first. False when neither happened.
+    fn writeBuiltinSource(self: *SyntaxChecker, path: []const u8) bool {
+        var file = std.Io.Dir.cwd().createFileAtomic(self.std_io, path, .{ .make_path = true }) catch return false;
+        defer file.deinit(self.std_io);
+        file.file.writeStreamingAll(self.std_io, compiled_builtins.builtin_source) catch return false;
+        file.link(self.std_io) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return false,
+        };
+        return true;
     }
 
     // findLookupAtOffset moved to cir_queries module
@@ -3368,10 +3188,6 @@ pub const SyntaxChecker = struct {
     ) QueryError!bool {
         var edit = try symbols.edit(pattern, new_name);
         defer edit.deinit();
-        // createBuildEnv can release the previous build; keep the original
-        // explicitly alive even if this query was answered from that snapshot.
-        original.handle.retain("rename_validation");
-        defer original.handle.release("rename_validation");
         const candidate = try self.createBuildEnv();
         defer candidate.release(owner_build);
         var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root);
@@ -3418,8 +3234,10 @@ pub const SyntaxChecker = struct {
 
         const module_env = build.getModuleEnv() orelse return &[_]SymbolInformation{};
 
-        // Build line offset table
-        const line_offsets = try pos.LineOffsets.init(allocator, source);
+        // Regions are offsets into the module's source, whose line breaks the
+        // compiler has rewritten from CRLF to LF, so positions are counted
+        // there rather than in the document's own text.
+        const line_offsets = try pos.LineOffsets.init(allocator, module_env.common.source);
         defer line_offsets.deinit();
 
         var symbols: std.ArrayList(SymbolInformation) = .empty;
@@ -3438,7 +3256,7 @@ pub const SyntaxChecker = struct {
         });
         for (defs_slice) |def_idx| {
             const def = module_env.store.getDef(def_idx);
-            if (extractSymbolFromDecl(module_env, def.pattern, def.expr, source, uri, &line_offsets)) |symbol| {
+            if (extractSymbolFromDecl(module_env, def.pattern, def.expr, uri, &line_offsets)) |symbol| {
                 self.logDebug(.build, "symbols: found def symbol '{s}'", .{symbol.name});
                 try appendOwnedSymbol(allocator, &symbols, symbol);
             }
@@ -3448,24 +3266,9 @@ pub const SyntaxChecker = struct {
         const local_statements_slice = module_env.store.sliceStatements(module_env.all_statements);
         for (local_statements_slice) |stmt_idx| {
             const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const stmt_tag = std.meta.activeTag(stmt);
-            if (stmt_tag == .s_alias_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_alias_decl.header, stmt_idx, uri, &line_offsets, .class)) |symbol| {
-                    self.logDebug(.build, "symbols: found alias symbol '{s}'", .{symbol.name});
-                    try appendOwnedSymbol(allocator, &symbols, symbol);
-                }
-                continue;
-            }
-            if (stmt_tag == .s_nominal_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_nominal_decl.header, stmt_idx, uri, &line_offsets, .@"struct")) |symbol| {
-                    self.logDebug(.build, "symbols: found nominal symbol '{s}'", .{symbol.name});
-                    try appendOwnedSymbol(allocator, &symbols, symbol);
-                }
-                continue;
-            }
-            if (stmt_tag == .s_where_alias_decl) {
-                if (extractSymbolFromTypeDecl(module_env, stmt.s_where_alias_decl.header, stmt_idx, uri, &line_offsets, .interface)) |symbol| {
-                    self.logDebug(.build, "symbols: found where alias symbol '{s}'", .{symbol.name});
+            if (module_lookup.getTypeDecl(stmt)) |type_decl| {
+                if (extractSymbolFromTypeDecl(module_env, type_decl.header, stmt_idx, uri, &line_offsets, type_decl.kind.symbolKind())) |symbol| {
+                    self.logDebug(.build, "symbols: found type symbol '{s}'", .{symbol.name});
                     try appendOwnedSymbol(allocator, &symbols, symbol);
                 }
                 continue;
@@ -3475,7 +3278,7 @@ pub const SyntaxChecker = struct {
 
             if (stmt_parts.pattern) |pattern_idx| {
                 if (stmt_parts.expr) |expr_idx| {
-                    if (extractSymbolFromDecl(module_env, pattern_idx, expr_idx, source, uri, &line_offsets)) |symbol| {
+                    if (extractSymbolFromDecl(module_env, pattern_idx, expr_idx, uri, &line_offsets)) |symbol| {
                         self.logDebug(.build, "symbols: found stmt symbol '{s}'", .{symbol.name});
                         try appendOwnedSymbol(allocator, &symbols, symbol);
                     }
@@ -3516,185 +3319,6 @@ pub const SyntaxChecker = struct {
         return name;
     }
 
-    /// Resolve a local binding's type var for chained access completion.
-    fn resolveLocalBindingTypeVar(builder: *completion_builder.CompletionBuilder, module_env: *ModuleEnv, name: []const u8, name_start: u32, oom: *?Allocator.Error) ?types.Var {
-        const bindings = noteOom(oom, builder.scopeBindings(module_env)) orelse return null;
-
-        for (bindings) |binding| {
-            const binding_name = module_env.getIdentText(binding.ident);
-            if (!scope_map.ScopeMap.isVisibleAt(binding, name_start)) continue;
-            if (std.mem.eql(u8, binding_name, name)) {
-                return ModuleEnv.varFrom(binding.pattern_idx);
-            }
-        }
-
-        if (module_lookup.findDefinitionByName(module_env, name)) |def_info| {
-            return ModuleEnv.varFrom(def_info.pattern_idx);
-        }
-
-        return null;
-    }
-
-    /// Find the module env that should back module member resolution.
-    fn findModuleEnvForCompletion(module_lookup_env: *BuildEnv, env: *BuildEnv, module_name: []const u8) ?*ModuleEnv {
-        if (completion_builtins.isBuiltinType(module_name)) {
-            return env.builtin_modules.builtin_module.env;
-        }
-
-        if (module_lookup_env.findModuleByName(module_name)) |mod_state| {
-            if (mod_state.moduleEnv()) |mod_env| return mod_env;
-        }
-
-        return null;
-    }
-
-    /// Resolve the type variable for a dotted access chain (e.g., myrec.subrec).
-    fn resolveAccessChainTypeVar(
-        self: *SyntaxChecker,
-        builder: *completion_builder.CompletionBuilder,
-        module_env: *ModuleEnv,
-        module_lookup_env: *BuildEnv,
-        env: *BuildEnv,
-        access_chain: []const u8,
-        chain_start: u32,
-        oom: *?Allocator.Error,
-    ) ?struct { module_env: *ModuleEnv, type_var: types.Var } {
-        var idx: usize = 0;
-        const first = nextChainSegment(access_chain, idx) orelse return null;
-        idx = first.next;
-
-        if (first.segment.len == 0) return null;
-
-        if (std.ascii.isUpper(first.segment[0])) {
-            const resolved_module = resolveModuleAlias(module_env, first.segment);
-            const resolved_env = findModuleEnvForCompletion(module_lookup_env, env, resolved_module) orelse module_env;
-            const member = nextChainSegment(access_chain, idx) orelse return null;
-            idx = member.next;
-
-            // NOTE: Nested nominal/module members are often stored as qualified
-            // identifiers (e.g. `MyType.Sub`). Prefer exact lookup first, then
-            // try the qualified path and finally unqualified suffix matching.
-            const def_info = findDefinitionForNamespaceMember(
-                self.allocator,
-                resolved_env,
-                first.segment,
-                member.segment,
-                oom,
-            ) orelse return null;
-            var type_var = ModuleEnv.varFrom(def_info.pattern_idx);
-            var namespace_prefix = std.ArrayList(u8).empty;
-            defer namespace_prefix.deinit(self.allocator);
-            noteOom(oom, namespace_prefix.appendSlice(self.allocator, first.segment)) orelse return null;
-            noteOom(oom, namespace_prefix.append(self.allocator, '.')) orelse return null;
-            noteOom(oom, namespace_prefix.appendSlice(self.allocator, member.segment)) orelse return null;
-
-            while (nextChainSegment(access_chain, idx)) |segment| {
-                idx = segment.next;
-
-                // Prefer namespace/member traversal for uppercase segments before
-                // falling back to structural field traversal.
-                if (findDefinitionByQualifiedPrefix(self.allocator, resolved_env, namespace_prefix.items, segment.segment, oom)) |next_def| {
-                    type_var = ModuleEnv.varFrom(next_def.pattern_idx);
-                    noteOom(oom, namespace_prefix.append(self.allocator, '.')) orelse return null;
-                    noteOom(oom, namespace_prefix.appendSlice(self.allocator, segment.segment)) orelse return null;
-                    continue;
-                }
-                if (oom.* != null) return null;
-
-                const next_var = builder.getFieldTypeVarFromTypeVar(resolved_env, type_var, segment.segment) orelse return null;
-                type_var = next_var;
-
-                noteOom(oom, namespace_prefix.append(self.allocator, '.')) orelse return null;
-                noteOom(oom, namespace_prefix.appendSlice(self.allocator, segment.segment)) orelse return null;
-            }
-
-            return .{ .module_env = resolved_env, .type_var = type_var };
-        }
-
-        var type_var = resolveLocalBindingTypeVar(builder, module_env, first.segment, chain_start, oom) orelse return null;
-        while (nextChainSegment(access_chain, idx)) |segment| {
-            idx = segment.next;
-            const next_var = builder.getFieldTypeVarFromTypeVar(module_env, type_var, segment.segment) orelse return null;
-            type_var = next_var;
-        }
-
-        return .{ .module_env = module_env, .type_var = type_var };
-    }
-
-    /// Resolve a namespace member definition with progressively broader matching.
-    ///
-    /// This is tailored for completion on nested nominal/module namespaces where
-    /// definitions may be stored either as unqualified names (`Sub`) or as
-    /// qualified names (`MyType.Sub`).
-    fn findDefinitionForNamespaceMember(
-        allocator: Allocator,
-        module_env: *ModuleEnv,
-        namespace_prefix: []const u8,
-        member_name: []const u8,
-        oom: *?Allocator.Error,
-    ) ?module_lookup.DefinitionInfo {
-        if (module_lookup.findDefinitionByName(module_env, member_name)) |def_info| {
-            return def_info;
-        }
-
-        return findDefinitionByQualifiedPrefix(allocator, module_env, namespace_prefix, member_name, oom);
-    }
-
-    /// Find a definition by building `prefix.member` and doing exact lookup.
-    fn findDefinitionByQualifiedPrefix(
-        allocator: Allocator,
-        module_env: *ModuleEnv,
-        prefix: []const u8,
-        member_name: []const u8,
-        oom: *?Allocator.Error,
-    ) ?module_lookup.DefinitionInfo {
-        const qualified = noteOom(oom, std.fmt.allocPrint(allocator, "{s}.{s}", .{ prefix, member_name })) orelse return null;
-        defer allocator.free(qualified);
-        return module_lookup.findDefinitionByName(module_env, qualified);
-    }
-
-    /// Get the next segment in a dotted access chain.
-    fn nextChainSegment(chain: []const u8, start: usize) ?struct { segment: []const u8, next: usize } {
-        if (start >= chain.len) return null;
-        const dot_idx = std.mem.findScalarPos(u8, chain, start, '.') orelse chain.len;
-        const segment = chain[start..dot_idx];
-        const next = if (dot_idx < chain.len) dot_idx + 1 else chain.len;
-        return .{ .segment = segment, .next = next };
-    }
-
-    /// Get the last segment in a dotted access chain.
-    fn lastChainSegment(chain: []const u8) []const u8 {
-        const dot_idx = std.mem.findScalarLast(u8, chain, '.') orelse return chain;
-        if (dot_idx + 1 >= chain.len) return chain;
-        return chain[dot_idx + 1 ..];
-    }
-
-    /// Extract the return type from a type variable.
-    /// If the type is a function, returns its return type.
-    /// Otherwise returns the type as-is (e.g., for tag constructors that are already the result type).
-    fn extractReturnType(module_env: *ModuleEnv, type_var: types.Var) types.Var {
-        const type_store = &module_env.types;
-        var resolved = type_store.resolveVar(type_var);
-        var content = resolved.desc.content;
-
-        // Unwrap aliases first
-        var steps: usize = 0;
-        while (steps < 8) : (steps += 1) {
-            if (std.meta.activeTag(content) != .alias) break;
-            const backing_var = type_store.getAliasBackingVar(content.alias);
-            resolved = type_store.resolveVar(backing_var);
-            content = resolved.desc.content;
-        }
-
-        // If it's a function, return the return type
-        if (content.unwrapFunc()) |func| {
-            return func.ret;
-        }
-
-        // Otherwise return as-is (tag constructors, etc.)
-        return type_var;
-    }
-
     /// Get completion suggestions at a specific position in a document.
     /// Returns completions from the current module's exposed items and imports.
     /// If the build fails, still provides basic completions (builtin modules, types).
@@ -3716,10 +3340,17 @@ pub const SyntaxChecker = struct {
         self.logDebug(.completion, "completion: document {s} reused={}", .{ build.absolute_path, build.reused });
         self.logDebug(.completion, "completion: build_succeeded={}", .{build.build_succeeded});
 
-        const build_has_reports = build.has_reports;
-
-        // Detect completion context from source
-        const source = override_text orelse "";
+        // Context and cursor offsets are read against the module's regions,
+        // which the compiler records in the source after rewriting CRLF line
+        // breaks to LF, so they are computed in that form of the text. An LSP
+        // position names the same character in either form.
+        const text = override_text orelse "";
+        const normalized: ?[]u8 = if (std.mem.find(u8, text, "\r\n") != null)
+            (try base.source_utils.normalizeLineEndingsAlloc(self.allocator, text)).data
+        else
+            null;
+        defer if (normalized) |copy| self.allocator.free(copy);
+        const source: []const u8 = normalized orelse text;
         const context = completion_context.detectCompletionContext(source, line, character);
 
         // Compute cursor offset for scope-based completions
@@ -3731,64 +3362,16 @@ pub const SyntaxChecker = struct {
         errdefer arena.deinit();
         var items: std.ArrayList(completion_handler.CompletionItem) = .empty;
 
-        // Try to get the module environment for richer completions
-        // ALWAYS try snapshot first for completion - typing usually produces incomplete code
-        var used_snapshot = false;
-        // Track which BuildEnv backs the chosen module_env_opt so module member
-        // lookups stay consistent with snapshot/previous envs.
-        var module_lookup_env: *BuildEnv = env;
-        // The handle owning `module_env_opt`, which holds its scope map.
-        var module_handle: *BuildEnvHandle = build.handle;
-        const module_env_opt: ?*ModuleEnv = blk: {
-            if (!build_has_reports) {
-                if (build.getModuleEnv()) |module_env| {
-                    break :blk module_env;
-                }
-            }
+        // The document's module as this build parsed and checked it. Type
+        // errors leave explicit error types in it, and syntax errors leave
+        // explicit runtime errors, so it answers for the text as it stands.
+        const module_env_opt: ?*ModuleEnv = self.getModuleEnvByPathInEnv(env, build.absolute_path);
 
-            if (self.snapshot_envs.get(build.absolute_path)) |snapshot_handle| {
-                const snapshot_module_env = self.getModuleEnvByPathInEnv(snapshot_handle.envPtr(), build.absolute_path);
-                if (snapshot_module_env) |module_env| {
-                    used_snapshot = true;
-                    module_lookup_env = snapshot_handle.envPtr();
-                    module_handle = snapshot_handle;
-                    break :blk module_env;
-                }
-            }
-
-            // Fall back to previous build env if snapshot not available
-            if (self.previous_build_env) |previous_handle| {
-                const prev_module_env = self.getModuleEnvByPathInEnv(previous_handle.envPtr(), build.absolute_path);
-                if (prev_module_env) |module_env| {
-                    used_snapshot = true;
-                    module_lookup_env = previous_handle.envPtr();
-                    module_handle = previous_handle;
-                    break :blk module_env;
-                }
-            }
-
-            // Fall back to current build only if no snapshot available and build succeeded
-            if (build.build_succeeded and !build_has_reports) {
-                if (self.getModuleLookupHandle()) |lookup_handle| {
-                    if (self.getModuleEnvByPathInEnv(lookup_handle.envPtr(), build.absolute_path)) |module_env| {
-                        module_lookup_env = env;
-                        module_handle = lookup_handle;
-                        break :blk module_env;
-                    }
-                }
-
-                module_lookup_env = env;
-                break :blk build.getModuleEnv();
-            }
-
-            break :blk null;
-        };
-
-        self.logDebug(.completion, "completion: context={any}, module_env_opt={any}, build_succeeded={}, used_snapshot={}", .{ context, module_env_opt != null, build.build_succeeded, used_snapshot });
+        self.logDebug(.completion, "completion: context={any}, module_env_opt={any}, build_succeeded={}", .{ context, module_env_opt != null, build.build_succeeded });
 
         // Initialize CompletionBuilder for deduplication and organized completion item building
         // Provide the builtin module env so completion can resolve builtin method data.
-        var builder = completion_builder.CompletionBuilder.initWithDebug(self.allocator, arena.allocator(), self.std_io, &items, env.builtin_modules.builtin_module.env, module_handle, self.debug, self.log_file);
+        var builder = completion_builder.CompletionBuilder.initWithDebug(self.allocator, arena.allocator(), self.std_io, &items, env.builtin_modules.builtin_module.env, build.handle, self.debug, self.log_file);
         defer builder.deinit();
 
         switch (context) {
@@ -3799,117 +3382,31 @@ pub const SyntaxChecker = struct {
                     resolved_module_name = resolveModuleAlias(module_env, module_name);
                 }
                 // Get completions from the specified module
-                try builder.addModuleMemberCompletions(module_lookup_env, resolved_module_name, module_env_opt);
+                try builder.addModuleMemberCompletions(env, resolved_module_name, module_env_opt);
 
-                // Always add tag completions for nominal types, not just as fallback.
-                // This handles e.g. `Record.` where Record is both a module and a nominal type.
+                // A name can be both a module and a nominal type, whose tags
+                // are members too.
                 if (module_env_opt) |module_env| {
-                    const added = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
-                    if (added) {} else {}
+                    _ = try builder.addTagCompletionsForNominalType(module_env, module_name, null);
+                }
+            },
+            .after_namespace_dot => |path| {
+                self.logDebug(.completion, "completion: after_namespace_dot for '{s}'", .{path});
+                if (module_env_opt) |module_env| {
+                    _ = try builder.addNamespaceMemberCompletions(module_env, path);
                 }
             },
             .after_value_dot => |value_dot| {
-                self.logDebug(.completion, "completion: after_value_dot for '{s}' at offset {d}", .{ value_dot.access_chain, value_dot.receiver_segment_start });
+                self.logDebug(.completion, "completion: after_value_dot at offset {d}", .{value_dot.dot_offset});
                 if (module_env_opt) |module_env| {
-                    var chain_resolved = false;
-                    var chain_oom: ?Allocator.Error = null;
-                    if (resolveAccessChainTypeVar(self, &builder, module_env, module_lookup_env, env, value_dot.access_chain, value_dot.chain_start, &chain_oom)) |resolved| {
-                        chain_resolved = true;
-                        try builder.addFieldsFromTypeVar(resolved.module_env, resolved.type_var);
-                        try builder.addTupleIndexCompletions(resolved.module_env, resolved.type_var);
-                        try builder.addMethodsFromTypeVar(resolved.module_env, resolved.type_var);
+                    if (cir_queries.findAccessReceiverTypeVar(module_env, value_dot.dot_offset)) |receiver_var| {
+                        // At `value.` nothing yet says whether a field, a
+                        // tuple item or a method follows, so each kind the
+                        // receiver's type has is offered.
+                        try builder.addFieldsFromTypeVar(module_env, receiver_var);
+                        try builder.addTupleIndexCompletions(module_env, receiver_var);
+                        try builder.addMethodsFromTypeVar(module_env, receiver_var);
                     }
-                    if (chain_oom) |err| return err;
-
-                    // When the chain starts with an uppercase identifier and
-                    // type-based traversal fails, try namespace-style member
-                    // completion from qualified definition names.
-                    var namespace_resolved = false;
-                    if (!chain_resolved and value_dot.access_chain.len > 0 and std.ascii.isUpper(value_dot.access_chain[0])) {
-                        namespace_resolved = try builder.addNamespaceMemberCompletions(module_env, value_dot.access_chain);
-                    }
-
-                    if (!chain_resolved and !namespace_resolved) {
-                        const variable_name = lastChainSegment(value_dot.access_chain);
-                        const variable_start = value_dot.receiver_segment_start;
-
-                        // A prior complete snapshot may have a field-access node at
-                        // this position. Its receiver type remains useful for this
-                        // incomplete value-dot prefix; it does not select field or
-                        // method semantics. Otherwise, query the preceding expression.
-                        var resolved_type_var: ?types.Var = null;
-                        if (cir_queries.findFieldAccessReceiverTypeVar(module_env, cursor_offset)) |type_var| {
-                            resolved_type_var = type_var;
-                        }
-                        if (resolved_type_var == null and value_dot.dot_offset > 0) {
-                            if (cir_queries.findExprEndingAt(module_env, value_dot.dot_offset)) |type_at| {
-                                resolved_type_var = type_at.type_var;
-                            }
-                        }
-                        // When using snapshot, cursor positions don't correspond to snapshot CIR
-                        // So we must look up by name instead of analyzing the dot expression
-                        if (used_snapshot or resolved_type_var == null) {
-                            self.logDebug(.completion, "completion: using name-based lookup (snapshot={}, or receiver-type lookup failed)", .{used_snapshot});
-                            try builder.addRecordFieldCompletions(module_env, variable_name, variable_start);
-                            self.logDebug(.completion, "completion: after addRecordFieldCompletions, items={d}", .{items.items.len});
-                            try builder.addMethodCompletions(module_env, variable_name, variable_start);
-                            self.logDebug(.completion, "completion: after addMethodCompletions, items={d}", .{items.items.len});
-                        } else if (resolved_type_var) |type_var| {
-                            self.logDebug(.completion, "completion: using CIR-based lookup with type_var={}", .{type_var});
-                            try builder.addFieldsFromTypeVar(module_env, type_var);
-                            try builder.addTupleIndexCompletions(module_env, type_var);
-                            try builder.addMethodsFromTypeVar(module_env, type_var);
-                        }
-                    }
-                } else {
-                    self.logDebug(.completion, "completion: NO module_env for value-dot completions", .{});
-                }
-            },
-            .after_receiver_dot => |info| {
-                // Use CIR to resolve receiver types for chained calls (e.g., value.func().).
-                // This avoids brittle text parsing and keeps completion tied to the AST.
-                if (module_env_opt) |module_env| {
-                    // A prior complete snapshot may have a field access at this
-                    // position. Use only its receiver type for the unfinished
-                    // prefix; field and method candidates remain independent.
-                    var resolved_type_var: ?types.Var = null;
-                    if (cir_queries.findFieldAccessReceiverTypeVar(module_env, cursor_offset)) |type_var| {
-                        resolved_type_var = type_var;
-                    }
-                    if (resolved_type_var == null and info.dot_offset > 0) {
-                        if (cir_queries.findExprEndingAt(module_env, info.dot_offset)) |type_at| {
-                            resolved_type_var = type_at.type_var;
-                        }
-                    }
-
-                    if (used_snapshot or resolved_type_var == null) {
-                        // CIR-based lookup failed or used snapshot (offsets don't match).
-                        // Fall back to resolving the call chain textually.
-                        if (info.call_chain) |call_chain| {
-                            self.logDebug(.completion, "completion: after_receiver_dot fallback using call_chain='{s}'", .{call_chain});
-                            var chain_oom: ?Allocator.Error = null;
-                            if (resolveAccessChainTypeVar(self, &builder, module_env, module_lookup_env, env, call_chain, info.chain_start, &chain_oom)) |resolved| {
-                                const ret_type = extractReturnType(resolved.module_env, resolved.type_var);
-                                try builder.addFieldsFromTypeVar(resolved.module_env, ret_type);
-                                try builder.addTupleIndexCompletions(resolved.module_env, ret_type);
-                                try builder.addMethodsFromTypeVar(resolved.module_env, ret_type);
-                            }
-                            if (chain_oom) |err| return err;
-                        } else if (resolved_type_var) |type_var| {
-                            try builder.addFieldsFromTypeVar(module_env, type_var);
-                            try builder.addTupleIndexCompletions(module_env, type_var);
-                            try builder.addMethodsFromTypeVar(module_env, type_var);
-                        } else {
-                            self.logDebug(.completion, "completion: after_receiver_dot no CIR receiver type found and no call_chain", .{});
-                        }
-                    } else if (resolved_type_var) |type_var| {
-                        self.logDebug(.completion, "completion: after_receiver_dot using CIR type_var={}", .{type_var});
-                        try builder.addFieldsFromTypeVar(module_env, type_var);
-                        try builder.addTupleIndexCompletions(module_env, type_var);
-                        try builder.addMethodsFromTypeVar(module_env, type_var);
-                    }
-                } else {
-                    self.logDebug(.completion, "completion: NO module_env for receiver dot completions", .{});
                 }
             },
             .after_colon => {
@@ -4035,7 +3532,6 @@ fn extractSymbolFromDecl(
     module_env: *ModuleEnv,
     pattern_idx: CIR.Pattern.Idx,
     expr_idx: CIR.Expr.Idx,
-    _: []const u8,
     uri: []const u8,
     line_offsets: *const pos.LineOffsets,
 ) ?document_symbol_handler.SymbolInformation {
@@ -4074,7 +3570,7 @@ fn truncateTypeLabel(rendered: []const u8) []const u8 {
 test "bidi diagnostic range uses original UTF-16 source positions" {
     const source = "# \u{1F642} \u{5D0}\u{5D1}\u{202E}\n";
     const start = std.mem.find(u8, source, "\u{202E}").?;
-    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error);
+    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceRegion(.{
         .start_line_idx = 0,

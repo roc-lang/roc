@@ -6,7 +6,8 @@
 //! clean up any surviving runtime allocations at the end of a run.
 
 const std = @import("std");
-const dev_diagnostics = @import("base").dev_diagnostics;
+const base = @import("base");
+const dev_diagnostics = base.dev_diagnostics;
 const Allocator = std.mem.Allocator;
 const builtins = @import("builtins");
 const crash_boundary_mod = @import("crash_boundary.zig");
@@ -246,7 +247,6 @@ pub const LeakError = error{MemoryLeak};
 
 allocator: std.mem.Allocator,
 roc_ops: ?RocOps = null,
-jmp_buf: JmpBuf = undefined,
 active_jmp_buf: ?*JmpBuf = null,
 termination: Termination = .returned,
 events: std.ArrayListUnmanaged(HostEvent) = .empty,
@@ -316,7 +316,7 @@ pub fn setExpectCounters(self: *RuntimeHostEnv, passed: []u64, failed: []u64) vo
 pub fn rocExpectObserved(ops: *RocOps, site: u32, passed: u8) callconv(.c) void {
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     if (site >= self.expect_passed.len) {
-        std.debug.panic("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
+        base.invariant("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
     }
     const counts = if (passed != 0) self.expect_passed else self.expect_failed;
     counts[site] +|= 1;
@@ -455,19 +455,28 @@ fn rocExpectFailedFn(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) 
 
 fn rocCrashedFn(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
-    self.noteCrash(bytes[0..len]);
+    self.crash(bytes[0..len]);
+}
+
+/// Record a crash of the running Roc program and leave through its crash boundary.
+fn crash(self: *RuntimeHostEnv, message: []const u8) noreturn {
+    self.noteCrash(message);
     const active_jmp_buf = self.active_jmp_buf orelse
-        std.debug.panic("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{bytes[0..len]});
+        std.debug.panic("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{message});
     self.active_jmp_buf = null;
     longjmp(active_jmp_buf, 1);
 }
+
+/// Message for a Roc allocation this host cannot satisfy.
+const out_of_memory_message = "out of memory";
 
 fn rocAllocFn(ops: *RocOps, length: usize, alignment: usize) callconv(.c) *anyopaque {
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     self.allocation_call_count += 1;
     if (dev_diagnostics.available) self.requested_bytes += length;
     if (dev_diagnostics.isSet(.profile_allocations)) self.profileAllocation(length, @frameAddress());
-    return @ptrCast(self.allocateBlock(length, alignment).payload());
+    const header = self.allocateBlock(length, alignment) orelse self.crash(out_of_memory_message);
+    return @ptrCast(header.payload());
 }
 
 fn rocDeallocFn(ops: *RocOps, ptr: *anyopaque, alignment: usize) callconv(.c) void {
@@ -488,7 +497,9 @@ fn rocReallocFn(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usi
     if (dev_diagnostics.isSet(.profile_allocations)) self.profileAllocation(new_length, @frameAddress());
     const old_header = self.liveHeader(ptr, "realloc of untracked memory");
     old_header.expectAlignment(alignment, "realloc");
-    const new_header = self.allocateBlock(new_length, alignment);
+    // Allocate the new block before releasing the old one, so a failure
+    // leaves the old allocation intact and live.
+    const new_header = self.allocateBlock(new_length, alignment) orelse self.crash(out_of_memory_message);
     const copy_size = @min(old_header.size, new_length);
     @memcpy(new_header.payload()[0..copy_size], old_header.payload()[0..copy_size]);
     self.freeBlock(old_header);
@@ -498,18 +509,18 @@ fn rocReallocFn(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usi
 // Use a non-tracing allocator for Roc runtime bytes. RuntimeHostEnv's live
 // block list powers these tests' leak checks, so the underlying allocator
 // does not need to track the same bytes a second time.
-const runtime_bytes_allocator: std.mem.Allocator = if (@import("builtin").target.os.tag == .freestanding)
-    std.heap.wasm_allocator
-else
-    std.heap.smp_allocator;
+const runtime_bytes_allocator = base.runtimeBytesAllocator();
 
-/// Allocate a live block for a payload of `size` bytes at `alignment`.
-fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) *Header {
+/// Allocate a live block for a payload of `size` bytes at `alignment`, or
+/// null if the block cannot be allocated.
+fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) ?*Header {
     switch (alignment) {
         1, 2, 4, 8, 16 => {},
-        else => std.debug.panic("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
+        else => base.invariant("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
     }
-    const block = runtime_bytes_allocator.alignedAlloc(u8, Header.block_alignment, Header.header_region + Header.payloadSkew(alignment) + size) catch oom("roc_alloc");
+    // `size` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const block_len = std.math.add(usize, Header.header_region + Header.payloadSkew(alignment), size) catch return null;
+    const block = runtime_bytes_allocator.alignedAlloc(u8, Header.block_alignment, block_len) catch return null;
     const header: *Header = @ptrCast(@alignCast(block.ptr));
     header.* = .{ .prev = null, .next = self.live_blocks, .size = size, .alignment = alignment };
     if (std.debug.runtime_safety) {
@@ -582,6 +593,46 @@ test "RuntimeHostEnv records crash payload and termination, then leaves through 
         .did_not_crash => return error.TestUnexpectedResult,
         .crashed => |msg| try std.testing.expectEqualStrings(crash_msg, msg),
     }
+}
+
+test "RuntimeHostEnv crashes out of memory when its header plus the requested length overflows usize" {
+    var env = RuntimeHostEnv.init(std.testing.allocator);
+    defer env.deinit();
+
+    const ops = env.get_ops();
+    var crash_boundary = env.enterCrashBoundary();
+    defer crash_boundary.deinit();
+    if (crash_boundary.set() == 0) {
+        _ = ops.roc_alloc(ops, std.math.maxInt(usize) - 17, 8);
+        return error.TestUnexpectedResult;
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), env.live_count);
+    switch (env.crashState()) {
+        .did_not_crash => return error.TestUnexpectedResult,
+        .crashed => |msg| try std.testing.expectEqualStrings(out_of_memory_message, msg),
+    }
+}
+
+test "RuntimeHostEnv keeps the old block live when a realloc's header plus length overflows usize" {
+    var env = RuntimeHostEnv.init(std.testing.allocator);
+    defer env.deinit();
+
+    const ops = env.get_ops();
+    const live = ops.roc_alloc(ops, 16, 8);
+    var crash_boundary = env.enterCrashBoundary();
+    defer crash_boundary.deinit();
+    if (crash_boundary.set() == 0) {
+        _ = ops.roc_realloc(ops, live, std.math.maxInt(usize) - 17, 8);
+        return error.TestUnexpectedResult;
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), env.live_count);
+    switch (env.crashState()) {
+        .did_not_crash => return error.TestUnexpectedResult,
+        .crashed => |msg| try std.testing.expectEqualStrings(out_of_memory_message, msg),
+    }
+    ops.roc_dealloc(ops, live, 8);
 }
 
 const CrashingCallback = struct {

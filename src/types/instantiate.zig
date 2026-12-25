@@ -409,7 +409,7 @@ pub const BackingOpenings = struct {
     fn templateUnchanged(self: *const BackingOpenings, store: *const TypesStore, recording: Recording) bool {
         for (self.pinned.items[recording.pinned_start..][0..recording.pinned_len]) |pinned| {
             const resolved = store.resolveVar(pinned.var_);
-            if (resolved.var_ != pinned.var_ or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
+            if (!resolved.isRootedAt(pinned.var_) or !std.meta.eql(store.rowAt(resolved.desc_idx), pinned.row)) return false;
         }
         return true;
     }
@@ -694,6 +694,7 @@ const FlexLikeFrame = struct {
     const Stage = enum {
         dispatch_fn,
         await_fn,
+        await_value,
         dispatch_part_or_item,
         await_part,
         await_item,
@@ -813,6 +814,12 @@ pub const Instantiator = struct {
     /// the copy stands for the annotation itself, which the definition's
     /// body must fit (design.md "Polarity").
     close_bounded_row_exts: bool = false,
+    /// When set, each closed tag row is copied with a fresh extension, which
+    /// is recorded here with the closed extension it replaces: an
+    /// expected-shape copy guides construction, and a row it meets can hold
+    /// a residual tail that repeats a tag the row lists (design.md "Expected
+    /// Shape Context").
+    opened_closed_exts: ?*std.ArrayListUnmanaged(OpenedClosedExt) = null,
 
     /// A rank-1 scheme can contain quantified leaves below monomorphic
     /// structural nodes. While instantiating such a scheme, copy exactly the
@@ -854,6 +861,9 @@ pub const Instantiator = struct {
     /// (see `Check.instantiateVarPolarized`), or a variable substituted by
     /// variable (`Check.openNominalBackingFromTemplate`).
     shared_subtrees: []const SharedSubtree = &.{},
+    /// Copy frozen classes like any other. Set when the caller marks the copy
+    /// with something the frozen type does not record.
+    copy_frozen: bool = false,
     /// Share every leaf (flex, rigid, field presence, error) whatever its
     /// rank, copying only structure and resolving polarity markers. This is
     /// the shape of a where-method signature's per-use instantiation: the
@@ -861,6 +871,12 @@ pub const Instantiator = struct {
     /// during the body check, generalized at a later requirement re-check)
     /// and must stay the same variables; only the deferred rows are fresh.
     share_leaves: bool = false,
+    /// A row variable `var_map` substitutes that every record or tag union
+    /// ending in it keeps as its row: restating a row variable's requirement
+    /// on a value it ends (`Check.stateRowVariableRequirementsOnTheirValues`)
+    /// makes the variable standing alone in the method's type that value,
+    /// while `{ id : Str, ..r }` in that type stays a record ending in `r`.
+    kept_row_tail: ?Var = null,
 
     /// The `Ident.Idx` of `types.polarity_var_text` in `idents`, when the
     /// caller wants polarity-deferred tag union extensions recognized. Rigids
@@ -885,6 +901,11 @@ pub const Instantiator = struct {
     /// tail position, where the row default closes it to the empty row
     /// (design.md "Methods On Open Rows").
     constrained_row_tail_copies: ?*DenseMap(Var, void) = null,
+    /// When set, the fresh copy of every record field kind whose source is
+    /// a flex variable (an undetermined kind, design.md "Field Kinds") is
+    /// appended here, so the checker's finalize sweep can commit a copy
+    /// nothing pins (`Check.defaultLiteralFieldKinds`).
+    field_kind_copies: ?*std.ArrayListUnmanaged(Var) = null,
     /// How to resolve polarity vars (see `PolarityVarBehavior`). `.close`
     /// reproduces the written (closed) row and is the safe default.
     polarity_var_behavior: PolarityVarBehavior = .close,
@@ -1073,6 +1094,13 @@ pub const Instantiator = struct {
         /// coercion's reach (design.md "Closed Result Rows At Template
         /// Boundaries").
         defer_open,
+    };
+
+    /// A closed tag row's extension that a copy replaced with `fresh`
+    /// (`opened_closed_exts`).
+    pub const OpenedClosedExt = struct {
+        fresh: Var,
+        closed: Var,
     };
 
     /// A polarity marker this instantiation resolved open: the fresh flex
@@ -1267,8 +1295,9 @@ pub const Instantiator = struct {
         while (i < constraints.len()) : (i += 1) {
             const constraint = self.store.static_dispatch_constraints.items()[@backingInt(constraints.start) + i];
             try self.visitReachChild(parent, constraint.fn_var);
-            if (constraint.interpolation != .none) {
-                const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+            if (constraint.openRowValue()) |value| try self.visitReachChild(parent, value);
+            if (constraint.interpolationIdx() != .none) {
+                const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                 var part_idx: u32 = 0;
                 while (part_idx < metadata.interpolated_parts.len()) : (part_idx += 1) {
                     try self.visitReachChild(parent, self.store.getInterpolationPartAt(metadata.interpolated_parts, part_idx).var_);
@@ -1448,8 +1477,9 @@ pub const Instantiator = struct {
             // A method signature is its own annotation root, generated at the
             // output polarity whatever position its dispatcher occupies.
             try pending.append(allocator, .{ .var_ = constraint.fn_var, .polarity = .pos, .reach = .nested });
-            if (constraint.interpolation != .none) {
-                const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+            if (constraint.openRowValue()) |value| try pending.append(allocator, .{ .var_ = value, .polarity = polarity, .reach = .nested });
+            if (constraint.interpolationIdx() != .none) {
+                const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                 var part_idx: u32 = 0;
                 while (part_idx < metadata.interpolated_parts.len()) : (part_idx += 1) {
                     try pending.append(allocator, .{ .var_ = self.store.getInterpolationPartAt(metadata.interpolated_parts, part_idx).var_, .polarity = polarity, .reach = .nested });
@@ -1536,6 +1566,18 @@ pub const Instantiator = struct {
             },
             .close, .preserve => {},
         }
+        // An instantiation's root belongs to the use that asked for it, which
+        // may reject or poison it. A frozen class admits neither, so the use
+        // gets an occurrence of its own.
+        if (!force_root_copy and !self.copy_frozen and self.opened_closed_exts == null) {
+            const root = self.store.resolveVarWord(initial_var);
+            if (root.word.flags().frozen and !self.var_map.contains(root.var_)) {
+                const occurrence = try self.store.freshFrozenOccurrence(root.var_);
+                try self.var_map.put(root.var_, occurrence);
+                self.shared_any = true;
+                return occurrence;
+            }
+        }
         const machine = self.scratch();
         const frames_base = machine.frames.items.len;
         const values_base = machine.value_stack.items.len;
@@ -1583,6 +1625,18 @@ pub const Instantiator = struct {
         return machine.value_stack.pop().?;
     }
 
+    /// Request the copy of a record's or tag union's row `ext`, which is
+    /// `kept_row_tail` itself when it is that variable.
+    fn requestRowExt(self: *Self, ext: Var) std.mem.Allocator.Error!bool {
+        if (self.kept_row_tail) |row| {
+            if (self.store.sameVariable(ext, row)) {
+                try self.scratch().value_stack.append(self.store.gpa, row);
+                return true;
+            }
+        }
+        return self.requestVar(ext, false);
+    }
+
     /// Copy the head of one var: resolve it, reuse an existing substitution,
     /// share it when rank says so, and otherwise mint + register the
     /// placeholder and either fill it immediately (contents with no children)
@@ -1607,6 +1661,17 @@ pub const Instantiator = struct {
             }
         }
 
+        // Every copy of a frozen class would be the same ground type, and no
+        // write reaches it through another occurrence, so the class itself
+        // stands for the copy whatever the copy's rank behavior, named by its
+        // anchor. A copy that opens closed rows is not the same type, and
+        // neither is one the caller is about to mark (`copy_frozen`).
+        if (!force_root_copy and !self.copy_frozen and resolved.word.flags().frozen and self.opened_closed_exts == null) {
+            self.shared_any = true;
+            try machine.value_stack.append(self.store.gpa, resolved_var);
+            return true;
+        }
+
         // Ordinary instantiation shares every non-generalized var. A binding
         // explicitly classified as a scheme instead copies the non-generalized
         // structural nodes from which a generalized leaf is reachable, so
@@ -1627,7 +1692,8 @@ pub const Instantiator = struct {
             try machine.value_stack.append(self.store.gpa, resolved_var);
             return true;
         }
-        if (!force_root_copy and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
+        const copies_frozen = self.copy_frozen and resolved.word.flags().frozen;
+        if (!force_root_copy and !copies_frozen and self.rank_behavior == .respect_rank and resolved.word.rank != .generalized) {
             const copy_structure = self.copy_scheme_structure and !is_leaf and
                 !self.reach_known_empty and (machine.reach_state.?.get(resolved_var) orelse false);
             if (!copy_structure and !is_polarity_marker) {
@@ -1838,6 +1904,9 @@ pub const Instantiator = struct {
                 const copied = try self.pushLeafCopy(resolved_var, Content{ .structure = FlatType.empty_tag_union }, flags);
                 // A copy of a tail a match closed carries that closing.
                 if (flags.uncommitted_tag_tail) try self.store.carryTagTailClosing(resolved_var, self.scratch().value_stack.getLast());
+                // A copy of an unlisted-tags tail is one too, whose
+                // declaration no relation has named yet.
+                if (resolved.word.unlistedTagsTail()) try self.store.markUnlistedTagsTail(self.scratch().value_stack.getLast());
                 return copied;
             },
             .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => {
@@ -2045,6 +2114,21 @@ pub const Instantiator = struct {
         return &self.store.static_dispatch_constraints.items()[frame.fresh_start + frame.cons_idx];
     }
 
+    /// Whether `var_` resolves to a type constructor rather than a leaf.
+    ///
+    /// A copied requirement is a new obligation of the copied receiver, and
+    /// dispatch resolves each obligation at its own callable. So a structural
+    /// callable root is always copied, even when nothing below it is
+    /// generalized (`d.config : {} -> Str`); its children follow ordinary
+    /// sharing. A leaf callable that is not generalized is a variable of an
+    /// enclosing scope, which every copy must keep naming.
+    fn isStructuralVar(self: *const Self, var_: Var) bool {
+        return switch (self.store.resolveVarWord(var_).word.kind) {
+            .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => true,
+            .flex, .rigid, .field_presence, .err => false,
+        };
+    }
+
     fn stepFlexLike(self: *Self, frame: *FlexLikeFrame) std.mem.Allocator.Error!bool {
         const machine = self.scratch();
         while (true) {
@@ -2074,13 +2158,18 @@ pub const Instantiator = struct {
                         base.invariant("an instantiation reached a deferred requirement callable before its use linked it", .{});
                     }
                     self.current_reach = .nested;
-                    if (!try self.requestVar(constraint.fn_var, false)) return false;
+                    if (!try self.requestVar(constraint.fn_var, self.isStructuralVar(constraint.fn_var))) return false;
                 },
                 .await_fn => {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
                     try self.carryDerivedMapPlan(constraint.fn_var, frame.fresh_fn_var);
-                    if (constraint.interpolation == .none) {
+                    if (constraint.openRowValue()) |value| {
+                        self.freshConstraint(frame).fn_var = frame.fresh_fn_var;
+                        frame.stage = .await_value;
+                        self.current_reach = .nested;
+                        if (!try self.requestVar(value, false)) return false;
+                    } else if (constraint.interpolationIdx() == .none) {
                         self.freshConstraint(frame).fn_var = frame.fresh_fn_var;
                         frame.cons_idx += 1;
                         frame.stage = .dispatch_fn;
@@ -2090,9 +2179,14 @@ pub const Instantiator = struct {
                         frame.stage = .dispatch_part_or_item;
                     }
                 },
+                .await_value => {
+                    self.freshConstraint(frame).extra = .ofOpenRowValue(machine.value_stack.pop().?);
+                    frame.cons_idx += 1;
+                    frame.stage = .dispatch_fn;
+                },
                 .dispatch_part_or_item => {
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
-                    const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+                    const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                     self.current_reach = .nested;
                     if (frame.part_idx == metadata.interpolated_parts.len()) {
                         frame.stage = .await_item;
@@ -2106,7 +2200,7 @@ pub const Instantiator = struct {
                 .await_part => {
                     const fresh_part_var = machine.value_stack.pop().?;
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
-                    const part = self.store.getInterpolationPartAt(self.store.getInterpolationMetadata(constraint.interpolation).interpolated_parts, frame.part_idx);
+                    const part = self.store.getInterpolationPartAt(self.store.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts, frame.part_idx);
                     try machine.pending_parts.append(self.store.gpa, .{
                         .var_ = fresh_part_var,
                         .region = part.region,
@@ -2120,7 +2214,7 @@ pub const Instantiator = struct {
                         machine.pending_parts.items[frame.parts_base..],
                     );
                     machine.pending_parts.items.len = frame.parts_base;
-                    const metadata = self.store.getInterpolationMetadata(self.freshConstraint(frame).interpolation);
+                    const metadata = self.store.getInterpolationMetadata(self.freshConstraint(frame).interpolationIdx());
                     const fresh_interpolation = try self.store.appendInterpolationMetadata(.{
                         .expr_region = metadata.expr_region,
                         .item_var = fresh_item_var,
@@ -2129,7 +2223,7 @@ pub const Instantiator = struct {
                     });
                     const fresh_constraint = self.freshConstraint(frame);
                     fresh_constraint.fn_var = frame.fresh_fn_var;
-                    fresh_constraint.interpolation = fresh_interpolation;
+                    fresh_constraint.extra = .ofInterpolation(fresh_interpolation);
                     frame.cons_idx += 1;
                     frame.stage = .dispatch_fn;
                 },
@@ -2141,7 +2235,7 @@ pub const Instantiator = struct {
     /// copy is deferred: deferral is on, the callable is generalized, and
     /// this instantiation has not copied it.
     fn deferredCallable(self: *Self, constraint: StaticDispatchConstraint) ?Var {
-        if (self.deferred_slots == null or constraint.interpolation != .none) return null;
+        if (self.deferred_slots == null or constraint.interpolationIdx() != .none) return null;
         const resolved = self.store.resolveVar(constraint.fn_var);
         if (resolved.desc.rank != .generalized) return null;
         if (self.var_map.contains(resolved.var_)) return null;
@@ -2334,7 +2428,7 @@ pub const Instantiator = struct {
                     machine.value_stack.items.len = frame.vars_base;
                     frame.stage = .await_ext;
                     self.current_reach = .nested;
-                    if (!try self.requestVar(frame.ext, false)) return false;
+                    if (!try self.requestRowExt(frame.ext)) return false;
                 },
                 .await_ext => {
                     const fresh_ext = machine.value_stack.pop().?;
@@ -2347,6 +2441,15 @@ pub const Instantiator = struct {
                 },
             }
         }
+    }
+
+    fn recordFieldKindCopy(self: *Self, source_kind: Var, fresh_kind: Var) std.mem.Allocator.Error!void {
+        const sink = self.field_kind_copies orelse return;
+        const source = self.store.resolveVar(source_kind);
+        if (source.desc.content != .flex) return;
+        const fresh = self.store.resolveVar(fresh_kind);
+        if (self.store.sameVariable(source_kind, fresh_kind)) return;
+        try sink.append(self.store.gpa, fresh.var_);
     }
 
     fn recordConstrainedRowTailCopy(self: *Self, source_ext: Var, fresh_ext: Var) std.mem.Allocator.Error!void {
@@ -2376,9 +2479,10 @@ pub const Instantiator = struct {
             const field = self.store.record_fields.get(@fromBackingInt(@intCast(@backingInt(source_fields.start) + i)));
             const fresh_type_var = machine.value_stack.items[vars_idx];
             vars_idx += 1;
-            const fresh_presence = if (field.presence.presenceVar()) |_| blk: {
+            const fresh_presence = if (field.presence.presenceVar()) |source_presence_var| blk: {
                 const fresh_presence_var = machine.value_stack.items[vars_idx];
                 vars_idx += 1;
+                try self.recordFieldKindCopy(source_presence_var, fresh_presence_var);
                 break :blk RecordField.Presence.unknown(fresh_presence_var, fresh_type_var);
             } else RecordField.Presence.required(fresh_type_var);
             try machine.pending_fields.append(self.store.gpa, RecordField{
@@ -2402,10 +2506,18 @@ pub const Instantiator = struct {
                         frame.tags_range = try self.store.appendTags(machine.pending_tags.items[frame.tags_base..]);
                         machine.pending_tags.items.len = frame.tags_base;
                         frame.stage = .await_ext;
+                        if (self.opened_closed_exts) |sink| {
+                            if (self.store.resolveVarWord(frame.ext).word.kind == .empty_tag_union) {
+                                const fresh_ext = try self.store.freshFromContentWithRank(.{ .flex = Flex.init() }, self.current_rank);
+                                try sink.append(self.store.gpa, .{ .fresh = fresh_ext, .closed = frame.ext });
+                                try machine.value_stack.append(self.store.gpa, fresh_ext);
+                                continue;
+                            }
+                        }
                         // The ext is the position a polarity marker occupies,
                         // so it keeps this union's own reach.
                         self.current_reach = frame.saved_reach;
-                        if (!try self.requestVar(frame.ext, false)) return false;
+                        if (!try self.requestRowExt(frame.ext)) return false;
                         continue;
                     }
                     // Indexing through the run's start only happens when the
@@ -2477,7 +2589,11 @@ pub const Instantiator = struct {
         }
         result.fn_var = try self.instantiateVarHelp(constraint.fn_var, force_root_copy);
         try self.carryDerivedMapPlan(constraint.fn_var, result.fn_var);
-        result.interpolation = try self.instantiateInterpolationMetadata(constraint.interpolation);
+        if (constraint.openRowValue()) |value| {
+            result.extra = .ofOpenRowValue(try self.instantiateVarHelp(value, false));
+        } else if (constraint.origin.literalKind() == .interpolation) {
+            result.extra = .ofInterpolation(try self.instantiateInterpolationMetadata(constraint.interpolationIdx()));
+        }
         return result;
     }
 

@@ -133,6 +133,7 @@ pub fn checkedOp(op: LIR.LowLevel, layout_idx: layout.Idx) ?LIR.LowLevel {
     if (layout_idx == .dec) {
         if (op == .num_plus) return member(.add, .crash_on_overflow);
         if (op == .num_minus) return member(.sub, .crash_on_overflow);
+        if (op == .num_negate) return .num_negate_checked;
         return if (op == .num_abs) .num_abs_checked else null;
     }
     if (!isIntegerLayout(layout_idx)) return null;
@@ -197,11 +198,35 @@ pub fn overflowMessage(op: LIR.LowLevel) ?[]const u8 {
 }
 
 /// Returns the overflow message for a checked operation and operand layout.
+///
+/// Dec is a fixed-point decimal (an i128 count of 10^-18 units), not an
+/// integer, so a Dec result that leaves Dec's range gets a Decimal message.
+/// The addition, subtraction and multiplication messages are the ones the Dec
+/// builtins (`builtins.dec.RocDec`) crash with for the same operations.
 pub fn overflowMessageForLayout(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]const u8 {
-    if (op == .num_abs_checked and layout_idx == .dec) {
-        return "Decimal absolute value overflow!";
+    if (layout_idx == .dec) {
+        if (classify(op)) |entry| {
+            return switch (entry.operation) {
+                .add => "Decimal addition overflowed!",
+                .sub => "Decimal subtraction overflowed!",
+                .mul => "Decimal multiplication overflowed!",
+            };
+        }
+        if (op == .num_abs_checked) return "Decimal absolute value overflow!";
+        if (op == .num_negate_checked) return "Decimal negation overflow!";
     }
     return overflowMessage(op);
+}
+
+/// Returns the message `num_abs_diff` crashes with when its Dec result does
+/// not fit in a Dec.
+///
+/// Integer `abs_diff` returns an unsigned type wide enough for every
+/// difference, but Dec's returns a Dec, so a difference greater than
+/// Dec.highest has no result. The result is the larger operand minus the
+/// smaller one, so it crashes with Dec subtraction's message.
+pub fn decAbsDiffOverflowMessage() []const u8 {
+    return overflowMessageForLayout(member(.sub, .crash_on_overflow), .dec) orelse unreachable; // every add/sub/mul family member has a Dec overflow message
 }
 
 /// Returns the canonical crash message for a checked zero-denominator operation.
@@ -246,7 +271,7 @@ fn moduloByZeroMessage(layout_idx: layout.Idx) ?[]const u8 {
     return zeroDenominatorMessageFor(" modulo by zero", layout_idx);
 }
 
-test "checkedOp maps integer arithmetic and checked Dec absolute value" {
+test "checkedOp maps integer arithmetic and checked Dec negation and absolute value" {
     try std.testing.expectEqual(LIR.LowLevel.num_int_add_crash_on_overflow, checkedOp(.num_plus, .u8).?);
     try std.testing.expectEqual(LIR.LowLevel.num_int_sub_crash_on_overflow, checkedOp(.num_minus, .i16).?);
     try std.testing.expectEqual(LIR.LowLevel.num_int_mul_crash_on_overflow, checkedOp(.num_times, .u32).?);
@@ -257,6 +282,7 @@ test "checkedOp maps integer arithmetic and checked Dec absolute value" {
     try std.testing.expectEqual(LIR.LowLevel.num_negate_checked, checkedOp(.num_negate, .i32).?);
     try std.testing.expectEqual(LIR.LowLevel.num_abs_checked, checkedOp(.num_abs, .i64).?);
     try std.testing.expectEqual(LIR.LowLevel.num_abs_checked, checkedOp(.num_abs, .dec).?);
+    try std.testing.expectEqual(LIR.LowLevel.num_negate_checked, checkedOp(.num_negate, .dec).?);
 
     try std.testing.expectEqual(@as(?LIR.LowLevel, null), checkedOp(.num_plus, .f64));
     try std.testing.expectEqual(@as(?LIR.LowLevel, null), checkedOp(.num_abs, .u64));
@@ -277,6 +303,7 @@ test "lowerOp commits every polymorphic arithmetic marker" {
     try std.testing.expectEqual(LIR.LowLevel.num_int_sub_crash_on_overflow, lowerOp(.num_minus, .dec));
     try std.testing.expectEqual(LIR.LowLevel.dec_mul, lowerOp(.num_times, .dec));
     try std.testing.expectEqual(LIR.LowLevel.num_abs_checked, lowerOp(.num_abs, .dec));
+    try std.testing.expectEqual(LIR.LowLevel.num_negate_checked, lowerOp(.num_negate, .dec));
 
     for ([_]LIR.LowLevel{ .num_plus, .num_minus, .num_times }) |source_op| {
         for ([_]layout.Idx{ .u8, .i64, .u128, .i128, .dec, .f32, .f64 }) |layout_idx| {
@@ -335,6 +362,12 @@ test "checked arithmetic messages are canonical and operation specific" {
     try std.testing.expectEqualStrings("Integer division overflowed", overflowMessage(.num_div_by_checked).?);
     try std.testing.expectEqualStrings("Integer division overflowed", overflowMessage(.num_div_trunc_by_checked).?);
     try std.testing.expectEqualStrings("Decimal absolute value overflow!", overflowMessageForLayout(.num_abs_checked, .dec).?);
+    try std.testing.expectEqualStrings("Decimal negation overflow!", overflowMessageForLayout(.num_negate_checked, .dec).?);
+    try std.testing.expectEqualStrings("Decimal addition overflowed!", overflowMessageForLayout(.num_int_add_crash_on_overflow, .dec).?);
+    try std.testing.expectEqualStrings("Decimal subtraction overflowed!", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .dec).?);
+    try std.testing.expectEqualStrings("Decimal subtraction overflowed!", decAbsDiffOverflowMessage());
+    try std.testing.expectEqualStrings("Integer addition overflowed", overflowMessageForLayout(.num_int_add_crash_on_overflow, .i128).?);
+    try std.testing.expectEqualStrings("Integer subtraction overflowed", overflowMessageForLayout(.num_int_sub_crash_on_overflow, .u8).?);
 
     const cases = [_]struct {
         layout_idx: layout.Idx,

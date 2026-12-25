@@ -35,9 +35,9 @@ TYPE MISMATCH - interpolation_defaulted_local_sites_unrelated.md:6:12:6:18
 			(annotated symbol-unqualified "$o")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_$o")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "interpolation_defaulted_local_sites_unrelated.md") (start 3 6) (end 3 8) (annotation error) (line-text "\tvar $o = \"\""))))
 	(report
@@ -194,7 +194,7 @@ NO CHANGE
 (can-ir
 	(d-let
 		(p-assign (ident "echo!"))
-		(e-hosted-lambda (symbol "echo!")
+		(e-hosted-lambda (symbol "roc_default_echo_line")
 			(args
 				(p-assign (ident "_echo_arg"))))
 		(annotation
@@ -216,12 +216,12 @@ NO CHANGE
 					(e-block
 						(s-let
 							(p-assign (ident "#interp_0"))
-							(e-dispatch-call (method "to_str") (constraint-fn-var 295)
+							(e-dispatch-call (method "to_str") (constraint-fn-var 276)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "n"))))
 								(args)))
-						(e-interpolation (constraint-fn-var 309) (dispatcher-var 27)
+						(e-interpolation (constraint-fn-var 288) (dispatcher-var 27)
 							(first
 								(e-literal (string "a ")))
 							(parts
@@ -269,10 +269,10 @@ NO CHANGE
 				(p-assign (ident "_args")))
 			(e-block
 				(s-expr
-					(e-call (constraint-fn-var 374)
+					(e-call (constraint-fn-var 348)
 						(e-lookup-local
 							(p-assign (ident "echo!")))
-						(e-call (constraint-fn-var 373)
+						(e-call (constraint-fn-var 347)
 							(e-lookup-local
 								(p-assign (ident "f")))
 							(e-num (value "1")))))

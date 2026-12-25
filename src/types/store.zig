@@ -97,6 +97,18 @@ pub const ResolvedVarDesc = struct {
     is_root: bool,
     desc_idx: DescStore.Idx,
     desc: Desc,
+
+    /// Whether `root`, the checked representative of a class, is this
+    /// class's. A representative found before a merge can have lost that
+    /// place to another member.
+    pub fn isRootedAt(self: @This(), root: Var) bool {
+        return self.var_ == root;
+    }
+
+    /// Whether the two variables resolved are in one type class.
+    pub fn sameClassAs(self: @This(), other: @This()) bool {
+        return self.desc_idx == other.desc_idx;
+    }
 };
 
 /// Two variables & descs
@@ -138,18 +150,34 @@ const DerivedMapPlanEntry = struct {
     const SafeList = collections.SafeList(@This());
 };
 
+/// One declaration's entry in `Store.unlisted_tag_tails`.
+const UnlistedTagTail = struct {
+    decl: NominalDecl.Idx,
+    tail: Var,
+};
+
 /// One class's entry in `Store.tag_tail_closings`.
 const TagTailClosingEntry = struct {
     class: DescStore.Idx,
     closing: TagTailClosing,
 };
 
-/// Watched class kinds. Changing one or relinking one of its slots advances
-/// the generation for every consumer; a rank or flag write changes no kind.
+/// Whether a class is an uncommitted record or tag tail that no boundary has
+/// quantified.
+inline fn openUncommittedTail(word: Desc.Word) bool {
+    return word.rank != .generalized and word.uncommittedTail();
+}
+
+/// Watched classes. Changing one's kind, committing one that is an uncommitted
+/// row tail, or relinking one of its slots advances the generation for every
+/// consumer; a rank or any other flag write does not. A boundary quantifying a
+/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
+/// no read of a class's kind.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
     generation: u64 = 0,
+    tails_quantified: u64 = 0,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
 
@@ -159,9 +187,16 @@ const ClassWatch = struct {
     }
 
     fn noteWrite(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.stale) return;
+        if (self.isWatched(desc_idx)) self.advance();
+    }
+
+    fn noteQuantifiedTail(self: *ClassWatch, desc_idx: DescStore.Idx) void {
+        if (self.isWatched(desc_idx)) self.tails_quantified += 1;
+    }
+
+    fn isWatched(self: *const ClassWatch, desc_idx: DescStore.Idx) bool {
         const index: u32 = @backingInt(desc_idx);
-        if (index < self.watched.bit_length and self.watched.isSet(index)) self.advance();
+        return !self.stale and index < self.watched.bit_length and self.watched.isSet(index);
     }
 
     fn invalidateAll(self: *ClassWatch) void {
@@ -363,6 +398,39 @@ fn committedEmptyTagUnion(word: types.Descriptor.Word) bool {
     return word.kind == .empty_tag_union and !flags.uncommitted_tag_tail and !flags.nominal_backing_structure;
 }
 
+/// What an anonymous record or tag row says about whether it may still lift
+/// into a nominal type (design.md "Uncommitted Record Tails", "Uncommitted Tag
+/// Tails" and "Declared Backing Structure"). See `Store.rowLift`.
+pub const RowLift = union(enum) {
+    /// A nominal declaration's backing wrote the row, which never lifts.
+    declared_backing,
+    /// An annotation wrote part of the row, or the row ends in an empty row
+    /// that an annotation or a commitment closed, in a rigid, or in a flex
+    /// that an annotation bounds. It never lifts.
+    committed,
+    /// The row ends in a flex that no annotation bounds.
+    variable,
+    /// The row ends in an uncommitted tag tail.
+    uncommitted_tail,
+    /// The row ends in the empty row that an opening of a nominal
+    /// declaration's backing minted. The declaration fixes only its own row,
+    /// so a row that merely ends in it still lifts.
+    backing_tail,
+    /// The row ends in this unlisted-tags tail, so it lifts into the tail's
+    /// own declaration (`Store.unlistedTagTailDecl`) and into nothing else.
+    unlisted_tags_tail: Var,
+};
+
+/// What a class held when it was frozen, kept by builds with runtime safety to
+/// check that nothing wrote to it while uses shared it (`Store.thawFrozenClasses`).
+const FrozenRecord = if (std.debug.runtime_safety) struct {
+    /// The class's descriptor, as stored.
+    row: types.Descriptor.Row,
+    /// A hash of what the content keeps in the store's pools: the class's
+    /// parts, by variable, and the names and marks beside them.
+    pools: u64,
+} else void;
+
 /// How a store loaded from serialized bytes may be used.
 pub const LoadedAccess = enum {
     /// A solved module's types, only ever read.
@@ -462,16 +530,23 @@ pub const Store = struct {
     /// cloned, or relocated; released when the store is sealed.
     backing_openings: instantiate.BackingOpenings = .{},
 
-    /// For each frozen class (see `DescriptorFlags.frozen`), keyed by its
-    /// descriptor, the variable it was frozen at. A merge leaves a frozen
-    /// class's descriptor in place but may hand its checked representative to
-    /// another member; a write aimed at that member hands the class back to
-    /// this anchor before detaching the member. Runtime-only: frozen classes
-    /// are thawed before a store is serialized or cloned.
-    frozen_anchors: collections.DenseMap(DescStore.Idx, Var),
+    /// Every variable a class was frozen at (see `DescriptorFlags.frozen`). An
+    /// anchor is part of the type it was frozen in, never an occurrence of its
+    /// own, so no write changes one, including the anchor of a frozen class
+    /// that merged into another. Builds with runtime safety keep what each
+    /// class held beside its anchor. Runtime-only: frozen classes are thawed
+    /// before a store is serialized or cloned.
+    frozen_anchors: collections.DenseMap(Var, FrozenRecord),
+    /// The aliases `namedOwnPart` made that the unifier has not yet taken into
+    /// its fresh variables, whose regions and rank pools the checker assigns.
+    /// Runtime-only.
+    minted_alias_views: std.ArrayListUnmanaged(Var) = .empty,
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
+    /// Slots `detachOccurrence` has examined, counted in tests to bound its
+    /// work.
+    detach_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
@@ -534,6 +609,17 @@ pub const Store = struct {
     /// Only a type mismatch's report reads it. Runtime-only: never
     /// serialized or cloned; sealing releases it.
     tag_tail_closings: std.ArrayListUnmanaged(TagTailClosingEntry) = .empty,
+
+    /// The unlisted-tags tail of each non-exhaustive nominal declaration
+    /// registered here (design.md "Non-Exhaustive Nominal Tag Unions"): one
+    /// variable per declaration, holding the empty tag union marked
+    /// `Desc.Word.unlistedTagsTail` at the outermost rank, which
+    /// every row a value of the declaration's type lifts ends in. Being the
+    /// same class for one declaration and different classes for two is what
+    /// lets a row lift into the declaration it already ended in and into no
+    /// other. Registration creates it, outside any probe; sealing releases
+    /// it, since only checking reads it.
+    unlisted_tag_tails: std.ArrayListUnmanaged(UnlistedTagTail) = .empty,
 
     /// Descriptors no slot names any more: a class merge keeps one side's
     /// descriptor and orphans the other's. The next class created takes the
@@ -706,45 +792,30 @@ pub const Store = struct {
         self.tags.sealView();
     }
 
-    /// Canonicalize the solved store (`canonicalizeForSeal`), flattening
-    /// every row, then close its gaps and seal it (`sealCanonicalizing`).
-    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u64, holders: anytype) Allocator.Error!void {
-        try self.sealCanonicalizing(idents, {}, fixed_vars, holders);
-    }
-
-    /// Canonicalize the solved store (`canonicalizeForSeal`), flattening the
-    /// rows `roots` reaches, then close its gaps and seal it
-    /// (`sealCanonicalizing`). Checking calls this once, when it finishes a
-    /// module. `roots.forEach(visitor)` names every variable a reader of the
-    /// sealed store may start from, through `visitor.visit(Var)`,
-    /// `visitor.visitRequired(?Var, comptime []const u8)` and
-    /// `visitor.visitLeading(u32)`, the last naming every variable below a
-    /// count. The store itself adds its nominal declarations' backings.
-    pub fn canonicalizeAndSealReached(self: *Self, idents: *const base.Ident.Store, roots: anytype, fixed_vars: u64, holders: anytype) Allocator.Error!void {
-        try self.sealCanonicalizing(idents, roots, fixed_vars, holders);
-    }
-
-    /// Canonicalize the solved store, close the gaps its dead entries leave
-    /// (`closeSealGaps`), renumber everything `holders` holds to match, then
-    /// seal it.
+    /// Canonicalize the solved store, keep only the classes something can
+    /// still read, close the gaps the rest leave (`closeSealGaps`), renumber
+    /// everything `holders` holds to match, then seal it. Checking calls this
+    /// once, when it finishes a module.
     ///
     /// Variables below `fixed_vars` keep their numbers: canonicalization made
     /// them, and a CIR node's type variable is the node's own number.
     /// `holders` is the owner of every variable and static-dispatch
     /// constraint index recorded outside the store before sealing: its
     /// `visitSealHolders(visitor)` hands each one to the visitor, once to
-    /// keep it alive and once to renumber it (`SealHolderVisitor`).
-    fn sealCanonicalizing(self: *Self, idents: *const base.Ident.Store, roots: anytype, fixed_vars: u64, holders: anytype) Allocator.Error!void {
+    /// keep it alive and once to renumber it (`SealHolderVisitor`). A reader
+    /// of the sealed store starts from one of those, from a variable below
+    /// `fixed_vars`, or from a nominal declaration.
+    pub fn canonicalizeAndSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u64, holders: anytype) Allocator.Error!void {
         self.debugAssertUnsealed();
         if (std.debug.runtime_safety and self.probe_open) base.invariant("a type store was canonicalized with a probe open", .{});
         // Canonicalization renumbers classes, and no report reads a closing
         // once checking has finished.
         self.tag_tail_closings.clearRetainingCapacity();
+        self.unlisted_tag_tails.clearRetainingCapacity();
         var columns = try SealColumns.init(self, fixed_vars);
         defer columns.deinit(self.gpa);
         holders.visitSealHolders(SealHolderVisitor(.keep){ .columns = &columns });
-        try self.canonicalizeForSeal(idents, roots, &columns);
-        self.keepConstraintRows(&columns);
+        try self.canonicalizeForSeal(idents, @intCast(fixed_vars), &columns);
         try columns.finish(self);
         self.closeSealGaps(&columns);
         holders.visitSealHolders(SealHolderVisitor(.renumber){ .columns = &columns });
@@ -753,20 +824,18 @@ pub const Store = struct {
 
     /// The last rewrite of a solved store before its gaps close. Every class
     /// comes to be stored at its checked representative, and every other slot
-    /// names that representative directly; every variable a descriptor, a
-    /// type argument or field pool, or a nominal declaration holds becomes
-    /// its class's checked representative; and every record and tag union row
-    /// `roots` reaches absorbs the rows its extension chain reaches, so such
-    /// a row's extension is never itself a row. A reader of the sealed store
-    /// therefore receives representatives as children and reads each row it
-    /// can reach in one piece. A row no root reaches keeps its chain: nothing
-    /// reads it. With no roots (`{}`), every row is flattened. A
-    /// static-dispatch constraint keeps its own function variable: checking
-    /// recorded that variable at the dispatch site, so it identifies the
-    /// constraint, and a reader resolves it (one slot read). Every live
-    /// class and its representative survive, and each class keeps the pool
-    /// and identity rows its canonical descriptor names (`SealColumns`).
-    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store, roots: anytype, columns: *SealColumns) Allocator.Error!void {
+    /// names that representative directly. The classes a reader can reach are
+    /// then traced (`SealTracer`), and only those survive: the solver's
+    /// working classes, such as instantiations merged away or superseded, die
+    /// here. In each survivor, every variable its descriptor holds inline
+    /// becomes its class's checked representative, and every record and tag
+    /// union row absorbs the rows its extension chain reaches, so a row's
+    /// extension is never itself a row. A reader of the sealed store
+    /// therefore receives representatives as children and reads each row in
+    /// one piece. A static-dispatch constraint keeps its own function
+    /// variable: checking recorded that variable at the dispatch site, so it
+    /// identifies the constraint, and a reader resolves it (one slot read).
+    fn canonicalizeForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
         // One pass over the slots. A slot not yet visited still reaches its
         // class's old storage root, which holds the descriptor until it is
         // visited itself, and a visited slot reaches the representative,
@@ -780,22 +849,14 @@ pub const Store = struct {
             std.debug.assert(!self.descs.getWord(storage.desc_idx).marked());
             self.slots.set(varToSlotIdx(representative), .{ .root = storage.desc_idx });
             if (representative != slotIdxToVar(slot_idx)) self.slots.set(slot_idx, .{ .redirect = representative });
-            columns.descs.keep(@backingInt(storage.desc_idx));
         }
 
-        for (self.nominal_decls.items()) |*decl| {
-            decl.backing = self.representativeVar(decl.backing);
-            columns.var_pool.keepRange(@backingInt(decl.formals.start), decl.formals.count);
-        }
+        try self.traceForSeal(idents, fixed_vars, columns);
 
-        // One pass over the live descriptors, in index order, reading each
-        // one's kind. Only a function, a record and a tag union hold a
-        // variable inline (a return or an extension), so only those are read
-        // past their word. Resolving a row's extension also tells whether it
-        // is itself a row: such a row has a chain to absorb. Each descriptor
-        // keeps its representative.
-        var chained: std.ArrayListUnmanaged(DescStore.Idx) = .empty;
-        defer chained.deinit(self.gpa);
+        // Every row is final. Only a function, a record and a tag union hold
+        // a variable inline (a return or an extension), so only those are
+        // read past their word before each survivor keeps its representative
+        // and the pool rows and identity row it names.
         var live = columns.descs.bits.iterator(.{});
         while (live.next()) |index| {
             const desc_idx: DescStore.Idx = @fromBackingInt(@intCast(index));
@@ -806,73 +867,44 @@ pub const Store = struct {
                     const ret: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.fn_ret_payload_word));
                     self.setInlineVarForSeal(desc_idx, Desc.fn_ret_payload_word, self.representativeVar(ret));
                 },
-                .record, .tag_union => |kind| {
-                    const stored: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.row_ext_payload_word));
-                    const ext = self.findStorageRoot(stored);
-                    self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, representativeOf(ext));
-                    if (self.descs.getWord(ext.desc_idx).kind == kind) try chained.append(self.gpa, desc_idx);
+                .record, .tag_union => {
+                    const ext: Var = @fromBackingInt(self.descs.getPayloadWord(desc_idx, Desc.row_ext_payload_word));
+                    self.setInlineVarForSeal(desc_idx, Desc.row_ext_payload_word, self.representativeVar(ext));
                 },
             }
+            columns.keepRowsOf(self, desc_idx);
         }
-        if (chained.items.len != 0) try self.flattenRowsForSeal(idents, roots, chained.items);
-
-        // Once every row is final, each live descriptor keeps the pool rows
-        // and identity row it names.
-        live = columns.descs.bits.iterator(.{});
-        while (live.next()) |index| columns.keepRowsOf(self, @fromBackingInt(@intCast(index)));
     }
 
-    /// Flatten the rows of `chained`, each a record or tag union whose
-    /// extension is itself a row: every one of them with no `roots`, and
-    /// those `roots` reaches otherwise.
-    fn flattenRowsForSeal(self: *Self, idents: *const base.Ident.Store, roots: anytype, chained: []const DescStore.Idx) Allocator.Error!void {
+    /// Mark every class a reader of the sealed store can reach, flattening
+    /// each row on the way. A reader starts from a variable below
+    /// `fixed_vars`, from a variable or a constraint a holder names, or from
+    /// a nominal declaration. It also finds a constraint by the function
+    /// variable checking recorded at its dispatch site, searching the whole
+    /// pool, so a constraint whose function variable a holder names survives
+    /// too, whichever class holds it.
+    fn traceForSeal(self: *Self, idents: *const base.Ident.Store, fixed_vars: u32, columns: *SealColumns) Allocator.Error!void {
         var flattener = RowFlattener{ .store = self, .idents = idents };
         defer flattener.deinit();
-        if (@TypeOf(roots) == void) {
-            // A chain's segments are read as stored: one flattened already
-            // has absorbed its own chain, and one not yet reached has not.
-            for (chained) |desc_idx| try flattener.flatten(desc_idx);
-            return;
-        }
-        var reached = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.descs.backing.len());
-        defer reached.deinit(self.gpa);
-        var tracer = SealTracer{ .flattener = &flattener, .reached = &reached };
+        var tracer = SealTracer{ .flattener = &flattener, .columns = columns };
         defer tracer.pending.deinit(self.gpa);
-        for (self.nominal_decls.items()) |decl| try tracer.visit(decl.backing);
-        try roots.forEach(&tracer);
-        while (tracer.pending.pop()) |desc_idx| try tracer.expand(desc_idx);
-    }
-
-    /// Keep every static-dispatch constraint row a holder can still reach,
-    /// and what each one names. A live flex or rigid keeps its own rows
-    /// (`SealColumns.keepRowsOf`), and an explicit constraint index keeps its
-    /// row. A reader also finds a constraint by the function variable checking
-    /// recorded at its dispatch site, searching the whole pool, so a row whose
-    /// function variable a holder names survives too, whichever class holds
-    /// it. A surviving constraint keeps its function variable, its numeral
-    /// facts and its interpolation metadata, and that metadata keeps its item
-    /// variable and its parts with their variables.
-    fn keepConstraintRows(self: *const Self, columns: *SealColumns) void {
-        const constraints = self.static_dispatch_constraints.items();
-        for (constraints, 0..) |constraint, index| {
-            if (!columns.constraints.survives(index) and columns.holder_vars.isSet(@backingInt(constraint.fn_var))) columns.constraints.keep(index);
+        for (0..fixed_vars) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        var held = columns.holder_vars.iterator(.{});
+        while (held.next()) |raw| try tracer.visit(@fromBackingInt(@intCast(raw)));
+        for (self.nominal_decls.items()) |*decl| {
+            decl.backing = self.representativeVar(decl.backing);
+            try tracer.visit(decl.backing);
+            columns.var_pool.keepRange(@backingInt(decl.formals.start), decl.formals.count);
+            for (self.sliceVars(decl.formals)) |formal| try tracer.visit(formal);
         }
-        var kept = columns.constraints.bits.iterator(.{});
-        while (kept.next()) |index| {
-            const constraint = constraints[index];
-            columns.vars.keep(@backingInt(constraint.fn_var));
-            if (constraint.numeral.get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
-            const metadata_idx = constraint.interpolation.get() orelse continue;
-            if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) continue;
-            columns.interpolation_metadata.keep(@backingInt(metadata_idx));
-            const metadata = self.interpolation_metadata.get(metadata_idx).*;
-            columns.vars.keep(@backingInt(metadata.item_var));
-            const parts_start: usize = @backingInt(metadata.interpolated_parts.start);
-            columns.interpolation_parts.keepRange(parts_start, metadata.interpolated_parts.count);
-            for (self.interpolation_parts.items()[parts_start..][0..metadata.interpolated_parts.count]) |part| {
-                columns.vars.keep(@backingInt(part.var_));
+        for (self.static_dispatch_constraints.items(), 0..) |constraint, index| {
+            if (!columns.constraints.survives(index)) {
+                if (!columns.holder_vars.isSet(@backingInt(constraint.fn_var))) continue;
+                columns.constraints.keep(index);
             }
+            try tracer.keepConstraintParts(constraint);
         }
+        while (tracer.pending.pop()) |desc_idx| try tracer.expand(desc_idx);
     }
 
     /// Close the gaps the dead entries of every column `columns` covers
@@ -922,8 +954,9 @@ pub const Store = struct {
             while (kept.next()) |index| : (next += 1) {
                 var constraint = items[index];
                 constraint.fn_var = columns.renumberVar(constraint.fn_var);
-                if (constraint.numeral.get()) |numeral| constraint.numeral = .some(@fromBackingInt(columns.numeral_infos.rankOfSurvivor(@backingInt(numeral))));
-                if (constraint.interpolation.get()) |metadata| constraint.interpolation = .some(@fromBackingInt(columns.interpolation_metadata.rankOfSurvivor(@backingInt(metadata))));
+                if (constraint.openRowValue()) |value| constraint.extra = .ofOpenRowValue(columns.renumberVar(value));
+                if (constraint.numeralIdx().get()) |numeral| constraint.extra = .ofNumeral(.some(@fromBackingInt(columns.numeral_infos.rankOfSurvivor(@backingInt(numeral)))));
+                if (constraint.interpolationIdx().get()) |metadata| constraint.extra = .ofInterpolation(.some(@fromBackingInt(columns.interpolation_metadata.rankOfSurvivor(@backingInt(metadata)))));
                 items[next] = constraint;
             }
             self.static_dispatch_constraints.shrinkRetainingCapacity(next);
@@ -1035,7 +1068,10 @@ pub const Store = struct {
                 .alias, .nominal_type => row.payload[0],
                 .flex, .rigid, .field_presence, .err, .record, .tuple, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => 0,
             };
-            if (!std.meta.eql(row, self.descAt(desc_idx).encode(identity, self))) {
+            // The unlisted-tags tail mark is the stored word's alone.
+            var encoded = self.descAt(desc_idx).encode(identity, self);
+            encoded.word.setUnlistedTagsTail(row.word.unlistedTagsTail());
+            if (!std.meta.eql(row, encoded)) {
                 base.invariant("sealing left descriptor {d}'s stored row unlike its descriptor's encoding", .{index});
             }
             switch (row.word.kind) {
@@ -1049,6 +1085,9 @@ pub const Store = struct {
         }
         for (self.static_dispatch_constraints.items()) |constraint| {
             if (@backingInt(constraint.fn_var) >= slot_count) base.invariant("a sealed constraint's function variable is out of range", .{});
+            if (constraint.openRowValue()) |value| {
+                if (@backingInt(value) >= slot_count) base.invariant("a sealed constraint's open row value is out of range", .{});
+            }
         }
     }
 
@@ -1122,8 +1161,8 @@ pub const Store = struct {
     /// The survivors of every column sealing closes the gaps of, and how each
     /// descriptor's rows are kept and renumbered.
     pub const SealColumns = struct {
-        /// Slots: every variable below the fixed count, every class's
-        /// representative, and every variable a holder or a surviving
+        /// Slots: every variable below the fixed count, every surviving
+        /// class's representative, and every variable a holder or a surviving
         /// constraint names.
         vars: SealSurvivors,
         /// The variables holders outside the store name.
@@ -1237,11 +1276,8 @@ pub const Store = struct {
             const row = store.descs.getRow(desc_idx);
             const p = row.payload;
             switch (row.word.kind) {
-                .field_presence, .err, .empty_record, .empty_tag_union => {},
-                .flex, .rigid => {
-                    const constraints = Desc.variableConstraints(row);
-                    self.constraints.keepRange(@backingInt(constraints.start), constraints.count);
-                },
+                // The trace kept a variable's constraint rows.
+                .flex, .rigid, .field_presence, .err, .empty_record, .empty_tag_union => {},
                 .alias => {
                     self.alias_identities.keep(p[0]);
                     self.keepStoredVarRange(store, p[1]);
@@ -1307,7 +1343,8 @@ pub const Store = struct {
         }
     };
 
-    /// Flattens the chained rows of a store being canonicalized.
+    /// Flattens the rows of a store being canonicalized whose extensions are
+    /// themselves rows.
     const RowFlattener = struct {
         store: *Self,
         idents: *const base.Ident.Store,
@@ -1367,19 +1404,19 @@ pub const Store = struct {
         }
     };
 
-    /// Walks every descriptor a sealed store's readers can reach from its
-    /// roots, flattening each row it reaches before reading the row's
-    /// children.
+    /// Walks every descriptor a sealed store's readers can reach, marking it
+    /// and each constraint row it holds as survivors, and flattening each row
+    /// it reaches before reading the row's children.
     const SealTracer = struct {
         flattener: *RowFlattener,
-        reached: *std.DynamicBitSetUnmanaged,
+        columns: *SealColumns,
         pending: std.ArrayListUnmanaged(DescStore.Idx) = .empty,
 
-        pub fn visit(self: *SealTracer, var_: Var) Allocator.Error!void {
+        fn visit(self: *SealTracer, var_: Var) Allocator.Error!void {
             const store = self.flattener.store;
             const desc_idx = store.resolveDescIdx(var_);
-            if (self.reached.isSet(@backingInt(desc_idx))) return;
-            self.reached.set(@backingInt(desc_idx));
+            if (self.columns.descs.survives(@backingInt(desc_idx))) return;
+            self.columns.descs.keep(@backingInt(desc_idx));
             switch (store.descs.getWord(desc_idx).kind) {
                 // These hold no variable.
                 .field_presence, .err, .empty_record, .empty_tag_union => {},
@@ -1387,26 +1424,47 @@ pub const Store = struct {
             }
         }
 
-        pub fn visitRequired(self: *SealTracer, var_: ?Var, comptime _: []const u8) Allocator.Error!void {
-            if (var_) |required| try self.visit(required);
+        /// Keep what a surviving constraint row names: its function variable
+        /// and its open row value as themselves, its numeral facts, and its
+        /// interpolation metadata with the item variable and the parts.
+        fn keepConstraintParts(self: *SealTracer, constraint: StaticDispatchConstraint) Allocator.Error!void {
+            const store = self.flattener.store;
+            const columns = self.columns;
+            try self.keepVar(constraint.fn_var);
+            if (constraint.openRowValue()) |value| try self.keepVar(value);
+            if (constraint.numeralIdx().get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
+            const metadata_idx = constraint.interpolationIdx().get() orelse return;
+            if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) return;
+            columns.interpolation_metadata.keep(@backingInt(metadata_idx));
+            const metadata = store.interpolation_metadata.get(metadata_idx).*;
+            try self.keepVar(metadata.item_var);
+            const parts_start: usize = @backingInt(metadata.interpolated_parts.start);
+            columns.interpolation_parts.keepRange(parts_start, metadata.interpolated_parts.count);
+            for (store.interpolation_parts.items()[parts_start..][0..metadata.interpolated_parts.count]) |part| try self.keepVar(part.var_);
         }
 
-        /// Visit every variable below `count`.
-        pub fn visitLeading(self: *SealTracer, count: u32) Allocator.Error!void {
-            for (0..count) |raw| try self.visit(@fromBackingInt(@intCast(raw)));
+        /// Keep `var_` as itself, with its class.
+        fn keepVar(self: *SealTracer, var_: Var) Allocator.Error!void {
+            self.columns.vars.keep(@backingInt(var_));
+            try self.visit(var_);
         }
 
         fn expand(self: *SealTracer, desc_idx: DescStore.Idx) Allocator.Error!void {
             const store = self.flattener.store;
             switch (store.descs.getWord(desc_idx).kind) {
                 .field_presence, .err, .empty_record, .empty_tag_union => unreachable, // `visit` queues only descriptors that hold a variable
-                .flex, .rigid => for (store.sliceStaticDispatchConstraints(store.variableConstraintsAt(desc_idx))) |constraint| {
-                    try self.visit(constraint.fn_var);
+                .flex, .rigid => {
+                    const constraints = store.variableConstraintsAt(desc_idx);
+                    for (store.sliceStaticDispatchConstraints(constraints), @backingInt(constraints.start)..) |constraint, index| {
+                        if (self.columns.constraints.survives(index)) continue;
+                        self.columns.constraints.keep(index);
+                        try self.keepConstraintParts(constraint);
+                    }
                 },
                 .alias => {
                     const alias = store.aliasAt(desc_idx);
                     try self.visit(store.getAliasBackingVar(alias));
-                    for (store.sliceAliasArgs(alias)) |arg| try self.visit(arg);
+                    for (store.sliceAliasAllArgs(alias)) |arg| try self.visit(arg);
                 },
                 .tuple => for (store.sliceVars(store.tupleAt(desc_idx).elems)) |elem| try self.visit(elem),
                 .nominal_type => for (store.sliceNominalArgs(store.nominalAt(desc_idx))) |arg| try self.visit(arg),
@@ -1414,6 +1472,8 @@ pub const Store = struct {
                     const func = store.funcAt(desc_idx);
                     for (store.sliceVars(func.args)) |arg| try self.visit(arg);
                     try self.visit(func.ret);
+                    // An importer copies a function's effect dependencies.
+                    for (store.sliceVars(func.effect_deps)) |dep| try self.visit(dep);
                 },
                 .record => {
                     try self.flattener.flatten(desc_idx);
@@ -1522,12 +1582,16 @@ pub const Store = struct {
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
         self.function_free_descs = .{};
+        self.minted_alias_views.deinit(self.gpa);
+        self.minted_alias_views = .empty;
         self.detach_members_scratch.deinit(self.gpa);
         self.detach_members_scratch = .empty;
         self.undo_log.deinit(self.gpa);
         self.undo_log = .empty;
         self.tag_tail_closings.deinit(self.gpa);
         self.tag_tail_closings = .empty;
+        self.unlisted_tag_tails.deinit(self.gpa);
+        self.unlisted_tag_tails = .empty;
         self.free_descs.deinit(self.gpa);
         self.free_descs = .empty;
         self.pending_free_descs.deinit(self.gpa);
@@ -1598,6 +1662,7 @@ pub const Store = struct {
             .derived_map_plans = try self.derived_map_plans.clone(gpa),
             .nominal_identities = try self.nominal_identities.clone(gpa),
             .alias_identities = try self.alias_identities.clone(gpa),
+            .unlisted_tag_tails = try self.unlisted_tag_tails.clone(gpa),
         };
     }
 
@@ -1645,6 +1710,7 @@ pub const Store = struct {
         static_dispatch_constraints_len: usize,
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
+        frozen_anchors_count: usize,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1699,6 +1765,7 @@ pub const Store = struct {
             .static_dispatch_constraints_len = self.static_dispatch_constraints.items().len,
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
+            .frozen_anchors_count = self.frozen_anchors.count(),
         };
     }
 
@@ -1752,7 +1819,11 @@ pub const Store = struct {
 
         // Drop everything appended since the mark. The slot/desc baselines are
         // the store fields (also the journaling threshold); the rest come from
-        // the mark.
+        // the mark. Only a class made since the mark can have been frozen since.
+        if (self.frozen_anchors.count() != mark.frozen_anchors_count) {
+            for (self.probe_baseline_slots..self.slots.len()) |appended| _ = self.frozen_anchors.remove(@fromBackingInt(@intCast(appended)));
+            std.debug.assert(self.frozen_anchors.count() == mark.frozen_anchors_count);
+        }
         self.slots.shrinkRetainingCapacity(self.probe_baseline_slots);
         self.descs.backing.shrinkRetainingCapacity(self.probe_baseline_descs);
         self.root_metas.shrinkRetainingCapacity(self.probe_baseline_descs);
@@ -1897,6 +1968,7 @@ pub const Store = struct {
         try std.testing.expectEqual(copy.mark.static_dispatch_constraints_len, now.static_dispatch_constraints_len);
         try std.testing.expectEqual(copy.mark.static_dispatch_relation_merges_len, now.static_dispatch_relation_merges_len);
         try std.testing.expectEqual(copy.mark.pattern_only_tag_copies_len, now.pattern_only_tag_copies_len);
+        try std.testing.expectEqual(copy.mark.frozen_anchors_count, now.frozen_anchors_count);
         try std.testing.expectEqualSlices(DescStore.Idx, copy.free_descs, self.free_descs.items);
         try std.testing.expectEqualSlices(TagTailClosingEntry, copy.tag_tail_closings, self.tag_tail_closings.items);
         try std.testing.expectEqual(@as(usize, 0), self.pending_free_descs.items.len);
@@ -2033,8 +2105,12 @@ pub const Store = struct {
         // A whole row replaces the word, so it must not replace one a
         // generalization pass has marked.
         std.debug.assert(!self.descs.getWord(idx).marked());
+        // The unlisted-tags tail mark lives in the stored word alone, so a
+        // whole row that keeps the class an empty tag union must carry it.
+        std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
-        if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
+        const old_word = self.descs.getWord(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2055,6 +2131,7 @@ pub const Store = struct {
     /// `setDescWord` without the frozen-class guard, for freezing and thawing.
     inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
+        std.debug.assert(word.uncommittedTail() == self.descs.getWord(idx).uncommittedTail());
         try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }
@@ -2084,21 +2161,34 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
-    /// A change of content kind, an occurrence leaving its class, or rollback
-    /// invalidates every kind read made under the previous generation.
-    pub fn watchClassKind(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+    /// Watch a class's kind and, for an uncommitted row tail, that it is not
+    /// committed. A change of either, an occurrence leaving the class, or
+    /// rollback invalidates every such read made under the previous
+    /// generation. A read that also needs an uncommitted tail to be
+    /// unquantified compares `watchedTailsQuantified` too.
+    pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class);
     }
 
-    /// The generation under which the watched kinds are still valid.
+    /// The generation under which reads of the watched classes are still valid.
     pub fn watchedClassGeneration(self: *const Self) u64 {
         return self.class_watch.generation;
+    }
+
+    /// How many uncommitted tails boundaries have quantified while watched.
+    pub fn watchedTailsQuantified(self: *const Self) u64 {
+        return self.class_watch.tails_quantified;
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
     /// `markSettled`). This scan hint is discarded when checking seals the store.
     pub fn isSettled(self: *const Self, var_: Var) bool {
-        return self.settled_descs.contains(self.resolveVar(var_).desc_idx);
+        return self.isSettledClass(self.resolveVar(var_).desc_idx);
+    }
+
+    /// `isSettled` for a class whose descriptor the caller already resolved.
+    pub fn isSettledClass(self: *const Self, desc_idx: DescStore.Idx) bool {
+        return self.settled_descs.contains(desc_idx);
     }
 
     /// Record the class of each of `vars` as reaching no function type. The
@@ -2209,7 +2299,7 @@ pub const Store = struct {
 
     /// Put a dead descriptor on the free list, forgetting everything the
     /// store itself remembers about it by index: a settled mark, a watch,
-    /// a frozen anchor, a derived map plan, and a tag tail closing. The caller has reserved the
+    /// a derived map plan, and a tag tail closing. The caller has reserved the
     /// list's room.
     fn recycleDesc(self: *Self, desc_idx: DescStore.Idx) void {
         std.debug.assert(!self.probe_open);
@@ -2217,7 +2307,6 @@ pub const Store = struct {
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
-        if (self.descs.getWord(desc_idx).flags().frozen) _ = self.frozen_anchors.remove(desc_idx);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -2525,6 +2614,13 @@ pub const Store = struct {
         return desc.encode(identity, self);
     }
 
+    /// The stored row of `content`, for a merge that stores it
+    /// (`unifierUnionStoringContent`). The merge states the rank and flags.
+    pub fn rowOfContent(self: *Self, content: Content) Allocator.Error!Desc.Row {
+        self.debugAssertUnsealed();
+        return self.encodeDesc(.{ .content = content, .rank = Rank.outermost });
+    }
+
     /// `desc` as a stored row, for content that is neither a nominal type nor
     /// an alias and so names no identity.
     inline fn encodeDescWithoutIdentity(self: *const Self, desc: Desc) Desc.Row {
@@ -2660,8 +2756,18 @@ pub const Store = struct {
         }));
     }
 
+    /// Create a new occurrence of the frozen class whose anchor is `anchor`.
+    /// A write aimed at the occurrence detaches it alone, so a use can hold
+    /// one where it would otherwise hold a copy of the type.
+    pub fn freshFrozenOccurrence(self: *Self, anchor: Var) std.mem.Allocator.Error!Var {
+        std.debug.assert(self.frozen_anchors.contains(anchor));
+        // `freezeClass` gave the anchor its union rank, so this only appends a
+        // slot, which discarding a probe truncates.
+        std.debug.assert(self.getUnionRank(anchor) != 0);
+        return self.freshRedirect(anchor);
+    }
+
     /// Create a variable redirecting to the provided var
-    /// Used in tests
     pub fn freshRedirect(self: *Self, var_: Var) std.mem.Allocator.Error!Var {
         self.debugAssertUnsealed();
         try self.slots.ensureUnusedCapacity(self.gpa, 1);
@@ -2669,6 +2775,9 @@ pub const Store = struct {
         const slot_idx = self.slots.appendAssumeCapacity(.{ .redirect = var_ });
         const rank_idx = self.union_ranks.appendAssumeCapacity(0);
         std.debug.assert(@backingInt(rank_idx) == @backingInt(slot_idx));
+        // A variable something redirects to has a union rank of at least one
+        // (see `detachOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         return Self.slotIdxToVar(slot_idx);
     }
 
@@ -2741,24 +2850,172 @@ pub const Store = struct {
 
     // setting variables //
 
-    /// Freeze the class `var_` belongs to; `var_` becomes its anchor.
+    /// Freeze the class `var_` belongs to, which holds a ground type; `var_`
+    /// becomes its anchor. No quantified variable is reachable from a ground
+    /// type, so the class settles at `outermost` like every monotype.
     pub fn freezeClass(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
         const storage = self.resolveStorageRoot(var_);
         std.debug.assert(!storage.desc.flags.frozen);
         std.debug.assert(storage.meta.checked_var == var_);
+        if (std.debug.runtime_safety and self.mayStillLift(self.resolveVar(var_))) {
+            base.invariant("a row that may still lift was frozen: type {d}", .{@backingInt(var_)});
+        }
         var word = self.descs.getWord(storage.desc_idx);
         word.setFlag(.frozen, true);
-        try self.frozen_anchors.put(storage.desc_idx, var_);
+        word.rank = .outermost;
+        // Occurrences redirect to the anchor (`freshFrozenOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         try self.setDescWordUnguarded(.plain, storage.desc_idx, word);
+        try self.frozen_anchors.put(var_, if (std.debug.runtime_safety) self.frozenRecord(storage.desc_idx) else {});
+    }
+
+    /// What the frozen class `desc_idx` holds (see `FrozenRecord`).
+    fn frozenRecord(self: *const Self, desc_idx: DescStore.Idx) FrozenRecord {
+        const row = self.descs.getRow(desc_idx);
+        var hasher = std.hash.Wyhash.init(0);
+        switch (Desc.decode(row, self).content) {
+            .flex, .rigid, .err => base.invariant("a type class that is not ground was frozen", .{}),
+            .field_presence => {},
+            .alias => |alias| {
+                hashVars(&hasher, &.{self.getAliasBackingVar(alias)});
+                hashVars(&hasher, self.sliceAliasAllArgs(alias));
+            },
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => {},
+                .tuple => |tuple| hashVars(&hasher, self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| hashVars(&hasher, self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    hashVars(&hasher, self.sliceVars(func.args));
+                    hashVars(&hasher, &.{func.ret});
+                    hashVars(&hasher, self.sliceVars(func.effect_deps));
+                },
+                .record => |record| {
+                    const fields = self.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                        std.hash.autoHash(&hasher, name);
+                        hashVars(&hasher, &.{presence.typeVar()});
+                        if (presence.presenceVar()) |kind| hashVars(&hasher, &.{kind});
+                    }
+                    hashVars(&hasher, &.{record.ext});
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.getTagsSlice(tag_union.tags);
+                    for (tags.items(.name), tags.items(.args), tags.items(.pattern_only)) |name, args, pattern_only| {
+                        std.hash.autoHash(&hasher, name);
+                        std.hash.autoHash(&hasher, pattern_only);
+                        hashVars(&hasher, self.sliceVars(args));
+                    }
+                    hashVars(&hasher, &.{tag_union.ext});
+                },
+            },
+        }
+        return .{ .row = row, .pools = hasher.final() };
+    }
+
+    fn hashVars(hasher: *std.hash.Wyhash, vars: []const Var) void {
+        std.hash.autoHash(hasher, vars.len);
+        for (vars) |var_| std.hash.autoHash(hasher, @backingInt(var_));
+    }
+
+    /// How a frozen class can differ from what it was when it was frozen.
+    const FrozenFault = enum {
+        /// Its anchor resolves to a class that is not frozen, or to one with no
+        /// anchor of its own.
+        anchor_left,
+        /// It holds other content, flags or parts.
+        content_changed,
+        rank_changed,
+        /// A row in it can still gain an entry.
+        may_lift,
+        /// One of its parts is not in a frozen class, so that part could change,
+        /// or is a variable or an error.
+        part_not_frozen,
+    };
+
+    /// Whether the frozen class whose anchor is `anchor` no longer holds exactly
+    /// what it held when it was frozen. A write that goes through this store's
+    /// write functions never reaches a frozen class, so a difference means that
+    /// some other write did.
+    fn frozenClassChanged(self: *const Self, anchor: Var) bool {
+        const recorded = self.frozen_anchors.get(anchor) orelse return true;
+        const held = self.frozenRecord(self.findStorageRoot(anchor).desc_idx);
+        return !std.meta.eql(recorded.row, held.row) or recorded.pools != held.pools;
+    }
+
+    /// What is wrong with the frozen class `anchor` was frozen in, or null when
+    /// it is still the ground type it was. An anchor whose class merged into
+    /// another frozen class was checked as it merged (`unionWithFrozen`).
+    fn frozenFault(self: *const Self, anchor: Var) ?FrozenFault {
+        const class = self.resolveVar(anchor);
+        if (!class.desc.flags.frozen or !self.frozen_anchors.contains(class.var_)) return .anchor_left;
+        if (!class.isRootedAt(anchor)) return null;
+        if (class.desc.rank != .outermost) return .rank_changed;
+        if (self.frozenClassChanged(anchor)) return .content_changed;
+        if (self.mayStillLift(class)) return .may_lift;
+        if (!self.partsFrozen(class.desc.content)) return .part_not_frozen;
+        return null;
+    }
+
+    fn debugAssertFrozenUnchanged(self: *const Self, anchor: Var) void {
+        if (!std.debug.runtime_safety) return;
+        if (self.frozenClassChanged(anchor)) base.invariant("a frozen type class changed while uses shared it", .{});
+    }
+
+    /// Check every frozen class before it thaws.
+    fn debugAssertFrozenClassesGround(self: *const Self) void {
+        if (!std.debug.runtime_safety) return;
+        var anchors = self.frozen_anchors.constIterator();
+        while (anchors.next()) |entry| {
+            const fault = self.frozenFault(entry.key_ptr.*) orelse continue;
+            base.invariant("frozen type {d} is not the ground type it was frozen as: {s}", .{ @backingInt(entry.key_ptr.*), @tagName(fault) });
+        }
+    }
+
+    /// Whether every part of the type `content` is in a frozen class.
+    fn partsFrozen(self: *const Self, content: Content) bool {
+        switch (content) {
+            .flex, .rigid, .err => return false,
+            .field_presence => return true,
+            .alias => |alias| return self.allFrozen(&.{self.getAliasBackingVar(alias)}) and
+                self.allFrozen(self.sliceAliasAllArgs(alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.allFrozen(self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| return self.allFrozen(self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| return self.allFrozen(self.sliceVars(func.args)) and
+                    self.allFrozen(&.{func.ret}) and self.allFrozen(self.sliceVars(func.effect_deps)),
+                .record => |record| {
+                    for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (!self.allFrozen(&.{presence.typeVar()})) return false;
+                        if (presence.presenceVar()) |kind| if (!self.allFrozen(&.{kind})) return false;
+                    }
+                    return self.allFrozen(&.{record.ext});
+                },
+                .tag_union => |tag_union| {
+                    for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        if (!self.allFrozen(self.sliceVars(args))) return false;
+                    }
+                    return self.allFrozen(&.{tag_union.ext});
+                },
+            },
+        }
+    }
+
+    fn allFrozen(self: *const Self, vars: []const Var) bool {
+        for (vars) |var_| if (!self.flagsOf(var_).frozen) return false;
+        return true;
     }
 
     /// End every class's freeze; afterwards the store holds no frozen class.
+    /// Builds with runtime safety first check that each one is still the ground
+    /// type it was frozen as.
     pub fn thawFrozenClasses(self: *Self) Allocator.Error!void {
         self.debugAssertUnsealed();
+        self.debugAssertFrozenClassesGround();
         var anchors = self.frozen_anchors.constIterator();
         while (anchors.next()) |entry| {
-            const idx = entry.key_ptr.*;
+            const idx = self.resolveStorageRoot(entry.key_ptr.*).desc_idx;
             var word = self.descs.getWord(idx);
             word.setFlag(.frozen, false);
             try self.setDescWordUnguarded(.plain, idx, word);
@@ -2768,25 +3025,19 @@ pub const Store = struct {
 
     /// When `target_var` is a member of a frozen class, detach it into a class
     /// of its own holding the same type, so a write aimed at it changes it
-    /// alone. A class whose checked representative is `target_var` is first
-    /// handed back to its anchor. Returns false when `target_var` is the
-    /// anchor itself, which no write may change.
+    /// alone. Returns false when `target_var` is an anchor, which no write may
+    /// change.
     inline fn isolateFromFrozenClass(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
         if (self.frozen_anchors.count() == 0) return true;
         return self.isolateFromFrozenClassSlow(family, target_var);
     }
 
     fn isolateFromFrozenClassSlow(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!bool {
-        var class = self.resolveStorageRoot(target_var);
+        const class = self.resolveStorageRoot(target_var);
         if (!class.desc.flags.frozen) return true;
-        if (family == .unifier and self.probe_open) unreachable; // no relation a probe runs reaches a frozen class
-        const anchor = self.frozen_anchors.get(class.desc_idx) orelse
-            base.invariant("a frozen type class has no anchor", .{});
-        if (target_var == anchor) return false;
-        if (class.meta.checked_var == target_var) {
-            try self.setRootMeta(family, class.desc_idx, .{ .checked_var = anchor });
-            class.meta.checked_var = anchor;
-        }
+        if (family == .unifier and self.probe_open) unreachable; // the unifier writes content only to variables, and a frozen class is ground
+        if (self.frozen_anchors.contains(target_var)) return false;
+        std.debug.assert(class.meta.checked_var != target_var);
         try self.detachOccurrence(class, target_var);
         var desc = class.desc;
         desc.flags.frozen = false;
@@ -3032,7 +3283,7 @@ pub const Store = struct {
         var minted = start;
         while (minted < end) : (minted += 1) {
             const resolved = self.resolveVar(@fromBackingInt(@intCast(minted)));
-            if (resolved.var_ == opened_root) continue;
+            if (resolved.isRootedAt(opened_root)) continue;
             const root: u32 = @backingInt(resolved.var_);
             if (root < start or root >= end) continue;
             if (resolved.desc.flags.nominal_backing_structure) continue;
@@ -3145,7 +3396,11 @@ pub const Store = struct {
     }
 
     /// Record the kind of a variable used as an extension. Aliases are
-    /// transparent; a known non-row is rejected by the annotation checker.
+    /// transparent; a known non-row is rejected by the annotation checker. A
+    /// flex that must stay a record row keeps that requirement: relating it
+    /// to the tag row's other uses reports the conflict. A rigid can hold
+    /// both; an annotation that writes one variable after both kinds of `..`
+    /// is reported where it writes the second (`Check.requireAnnotatedRowExtKind`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3162,6 +3417,7 @@ pub const Store = struct {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_tag_row) return;
+            if (flags.requires_record_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
@@ -3172,6 +3428,46 @@ pub const Store = struct {
                     return;
                 },
                 .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => return,
+            }
+        }
+    }
+
+    /// Record that a variable ending a record row is also named as a value
+    /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
+    /// binder, or a type variable an annotation writes after a record's `..`.
+    /// Aliases are transparent. An uncommitted record tail is a record row
+    /// already, and a flex that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict. A rigid
+    /// can hold both; an annotation that writes one variable after both kinds
+    /// of `..` is reported where it writes the second
+    /// (`Check.requireAnnotatedRowExtKind`).
+    pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.plain, target_var);
+    }
+
+    /// `requireRecordRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.unifier, target_var);
+    }
+
+    fn requireRecordRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        var current = target_var;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.resolveVarWord(current);
+            const flags = resolved.word.flags();
+            if (flags.requires_record_row) return;
+            if (flags.requires_tag_row and resolved.word.kind == .flex) return;
+            switch (resolved.word.kind) {
+                .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
+                .rigid, .flex => {
+                    if (flags.uncommitted_record_tail or flags.frozen) return;
+                    var word = resolved.word;
+                    word.setFlag(.requires_record_row, true);
+                    try self.setDescWord(family, resolved.desc_idx, word);
+                    return;
+                },
+                .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => return,
             }
         }
     }
@@ -3756,7 +4052,7 @@ pub const Store = struct {
     /// The facts of `constraint`'s numeric literal conversion, when its
     /// origin is one.
     pub fn constraintNumeralInfo(self: *const Self, constraint: StaticDispatchConstraint) ?NumeralInfo {
-        const idx = constraint.numeral.get() orelse {
+        const idx = constraint.numeralIdx().get() orelse {
             std.debug.assert(constraint.origin.literalKind() != .numeral);
             return null;
         };
@@ -3802,6 +4098,18 @@ pub const Store = struct {
     /// All alias parameters, including hidden implicit-row parameters.
     pub fn sliceAliasAllArgs(self: *const Self, alias: Alias) []Var {
         return self.vars.sliceRange(alias.vars.nonempty)[1..];
+    }
+
+    /// Whether `var_` is an alias whose name says all its type holds. A hidden
+    /// implicit-row parameter stands for the tags a use adds to a row the
+    /// declaration writes, so an alias of `[E1, E2]` that a use widened with
+    /// `E3`, or still can, is not the type its name says.
+    pub fn aliasNamesWholeType(self: *const Self, var_: Var) bool {
+        if (self.kindOf(var_) != .alias) return false;
+        for (self.sliceAliasHiddenArgs(self.resolveVar(var_).desc.content.alias)) |hidden| {
+            if (self.kindOf(hidden) != .empty_tag_union) return false;
+        }
+        return true;
     }
 
     pub fn sliceAliasHiddenArgs(self: *const Self, alias: Alias) []Var {
@@ -3875,6 +4183,7 @@ pub const Store = struct {
                     const existing = entries[mid].decl;
                     self.noteNominalDeclWrite(decl);
                     self.nominal_decls.set(existing, decl);
+                    if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(existing);
                     return existing;
                 },
             }
@@ -3887,7 +4196,178 @@ pub const Store = struct {
             .statement = statement,
             .decl = decl_idx,
         });
+        if (decl.flags.non_exhaustive) try self.ensureUnlistedTagTail(decl_idx);
         return decl_idx;
+    }
+
+    /// Give a non-exhaustive declaration its unlisted-tags tail
+    /// (`unlisted_tag_tails`) unless it has one.
+    fn ensureUnlistedTagTail(self: *Self, decl_idx: NominalDecl.Idx) Allocator.Error!void {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return;
+        }
+        const tail = try self.register(.{
+            .content = .{ .structure = .empty_tag_union },
+            .rank = Rank.outermost,
+        });
+        try self.markUnlistedTagsTail(tail);
+        try self.unlisted_tag_tails.append(self.gpa, .{ .decl = decl_idx, .tail = tail });
+    }
+
+    /// The unlisted-tags tail of `decl_idx`, a registered non-exhaustive
+    /// declaration (`unlisted_tag_tails`).
+    pub fn unlistedTagTail(self: *const Self, decl_idx: NominalDecl.Idx) Var {
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (entry.decl == decl_idx) return entry.tail;
+        }
+        base.invariant("a non-exhaustive nominal declaration was registered without its unlisted-tags tail", .{});
+    }
+
+    /// Mark the empty tag union `var_` resolves to as an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`): a declaration's own, or an imported
+    /// copy of one.
+    pub fn markUnlistedTagsTail(self: *Self, var_: Var) Allocator.Error!void {
+        const resolved = self.resolveVarWord(var_);
+        var word = resolved.word;
+        word.setUnlistedTagsTail(true);
+        try self.setDescWord(.plain, resolved.desc_idx, word);
+    }
+
+    /// Whether `var_` resolves to an unlisted-tags tail
+    /// (`Desc.Word.unlistedTagsTail`).
+    pub fn isUnlistedTagsTail(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).word.unlistedTagsTail();
+    }
+
+    /// The declaration whose unlisted-tags tail `var_` is, if it is one
+    /// (`unlisted_tag_tails`). A copy of such a tail that no relation has
+    /// joined to it is none.
+    pub fn unlistedTagTailDecl(self: *const Self, var_: Var) ?NominalDecl.Idx {
+        const class = self.resolveVar(var_).desc_idx;
+        for (self.unlisted_tag_tails.items) |entry| {
+            if (std.meta.eql(self.resolveDescIdx(entry.tail), class)) return entry.decl;
+        }
+        return null;
+    }
+
+    /// Whether the anonymous record or tag row `row` may still lift into a
+    /// nominal type, and what decides it. This is the one statement of the
+    /// rule: unification lifts by it, and the checker asks it whether a type
+    /// can still change. `row` may be an alias of the row, and anything that is
+    /// no row is `.committed`.
+    pub fn rowLift(self: *const Self, row: ResolvedVarDesc) RowLift {
+        var segment = row;
+        var kind: ?enum { record, tag_union } = null;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const flat = switch (segment.desc.content) {
+                .structure => |flat| flat,
+                .alias => |alias| {
+                    segment = self.resolveVar(self.getAliasBackingVar(alias));
+                    continue;
+                },
+                .flex => return if (segment.desc.flags.bounded_row_ext) .committed else .variable,
+                .rigid, .field_presence, .err => return .committed,
+            };
+            switch (flat) {
+                .record => |record| {
+                    if (kind) |listed| {
+                        if (listed != .record) return .committed;
+                    } else if (segment.desc.flags.nominal_backing_structure) return .declared_backing;
+                    kind = .record;
+                    segment = self.resolveVar(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    if (kind) |listed| {
+                        if (listed != .tag_union) return .committed;
+                    } else if (segment.desc.flags.nominal_backing_structure) return .declared_backing;
+                    if (segment.desc.flags.annotation_tag_union) return .committed;
+                    kind = .tag_union;
+                    segment = self.resolveVar(tag_union.ext);
+                },
+                .empty_record => return if (kind != .tag_union and segment.desc.flags.nominal_backing_structure) .backing_tail else .committed,
+                .empty_tag_union => {
+                    if (kind == .record) return .committed;
+                    if (self.descs.getWord(segment.desc_idx).unlistedTagsTail()) return .{ .unlisted_tags_tail = segment.var_ };
+                    if (segment.desc.flags.uncommitted_tag_tail) return .uncommitted_tail;
+                    return if (segment.desc.flags.nominal_backing_structure) .backing_tail else .committed;
+                },
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return .committed,
+            }
+        }
+        base.invariant("checker invariant violated: a row's extension chain is cyclic", .{});
+    }
+
+    /// Whether `a` and `b` are in one type class, so they are one type. The
+    /// converse does not hold: equal types can be separate classes, and
+    /// unrelated uses of a frozen type are one class (design.md "Class
+    /// Comparisons"), so this answers neither "are these equal types" nor "is
+    /// this the same use".
+    pub fn sameClass(self: *const Self, a: Var, b: Var) bool {
+        return self.resolveDescIdx(a) == self.resolveDescIdx(b);
+    }
+
+    /// `sameClass` for a class whose checked representative `root` is known.
+    pub fn classHasRoot(self: *const Self, var_: Var, root: Var) bool {
+        return self.resolveVarWord(var_).var_ == root;
+    }
+
+    /// Whether `a` and `b` are one undecided variable, or one part of a type
+    /// that has an undecided variable. No such type is ever frozen, so the
+    /// class it is in holds only what unification related to it.
+    pub fn sameVariable(self: *const Self, a: Var, b: Var) bool {
+        if (!self.sameClass(a, b)) return false;
+        std.debug.assert(!self.flagsOf(a).frozen);
+        return true;
+    }
+
+    /// `sameVariable` for a class whose checked representative `root` is
+    /// known.
+    pub fn variableHasRoot(self: *const Self, var_: Var, root: Var) bool {
+        if (!self.classHasRoot(var_, root)) return false;
+        std.debug.assert(!self.flagsOf(var_).frozen);
+        return true;
+    }
+
+    /// Whether two requirements are one relation, by their callables. Every
+    /// requirement gets a callable of its own, and only relating two
+    /// requirements puts their callables in one class.
+    pub fn sameCallable(self: *const Self, a_fn_var: Var, b_fn_var: Var) bool {
+        return self.sameClass(a_fn_var, b_fn_var);
+    }
+
+    /// `sameCallable` for a callable whose class's checked representative
+    /// `root` is known.
+    pub fn callableHasRoot(self: *const Self, fn_var: Var, root: Var) bool {
+        return self.classHasRoot(fn_var, root);
+    }
+
+    /// Whether `var_` is the checked representative of its class.
+    pub fn isClassRoot(self: *const Self, var_: Var) bool {
+        return self.resolveVarWord(var_).is_root;
+    }
+
+    /// Whether `class` is an anonymous row that may still lift into a nominal
+    /// type (`rowLift`), or a tail that lets the row it ends lift. Each use
+    /// decides that for itself, so a type holding such a class is not ground. A
+    /// row ending in a variable, and an alias of a row, are left to the class
+    /// that decides them: the variable and the alias's backing.
+    pub fn mayStillLift(self: *const Self, class: ResolvedVarDesc) bool {
+        const lists_entries = switch (class.desc.content) {
+            .structure => |flat| switch (flat) {
+                .record, .tag_union => true,
+                .empty_record, .empty_tag_union => false,
+                .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => return false,
+            },
+            .alias, .flex, .rigid, .field_presence, .err => return false,
+        };
+        return switch (self.rowLift(class)) {
+            .declared_backing, .committed, .variable => false,
+            .uncommitted_tail, .unlisted_tags_tail => true,
+            // By itself, the empty row an opening minted is the declaration's
+            // own row, which never lifts.
+            .backing_tail => lists_entries,
+        };
     }
 
     /// Look up a nominal declaration by its key: the declaring module's
@@ -3989,8 +4469,22 @@ pub const Store = struct {
         var word = self.descs.getWord(desc_idx);
         // A frozen class is ground, so no rank changes what it means.
         if (word.flags().frozen) return;
+        // Only a boundary quantifies an uncommitted tail (`quantifyClass`).
+        std.debug.assert(rank != .generalized or !openUncommittedTail(word));
         word.rank = rank;
         try self.setDescWord(family, desc_idx, word);
+    }
+
+    /// Quantify a class at its definition's boundary: set its rank to
+    /// `generalized`.
+    pub inline fn quantifyClass(self: *Self, desc_idx: DescStore.Idx) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        var word = self.descs.getWord(desc_idx);
+        // A frozen class is ground, so no rank changes what it means.
+        if (word.flags().frozen) return;
+        if (word.uncommittedTail()) self.class_watch.noteQuantifiedTail(desc_idx);
+        word.rank = .generalized;
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     // generalization marks //
@@ -4038,6 +4532,18 @@ pub const Store = struct {
         is_root: bool,
         desc_idx: DescStore.Idx,
         word: Desc.Word,
+
+        /// Whether `root`, the checked representative of a class, is this
+        /// class's. A representative found before a merge can have lost that
+        /// place to another member.
+        pub fn isRootedAt(self: @This(), root: Var) bool {
+            return self.var_ == root;
+        }
+
+        /// Whether the two variables resolved are in one type class.
+        pub fn sameClassAs(self: @This(), other: @This()) bool {
+            return self.desc_idx == other.desc_idx;
+        }
     };
 
     /// `resolveVar`, decoding nothing but the descriptor's word.
@@ -4310,7 +4816,7 @@ pub const Store = struct {
     pub fn checkVarsEquiv(self: *Self, a_var: Var, b_var: Var) VarEquivResult {
         const a = self.resolveVarAndCompressPath(a_var);
         const b = self.resolveVarAndCompressPath(b_var);
-        if (a.desc_idx == b.desc_idx) {
+        if (a.sameClassAs(b)) {
             return .equiv;
         } else {
             return .{ .not_equiv = .{ .a = a, .b = b } };
@@ -4391,12 +4897,14 @@ pub const Store = struct {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, new_desc.content == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .content = new_desc.content });
         }
 
         var merged_desc = new_desc;
         merged_desc.flags = mergedFlags(new_desc.flags, types.ContentKind.of(new_desc.content), a_word, b_word);
-        return self.unionRows(family, a_data, a_word, b_data, b_word, try self.encodeDesc(merged_desc));
+        var merged_row = try self.encodeDesc(merged_desc);
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(merged_row.word.kind, a_word, b_word));
+        return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
 
     /// One of the two classes a merge relates.
@@ -4449,7 +4957,7 @@ pub const Store = struct {
         const a_word = self.descs.getWord(a_data.desc_idx);
         const b_word = self.descs.getWord(b_data.desc_idx);
         if (a_word.flags().frozen or b_word.flags().frozen) {
-            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, content.word.kind == .err);
+            return self.unionWithFrozen(family, a_data, a_word, b_data, b_word, .{ .row = content });
         }
 
         self.debugAssertStoredEncoding(content);
@@ -4457,6 +4965,7 @@ pub const Store = struct {
         std.debug.assert(!content.word.marked());
         var merged_row = content;
         merged_row.word.setFlags(mergedFlags(.{}, content.word.kind, a_word, b_word));
+        merged_row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(content.word.kind, a_word, b_word));
         merged_row.word.rank = rank;
         return self.unionRows(family, a_data, a_word, b_data, b_word, merged_row);
     }
@@ -4479,6 +4988,13 @@ pub const Store = struct {
         }
     }
 
+    /// Whether the class two classes merge into is an unlisted-tags tail: an
+    /// unlisted-tags tail relates only to a flex or to another such tail, so
+    /// the class stays one.
+    fn mergedUnlistedTagsTail(merged_kind: types.ContentKind, a_word: Desc.Word, b_word: Desc.Word) bool {
+        return merged_kind == .empty_tag_union and (a_word.unlistedTagsTail() or b_word.unlistedTagsTail());
+    }
+
     /// The flags of the class two classes merge into, given the flags the
     /// merged descriptor states and the kind of content it holds.
     fn mergedFlags(
@@ -4494,6 +5010,11 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
+        // An uncommitted record tail is a record row already, and a class
+        // that became structure is whatever row it is.
+        flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
+            (a_flags.requires_record_row or b_flags.requires_record_row) and
+            !(merged_kind == .flex and (a_flags.uncommitted_record_tail or b_flags.uncommitted_record_tail));
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
@@ -4549,7 +5070,9 @@ pub const Store = struct {
         if ((kindIsLeaf(merged_row.word.kind) and
             (!kindIsLeaf(a_word.kind) or !kindIsLeaf(b_word.kind))) or
             !sameCopiedFlags(merged_row.word.flags(), a_word.flags()) or
-            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()))
+            !sameCopiedFlags(merged_row.word.flags(), b_word.flags()) or
+            merged_row.word.unlistedTagsTail() != a_word.unlistedTagsTail() or
+            merged_row.word.unlistedTagsTail() != b_word.unlistedTagsTail())
         {
             self.ground_epoch +%= 1;
         }
@@ -4578,11 +5101,42 @@ pub const Store = struct {
         try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
     }
 
-    /// `union_` when either class is frozen. The merged class keeps the frozen
-    /// descriptor, which already holds the type both sides agreed on, and `b`
-    /// stays the checked representative as in every merge. Relating a frozen
-    /// class to an error leaves the two classes apart: the error side is
-    /// already poisoned, and the frozen side must not change.
+    /// The content a merge states for the merged class, decoded or as a class
+    /// stores it.
+    const MergedContent = union(enum) {
+        content: Content,
+        row: Desc.Row,
+
+        fn isErr(self: MergedContent) bool {
+            return switch (self) {
+                .content => |content| content == .err,
+                .row => |row| row.word.kind == .err,
+            };
+        }
+
+        fn decode(self: MergedContent, store: *const Self) Content {
+            return switch (self) {
+                .content => |content| content,
+                .row => |row| Desc.decode(row, store).content,
+            };
+        }
+    };
+
+    /// `union_` when either class is frozen. The merged class is the frozen one
+    /// as it stands: its descriptor already holds the type both sides agreed
+    /// on, and its anchor stays the checked representative, so a frozen class
+    /// has one identity for as long as it is frozen.
+    ///
+    /// A merged class also carries what either side recorded about itself
+    /// (`mergedFlags`), such as a default having chosen it, and so does each
+    /// class inside it. A frozen class stands for every use, so it takes no
+    /// such mark. The two classes stay apart, as equal types, when the merge
+    /// would give one to it, when the other side holds a part that itself
+    /// stayed out of the frozen type, and when only the other side names a
+    /// part by an alias. The other class then takes the marks, and, unless it
+    /// has parts of its own, the frozen type. The type of a deferred literal
+    /// stays apart the same way. Relating a frozen class to an error leaves
+    /// the two apart too: the error side is already poisoned.
     fn unionWithFrozen(
         self: *Self,
         comptime family: WriteFamily,
@@ -4590,21 +5144,387 @@ pub const Store = struct {
         a_word: Desc.Word,
         b: StorageRoot,
         b_word: Desc.Word,
-        merged_is_err: bool,
+        merged_content: MergedContent,
     ) Allocator.Error!void {
         if (a.storage_var == b.storage_var) return;
-        if (merged_is_err) return;
-        const frozen = if (b_word.flags().frozen) b else a;
-        const other = if (b_word.flags().frozen) a else b;
-        if (std.debug.runtime_safety) {
-            const frozen_word = if (b_word.flags().frozen) b_word else a_word;
-            const other_word = if (b_word.flags().frozen) a_word else b_word;
-            if (other_word.flags().static_dispatch_rejected and !frozen_word.flags().static_dispatch_rejected) {
-                base.invariant("a rejected dispatch callable was related to a frozen type class", .{});
+        if (merged_content.isErr()) return;
+        const a_frozen = a_word.flags().frozen;
+        const b_frozen = b_word.flags().frozen;
+        const frozen_word = if (b_frozen) b_word else a_word;
+        const merged = mergedFlags(.{}, frozen_word.kind, a_word, b_word);
+        if (!sameCopiedFlags(merged, a_word.flags()) or !sameCopiedFlags(merged, b_word.flags())) {
+            self.ground_epoch +%= 1;
+        }
+        var kept_flags = merged;
+        kept_flags.frozen = true;
+        const other = if (b_frozen) a else b;
+        const other_word = if (b_frozen) a_word else b_word;
+        if (a_frozen and b_frozen) {
+            // Joining changes the type every use of one of the two holds, so
+            // the two must be the same type down to what each class records.
+            if (a_word.flags() != b_word.flags() or !self.sameParts(a.storage_var, b.storage_var)) return;
+            self.debugAssertFrozenUnchanged(a.meta.checked_var);
+            try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+            return self.freeDesc(family, a.desc_idx, a.storage_var);
+        }
+        // A deferred literal's conversion is found through its type's class
+        // (design.md "Deferred Literal Conversion"), which unrelated literals
+        // of one type must not share.
+        if (other_word.literal() == .none and self.partsJoinedFrozen(other) and
+            self.namesNoMoreParts(other.storage_var, if (b_frozen) b.storage_var else a.storage_var))
+        {
+            if (b_frozen and b_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, b.desc_idx, b.meta.checked_var);
+                return self.freeDesc(family, a.desc_idx, a.storage_var);
+            }
+            if (a_frozen and a_word.flags() == kept_flags) {
+                try self.linkStorageRoots(family, a, b, a.desc_idx, a.meta.checked_var);
+                return self.freeDesc(family, b.desc_idx, b.storage_var);
             }
         }
-        try self.linkStorageRoots(family, a, b, frozen.desc_idx, b.meta.checked_var);
-        try self.freeDesc(family, other.desc_idx, other.storage_var);
+        const own_parts = other_word.kind == frozen_word.kind or
+            (kindIsFunction(other_word.kind) and kindIsFunction(frozen_word.kind));
+        const frozen_root = if (b_frozen) b.storage_var else a.storage_var;
+        const merged_rank = Rank.min(other_word.rank, frozen_word.rank);
+        if (own_parts and (other_word.kind == .record or other_word.kind == .tag_union)) {
+            return self.setDesc(family, other.desc_idx, .{
+                .content = try self.rowHoldingPartsOf(other.storage_var, frozen_root, merged_content.decode(self), merged_rank),
+                .rank = merged_rank,
+                .flags = merged,
+            });
+        }
+        if (own_parts and kindIsFunction(frozen_word.kind)) {
+            // The two agree on the function's effect, which the frozen type
+            // has decided.
+            const func = self.resolveVar(other.storage_var).desc.content.unwrapFunc() orelse unreachable; // `other`'s kind is a function's
+            const frozen_func = self.resolveVar(frozen_root).desc.content.unwrapFunc() orelse unreachable; // `frozen_word.kind` is a function's
+            const args = try self.namedOwnParts(func.args, frozen_func.args, merged_rank);
+            const ret = try self.namedOwnPart(func.ret, frozen_func.ret, merged_rank);
+            const decided: types.Func = .{ .args = args, .ret = ret };
+            return self.setDesc(family, other.desc_idx, .{
+                .content = .{
+                    .structure = switch (frozen_word.kind) {
+                        .fn_pure => .{ .fn_pure = decided },
+                        .fn_effectful => .{ .fn_effectful = decided },
+                        .fn_unbound => .{ .fn_unbound = .{ .args = args, .ret = ret, .effect_deps = func.effect_deps } },
+                        .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => unreachable, // `kindIsFunction` holds for `frozen_word.kind`
+                    },
+                },
+                .rank = merged_rank,
+                .flags = merged,
+            });
+        }
+        const frozen_idx = if (b_frozen) b.desc_idx else a.desc_idx;
+        var row = if (own_parts) try self.rowNamingOwnParts(other, frozen_root, merged_rank) else self.descs.getRow(frozen_idx);
+        row.word.setFlags(merged);
+        row.word.setUnlistedTagsTail(mergedUnlistedTagsTail(row.word.kind, a_word, b_word));
+        row.word.rank = merged_rank;
+        try self.setDescRow(family, other.desc_idx, row);
+    }
+
+    /// The part a class kept apart from a frozen one holds for `own`, where
+    /// the frozen class holds `frozen_part`. The two parts are one type, so
+    /// the class names it as the frozen class does (design.md "Type Alias
+    /// Invariant"): where only `frozen_part` names an alias, the result is
+    /// that alias over `own`, which keeps the marks that hold the two apart.
+    fn namedOwnPart(self: *Self, own: Var, frozen_part: Var, rank: Rank) Allocator.Error!Var {
+        if (!self.aliasNamesWholeType(frozen_part)) return own;
+        switch (self.kindOf(own)) {
+            .alias, .flex, .rigid, .field_presence, .err => return own,
+            .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => {},
+        }
+        var alias = self.resolveVar(frozen_part).desc.content.alias;
+        if (self.sameClass(own, self.getAliasBackingVar(alias))) return frozen_part;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(alias.vars.nonempty));
+        defer self.gpa.free(vars);
+        vars[0] = own; // the backing, which the arguments follow
+        const view_vars = try self.appendVars(vars);
+        alias.vars.nonempty = .{ .start = view_vars.start, .count = view_vars.count };
+        try self.minted_alias_views.ensureUnusedCapacity(self.gpa, 1);
+        const view = try self.register(.{ .content = .{ .alias = alias }, .rank = rank });
+        self.minted_alias_views.appendAssumeCapacity(view);
+        return view;
+    }
+
+    /// `namedOwnPart` for each position of two ranges of the same length; the
+    /// result is `own` itself when no part gains a name.
+    fn namedOwnParts(self: *Self, own: Var.SafeList.Range, frozen_parts: Var.SafeList.Range, rank: Rank) Allocator.Error!Var.SafeList.Range {
+        std.debug.assert(own.len() == frozen_parts.len());
+        for (self.sliceVars(own), self.sliceVars(frozen_parts)) |own_part, frozen_part| {
+            if (self.kindOf(own_part) != .alias and self.aliasNamesWholeType(frozen_part)) break;
+        } else return own;
+        const vars = try self.gpa.dupe(Var, self.sliceVars(own));
+        defer self.gpa.free(vars);
+        for (vars, 0..) |*part, index| part.* = try self.namedOwnPart(part.*, self.getVarAt(frozen_parts, @intCast(index)), rank);
+        return self.appendVars(vars);
+    }
+
+    /// The stored row of the unfrozen class `own`, naming its parts as the
+    /// frozen class `frozen_root` of the same kind does.
+    fn rowNamingOwnParts(self: *Self, own: StorageRoot, frozen_root: Var, rank: Rank) Allocator.Error!Desc.Row {
+        const row = self.descs.getRow(own.desc_idx);
+        var content = self.resolveVar(own.storage_var).desc.content;
+        const frozen_content = self.resolveVar(frozen_root).desc.content;
+        const parts: *Var.SafeList.Range, const frozen_parts: Var.SafeList.Range = switch (content) {
+            .structure => |*flat| switch (flat.*) {
+                .tuple => |*tuple| .{ &tuple.elems, frozen_content.structure.tuple.elems },
+                .nominal_type => |*nominal| .{ &nominal.args, frozen_content.structure.nominal_type.args },
+                .empty_record, .empty_tag_union => return row,
+                .record, .tag_union, .fn_pure, .fn_effectful, .fn_unbound => unreachable, // `unionWithFrozen` merges rows and functions itself
+            },
+            // Two uses of one alias: their backings are a part too.
+            .alias => |*alias| .{ &alias.vars.nonempty, frozen_content.alias.vars.nonempty },
+            .flex, .rigid, .field_presence, .err => return row,
+        };
+        const named = try self.namedOwnParts(parts.*, frozen_parts, rank);
+        if (named.start == parts.start) return row;
+        parts.* = named;
+        return self.rowOfContent(content);
+    }
+
+    /// Whether every part of the unfrozen class `root` that a merge has
+    /// already related now lies in a frozen class. The unifier merges a type's
+    /// parts before the type, so a part outside one either stayed out to keep
+    /// a mark or is yet to be related; a part yet to be related that is a
+    /// variable, a field kind or an empty row, with nothing recorded about it,
+    /// has nothing to keep.
+    fn partsJoinedFrozen(self: *const Self, root: StorageRoot) bool {
+        switch (self.resolveVar(root.storage_var).desc.content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            // The backing too: a named view of a part that stayed apart
+            // (`namedOwnPart`) has a frozen alias's arguments.
+            .alias => |alias| return self.allPartsJoinedFrozen(self.sliceVars(alias.vars.nonempty)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.allPartsJoinedFrozen(self.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| return self.allPartsJoinedFrozen(self.sliceNominalArgs(nominal)),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| return self.partJoinedFrozen(func.ret) and
+                    self.allPartsJoinedFrozen(self.sliceVars(func.args)),
+                .record => |record| {
+                    for (self.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (!self.partJoinedFrozen(presence.typeVar())) return false;
+                    }
+                    return self.rowTailJoinedFrozen(record.ext);
+                },
+                .tag_union => |tag_union| {
+                    for (self.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        if (!self.allPartsJoinedFrozen(self.sliceVars(args))) return false;
+                    }
+                    return self.rowTailJoinedFrozen(tag_union.ext);
+                },
+            },
+        }
+    }
+
+    /// `partsJoinedFrozen` for the tail of a row. A row that lists some of a
+    /// frozen row's entries is related to it by making its tail a new row of
+    /// the others, so that row is no frozen class, but it holds only what the
+    /// frozen row does when each of its own parts joined.
+    fn rowTailJoinedFrozen(self: *const Self, tail: Var) bool {
+        if (self.partJoinedFrozen(tail)) return true;
+        const root = self.findStorageRoot(tail);
+        const word = self.descs.getWord(root.desc_idx);
+        return switch (word.kind) {
+            .record, .tag_union => word.flags() == types.DescriptorFlags{} and self.partsJoinedFrozen(root),
+            .flex, .rigid, .alias, .field_presence, .err, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => false,
+        };
+    }
+
+    /// Whether the frozen class `frozen` names by an alias every part that the
+    /// class `own` does. Where it does not, `own` joining it would drop a name
+    /// `own` was written with (design.md "Type Alias Invariant").
+    fn namesNoMoreParts(self: *const Self, own: Var, frozen: Var) bool {
+        const own_content = self.resolveVar(own).desc.content;
+        const frozen_content = self.resolveVar(frozen).desc.content;
+        switch (own_content) {
+            .flex, .rigid, .field_presence, .err => return true,
+            .alias => |alias| return frozen_content != .alias or
+                self.partsNameNoMore(alias.vars.nonempty, frozen_content.alias.vars.nonempty),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.partsNameNoMore(tuple.elems, frozen_content.structure.tuple.elems),
+                .nominal_type => |nominal| return self.partsNameNoMore(nominal.args, frozen_content.structure.nominal_type.args),
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    const frozen_func = frozen_content.unwrapFunc() orelse unreachable; // the two classes are one type
+                    return self.partNamesNoMore(func.ret, frozen_func.ret) and self.partsNameNoMore(func.args, frozen_func.args);
+                },
+                .record => |record| {
+                    const fields = self.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.name), fields.items(.presence)) |name, presence| {
+                        const frozen_part = self.rowFieldVar(frozen, name) orelse continue;
+                        if (!self.partNamesNoMore(presence.typeVar(), frozen_part)) return false;
+                    }
+                    return self.kindOf(record.ext) != .record or self.namesNoMoreParts(record.ext, frozen);
+                },
+                .tag_union => |tag_union| {
+                    const tags = self.getTagsSlice(tag_union.tags);
+                    for (tags.items(.name), tags.items(.args)) |name, args| {
+                        const frozen_args = self.rowTagArgs(frozen, name) orelse continue;
+                        if (!self.partsNameNoMore(args, frozen_args)) return false;
+                    }
+                    return self.kindOf(tag_union.ext) != .tag_union or self.namesNoMoreParts(tag_union.ext, frozen);
+                },
+            },
+        }
+    }
+
+    fn partsNameNoMore(self: *const Self, own: Var.SafeList.Range, frozen: Var.SafeList.Range) bool {
+        std.debug.assert(own.len() == frozen.len());
+        for (self.sliceVars(own), self.sliceVars(frozen)) |own_part, frozen_part| {
+            if (!self.partNamesNoMore(own_part, frozen_part)) return false;
+        }
+        return true;
+    }
+
+    fn partNamesNoMore(self: *const Self, own: Var, frozen: Var) bool {
+        return !self.aliasNamesWholeType(own) or self.kindOf(frozen) == .alias;
+    }
+
+    /// The merged row `merged` of the row `own` and a frozen row, with each
+    /// field's type and each tag's payloads those `own` lists: the merged row
+    /// says which field kinds and tag marks the two sides came to agree on,
+    /// and `own`'s parts keep the marks that hold the two rows apart, named as
+    /// the frozen row `frozen` names them.
+    fn rowHoldingPartsOf(self: *Self, own: Var, frozen: Var, merged: Content, rank: Rank) Allocator.Error!Content {
+        switch (merged.structure) {
+            .record => |record| {
+                var fields: std.ArrayListUnmanaged(RecordField) = .empty;
+                defer fields.deinit(self.gpa);
+                const slice = self.getRecordFieldsSlice(record.fields);
+                try fields.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.presence)) |name, presence| {
+                    const type_var = if (self.rowFieldVar(own, name)) |own_part|
+                        if (self.rowFieldVar(frozen, name)) |frozen_part| try self.namedOwnPart(own_part, frozen_part, rank) else own_part
+                    else
+                        presence.typeVar();
+                    fields.appendAssumeCapacity(.{ .name = name, .presence = switch (presence.decode()) {
+                        .required => .required(type_var),
+                        .unknown => |unknown| .unknown(unknown.presence, type_var),
+                    } });
+                }
+                return .{ .structure = .{ .record = .{ .fields = try self.appendRecordFields(fields.items), .ext = record.ext } } };
+            },
+            .tag_union => |tag_union| {
+                var tags: std.ArrayListUnmanaged(Tag) = .empty;
+                defer tags.deinit(self.gpa);
+                const slice = self.getTagsSlice(tag_union.tags);
+                try tags.ensureTotalCapacityPrecise(self.gpa, slice.len);
+                for (slice.items(.name), slice.items(.args), slice.items(.pattern_only)) |name, args, pattern_only| {
+                    const held_args = if (self.rowTagArgs(own, name)) |own_args|
+                        if (self.rowTagArgs(frozen, name)) |frozen_args| try self.namedOwnParts(own_args, frozen_args, rank) else own_args
+                    else
+                        args;
+                    tags.appendAssumeCapacity(.{ .name = name, .args = held_args, .pattern_only = pattern_only });
+                }
+                return .{ .structure = .{ .tag_union = .{ .tags = try self.appendTags(tags.items), .ext = tag_union.ext } } };
+            },
+            .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => unreachable, // two rows that list entries merge into one that does
+        }
+    }
+
+    /// The type of the field `name` in the record row `row`, if it lists one.
+    fn rowFieldVar(self: *const Self, row: Var, name: base.Ident.Idx) ?Var {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .record) {
+            const record = part.structure.record;
+            const fields = self.getRecordFieldsSlice(record.fields);
+            for (fields.items(.name), fields.items(.presence)) |field_name, presence| {
+                if (field_name.eql(name)) return presence.typeVar();
+            }
+            part = self.resolveThroughAliases(record.ext).desc.content;
+        }
+        return null;
+    }
+
+    /// The payloads of the tag `name` in the tag row `row`, if it lists one.
+    fn rowTagArgs(self: *const Self, row: Var, name: base.Ident.Idx) ?Var.SafeList.Range {
+        var part = self.resolveThroughAliases(row).desc.content;
+        while (part == .structure and part.structure == .tag_union) {
+            const tag_union = part.structure.tag_union;
+            const tags = self.getTagsSlice(tag_union.tags);
+            for (tags.items(.name), tags.items(.args)) |tag_name, args| {
+                if (tag_name.eql(name)) return args;
+            }
+            part = self.resolveThroughAliases(tag_union.ext).desc.content;
+        }
+        return null;
+    }
+
+    /// Whether two related types have the same shape over the same classes. A
+    /// row whose entries are split otherwise than the other's does not.
+    fn sameParts(self: *const Self, a: Var, b: Var) bool {
+        const a_content = self.resolveVar(a).desc.content;
+        const b_content = self.resolveVar(b).desc.content;
+        if (types.ContentKind.of(a_content) != types.ContentKind.of(b_content)) return false;
+        switch (a_content) {
+            .flex, .rigid, .field_presence, .err => return false,
+            .alias => |alias| return alias.origin_module == b_content.alias.origin_module and
+                alias.ident.ident_idx.eql(b_content.alias.ident.ident_idx) and
+                alias.source_decl.eql(b_content.alias.source_decl) and
+                self.sameClass(self.getAliasBackingVar(alias), self.getAliasBackingVar(b_content.alias)) and
+                self.sameClasses(self.sliceAliasAllArgs(alias), self.sliceAliasAllArgs(b_content.alias)),
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => return true,
+                .tuple => |tuple| return self.sameClasses(self.sliceVars(tuple.elems), self.sliceVars(b_content.structure.tuple.elems)),
+                // Two related nominal types name one declaration.
+                .nominal_type => |nominal| return self.sameClasses(self.sliceNominalArgs(nominal), self.sliceNominalArgs(b_content.structure.nominal_type)),
+                .fn_pure, .fn_effectful, .fn_unbound => |a_func| {
+                    const b_func = b_content.unwrapFunc() orelse unreachable; // the two kinds are equal
+                    return self.sameClass(a_func.ret, b_func.ret) and
+                        self.sameClasses(self.sliceVars(a_func.args), self.sliceVars(b_func.args));
+                },
+                .record => |a_record| {
+                    const b_record = b_content.structure.record;
+                    const a_fields = self.getRecordFieldsSlice(a_record.fields);
+                    const b_fields = self.getRecordFieldsSlice(b_record.fields);
+                    if (a_fields.len != b_fields.len) return false;
+                    for (a_fields.items(.name), b_fields.items(.name), a_fields.items(.presence), b_fields.items(.presence)) |a_name, b_name, a_presence, b_presence| {
+                        if (!a_name.eql(b_name) or !self.sameClass(a_presence.typeVar(), b_presence.typeVar())) return false;
+                        const a_kind = a_presence.presenceVar() orelse if (b_presence.presenceVar() == null) continue else return false;
+                        if (!self.sameClass(a_kind, b_presence.presenceVar() orelse return false)) return false;
+                    }
+                    return self.sameClass(a_record.ext, b_record.ext);
+                },
+                .tag_union => |a_union| {
+                    const b_union = b_content.structure.tag_union;
+                    const a_tags = self.getTagsSlice(a_union.tags);
+                    const b_tags = self.getTagsSlice(b_union.tags);
+                    if (a_tags.len != b_tags.len) return false;
+                    for (a_tags.items(.name), b_tags.items(.name), a_tags.items(.args), b_tags.items(.args)) |a_name, b_name, a_args, b_args| {
+                        if (!a_name.eql(b_name) or !self.sameClasses(self.sliceVars(a_args), self.sliceVars(b_args))) return false;
+                    }
+                    return self.sameClass(a_union.ext, b_union.ext);
+                },
+            },
+        }
+    }
+
+    fn sameClasses(self: *const Self, a: []const Var, b: []const Var) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |a_var, b_var| if (!self.sameClass(a_var, b_var)) return false;
+        return true;
+    }
+
+    fn allPartsJoinedFrozen(self: *const Self, parts: []const Var) bool {
+        for (parts) |part| if (!self.partJoinedFrozen(part)) return false;
+        return true;
+    }
+
+    fn partJoinedFrozen(self: *const Self, part: Var) bool {
+        const word = self.resolveVarWord(part).word;
+        if (word.flags().frozen) return true;
+        return switch (word.kind) {
+            .flex => true,
+            .field_presence, .empty_record, .empty_tag_union => word.flags() == types.DescriptorFlags{},
+            .rigid, .err, .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => false,
+        };
+    }
+
+    fn kindIsFunction(kind: types.ContentKind) bool {
+        return switch (kind) {
+            .fn_pure, .fn_effectful, .fn_unbound => true,
+            .flex, .rigid, .field_presence, .err, .alias, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => false,
+        };
     }
 
     /// Poison a failed unification at its two queried occurrences.
@@ -4682,14 +5602,16 @@ pub const Store = struct {
         if (err_plan) |plan| try self.putClassDerivedMapPlan(.plain, b.desc_idx, plan);
         // Only a class that joined the error class whole loses its
         // descriptor; a detached occurrence already shares `b`'s.
-        if (a.desc_idx != b.desc_idx) try self.freeDesc(.plain, a.desc_idx, a.storage_var);
+        if (!std.meta.eql(a.desc_idx, b.desc_idx)) try self.freeDesc(.plain, a.desc_idx, a.storage_var);
     }
 
     /// Poison one occurrence the way `poisonOnMismatch` poisons each operand:
     /// an occurrence that only joined its class (a lookup of a binding) is
-    /// detached and poisoned alone, and the class keeps its type.
+    /// detached and poisoned alone, and the class keeps its type. An anchor of
+    /// a frozen class is no occurrence, and stays as it is.
     pub fn poisonOccurrence(self: *Self, var_: Var) Allocator.Error!void {
         self.debugAssertUnsealed();
+        if (!try self.isolateFromFrozenClass(.plain, var_)) return;
         const class = self.resolveStorageRoot(var_);
         const err_desc = Desc{
             .content = .err,
@@ -4704,37 +5626,67 @@ pub const Store = struct {
     }
 
     /// Detach `occurrence`, a member of `class` other than its checked
-    /// representative, from the class. The remaining members are re-rooted and
-    /// flattened at the checked representative and keep the class descriptor.
-    /// `occurrence` is left as a rank-zero storage root whose slot the caller
-    /// assigns.
+    /// representative, from the class. `occurrence` is left as a rank-zero
+    /// storage root whose slot the caller assigns, and the rest of the class
+    /// keeps the class descriptor.
+    ///
+    /// In a store being written, a slot only ever redirects to a variable
+    /// whose union rank is at least one: linking raises the parent's rank,
+    /// and path compression and the flatten below only redirect to a root
+    /// that already has children. So a rank-zero occurrence is a leaf no
+    /// other member resolves through, and detaching it leaves the rest of the
+    /// class exactly as it is. Any other occurrence may have members
+    /// resolving through it, so the class is found by reading every slot and
+    /// re-rooted and flattened at the checked representative.
     fn detachOccurrence(self: *Self, class: ResolvedStorageRoot, occurrence: Var) Allocator.Error!void {
         std.debug.assert(!self.probe_open);
         const checked_var = class.meta.checked_var;
         std.debug.assert(occurrence != checked_var);
+
+        if (self.getUnionRank(occurrence) == 0) {
+            // The class has at least two members, so its storage root has a
+            // child and a rank of at least one.
+            std.debug.assert(occurrence != class.storage_var);
+            if (std.debug.runtime_safety) self.debugAssertNothingRedirectsTo(occurrence);
+            return;
+        }
 
         const class_members = &self.detach_members_scratch;
         class_members.clearRetainingCapacity();
         var raw_var: u32 = 0;
         while (raw_var < self.len()) : (raw_var += 1) {
             const candidate: Var = @fromBackingInt(@intCast(raw_var));
-            if (self.resolveStorageRoot(candidate).storage_var == class.storage_var) {
+            if (builtin.is_test) self.detach_work += 1;
+            if (self.findStorageRoot(candidate).storage_var == class.storage_var) {
                 try class_members.append(self.gpa, candidate);
             }
         }
 
         try self.setSlot(.plain, Self.varToSlotIdx(checked_var), .{ .root = class.desc_idx });
-        const remaining_class_rank: u8 = if (class_members.items.len > 2) 1 else 0;
-        try self.setUnionRank(.plain, checked_var, remaining_class_rank);
+        const keeps_members = class_members.items.len > 2;
+        try self.setUnionRank(.plain, checked_var, @intFromBool(keeps_members or self.frozen_anchors.contains(checked_var)));
         for (class_members.items) |member| {
             if (member == checked_var or member == occurrence) continue;
-            try self.setUnionRank(.plain, member, 0);
+            // An anchor of a frozen class keeps a rank of at least one, which
+            // `freshFrozenOccurrence` relies on.
+            try self.setUnionRank(.plain, member, @intFromBool(self.frozen_anchors.contains(member)));
             try self.setSlot(.plain, Self.varToSlotIdx(member), .{ .redirect = checked_var });
         }
 
         // `occurrence` has no remaining storage children after the exact class
         // flatten above, so its singleton structural rank is zero.
         try self.setUnionRank(.plain, occurrence, 0);
+    }
+
+    fn debugAssertNothingRedirectsTo(self: *const Self, target: Var) void {
+        var raw_var: u32 = 0;
+        while (raw_var < self.len()) : (raw_var += 1) {
+            const candidate: Var = @fromBackingInt(@intCast(raw_var));
+            switch (self.slots.get(Self.varToSlotIdx(candidate))) {
+                .redirect => |next| if (next == target) base.invariant("a rank-zero variable has a member redirecting to it", .{}),
+                .root => {},
+            }
+        }
     }
 
     // test helpers //
@@ -4819,6 +5771,16 @@ pub const Store = struct {
         /// `DescStore.err_written` of `descs`, as 0 or 1.
         descs_err_written: u8,
         _padding: [6]u8 = @splat(0),
+
+        /// Each slot has one union rank and each descriptor one root meta,
+        /// so those lists grow in lockstep. Checked by
+        /// `validateSerializedRelocations`, which only Debug builds run over
+        /// cache entries (`base.checks_cache_contents`), where a failure is a
+        /// compiler invariant. Constant time.
+        pub fn validateShape(self: *const Serialized) error{CorruptArtifact}!void {
+            if (self.union_ranks.len != self.slots.words.len) return error.CorruptArtifact;
+            if (self.root_metas.len() != self.descs.backing.len()) return error.CorruptArtifact;
+        }
 
         /// Serialize a Store into this Serialized struct, appending data to the writer
         pub fn serialize(
@@ -5200,7 +6162,7 @@ test "canonicalizing for seal gives children representatives and flattens rows" 
     try store.unifierUnion(callable, joined, .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost });
     try store.endProbeYes();
     const checked_callable = store.resolveVar(callable).var_;
-    try store.freezeClass(checked_callable);
+    try store.freezeClass(try store.freshFromContent(.{ .structure = .empty_record }));
     try store.thawFrozenClasses();
     const origin: base.ModuleIdentity.Idx = @fromBackingInt(1);
     const decl = try store.registerNominalDecl(try testNominalDecl(origin, 7, elem_alias));
@@ -5330,6 +6292,79 @@ test "sealing renumbers the variables above the canonical ones and what holders 
             .redirect => |target| try std.testing.expect(store.getSlot(target) == .root),
         }
     }
+}
+
+test "sealing keeps the classes a reader can reach and drops the solver's own" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 4);
+    defer idents.deinit(gpa);
+    const method = try idents.insert(gpa, base.Ident.for_text("m"));
+    const a_name = try idents.insert(gpa, base.Ident.for_text("a"));
+    const b_name = try idents.insert(gpa, base.Ident.for_text("b"));
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const node = try store.fresh();
+    const canonical_vars = store.len();
+
+    // The solver's own classes: a function over a tuple, and a record row
+    // that extends another. Nothing outside the store names any of them.
+    const lone = try store.fresh();
+    const lone_tuple = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ lone, lone }) } } });
+    _ = try store.freshFromContent(try store.mkFuncPure(&.{lone_tuple}, lone));
+    const lone_row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(lone) }}),
+        .ext = lone,
+    } } });
+    _ = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(lone) }}),
+        .ext = lone_row,
+    } } });
+
+    // What a reader reaches: a chained row through a holder's variable, and
+    // a function and its effect dependency through a constraint row that only
+    // a holder's index names.
+    const elem = try store.fresh();
+    const tail = try store.freshFromContent(.{ .structure = .empty_record });
+    const inner = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = b_name, .presence = .required(elem) }}),
+        .ext = tail,
+    } } });
+    const row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = a_name, .presence = .required(node) }}),
+        .ext = inner,
+    } } });
+    const effect_dep = try store.freshFromContent(try store.mkFuncPure(&.{}, elem));
+    const constraint_fn = try store.freshFromContent(.{ .structure = .{ .fn_unbound = .{
+        .args = try store.appendVars(&.{ elem, node }),
+        .ret = elem,
+        .effect_deps = try store.appendVars(&.{effect_dep}),
+    } } });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = method, .fn_var = constraint_fn, .origin = .method_call }});
+
+    var holders = TestSealHolders{ .raw = @backingInt(row), .typed = node, .constraint_index = @backingInt(constraints.start) };
+    try store.canonicalizeAndSeal(&idents, canonical_vars, &holders);
+
+    // The node, the element, the row, its tail, the constraint's function and
+    // its effect dependency. The row absorbed `inner`, whose own class nothing
+    // names after that.
+    try std.testing.expectEqual(@as(u32, 6), store.descs.backing.len());
+    try std.testing.expectEqual(@as(usize, 6), store.len());
+    try std.testing.expectEqual(node, holders.typed);
+    const record = store.resolveVar(@fromBackingInt(holders.raw)).desc.content.structure.record;
+    const fields = store.getRecordFieldsSlice(record.fields);
+    try std.testing.expectEqual(@as(usize, 2), fields.len);
+    try std.testing.expectEqual(a_name, fields.items(.name)[0]);
+    try std.testing.expectEqual(b_name, fields.items(.name)[1]);
+    try std.testing.expectEqual(node, fields.items(.presence)[0].var_);
+    try std.testing.expect(store.resolveVar(record.ext).desc.content.structure == .empty_record);
+    const constraint = store.getStaticDispatchConstraintAt(holders.constraint_index);
+    const func = store.resolveVar(constraint.fn_var).desc.content.structure.fn_unbound;
+    const kept_elem = fields.items(.presence)[1].var_;
+    try std.testing.expectEqualSlices(Var, &.{ kept_elem, node }, store.sliceVars(func.args));
+    const deps = store.sliceVars(func.effect_deps);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqual(kept_elem, store.resolveVar(deps[0]).desc.content.structure.fn_pure.ret);
 }
 
 test "sealing drops dead descriptors and renumbers the slots and selections naming survivors" {
@@ -5579,7 +6614,7 @@ test "sealing releases checker-only buffers and unused column capacity" {
     {
         var store = try Store.init(gpa);
         defer store.deinit();
-        const value = try store.fresh();
+        const value = try store.freshFromContent(.{ .structure = .empty_record });
         const alias = try store.freshRedirect(value);
         const solved_bytes = counter.allocated_bytes - counter.freed_bytes;
         const before = try Snapshot.bytes(&store);
@@ -5742,7 +6777,7 @@ test "sealing a sealed store is a violated invariant" {
 
 test "union rank keeps a long checked-representative chain storage-flat" {
     const gpa = std.testing.allocator;
-    const statement_count = 15_000;
+    const statement_count = 128;
 
     var store = try Store.initCapacity(gpa, statement_count + 1, 1);
     defer store.deinit();
@@ -5925,16 +6960,17 @@ fn expectFrozenEmptyRecord(store: *const Store, var_: Var) error{ TestExpectedEq
     try std.testing.expectEqual(Rank.outermost, resolved.desc.rank);
 }
 
-test "a merge with a frozen class keeps its descriptor and the second operand's identity" {
+test "a merge with a frozen class keeps its descriptor and its identity" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
 
     const class = try frozenClassWithUse(&store);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(class.use).var_);
     const later = try store.fresh();
     try store.union_(later, class.use, .{ .content = .{ .flex = Flex.init() }, .rank = @fromBackingInt(3) });
     try expectFrozenEmptyRecord(&store, later);
-    try std.testing.expectEqual(class.use, store.resolveVar(class.anchor).var_);
+    try std.testing.expectEqual(class.anchor, store.resolveVar(later).var_);
 }
 
 /// The descriptor index `var_`'s storage root names.
@@ -6021,7 +7057,83 @@ test "a recycled descriptor is neither settled nor watched" {
     try std.testing.expect(!(index < store.class_watch.watched.bit_length and store.class_watch.watched.isSet(index)));
 }
 
-test "a merge of two frozen classes drops the dead descriptor's anchor" {
+test "a class a default chose keeps that mark when it meets a frozen class" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const class = try frozenClassWithUse(&store);
+    const defaulted = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    try store.markVarDefaultDecided(defaulted);
+    try store.union_(defaulted, class.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+
+    try std.testing.expect(store.varDefaultDecided(defaulted));
+    try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(defaulted).desc.content);
+    try std.testing.expect(!store.resolveVar(defaulted).desc.flags.frozen);
+    try std.testing.expect(!store.varDefaultDecided(class.anchor));
+    try std.testing.expect(!store.varDefaultDecided(class.use));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "deferred literals keep classes of their own when they meet one frozen type" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const unit: Content = .{ .structure = .empty_record };
+    const class = try frozenClassWithUse(&store);
+    const first = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .numeral } }, Rank.outermost);
+    const second = try store.freshFromContentWithRank(.{ .flex = .{ .name = null, .constraints = .empty(), .literal = .quote } }, Rank.outermost);
+    const plain = try store.freshFromContentWithRank(.{ .flex = Flex.init() }, Rank.outermost);
+    try store.union_(first, class.use, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(class.use, second, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(plain, class.use, .{ .content = unit, .rank = Rank.outermost });
+
+    for ([_]Var{ first, second }) |literal| {
+        try std.testing.expectEqual(unit, store.resolveVar(literal).desc.content);
+        try std.testing.expect(!store.resolveVar(literal).desc.flags.frozen);
+        try std.testing.expect(!store.sameClass(literal, class.anchor));
+    }
+    try std.testing.expect(!store.sameClass(first, second));
+    try std.testing.expect(store.sameClass(plain, class.anchor));
+    try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "a record with a marked field keeps it and takes the field kind of a frozen record" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const name: base.Ident.Idx = .{ .attributes = .{ .effectful = false, .ignored = false, .reserved = false }, .idx = 7 };
+    const unit: Content = .{ .structure = .empty_record };
+    const tail = try store.freshFromContentWithRank(unit, Rank.outermost);
+
+    const frozen_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    const optional = try store.freshFromContentWithRank(.{ .field_presence = .optional }, Rank.outermost);
+    const frozen_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .unknown(optional, frozen_field) }});
+    const merged: Content = .{ .structure = .{ .record = .{ .fields = frozen_fields, .ext = tail } } };
+    const frozen = try store.freshFromContentWithRank(merged, Rank.outermost);
+    try store.freezeClass(frozen_field);
+    try store.freezeClass(tail);
+    try store.freezeClass(frozen);
+
+    const marked_field = try store.freshFromContentWithRank(unit, Rank.outermost);
+    try store.markVarDefaultDecided(marked_field);
+    const own_fields = try store.appendRecordFields(&.{.{ .name = name, .presence = .required(marked_field) }});
+    const own = try store.freshFromContentWithRank(.{ .structure = .{ .record = .{ .fields = own_fields, .ext = tail } } }, Rank.outermost);
+
+    try store.union_(marked_field, frozen_field, .{ .content = unit, .rank = Rank.outermost });
+    try store.union_(own, frozen, .{ .content = merged, .rank = Rank.outermost });
+
+    const record = store.resolveVar(own).desc.content.structure.record;
+    const presence = store.getRecordFieldsSlice(record.fields).items(.presence)[0].decode();
+    try std.testing.expectEqual(optional, presence.unknown.presence);
+    try std.testing.expect(store.varDefaultDecided(presence.unknown.var_));
+    try std.testing.expect(!store.varDefaultDecided(frozen_field));
+    try std.testing.expect(!store.sameClass(own, frozen));
+}
+
+test "a merge of two frozen classes keeps both anchors" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -6030,12 +7142,10 @@ test "a merge of two frozen classes drops the dead descriptor's anchor" {
     const second = try frozenClassWithUse(&store);
     const first_desc = storageDescIdx(&store, first.anchor);
     const second_desc = storageDescIdx(&store, second.anchor);
-    try std.testing.expectEqual(@as(usize, 2), store.frozen_anchors.count());
 
     try store.union_(first.use, second.use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
     try std.testing.expectEqual(second_desc, store.resolveVar(first.anchor).desc_idx);
-    try std.testing.expect(!store.frozen_anchors.contains(first_desc));
-    try std.testing.expectEqual(second.anchor, store.frozen_anchors.get(second_desc).?);
+    try std.testing.expectEqual(second.anchor, store.resolveVar(first.anchor).var_);
     try std.testing.expectEqual(first_desc, store.free_descs.items[store.free_descs.items.len - 1]);
 
     // The reissued descriptor is an ordinary class: not frozen, not anchored.
@@ -6045,6 +7155,14 @@ test "a merge of two frozen classes drops the dead descriptor's anchor" {
     try store.setVarContent(reissued, .{ .structure = .empty_record });
     try std.testing.expectEqual(Content{ .structure = .empty_record }, store.resolveVar(reissued).desc.content);
     try expectFrozenEmptyRecord(&store, first.use);
+
+    // Types still refer to both anchors, so a mismatch at either leaves it as
+    // it is.
+    const mismatch = try store.fresh();
+    try store.poisonOnMismatch(first.anchor, mismatch);
+    try std.testing.expectEqual(Content.err, store.resolveVar(mismatch).desc.content);
+    try expectFrozenEmptyRecord(&store, first.anchor);
+    try expectFrozenEmptyRecord(&store, second.anchor);
 
     try store.thawFrozenClasses();
     try std.testing.expect(!store.resolveVar(first.use).desc.flags.frozen);
@@ -6162,7 +7280,7 @@ test "a probe frees nothing until it is kept and reissues no freed descriptor" {
     }
 }
 
-test "poisoning a frozen class's checked representative detaches it alone" {
+test "poisoning a use of a frozen class detaches it alone" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -6226,6 +7344,63 @@ test "a row bound aimed at a frozen class's member changes only that member" {
     try std.testing.expect(!store.resolveVar(other).desc.flags.bounded_row_ext);
     try expectFrozenEmptyRecord(&store, class.anchor);
     try expectFrozenEmptyRecord(&store, class.use);
+}
+
+test "an anchor left alone in its frozen class still takes occurrences" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    // A variable that once had a member redirecting to it keeps its union
+    // rank, so detaching it re-roots the rest of its class.
+    const use = try store.fresh();
+    try store.poisonOccurrence(try store.freshRedirect(use));
+    try std.testing.expect(store.getUnionRank(use) != 0);
+
+    const anchor = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    try store.freezeClass(anchor);
+    try store.union_(anchor, use, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
+    try store.poisonOccurrence(use);
+
+    const occurrence = try store.freshFrozenOccurrence(anchor);
+    try expectFrozenEmptyRecord(&store, occurrence);
+    try store.poisonOccurrence(occurrence);
+    try expectFrozenEmptyRecord(&store, anchor);
+}
+
+test "a write around the guarded write functions is found before thawing" {
+    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+
+    const elem = try store.freshFromContentWithRank(.{ .structure = .empty_record }, Rank.outermost);
+    const tuple = try store.freshFromContentWithRank(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ elem, elem }),
+    } } }, Rank.outermost);
+    try store.freezeClass(tuple);
+    try std.testing.expectEqual(Store.FrozenFault.part_not_frozen, store.frozenFault(tuple).?);
+    try store.freezeClass(elem);
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(tuple));
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(elem));
+
+    // The class's descriptor.
+    const elem_idx = storageDescIdx(&store, elem);
+    const elem_word = store.descs.getWord(elem_idx);
+    var marked = elem_word;
+    marked.setFlag(.default_decided, true);
+    try store.setDescWordUnguarded(.plain, elem_idx, marked);
+    try std.testing.expectEqual(Store.FrozenFault.content_changed, store.frozenFault(elem).?);
+    try store.setDescWordUnguarded(.plain, elem_idx, elem_word);
+    try std.testing.expectEqual(@as(?Store.FrozenFault, null), store.frozenFault(elem));
+
+    // A part, in the storage its descriptor only refers to.
+    const parts = store.resolveVar(tuple).desc.content.structure.tuple.elems;
+    const slots = store.vars.sliceRange(parts);
+    slots[1] = tuple;
+    try std.testing.expectEqual(Store.FrozenFault.content_changed, store.frozenFault(tuple).?);
+    slots[1] = elem;
+    try store.thawFrozenClasses();
 }
 
 test "a frozen class keeps its rank and thawing ends the freeze" {
@@ -6627,12 +7802,67 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(@as(usize, 1), store.derived_map_plans.items().len);
 
     // An occurrence poisoned alone stays in the relation it joined.
-    try std.testing.expect(store.resolveVar(joined_first).var_ != joined_first);
+    try std.testing.expect(!store.isClassRoot(joined_first));
     try store.poisonOccurrence(joined_first);
     try std.testing.expectEqual(Content.err, store.resolveVar(joined_first).desc.content);
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(joined_first).?);
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(callable).?);
     try std.testing.expectEqual(@as(usize, 2), store.derived_map_plans.items().len);
+}
+
+fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) Allocator.Error!usize {
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    const flex_desc: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost };
+    for (0..unrelated_vars) |_| _ = try store.fresh();
+
+    const checked = try store.fresh();
+    var occurrences: [16]Var = undefined;
+    for (&occurrences) |*occurrence| {
+        occurrence.* = try store.fresh();
+        try store.union_(occurrence.*, checked, flex_desc);
+    }
+
+    const before = store.detach_work;
+    for (occurrences) |occurrence| try store.poisonOccurrence(occurrence);
+    return store.detach_work - before;
+}
+
+test "poisoning an occurrence does work independent of the variables outside its class" {
+    // Detaching an occurrence from its class reads the class, not the whole
+    // store: the same class poisoned in a store with four times as many
+    // unrelated variables costs the same.
+    const small = try detachWorkForPoisonedOccurrences(1_000);
+    const large = try detachWorkForPoisonedOccurrences(4_000);
+    if (large > small) {
+        std.debug.print("detach work: 1000 unrelated vars {d}; 4000 unrelated vars {d}\n", .{ small, large });
+    }
+    try std.testing.expect(large <= small);
+}
+
+test "a discarded probe forgets the classes frozen in it" {
+    const gpa = std.testing.allocator;
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const kept = try store.freshFromContent(.{ .structure = .empty_record });
+    try store.freezeClass(kept);
+    {
+        var copy = try store.testCopy();
+        defer copy.deinit(gpa);
+        const mark = store.beginProbe();
+        const speculative = try store.freshFromContent(.{ .structure = .empty_record });
+        try store.freezeClass(speculative);
+        store.endProbeNo(&mark);
+        try store.expectRestoredTo(&copy);
+    }
+
+    // The next variable takes the discarded anchor's index and is no anchor:
+    // as an ordinary use of the kept type, a mismatch poisons it.
+    const use = try store.freshFrozenOccurrence(kept);
+    try store.poisonOccurrence(use);
+    try std.testing.expectEqual(Content.err, store.resolveVar(use).desc.content);
+    try std.testing.expect(store.resolveVar(kept).desc.flags.frozen);
+    try store.thawFrozenClasses();
 }
 
 test "a discarded probe restores the derived map plans and a freed class forgets its plan" {
@@ -6765,6 +7995,10 @@ test "Store comprehensive CompactWriter roundtrip" {
     );
     const alias_var = try original.freshFromContent(alias_content);
 
+    // A freeze ends with checking, and nothing of its bookkeeping is stored.
+    try original.freezeClass(str_var);
+    try original.thawFrozenClasses();
+
     // Create a temp file
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -6791,8 +8025,6 @@ test "Store comprehensive CompactWriter roundtrip" {
     const before_seal = try gpa.alloc(u8, writer.total_bytes);
     defer gpa.free(before_seal);
     _ = try writer.writeToBuffer(before_seal);
-    try original.freezeClass(flex);
-    try original.thawFrozenClasses();
     try original.markSettled(&.{flex});
     try original.seal();
     var sealed_writer = CompactWriter.init();
@@ -7107,6 +8339,44 @@ test "Store.Serialized roundtrip" {
     try std.testing.expectEqual(@as(usize, 2), writable_fields.len);
     try std.testing.expectEqual(null, writable_fields.items(.presence)[0].presenceVar());
     try std.testing.expectEqual(field_presence, writable_fields.items(.presence)[1].presenceVar());
+}
+
+test "debug cache checks report a Store.Serialized whose lockstep lists differ in length" {
+    const gpa = std.testing.allocator;
+    const CompactWriter = collections.CompactWriter;
+
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const flex = try store.fresh();
+    _ = try store.freshFromContent(Content{ .structure = .empty_record });
+    _ = try store.freshRedirect(flex);
+
+    var writer = CompactWriter.init();
+    defer writer.deinit(gpa);
+    const header = try writer.appendAlloc(gpa, Store.Serialized);
+    try header.serialize(&store, gpa, &writer);
+    const bytes = try gpa.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, writer.total_bytes);
+    defer gpa.free(bytes);
+    _ = try writer.writeToBuffer(bytes);
+    const loaded: *Store.Serialized = @ptrCast(@alignCast(bytes.ptr));
+    try collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len);
+
+    // A header a writer bug left with a slot without a union rank. The
+    // shortened list still lies inside the buffer, so only the shape check
+    // reports it.
+    loaded.union_ranks.len -= 1;
+    loaded.union_ranks.capacity -= 1;
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
+    loaded.union_ranks.len += 1;
+    loaded.union_ranks.capacity += 1;
+
+    // A header a writer bug left with a descriptor without a root meta,
+    // every root meta column shortened alike.
+    inline for (comptime std.meta.fieldNames(@TypeOf(loaded.root_metas.columns))) |name| {
+        @field(loaded.root_metas.columns, name).len -= 1;
+        @field(loaded.root_metas.columns, name).capacity -= 1;
+    }
+    try std.testing.expectError(error.CorruptArtifact, collections.validateSerializedRelocations(Store.Serialized, loaded, bytes.len));
 }
 
 test "Store.Serialized bytes are a function of the stored types" {

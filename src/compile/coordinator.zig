@@ -46,6 +46,7 @@ const lir = @import("lir");
 const base = @import("base");
 const collections = @import("collections");
 const build_options = @import("build_options");
+const compiler_identity = @import("compiler_identity");
 
 const CIR = can.CIR;
 
@@ -221,7 +222,6 @@ fn readStageTimer(io: std.Io, timer: *?StageTimer) u64 {
 }
 
 const checked_cache_entry = @import("checked_cache_entry.zig");
-const checked_module_cache_magic = checked_cache_entry.checked_module_cache_magic;
 const checked_module_cache_header_len = checked_cache_entry.checked_module_cache_header_len;
 const checked_module_cache_zero_padding = checked_cache_entry.checked_module_cache_zero_padding;
 const checkedModuleCacheEnvPadding = checked_cache_entry.checkedModuleCacheEnvPadding;
@@ -247,11 +247,9 @@ test "combined checked cache keeps typing and evaluated identities distinct" {
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 0);
     checked_cache_entry.writeTypedHeader(.checked_module, bytes[0..checked_module_cache_header_len], typing_key, complete_key, env_len, metadata_len, artifact_len, 0, @splat(0));
-    const bodies = decodeCheckedModuleCacheEntry(typing_key, bytes) orelse return error.TestExpectedEqual;
+    const bodies = decodeCheckedModuleCacheEntry(typing_key, bytes);
     try std.testing.expectEqualSlices(u8, &complete_key.bytes, &bodies.complete_key.bytes);
     try std.testing.expectEqual(metadata_len, bodies.metadata_body.len);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(complete_key, bytes) == null);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(typing_key, bytes[0 .. bytes.len - 1]) == null);
 }
 
 test "combined checked cache aligns publication inputs and finalized reports independently" {
@@ -268,7 +266,7 @@ test "combined checked cache aligns publication inputs and finalized reports ind
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 0);
     checked_cache_entry.writeTypedHeader(.checked_module, bytes[0..checked_module_cache_header_len], typing_key, complete_key, env_len, metadata_len, artifact_len, reports_len, @splat(5));
-    const bodies = decodeCheckedModuleCacheEntry(typing_key, bytes) orelse return error.TestUnexpectedResult;
+    const bodies = decodeCheckedModuleCacheEntry(typing_key, bytes);
     try std.testing.expectEqualSlices(u8, &complete_key.bytes, &bodies.complete_key.bytes);
     try std.testing.expectEqual(metadata_len, bodies.metadata_body.len);
     try std.testing.expectEqual(artifact_len, bodies.artifact_body.len);
@@ -277,22 +275,19 @@ test "combined checked cache aligns publication inputs and finalized reports ind
     try std.testing.expectEqual(artifact_offset, @intFromPtr(bodies.artifact_body.ptr) - @intFromPtr(bytes.ptr));
     try std.testing.expectEqual(reports_offset, @intFromPtr(bodies.reports_body.ptr) - @intFromPtr(bytes.ptr));
     try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(5)), &bodies.pin_validation_hash);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(typing_key, bytes[0 .. bytes.len - 1]) == null);
 }
 
-test "checked module cache header decodes bodies and rejects corrupt envelope" {
+test "checked module cache header decodes the bodies it describes" {
     const key = checkedModuleCacheTestKey(0xAB);
     const env_len = @sizeOf(ModuleEnv.Serialized);
     const artifact_len = @sizeOf(check.CheckedArtifact.CheckedModuleArtifact.Serialized);
     const total_len = checked_module_cache_header_len + env_len + comptime checkedModuleCacheBodyPadding(env_len) + artifact_len;
-    const env_len_offset = checked_module_cache_magic.len + 32 + 32;
-    const artifact_len_offset = env_len_offset + 8;
 
     var entry: [total_len]u8 = undefined;
     @memset(&entry, 0);
     writeCheckedModuleCacheHeader(.checked_module, entry[0..checked_module_cache_header_len], key, env_len, artifact_len, 0, @splat(0));
 
-    const bodies = decodeCheckedModuleCacheEntry(key, &entry) orelse return error.TestExpectedEqual;
+    const bodies = decodeCheckedModuleCacheEntry(key, &entry);
     try std.testing.expectEqual(@as(usize, env_len), bodies.env_body.len);
     try std.testing.expectEqual(@as(usize, artifact_len), bodies.artifact_body.len);
     try std.testing.expectEqual(@as(usize, 0), bodies.reports_body.len);
@@ -300,42 +295,31 @@ test "checked module cache header decodes bodies and rejects corrupt envelope" {
     try std.testing.expect(std.mem.isAligned(@intFromPtr(bodies.env_body.ptr) - @intFromPtr(&entry), alignment));
     try std.testing.expect(std.mem.isAligned(@intFromPtr(bodies.artifact_body.ptr) - @intFromPtr(&entry), alignment));
 
-    var bad_magic = entry;
-    bad_magic[0] ^= 0xFF;
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &bad_magic) == null);
-
-    var bad_entry_version = entry;
-    bad_entry_version[checked_module_cache_magic.len] ^= 0xFF;
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &bad_entry_version) == null);
-
-    var bad_key = entry;
-    bad_key[checked_module_cache_magic.len + 32] ^= 0xFF;
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &bad_key) == null);
-
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, entry[0 .. checked_module_cache_header_len - 1]) == null);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, entry[0 .. total_len - 1]) == null);
-
-    var oversize_env = entry;
-    std.mem.writeInt(u64, oversize_env[env_len_offset..][0..8], env_len + artifact_len + 1, .little);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &oversize_env) == null);
-
-    var oversize_artifact = entry;
-    std.mem.writeInt(u64, oversize_artifact[artifact_len_offset..][0..8], artifact_len + 1, .little);
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &oversize_artifact) == null);
-
     // Bytes past the bodies are not the envelope's concern: the lengths the
     // file records at both ends are what reject a file longer than it was
     // written.
     var extra_byte: [total_len + 1]u8 = undefined;
     @memcpy(extra_byte[0..total_len], &entry);
     extra_byte[total_len] = 0;
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &extra_byte) != null);
+    try std.testing.expectEqual(@as(usize, artifact_len), decodeCheckedModuleCacheEntry(key, &extra_byte).artifact_body.len);
 
     var pairing_entry = entry;
     writeCheckedModuleCacheHeader(.platform_pairing, pairing_entry[0..checked_module_cache_header_len], key, env_len, artifact_len, 0, @splat(0));
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &pairing_entry) == null);
-    try std.testing.expect(decodeCheckedCacheEnvelope(.platform_pairing, key, &pairing_entry) != null);
-    try std.testing.expect(decodeCheckedCacheEnvelope(.platform_pairing, key, &entry) == null);
+    try std.testing.expectEqual(@as(usize, artifact_len), decodeCheckedCacheEnvelope(.platform_pairing, key, &pairing_entry).artifact_body.len);
+}
+
+fn decodePairingEnvelopeAsCheckedModule() error{}!void {
+    const key = checkedModuleCacheTestKey(0xAB);
+    const env_len = @sizeOf(ModuleEnv.Serialized);
+    const artifact_len = @sizeOf(check.CheckedArtifact.CheckedModuleArtifact.Serialized);
+    var entry: [checked_module_cache_header_len + env_len + checkedModuleCacheBodyPadding(env_len) + artifact_len]u8 = @splat(0);
+    writeCheckedModuleCacheHeader(.platform_pairing, entry[0..checked_module_cache_header_len], key, env_len, artifact_len, 0, @splat(0));
+    _ = decodeCheckedModuleCacheEntry(key, &entry);
+}
+
+test "Debug builds reject a checked cache envelope of another entry kind" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("checked cache entry's envelope is not the one its writer recorded", decodePairingEnvelopeAsCheckedModule, .{});
 }
 
 test "checked module cache header places a reports body after the aligned artifact body" {
@@ -350,15 +334,10 @@ test "checked module cache header places a reports body after the aligned artifa
     @memset(&entry, 0);
     writeCheckedModuleCacheHeader(.checked_module, entry[0..checked_module_cache_header_len], key, env_len, artifact_len, reports_len, @splat(0));
 
-    const bodies = decodeCheckedModuleCacheEntry(key, &entry) orelse return error.TestExpectedEqual;
+    const bodies = decodeCheckedModuleCacheEntry(key, &entry);
     try std.testing.expectEqual(@as(usize, artifact_len), bodies.artifact_body.len);
     try std.testing.expectEqual(@as(usize, reports_len), bodies.reports_body.len);
     try std.testing.expectEqual(@as(usize, reports_offset), @intFromPtr(bodies.reports_body.ptr) - @intFromPtr(&entry));
-
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, entry[0 .. total_len - 1]) == null);
-    var short_reports = entry;
-    writeCheckedModuleCacheHeader(.checked_module, short_reports[0..checked_module_cache_header_len], key, env_len, artifact_len, reports_len - 1, @splat(0));
-    try std.testing.expect(decodeCheckedModuleCacheEntry(key, &short_reports) == null);
 }
 
 const canonicalized_module_cache_magic = "roc-can-cache-v1";
@@ -409,93 +388,78 @@ fn writeCanonicalizedModuleCacheHeader(
     std.mem.writeInt(u64, dest[offset..][0..8], parse_record_len, .little);
 }
 
+/// The bodies of a canonicalized-module entry, borrowed from `bytes`. The
+/// cache identity that named the file is the compiler's compatibility and
+/// `key`, so its header is the one its writer recorded; Debug builds check it
+/// (design.md "Cache storage").
 fn decodeCanonicalizedModuleCacheEntry(
     key: [32]u8,
     bytes: []const u8,
-) ?CanonicalizedModuleCacheBodies {
-    if (bytes.len < canonicalized_module_cache_header_len) return null;
-    var offset: usize = 0;
-    if (!std.mem.eql(u8, bytes[offset..][0..canonicalized_module_cache_magic.len], canonicalized_module_cache_magic)) return null;
-    offset += canonicalized_module_cache_magic.len;
-    if (!std.mem.eql(u8, bytes[offset..][0..32], &canonicalized_module_entry_version_hash)) return null;
-    offset += 32;
-    if (!std.mem.eql(u8, bytes[offset..][0..32], &key)) return null;
-    offset += 32;
-    const env_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+) CanonicalizedModuleCacheBodies {
+    if (base.checks_cache_contents and !canonicalizedEnvelopeValid(key, bytes)) {
+        Coordinator.coordinatorInvariant("a canonicalized cache entry's envelope is not the one its writer recorded", .{});
+    }
+    var offset: usize = canonicalized_module_cache_magic.len + 32 + 32;
+    const env_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset += 8;
-    const parse_record_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+    const parse_record_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset += 8;
-
-    // Bounds for slicing the bodies, not a length check: the lengths the file
-    // records at both ends are the one check that it is as long as written.
-    const remaining = bytes.len - offset;
-    if (env_len > remaining) return null;
-    if (parse_record_len > remaining - env_len) return null;
-
-    const env_body = bytes[offset..][0..env_len];
-    offset += env_len;
-    const parse_record_body = bytes[offset..][0..parse_record_len];
-
-    if (env_body.len < @sizeOf(ModuleEnv.Serialized)) return null;
-    if (@intFromPtr(env_body.ptr) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) return null;
-    if (env_len % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() != 0) return null;
     return .{
-        .env_body = env_body,
-        .parse_record_body = parse_record_body,
+        .env_body = bytes[offset..][0..env_len],
+        .parse_record_body = bytes[offset + env_len ..][0..parse_record_len],
     };
 }
 
-test "canonicalized module cache header decodes bodies and rejects corrupt envelope" {
-    var key: [32]u8 = undefined;
-    @memset(&key, 0x5C);
-    const env_len = std.mem.alignForward(usize, @sizeOf(ModuleEnv.Serialized), CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits());
-    const record_len: usize = 12;
-    const total_len = canonicalized_module_cache_header_len + env_len + record_len;
-    const env_len_offset = canonicalized_module_cache_magic.len + 32 + 32;
-    const record_len_offset = env_len_offset + 8;
+fn canonicalizedEnvelopeValid(key: [32]u8, bytes: []const u8) bool {
+    if (bytes.len < canonicalized_module_cache_header_len) return false;
+    var offset: usize = 0;
+    if (!std.mem.eql(u8, bytes[offset..][0..canonicalized_module_cache_magic.len], canonicalized_module_cache_magic)) return false;
+    offset += canonicalized_module_cache_magic.len;
+    if (!std.mem.eql(u8, bytes[offset..][0..32], &canonicalized_module_entry_version_hash)) return false;
+    offset += 32;
+    if (!std.mem.eql(u8, bytes[offset..][0..32], &key)) return false;
+    offset += 32;
+    const env_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+    offset += 8;
+    const parse_record_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+    offset += 8;
+    const remaining = bytes.len - offset;
+    if (env_len > remaining or parse_record_len > remaining - env_len) return false;
+    return env_len >= @sizeOf(ModuleEnv.Serialized) and
+        @intFromPtr(bytes.ptr + offset) % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() == 0 and
+        env_len % CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits() == 0;
+}
 
-    const entry = try std.testing.allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, total_len);
-    defer std.testing.allocator.free(entry);
+const canonicalized_test_record_len: usize = 12;
+const canonicalized_test_env_len = std.mem.alignForward(usize, @sizeOf(ModuleEnv.Serialized), CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits());
+const canonicalized_test_entry_len = canonicalized_module_cache_header_len + canonicalized_test_env_len + canonicalized_test_record_len;
+
+fn canonicalizedTestEntry(key: [32]u8) Allocator.Error![]align(16) u8 {
+    const entry = try std.testing.allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, canonicalized_test_entry_len);
     @memset(entry, 0);
-    writeCanonicalizedModuleCacheHeader(entry[0..canonicalized_module_cache_header_len], key, env_len, record_len);
+    writeCanonicalizedModuleCacheHeader(entry[0..canonicalized_module_cache_header_len], key, canonicalized_test_env_len, canonicalized_test_record_len);
+    return entry;
+}
 
-    const bodies = decodeCanonicalizedModuleCacheEntry(key, entry) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(env_len, bodies.env_body.len);
-    try std.testing.expectEqual(record_len, bodies.parse_record_body.len);
+test "canonicalized module cache header decodes the bodies it describes" {
+    const key: [32]u8 = @splat(0x5C);
+    const entry = try canonicalizedTestEntry(key);
+    defer std.testing.allocator.free(entry);
+    const bodies = decodeCanonicalizedModuleCacheEntry(key, entry);
+    try std.testing.expectEqual(canonicalized_test_env_len, bodies.env_body.len);
+    try std.testing.expectEqual(canonicalized_test_record_len, bodies.parse_record_body.len);
+    try std.testing.expectEqual(canonicalized_module_cache_header_len, @intFromPtr(bodies.env_body.ptr) - @intFromPtr(entry.ptr));
+}
 
-    const scratch = try std.testing.allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, total_len + 1);
-    defer std.testing.allocator.free(scratch);
+fn decodeCanonicalizedEntryUnderAnotherKey() Allocator.Error!void {
+    const entry = try canonicalizedTestEntry(@splat(0x5C));
+    defer std.testing.allocator.free(entry);
+    _ = decodeCanonicalizedModuleCacheEntry(@splat(0x5D), entry);
+}
 
-    @memcpy(scratch[0..total_len], entry);
-    scratch[0] ^= 0xFF;
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0..total_len]) == null);
-
-    @memcpy(scratch[0..total_len], entry);
-    scratch[canonicalized_module_cache_magic.len] ^= 0xFF;
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0..total_len]) == null);
-
-    @memcpy(scratch[0..total_len], entry);
-    scratch[canonicalized_module_cache_magic.len + 32] ^= 0xFF;
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0..total_len]) == null);
-
-    @memcpy(scratch[0..total_len], entry);
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0 .. canonicalized_module_cache_header_len - 1]) == null);
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0 .. total_len - 1]) == null);
-
-    @memcpy(scratch[0..total_len], entry);
-    std.mem.writeInt(u64, scratch[env_len_offset..][0..8], env_len + record_len + 1, .little);
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0..total_len]) == null);
-
-    @memcpy(scratch[0..total_len], entry);
-    std.mem.writeInt(u64, scratch[record_len_offset..][0..8], record_len + 1, .little);
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0..total_len]) == null);
-
-    // Bytes past the bodies are not the envelope's concern: the lengths the
-    // file records at both ends are what reject a file longer than it was
-    // written.
-    @memcpy(scratch[0..total_len], entry);
-    scratch[total_len] = 0;
-    try std.testing.expect(decodeCanonicalizedModuleCacheEntry(key, scratch[0 .. total_len + 1]) != null);
+test "Debug builds reject a canonicalized cache envelope written for another key" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    try base.death_test.expectPanic("canonicalized cache entry's envelope is not the one its writer recorded", decodeCanonicalizedEntryUnderAnotherKey, .{});
 }
 
 /// Allocators for a worker thread. Each worker has its own instance.
@@ -639,6 +603,9 @@ pub const ModuleState = struct {
     /// Whether this module's source has syntax errors, so later stages work
     /// from a parse that recovered past them.
     has_syntax_errors: bool = false,
+    /// Whether registering this module's imports let it proceed to
+    /// canonicalization. A dependency can still fail it afterwards.
+    imports_registered: bool = false,
     /// Owned semantic module payload. Earlier phases populate only `module_env`;
     /// type checking later fills in the checked artifact.
     semantic: ?OwnedSemanticModuleData = null,
@@ -666,7 +633,7 @@ pub const ModuleState = struct {
     /// canonicalization as explicit rejected outcomes. A rejected import never
     /// appears in `imports` or `external_imports`: it names no module, so it
     /// has no dependency edge and no environment.
-    rejected_imports: std.ArrayList([]const u8),
+    rejected_imports: std.ArrayList(RejectedImport),
     /// Modules that depend on this one (for waking dependents)
     dependents: std.ArrayList(ModuleId),
     /// Modules in other packages whose external imports select this one.
@@ -680,6 +647,11 @@ pub const ModuleState = struct {
     /// Minimum dependency depth from root, or `unreached_depth` while no
     /// module the root reaches imports it.
     depth: u32,
+    /// Whether the import edges reach this module from a root the
+    /// coordinator has marked (`Coordinator.markReachableFromRoots`). Every
+    /// edge added from a marked module marks its target, so marks stay
+    /// exact until an edge is removed, which clears every mark.
+    reachable_from_roots: bool = false,
     /// Accumulated compile time for this module (parse + canonicalize + type-check)
     compile_time_ns: u64,
     /// Time this build spent type checking this module and publishing its
@@ -702,7 +674,7 @@ pub const ModuleState = struct {
             .completion = .pending,
             .imports = std.ArrayList(LocalImportEdge).empty,
             .external_imports = std.ArrayList(ExternalImportEdge).empty,
-            .rejected_imports = std.ArrayList([]const u8).empty,
+            .rejected_imports = std.ArrayList(RejectedImport).empty,
             .dependents = std.ArrayList(ModuleId).empty,
             .external_dependents = std.ArrayList(ModuleRef).empty,
             .reports = std.ArrayList(Report).empty,
@@ -853,7 +825,7 @@ pub const ModuleState = struct {
         }
         self.external_imports.deinit(gpa);
         for (self.rejected_imports.items) |imp| {
-            gpa.free(imp);
+            gpa.free(imp.import_name);
         }
         self.rejected_imports.deinit(gpa);
         self.dependents.deinit(gpa);
@@ -904,12 +876,67 @@ pub const PublicModuleTarget = struct {
     }
 };
 
+/// An import that import resolution rejected.
+const RejectedImport = struct {
+    /// The exact source spelling of the import.
+    import_name: []const u8,
+    /// Whether it was rejected because the module's source file does not exist.
+    source_is_missing: bool = false,
+};
+
+const ImportSourcePathProblem = union(enum) {
+    /// No file exists at this path, which is borrowed from
+    /// `PackageState.import_source_outcomes`.
+    source_not_found: []const u8,
+    not_public,
+    incorrect_spelling,
+    outside_package,
+    /// The logical module already registered for the same canonical source
+    /// file. Borrowed from `PackageState.physical_module_paths`.
+    physical_alias: []const u8,
+};
+
+const ImportSourceKey = struct {
+    logical_name: []const u8,
+    path: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: ImportSourceKey) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.logical_name);
+            hasher.update(&.{0});
+            hasher.update(key.path);
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, a: ImportSourceKey, b: ImportSourceKey) bool {
+            return std.mem.eql(u8, a.logical_name, b.logical_name) and std.mem.eql(u8, a.path, b.path);
+        }
+    };
+};
+
+const ImportSourceOutcomes = std.HashMapUnmanaged(
+    ImportSourceKey,
+    ?ImportSourcePathProblem,
+    ImportSourceKey.Context,
+    std.hash_map.default_max_load_percentage,
+);
+
 /// State of a package in the workspace
 pub const PackageState = struct {
-    /// Canonical paths accepted while resolving imports. Recorded at the
-    /// validation boundary, never reconstructed from the solved program.
-    pub const SourcePathCheck = struct { path: []const u8, canonical: []const u8, spelling_checked: bool = false };
-    source_path_checks: std.ArrayList(SourcePathCheck) = .empty,
+    /// The package source root, canonicalized once by the first import
+    /// source-path validation that needs it.
+    const CanonicalSourceRoot = union(enum) { path: []const u8, unavailable };
+    canonical_source_root: ?CanonicalSourceRoot = null,
+    /// Outcome of validating each (logical module, source path) pair. A module
+    /// imported by many modules reaches validation once per import edge, and
+    /// validation reads the filesystem, so each pair is validated once.
+    import_source_outcomes: ImportSourceOutcomes = .empty,
+    /// The path of each imported source file of this package that does not
+    /// exist, borrowed from `import_source_outcomes`. No module is registered
+    /// for one, and it is still an input of the build: creating the file
+    /// changes the result.
+    missing_import_sources: std.ArrayList([]const u8) = .empty,
     /// Package name (alias in workspace)
     name: []const u8,
     /// Root directory for the package
@@ -960,11 +987,17 @@ pub const PackageState = struct {
     }
 
     pub fn deinit(self: *PackageState, gpa: Allocator) void {
-        for (self.source_path_checks.items) |entry| {
-            gpa.free(entry.path);
-            gpa.free(entry.canonical);
+        if (self.canonical_source_root) |root| switch (root) {
+            .path => |path| gpa.free(path),
+            .unavailable => {},
+        };
+        var outcome_it = self.import_source_outcomes.keyIterator();
+        while (outcome_it.next()) |key| {
+            gpa.free(key.logical_name);
+            gpa.free(key.path);
         }
-        self.source_path_checks.deinit(gpa);
+        self.import_source_outcomes.deinit(gpa);
+        self.missing_import_sources.deinit(gpa);
         if (comptime trace_build) {
             std.debug.print("[PKG DEINIT] {s}: deiniting {} modules\n", .{ self.name, self.modules.items.len });
         }
@@ -1444,10 +1477,10 @@ pub const BoxyObjectLowering = struct {
 /// this compilation built or restored without restoring them again.
 const BoxyObjects = struct {
     coordinator: *Coordinator,
-    function_cache: @import("boxy_function_units.zig").Cache,
-    function_plans: std.AutoHashMapUnmanaged([32]u8, *@import("boxy_function_units.zig").Plan) = .empty,
     lowering: BoxyObjectLowering,
-    manager: *CacheManager,
+    /// The cache the units are restored from and filed in; null under
+    /// `--no-cache`, where they serve only this compilation.
+    manager: ?*CacheManager,
     digests: boxy_interface.Digests,
     interfaces: *eval.CompileTimeFinalization.ExportInterfaces,
     owned_interfaces: ?eval.CompileTimeFinalization.ExportInterfaces,
@@ -1518,14 +1551,13 @@ const BoxyObjects = struct {
         restored: bool = false,
     };
 
-    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: *CacheManager) Error!BoxyObjects {
+    fn init(coordinator: *Coordinator, lowering: BoxyObjectLowering, manager: ?*CacheManager) Error!BoxyObjects {
         // The module objects are built during compile-time evaluation, so
         // their lowering, code generation, and cache writes count toward it.
         var unit_lowering = lowering;
         unit_lowering.config.timing = &coordinator.ctfe_timing.lowering;
         var self: BoxyObjects = .{
             .coordinator = coordinator,
-            .function_cache = .{ .allocator = coordinator.gpa, .io = coordinator.roc_ctx.std_io },
             .lowering = unit_lowering,
             .manager = manager,
             .digests = .{ .gpa = coordinator.gpa, .io = coordinator.roc_ctx.std_io, .names = .{}, .embedded = lowering.embedded },
@@ -1545,10 +1577,6 @@ const BoxyObjects = struct {
 
     fn deinit(self: *BoxyObjects) void {
         const gpa = self.coordinator.gpa;
-        self.function_cache.deinit();
-        var function_plans = self.function_plans.valueIterator();
-        while (function_plans.next()) |plan| plan.*.deinit(gpa);
-        self.function_plans.deinit(gpa);
         // A session that still has tasks out is torn down with the
         // coordinator, whose workers have stopped.
         if (self.session.outstanding == 0) self.session.end();
@@ -1588,7 +1616,6 @@ const BoxyObjects = struct {
             .context = self,
             .ready = objectsReady,
             .objects = objectSet,
-            .functions = functionObjects,
             .completed = moduleCompleted,
             .submit = submitProgram,
             .takeCompletion = takeProgramCompletion,
@@ -1657,37 +1684,6 @@ const BoxyObjects = struct {
         };
         try self.object_sets.put(self.coordinator.gpa, module.key.bytes, result);
         return result;
-    }
-
-    /// Snapshot units before worker preparation. The program's emitted imports
-    /// subsequently select which snapshots actually become compiler-only units.
-    fn functionObjects(context: *anyopaque, module: *const Artifact) Error!?eval.CompileTimeFinalization.FunctionObjectSource {
-        if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) {
-            Coordinator.coordinatorInvariant("a host that interprets compile-time evaluation planned Boxy function units", .{});
-        }
-        const self: *BoxyObjects = @ptrCast(@alignCast(context));
-        if (self.function_plans.get(module.key.bytes)) |plan| return plan.source();
-        const objects = (try objectSet(context, module)) orelse return null;
-        const gpa = self.coordinator.gpa;
-        const arena = self.arena.allocator();
-        const Plan = @import("boxy_function_units.zig").Plan;
-        const plan = try arena.create(Plan);
-        const units = try arena.alloc(boxy_unit.Unit, objects.objects.len);
-        var prepared: usize = 0;
-        errdefer for (units[0..prepared]) |unit| gpa.free(unit.views);
-        for (objects.objects, units) |object, *unit| {
-            const artifact = self.coordinator.checkedArtifactByKey(.{ .bytes = object.module }) orelse unreachable; // objectSet collected these units from the loaded checked import closure
-            unit.* = (try self.prepare(artifact)).unit;
-            prepared += 1;
-            const ordinary = self.records.get(object.module).?;
-            unit.key = boxy_object_cache.functionUnitKey(ordinary.key);
-            unit.config.boxy_stored_functions = true;
-            unit.config.boxy_function_unit = unit.key.bytes;
-            unit.want_pieces = false;
-        }
-        plan.* = .{ .cache = &self.function_cache, .units = units, .objects = objects.objects, .views = objects.views };
-        try self.function_plans.put(gpa, module.key.bytes, plan);
-        return plan.source();
     }
 
     /// `module`'s roots are complete: its object can be built, and its
@@ -1840,6 +1836,7 @@ const BoxyObjects = struct {
             .cache_manager = self.manager,
             .key = undefined,
             .want_pieces = want_pieces,
+            .want_image = eval.CompileTimeFinalization.boxy_object_code == .image,
             .embedded = self.lowering.embedded,
         } };
     }
@@ -1902,7 +1899,7 @@ const BoxyObjects = struct {
         const code: @FieldType(Object, "code") = switch (eval.CompileTimeFinalization.boxy_object_code) {
             .image => image: {
                 const image = built.image orelse Coordinator.coordinatorInvariant("a compile-time evaluation unit was built without its image", .{});
-                break :image .{ .image = .{ .bytes = image.bytes, .code_locations = image.code_locations } };
+                break :image .{ .image = .{ .bytes = image.bytes, .code_locations = image.code_locations, .function_metadata = image.function_metadata } };
             },
             .pieces => .{ .pieces = built.pieces orelse Coordinator.coordinatorInvariant("a compile-time evaluation unit was built without its pieces", .{}) },
         };
@@ -2079,11 +2076,6 @@ const BoxyObjects = struct {
         self.records.clearRetainingCapacity();
         self.closures_known.clearRetainingCapacity();
         self.object_sets.clearRetainingCapacity();
-        var plans = self.function_plans.valueIterator();
-        while (plans.next()) |plan| plan.*.deinit(gpa);
-        self.function_plans.clearRetainingCapacity();
-        self.function_cache.deinit();
-        self.function_cache = .{ .allocator = gpa, .io = self.coordinator.roc_ctx.std_io };
         self.interfaces.clear();
     }
 
@@ -2290,6 +2282,43 @@ const BoxyObjects = struct {
     }
 };
 
+/// The modules a build diagrams every top-level `expect` of (design.md "Expect
+/// Failure Diagrams"). Every other module diagrams its `expect!`s.
+pub const ExpectDiagramDemand = union(enum) {
+    effectful,
+    every,
+    /// These modules, which the caller keeps for the build. The build starts
+    /// from them: it compiles them and what they import, and no module that
+    /// only imports them.
+    modules: *const Modules,
+
+    /// Modules by path.
+    pub const Modules = std.StringArrayHashMapUnmanaged(Module);
+
+    /// A module an earlier build of the same root compiled.
+    pub const Module = struct {
+        /// The package it belongs to, as the build names it.
+        package: []const u8,
+        /// Its name in that package.
+        name: []const u8,
+    };
+
+    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+        return switch (self) {
+            .effectful => .effectful,
+            .every => .every,
+            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+        };
+    }
+};
+
+/// What a build does once the platform's root module is checked. The module
+/// is lent for the call, which the coordinator's thread makes.
+pub const PlatformCheckedObserver = struct {
+    context: *anyopaque,
+    observe: *const fn (context: *anyopaque, platform: *const check.CheckedArtifact.CheckedModuleArtifact) void,
+};
+
 /// Coordinator manages all compilation state and coordinates workers
 pub const Coordinator = struct {
     gpa: Allocator,
@@ -2449,6 +2478,8 @@ pub const Coordinator = struct {
     enable_hosted_transform: bool,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool,
+    /// The modules this build diagrams every top-level `expect` of.
+    expect_diagram_demand: ExpectDiagramDemand = .effectful,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). The coordinator reads it
     /// between units of work and returns `error.Canceled` once it is set.
@@ -2458,6 +2489,9 @@ pub const Coordinator = struct {
     /// checking, so platform existence comes from explicit registration data
     /// rather than probing names or canonicalization progress.
     platform_root_package_name: ?[]const u8 = null,
+    /// Shown the platform's root module as soon as it is checked, before the
+    /// app is.
+    platform_checked_observer: ?PlatformCheckedObserver = null,
 
     /// Timing accumulators
     total_parse_ns: u64,
@@ -2520,7 +2554,7 @@ pub const Coordinator = struct {
     /// different compiler versions (or different consumer wrappers) stay
     /// segregated. Embedders should pass a stable string that changes
     /// whenever their consumer's compile semantics could change, e.g.
-    /// `"my-embedder@1.2.3+roc@" ++ build_options.compiler_compatibility_id`.
+    /// `"my-embedder@1.2.3+roc@" ++ compiler_identity.compiler_compatibility_id`.
     /// Mismatching across runs causes cache misses, not corruption.
     /// Set `source_pin_version` before starting the coordinator when the
     /// embedding compiler reports a human release/nightly version for header
@@ -3085,14 +3119,23 @@ pub const Coordinator = struct {
         allocator: Allocator,
         root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     ) Allocator.Error![]check.CheckedArtifact.ImportedModuleView {
-        var views = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
+        // `module_ids` holds each key once and never the root's or the
+        // builtin module's (`LoweringVisibility`), so no view repeats.
+        const visible = root_artifact.lowering_visibility.module_ids.items();
+        var views = try std.ArrayList(check.CheckedArtifact.ImportedModuleView).initCapacity(allocator, visible.len + 1);
         errdefer views.deinit(allocator);
 
-        try appendImportedArtifactViewIfMissing(&views, allocator, root_artifact.key, &self.builtin_modules.checked_artifact);
+        const builtin_artifact = &self.builtin_modules.checked_artifact;
+        if (!std.mem.eql(u8, &builtin_artifact.key.bytes, &root_artifact.key.bytes)) {
+            views.appendAssumeCapacity(check.CheckedArtifact.importedView(builtin_artifact));
+        }
 
-        for (root_artifact.lowering_visibility.module_ids.items()) |key| {
+        for (visible) |key| {
+            std.debug.assert(!std.mem.eql(u8, &key.bytes, &root_artifact.key.bytes));
+            std.debug.assert(!std.mem.eql(u8, &key.bytes, &builtin_artifact.key.bytes));
             if (rootRelationContainsArtifact(root_artifact, key)) continue;
-            try self.appendPublicApiDependencyViewByKey(&views, allocator, root_artifact, key);
+            const artifact = self.checkedArtifactByKey(key) orelse coordinatorInvariant("lowering visibility references unavailable checked artifact", .{});
+            views.appendAssumeCapacity(check.CheckedArtifact.importedView(artifact));
         }
 
         return try views.toOwnedSlice(allocator);
@@ -3151,35 +3194,46 @@ pub const Coordinator = struct {
         var views = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
         errdefer views.deinit(allocator);
 
-        var pending = std.ArrayList(check.CheckedArtifact.ImportedModuleView).empty;
+        // Most modules are reached along many dependencies, so a dependency
+        // waits as its key and its view is made for the first one visited.
+        const Pending = union(enum) {
+            seed: *const check.CheckedArtifact.ImportedModuleView,
+            dependency: check.CheckedArtifact.ModuleId,
+        };
+        var pending = std.ArrayList(Pending).empty;
         defer pending.deinit(allocator);
 
-        var seen = std.AutoHashMap(check.CheckedArtifact.CheckedModuleArtifactKey, void).init(allocator);
+        var seen = std.AutoHashMap(check.CheckedArtifact.CheckedModuleDigest, void).init(allocator);
         defer seen.deinit();
 
-        for (imported_artifacts) |imported| {
-            try pending.append(allocator, imported.view);
+        for (imported_artifacts) |*imported| {
+            try pending.append(allocator, .{ .seed = &imported.view });
         }
 
-        for (extra_seed_views) |seed_view| {
-            try pending.append(allocator, seed_view);
+        for (extra_seed_views) |*seed_view| {
+            try pending.append(allocator, .{ .seed = seed_view });
         }
 
-        while (pending.pop()) |view| {
-            const entry = try seen.getOrPut(view.key);
-            if (entry.found_existing) continue;
-            entry.value_ptr.* = {};
+        while (pending.pop()) |next| {
+            const key = switch (next) {
+                .seed => |view| view.key.digest(),
+                .dependency => |key| key,
+            };
+            if ((try seen.getOrPut(key)).found_existing) continue;
 
+            const view = switch (next) {
+                .seed => |view| view.*,
+                .dependency => check.CheckedArtifact.importedView(self.checkedArtifactByKey(key) orelse
+                    base.invariant("compile.coordinator missing dependency checked artifact", .{})),
+            };
             try views.append(allocator, view);
 
             for (view.direct_import_module_keys) |dependency_key| {
-                const artifact = self.checkedArtifactByKey(dependency_key.digest()) orelse base.invariant("compile.coordinator missing direct dependency checked artifact", .{});
-                try pending.append(allocator, check.CheckedArtifact.importedView(artifact));
+                const dependency = dependency_key.digest();
+                if (!seen.contains(dependency)) try pending.append(allocator, .{ .dependency = dependency });
             }
-
-            for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency_key| {
-                const artifact = self.checkedArtifactByKey(dependency_key) orelse base.invariant("compile.coordinator missing type-owner dependency checked artifact", .{});
-                try pending.append(allocator, check.CheckedArtifact.importedView(artifact));
+            for (view.public_api_dependencies.type_owner_artifacts.items()) |dependency| {
+                if (!seen.contains(dependency)) try pending.append(allocator, .{ .dependency = dependency });
             }
         }
 
@@ -3198,30 +3252,6 @@ pub const Coordinator = struct {
 
     fn coordinatorInvariant(comptime message: []const u8, args: anytype) noreturn {
         base.invariant("compile.coordinator invariant violated: " ++ message, args);
-    }
-
-    fn appendPublicApiDependencyViewByKey(
-        self: *Coordinator,
-        views: *std.ArrayList(check.CheckedArtifact.ImportedModuleView),
-        allocator: Allocator,
-        root_artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
-        key: check.CheckedArtifact.ModuleId,
-    ) Allocator.Error!void {
-        if (std.mem.eql(u8, &key.bytes, &root_artifact.key.bytes)) return;
-        if (rootRelationContainsArtifact(root_artifact, key)) return;
-        if (importedArtifactViewExists(views.items, key)) return;
-        const artifact = self.checkedArtifactByKey(key) orelse base.invariant("compile.coordinator invariant violated: public API dependency references unavailable checked artifact", .{});
-        try appendImportedArtifactViewIfMissing(views, allocator, root_artifact.key, artifact);
-    }
-
-    fn importedArtifactViewExists(
-        views: []const check.CheckedArtifact.ImportedModuleView,
-        key: check.CheckedArtifact.ModuleId,
-    ) bool {
-        for (views) |view| {
-            if (std.mem.eql(u8, &view.key.bytes, &key.bytes)) return true;
-        }
-        return false;
     }
 
     /// Diagnostic source-key owner sweep. Individual owners are locked; this
@@ -3259,7 +3289,7 @@ pub const Coordinator = struct {
             const platform_root = self.findRootModule(.platform).?;
             const platform = platform_root.mod.checkedArtifact().?;
             if (platform.evaluation_state == .prepared) {
-                if (platform.root_requests.compile_time_requests.items().len == 0) {
+                if (platform.root_requests.compile_time_schedule.items().len == 0) {
                     // No evaluator is needed to finish this parametric module.
                     // App checking and runtime roots still share one program.
                     var stores = std.ArrayList(PendingStore).empty;
@@ -3357,11 +3387,15 @@ pub const Coordinator = struct {
         self.platform_pairing_count += 1;
         var available = std.ArrayList(CheckedArtifact.ImportedModuleView).empty;
         defer available.deinit(self.gpa);
-        try available.append(self.gpa, CheckedArtifact.importedView(&self.builtin_modules.checked_artifact));
+        // The index holds each key once and never the builtin module's, so
+        // only the platform's own key needs skipping.
+        try available.ensureTotalCapacity(self.gpa, self.checked_artifact_index.count() + 1);
+        available.appendAssumeCapacity(CheckedArtifact.importedView(&self.builtin_modules.checked_artifact));
         var artifacts = self.checked_artifact_index.iterator();
         while (artifacts.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr, &platform.key.bytes)) continue;
             const artifact = self.checkedArtifactByKey(.{ .bytes = entry.key_ptr.* }).?;
-            try appendImportedArtifactViewIfMissing(&available, self.gpa, platform.key, artifact);
+            available.appendAssumeCapacity(CheckedArtifact.importedView(artifact));
         }
         var paired = try CheckedArtifact.pairCheckedPlatform(self.gpa, platform, app, available.items, self.builtin_modules.checked_artifact.key.digest());
         var paired_owned = true;
@@ -3787,6 +3821,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -3963,7 +3998,8 @@ pub const Coordinator = struct {
                 // The platform-alone pass completed every demanded value.
                 // A different strategy can still need its function form.
                 if (artifact.hasUnboundPlatformRequirements()) {
-                    for (artifact.root_requests.compile_time_requests.items()) |request| {
+                    for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+                        const request = artifact.root_requests.requests.items()[request_order];
                         const root = artifact.compile_time_roots.root(request.compile_time_root.get().?);
                         if (root.needsEvaluation(self.specialization_strategy) and root.boxy_value == null and
                             (root.payload == .pending or root.payload == .unevaluated))
@@ -4053,12 +4089,16 @@ pub const Coordinator = struct {
         defer self.gpa.free(relations);
         var imports = std.ArrayList(CheckedArtifact.ImportedModuleView).empty;
         defer imports.deinit(self.gpa);
+        // The index holds each key once and never the builtin module's, so
+        // only the root's own key needs skipping.
+        try imports.ensureTotalCapacity(self.gpa, self.checked_artifact_index.count() + 1);
         try appendImportedArtifactViewIfMissing(&imports, self.gpa, root.key, &self.builtin_modules.checked_artifact);
         var artifacts = self.checked_artifact_index.iterator();
         while (artifacts.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr, &root.key.bytes)) continue;
             const artifact = self.checkedArtifactByKey(.{ .bytes = entry.key_ptr.* }).?;
             if (rootRelationContainsArtifact(root, artifact.key.digest())) continue;
-            try appendImportedArtifactViewIfMissing(&imports, self.gpa, root.key, artifact);
+            imports.appendAssumeCapacity(CheckedArtifact.importedView(artifact));
         }
         std.mem.sort(CheckedArtifact.ImportedModuleView, imports.items, {}, struct {
             fn lessThan(_: void, a: CheckedArtifact.ImportedModuleView, b: CheckedArtifact.ImportedModuleView) bool {
@@ -4068,7 +4108,7 @@ pub const Coordinator = struct {
         // The program's entrypoint roots, with everything any runtime
         // consumer of them materializes, whatever the command.
         const entrypoint_requests = if (!explicit_runtime and program_root != null)
-            try lir.CheckedPipeline.selectPlatformEntrypointRoots(self.gpa, root.root_requests.runtime_requests.items())
+            try lir.CheckedPipeline.selectPlatformEntrypointRoots(self.gpa, root.root_requests.runtimeRequests())
         else
             &.{};
         defer if (!explicit_runtime and program_root != null) self.gpa.free(entrypoint_requests);
@@ -4211,7 +4251,8 @@ pub const Coordinator = struct {
     /// (`CheckedModuleArtifact.hasUnevaluatedRequests`).
     fn unevaluatedRequestCount(artifact: *const CheckedArtifact.CheckedModuleArtifact, strategy: base.SpecializationStrategy) usize {
         var count: usize = 0;
-        for (artifact.root_requests.compile_time_requests.items()) |request| {
+        for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = artifact.root_requests.requests.items()[request_order];
             const root = request.compile_time_root.get() orelse continue;
             if (artifact.compile_time_roots.root(root).needsEvaluation(strategy)) count += 1;
         }
@@ -4488,7 +4529,7 @@ pub const Coordinator = struct {
     /// modules waiting for the decision are released.
     fn decidePlatformPass(self: *Coordinator, platform: *const CheckedArtifact.CheckedModuleArtifact) Allocator.Error!void {
         const plan = &self.early_plan.?;
-        const possible = platform.evaluation_state == .prepared and platform.root_requests.compile_time_requests.items().len != 0;
+        const possible = platform.evaluation_state == .prepared and platform.root_requests.compile_time_schedule.items().len != 0;
         plan.platform_pass = if (possible) .possible else .impossible;
         defer plan.platform_waiters.clearRetainingCapacity();
         if (possible) return;
@@ -4719,7 +4760,8 @@ pub const Coordinator = struct {
     /// Whether any requested root of `artifact` is unevaluated under some
     /// specialization strategy, so a later compilation can reopen it.
     fn hasUnevaluatedRequestsUnderAnyStrategy(artifact: *const CheckedArtifact.CheckedModuleArtifact) bool {
-        for (artifact.root_requests.compile_time_requests.items()) |request| {
+        for (artifact.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = artifact.root_requests.requests.items()[request_order];
             const root = request.compile_time_root.get() orelse continue;
             const payload = artifact.compile_time_roots.root(root).payload;
             if (payload == .unevaluated or payload == .pending) return true;
@@ -4992,7 +5034,7 @@ pub const Coordinator = struct {
                 .{rejected_names.items},
             );
         defer self.gpa.free(headline);
-        var report = try Report.init(self.gpa, "Import Cycle Detected", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Import Cycle Detected", headline, .runtime_error, .source);
         errdefer report.deinit();
         try member.reports.append(self.gpa, report);
 
@@ -5010,9 +5052,12 @@ pub const Coordinator = struct {
                     .{ member.name, target.name },
                 );
             _ = target.dependents.orderedRemove(dependent_index);
-            member.rejected_imports.appendAssumeCapacity(edge.import_name);
+            member.rejected_imports.appendAssumeCapacity(.{ .import_name = edge.import_name });
         }
         member.imports.shrinkRetainingCapacity(kept);
+        // Removing edges can leave a marked module unreachable; the next
+        // `reachableFromRoots` marks again from the roots.
+        self.clearReachableFromRoots();
     }
 
     /// Check if all work is complete.
@@ -5076,7 +5121,10 @@ pub const Coordinator = struct {
     /// A stage-independent view over the persistent compilation workers.
     /// A session may be opened on any thread, a running task included; its
     /// owner runs the session's queued tasks itself while it waits for a
-    /// completion none of the workers has delivered.
+    /// completion none of the workers has delivered. A command that stops
+    /// early shuts the coordinator down while workers still run tasks (the
+    /// module objects a build no longer needs, say); a session such a task
+    /// opens then has its owner run every one of its tasks.
     pub fn postCheckExecutor(self: *Coordinator) post_check_executor.Executor {
         if (self.shutting_down.load(.acquire)) {
             base.invariant("{s}", .{"post-check executor requested after the coordinator shut down"});
@@ -5111,9 +5159,6 @@ pub const Coordinator = struct {
 
     fn beginPostCheckSession(context: *anyopaque) Allocator.Error!*anyopaque {
         const self: *Coordinator = @ptrCast(@alignCast(context));
-        if (self.shutting_down.load(.acquire)) {
-            base.invariant("{s}", .{"post-check session started after the coordinator shut down"});
-        }
         const box = self.free_session_boxes.tryRecv() orelse blk: {
             const allocator = self.sessionBoxAllocator();
             const box = try allocator.create(SessionBox);
@@ -5151,7 +5196,12 @@ pub const Coordinator = struct {
         // before taking the session queue's lock; this is the same lock order.
         var wake = self.task_channel.reserveSendGrowable() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed => base.invariant("{s}", .{"a post-check task was submitted after the worker channel closed"}),
+            // Shutdown closed the workers' queue while the task that owns
+            // this session was still running, so its owner runs the tasks.
+            error.Closed => {
+                box.tasks.send(task) catch base.invariant("{s}", .{"a post-check session's task queue refused a task within its window"});
+                return;
+            },
         };
         defer wake.deinit();
         // The session window guarantees room in this preallocated queue.
@@ -5365,6 +5415,7 @@ pub const Coordinator = struct {
         module_name: []const u8,
         module_role: ModuleEnv.ModuleRole,
         validation: can.Can.Validation,
+        expect_diagrams: ModuleEnv.ExpectDiagrams,
         is_entry_module: bool,
     ) [32]u8 {
         return cache_key_mod.canonicalizedModuleCacheKey(.{
@@ -5373,6 +5424,7 @@ pub const Coordinator = struct {
             .is_entry_module = is_entry_module,
             .module_role = module_role,
             .validation = validation,
+            .expect_diagrams = expect_diagrams,
             .compiler_version = self.compiler_version,
             .entry_version_hash = canonicalized_module_entry_version_hash,
         }).bytes;
@@ -5535,16 +5587,12 @@ pub const Coordinator = struct {
         const key = cache_key_mod.platformPairingCacheKey(platform.key, app.key);
         const data = manager.loadFamilyMapped(manager.allocator, .checked, .pairing, key.bytes, directory) orelse return null;
         defer data.deinit(manager.allocator);
-        const bodies = decodeCheckedCacheEnvelope(.platform_pairing, key, data.data()) orelse {
-            manager.rejectEntry(.checked, .pairing, key.bytes, directory, data.stamp, "its envelope does not decode", .{});
-            return null;
-        };
-        if (bodies.env_body.len != 0 or bodies.metadata_body.len != 0 or
+        const bodies = decodeCheckedCacheEnvelope(.platform_pairing, key, data.data());
+        if (base.checks_cache_contents and (bodies.env_body.len != 0 or bodies.metadata_body.len != 0 or
             !std.mem.eql(u8, &bodies.complete_key.bytes, &key.bytes) or
-            bodies.artifact_body.len < @sizeOf(CheckedArtifact.PlatformPairing.Serialized))
+            bodies.artifact_body.len < @sizeOf(CheckedArtifact.PlatformPairing.Serialized)))
         {
-            manager.rejectEntry(.checked, .pairing, key.bytes, directory, data.stamp, "its bodies are not a platform pairing's", .{});
-            return null;
+            coordinatorInvariant("a platform pairing cache entry's bodies are not a platform pairing's", .{});
         }
         const arena = self.gpa.create(base.SingleThreadArena) catch return null;
         arena.* = base.SingleThreadArena.init(self.gpa);
@@ -5556,17 +5604,8 @@ pub const Coordinator = struct {
         const buffer = arena.allocator().alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, bodies.artifact_body.len) catch return null;
         @memcpy(buffer, bodies.artifact_body);
         const header: *const CheckedArtifact.PlatformPairing.Serialized = @ptrCast(buffer.ptr);
-        header.validate(buffer.len) catch {
-            manager.rejectEntry(.checked, .pairing, key.bytes, directory, data.stamp, "its artifact body fails validation", .{});
-            return null;
-        };
-        const reports = loadCachedReports(arena.allocator(), bodies.reports_body) catch |err| switch (err) {
-            error.OutOfMemory => return null,
-            error.CorruptArtifact => {
-                manager.rejectEntry(.checked, .pairing, key.bytes, directory, data.stamp, "its reports body does not decode", .{});
-                return null;
-            },
-        };
+        if (base.checks_cache_contents) header.validate(buffer.len) catch coordinatorInvariant("a platform pairing cache entry's artifact body fails validation", .{});
+        const reports = loadCachedReports(arena.allocator(), bodies.reports_body) catch return null;
         const platform_keys = platform.checked_types.sealed_keys orelse coordinatorInvariant("a platform was paired before its key slots were attached", .{});
         const synthesized_keys = CheckedArtifact.SynthesizedTypeKeys.create(platform_keys.allocator, platform_keys.io, header.typeRootCount(platform)) catch return null;
         const body_analyses = CheckedArtifact.BodyAnalyses.create(
@@ -5585,17 +5624,18 @@ pub const Coordinator = struct {
     /// Relocate a cache entry's reports body. A body in a mapped or owned
     /// entry is relocated in place; `copy_into`, when given, receives a copy
     /// to relocate instead, for an entry released after loading.
-    fn loadCachedReports(copy_into: ?Allocator, body: []const u8) (Allocator.Error || error{CorruptArtifact})!check.CheckedReports {
+    fn loadCachedReports(copy_into: ?Allocator, body: []const u8) Allocator.Error!check.CheckedReports {
         if (body.len == 0) return .{};
-        if (body.len < @sizeOf(check.CheckedReports.Serialized)) return error.CorruptArtifact;
         const buffer = if (copy_into) |allocator| blk: {
             const owned = try allocator.alignedAlloc(u8, CompactWriter.SERIALIZATION_ALIGNMENT, body.len);
             @memcpy(owned, body);
             break :blk owned;
         } else writableCacheBody(body);
         const serialized: *const check.CheckedReports.Serialized = @ptrCast(buffer.ptr);
-        // Envelope admission establishes this trusted compiler-produced body's
-        // layout and completeness, as for the env and artifact bodies.
+        if (base.checks_cache_contents) {
+            if (buffer.len < @sizeOf(check.CheckedReports.Serialized)) coordinatorInvariant("a cache entry's reports body is shorter than its header", .{});
+            check.validateSerialized(check.CheckedReports.Serialized, serialized, buffer.len) catch coordinatorInvariant("a cache entry's reports body fails validation", .{});
+        }
         return serialized.deserialize(@intFromPtr(buffer.ptr));
     }
 
@@ -5715,7 +5755,7 @@ pub const Coordinator = struct {
         std.debug.assert(current_env.fileDependenciesSettled());
         if (!resolvedDirectImportsHaveCheckedOutput(current_env, imported_artifacts)) return false;
         const cache_key = self.checkedModuleCacheKey(current_env, imported_artifacts, platform_requirement_context, explicit_roots, mod.validation) catch {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5743,7 +5783,7 @@ pub const Coordinator = struct {
         if (!manager.config.enabled) return false;
 
         const entries_dir = self.cache_entry_dirs.checked orelse {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5763,19 +5803,15 @@ pub const Coordinator = struct {
         defer if (entry_owned) cache_data.deinit(module_alloc);
         const entry = cache_data.data();
 
-        const bodies = decodeCheckedModuleCacheEntry(typing_context.key, entry) orelse {
-            manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its envelope does not decode", .{});
-            return false;
-        };
-        const expected_pin_validation = canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version);
-        if (!std.mem.eql(u8, &bodies.pin_validation_hash, &expected_pin_validation)) {
-            manager.stats.recordMiss();
-            return false;
+        const bodies = decodeCheckedModuleCacheEntry(typing_context.key, entry);
+        if (base.checks_cache_contents) {
+            // The typing key hashes the pin validation stamp.
+            const expected_pin_validation = canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version);
+            if (!std.mem.eql(u8, &bodies.pin_validation_hash, &expected_pin_validation)) coordinatorInvariant("a checked cache entry records another pin validation stamp than its key hashed", .{});
+            if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) coordinatorInvariant("a checked cache entry's typing metadata body is shorter than its header", .{});
         }
-        if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) {
-            manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its typing metadata body is too short", .{});
-            return false;
-        }
+        // An entry filed under this typing key may hold the finalized
+        // snapshot of another evaluation: checking reuses only its typing.
         if (!std.mem.eql(u8, &bodies.complete_key.bytes, &cache_key.bytes)) {
             typing_context.cached = cache_data;
             entry_owned = false;
@@ -5789,7 +5825,7 @@ pub const Coordinator = struct {
         const old_had_artifact = mod.checkedArtifact() != null;
         const source = if (old_had_artifact)
             module_alloc.dupe(u8, current_env.common.source) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             }
         else
@@ -5798,12 +5834,9 @@ pub const Coordinator = struct {
         defer if (source_owned) module_alloc.free(source);
 
         const serialized_ptr: *ModuleEnv.Serialized = @ptrCast(@alignCast(env_buffer.ptr));
-        serialized_ptr.validate(env_buffer.len) catch {
-            manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its module environment fails validation", .{});
-            return false;
-        };
+        if (base.checks_cache_contents) serialized_ptr.validate(env_buffer.len) catch coordinatorInvariant("a checked cache entry's module environment fails validation", .{});
         const cached_env = module_alloc.create(ModuleEnv) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         cached_env.* = serialized_ptr.deserializeInPlace(
@@ -5814,7 +5847,7 @@ pub const Coordinator = struct {
             .sealed,
         ) catch {
             module_alloc.destroy(cached_env);
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var cached_env_owned = true;
@@ -5823,16 +5856,13 @@ pub const Coordinator = struct {
             module_alloc.destroy(cached_env);
         };
         // The cached env is installed over `source`, whose digest the entry's
-        // key hashed. An entry that records another digest is corrupt.
-        if (!cached_env.source_digest.eql(current_env.source_digest)) {
-            manager.stats.recordInvalidation();
-            return false;
-        }
+        // key hashed.
+        if (base.checks_cache_contents and !cached_env.source_digest.eql(current_env.source_digest)) coordinatorInvariant("a checked cache entry records another source digest than its key hashed", .{});
 
         // Restore the environment's runtime interner and method tables for
         // import checking and diagnostics. The checked columns remain frozen.
         check.TypedCIR.prepareRuntimeEnv(module_alloc, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         // Identical modules in different packages share this entry, so the
@@ -5841,57 +5871,43 @@ pub const Coordinator = struct {
         cached_env.staged_source_map = current_env.staged_source_map;
 
         const artifact_serialized: *const check.CheckedArtifact.CheckedModuleArtifact.Serialized = @ptrCast(@alignCast(artifact_buffer.ptr));
-        // The envelope establishes completeness and layout compatibility.
-        // Every list must lie inside the body and every interning table must
-        // have its stored shape (constant time, no item read); the items
-        // themselves are trusted producer output.
-        if (!std.mem.eql(u8, &artifact_serialized.key.bytes, &cache_key.bytes)) {
-            manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its artifact names another key", .{});
-            return false;
+        if (base.checks_cache_contents) {
+            if (!std.mem.eql(u8, &artifact_serialized.key.bytes, &cache_key.bytes)) coordinatorInvariant("a checked cache entry's artifact names another key", .{});
+            artifact_serialized.validateLayout(artifact_buffer.len) catch coordinatorInvariant("a checked cache entry's artifact body fails validation", .{});
         }
-        artifact_serialized.validateLayout(artifact_buffer.len) catch {
-            manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its artifact body fails validation", .{});
+        const cached_reports = loadCachedReports(null, bodies.reports_body) catch {
+            manager.recordInvalidationFor(.checked);
             return false;
-        };
-        const cached_reports = loadCachedReports(null, bodies.reports_body) catch |err| switch (err) {
-            error.OutOfMemory => {
-                manager.stats.recordInvalidation();
-                return false;
-            },
-            error.CorruptArtifact => {
-                manager.rejectEntry(.checked, .checked, typing_context.key.bytes, entries_dir, cache_data.stamp, "its reports body does not decode", .{});
-                return false;
-            },
         };
 
         // Reserve everything publication needs, so nothing after the artifact
         // takes ownership of the entry and source can fail.
         const artifact_ptr = module_alloc.create(CheckedModuleArtifact) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var artifact_ptr_owned = true;
         defer if (artifact_ptr_owned) module_alloc.destroy(artifact_ptr);
         if (old_had_artifact) {
             self.retired_checked_artifacts.ensureUnusedCapacity(self.gpa, 1) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             };
         }
         self.checked_artifact_index.ensureUnusedCapacity(1) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         const semantic = &(mod.semantic orelse
             coordinatorInvariant("checked cache install for module '{s}' without semantic state", .{mod.name}));
         const sealed_keys = check.CheckedArtifact.SealedTypeKeys.create(module_alloc, self.roc_ctx.std_io, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var sealed_keys_owned = true;
         defer if (sealed_keys_owned) sealed_keys.destroy();
         const synthesized_keys = check.CheckedArtifact.SynthesizedTypeKeys.create(module_alloc, self.roc_ctx.std_io, @intCast(artifact_serialized.checked_types.roots.len)) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var synthesized_keys_owned = true;
@@ -5902,7 +5918,7 @@ pub const Coordinator = struct {
             cached_env,
             artifact_serialized.checked_procedure_templates.promoted.deserialize(@intFromPtr(artifact_buffer.ptr)),
         ) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var body_analyses_owned = true;
@@ -5993,7 +6009,11 @@ pub const Coordinator = struct {
             try self.tryUnblock(pkg, dep_id);
         }
         try self.wakeExternalDependents(mod);
-        try self.wakeAppsWaitingOnPlatformRequirements();
+        // Apps wait only for the platform root (`appShouldWaitForPlatformRequirements`).
+        if (self.moduleIsPlatformRoot(mod)) {
+            if (self.platform_checked_observer) |observer| if (mod.checkedArtifact()) |platform| observer.observe(observer.context, platform);
+            try self.wakeAppsWaitingOnPlatformRequirements();
+        }
     }
 
     /// Resolve nested public selections exactly once, before any dependent can
@@ -6256,40 +6276,33 @@ pub const Coordinator = struct {
         self.total_parse_ns += result.parse_ns;
         mod.compile_time_ns += result.parse_ns;
 
-        if (result.parse_outputs_delivered) {
-            // A `cached_parse` result already appended this parse's reports
-            // and registered its imports. Its entry came from accepted
-            // source, and this is the same source.
-            std.debug.assert(!result.cached_ast.source_rejected);
-            if (mod.completion != .pending) return;
-        } else {
-            // Append reports - we take ownership, so clear result.reports after copying
-            for (result.reports.items) |rep| {
-                try mod.reports.append(self.gpa, rep);
-            }
-            // Clear reports to transfer ownership - prevents double-free in WorkerResult.deinit
-            result.reports.clearRetainingCapacity();
-
-            if (comptime trace_build) {
-                std.debug.print("[COORD] PARSED: mod.reports AFTER: len={} cap={}\n", .{ mod.reports.items.len, mod.reports.capacity });
-            }
-
-            // A source-policy failure is stronger than ordinary recoverable syntax
-            // errors: no independent root or dependency metadata may be executed.
-            if (result.cached_ast.source_rejected) {
-                try self.completeModulesWithFailure(&.{.{ .pkg = pkg, .module_id = result.module_id }});
-                return;
-            }
-
-            if (try self.registerDiscoveredImports(
-                pkg,
-                result.module_id,
-                result.package_name,
-                result.module_name,
-                result.discovered_local_imports.items,
-                result.discovered_external_imports.items,
-            ) == .halted) return;
+        // Append reports - we take ownership, so clear result.reports after copying
+        for (result.reports.items) |rep| {
+            try mod.reports.append(self.gpa, rep);
         }
+        // Clear reports to transfer ownership - prevents double-free in WorkerResult.deinit
+        result.reports.clearRetainingCapacity();
+
+        if (comptime trace_build) {
+            std.debug.print("[COORD] PARSED: mod.reports AFTER: len={} cap={}\n", .{ mod.reports.items.len, mod.reports.capacity });
+        }
+
+        // A source-policy failure is stronger than ordinary recoverable syntax
+        // errors: no independent root or dependency metadata may be executed.
+        if (result.cached_ast.source_rejected) {
+            try self.completeModulesWithFailure(&.{.{ .pkg = pkg, .module_id = result.module_id }});
+            return;
+        }
+
+        if (try self.registerDiscoveredImports(
+            pkg,
+            result.module_id,
+            result.package_name,
+            result.module_name,
+            result.discovered_local_imports.items,
+            result.discovered_external_imports.items,
+            .of(&result.module_env.common),
+        ) == .halted) return;
 
         // Canonicalization is a pure function of this module's own source, so
         // it is queued now rather than after the imports complete. The module
@@ -6329,6 +6342,7 @@ pub const Coordinator = struct {
         module_name: []const u8,
         local_imports: []const DiscoveredLocalImport,
         external_imports: []const DiscoveredExternalImport,
+        source: messages.SourceText,
     ) Allocator.Error!ImportRegistration {
         const mod = registeredModule(pkg, package_name, module_id, module_name, "registering imports");
 
@@ -6337,8 +6351,9 @@ pub const Coordinator = struct {
         // diagnostics/watch inputs, but never revive the failed module.
         if (mod.completedWithFailure()) return .halted;
 
-        // Imported modules are registered when their edge is scheduled. The
-        // package root has no incoming edge, so register it here as well. A
+        // Imported modules are registered when their edge is scheduled, so for
+        // them this reuses that edge's validation outcome. The package root has
+        // no incoming edge, so this is where it is registered. A
         // source-dir override deliberately places that root outside the import
         // source tree and therefore has no physical identity in that tree.
         if (mod.source_dir_override == null) {
@@ -6361,14 +6376,13 @@ pub const Coordinator = struct {
                 // module. Record it as a rejected edge so canonicalization
                 // binds it as missing.
                 .rejected => {
-                    try self.recordRejectedImport(importer, imp.import_name);
+                    try self.recordRejectedImport(importer, imp.import_name, false);
                     continue;
                 },
                 .resolved => |resolved| resolved,
             };
             if (try self.validateImportSourcePath(pkg, resolved.module_name, resolved.path)) |problem| {
-                try self.appendInvalidImportReport(importer, imp.import_name, resolved.module_name, problem);
-                try self.recordRejectedImport(importer, imp.import_name);
+                try self.rejectImport(importer, source, imp.import_name, imp.region, resolved.module_name, problem);
                 continue;
             }
             const child_id = try pkg.ensureModule(self.gpa, resolved.module_name, resolved.path);
@@ -6378,6 +6392,7 @@ pub const Coordinator = struct {
                 .import_name = try self.gpa.dupe(u8, imp.import_name),
                 .module_id = child_id,
             });
+            if (current_mod.reachable_from_roots) try self.markReachableFromRoots(.{ .pkg = pkg, .module_id = child_id });
 
             const child = pkg.getModule(child_id).?;
             try child.dependents.append(self.gpa, module_id);
@@ -6400,8 +6415,7 @@ pub const Coordinator = struct {
             const current_mod = registeredModule(pkg, package_name, module_id, module_name, "after scheduling external import");
             if (rejection) |invalid| {
                 const logical_name = base.module_path.parseQualifiedImport(ext_imp.import_name).?.module;
-                try self.appendInvalidImportReport(current_mod, ext_imp.import_name, logical_name, invalid);
-                try self.recordRejectedImport(current_mod, ext_imp.import_name);
+                try self.rejectImport(current_mod, source, ext_imp.import_name, ext_imp.region, logical_name, invalid);
                 continue;
             }
             const target = self.resolveExternalImport(pkg, ext_imp.import_name);
@@ -6412,12 +6426,38 @@ pub const Coordinator = struct {
             };
             if (target) |selected| {
                 try selected.module.module().external_dependents.append(self.gpa, .{ .pkg = pkg, .module_id = module_id });
+                if (current_mod.reachable_from_roots) try self.markReachableFromRoots(selected.module);
             }
         }
 
         const mod_after_imports = registeredModule(pkg, package_name, module_id, module_name, "after registering imports");
 
-        return if (mod_after_imports.completion == .pending) .proceed else .halted;
+        if (mod_after_imports.completion != .pending) return .halted;
+        mod_after_imports.imports_registered = true;
+        return .proceed;
+    }
+
+    /// Report why one of `mod`'s imports is rejected, and record the
+    /// rejection. `source` is `mod`'s.
+    fn rejectImport(
+        self: *Coordinator,
+        mod: *ModuleState,
+        source: messages.SourceText,
+        import_name: []const u8,
+        region: base.Region,
+        logical_name: []const u8,
+        problem: ImportSourcePathProblem,
+    ) Allocator.Error!void {
+        switch (problem) {
+            .source_not_found => |path| {
+                try self.appendMissingImportReport(mod, source, import_name, region, path);
+                try self.recordRejectedImport(mod, import_name, true);
+            },
+            .not_public, .incorrect_spelling, .outside_package, .physical_alias => {
+                try self.appendInvalidImportReport(mod, import_name, logical_name, problem);
+                try self.recordRejectedImport(mod, import_name, false);
+            },
+        }
     }
 
     /// Record that import resolution rejected `import_name` for this module.
@@ -6436,18 +6476,35 @@ pub const Coordinator = struct {
         self: *Coordinator,
         mod: *ModuleState,
         import_name: []const u8,
+        source_is_missing: bool,
     ) Allocator.Error!void {
         const owned = try self.gpa.dupe(u8, import_name);
         errdefer self.gpa.free(owned);
-        try mod.rejected_imports.append(self.gpa, owned);
+        try mod.rejected_imports.append(self.gpa, .{ .import_name = owned, .source_is_missing = source_is_missing });
     }
 
-    const ImportSourcePathProblem = union(enum) {
-        not_public,
-        incorrect_spelling,
-        outside_package,
-        physical_alias: []const u8,
-    };
+    /// Report, at the import, that `import_name` names a module whose source
+    /// file does not exist at `path`. `source` is the importing module's.
+    fn appendMissingImportReport(
+        self: *Coordinator,
+        mod: *ModuleState,
+        source: messages.SourceText,
+        import_name: []const u8,
+        region: base.Region,
+        path: []const u8,
+    ) Allocator.Error!void {
+        var report = try Report.init(self.gpa, "Module Not Found", "", .runtime_error, .build);
+        {
+            errdefer report.deinit();
+            try report.headline.addText("The module ");
+            try report.headline.addInlineCode(try report.addOwnedString(import_name));
+            try report.headline.addReflowingText(" was not found, because there is no file at ");
+            try report.headline.addAnnotated(path, .path);
+            try report.headline.addReflowingText(".");
+            try addSourceRegionToReport(&report, source, region, mod.path);
+        }
+        try appendReportOwned(self.gpa, &mod.reports, report);
+    }
 
     fn appendInvalidImportReport(
         self: *Coordinator,
@@ -6457,6 +6514,10 @@ pub const Coordinator = struct {
         problem: ImportSourcePathProblem,
     ) Allocator.Error!void {
         const title: []const u8, const headline = switch (problem) {
+            .source_not_found => |path| coordinatorInvariant(
+                "the missing source '{s}' was reported without the import that names it",
+                .{path},
+            ),
             .not_public => .{
                 "Package Module Is Private",
                 try std.fmt.allocPrint(
@@ -6491,31 +6552,71 @@ pub const Coordinator = struct {
             },
         };
         defer self.gpa.free(headline);
-        const report = try Report.init(self.gpa, title, headline, .runtime_error);
+        const report = try Report.init(self.gpa, title, headline, .runtime_error, .source);
         try mod.reports.append(self.gpa, report);
     }
 
-    /// Validate the single source target selected by the parsed import. Missing
-    /// files deliberately continue to the parse task so the ordinary exact-path
-    /// diagnostic and watch state are produced.
+    /// Validate the single source target selected by the parsed import. Each
+    /// (logical module, path) pair is validated once per package; later edges
+    /// reuse its outcome.
     fn validateImportSourcePath(
         self: *Coordinator,
         pkg: *PackageState,
         logical_name: []const u8,
         path: []const u8,
     ) Allocator.Error!?ImportSourcePathProblem {
-        if (!self.roc_ctx.fileExists(path)) return null;
+        const key: ImportSourceKey = .{ .logical_name = logical_name, .path = path };
+        if (pkg.import_source_outcomes.get(key)) |outcome| return outcome;
+
+        const owned_name = try self.gpa.dupe(u8, logical_name);
+        errdefer self.gpa.free(owned_name);
+        const owned_path = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned_path);
+
+        // The outcome can borrow the key's path.
+        const outcome = try self.computeImportSourcePathProblem(pkg, logical_name, owned_path);
+        const source_is_missing = if (outcome) |problem| problem == .source_not_found else false;
+        if (source_is_missing) try pkg.missing_import_sources.ensureUnusedCapacity(self.gpa, 1);
+        try pkg.import_source_outcomes.put(self.gpa, .{ .logical_name = owned_name, .path = owned_path }, outcome);
+        if (source_is_missing) pkg.missing_import_sources.appendAssumeCapacity(owned_path);
+        return outcome;
+    }
+
+    fn computeImportSourcePathProblem(
+        self: *Coordinator,
+        pkg: *PackageState,
+        logical_name: []const u8,
+        path: []const u8,
+    ) Allocator.Error!?ImportSourcePathProblem {
+        if (!self.roc_ctx.fileExists(path)) {
+            // A module registered without an import is an entry the build was
+            // given; its own parse task reads its source, or already holds it.
+            if (pkg.module_names.contains(logical_name)) return null;
+            if (self.roc_ctx.stat(path)) |_| {} else |err| switch (err) {
+                error.FileNotFound => return .{ .source_not_found = path },
+                // Something is there, or whether anything is cannot be told.
+                // The parse task's read reports the I/O failure.
+                error.AccessDenied, error.IoError => return null,
+            }
+        }
 
         const package_root = if (pkg.root_module_id) |root_id|
             pkg.getModule(root_id).?.source_dir_override orelse pkg.root_dir
         else
             pkg.root_dir;
 
-        const canonical_root = self.roc_ctx.canonicalize(package_root, self.gpa) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound, error.AccessDenied, error.IoError => return .outside_package,
+        if (pkg.canonical_source_root == null) {
+            pkg.canonical_source_root = if (self.roc_ctx.canonicalize(package_root, self.gpa)) |canonical_root|
+                .{ .path = canonical_root }
+            else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileNotFound, error.AccessDenied, error.IoError => .unavailable,
+            };
+        }
+        const canonical_root = switch (pkg.canonical_source_root.?) {
+            .path => |root| root,
+            .unavailable => return .outside_package,
         };
-        defer self.gpa.free(@constCast(canonical_root));
         const canonical_path = self.roc_ctx.canonicalize(path, self.gpa) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => return null,
@@ -6524,16 +6625,6 @@ pub const Coordinator = struct {
         defer self.gpa.free(@constCast(canonical_path));
 
         if (!pathIsWithinRoot(canonical_path, canonical_root)) return .outside_package;
-
-        if (self.track_watch_inputs) {
-            for ([_][]const u8{ package_root, path }, [_][]const u8{ canonical_root, canonical_path }) |input, canonical_input| {
-                const owned_input = try self.gpa.dupe(u8, input);
-                errdefer self.gpa.free(owned_input);
-                const owned_canonical = try self.gpa.dupe(u8, canonical_input);
-                errdefer self.gpa.free(owned_canonical);
-                try pkg.source_path_checks.append(self.gpa, .{ .path = owned_input, .canonical = owned_canonical });
-            }
-        }
 
         const lexical_path = try std.fs.path.resolve(self.gpa, &.{path});
         defer self.gpa.free(lexical_path);
@@ -6553,7 +6644,6 @@ pub const Coordinator = struct {
                 }
             }
             if (!has_exact_spelling) return .incorrect_spelling;
-            if (self.track_watch_inputs) pkg.source_path_checks.items[pkg.source_path_checks.items.len - 1].spelling_checked = true;
         }
 
         if (pkg.physical_module_paths.get(canonical_path)) |existing| {
@@ -6693,9 +6783,9 @@ pub const Coordinator = struct {
 
         // The task's `cached_parse` result came first: it appended the parse
         // stage's reports and registered the imports, exactly as a parse
-        // result does. A module that registration, or anything since,
-        // finished is done for this build.
-        if (mod.completion != .pending) return;
+        // result does. A parse result that registration halted is never
+        // canonicalized, so its cached canonicalization is not applied either.
+        if (!mod.imports_registered) return;
 
         try self.applyCanonicalizedModule(
             mod,
@@ -6738,6 +6828,7 @@ pub const Coordinator = struct {
             result.module_name,
             result.discovered_local_imports.items,
             result.discovered_external_imports.items,
+            result.source,
         );
     }
 
@@ -6897,9 +6988,11 @@ pub const Coordinator = struct {
             var scope = try check.CheckingInterface.makeScope(task_payload_alloc, mod.moduleEnv().?, self.builtin_modules.builtin_module.env, imported_envs, owner_envs);
             errdefer scope.deinit();
             const context = try task_payload_alloc.create(checked_cache_entry.Context);
+            const missing_import_sources = try buildMissingImportSources(mod, task_payload_alloc);
+            defer task_payload_alloc.free(missing_import_sources);
             const requirement_owner = if (platform_surface) |surface| scope.ordinal(surface.env.contentIdentityHash().?.*) else null;
-            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types), self.specialization_strategy) };
-            context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope, .owner_envs = owner_envs, .manager = manager, .entries_dir = self.cache_entry_dirs.checked orelse "" };
+            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types, missing_import_sources), self.specialization_strategy) };
+            context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope, .owner_envs = owner_envs };
             typing_context = context;
             mod.typing_storage_key = key;
         };
@@ -6963,6 +7056,16 @@ pub const Coordinator = struct {
                 return std.mem.order(u8, a, b) == .lt;
             }
         }.lessThan);
+        return missing.toOwnedSlice(allocator);
+    }
+
+    /// The imports of `mod` whose source file does not exist, in import order.
+    fn buildMissingImportSources(mod: *const ModuleState, allocator: Allocator) Allocator.Error![]const []const u8 {
+        var missing = std.ArrayList([]const u8).empty;
+        errdefer missing.deinit(allocator);
+        for (mod.rejected_imports.items) |rejected| {
+            if (rejected.source_is_missing) try missing.append(allocator, rejected.import_name);
+        }
         return missing.toOwnedSlice(allocator);
     }
 
@@ -7108,14 +7211,16 @@ pub const Coordinator = struct {
     }
 
     /// The compilation's Boxy unit scheduler: with `--specialize=no`, a
-    /// cache to file the objects in, and a host that runs native code.
+    /// host that runs native code, and a reader for the objects beyond the
+    /// evaluation they are built for: a cache to file them in, or this
+    /// compilation's own link.
     fn boxyObjects(self: *Coordinator) CoordinatorError!?*BoxyObjects {
         if (self.boxy_objects) |*objects| return objects;
         if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return null;
         if (self.specialization_strategy != .boxy) return null;
         const lowering = self.boxy_object_lowering orelse return null;
-        const manager = self.cache_manager orelse return null;
-        if (!manager.config.enabled) return null;
+        const manager = if (self.cacheEnabled()) self.cache_manager else null;
+        if (manager == null and !lowering.links) return null;
         self.boxy_objects = try BoxyObjects.init(self, lowering, manager);
         self.boxy_objects.?.bindOwnedInterfaces();
         const box: *SessionBox = @ptrCast(@alignCast(self.boxy_objects.?.session.handle));
@@ -7136,10 +7241,7 @@ pub const Coordinator = struct {
     fn rootSees(self: *Coordinator, artifact: *const CheckedArtifact.CheckedModuleArtifact) bool {
         if (!self.checked_program) return false;
         const root = self.executableRootCheckedArtifact();
-        for (root.lowering_visibility.module_ids.items()) |key| {
-            if (std.mem.eql(u8, &key.bytes, &artifact.key.bytes)) return true;
-        }
-        return false;
+        return root.lowering_visibility.contains(artifact.key.digest());
     }
 
     /// Whether `target` is reachable through import edges from the root
@@ -7147,27 +7249,42 @@ pub const Coordinator = struct {
     /// program's root will see is, and the edges are known as modules are
     /// canonicalized, before the root is checked.
     fn reachableFromRoots(self: *Coordinator, target: *const ModuleState) Allocator.Error!bool {
-        var visited = std.AutoHashMapUnmanaged(*const ModuleState, void).empty;
-        defer visited.deinit(self.gpa);
-        var work = std.ArrayList(ModuleRef).empty;
-        defer work.deinit(self.gpa);
         const root_package_name = self.root_package_name orelse return false;
-        if (self.packages.get(root_package_name)) |pkg| if (pkg.root_module_id) |root_id| try work.append(self.gpa, .{ .pkg = pkg, .module_id = root_id });
+        if (self.packages.get(root_package_name)) |pkg| if (pkg.root_module_id) |root_id| try self.markReachableFromRoots(.{ .pkg = pkg, .module_id = root_id });
         if (self.platformRootCandidate()) |platform| {
             const platform_id = platform.pkg.root_module_id orelse coordinatorInvariant("platform root package has no root module", .{});
-            try work.append(self.gpa, .{ .pkg = platform.pkg, .module_id = platform_id });
+            try self.markReachableFromRoots(.{ .pkg = platform.pkg, .module_id = platform_id });
         }
+        return target.reachable_from_roots;
+    }
+
+    /// Mark `first` and every module its import edges reach. Marked modules
+    /// are not walked again, so marking over a whole build visits each
+    /// module and edge once.
+    fn markReachableFromRoots(self: *Coordinator, first: ModuleRef) Allocator.Error!void {
+        if (first.module().reachable_from_roots) return;
+        var work = std.ArrayList(ModuleRef).empty;
+        defer work.deinit(self.gpa);
+        try work.append(self.gpa, first);
         while (work.pop()) |ref| {
             const mod = ref.module();
-            if (mod == target) return true;
-            if ((try visited.getOrPut(self.gpa, mod)).found_existing) continue;
+            if (mod.reachable_from_roots) continue;
             for (mod.imports.items) |edge| try work.append(self.gpa, .{ .pkg = ref.pkg, .module_id = edge.module_id });
             for (mod.external_imports.items) |edge| {
                 const resolved = edge.target orelse continue;
                 try work.append(self.gpa, resolved.module);
             }
+            // Marked only once every edge is queued, so a failed append
+            // leaves no mark whose edges were not followed.
+            mod.reachable_from_roots = true;
         }
-        return false;
+    }
+
+    fn clearReachableFromRoots(self: *Coordinator) void {
+        var packages = self.packages.valueIterator();
+        while (packages.next()) |pkg| {
+            for (pkg.*.modules.items) |*mod| mod.reachable_from_roots = false;
+        }
     }
 
     /// Preserve the operational failure for reporting and watch mode, then
@@ -7197,7 +7314,7 @@ pub const Coordinator = struct {
         };
         const after = try std.fmt.allocPrint(self.gpa, ": {s}.", .{@errorName(operation_error)});
         defer self.gpa.free(after);
-        const report = try Report.initWithPath(self.gpa, title, "", mod.path, after, .fatal);
+        const report = try Report.initWithPath(self.gpa, title, "", mod.path, after, .fatal, .build);
         try appendReportOwned(self.gpa, &mod.reports, report);
         return operation_error;
     }
@@ -7268,10 +7385,10 @@ pub const Coordinator = struct {
         // Imports that resolution rejected are replayed with their recorded
         // outcome, so canonicalization binds them as missing instead of
         // treating an absent entry as an import it cannot judge.
-        for (mod.rejected_imports.items) |rejected_name| {
+        for (mod.rejected_imports.items) |rejected| {
             try imports.append(allocator, .{
-                .import_name = rejected_name,
-                .resolution = .rejected,
+                .import_name = rejected.import_name,
+                .resolution = if (rejected.source_is_missing) .source_not_found else .rejected,
             });
         }
 
@@ -7552,6 +7669,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -7739,7 +7857,7 @@ pub const Coordinator = struct {
             .canonicalized_cache_hits = self.canonicalized_cache_hits,
             .canonicalized_cache_misses = self.canonicalized_cache_misses,
             .canonicalized_cache_stores = if (self.cache_manager) |manager|
-                @intCast(manager.stats.canonicalized_stores)
+                manager.canonicalized_stores.load(.monotonic)
             else
                 0,
             .modules_compiled = self.modules_compiled,
@@ -7797,6 +7915,25 @@ pub const Coordinator = struct {
         };
     }
 
+    /// Show `region` of `source` in `report`, as the module's own
+    /// diagnostics show their spans.
+    fn addSourceRegionToReport(
+        report: *Report,
+        source: messages.SourceText,
+        region: base.Region,
+        filename: []const u8,
+    ) Allocator.Error!void {
+        const region_info = base.RegionInfo.position(source.text, source.line_starts, region.start.offset, region.end.offset) catch
+            coordinatorInvariant("an import's region lies outside its module's source", .{});
+        try report.document.addSourceRegion(
+            region_info,
+            .error_highlight,
+            filename,
+            source.text,
+            source.line_starts,
+        );
+    }
+
     /// Normalize one parser-recorded local import into the discovered-import
     /// entry the coordinator registers, reporting an import that traverses
     /// above the package source root.
@@ -7812,6 +7949,7 @@ pub const Coordinator = struct {
         worker_alloc: Allocator,
         scratch: Allocator,
         task: ParseTask,
+        source: messages.SourceText,
         local_import: module_discovery.LocalImport,
         discovered: *std.ArrayList(DiscoveredLocalImport),
         reports: *std.ArrayList(Report),
@@ -7827,11 +7965,19 @@ pub const Coordinator = struct {
                 "Import Escapes Package Root",
                 "This relative import traverses above the current package's source root.",
                 .runtime_error,
+                .source,
             );
             try appendReportOwned(worker_alloc, reports, report);
+            try addSourceRegionToReport(
+                &reports.items[reports.items.len - 1],
+                source,
+                local_import.region,
+                task.path,
+            );
             try discovered.append(worker_alloc, .{
                 .import_name = owned_import_name,
                 .target = .rejected,
+                .region = local_import.region,
             });
             return;
         };
@@ -7845,6 +7991,7 @@ pub const Coordinator = struct {
                 .module_name = owned_name,
                 .path = path,
             } },
+            .region = local_import.region,
         });
     }
 
@@ -7860,48 +8007,12 @@ pub const Coordinator = struct {
     const CanonicalizedLoad = union(enum) {
         /// No usable entry: the module is parsed and canonicalized.
         miss,
-        /// The entry's environment. The task already delivered its parse
-        /// stage as a `cached_parse` result.
+        /// The task's own result, which owns the source the task read: the
+        /// entry's environment, or the memory of a load that ran out of
+        /// memory. The task already delivered the entry's parse stage as a
+        /// `cached_parse` result.
         hit: WorkerResult,
-        /// The task delivered the entry's parse stage, but the environment
-        /// could not be loaded, so the module is parsed after all and that
-        /// parse's reports and imports are the delivered ones.
-        delivered_then_missed: CachedParseDigest,
     };
-
-    /// A digest of a parse stage's imports and report count, which debug
-    /// builds compare between a delivered cached parse and the parse of the
-    /// same source that replaces its environment.
-    const CachedParseDigest = if (std.debug.runtime_safety) u64 else void;
-
-    fn cachedParseDigest(
-        local_imports: []const DiscoveredLocalImport,
-        external_imports: []const DiscoveredExternalImport,
-        report_count: usize,
-    ) CachedParseDigest {
-        if (comptime !std.debug.runtime_safety) return {};
-        var hasher = std.hash.Wyhash.init(0);
-        for (local_imports) |imp| {
-            hasher.update(imp.import_name);
-            switch (imp.target) {
-                .resolved => |resolved| {
-                    hasher.update(&.{ 0, 1 });
-                    hasher.update(resolved.module_name);
-                    hasher.update(&.{0});
-                    hasher.update(resolved.path);
-                },
-                .rejected => hasher.update(&.{ 0, 2 }),
-            }
-            hasher.update(&.{0});
-        }
-        hasher.update(&.{3});
-        for (external_imports) |imp| {
-            hasher.update(imp.import_name);
-            hasher.update(&.{0});
-        }
-        hasher.update(std.mem.asBytes(&report_count));
-        return hasher.final();
-    }
 
     fn tryLoadCanonicalizedModule(
         self: *Coordinator,
@@ -7921,36 +8032,26 @@ pub const Coordinator = struct {
         // The environment is relocated in place inside the entry, so the entry
         // lives as long as the environment: it is loaded with the environment's
         // allocator, and once the environment exists it owns the entry (its
-        // `loaded_entry`), releasing it in `deinit` on every path below.
+        // `loaded_entry`) and releases it in `deinit`.
         const module_alloc = task_allocs.module;
         const cache_data = manager.loadRawBytesMappedIn(module_alloc, .canonicalized, cache_key, entries_dir) orelse return .miss;
         var entry_owned = true;
         defer if (entry_owned) cache_data.deinit(module_alloc);
 
-        const bodies = decodeCanonicalizedModuleCacheEntry(cache_key, cache_data.data()) orelse {
-            manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its envelope does not decode", .{});
-            return .miss;
-        };
+        const bodies = decodeCanonicalizedModuleCacheEntry(cache_key, cache_data.data());
 
         // The parse stage is read first and delivered on its own, so the
         // coordinator registers this module's imports (scheduling their
         // parses) while the environment below is still being loaded.
         const parse_stage = self.readCanonicalizedParseRecord(task, task_allocs, bodies, source_read.source) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            // The key does not name the compiler version a source pin was
+            // checked against, so an entry checked against another is a miss.
             error.SourcePinVersionChanged => {
                 manager.recordMissFor(.canonicalized);
                 return .miss;
             },
-            error.CorruptParseStageRecord => {
-                manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its parse-stage record does not decode", .{});
-                return .miss;
-            },
         };
-        const delivered = cachedParseDigest(
-            parse_stage.local_imports.items,
-            parse_stage.external_imports.items,
-            parse_stage.reports.items.len,
-        );
         try self.deliverEarlyResult(task_allocs.result, .{ .cached_parse = .{
             .package_name = task.package_name,
             .module_id = task.module_id,
@@ -7959,19 +8060,48 @@ pub const Coordinator = struct {
             .discovered_external_imports = parse_stage.external_imports,
             .reports = parse_stage.reports,
             .source_file_state = source_read.file_state,
+            .source = parse_stage.source,
         } });
-
-        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-        serialized.validate(bodies.env_body.len) catch {
-            manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its module environment fails validation", .{});
-            return .{ .delivered_then_missed = delivered };
+        // The coordinator may be reading the source and the entry from here
+        // on, so a load that cannot be completed hands their memory to the
+        // coordinator, which releases it after handling the result above.
+        entry_owned = false;
+        var unfinished: messages.UnfinishedLoad = .{
+            .allocator = module_alloc,
+            .source = source_read.source,
+            .entry = .{ .bytes = cache_data.intoLoadedEntry() },
         };
-        // The entry records the digest of the source it was built from, and
-        // the key that named it hashes this read's digest. An entry whose
-        // record disagrees is corrupt.
-        if (!std.mem.eql(u8, &serialized.source_digest, &source_read.digest.bytes)) {
-            manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its recorded source digest differs from the source's", .{});
-            return .{ .delivered_then_missed = delivered };
+        return .{ .hit = self.finishCanonicalizedLoad(task, task_allocs, source_read, bodies, parse_stage.has_source_version_pin, &unfinished) catch |err| switch (err) {
+            error.OutOfMemory => .{ .worker_oom = .{
+                .package_name = task.package_name,
+                .module_id = task.module_id,
+                .module_name = task.module_name,
+                .unfinished_load = unfinished,
+            } },
+        } };
+    }
+
+    /// Relocate a canonicalized-module cache hit's environment and produce the
+    /// task's own result. On success that result owns everything `unfinished`
+    /// names; on failure `unfinished` still does.
+    fn finishCanonicalizedLoad(
+        self: *Coordinator,
+        task: ParseTask,
+        task_allocs: WorkerTaskAllocators,
+        source_read: SourceRead,
+        bodies: CanonicalizedModuleCacheBodies,
+        has_source_version_pin: bool,
+        unfinished: *messages.UnfinishedLoad,
+    ) Allocator.Error!WorkerResult {
+        const module_alloc = task_allocs.module;
+        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
+        if (base.checks_cache_contents) {
+            serialized.validate(bodies.env_body.len) catch coordinatorInvariant("a canonicalized cache entry's module environment fails validation", .{});
+            // The key that named the entry hashes this read's source digest
+            // and the module's role.
+            if (!std.mem.eql(u8, &serialized.source_digest, &source_read.digest.bytes)) coordinatorInvariant("a canonicalized cache entry records another source digest than its key hashed", .{});
+            if (serialized.module_role != task.module_role) coordinatorInvariant("a canonicalized cache entry records another module role than its key hashed", .{});
+            if (serialized.expect_diagrams != task.expect_diagrams) coordinatorInvariant("a canonicalized cache entry diagrams other expects than its key hashed", .{});
         }
 
         const env = try module_alloc.create(ModuleEnv);
@@ -7985,14 +8115,8 @@ pub const Coordinator = struct {
             module_alloc.destroy(env);
             return err;
         };
-        env.loaded_entry = cache_data.intoLoadedEntry();
-        entry_owned = false;
-        var env_owned = true;
-        defer if (env_owned) {
-            env.deinit();
-            module_alloc.destroy(env);
-        };
-        std.debug.assert(env.module_role == task.module_role);
+        env.loaded_entry = unfinished.entry.bytes;
+        unfinished.entry = .{ .env = env };
         // Read this module's `import "path" as name` file imports, exactly as
         // the canonicalize task does on a miss, so the module's source-input
         // identity is complete before the checked-module cache is probed.
@@ -8004,18 +8128,15 @@ pub const Coordinator = struct {
 
         try check.module_reports.appendCanonicalize(worker_alloc, &canonicalize_reports, env, 0, task.path);
 
-        env_owned = false;
-        return .{ .hit = .{
-            .canonicalized_cached = .{
-                .has_source_version_pin = parse_stage.has_source_version_pin,
-                .package_name = task.package_name,
-                .module_id = task.module_id,
-                .module_name = task.module_name,
-                .path = task.path,
-                .source_file_state = source_read.file_state,
-                .module_env = env,
-                .canonicalize_reports = canonicalize_reports,
-            },
+        return .{ .canonicalized_cached = .{
+            .has_source_version_pin = has_source_version_pin,
+            .package_name = task.package_name,
+            .module_id = task.module_id,
+            .module_name = task.module_name,
+            .path = task.path,
+            .source_file_state = source_read.file_state,
+            .module_env = env,
+            .canonicalize_reports = canonicalize_reports,
         } };
     }
 
@@ -8026,6 +8147,8 @@ pub const Coordinator = struct {
         reports: std.ArrayList(Report),
         local_imports: std.ArrayList(DiscoveredLocalImport),
         external_imports: std.ArrayList(DiscoveredExternalImport),
+        /// Borrows the task's source read and the entry's environment body.
+        source: messages.SourceText,
     };
 
     /// Decode the parse-stage half of a canonicalized-module cache entry into
@@ -8037,51 +8160,53 @@ pub const Coordinator = struct {
         task_allocs: WorkerTaskAllocators,
         bodies: CanonicalizedModuleCacheBodies,
         source: []const u8,
-    ) (Allocator.Error || canonicalized_cache_entry.DecodeError || error{SourcePinVersionChanged})!CachedParseStage {
+    ) (Allocator.Error || error{SourcePinVersionChanged})!CachedParseStage {
         const worker_alloc = task_allocs.result;
 
-        const record = try canonicalized_cache_entry.View.init(bodies.parse_record_body);
+        const record = canonicalized_cache_entry.View.init(bodies.parse_record_body);
         if (!canonicalized_cache_entry.pinValidationMatches(record.pin_validation, self.source_pin_version)) {
             return error.SourcePinVersionChanged;
         }
+
+        // A diagnostic's or an import's report reads the source and its line
+        // starts, from the common store the environment body begins with.
+        // Only that store is viewed here.
+        const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
+        if (base.checks_cache_contents and (record.diagnostics.len != 0 or record.local_imports.len != 0 or record.external_imports.len != 0))
+            collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
+                coordinatorInvariant("a canonicalized cache entry's common store fails validation", .{});
+        const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
 
         var stage: CachedParseStage = .{
             .has_source_version_pin = record.pin_validation != null,
             .reports = try std.ArrayList(Report).initCapacity(worker_alloc, 8),
             .local_imports = .empty,
             .external_imports = .empty,
+            .source = .of(&common),
         };
         errdefer {
             releaseDiscoveredImports(worker_alloc, &stage.local_imports, &stage.external_imports);
             check.module_reports.deinit(worker_alloc, &stage.reports);
         }
 
-        if (record.diagnostics.len != 0) {
-            // A diagnostic's report reads the source and its line starts, from
-            // the common store the environment body begins with. Only that
-            // store is validated and viewed here.
-            if (bodies.env_body.len < @sizeOf(ModuleEnv.Serialized)) return error.CorruptParseStageRecord;
-            const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-            collections.validateSerializedRelocations(base.CommonEnv.Serialized, &serialized.common, bodies.env_body.len) catch
-                return error.CorruptParseStageRecord;
-            const common = serialized.common.deserializeInto(@intFromPtr(bodies.env_body.ptr), source);
-            for (0..record.diagnostics.len) |i| {
-                const resolved = try record.diagnostic(i);
-                const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
-                try appendReportOwned(worker_alloc, &stage.reports, rep);
-            }
+        for (0..record.diagnostics.len) |i| {
+            const resolved = record.diagnostic(i);
+            const rep = try AST.resolvedDiagnosticToReport(resolved, &common, worker_alloc, task.path);
+            try appendReportOwned(worker_alloc, &stage.reports, rep);
         }
 
         for (0..record.local_imports.len) |i| {
-            const local_import = try record.localImport(i);
+            const local_import = record.localImport(i);
             try self.appendDiscoveredLocalImport(
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                stage.source,
                 .{
                     .import_name = local_import.import_name,
                     .base = local_import.base,
                     .parent_count = local_import.parent_count,
+                    .region = local_import.region,
                 },
                 &stage.local_imports,
                 &stage.reports,
@@ -8089,10 +8214,10 @@ pub const Coordinator = struct {
         }
 
         for (0..record.external_imports.len) |i| {
-            const import_name = try record.externalImport(i);
-            const owned_name = try worker_alloc.dupe(u8, import_name);
+            const external_import = record.externalImport(i);
+            const owned_name = try worker_alloc.dupe(u8, external_import.import_name);
             errdefer worker_alloc.free(owned_name);
-            try stage.external_imports.append(worker_alloc, .{ .import_name = owned_name });
+            try stage.external_imports.append(worker_alloc, .{ .import_name = owned_name, .region = external_import.region });
         }
 
         return stage;
@@ -8113,7 +8238,8 @@ pub const Coordinator = struct {
         const src = source_read.source;
 
         // The stable key names this module's source, basename, entry-module
-        // flag, role, validation mode and compiler compatibility. A declared
+        // flag, role, validation mode, diagrammed expects and compiler
+        // compatibility. A declared
         // source version pin carries its separate human-version validation
         // stamp in the entry. A hit checks that stamp, then skips parsing and
         // canonicalization entirely.
@@ -8122,6 +8248,7 @@ pub const Coordinator = struct {
             task.module_name,
             task.module_role,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
         );
         const cached_load = self.tryLoadCanonicalizedModule(task, task_allocs, canonicalized_key, source_read) catch |err| {
@@ -8130,14 +8257,12 @@ pub const Coordinator = struct {
         };
         // A hit moves `src` into the loaded environment; a miss leaves it to
         // the parse below.
-        var delivered: ?CachedParseDigest = null;
         switch (cached_load) {
             .miss => {},
             .hit => |cached| {
                 if (task.discovered) |discovered| _ = discovered.releaseKeepingSource();
                 return cached;
             },
-            .delivered_then_missed => |digest| delivered = digest,
         }
 
         // Checked-module disk cache lookup happens after canonicalization, when
@@ -8185,6 +8310,7 @@ pub const Coordinator = struct {
                 worker_alloc,
                 task_allocs.scratch,
                 task,
+                .of(&env.common),
                 local_import,
                 &discovered_local_imports,
                 &reports,
@@ -8196,23 +8322,14 @@ pub const Coordinator = struct {
             for (discovered_external_imports.items) |imp| worker_alloc.free(imp.import_name);
             discovered_external_imports.deinit(worker_alloc);
         }
-        const qualified_import_names = try module_discovery.extractQualifiedImportsFromDeclIndex(parse_ast, task_allocs.scratch);
-        for (qualified_import_names) |import_name| {
-            const owned_name = try worker_alloc.dupe(u8, import_name);
+        const qualified_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(parse_ast, task_allocs.scratch);
+        for (qualified_imports) |qualified_import| {
+            const owned_name = try worker_alloc.dupe(u8, qualified_import.import_name);
             errdefer worker_alloc.free(owned_name);
             try discovered_external_imports.append(worker_alloc, .{
                 .import_name = owned_name,
+                .region = qualified_import.region,
             });
-        }
-
-        // Both come from this source, so a delivered cached parse holds
-        // exactly these reports and imports.
-        if (comptime std.debug.runtime_safety) {
-            if (delivered) |digest| std.debug.assert(digest == cachedParseDigest(
-                discovered_local_imports.items,
-                discovered_external_imports.items,
-                reports.items.len,
-            ));
         }
 
         return .{
@@ -8230,7 +8347,6 @@ pub const Coordinator = struct {
                 .parse_ns = readStageTimer(self.roc_ctx.std_io, &parse_timer),
                 .is_entry_module = task.is_entry_module,
                 .canonicalized_cache_key = canonicalized_key,
-                .parse_outputs_delivered = delivered != null,
             },
         };
     }
@@ -8344,15 +8460,23 @@ pub const Coordinator = struct {
                 .import_name = local_import.import_name,
                 .base = local_import.base,
                 .parent_count = local_import.parent_count,
+                .region = local_import.region,
             });
         }
 
-        const external_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(ast, scratch);
+        const qualified_imports = try module_discovery.extractQualifiedImportsFromDeclIndex(ast, scratch);
+        var external_imports = try std.ArrayList(canonicalized_cache_entry.ExternalImport).initCapacity(scratch, qualified_imports.len);
+        for (qualified_imports) |qualified_import| {
+            external_imports.appendAssumeCapacity(.{
+                .import_name = qualified_import.import_name,
+                .region = qualified_import.region,
+            });
+        }
 
         self.storeCanonicalizedModuleInCache(task_allocs, task.canonicalized_cache_key, env, .{
             .diagnostics = diagnostics.items,
             .local_imports = local_imports.items,
-            .external_imports = external_imports,
+            .external_imports = external_imports.items,
             .pin_validation = canonicalized_cache_entry.pinValidationForAst(ast, self.source_pin_version),
         });
     }
@@ -8371,6 +8495,7 @@ pub const Coordinator = struct {
             self.builtin_modules.builtin_module.env,
             self.builtin_modules.builtin_indices,
             task.validation,
+            task.expect_diagrams,
             task.is_entry_module,
             self.source_pin_version,
         );
@@ -8753,7 +8878,7 @@ fn compileAppWithCheckedModuleCache(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -8894,7 +9019,7 @@ fn compileAppFactsWithWorkers(
         workers,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         if (cache_dir == null) null else &cache_manager,
         roc_ctx,
         .lss,
@@ -9130,7 +9255,7 @@ fn compileAppRootIdentityExpecting(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -9192,7 +9317,7 @@ fn compileAppRootIdentityExpecting(
         if (template.forwarded_lookup != .none) forwarded_callable_count += 1;
     }
     return .{
-        .compile_time_request_count = root.root_requests.compile_time_requests.items().len,
+        .compile_time_request_count = root.root_requests.compile_time_schedule.items().len,
         .compile_time_debug_count = root.compile_time_debug.entries.items().len,
         .artifact_key = root.codeGenerationKey().bytes,
         .module_identity_hash = root.module_identity.stable_hash,
@@ -9446,7 +9571,7 @@ test "prepared checked imports finalize after frontend and release abandoned dia
             1,
             roc_target.RocTarget.detectNative(),
             builtin_modules,
-            build_options.compiler_compatibility_id,
+            compiler_identity.compiler_compatibility_id,
             null,
             CoreCtx.os(allocator, allocator, std.testing.io),
             .lss,
@@ -9483,7 +9608,7 @@ test "prepared checked imports finalize after frontend and release abandoned dia
         const artifact = helper_mod.checkedArtifact().?;
         try std.testing.expectEqual(.prepared, artifact.evaluation_state);
         try std.testing.expect(helper_mod.pending_evaluation != null);
-        try std.testing.expect(artifact.root_requests.compile_time_requests.items().len > 0);
+        try std.testing.expect(artifact.root_requests.compile_time_schedule.items().len > 0);
         try std.testing.expectEqual(@as(usize, 0), artifact.const_store.values.items().len);
         const imported = CheckedArtifact.importedView(artifact);
         try std.testing.expect(imported.exported_const_templates.templates.len > 0);
@@ -9541,6 +9666,64 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, &cold.artifact_key, &warm.artifact_key);
     try std.testing.expectEqualSlices(u8, cold.executable_root_bytes, warm.executable_root_bytes);
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
+}
+
+test "the platform is observed once, before the app is checked, whether checked or cached" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "cache");
+    const cache_dir = try tmp.dir.realPathFileAlloc(std.testing.io, "cache", allocator);
+    defer allocator.free(cache_dir);
+    try writeCacheKeyPurityFixture(&tmp, "observed");
+    const app_path = try tmp.dir.realPathFileAlloc(std.testing.io, "observed/app/main.roc", allocator);
+    defer allocator.free(app_path);
+
+    const Observed = struct {
+        coord: *Coordinator,
+        count: u32 = 0,
+        app_pending: bool = false,
+        procedures: usize = 0,
+
+        fn observe(context: *anyopaque, platform: *const CheckedArtifact.CheckedModuleArtifact) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.count += 1;
+            const app = self.coord.packages.get(self.coord.app_package_name.?).?;
+            self.app_pending = app.getModule(app.root_module_id.?).?.completion == .pending;
+            for (platform.provided_exports.exports.items()) |provided| {
+                if (provided == .procedure) self.procedures += 1;
+            }
+        }
+    };
+    for ([_]u32{ 1, 0 }) |published| {
+        var cache_manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache_dir }, CoreCtx.os(allocator, allocator, std.testing.io));
+        defer cache_manager.deinit();
+        var coord = try Coordinator.init(
+            allocator,
+            .single_threaded,
+            1,
+            roc_target.RocTarget.detectNative(),
+            try sharedBuiltinModules(),
+            compiler_identity.compiler_compatibility_id,
+            &cache_manager,
+            CoreCtx.os(allocator, allocator, std.testing.io),
+            .lss,
+        );
+        defer coord.deinit();
+        coord.enable_hosted_transform = true;
+        var observed: Observed = .{ .coord = &coord };
+        coord.platform_checked_observer = .{ .context = &observed, .observe = Observed.observe };
+        var arena_impl = base.SingleThreadArena.init(allocator);
+        defer arena_impl.deinit();
+        try coord.start();
+        try coord.discoverAppFromPath(arena_impl.allocator(), .{ .entry_path = app_path });
+        try coord.coordinatorLoop();
+        try coord.finishCheckedProgram(.none);
+        try std.testing.expectEqual(published, coord.platform_root_publish_count);
+        try std.testing.expectEqual(@as(u32, 1), observed.count);
+        try std.testing.expect(observed.app_pending);
+        try std.testing.expectEqual(@as(usize, 1), observed.procedures);
+    }
 }
 
 test "issue 11389 invalid pairing cache recomposes from immutable modules" {
@@ -9728,7 +9911,7 @@ fn compileForReuseWithStrategy(allocator: Allocator, cache_dir: []const u8, app_
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         strategy,
@@ -9868,7 +10051,7 @@ fn stagedEntryRuntimeLines(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         strategy,
@@ -10233,7 +10416,7 @@ test "app artifact records platform requirement solutions from checking" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10324,7 +10507,7 @@ fn checkNominalIdentityFixture(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10467,7 +10650,7 @@ test "erroneous function requirement publishes an explicit checked-error outcome
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10544,7 +10727,7 @@ test "platform requirement relation specializes identity reached through app ali
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10603,7 +10786,7 @@ test "diagnostic-only mode publishes the platform root during checking" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10668,7 +10851,7 @@ test "deferred platform publication retains compile-time diagnostics" {
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null,
         roc_ctx,
         .lss,
@@ -10926,7 +11109,7 @@ test "hosted distinctness: identical hosted declarations bound to different plat
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -11784,9 +11967,11 @@ test "canonicalized module cache hits every module on a second compile and produ
     try std.testing.expect(first.build.canonicalized_cache_misses > 0);
     try std.testing.expect(first.cache.canonicalized_stores > 0);
     try std.testing.expectEqual(@as(u64, 0), first.cache.canonicalized_store_failures);
+    try std.testing.expectEqual(first.cache.canonicalized_stores, first.build.canonicalized_cache_stores);
 
     var second = try compileAppFacts(allocator, cache_dir, app_path);
     defer second.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 0), second.build.canonicalized_cache_stores);
 
     // Every module the first build canonicalized is loaded from the cache the
     // second time, and nothing is canonicalized again.
@@ -12338,7 +12523,7 @@ fn expectModulesQualifiedByOwningPackage(
         1,
         roc_target.RocTarget.detectNative(),
         try sharedBuiltinModules(),
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         &cache_manager,
         roc_ctx,
         .lss,
@@ -12589,79 +12774,6 @@ test "Coordinator corrupt canonicalized module cache entries compile from source
     defer fourth.deinit(allocator);
     try std.testing.expectEqual(@as(u32, 0), fourth.build.canonicalized_cache_hits);
     try std.testing.expectEqualStrings(first.reports, fourth.reports);
-}
-
-/// Give every entry's environment a list that reaches past the entry, in a
-/// field outside the common store its parse stage reads, so the parse stage
-/// is delivered and the environment then fails validation.
-fn corruptCanonicalizedEnvironmentsUnderDir(allocator: Allocator, root: []const u8, scope: []const u8) CorruptCheckedModuleCacheError!usize {
-    const paths = try testCachePaths(allocator, root, scope, .canonicalized);
-    defer {
-        for (paths) |path| allocator.free(path);
-        allocator.free(paths);
-    }
-    const len_offset = @import("artifact_store.zig").length_prefix_len + canonicalized_module_cache_header_len +
-        @offsetOf(ModuleEnv.Serialized, "diagnostic_hosted_returns") +
-        @offsetOf(collections.SafeList(base.Ident.Idx).Serialized, "len");
-    var corrupted: usize = 0;
-    const filesystem = CoreCtx.os(allocator, allocator, std.testing.io);
-    for (paths) |path| {
-        const contents = try filesystem.readFile(path, allocator);
-        defer allocator.free(contents);
-        if (contents.len < len_offset + 8) continue;
-        std.mem.writeInt(u64, contents[len_offset..][0..8], std.math.maxInt(u64), .little);
-        try filesystem.writeFile(path, contents);
-        corrupted += 1;
-    }
-    return corrupted;
-}
-
-test "a canonicalized entry whose environment fails to load after its parse stage was delivered is parsed instead" {
-    if (comptime is_freestanding) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    // One worker runs tasks on the coordinating thread, which queues the
-    // delivered parse stage; several deliver it through the result channel.
-    for ([_]u32{ 1, 4 }) |workers| {
-        var tmp_dir = std.testing.tmpDir(.{});
-        defer tmp_dir.cleanup();
-        try tmp_dir.dir.createDirPath(std.testing.io, "cache");
-        const cache_dir = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "cache", allocator);
-        defer allocator.free(cache_dir);
-
-        try writeImporterFixture(&tmp_dir, "delivered", helper_module_source);
-        const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "delivered/app/main.roc", allocator);
-        defer allocator.free(app_path);
-
-        var cold = try compileAppFactsWithWorkers(allocator, cache_dir, app_path, null, workers, .error_free);
-        defer cold.deinit(allocator);
-        try std.testing.expect(cold.reports.len > 0);
-
-        var warm = try compileAppFactsWithWorkers(allocator, cache_dir, app_path, null, workers, .error_free);
-        defer warm.deinit(allocator);
-        try std.testing.expectEqual(cold.build.canonicalized_cache_misses, warm.build.canonicalized_cache_hits);
-        try std.testing.expectEqualStrings(cold.reports, warm.reports);
-
-        const config = CacheConfig{ .cache_dir = cache_dir };
-        const canonicalized_dir = try config.getCanonicalizedModuleCacheDir(allocator);
-        defer allocator.free(canonicalized_dir);
-        try std.testing.expect(try corruptCanonicalizedEnvironmentsUnderDir(allocator, cache_dir, canonicalized_dir) > 0);
-
-        // Every module is parsed after its parse stage was delivered, and its
-        // reports and imports are taken once.
-        var reparsed = try compileAppFactsWithWorkers(allocator, cache_dir, app_path, null, workers, .error_free);
-        defer reparsed.deinit(allocator);
-        try std.testing.expectEqual(@as(u32, 0), reparsed.build.canonicalized_cache_hits);
-        try std.testing.expectEqual(cold.build.canonicalized_cache_misses, reparsed.build.canonicalized_cache_misses);
-        try std.testing.expect(reparsed.cache.canonicalized_invalidations > 0);
-        try std.testing.expectEqualStrings(cold.reports, reparsed.reports);
-
-        // Those parses stored fresh entries, so the next build hits again.
-        var rewarmed = try compileAppFactsWithWorkers(allocator, cache_dir, app_path, null, workers, .error_free);
-        defer rewarmed.deinit(allocator);
-        try std.testing.expectEqual(cold.build.canonicalized_cache_misses, rewarmed.build.canonicalized_cache_hits);
-        try std.testing.expectEqualStrings(cold.reports, rewarmed.reports);
-    }
 }
 
 test "canonicalized module cache reproduces parse-error reports on a hit" {
@@ -12981,6 +13093,7 @@ test "Coordinator task queue" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13030,6 +13143,7 @@ test "Coordinator isComplete logic" {
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13078,6 +13192,7 @@ test "Coordinator isComplete with multi_threaded max_threads=0 (inline execution
             .depth = 0,
             .module_role = .user,
             .validation = .checking,
+            .expect_diagrams = .effectful,
             .is_entry_module = false,
         },
     });
@@ -13122,6 +13237,7 @@ test "Coordinator shutdown does not drain buffered tasks" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -13177,6 +13293,7 @@ test "Coordinator shutdown stops spawned workers promptly" {
                 .depth = 0,
                 .module_role = .user,
                 .validation = .checking,
+                .expect_diagrams = .effectful,
                 .is_entry_module = false,
             },
         });
@@ -13342,6 +13459,69 @@ test "Coordinator post-check executor supports incremental sessions and repeated
     try std.testing.expectEqual(tasks.len + 3, retained_runs);
     coord.shutdown();
     try std.testing.expectEqual(initialized_lanes, destroyed_lane_data.load(.monotonic));
+}
+
+test "a task still running when the coordinator shuts down can run a session of its own" {
+    if (is_freestanding or !threads_available) return error.SkipZigTest;
+
+    var coord = try Coordinator.init(
+        std.testing.allocator,
+        .multi_threaded,
+        2,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(std.testing.allocator, std.testing.allocator, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+    try coord.start();
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.none);
+
+    const Inner = struct {
+        fn run(context: *anyopaque, _: post_check_executor.Worker) ?*anyopaque {
+            const runs: *std.atomic.Value(usize) = @ptrCast(@alignCast(context));
+            _ = runs.fetchAdd(1, .monotonic);
+            return context;
+        }
+    };
+    const Outer = struct {
+        coord: *Coordinator,
+        executor: post_check_executor.Executor,
+        started: std.atomic.Value(bool) = .init(false),
+        inner_runs: std.atomic.Value(usize) = .init(0),
+
+        fn run(context: *anyopaque, _: post_check_executor.Worker) ?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.started.store(true, .release);
+            // Wait until shutdown has closed the workers' queue.
+            while (self.coord.task_channel.reserveSendGrowable()) |reservation| {
+                var wake = reservation;
+                wake.deinit();
+                std.atomic.spinLoopHint();
+            } else |err| switch (err) {
+                error.Closed => {},
+                else => @panic("post-check test could not poll the worker queue"),
+            }
+            const task: post_check_executor.Task = .{ .id = 0, .context = &self.inner_runs, .run = Inner.run };
+            var completions: [3]post_check_executor.Completion = undefined;
+            self.executor.run(&.{ task, task, task }, &completions) catch
+                @panic("post-check test could not run a nested session");
+            return self;
+        }
+    };
+
+    const executor = coord.postCheckExecutor();
+    var outer: Outer = .{ .coord = &coord, .executor = executor };
+    var session = try executor.begin();
+    try session.submit(.{ .id = 1, .context = &outer, .run = Outer.run });
+    while (!outer.started.load(.acquire)) std.atomic.spinLoopHint();
+    coord.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), session.receive().id);
+    session.end();
+    try std.testing.expectEqual(@as(usize, 3), outer.inner_runs.load(.monotonic));
 }
 
 test "Coordinator inline post-check executor supports repeated session tasks" {
@@ -13526,7 +13706,7 @@ fn observeImportPhases(
         1,
         roc_target.RocTarget.detectNative(),
         builtin_modules,
-        build_options.compiler_compatibility_id,
+        compiler_identity.compiler_compatibility_id,
         null, // cache_manager
         roc_ctx,
         .lss,
@@ -13995,6 +14175,228 @@ test "Coordinator shutdown releases unconsumed stage results and tasks" {
     }
 }
 
+/// Builds `App.roc`, which imports `Missing` (no such file) and `Dep`, handing
+/// the coordinator each task's result in an order the test picks.
+const OrderedImporterBuild = struct {
+    const Error = CheckedModuleCacheRunError || std.Io.Dir.WriteFileError || std.Io.Writer.Error || error{TestExpectedEqual};
+
+    const DepRead = union(enum) { source: []const u8, fails: messages.SourceReadError };
+
+    /// `Dep.roc` exists on disk; reading it gives `dep`.
+    const Files = struct {
+        dep: DepRead,
+
+        fn ctx(self: *Files) CoreCtx {
+            var roc_ctx = CoreCtx.os(std.testing.allocator, std.testing.allocator, std.testing.io);
+            roc_ctx.ctx = self;
+            roc_ctx.vtable.readFile = read;
+            return roc_ctx;
+        }
+
+        fn read(raw: ?*anyopaque, std_io: std.Io, path: []const u8, allocator: Allocator) CoreCtx.ReadError![]u8 {
+            const self: *Files = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, std.fs.path.basename(path), "Dep.roc")) return switch (self.dep) {
+                .source => |source| allocator.dupe(u8, source),
+                .fails => |err| err,
+            };
+            const os = CoreCtx.os(std.testing.allocator, std.testing.allocator, std_io);
+            return os.readFile(path, allocator);
+        }
+    };
+
+    const app_source = "App := [].{\n    used = Missing.value\n    typo = undeclared_name\n}\nimport Missing\nimport Dep\n";
+
+    files: Files,
+    cache_manager: CacheManager,
+    coord: Coordinator,
+
+    fn init(self: *OrderedImporterBuild, tmp: *std.testing.TmpDir, root: []const u8, cache_dir: ?[]const u8, dep: DepRead) Error!void {
+        const allocator = std.testing.allocator;
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "App.roc", .data = app_source });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Dep.roc", .data = "Dep := [].{}\n" });
+        self.files = .{ .dep = dep };
+        self.cache_manager = CacheManager.init(allocator, .{ .enabled = cache_dir != null, .cache_dir = cache_dir orelse "" }, CoreCtx.os(allocator, allocator, std.testing.io));
+        errdefer self.cache_manager.deinit();
+        self.coord = try Coordinator.init(
+            allocator,
+            .single_threaded,
+            1,
+            roc_target.RocTarget.detectNative(),
+            try sharedBuiltinModules(),
+            compiler_identity.compiler_compatibility_id,
+            &self.cache_manager,
+            self.files.ctx(),
+            .lss,
+        );
+        errdefer self.coord.deinit();
+        self.coord.markNoAppPackage();
+        const pkg = try self.coord.ensurePackage(package_identity.synthetic_app_identity, root);
+        const app_path = try std.fs.path.join(allocator, &.{ root, "App.roc" });
+        defer allocator.free(app_path);
+        const app_id = try pkg.ensureModule(allocator, "App", app_path);
+        pkg.remaining_modules = 1;
+        self.coord.total_remaining = 1;
+        try self.coord.enqueueParseTask(pkg.name, app_id);
+    }
+
+    fn deinit(self: *OrderedImporterBuild) void {
+        self.coord.deinit();
+        self.cache_manager.deinit();
+    }
+
+    /// Run the next queued task without handling its result.
+    fn runNext(self: *OrderedImporterBuild) Error!WorkerResult {
+        const task = self.coord.task_channel.tryRecv() orelse return error.TestUnexpectedResult;
+        defer self.coord.inline_worker_allocs.resetArena();
+        return self.coord.executeTaskInline(task, self.coord.inline_worker_allocs.taskAllocators());
+    }
+
+    /// Handle the parse stage `App`'s cached load delivered while it ran.
+    fn handleCachedParseStage(self: *OrderedImporterBuild) Error!void {
+        try std.testing.expectEqual(@as(usize, 1), self.coord.inline_early_results.items.len);
+        try self.coord.handleOneResult(self.coord.inline_early_results.orderedRemove(0));
+    }
+
+    /// Store `App`'s canonicalized entry in `cache_dir`.
+    fn prime(tmp: *std.testing.TmpDir, root: []const u8, cache_dir: []const u8) Error!void {
+        var build: OrderedImporterBuild = undefined;
+        try build.init(tmp, root, cache_dir, .{ .source = "Dep := [].{}\n" });
+        defer build.deinit();
+        while (build.coord.task_channel.len() != 0) try build.coord.handleResult(try build.runNext());
+    }
+
+    /// Everything `App` has reported so far. The caller frees it.
+    fn appReports(self: *OrderedImporterBuild) Error![]u8 {
+        const allocator = std.testing.allocator;
+        const pkg = self.coord.packages.get(package_identity.synthetic_app_identity) orelse return error.TestUnexpectedResult;
+        const app = findModuleInPackage(pkg, "App") orelse return error.TestUnexpectedResult;
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        for (app.reports.items) |*report| try reporting.renderReportToPlain(report, &text.writer, reporting.ReportingConfig.initForTesting());
+        return text.toOwnedSlice();
+    }
+};
+
+fn expectMissingImportReportedOnce(reports: []const u8) error{TestUnexpectedResult}!void {
+    for ([_][]const u8{ "module not found", "App.roc:5:1", "import Missing\n^^^^^^^^^^^^^^" }) |needle| {
+        if (std.mem.count(u8, reports, needle) == 1) continue;
+        std.debug.print("expected one \"{s}\" in:\n{s}\n", .{ needle, reports });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a missing import is reported when a rejected dependency fails its importer before the importer's own result" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "cache");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const cache_dir = try std.fs.path.join(allocator, &.{ root, "cache" });
+    defer allocator.free(cache_dir);
+    const rejected: OrderedImporterBuild.DepRead = .{ .source = "Dep := [].{}\n# \u{202e}\n" };
+
+    var uncached: OrderedImporterBuild = undefined;
+    try uncached.init(&tmp, root, null, rejected);
+    defer uncached.deinit();
+    try uncached.coord.handleResult(try uncached.runNext());
+    try uncached.coord.handleResult(try uncached.runNext());
+    try uncached.coord.handleResult(try uncached.runNext());
+    const expected = try uncached.appReports();
+    defer allocator.free(expected);
+    try expectMissingImportReportedOnce(expected);
+    try std.testing.expect(std.mem.find(u8, expected, "undeclared_name") != null);
+
+    try OrderedImporterBuild.prime(&tmp, root, cache_dir);
+    var cached: OrderedImporterBuild = undefined;
+    try cached.init(&tmp, root, cache_dir, rejected);
+    defer cached.deinit();
+    var app_result = try cached.runNext();
+    var handled = false;
+    errdefer if (!handled) app_result.discard(allocator);
+    try std.testing.expect(app_result == .canonicalized_cached);
+    try cached.handleCachedParseStage();
+    try cached.coord.handleResult(try cached.runNext());
+    const pkg = cached.coord.packages.get(package_identity.synthetic_app_identity).?;
+    try std.testing.expect(findModuleInPackage(pkg, "App").?.completedWithFailure());
+    handled = true;
+    try cached.coord.handleResult(app_result);
+
+    const actual = try cached.appReports();
+    defer allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "a missing import is reported when an unreadable sibling aborts the build before the importer is canonicalized" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "cache");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const cache_dir = try std.fs.path.join(allocator, &.{ root, "cache" });
+    defer allocator.free(cache_dir);
+    try OrderedImporterBuild.prime(&tmp, root, cache_dir);
+
+    for ([_]?[]const u8{ null, cache_dir }) |cache| {
+        var build: OrderedImporterBuild = undefined;
+        try build.init(&tmp, root, cache, .{ .fails = error.AccessDenied });
+        defer build.deinit();
+        var app_result = try build.runNext();
+        if (cache == null) {
+            try build.coord.handleResult(app_result);
+        } else {
+            defer app_result.discard(allocator);
+            try std.testing.expect(app_result == .canonicalized_cached);
+            try build.handleCachedParseStage();
+        }
+        try std.testing.expectError(error.AccessDenied, build.coord.handleResult(try build.runNext()));
+
+        const reports = try build.appReports();
+        defer allocator.free(reports);
+        try expectMissingImportReportedOnce(reports);
+    }
+}
+
+test "a cached load that runs out of memory keeps the source its delivered parse stage borrows" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "cache");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const cache_dir = try std.fs.path.join(allocator, &.{ root, "cache" });
+    defer allocator.free(cache_dir);
+    try OrderedImporterBuild.prime(&tmp, root, cache_dir);
+
+    var kept: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var build: OrderedImporterBuild = undefined;
+        try build.init(&tmp, root, cache_dir, .{ .source = "Dep := [].{}\n" });
+        defer build.deinit();
+        const task = build.coord.task_channel.tryRecv() orelse return error.TestUnexpectedResult;
+        var allocators = build.coord.inline_worker_allocs.taskAllocators();
+        allocators.module = failing.allocator();
+        const result = try build.coord.executeTaskInline(task, allocators);
+        build.coord.inline_worker_allocs.resetArena();
+        const delivered = build.coord.inline_early_results.items.len != 0;
+        if (result == .worker_oom) {
+            try std.testing.expectEqual(delivered, result.worker_oom.unfinished_load != null);
+            try std.testing.expectError(error.OutOfMemory, build.coord.handleResult(result));
+        } else try build.coord.handleResult(result);
+        if (delivered) {
+            const reports = try build.appReports();
+            defer allocator.free(reports);
+            try expectMissingImportReportedOnce(reports);
+            if (result == .worker_oom) kept += 1;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(kept != 0);
+}
+
 test "Coordinator type-check operational errors remain operation errors" {
     const allocator = std.testing.allocator;
     var coord = try Coordinator.init(
@@ -14100,7 +14502,7 @@ test "shared CTFE and runtime requests specialize once per evaluation across wor
                 jobs,
                 roc_target.RocTarget.detectNative(),
                 builtin_modules,
-                build_options.compiler_compatibility_id,
+                compiler_identity.compiler_compatibility_id,
                 null,
                 CoreCtx.os(allocator, allocator, std.testing.io),
                 .lss,
@@ -14249,7 +14651,7 @@ test "successful compile-time dbg replays from warm checked cache without evalua
         ctx.vtable.writeStderr = Capture.write;
         var cache_manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache_dir }, ctx);
         defer cache_manager.deinit();
-        var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+        var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
         defer coord.deinit();
         coord.enable_hosted_transform = true;
         var arena_impl = base.SingleThreadArena.init(allocator);
@@ -14344,7 +14746,7 @@ test "app discovery rejects a repeated package shorthand before registering pack
     defer gpa.free(app_path);
     var cache_manager = CacheManager.init(gpa, .{ .enabled = false }, ctx);
     defer cache_manager.deinit();
-    var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+    var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
     defer coord.deinit();
     var arena = base.SingleThreadArena.init(gpa);
     defer arena.deinit();
@@ -14373,7 +14775,7 @@ test "app discovery retains tokenizer rejection reports before platform resoluti
         defer gpa.free(app_path);
         var cache_manager = CacheManager.init(gpa, .{ .enabled = false }, ctx);
         defer cache_manager.deinit();
-        var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, build_options.compiler_compatibility_id, &cache_manager, ctx, .lss);
+        var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), builtin_modules, compiler_identity.compiler_compatibility_id, &cache_manager, ctx, .lss);
         defer coord.deinit();
         var arena = base.SingleThreadArena.init(gpa);
         defer arena.deinit();
@@ -14458,7 +14860,7 @@ test "application builds keep test bodies in discovery rather than runtime deman
     });
     const app_path = try tmp.dir.realPathFileAlloc(std.testing.io, "build_discovery/app/main.roc", allocator);
     defer allocator.free(app_path);
-    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, null, CoreCtx.os(allocator, allocator, std.testing.io), .lss);
+    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, null, CoreCtx.os(allocator, allocator, std.testing.io), .lss);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     var arena = base.SingleThreadArena.init(allocator);
@@ -14515,7 +14917,7 @@ test "test discovery after edits never hides invalid literals or observations" {
     ;
     const Run = struct {
         const Result = struct { errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -14523,7 +14925,7 @@ test "test discovery after edits never hides invalid literals or observations" {
             context.vtable.writeStderr = StderrCapture.write;
             var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = directory }, context);
             defer manager.deinit();
-            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, context, .lss);
+            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, context, .lss);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(gpa);
@@ -14590,7 +14992,7 @@ test "initializer evaluation after edits preserves errors observations and test 
     ;
     const Run = struct {
         const Result = struct { evaluated: u64, errors: bool, observed: bool };
-        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinArtifactVersionMismatch, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, CorruptBuiltinArtifact, CorruptEmbeddedBuiltins, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StaleEmbeddedBuiltins, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
+        fn run(gpa: Allocator, directory: []const u8, app_path: []const u8) error{ AbsolutePlatformPath, AccessDenied, BuiltinLowLevelAnnotationMustBeFunction, Canceled, CorruptArtifact, EmptyCode, FileNotFound, FlushInstructionCacheFailed, HeaderParseFailed, Internal, InvalidPackageHeader, InvalidPlatformPath, IoError, LockedMemoryLimitExceeded, LowLevelOperationsNotFound, MmapFailed, MprotectFailed, NotAnAppHeader, OutOfMemory, RuntimeError, SourceTokenizationFailed, StreamTooLong, SystemResources, TestExpectedEqual, TestUnexpectedResult, ThreadQuotaExceeded, Unexpected, UnsupportedBuiltinAnnotationOnly, UnsupportedPackageSpec, UnsupportedPlatform, UnsupportedPlatformSpec, UnwindRegistrationFailed, VirtualAllocFailed, VirtualProtectFailed }!Result {
             var capture = StderrCapture{ .allocator = gpa };
             defer capture.bytes.deinit(gpa);
             var context = CoreCtx.os(gpa, gpa, std.testing.io);
@@ -14598,7 +15000,7 @@ test "initializer evaluation after edits preserves errors observations and test 
             context.vtable.writeStderr = StderrCapture.write;
             var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = directory }, context);
             defer manager.deinit();
-            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, context, .lss);
+            var coord = try Coordinator.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, context, .lss);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(gpa);
@@ -14767,7 +15169,7 @@ test "Boxy checked constants share across checkouts and survive unrelated applic
             const core = CoreCtx.os(allocator, allocator, std.testing.io);
             var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = directory }, core);
             defer manager.deinit();
-            var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+            var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
             defer coord.deinit();
             coord.enable_hosted_transform = true;
             var arena = base.SingleThreadArena.init(allocator);
@@ -14899,7 +15301,7 @@ fn runCheckOnly(
     const core = CoreCtx.os(allocator, allocator, std.testing.io);
     var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
-    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     coord.evaluate_during_checking = during_checking;
@@ -14956,6 +15358,73 @@ fn runCheckOnly(
         if (testStoredI64(app, root.payload.const_node)) |answer| result.answer = answer;
     }
     return result;
+}
+
+/// Compile the `writeCheckOnlyFixture` app at `path` without a cache, for a
+/// link that reads the compilation's units when `links`, and return the
+/// app's value and whether `Helper`'s object was kept for the link.
+fn runWithoutCache(allocator: Allocator, mode: Mode, max_threads: usize, path: []const u8, links: bool) CheckOnlyError!struct { answer: ?i64, scheduled: bool, helper_kept: bool } {
+    const core = CoreCtx.os(allocator, allocator, std.testing.io);
+    var coord = try Coordinator.init(allocator, mode, max_threads, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, null, core, .boxy);
+    defer coord.deinit();
+    coord.enable_hosted_transform = true;
+    coord.boxy_object_lowering = .{
+        .target = roc_target.RocTarget.detectNative(),
+        .config = .{
+            .specialization_strategy = .boxy,
+            .erased_capture_prefix = @import("builtins").erased_callable.hot_reload_capture_prefix_size,
+            .owned_proc_signatures = true,
+        },
+        .opt = "dev",
+        .inline_expects = false,
+        .links = links,
+    };
+    var arena = base.SingleThreadArena.init(allocator);
+    defer arena.deinit();
+    try coord.start();
+    try coord.discoverAppFromPath(arena.allocator(), .{ .entry_path = path });
+    try coord.coordinatorLoop();
+    try coord.finishCheckedProgram(.executable_artifacts);
+    try std.testing.expect(!coord.hasUserErrors());
+    var answer: ?i64 = null;
+    var helper_kept = false;
+    var modules = coord.checked_artifact_index.valueIterator();
+    while (modules.next()) |location| {
+        const artifact = location.module().checkedArtifact().?;
+        try std.testing.expect(!artifact.hasUnevaluatedRequests(.boxy));
+        const name = artifact.moduleEnvConst().module_name;
+        if (std.mem.eql(u8, name, "Helper")) if (coord.boxy_objects) |*objects| if (objects.records.get(artifact.key.bytes)) |known| {
+            helper_kept = known.object != null and !known.restored;
+        };
+        if (!std.mem.eql(u8, name, "app")) continue;
+        for (artifact.compile_time_roots.roots.items()) |root| {
+            if (root.payload != .const_node) continue;
+            if (testStoredI64(artifact, root.payload.const_node)) |value| answer = value;
+        }
+    }
+    return .{ .answer = answer, .scheduled = coord.boxy_objects != null, .helper_kept = helper_kept };
+}
+
+test "without a cache, a compilation builds module objects exactly when its link reads them" {
+    if (comptime eval.CompileTimeFinalization.compilerHostMustUseInterpreterForCtfe()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeCheckOnlyFixture(&tmp);
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "app.roc", allocator);
+    defer allocator.free(path);
+    for ([_]struct { Mode, usize }{ .{ .single_threaded, 1 }, .{ .multi_threaded, 4 } }) |threads| {
+        const mode, const max_threads = threads;
+        const linking = try runWithoutCache(allocator, mode, max_threads, path, true);
+        try std.testing.expectEqual(@as(?i64, 129), linking.answer);
+        try std.testing.expect(linking.scheduled);
+        try std.testing.expect(linking.helper_kept);
+        // Nothing but the evaluation would read the objects, so it runs as
+        // the whole program.
+        const checking = try runWithoutCache(allocator, mode, max_threads, path, false);
+        try std.testing.expectEqual(@as(?i64, 129), checking.answer);
+        try std.testing.expect(!checking.scheduled);
+    }
 }
 
 /// The `I64` a test's stored constant `node` of `artifact` holds, or null
@@ -15132,7 +15601,7 @@ fn runEditLoop(allocator: Allocator, path: []const u8, cache: []const u8) CheckO
     const core = CoreCtx.os(allocator, allocator, std.testing.io);
     var manager = CacheManager.init(allocator, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
-    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     coord.boxy_object_lowering = .{
@@ -15339,7 +15808,7 @@ test "Boxy no-object notifications settle both sides of a pending diamond" {
     var manager = CacheManager.init(gpa, .{ .enabled = true, .cache_dir = cache }, core);
     defer manager.deinit();
     const target = roc_target.RocTarget.detectNative();
-    var coord = try Coordinator.init(gpa, .single_threaded, 1, target, try sharedBuiltinModules(), build_options.compiler_compatibility_id, &manager, core, .boxy);
+    var coord = try Coordinator.init(gpa, .single_threaded, 1, target, try sharedBuiltinModules(), compiler_identity.compiler_compatibility_id, &manager, core, .boxy);
     defer coord.deinit();
     coord.enable_hosted_transform = true;
     const pkg = try coord.ensurePackage("pf", std.fs.path.dirname(root).?);
@@ -15395,6 +15864,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             .rc_borrowed_params = 0,
             .rc_ret_lenders = 0,
             .rc_read_only_params = 0,
+            .rc_checked_params = 0,
             .rc_ret_unique_fields = 0,
             .rc_ret_borrowed = false,
             .rc_ret_unique = false,
@@ -15457,8 +15927,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             break :unit .{
                 .restored = true,
                 .pieces = pieces,
-                .image = .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .owner = .owned },
-                .function_metadata = entry.function_metadata,
+                .image = .{ .bytes = @alignCast(entry.image), .code_locations = entry.code_locations, .function_metadata = entry.function_metadata, .owner = .owned },
                 .exports = entry.exports,
                 .exports_digest = entry.exports_digest,
                 .hosted_symbols = entry.hosted_symbols,
@@ -15726,4 +16195,68 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.programs.items.len);
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13519
+// The coordinator thread's checked-cache lookup records its miss in the
+// manager's stats, which worker threads update concurrently. The miss must be
+// recorded under `stats_mutex`, so while another thread holds that mutex the
+// lookup's miss cannot land.
+test "a checked cache miss records its stats under the manager's stats mutex" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, io),
+        .lss,
+    );
+    defer coord.deinit();
+    var manager = CacheManager.init(allocator, .{ .enabled = true }, coord.roc_ctx);
+    defer manager.deinit();
+    coord.cache_manager = &manager;
+    defer coord.cache_manager = null;
+    // No checked entries directory: the lookup is a miss before it reads any
+    // module state.
+    try std.testing.expect(coord.cache_entry_dirs.checked == null);
+
+    const Lookup = struct {
+        coord: *Coordinator,
+        installed: bool = true,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var pkg: PackageState = undefined;
+            var mod: ModuleState = undefined;
+            var env: ModuleEnv = undefined;
+            var context: checked_cache_entry.Context = undefined;
+            self.installed = self.coord.installCachedCheckedArtifact(&pkg, &mod, checkedModuleCacheTestKey(1), &env, &context);
+            self.done.store(true, .release);
+        }
+    };
+
+    manager.stats_mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) manager.stats_mutex.unlock(io);
+    var lookup = Lookup{ .coord = &coord };
+    const thread = try std.Thread.spawn(.{}, Lookup.run, .{&lookup});
+    // A lookup that records without the mutex finishes while it is held.
+    var waited_ms: usize = 0;
+    while (!lookup.done.load(.acquire) and waited_ms < 250) : (waited_ms += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const misses_while_locked = @atomicLoad(u64, &manager.stats.misses, .acquire);
+    manager.stats_mutex.unlock(io);
+    locked = false;
+    thread.join();
+
+    try std.testing.expectEqual(@as(u64, 0), misses_while_locked);
+    try std.testing.expect(!lookup.installed);
+    try std.testing.expectEqual(@as(u64, 1), manager.stats.misses);
 }

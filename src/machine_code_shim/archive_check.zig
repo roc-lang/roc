@@ -1,4 +1,5 @@
-//! Build-time preparation and verification of the machine-code shim's complete symbol contract.
+//! Build-time preparation and verification of each shim archive's complete
+//! symbol contract: the machine-code shim's and the interpreter shim's.
 //! This tool is a dependency of embedding/installing the archive, never a part
 //! of Roc's runtime. Unknown imports and non-interface exports are errors even
 //! when weak or hidden: a platform must not supply or interpose Roc internals.
@@ -24,35 +25,78 @@ const ArchiveError = std.fmt.ParseIntError || error{
     MalformedSymbol,
     IndirectSymbol,
     UnsupportedCoff,
-    CoffCompositionRequiresOneObject,
     UnsupportedCoffDefinition,
+    TooManyCoffObjects,
 };
 const PrepareError = ArchiveError || std.mem.Allocator.Error || error{NoSpaceLeft};
 const MainError = PrepareError || std.process.Args.ToSliceError ||
     std.Io.Dir.ReadFileAllocError || std.Io.Dir.WriteFileError || error{
-    ExpectedOsInputAndOutputPaths,
+    ExpectedShimOsInputAndOutputPaths,
+    UnsupportedShim,
     UnsupportedTarget,
 };
 
-const exports = [_][]const u8{
-    symbols.roc_shim_get_ops,
-    symbols.roc_entrypoint,
-    symbols.roc_shim_default_main,
+/// The Roc symbols one shim archive defines for, and requires of, the
+/// platform link. Everything else it defines must be private to it.
+const Contract = struct {
+    exports: []const []const u8,
+    imports: []const []const u8,
+    /// Whether the shim may define thread-local variables, which a platform
+    /// executable's C runtime then allocates. The interpreter keeps per-thread
+    /// state; the freestanding machine-code shim has no TLS startup of its own.
+    tls: bool,
 };
-const imports = symbols.runtime_set ++ .{
-    symbols.roc_shim_hosted_fns,
-    symbols.roc_shim_hosted_count,
-    symbols.roc_shim_hosted_names,
-    symbols.roc_shim_package_fns,
-    symbols.roc_shim_package_names,
-    symbols.roc_shim_package_count,
-    // Referenced weakly by the builtins; a platform executable leaves it
-    // undefined and the `?`-in-expect region goes unrecorded.
+/// The most exports any contract has.
+const max_exports = 4;
+
+/// Builtins reference these weakly; a platform executable leaves them
+/// undefined, and the `?`-in-expect region or a crash at code checking
+/// rejected goes unrecorded.
+const in_process_recorders = [_][]const u8{
     symbols.roc_expect_err_region,
-    // Referenced weakly by the builtins; a platform executable leaves it
-    // undefined and a crash at code checking rejected goes unrecorded.
     symbols.roc_checked_error_reached,
 };
+
+const machine_code: Contract = .{
+    .exports = &.{
+        symbols.roc_shim_get_ops,
+        symbols.roc_entrypoint,
+        symbols.roc_shim_default_main,
+        symbols.roc_isolated_run,
+    },
+    .imports = &(symbols.runtime_set ++ .{
+        symbols.roc_shim_hosted_fns,
+        symbols.roc_shim_hosted_count,
+        symbols.roc_shim_hosted_names,
+        symbols.roc_shim_package_fns,
+        symbols.roc_shim_package_names,
+        symbols.roc_shim_package_count,
+    } ++ in_process_recorders),
+    .tls = false,
+};
+
+const interpreter: Contract = .{
+    .exports = &.{
+        symbols.roc_shim_get_ops,
+        symbols.roc_entrypoint,
+        symbols.roc_entrypoint_from_image,
+        // The interpreter's hosted-call trampoline is an assembly object of
+        // its own (src/eval/host_trampoline.S), so the shim's Zig object
+        // reaches it by this global name.
+        "rocCallTrampoline",
+    },
+    .imports = &(symbols.runtime_set ++ .{
+        symbols.roc_shim_hosted_fns,
+        symbols.roc_shim_hosted_count,
+    } ++ in_process_recorders),
+    .tls = true,
+};
+
+comptime {
+    for ([_]Contract{ machine_code, interpreter }) |contract| {
+        if (contract.exports.len > max_exports) @compileError("raise max_exports");
+    }
+}
 
 // Explicit OS ABI dependencies, not symbols discovered from the built archive.
 // These standard C memory/math operations are also emitted as libcalls by
@@ -61,7 +105,18 @@ const imports = symbols.runtime_set ++ .{
 const c_imports = symbols.c_memory_set ++ symbols.c_math_set;
 // ELF's GOT anchor is supplied by the linker, not by a platform host.
 // The freestanding shim has no TLS startup and must not import a TLS resolver.
-const linux_imports = c_imports ++ .{"_GLOBAL_OFFSET_TABLE_"};
+// The DWARF unwinders a host may link, referenced weakly: a run image's
+// call frame information is registered with whichever the host has
+// (`backend.dev.FrameRegistration`), and none is required.
+const linux_unwinder_imports = [_][]const u8{
+    "__register_frame",                   "__deregister_frame",
+    "__unw_add_dynamic_eh_frame_section", "__unw_remove_dynamic_eh_frame_section",
+    "__unw_add_dynamic_fde",              "__unw_remove_dynamic_fde",
+};
+const linux_imports = c_imports ++ .{"_GLOBAL_OFFSET_TABLE_"} ++ linux_unwinder_imports;
+// Position-independent code reaches a thread-local through the general-dynamic
+// resolver, which the platform executable's link relaxes away.
+const linux_tls_imports = [_][]const u8{ "__tls_get_addr", "___tls_get_addr" };
 const darwin_imports = [_][]const u8{
     // libSystem's IO, mapping, synchronization, TLS and stack-protector ABI.
     "bzero",                 "_NSGetExecutablePath", "__bzero",                "__error",               "__stack_chk_fail",
@@ -72,6 +127,12 @@ const darwin_imports = [_][]const u8{
     "sys_icache_invalidate",
     // The support image's system library calls are resolved by name.
     "dlsym",
+    // LLVM lowers a fill with a repeating 16-byte pattern to this.
+                   "memset_pattern16",
+    // libunwind's registration of a run image's call frame information.
+          "__register_frame",      "__deregister_frame",
+    // Leaving crashed Roc code (`sljmp`).
+    "_setjmp",               "_longjmp",
 };
 const windows_imports = c_imports ++ .{
     // Kernel32/ntdll APIs used by the mapping and minimal std.Io implementations.
@@ -93,13 +154,14 @@ const windows_imports = c_imports ++ .{
 };
 const Check = struct {
     os: Os,
-    found: [exports.len]bool = @splat(false),
+    contract: *const Contract,
+    found: [max_exports]bool = @splat(false),
     members: usize = 0,
 
     fn symbol(self: *Check, name: []const u8, defined: bool, global: bool) ArchiveError!void {
         if (!global) return;
         if (defined) {
-            for (exports, 0..) |expected, i| {
+            for (self.contract.exports, 0..) |expected, i| {
                 if (std.mem.eql(u8, name, expected)) {
                     if (self.found[i]) return error.DuplicateExport;
                     self.found[i] = true;
@@ -109,9 +171,13 @@ const Check = struct {
             if (!@import("builtin").is_test) std.debug.print("unexpected global definition: {s}\n", .{name});
             return error.UnexpectedExport;
         }
-        if (contains(&imports, name)) return;
+        // One of the archive's objects reaching another; `finish` requires
+        // the definition.
+        if (contains(self.contract.exports, name)) return;
+        if (contains(self.contract.imports, name)) return;
         const permitted = switch (self.os) {
-            .linux => contains(&linux_imports, name),
+            .linux => contains(&linux_imports, name) or
+                (self.contract.tls and contains(&linux_tls_imports, name)),
             .macos => contains(&darwin_imports, name) or contains(&c_imports, name),
             .windows => contains(&windows_imports, if (std.mem.startsWith(u8, name, "__imp_")) name[6..] else name),
         };
@@ -123,7 +189,7 @@ const Check = struct {
 
     fn finish(self: *const Check) ArchiveError!void {
         if (self.members == 0) return error.NoObjectMembers;
-        for (exports, self.found) |name, found| {
+        for (self.contract.exports, self.found[0..self.contract.exports.len]) |name, found| {
             if (!found) {
                 if (!@import("builtin").is_test) std.debug.print("missing shim export: {s}\n", .{name});
                 return error.MissingExport;
@@ -141,19 +207,25 @@ fn contains(names: []const []const u8, name: []const u8) bool {
 pub fn main(init: std.process.Init) MainError!void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 4) return error.ExpectedOsInputAndOutputPaths;
-    const os = std.meta.stringToEnum(Os, args[1]) orelse return error.UnsupportedTarget;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], gpa, .unlimited);
+    if (args.len != 5) return error.ExpectedShimOsInputAndOutputPaths;
+    const contract: *const Contract = if (std.mem.eql(u8, args[1], "machine_code"))
+        &machine_code
+    else if (std.mem.eql(u8, args[1], "interpreter"))
+        &interpreter
+    else
+        return error.UnsupportedShim;
+    const os = std.meta.stringToEnum(Os, args[2]) orelse return error.UnsupportedTarget;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], gpa, .unlimited);
     defer gpa.free(bytes);
-    const prepared = if (os == .windows) try prepareCoffArchive(gpa, bytes) else bytes;
+    const prepared = if (os == .windows) try prepareCoffArchive(gpa, bytes, contract) else bytes;
     defer if (prepared.ptr != bytes.ptr) gpa.free(prepared);
-    var check: Check = .{ .os = os };
+    var check: Check = .{ .os = os, .contract = contract };
     scanArchive(prepared, &check) catch |err| {
-        std.debug.print("FAILED: {s}: {s}\n", .{ args[2], @errorName(err) });
+        std.debug.print("FAILED: {s}: {s}\n", .{ args[3], @errorName(err) });
         return err;
     };
     try check.finish();
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = prepared });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[4], .data = prepared });
 }
 
 // All byte access is checked. Truncated files, missing symbol tables, unknown
@@ -245,7 +317,7 @@ fn scanElfClass(comptime Word: type, bytes: []const u8, check: *Check) ArchiveEr
     var found_table = false;
     for (0..shnum) |i| {
         const sh = sections[i * shsize ..][0..section_size];
-        if (try int(Word, sh, 8) & std.elf.SHF_TLS != 0) return error.UnexpectedTls;
+        if (!check.contract.tls and try int(Word, sh, 8) & std.elf.SHF_TLS != 0) return error.UnexpectedTls;
         if (try int(u32, sh, 4) != std.elf.SHT_SYMTAB) continue;
         found_table = true;
         const link = try int(u32, sh, if (wide) 40 else 24);
@@ -259,9 +331,10 @@ fn scanElfClass(comptime Word: type, bytes: []const u8, check: *Check) ArchiveEr
         for (0..table.len / symbol_size) |s| {
             const sym = table[s * symbol_size ..][0..symbol_size];
             const info = sym[if (wide) 4 else 12];
-            // Local TLS is equally invalid: it still needs the host to install
-            // a TLS image, even when codegen does not call a global resolver.
-            if (info & 0xf == std.elf.STT_TLS) return error.UnexpectedTls;
+            // Without the contract's TLS, local TLS is equally invalid: it still
+            // needs the host to install a TLS image, even when codegen does not
+            // call a global resolver.
+            if (!check.contract.tls and info & 0xf == std.elf.STT_TLS) return error.UnexpectedTls;
             const bind = info >> 4;
             if (bind == std.elf.STB_LOCAL) continue;
             const name = try string(strings, try int(u32, sym, 0));
@@ -338,22 +411,22 @@ fn scanCoff(bytes: []const u8, check: *Check) ArchiveError!void {
 }
 
 test "complete contract rejects new imports and private exports" {
-    var check: Check = .{ .os = .linux };
+    var check: Check = .{ .os = .linux, .contract = &machine_code };
     try check.symbol("__clear_cache", true, false);
     try std.testing.expectError(error.UnexpectedImport, check.symbol("__clear_cache", false, true));
     try std.testing.expectError(error.UnexpectedImport, check.symbol("unknown_future_helper", false, true));
     try std.testing.expectError(error.UnexpectedExport, check.symbol("unknown_future_helper", true, true));
-    for (imports) |name| try check.symbol(name, false, true);
-    for (exports) |name| try check.symbol(name, true, true);
-    try std.testing.expectError(error.DuplicateExport, check.symbol(exports[0], true, true));
+    for (machine_code.imports) |name| try check.symbol(name, false, true);
+    for (machine_code.exports) |name| try check.symbol(name, true, true);
+    try std.testing.expectError(error.DuplicateExport, check.symbol(machine_code.exports[0], true, true));
     check.members = 1;
     try check.finish();
 }
 
 test "OS dependencies are explicit and target specific" {
-    var linux: Check = .{ .os = .linux };
-    var darwin: Check = .{ .os = .macos };
-    var windows: Check = .{ .os = .windows };
+    var linux: Check = .{ .os = .linux, .contract = &machine_code };
+    var darwin: Check = .{ .os = .macos, .contract = &machine_code };
+    var windows: Check = .{ .os = .windows, .contract = &machine_code };
     try linux.symbol("_GLOBAL_OFFSET_TABLE_", false, true);
     try std.testing.expectError(error.UnexpectedExport, linux.symbol("_GLOBAL_OFFSET_TABLE_", true, true));
     try std.testing.expectError(error.UnexpectedImport, darwin.symbol("_GLOBAL_OFFSET_TABLE_", false, true));
@@ -366,7 +439,7 @@ test "OS dependencies are explicit and target specific" {
 }
 
 test "empty and malformed archives cannot pass" {
-    var check: Check = .{ .os = .linux };
+    var check: Check = .{ .os = .linux, .contract = &machine_code };
     try std.testing.expectError(error.NotAnArchive, scanArchive("", &check));
     try scanArchive("!<arch>\n", &check);
     try std.testing.expectError(error.NoObjectMembers, check.finish());
@@ -377,45 +450,112 @@ test "empty and malformed archives cannot pass" {
 
 /// LLVM's MSVC target gives constant pools and imported-address cells external
 /// COMDAT definitions. These are compiler-owned, so localize their binding
-/// before they can meet platform inputs. This is a single-object composition:
-/// another object would require a relocatable link before localization.
-fn prepareCoffArchive(gpa: std.mem.Allocator, bytes: []const u8) PrepareError![]u8 {
-    const Member = struct {
-        object: ?[]const u8 = null,
+/// before they can meet platform inputs. Each object localizes every
+/// definition but the contract's exports, so the archive's objects reach one
+/// another only through those exports.
+fn prepareCoffArchive(gpa: std.mem.Allocator, bytes: []const u8, contract: *const Contract) PrepareError![]u8 {
+    // Member names below are `shimN.obj/`, which fit an archive header.
+    const max_objects = 10;
+    const Members = struct {
+        inputs: [max_objects][]const u8 = undefined,
+        len: usize = 0,
         fn visit(self: *@This(), member: []const u8) ArchiveError!void {
-            if (self.object != null) return error.CoffCompositionRequiresOneObject;
-            self.object = member;
+            if (self.len == max_objects) return error.TooManyCoffObjects;
+            self.inputs[self.len] = member;
+            self.len += 1;
         }
     };
-    var member: Member = .{};
-    try walkArchive(bytes, .windows, &member, Member.visit);
-    const object = try gpa.dupe(u8, member.object orelse return error.NoObjectMembers);
-    defer gpa.free(object);
-    try localizeCoff(object);
+    var members: Members = .{};
+    try walkArchive(bytes, .windows, &members, Members.visit);
+    if (members.len == 0) return error.NoObjectMembers;
+    var object_buf: [max_objects][]u8 = undefined;
+    var duped: usize = 0;
+    defer for (object_buf[0..duped]) |object| gpa.free(object);
+    for (members.inputs[0..members.len]) |input| {
+        object_buf[duped] = try gpa.dupe(u8, input);
+        duped += 1;
+    }
+    const objects = object_buf[0..members.len];
 
-    // Rebuild the archive index so it advertises only the three public roots.
+    // Each export is indexed at the member that defines it.
+    var defined_in: [max_exports]?usize = @splat(null);
+    for (objects, 0..) |object, member| {
+        try localizeCoff(object, contract);
+        for (contract.exports, 0..) |name, i| {
+            if (try coffDefines(object, name)) {
+                if (defined_in[i] != null) return error.DuplicateExport;
+                defined_in[i] = member;
+            }
+        }
+    }
+
+    // Rebuild the archive index so it advertises only the public roots.
     // COFF linkers accept the standard first (big-endian) linker member; no
-    // long-name table or second linker member is needed for a single short name.
-    var index_size: usize = 4 + 4 * exports.len;
-    for (exports) |name| index_size += name.len + 1;
-    const object_header_offset = 8 + 60 + std.mem.alignForward(usize, index_size, 2);
-    const out = try gpa.alloc(u8, object_header_offset + 60 + std.mem.alignForward(usize, object.len, 2));
+    // long-name table or second linker member is needed for short names.
+    var index_count: usize = 0;
+    var index_size: usize = 4;
+    for (contract.exports, defined_in[0..contract.exports.len]) |name, member| {
+        if (member == null) continue;
+        index_count += 1;
+        index_size += 4 + name.len + 1;
+    }
+    var member_offsets: [max_objects]usize = undefined;
+    var total = 8 + 60 + std.mem.alignForward(usize, index_size, 2);
+    for (objects, 0..) |object, member| {
+        member_offsets[member] = total;
+        total += 60 + std.mem.alignForward(usize, object.len, 2);
+    }
+    const out = try gpa.alloc(u8, total);
     errdefer gpa.free(out);
     @memset(out, '\n');
     @memcpy(out[0..8], "!<arch>\n");
     try archiveHeader(out[8..][0..60], "/", index_size);
     const index = out[68..][0..index_size];
-    std.mem.writeInt(u32, index[0..4], exports.len, .big);
-    var names_offset: usize = 4 + 4 * exports.len;
-    for (exports, 0..) |name, i| {
-        std.mem.writeInt(u32, index[4 + i * 4 ..][0..4], @intCast(object_header_offset), .big);
-        @memcpy(index[names_offset..][0..name.len], name);
-        index[names_offset + name.len] = 0;
-        names_offset += name.len + 1;
+    std.mem.writeInt(u32, index[0..4], @intCast(index_count), .big);
+    // The first linker member lists its symbols in member order.
+    var entry: usize = 0;
+    var names_offset: usize = 4 + 4 * index_count;
+    for (0..objects.len) |member| {
+        for (contract.exports, defined_in[0..contract.exports.len]) |name, defining| {
+            if (defining != member) continue;
+            std.mem.writeInt(u32, index[4 + entry * 4 ..][0..4], @intCast(member_offsets[member]), .big);
+            entry += 1;
+            @memcpy(index[names_offset..][0..name.len], name);
+            index[names_offset + name.len] = 0;
+            names_offset += name.len + 1;
+        }
     }
-    try archiveHeader(out[object_header_offset..][0..60], "shim.obj/", object.len);
-    @memcpy(out[object_header_offset + 60 ..][0..object.len], object);
+    for (objects, 0..) |object, member| {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "shim{d}.obj/", .{member});
+        try archiveHeader(out[member_offsets[member]..][0..60], name, object.len);
+        @memcpy(out[member_offsets[member] + 60 ..][0..object.len], object);
+    }
     return out;
+}
+
+/// Whether a COFF object defines the external symbol `wanted`.
+fn coffDefines(bytes: []const u8, wanted: []const u8) ArchiveError!bool {
+    const start = try int(u32, bytes, 8);
+    const count = try int(u32, bytes, 12);
+    if (start == 0 or count == 0) return error.MissingSymbolTable;
+    const table = try slice(bytes, start, @as(usize, count) * 18);
+    const strstart = @as(usize, start) + table.len;
+    const strings = try slice(bytes, strstart, try int(u32, bytes, strstart));
+    var i: usize = 0;
+    while (i < count) {
+        const sym = table[i * 18 ..][0..18];
+        if (sym[16] == 2 and (try int(u16, sym, 12) != 0 or try int(u32, sym, 8) != 0)) {
+            const name = if (try int(u32, sym, 0) == 0)
+                try string(strings, try int(u32, sym, 4))
+            else
+                std.mem.sliceTo(sym[0..8], 0);
+            if (std.mem.eql(u8, name, wanted)) return true;
+        }
+        i += 1 + @as(usize, sym[17]);
+        if (i > count) return error.MalformedObject;
+    }
+    return false;
 }
 
 fn archiveHeader(out: *[60]u8, name: []const u8, size: usize) error{ NoSpaceLeft, MalformedArchive }!void {
@@ -423,15 +563,16 @@ fn archiveHeader(out: *[60]u8, name: []const u8, size: usize) error{ NoSpaceLeft
     if (header.len != out.len) return error.MalformedArchive;
 }
 
-fn localizeCoff(bytes: []u8) ArchiveError!void {
+fn localizeCoff(bytes: []u8, contract: *const Contract) ArchiveError!void {
     const machine = try int(u16, bytes, 0);
     if (machine != 0x8664 and machine != 0xaa64) return error.UnsupportedCoff;
     if (try int(u16, bytes, 16) != 0) return error.NotRelocatable;
     const section_count = try int(u16, bytes, 2);
     _ = try slice(bytes, 20, @as(usize, section_count) * 40);
-    // This archive has one compiler-owned object. Each section now belongs to
-    // that object alone; none of its private definitions participates in COMDAT
-    // selection with platform code. Relocations and symbol indices stay intact.
+    // Each section now belongs to this compiler-owned object alone; none of its
+    // private definitions participates in COMDAT selection with platform code
+    // or with the archive's other objects. Relocations and symbol indices stay
+    // intact.
     for (0..section_count) |section| {
         const offset = 20 + section * 40 + 36;
         putInt(u32, bytes, offset, (try int(u32, bytes, offset)) & ~@as(u32, 0x1000));
@@ -456,7 +597,7 @@ fn localizeCoff(bytes: []u8) ArchiveError!void {
                 try string(strings, try int(u32, sym, 4))
             else
                 std.mem.sliceTo(sym[0..8], 0);
-            if (!contains(&exports, name)) {
+            if (!contains(contract.exports, name)) {
                 // A private definition lives in one of this object's sections
                 // or is absolute: the default a weak reference resolves to
                 // when nothing defines its target is an absolute zero, named
@@ -505,7 +646,7 @@ test "ELF parser checks weak imports, hidden exports, and missing tables" {
     putInt(u32, &bytes, sym, 1);
     bytes[sym + 4] = @as(u8, std.elf.STB_WEAK) << 4;
     @memcpy(bytes[strings + 1 ..][0..name.len], name);
-    var check: Check = .{ .os = .linux };
+    var check: Check = .{ .os = .linux, .contract = &machine_code };
     try std.testing.expectError(error.UnexpectedImport, scanElf(&bytes, &check));
     putInt(u16, &bytes, sym + 6, 1);
     bytes[sym + 5] = 2; // STV_HIDDEN does not make a definition private.
@@ -546,7 +687,7 @@ test "ELF32 parser preserves the symbol contract and rejects out-of-bounds secti
     putInt(u32, &bytes, sym, 1);
     bytes[sym + 12] = @as(u8, std.elf.STB_WEAK) << 4;
     @memcpy(bytes[strings + 1 ..][0..name.len], name);
-    var check: Check = .{ .os = .linux };
+    var check: Check = .{ .os = .linux, .contract = &machine_code };
     try scanElf(&bytes, &check);
     putInt(u32, &bytes, 52 + 8, std.elf.SHF_TLS);
     try std.testing.expectError(error.UnexpectedTls, scanElf(&bytes, &check));
@@ -584,7 +725,7 @@ test "Mach-O parser checks private externs and weak references" {
     bytes[60] = 1; // N_EXT | N_UNDF
     putInt(u16, &bytes, 62, 0x40); // N_WEAK_REF
     @memcpy(bytes[73..][0..name.len], name);
-    var check: Check = .{ .os = .macos };
+    var check: Check = .{ .os = .macos, .contract = &machine_code };
     try std.testing.expectError(error.UnexpectedImport, scanMachO(&bytes, &check));
     bytes[60] = 0x1f; // N_PEXT | N_EXT | N_SECT is still globally bound.
     try std.testing.expectError(error.UnexpectedExport, scanMachO(&bytes, &check));
@@ -604,7 +745,7 @@ test "COFF parser checks weak externs and skips auxiliary records" {
     bytes[37] = 1; // Followed by one auxiliary record.
     putInt(u32, &bytes, 56, name.len + 5);
     @memcpy(bytes[60..][0..name.len], name);
-    var check: Check = .{ .os = .windows };
+    var check: Check = .{ .os = .windows, .contract = &machine_code };
     try std.testing.expectError(error.UnexpectedImport, scanCoff(&bytes, &check));
     bytes[36] = 2; // EXTERNAL
     putInt(u16, &bytes, 32, 1);
@@ -615,56 +756,108 @@ test "COFF parser checks weak externs and skips auxiliary records" {
     try std.testing.expectError(error.MalformedObject, scanCoff(&bytes, &check));
 }
 
-test "COFF preparation preserves relocations and indexes only public roots" {
-    const names = exports ++ .{"compiler_private_constant"};
+/// A one-section COFF object whose section is a COMDAT, holding an 8-byte
+/// value with one relocation against the last symbol, and whose symbols are
+/// external definitions in that section, named `names`.
+fn testCoffObject(bytes: *[512]u8, names: []const []const u8) []u8 {
     const table_start = 20 + 40 + 8 + 10;
     const strings_start = table_start + names.len * 18;
-    var bytes = @as([512]u8, @splat(0));
-    putInt(u16, &bytes, 0, 0x8664);
-    putInt(u16, &bytes, 2, 1);
-    putInt(u32, &bytes, 8, table_start);
-    putInt(u32, &bytes, 12, names.len);
+    bytes.* = @splat(0);
+    putInt(u16, bytes, 0, 0x8664);
+    putInt(u16, bytes, 2, 1);
+    putInt(u32, bytes, 8, table_start);
+    putInt(u32, bytes, 12, @intCast(names.len));
     @memcpy(bytes[20..26], ".rdata");
-    putInt(u32, &bytes, 20 + 16, 8);
-    putInt(u32, &bytes, 20 + 20, 60);
-    putInt(u32, &bytes, 20 + 24, 68);
-    putInt(u16, &bytes, 20 + 32, 1);
-    putInt(u32, &bytes, 20 + 36, 0x40001040); // read-only initialized COMDAT
-    putInt(u64, &bytes, 60, 0x12345678);
-    putInt(u32, &bytes, 68 + 4, 3); // Relocation still addresses symbol index 3.
-    putInt(u16, &bytes, 68 + 8, 1); // IMAGE_REL_AMD64_ADDR64
+    putInt(u32, bytes, 20 + 16, 8);
+    putInt(u32, bytes, 20 + 20, 60);
+    putInt(u32, bytes, 20 + 24, 68);
+    putInt(u16, bytes, 20 + 32, 1);
+    putInt(u32, bytes, 20 + 36, 0x40001040); // read-only initialized COMDAT
+    putInt(u64, bytes, 60, 0x12345678);
+    putInt(u32, bytes, 68 + 4, @intCast(names.len - 1)); // The relocation addresses the last symbol.
+    putInt(u16, bytes, 68 + 8, 1); // IMAGE_REL_AMD64_ADDR64
     var strsize: usize = 4;
     for (names, 0..) |name, i| {
         const offset = table_start + i * 18;
-        putInt(u32, &bytes, offset + 4, @intCast(strsize));
-        putInt(u16, &bytes, offset + 12, 1);
+        putInt(u32, bytes, offset + 4, @intCast(strsize));
+        putInt(u16, bytes, offset + 12, 1);
         bytes[offset + 16] = 2;
         @memcpy(bytes[strings_start + strsize ..][0..name.len], name);
         strsize += name.len + 1;
     }
-    putInt(u32, &bytes, strings_start, @intCast(strsize));
-    const object = bytes[0 .. strings_start + strsize];
+    putInt(u32, bytes, strings_start, @intCast(strsize));
+    return bytes[0 .. strings_start + strsize];
+}
+
+/// An archive of `objects`, without an index.
+fn testArchive(buf: []u8, objects: []const []const u8) []const u8 {
+    @memset(buf, '\n');
+    @memcpy(buf[0..8], "!<arch>\n");
+    var offset: usize = 8;
+    for (objects) |object| {
+        archiveHeader(buf[offset..][0..60], "input.obj/", object.len) catch unreachable; // the name and a test object's size fit the header
+        @memcpy(buf[offset + 60 ..][0..object.len], object);
+        offset += 60 + std.mem.alignForward(usize, object.len, 2);
+    }
+    return buf[0..offset];
+}
+
+test "COFF preparation preserves relocations and indexes only public roots" {
+    const exports = machine_code.exports;
+    const names = exports ++ .{"compiler_private_constant"};
+    const table_start = 20 + 40 + 8 + 10;
+    var bytes: [512]u8 = undefined;
+    const object = testCoffObject(&bytes, names);
     const original = bytes;
-    try localizeCoff(object);
-    try std.testing.expectEqual(@as(u8, 3), bytes[table_start + 3 * 18 + 16]);
+    try localizeCoff(object, &machine_code);
+    try std.testing.expectEqual(@as(u8, 3), bytes[table_start + exports.len * 18 + 16]);
     for (0..exports.len) |i| try std.testing.expectEqual(@as(u8, 2), bytes[table_start + i * 18 + 16]);
     try std.testing.expectEqualSlices(u8, original[60..78], bytes[60..78]);
     try std.testing.expectEqual(@as(u32, 0), (try int(u32, object, 56)) & 0x1000);
-    var check: Check = .{ .os = .windows, .members = 1 };
+    var check: Check = .{ .os = .windows, .contract = &machine_code, .members = 1 };
     try scanCoff(object, &check);
     try check.finish();
 
-    var archive = @as([600]u8, @splat('\n'));
-    @memcpy(archive[0..8], "!<arch>\n");
-    try archiveHeader(archive[8..68], "input.obj/", object.len);
-    @memcpy(archive[68..][0..object.len], object);
-    const prepared = try prepareCoffArchive(std.testing.allocator, archive[0 .. 68 + std.mem.alignForward(usize, object.len, 2)]);
+    var archive_buf: [600]u8 = undefined;
+    const prepared = try prepareCoffArchive(std.testing.allocator, testArchive(&archive_buf, &.{object}), &machine_code);
     defer std.testing.allocator.free(prepared);
     try std.testing.expectEqual(@as(u32, exports.len), std.mem.readInt(u32, prepared[68..72], .big));
     const member_offset = std.mem.readInt(u32, prepared[72..76], .big);
     const names_bytes = prepared[68 + 4 + 4 * exports.len .. member_offset];
     try std.testing.expect(std.mem.find(u8, names_bytes, "compiler_private_constant") == null);
-    var roundtrip: Check = .{ .os = .windows };
+    var roundtrip: Check = .{ .os = .windows, .contract = &machine_code };
+    try scanArchive(prepared, &roundtrip);
+    try roundtrip.finish();
+}
+
+test "COFF preparation indexes each export at the object that defines it" {
+    const exports = interpreter.exports;
+    // The trampoline object, then the object with the Zig entry points; each
+    // has a private constant of the same name.
+    var first_bytes: [512]u8 = undefined;
+    const first = testCoffObject(&first_bytes, exports[3..] ++ .{"compiler_private_constant"});
+    var second_bytes: [512]u8 = undefined;
+    const second = testCoffObject(&second_bytes, exports[0..3] ++ .{"compiler_private_constant"});
+    var archive_buf: [1200]u8 = undefined;
+    const prepared = try prepareCoffArchive(std.testing.allocator, testArchive(&archive_buf, &.{ first, second }), &interpreter);
+    defer std.testing.allocator.free(prepared);
+
+    try std.testing.expectEqual(@as(u32, exports.len), std.mem.readInt(u32, prepared[68..72], .big));
+    const offsets = prepared[72..][0 .. 4 * exports.len];
+    const first_offset = std.mem.readInt(u32, offsets[0..4], .big);
+    const second_offset = std.mem.readInt(u32, offsets[4..8], .big);
+    try std.testing.expect(first_offset < second_offset);
+    // Symbols are listed in member order: the trampoline first.
+    var names = std.mem.splitScalar(u8, prepared[72 + 4 * exports.len .. first_offset], 0);
+    for (exports[3..] ++ exports[0..3], 0..) |name, i| {
+        try std.testing.expectEqualStrings(name, names.next().?);
+        const expected = if (i == 0) first_offset else second_offset;
+        try std.testing.expectEqual(expected, std.mem.readInt(u32, offsets[i * 4 ..][0..4], .big));
+    }
+    try std.testing.expectEqualStrings("shim0.obj/", std.mem.trimEnd(u8, prepared[first_offset..][0..16], " "));
+    try std.testing.expectEqualStrings("shim1.obj/", std.mem.trimEnd(u8, prepared[second_offset..][0..16], " "));
+
+    var roundtrip: Check = .{ .os = .windows, .contract = &interpreter };
     try scanArchive(prepared, &roundtrip);
     try roundtrip.finish();
 }

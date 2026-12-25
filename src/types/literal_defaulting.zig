@@ -142,10 +142,18 @@ pub const ArithmeticMethodIdents = struct {
 /// Whether a constraint is a desugared arithmetic operation whose receiver
 /// may default (to Dec) when nothing else pins it: `a + b` on an otherwise
 /// unconstrained var behaves like a numeric literal for defaulting purposes.
+/// A requirement a row variable holds about its record or tag union
+/// (design.md "Methods On Open Rows") never defaults: its receiver is that
+/// record or tag union, which is never a number, and the row variable it is
+/// held on is a row, never a value.
 pub fn isDefaultableArithmeticConstraint(
     idents: ArithmeticMethodIdents,
     constraint: StaticDispatchConstraint,
 ) bool {
+    switch (constraint.receiver) {
+        .holder => {},
+        .open_row_value => return false,
+    }
     return switch (constraint.origin) {
         .desugared_binop => constraint.fn_name.eql(idents.plus) or
             constraint.fn_name.eql(idents.minus) or
@@ -196,7 +204,7 @@ test "dominant kind precedence is numeral > quote > interpolation" {
         .fn_name = Ident.Idx.NONE,
         .fn_var = undefined,
         .origin = .{ .from_literal = .numeral },
-        .numeral = .some(numeral_row),
+        .extra = .ofNumeral(.some(numeral_row)),
     };
     const quote_constraint = StaticDispatchConstraint{
         .fn_name = Ident.Idx.NONE,
@@ -268,4 +276,32 @@ test "default targets are Dec for numerals and Str for string kinds" {
     try std.testing.expectEqual(@as(?DefaultTarget, .dec), defaultTargetForPhase(.mono_specialization));
     try std.testing.expectEqual(@as(?DefaultTarget, .str), defaultTargetForPhase(.mono_specialization_str));
     try std.testing.expectEqual(@as(?DefaultTarget, null), defaultTargetForPhase(.checking_finalized));
+}
+
+test "arithmetic a row variable holds about its record or tag union never defaults" {
+    const arithmetic_idents = ArithmeticMethodIdents{
+        .plus = testIdent(10),
+        .minus = testIdent(11),
+        .times = testIdent(12),
+        .div_by = testIdent(13),
+        .div_trunc_by = testIdent(14),
+        .rem_by = testIdent(15),
+        .negate = testIdent(16),
+    };
+    const negate = StaticDispatchConstraint{
+        .fn_name = arithmetic_idents.negate,
+        .fn_var = undefined,
+        .origin = .desugared_unaryop,
+    };
+    const plus = StaticDispatchConstraint{
+        .fn_name = arithmetic_idents.plus,
+        .fn_var = undefined,
+        .origin = .{ .desugared_binop = .{ .negated = false } },
+    };
+    const value: types.Var = @fromBackingInt(7);
+
+    try std.testing.expectEqual(@as(?NumericDefaultPhase, .mono_specialization), numericDefaultPhase(arithmetic_idents, test_literal_idents, &.{negate}));
+    try std.testing.expectEqual(@as(?NumericDefaultPhase, .mono_specialization), numericDefaultPhase(arithmetic_idents, test_literal_idents, &.{plus}));
+    try std.testing.expectEqual(@as(?NumericDefaultPhase, null), numericDefaultPhase(arithmetic_idents, test_literal_idents, &.{negate.heldAbout(value)}));
+    try std.testing.expectEqual(@as(?NumericDefaultPhase, null), numericDefaultPhase(arithmetic_idents, test_literal_idents, &.{ plus.heldAbout(value), negate.heldAbout(value) }));
 }

@@ -1,0 +1,5 @@
+Pair(a) : (a, a)
+swap : Pair(a) -> Pair(a)
+swap = |(x, y)| (y, x)
+first : List(a) -> Try(a, [Empty])
+first = |l| l.first()

@@ -1,0 +1,1 @@
+ma0e0map:(a->b)->(I64->I64)where[a.d:a,b.n:I]p={tran000rm=ma0e0map(|0|0)tran000rm}

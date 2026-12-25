@@ -40,9 +40,9 @@ UNUSED VARIABLE - record_default_local_type_decl_rejected.md:1:6:1:7
 			(annotated symbol-unqualified "n")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_n")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "record_default_local_type_decl_rejected.md") (start 1 6) (end 1 7) (annotation error) (line-text "f = |n| {")))))
 ~~~
@@ -122,7 +122,7 @@ f = |n| {
 								(fields
 									(field (name "a")
 										(e-num (value "1"))))))))
-				(e-call (constraint-fn-var 238)
+				(e-call (constraint-fn-var 235)
 					(e-lookup-local
 						(p-assign (ident "g")))
 					(e-empty_record)))))

@@ -1,0 +1,1 @@
+app00:a,(b)->()c=app00({}|pa0r|{pa0r.t.r(pa0r.o.t())})

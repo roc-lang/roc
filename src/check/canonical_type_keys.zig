@@ -414,20 +414,6 @@ pub const TypeWriter = struct {
         return self.identityVarsFromVar(var_);
     }
 
-    /// Like `identityVarsFromVarIgnoringConstraints`, except that a class the
-    /// store records as settled (`TypeStore.markSettled`) is a leaf the walk
-    /// neither enters nor enumerates.
-    pub fn identityVarsFromVarIgnoringConstraintsOutsideSettled(self: *TypeWriter, var_: Var) Allocator.Error![]Var {
-        self.inspector.prune_settled = true;
-        defer self.inspector.prune_settled = false;
-        return self.identityVarsFromVarIgnoringConstraints(var_);
-    }
-
-    /// The resolved vars the last walk visited, settled leaves included.
-    pub fn lastWalkVisited(self: *TypeWriter) collections.DenseMap(u32, void).KeyIterator {
-        return self.inspector.visited.keyIterator();
-    }
-
     /// Traverse ordinary structure without following identity constraints,
     /// only to surface a row that repeats a label (see `takeDuplicateRow`).
     pub fn visitIgnoringConstraints(self: *TypeWriter, var_: Var) Allocator.Error!void {
@@ -561,7 +547,6 @@ const SourceAdapter = struct {
     /// a scheme walk reports (`TypeWriter.identityVarsFromScheme`).
     saw_uncommitted_tag_tail: bool = false,
     rank_scratch: base.TextRankCache,
-    text_ranks: []const u32 = &.{},
     fields: std.ArrayList(RecordFieldForKey) = .empty,
     tags: std.ArrayList(TagForKey) = .empty,
     field_sort_scratch: std.ArrayList(RecordFieldForKey) = .empty,
@@ -704,8 +689,13 @@ const SourceAdapter = struct {
         for (items) |constraint| {
             try self.ident(sink, constraint.fn_name);
             try self.child(sink, constraint.fn_var);
+            // One row variable holds a requirement per record or tag union
+            // ending in it, told apart by the value each is about. Whether it
+            // is one shares a byte with the operator's negation.
+            const open_row_value = constraint.openRowValue();
+            if (open_row_value) |value| try self.child(sink, value);
             try sink.text(@tagName(constraint.origin));
-            try sink.boolean(constraint.origin.binopNegated());
+            try sink.byte(@as(u8, @intFromBool(constraint.origin.binopNegated())) | @as(u8, @intFromBool(open_row_value != null)) << 1);
             const maybe_num_literal = self.store.constraintNumeralInfo(constraint);
             try sink.boolean(maybe_num_literal != null);
             if (maybe_num_literal) |num_literal| try sink.bytes(&num_literal.keyBytes());
@@ -826,12 +816,25 @@ const SourceAdapter = struct {
         return kept;
     }
 
-    fn recordFieldRank(self: *SourceAdapter, field: RecordFieldForKey) u32 {
-        return self.text_ranks[field.name.idx];
-    }
-
-    fn tagRank(self: *SourceAdapter, tag_for_key: TagForKey) u32 {
-        return self.text_ranks[tag_for_key.name.idx];
+    /// Sort a row's `items` by the text of their labels.
+    fn sortByLabel(self: *SourceAdapter, comptime Item: type, items: []Item, scratch: *std.ArrayList(Item)) Allocator.Error!void {
+        const Order = struct {
+            fn rank(ranks: []const u32, item: Item) u32 {
+                return ranks[item.name.idx];
+            }
+            fn less(idents: *const Ident.Store, a: Item, b: Item) bool {
+                return idents.idxTextLessThan(a.name, b.name);
+            }
+        };
+        const ranks = try self.idents.leadingTextRanks(&self.rank_scratch);
+        // A label added after the ranks were prepared has no rank, and a rank
+        // cannot be compared with a text, so one such label means the whole
+        // row is sorted by text.
+        const ranked = for (items) |item| {
+            if (item.name.idx >= ranks.len) break false;
+        } else true;
+        if (ranked) return base.TextRankCache.sortByRank(Item, items, scratch, self.allocator, ranks, Order.rank);
+        std.mem.sort(Item, items, self.idents, Order.less);
     }
 
     /// A record row normalized across its extension chain: fields sorted by
@@ -848,8 +851,7 @@ const SourceAdapter = struct {
         const tail = try self.rowTail(row, ext, .record);
         var fields = self.fields.items;
         if (fields.len > 1) {
-            self.text_ranks = try self.idents.textRanks(&self.rank_scratch);
-            try base.TextRankCache.sortByRank(RecordFieldForKey, fields, &self.field_sort_scratch, self.allocator, self, recordFieldRank);
+            try self.sortByLabel(RecordFieldForKey, fields, &self.field_sort_scratch);
             fields = fields[0..self.dropRepeatedLabels(row, RecordFieldForKey, fields, "canonical type key row normalization found duplicate record fields")];
         }
         if (tail == null and fields.len == 0) {
@@ -913,8 +915,7 @@ const SourceAdapter = struct {
         const tail = try self.rowTail(row, ext, .tag_union);
         var tags = self.tags.items;
         if (tags.len > 1) {
-            self.text_ranks = try self.idents.textRanks(&self.rank_scratch);
-            try base.TextRankCache.sortByRank(TagForKey, tags, &self.tag_sort_scratch, self.allocator, self, tagRank);
+            try self.sortByLabel(TagForKey, tags, &self.tag_sort_scratch);
             tags = tags[0..self.dropRepeatedLabels(row, TagForKey, tags, "canonical type key row normalization found duplicate tags")];
         }
         if (tail == null and tags.len == 0) {
@@ -1103,8 +1104,6 @@ const Inspector = struct {
     /// the body, so whatever the group has solved it to so far is not part of
     /// either side's quantified interface.
     opaque_roots: []const Var = &.{},
-    /// Whether a class the store records as settled is an opaque leaf.
-    prune_settled: bool = false,
     detect_errors: bool = false,
     contains_error: bool = false,
     report_duplicate_rows: bool = false,
@@ -1168,7 +1167,6 @@ const Inspector = struct {
         for (self.opaque_roots) |opaque_root| {
             if (@backingInt(opaque_root) == node) return;
         }
-        if (self.prune_settled and self.adapter.store.isSettled(@fromBackingInt(@intCast(node)))) return;
         const desc = try type_key_engine.describe(SourceAdapter, &self.adapter, self.allocator, &self.descriptions, node, false);
         if (self.detect_errors and desc.contains_error) self.contains_error = true;
         switch (desc.kind) {
@@ -1237,7 +1235,7 @@ test "concrete keys default open literal flex vars per kind (numeral -> Dec, quo
         .fn_name = from_numeral_ident,
         .fn_var = numeral_fn_var,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try store.appendNumeralInfo(types.NumeralInfo.testOnlyInt(1, false, base.Region.zero())),
+        .extra = .ofNumeral(try store.appendNumeralInfo(types.NumeralInfo.testOnlyInt(1, false, base.Region.zero()))),
     }});
     const numeral_var = try store.freshFromContent(.{
         .flex = types.Flex.init().withConstraints(numeral_constraints),
@@ -1767,7 +1765,7 @@ fn referenceIdentityOrder(gpa: Allocator, store: *const TypeStore, env: *const M
     defer stack.deinit(gpa);
     var rank_cache = base.TextRankCache.init(gpa);
     defer rank_cache.deinit();
-    const ranks = try env.getIdentStoreConst().textRanks(&rank_cache);
+    const ranks = try env.getIdentStoreConst().leadingTextRanks(&rank_cache);
     for (roots) |root| {
         try stack.append(gpa, root);
         while (stack.pop()) |next| {
@@ -2425,6 +2423,44 @@ test "keys follow variable sharing across referenced children" {
     try std.testing.expectEqualDeep(try fromVar(gpa, &store, &env, shared), try fromVar(gpa, &store, &env, shared_renamed));
 }
 
+test "keys follow variable sharing when a shared type's tree repeats its variables billions of times" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(gpa, 1024, 32);
+    defer store.deinit();
+    const Build = struct {
+        fn pair(s: *TypeStore, left: Var, right: Var) Allocator.Error!Var {
+            return try s.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try s.appendVars(&.{ left, right }) } } });
+        }
+
+        /// (left, right) inside `depth` pairs of itself: a tree repeating
+        /// its two variables 2^depth times each, in `depth + 1` nodes.
+        fn doubled(s: *TypeStore, left: Var, right: Var, depth: usize) Allocator.Error!Var {
+            var var_ = try pair(s, left, right);
+            for (0..depth) |_| var_ = try pair(s, var_, var_);
+            return var_;
+        }
+    };
+    const a = try store.fresh();
+    const b = try store.fresh();
+    const c = try store.fresh();
+    const d = try store.fresh();
+
+    for ([_]usize{ 1, 29, 30, 31, 32, 33, 62, 63, 64, 100 }) |depth| {
+        const same = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, a, b, depth)));
+        const renamed = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, d, c, depth), try Build.doubled(&store, d, c, depth)));
+        const swapped = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, b, a, depth)));
+        const overlapping = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, b, c, depth)));
+        const separate = try fromVar(gpa, &store, &env, try Build.pair(&store, try Build.doubled(&store, a, b, depth), try Build.doubled(&store, c, d, depth)));
+        try std.testing.expectEqualDeep(same, renamed);
+        const distinct = [_]@TypeOf(same){ same, swapped, overlapping, separate };
+        for (distinct, 0..) |left, index| {
+            for (distinct[index + 1 ..]) |right| try std.testing.expect(!std.meta.eql(left, right));
+        }
+    }
+}
+
 /// Whether two rooted types denote the same (possibly infinite) tree up to a
 /// consistent renaming of their type variables: the definition keys encode.
 /// Pairs already assumed equal are not revisited (co-induction), and each
@@ -2475,7 +2511,7 @@ const EqualityOracle = struct {
                 const backward = try self.backward.getOrPut(right.var_);
                 if (forward.found_existing or backward.found_existing) {
                     return forward.found_existing and backward.found_existing and
-                        forward.value_ptr.* == right.var_ and backward.value_ptr.* == left.var_;
+                        right.isRootedAt(forward.value_ptr.*) and left.isRootedAt(backward.value_ptr.*);
                 }
                 forward.value_ptr.* = right.var_;
                 backward.value_ptr.* = left.var_;
@@ -2485,6 +2521,10 @@ const EqualityOracle = struct {
                 for (left_constraints, right_constraints) |l, r| {
                     if (!self.env.getIdentStoreConst().idxTextEql(l.fn_name, r.fn_name)) return false;
                     try self.pending.append(self.gpa, .{ l.fn_var, r.fn_var });
+                    const l_value = l.openRowValue();
+                    const r_value = r.openRowValue();
+                    if ((l_value == null) != (r_value == null)) return false;
+                    if (l_value) |value| try self.pending.append(self.gpa, .{ value, r_value.? });
                 }
                 return true;
             },

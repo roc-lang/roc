@@ -1048,7 +1048,7 @@ pub fn bindsDestructuredSchemeAlias(env: *const ModuleEnv, pattern: PatternId, e
 }
 
 /// Whether `pattern = expr` takes a looked-up value apart.
-fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
+pub fn destructuresLookup(env: *const ModuleEnv, pattern: PatternId, expr: ExprId) bool {
     const rhs_kind = env.store.exprKind(expr);
     const is_lookup = rhs_kind == .e_lookup_local or rhs_kind == .e_lookup_external or
         rhs_kind == .e_lookup_required or rhs_kind == .e_lookup_associated_resolved;
@@ -1090,8 +1090,9 @@ const UnitFacts = struct {
 
     /// Per unit node: `diverges_run`, `diverges_omit` and `inspect_elidable`.
     flags: []u8,
-    /// For an `if`, `match`, or `for` expression and for an expression
-    /// statement: the binders it reassigns anywhere inside it.
+    /// For an `if`, `match`, or `for` expression, a `match`'s scrutinee or
+    /// guard, and an expression statement: the binders it reassigns anywhere
+    /// inside it.
     state_merges: []OptionalBinderSpan,
     /// For a `for` expression or a loop statement: the binders its condition
     /// and body reassign.
@@ -2041,7 +2042,8 @@ const ReassignmentPublisher = struct {
         /// A loop's mutations: its condition and body. The node is a `for`
         /// expression or a loop statement.
         loop: u32,
-        /// An `if`, `match`, or `for` expression's state merge.
+        /// An `if`, `match`, or `for` expression's state merge, or the
+        /// binders a `match`'s scrutinee or guard reassigns.
         state: ExprId,
         /// An expression statement's state merge.
         expr_statement: StatementId,
@@ -2320,12 +2322,14 @@ const ReassignmentPublisher = struct {
                 try self.pushExpr(interpolation.first);
                 for (interpolation.parts) |part| try self.pushExpr(part);
             },
+            // A match's scrutinee and guards publish what they reassign
+            // themselves: they run before the branch bodies that read it.
             .match_ => {
                 const match = bodies.exprDataOf(id, .match_);
-                try self.pushExpr(match.cond);
+                try self.push(.{ .nested = .{ .state = match.cond } });
                 for (match.branches) |branch_idx| {
                     const branch = bodies.matchBranch(branch_idx);
-                    if (branch.guard) |guard| try self.pushExpr(guard);
+                    if (branch.guard) |guard| try self.push(.{ .nested = .{ .state = guard } });
                     try self.pushExpr(branch.value);
                 }
             },

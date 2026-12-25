@@ -21,7 +21,11 @@
 //!   component is written as a reference to its own key, plus the identity
 //!   variables it shares with what the walk already defined. The child's
 //!   remaining variables are defined by the reference, in the child's own
-//!   order.
+//!   order. A reference advances the count of defined variables by all of
+//!   the child's, shared ones included, so the count follows the size of the
+//!   tree a type denotes rather than of its graph; a count that reaches
+//!   `renumber_count` is renumbered from the distinct variables alone. That
+//!   costs one visit per distinct variable, for each billions of repeats.
 //!
 //! Every choice depends only on the type itself, so two types equal up to
 //! renaming produce identical bytes, and a reference's key stands for exactly
@@ -38,16 +42,6 @@ const TypeDigestHasher = base.TypeDigestHasher;
 /// allocator bookkeeping and inline storage in the owner. Diagnostic only.
 pub fn listRetainedBytes(list: anytype) usize {
     return list.capacity * @sizeOf(@TypeOf(list.items[0]));
-}
-
-/// Requested allocation bytes held by a dense map's columns and allocated sparse
-/// chunks, including spare capacity but excluding allocator bookkeeping.
-pub fn denseRetainedBytes(map: anytype) usize {
-    var bytes = listRetainedBytes(map.sparse_chunks) + listRetainedBytes(map.active_keys) + listRetainedBytes(map.values);
-    for (map.sparse_chunks.items) |chunk| if (chunk) |ptr| {
-        bytes += @sizeOf(@TypeOf(ptr.*));
-    };
-    return bytes;
 }
 
 /// Requested allocation bytes held by a stack's entries, page directory and
@@ -1264,7 +1258,14 @@ pub fn Engine(comptime Adapter: type) type {
             return false;
         }
 
+        /// How many variables a walk counts before it renumbers them.
+        /// A walk and a child it refers to each count fewer, so their sum
+        /// fits the count.
+        const renumber_count: u32 = 1 << 31;
+
         const WalkState = struct {
+            /// The next variable's index. Shared variables count again at
+            /// each reference that repeats them.
             defined: u32 = 0,
             order: PersistentMap.Handle = .{},
             contains_identity: bool = false,
@@ -1309,6 +1310,7 @@ pub fn Engine(comptime Adapter: type) type {
                 }
                 try self.writeChild(&state, scc, self.childClasses(frame.class)[frame.item - 1]);
             }
+            try self.boundDefined(&state);
             return .{
                 .key = TypeDigestHasher.hash(self.buf.items),
                 .nvars = state.defined,
@@ -1322,7 +1324,30 @@ pub fn Engine(comptime Adapter: type) type {
             for (self.store.itemsOf(desc)) |item| try self.buf.appendSlice(self.gpa, self.store.bytesOf(item));
         }
 
+        /// Keep `state.defined` below `renumber_count`: at the bound, number
+        /// the distinct variables from zero in the order they already have.
+        /// Whether a walk does so depends only on the type it encodes, and
+        /// distances are read within one numbering, so keys stay canonical.
+        fn boundDefined(self: *Self, state: *WalkState) Allocator.Error!void {
+            if (state.defined < renumber_count) return;
+            self.entries.clearRetainingCapacity();
+            try self.maps.appendEntries(self.gpa, state.order, &self.entries);
+            self.work += self.entries.items.len;
+            std.mem.sort(PersistentMap.Entry, self.entries.items, {}, struct {
+                fn lessThan(_: void, a: PersistentMap.Entry, b: PersistentMap.Entry) bool {
+                    return a.value < b.value;
+                }
+            }.lessThan);
+            state.order = .{};
+            for (self.entries.items, 0..) |entry, index| {
+                state.order = try self.maps.put(self.gpa, state.order, entry.key, @intCast(index));
+            }
+            state.defined = @intCast(self.entries.items.len);
+            std.debug.assert(state.defined < renumber_count);
+        }
+
         fn defineIdentity(self: *Self, state: *WalkState, class: u32) Allocator.Error!void {
+            try self.boundDefined(state);
             state.order = try self.maps.put(self.gpa, state.order, class, state.defined);
             state.defined += 1;
             state.contains_identity = true;
@@ -1373,6 +1398,8 @@ pub fn Engine(comptime Adapter: type) type {
                 try self.buf.appendSlice(self.gpa, &summary.key);
                 return;
             }
+
+            try self.boundDefined(state);
 
             // Shared variables: iterate the smaller map, look up in the larger.
             self.pairs.clearRetainingCapacity();
@@ -1437,7 +1464,7 @@ pub fn Engine(comptime Adapter: type) type {
         pub fn retainedBytes(self: *const Self) RetainedBytes {
             var result: RetainedBytes = .{};
             inline for (.{ "bytes", "items", "descs" }) |field| result.descriptions += listRetainedBytes(@field(self.store, field));
-            result.class_index = denseRetainedBytes(self.node_info) +
+            result.class_index = self.node_info.retainedBytes() +
                 listRetainedBytes(self.classes) + listRetainedBytes(self.class_children) +
                 hashRetainedBytes(u32, void, self.class_by_step) +
                 hashRetainedBytes(Span, u32, self.class_by_walk) + listRetainedBytes(self.walk_bytes);
@@ -1449,7 +1476,7 @@ pub fn Engine(comptime Adapter: type) type {
                 "block_existing", "next_local_class", "local_group_bytes", "dfs_frames",   "buf",           "walk_frames",
                 "active",         "entries",          "pairs",
             }) |field| result.scratch += listRetainedBytes(@field(self, field));
-            inline for (.{ "local_of", "state_of_class", "dfs_index" }) |field| result.scratch += denseRetainedBytes(@field(self, field));
+            inline for (.{ "local_of", "state_of_class", "dfs_index" }) |field| result.scratch += @field(self, field).retainedBytes();
             result.scratch += hashRetainedBytes(Span, u32, self.local_groups) + listRetainedBytes(self.maps.walk_stack);
             return result;
         }
@@ -1512,13 +1539,13 @@ test "type key retained byte accounting matches actual allocations" {
         }
         const expected = counted.allocated_bytes - counted.freed_bytes;
         const actual = hashRetainedBytes(u32, u64, map) + hashRetainedBytes(u32, void, empty_values) +
-            denseRetainedBytes(dense) + stackRetainedBytes(stack);
+            dense.retainedBytes() + stackRetainedBytes(stack);
         try std.testing.expectEqual(expected, actual);
         map.clearRetainingCapacity();
         empty_values.clearRetainingCapacity();
         dense.clearRetainingCapacity();
         stack.clearRetainingCapacity();
         try std.testing.expectEqual(expected, hashRetainedBytes(u32, u64, map) + hashRetainedBytes(u32, void, empty_values) +
-            denseRetainedBytes(dense) + stackRetainedBytes(stack));
+            dense.retainedBytes() + stackRetainedBytes(stack));
     }
 }

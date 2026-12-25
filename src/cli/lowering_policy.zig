@@ -59,6 +59,18 @@ pub fn specConstrCloneInliningForOpt(opt: OptLevel) postcheck.MonotypeLifted.Spe
     };
 }
 
+/// Size builds keep one copy of every function body: SpecConstr keeps a
+/// call-pattern worker only where it replaces its function. Speed builds
+/// keep a worker beside its function for the calls that match its pattern.
+/// Other levels run SpecConstr without call-pattern workers, so their value
+/// here is inert.
+pub fn specConstrCallPatternCopiesForOpt(opt: OptLevel) postcheck.MonotypeLifted.SpecConstr.CallPatternCopies {
+    return switch (opt) {
+        .size => .replacing_original,
+        .speed, .dev, .interpreter => .beside_original,
+    };
+}
+
 /// Only optimized builds, which are what get deployed, keep `Dict`'s runtime
 /// seed (`TargetConfig.zero_dict_seed`).
 pub fn zeroDictSeedForOpt(opt: OptLevel) bool {
@@ -77,11 +89,16 @@ pub fn siteCodeKeysForOpt(opt: OptLevel) bool {
 }
 
 /// Whether list operations reuse a unique input list's allocation at `opt`
-/// (`TargetConfig.list_in_place_map`).
-pub fn listInPlaceMapForOpt(opt: OptLevel) bool {
-    return switch (opt) {
-        .size, .speed => true,
-        .dev, .interpreter => false,
+/// (`TargetConfig.list_in_place_map`). Under `.boxy` every call shares one
+/// body, so the in-place loop is compiled once; under `.lss` each item type
+/// gets its own copy, which only optimized builds pay for.
+pub fn listInPlaceMapForOpt(opt: OptLevel, specialization_strategy: base.SpecializationStrategy) bool {
+    return switch (specialization_strategy) {
+        .boxy => true,
+        .lss => switch (opt) {
+            .size, .speed => true,
+            .dev, .interpreter => false,
+        },
     };
 }
 
@@ -187,6 +204,7 @@ pub fn checkedRuntimeLoweringConfig(
             .inline_mode = postCheckInlineModeForOpt(opt),
             .specialize_arc_modes = optimizeLirForOpt(opt),
             .spec_constr_clone_inlining = specConstrCloneInliningForOpt(opt),
+            .spec_constr_call_pattern_copies = specConstrCallPatternCopiesForOpt(opt),
             .consume_dead_boxes = switch (roots) {
                 .linked_output => true,
                 .platform_entrypoints => |artifact| artifact == .dev_run_image,
@@ -196,11 +214,12 @@ pub fn checkedRuntimeLoweringConfig(
                 .test_plan => .run,
                 .platform_entrypoints, .linked_output => inlineExpectModeForOpt(opt),
             },
-            .list_in_place_map = listInPlaceMapForOpt(opt),
+            .list_in_place_map = listInPlaceMapForOpt(opt, specialization_strategy),
             .zero_dict_seed = zeroDictSeedForOpt(opt),
             .site_code_keys = siteCodeKeysForOpt(opt),
             .owned_proc_signatures = opt == .dev,
             .tag_reachability = tagReachabilityForOpt(opt),
+            .scoped_gvn = optimizeLirForOpt(opt),
             .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),

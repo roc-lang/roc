@@ -33,7 +33,10 @@
 //! its frame into a frame packing: the backend builds the callable in
 //! storage the procedure reserves, its retains and releases are dropped,
 //! and its capture record is released on every flow edge where the callable
-//! dies. Like `immortal_locals`, this runs after ARC and the certifier and
+//! dies. A dynamic closure that would stay on the heap only because a
+//! callee may update its captures in place, which matters only when the
+//! record holds reference-counted data, is instead placed at run time by
+//! its record's descriptor (`heap_if_refcounted`). Like `immortal_locals`, this runs after ARC and the certifier and
 //! changes no ownership decision; `verifyFrames` re-checks the result in a
 //! Debug compiler.
 
@@ -147,12 +150,6 @@ const ProcUses = struct {
     }
 };
 
-/// The most sparse chunks a map keyed by store-wide ids keeps while it is
-/// reused from one procedure to the next. Procedures' ids lie in different
-/// ranges of the store, so a map that kept every chunk would come to span
-/// the whole store; one that spans more is freed instead of cleared.
-const retained_chunks = 64;
-
 /// Storage the pass reuses for every procedure body it reads.
 const Scratch = struct {
     visited: collections.DenseMapUnmanaged(CFStmtId, void) = .empty,
@@ -179,7 +176,7 @@ const Scratch = struct {
     /// Fill `stmts` with the statements control reaches from `body`, each
     /// once, as `BodyClone.ReachableStmts` visits them.
     fn walk(self: *Scratch, allocator: Allocator, store: *const LirStore, body: CFStmtId) Allocator.Error!void {
-        self.visited.clearRetainingAtMost(allocator, retained_chunks);
+        self.visited.clearRetainingCapacity();
         self.work.clearRetainingCapacity();
         self.stmts.clearRetainingCapacity();
         try self.work.append(allocator, body);
@@ -288,7 +285,7 @@ fn collectUses(
     body: CFStmtId,
 ) Allocator.Error!ProcUses {
     try scratch.walk(allocator, store, body);
-    scratch.extra.clearRetainingAtMost(allocator, retained_chunks);
+    scratch.extra.clearRetainingCapacity();
     scratch.containers.clearRetainingCapacity();
     scratch.reads.clearRetainingCapacity();
     scratch.defs.clearRetainingCapacity();
@@ -422,6 +419,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             else
                 capturedUse(store, s.target orelse frameInvariant("a record with no target"), r.fields, local),
             .frame_alloc,
+            .erased_slot,
             .table_entry,
             .copy,
             .field_addr,
@@ -516,6 +514,9 @@ const ParamSolver = struct {
     field_reuse_masks: []u64,
     members: collections.DenseMapUnmanaged(LocalId, void) = .empty,
     work: std.ArrayList(LocalId) = .empty,
+    /// Exact structural work for regression tests, independent of wall time:
+    /// every use statement `escapes` and `reusesCapture` examine.
+    use_visits: usize = 0,
 
     fn fieldMask(self: *const ParamSolver, proc: ProcId) u64 {
         // A procedure another object defines publishes no capture fields.
@@ -560,6 +561,7 @@ const ParamSolver = struct {
         try self.work.append(self.allocator, param);
         while (self.work.pop()) |member| {
             for (uses.of(member)) |stmt_id| {
+                self.use_visits += 1;
                 switch (classifyUse(self.store, stmt_id, member)) {
                     .rc => {},
                     .alias => |target| {
@@ -603,6 +605,7 @@ const ParamSolver = struct {
         try self.work.append(self.allocator, param);
         while (self.work.pop()) |member| {
             for (uses.of(member)) |stmt_id| {
+                self.use_visits += 1;
                 switch (classifyUse(self.store, stmt_id, member)) {
                     .rc, .escape => {},
                     .alias => |target| {
@@ -631,6 +634,151 @@ const ParamSolver = struct {
     }
 };
 
+/// For `solveParams`' worklists: which candidates read each procedure's
+/// masks, which procedures publish one mask together, and the queue of
+/// candidates to examine again.
+const Dependents = struct {
+    /// Per procedure, the candidate slots whose uses read its masks (a
+    /// direct call of it, or a packing of it), in `readers[reader_start[p]..
+    /// reader_start[p + 1]]`.
+    reader_start: []u32,
+    readers: []u32,
+    /// Per procedure, the procedures it shares a published mask with.
+    partner_start: []u32,
+    partners: []u32,
+    queued: []bool,
+    queue: std.ArrayList(u32) = .empty,
+    head: usize = 0,
+    pending: std.ArrayList(u32) = .empty,
+
+    const Pair = struct { key: u32, value: u32 };
+
+    fn build(
+        allocator: Allocator,
+        store: *const LirStore,
+        proc_count: usize,
+        candidates: []const u32,
+        proc_uses: []const ProcUses,
+        published: []const PublishedPair,
+    ) Allocator.Error!Dependents {
+        var edges = std.ArrayList(Pair).empty;
+        defer edges.deinit(allocator);
+        for (proc_uses, 0..) |*uses, slot| {
+            for (uses.reads.stmts) |stmt_id| {
+                const stmt = store.getCFStmt(stmt_id);
+                const read: ProcId = if (stmt == .assign_call)
+                    stmt.assign_call.proc
+                else if (Packing.of(store, stmt_id) != null)
+                    packingProc(store, stmt_id)
+                else
+                    continue;
+                try edges.append(allocator, .{ .key = @backingInt(read), .value = @intCast(slot) });
+            }
+        }
+        var pairs = std.ArrayList(Pair).empty;
+        defer pairs.deinit(allocator);
+        for (published) |pair| {
+            try pairs.append(allocator, .{ .key = @backingInt(pair.worker), .value = @backingInt(pair.variant) });
+            try pairs.append(allocator, .{ .key = @backingInt(pair.variant), .value = @backingInt(pair.worker) });
+        }
+        var self: Dependents = .{
+            .reader_start = undefined,
+            .readers = undefined,
+            .partner_start = undefined,
+            .partners = undefined,
+            .queued = try allocator.alloc(bool, candidates.len),
+        };
+        errdefer allocator.free(self.queued);
+        @memset(self.queued, false);
+        self.reader_start, self.readers = try group(allocator, proc_count, edges.items);
+        errdefer allocator.free(self.reader_start);
+        errdefer allocator.free(self.readers);
+        self.partner_start, self.partners = try group(allocator, proc_count, pairs.items);
+        return self;
+    }
+
+    /// `items` grouped by key, each group sorted and without repeats.
+    fn group(allocator: Allocator, key_count: usize, items: []Pair) Allocator.Error!struct { []u32, []u32 } {
+        std.mem.sort(Pair, items, {}, struct {
+            fn lessThan(_: void, a: Pair, b: Pair) bool {
+                if (a.key != b.key) return a.key < b.key;
+                return a.value < b.value;
+            }
+        }.lessThan);
+        var count: usize = 0;
+        for (items, 0..) |item, index| {
+            if (index != 0 and std.meta.eql(items[index - 1], item)) continue;
+            items[count] = item;
+            count += 1;
+        }
+        const start = try allocator.alloc(u32, key_count + 1);
+        errdefer allocator.free(start);
+        const values = try allocator.alloc(u32, count);
+        var cursor: usize = 0;
+        for (0..key_count + 1) |key| {
+            start[key] = @intCast(cursor);
+            while (cursor < count and items[cursor].key == key) cursor += 1;
+        }
+        for (items[0..count], values) |item, *value| value.* = item.value;
+        return .{ start, values };
+    }
+
+    fn deinit(self: *Dependents, allocator: Allocator) void {
+        allocator.free(self.reader_start);
+        allocator.free(self.readers);
+        allocator.free(self.partner_start);
+        allocator.free(self.partners);
+        allocator.free(self.queued);
+        self.queue.deinit(allocator);
+        self.pending.deinit(allocator);
+    }
+
+    /// Queue every candidate, in order, for a fresh fixpoint.
+    fn queueAll(self: *Dependents, allocator: Allocator) Allocator.Error!void {
+        self.queue.clearRetainingCapacity();
+        self.head = 0;
+        for (0..self.queued.len) |slot| try self.queue.append(allocator, @intCast(slot));
+        @memset(self.queued, true);
+    }
+
+    fn next(self: *Dependents) ?u32 {
+        if (self.head == self.queue.items.len) return null;
+        const slot = self.queue.items[self.head];
+        self.head += 1;
+        self.queued[slot] = false;
+        return slot;
+    }
+
+    fn queueReaders(self: *Dependents, allocator: Allocator, proc: u32) Allocator.Error!void {
+        for (self.readers[self.reader_start[proc]..self.reader_start[proc + 1]]) |slot| {
+            if (self.queued[slot]) continue;
+            self.queued[slot] = true;
+            try self.queue.append(allocator, slot);
+        }
+    }
+
+    const Combine = enum { intersect, unite };
+
+    /// `masks[proc]` changed: carry the change to every procedure sharing
+    /// a published mask with it, and queue the readers of each.
+    fn changed(self: *Dependents, allocator: Allocator, masks: []u64, proc: u32, comptime combine: Combine) Allocator.Error!void {
+        self.pending.clearRetainingCapacity();
+        try self.pending.append(allocator, proc);
+        while (self.pending.pop()) |member| {
+            try self.queueReaders(allocator, member);
+            for (self.partners[self.partner_start[member]..self.partner_start[member + 1]]) |partner| {
+                const shared = switch (combine) {
+                    .intersect => masks[partner] & masks[member],
+                    .unite => masks[partner] | masks[member],
+                };
+                if (masks[partner] == shared) continue;
+                masks[partner] = shared;
+                try self.pending.append(allocator, partner);
+            }
+        }
+    }
+};
+
 /// The candidate positions of a procedure: its function-valued parameters
 /// within the mask's reach, other than the erased ABI's reuse input, which
 /// the body repacks or releases.
@@ -655,6 +803,16 @@ pub fn solveParams(
     layouts: *const layout_mod.Store,
     published: []const PublishedPair,
 ) Allocator.Error!void {
+    _ = try solveParamsCountingUses(allocator, store, layouts, published);
+}
+
+/// `solveParams`, returning how many use statements the fixpoints examined.
+fn solveParamsCountingUses(
+    allocator: Allocator,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    published: []const PublishedPair,
+) Allocator.Error!usize {
     const proc_count = store.procSpecCount();
     const masks = try allocator.alloc(u64, proc_count);
     defer allocator.free(masks);
@@ -729,80 +887,69 @@ pub fn solveParams(
     };
     defer solver.deinit();
 
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (candidates.items, proc_uses.items) |index, *uses| {
-            const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
-            var remaining = masks[index];
-            while (remaining != 0) {
-                const position: u6 = @intCast(@ctz(remaining));
-                remaining &= remaining - 1;
-                if (try solver.escapes(uses, GuardedList.at(args, position), false)) {
-                    masks[index] &= ~(@as(u64, 1) << position);
-                    changed = true;
-                }
-            }
-            const deferred_ok = switch (store.getProcSpecImmediate(@fromBackingInt(index)).abi) {
-                .erased_callable, .erased_record => true,
-                .roc => false,
-            };
-            if (uses.fields) |fields| for (fields) |field| {
-                if (field.index >= mask_positions) continue;
-                const bit = @as(u64, 1) << @intCast(field.index);
-                if (field_masks[index] & bit == 0) continue;
-                if (try solver.escapes(uses, field.local, deferred_ok)) {
-                    field_masks[index] &= ~bit;
-                    changed = true;
-                }
-            };
-        }
-        for (published) |pair| {
-            const worker = @backingInt(pair.worker);
-            const variant = @backingInt(pair.variant);
-            const shared = masks[worker] & masks[variant];
-            if (masks[worker] != shared or masks[variant] != shared) {
-                masks[worker] = shared;
-                masks[variant] = shared;
-                changed = true;
+    var deps = try Dependents.build(allocator, store, proc_count, candidates.items, proc_uses.items, published);
+    defer deps.deinit(allocator);
+
+    // The greatest fixpoint: a candidate is examined again only when a mask
+    // its uses read loses a bit.
+    for (published) |pair| {
+        try deps.changed(allocator, masks, @backingInt(pair.worker), .intersect);
+        try deps.changed(allocator, masks, @backingInt(pair.variant), .intersect);
+    }
+    try deps.queueAll(allocator);
+    while (deps.next()) |slot| {
+        const index = candidates.items[slot];
+        const uses = &proc_uses.items[slot];
+        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
+        const old_mask = masks[index];
+        var remaining = old_mask;
+        while (remaining != 0) {
+            const position: u6 = @intCast(@ctz(remaining));
+            remaining &= remaining - 1;
+            if (try solver.escapes(uses, GuardedList.at(args, position), false)) {
+                masks[index] &= ~(@as(u64, 1) << position);
             }
         }
+        const deferred_ok = switch (store.getProcSpecImmediate(@fromBackingInt(index)).abi) {
+            .erased_callable, .erased_record => true,
+            .roc => false,
+        };
+        const old_field_mask = field_masks[index];
+        if (uses.fields) |fields| for (fields) |field| {
+            if (field.index >= mask_positions) continue;
+            const bit = @as(u64, 1) << @intCast(field.index);
+            if (field_masks[index] & bit == 0) continue;
+            if (try solver.escapes(uses, field.local, deferred_ok)) field_masks[index] &= ~bit;
+        };
+        if (field_masks[index] != old_field_mask) try deps.queueReaders(allocator, index);
+        if (masks[index] != old_mask) try deps.changed(allocator, masks, index, .intersect);
     }
 
-    changed = true;
-    while (changed) {
-        changed = false;
-        for (candidates.items, proc_uses.items) |index, *uses| {
-            const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
-            var remaining = candidate_masks[index] & ~reuse_masks[index];
-            while (remaining != 0) {
-                const position: u6 = @intCast(@ctz(remaining));
-                remaining &= remaining - 1;
-                if (try solver.reusesCapture(uses, GuardedList.at(args, position))) {
-                    reuse_masks[index] |= @as(u64, 1) << position;
-                    changed = true;
-                }
-            }
-            if (uses.fields) |fields| for (fields) |field| {
-                if (field.index >= mask_positions) continue;
-                const bit = @as(u64, 1) << @intCast(field.index);
-                if (field_reuse_masks[index] & bit != 0) continue;
-                if (try solver.reusesCapture(uses, field.local)) {
-                    field_reuse_masks[index] |= bit;
-                    changed = true;
-                }
-            };
-        }
-        for (published) |pair| {
-            const worker = @backingInt(pair.worker);
-            const variant = @backingInt(pair.variant);
-            const shared = reuse_masks[worker] | reuse_masks[variant];
-            if (reuse_masks[worker] != shared or reuse_masks[variant] != shared) {
-                reuse_masks[worker] = shared;
-                reuse_masks[variant] = shared;
-                changed = true;
+    // The least fixpoint, likewise examining a candidate again only when a
+    // reuse mask its uses read gains a bit.
+    try deps.queueAll(allocator);
+    while (deps.next()) |slot| {
+        const index = candidates.items[slot];
+        const uses = &proc_uses.items[slot];
+        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
+        const old_mask = reuse_masks[index];
+        var remaining = candidate_masks[index] & ~old_mask;
+        while (remaining != 0) {
+            const position: u6 = @intCast(@ctz(remaining));
+            remaining &= remaining - 1;
+            if (try solver.reusesCapture(uses, GuardedList.at(args, position))) {
+                reuse_masks[index] |= @as(u64, 1) << position;
             }
         }
+        const old_field_mask = field_reuse_masks[index];
+        if (uses.fields) |fields| for (fields) |field| {
+            if (field.index >= mask_positions) continue;
+            const bit = @as(u64, 1) << @intCast(field.index);
+            if (field_reuse_masks[index] & bit != 0) continue;
+            if (try solver.reusesCapture(uses, field.local)) field_reuse_masks[index] |= bit;
+        };
+        if (field_reuse_masks[index] != old_field_mask) try deps.queueReaders(allocator, index);
+        if (reuse_masks[index] != old_mask) try deps.changed(allocator, reuse_masks, index, .unite);
     }
 
     for (0..proc_count) |index| {
@@ -811,6 +958,7 @@ pub fn solveParams(
         spec.nonescaping_fn_params = masks[index];
         spec.capture_reuse_fn_params = reuse_masks[index];
     }
+    return solver.use_visits;
 }
 
 /// One procedure's flow graph: its statements control reaches from the body,
@@ -853,12 +1001,12 @@ const FlowGraph = struct {
     /// `reachable`, reusing this graph's storage.
     fn build(self: *FlowGraph, allocator: Allocator, store: *const LirStore, body: CFStmtId, reachable: []const CFStmtId) Allocator.Error!void {
         self.stmts.clearRetainingCapacity();
-        self.index.clearRetainingAtMost(allocator, retained_chunks);
+        self.index.clearRetainingCapacity();
         self.succ_start.clearRetainingCapacity();
         self.succs.clearRetainingCapacity();
         self.pred_start.clearRetainingCapacity();
         self.preds.clearRetainingCapacity();
-        self.join_bodies.clearRetainingAtMost(allocator, retained_chunks);
+        self.join_bodies.clearRetainingCapacity();
         for (reachable) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
             if (stmt == .join) try self.join_bodies.put(allocator, stmt.join.id, stmt.join.body);
@@ -940,7 +1088,7 @@ fn flowSuccessors(
 /// A qualifying packing and what rewriting it into a frame packing changes.
 const FrameSite = struct {
     pack: CFStmtId,
-    /// The packing's target and its aliases, sorted.
+    /// The packing's target and its aliases.
     group: []LocalId,
     /// The capture record, when it holds reference-counted data that the
     /// callable's death must release.
@@ -950,6 +1098,11 @@ const FrameSite = struct {
     /// A `DynOp.closure`, whose frame storage is a new `frame_callable`
     /// local.
     dynamic: bool,
+    /// A `DynOp.closure` placed at run time (`heap_if_refcounted`): its
+    /// capture record may hold reference-counted data a callee could
+    /// update in place, so every retain, release and transfer of the
+    /// callable stays and nothing is released where it dies.
+    conditional: bool = false,
 };
 
 /// The facts of one procedure every candidate packing reads.
@@ -973,6 +1126,8 @@ const Packing = struct {
     reuse: ?LocalId,
     dynamic: bool,
     frame: bool,
+    /// A dynamic closure placed at run time (`heap_if_refcounted`).
+    conditional: bool = false,
 
     fn of(store: *const LirStore, stmt_id: CFStmtId) ?Packing {
         const stmt = store.getCFStmt(stmt_id);
@@ -989,6 +1144,7 @@ const Packing = struct {
             .reuse = op.closure.reuse,
             .dynamic = true,
             .frame = op.closure.frame != null,
+            .conditional = op.closure.heap_if_refcounted,
         };
     }
 };
@@ -1004,7 +1160,7 @@ fn collectProcFacts(
     body: CFStmtId,
 ) Allocator.Error!ProcFacts {
     try scratch.walk(allocator, store, body);
-    scratch.extra.clearRetainingAtMost(allocator, retained_chunks);
+    scratch.extra.clearRetainingCapacity();
     scratch.work.clearRetainingCapacity();
     for (scratch.stmts.items) |stmt_id| {
         const packing = Packing.of(store, stmt_id) orelse continue;
@@ -1042,7 +1198,10 @@ const SiteSolver = struct {
     layouts: *const layout_mod.Store,
     facts: *const ProcFacts,
     graph: *const FlowGraph,
+    /// The live statements of the packing last solved, as a set and as a
+    /// list. Between packings the set is empty.
     live: std.DynamicBitSetUnmanaged = .{},
+    live_nodes: std.ArrayList(u32) = .empty,
     work: std.ArrayList(u32) = .empty,
     group: std.ArrayList(LocalId) = .empty,
     /// Set by `usesQualify` when some use may hand the heap callable to a
@@ -1051,6 +1210,7 @@ const SiteSolver = struct {
 
     fn deinit(self: *SiteSolver) void {
         self.live.deinit(self.allocator);
+        self.live_nodes.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.group.deinit(self.allocator);
     }
@@ -1102,27 +1262,35 @@ const SiteSolver = struct {
 
     /// Solve where the callable `pack` builds is live: a statement is live
     /// when a path from it reaches a use of the group without passing the
-    /// packing again.
+    /// packing again. Fills `live_nodes` too; `clearLiveness` empties both
+    /// again.
     fn solveLiveness(self: *SiteSolver, pack_node: u32) Allocator.Error!void {
-        const count = self.graph.stmts.items.len;
-        try self.live.resize(self.allocator, count, false);
-        self.live.unsetAll();
+        try self.live.resize(self.allocator, self.graph.stmts.items.len, false);
         self.work.clearRetainingCapacity();
         for (self.group.items) |member| {
             for (self.facts.uses.of(member)) |stmt_id| {
                 const node = self.graph.index.get(stmt_id) orelse continue;
-                if (self.live.isSet(node)) continue;
-                self.live.set(node);
-                try self.work.append(self.allocator, node);
+                try self.markLive(node);
             }
         }
         while (self.work.pop()) |node| {
             for (self.graph.predecessors(node)) |pred| {
-                if (pred == pack_node or self.live.isSet(pred)) continue;
-                self.live.set(pred);
-                try self.work.append(self.allocator, pred);
+                if (pred == pack_node) continue;
+                try self.markLive(pred);
             }
         }
+    }
+
+    fn markLive(self: *SiteSolver, node: u32) Allocator.Error!void {
+        if (self.live.isSet(node)) return;
+        self.live.set(node);
+        try self.live_nodes.append(self.allocator, node);
+        try self.work.append(self.allocator, node);
+    }
+
+    fn clearLiveness(self: *SiteSolver) void {
+        for (self.live_nodes.items) |node| self.live.unset(node);
+        self.live_nodes.clearRetainingCapacity();
     }
 
     fn liveAfter(self: *const SiteSolver, node: u32) bool {
@@ -1139,6 +1307,7 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
     const graph = solver.graph;
     // A packing control never reaches builds nothing.
     const pack_node = graph.index.get(pack) orelse return null;
+    defer solver.clearLiveness();
     try solver.solveLiveness(pack_node);
 
     var release: ?LocalId = null;
@@ -1151,26 +1320,39 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
             if (dyn.storage != .frame) return null;
         }
         if (solver.layouts.layoutContainsRefcounted(solver.layouts.getLayout(store.localLayout(capture)))) {
+            if (solver.inGroup(capture)) return null;
             // A callee handed the heap callable as it dies finds the
             // captures unshared and can update them in place; a frame
-            // callable's captures stay shared with the record.
-            if (solver.capture_reuse) return null;
-            if (solver.inGroup(capture)) return null;
-            // The callable's death releases its capture through the record,
+            // callable's captures stay shared with the record. The
+            // callable's death releases its capture through the record,
             // whose bytes must still be the ones packed: no statement may
             // write the record while the callable is live.
-            for (solver.facts.defsOf(capture)) |def| {
+            const keeps_record = !solver.capture_reuse and for (solver.facts.defsOf(capture)) |def| {
                 const node = graph.index.get(def) orelse continue;
-                if (solver.liveAfter(node)) return null;
+                if (solver.liveAfter(node)) break false;
+            } else true;
+            if (!keeps_record) {
+                // A dynamic record's descriptor says at run time whether it
+                // holds reference-counted data. When it holds none, a frame
+                // callable loses nothing and needs no release, so the
+                // closure is placed by that flag.
+                if (!packing.dynamic or packing.reuse != null) return null;
+                const group = try arena.dupe(LocalId, solver.group.items);
+                std.mem.sort(LocalId, group, {}, BodyClone.localIdLessThan);
+                return .{ .pack = pack, .group = group, .release = null, .deaths = &.{}, .dynamic = true, .conditional = true };
             }
             release = capture;
         }
     }
 
+    // The deaths leave the packing or a live statement, in no particular
+    // order: `rewriteSites` sorts them.
+    const live_nodes = solver.live_nodes.items;
+    const pack_live = solver.live.isSet(pack_node);
     var deaths = std.ArrayList([2]CFStmtId).empty;
-    for (graph.stmts.items, 0..) |stmt_id, node_index| {
-        const node: u32 = @intCast(node_index);
-        if (node != pack_node and !solver.live.isSet(node)) continue;
+    for (0..live_nodes.len + @intFromBool(!pack_live)) |position| {
+        const node = if (position < live_nodes.len) live_nodes[position] else pack_node;
+        const stmt_id = graph.stmts.items[node];
         const first = deaths.items.len;
         for (graph.successors(node)) |successor| {
             if (solver.live.isSet(successor)) continue;
@@ -1182,7 +1364,6 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
         }
     }
     const group = try arena.dupe(LocalId, solver.group.items);
-    std.mem.sort(LocalId, group, {}, BodyClone.localIdLessThan);
     return .{ .pack = pack, .group = group, .release = release, .deaths = try deaths.toOwnedSlice(arena), .dynamic = packing.dynamic };
 }
 
@@ -1308,7 +1489,8 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
     std.mem.sort(Death, deaths.items, {}, struct {
         fn lessThan(_: void, a: Death, b: Death) bool {
             if (a.edge[0] != b.edge[0]) return @backingInt(a.edge[0]) < @backingInt(b.edge[0]);
-            return @backingInt(a.edge[1]) < @backingInt(b.edge[1]);
+            if (a.edge[1] != b.edge[1]) return @backingInt(a.edge[1]) < @backingInt(b.edge[1]);
+            return @backingInt(a.subject) < @backingInt(b.subject);
         }
     }.lessThan);
     var start: usize = 0;
@@ -1328,6 +1510,16 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         start = end;
     }
 
+    // The locals of the sites whose callable is always built in the frame:
+    // their retains, releases and transfers are dropped. A conditional
+    // site's callable may be on the heap, so it keeps them.
+    var site_locals = collections.DenseMapUnmanaged(LocalId, void).empty;
+    defer site_locals.deinit(allocator);
+    for (sites) |site| {
+        if (site.conditional) continue;
+        for (site.group) |local| try site_locals.put(allocator, local, {});
+    }
+
     var dropped = collections.DenseMapUnmanaged(CFStmtId, CFStmtId).empty;
     defer dropped.deinit(allocator);
     const body = store.getProcSpecImmediate(proc_id).body.get() orelse frameInvariant("rewriting the frame sites of a procedure with no body");
@@ -1337,10 +1529,10 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         while (try walk.next()) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
             switch (stmt) {
-                inline .incref, .decref, .free => |rc| if (siteOf(sites, rc.value) != null) try dropped.put(allocator, stmt_id, rc.next),
+                inline .incref, .decref, .free => |rc| if (site_locals.contains(rc.value)) try dropped.put(allocator, stmt_id, rc.next),
                 .assign_call_erased => |call_stmt| {
                     var call = store.stmtRow(call_stmt.data);
-                    if (siteOf(sites, call.closure) == null) continue;
+                    if (!site_locals.contains(call.closure)) continue;
                     if (!call.reuse_closure and !call.result_reuse) continue;
                     call.reuse_closure = false;
                     call.result_reuse = false;
@@ -1349,7 +1541,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
                 },
                 .dyn => |dyn_stmt| {
                     var op = store.stmtRow(dyn_stmt.data);
-                    if (op != .call_erased or siteOf(sites, op.call_erased.closure) == null) continue;
+                    if (op != .call_erased or !site_locals.contains(op.call_erased.closure)) continue;
                     if (!op.call_erased.reuse_closure and !op.call_erased.result_reuse) continue;
                     op.call_erased.reuse_closure = false;
                     op.call_erased.result_reuse = false;
@@ -1403,6 +1595,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
             });
             try frame_locals.append(allocator, storage);
             op.closure.frame = storage;
+            op.closure.heap_if_refcounted = site.conditional;
             op.closure.reuse = null;
             op.closure.reuse_unique = false;
             const next = try releaseReuse(store, site.pack, packing.reuse, dyn_stmt.next);
@@ -1439,12 +1632,26 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
     }
 
     if (dropped.count() == 0) return;
+    // Point every dropped statement at the first kept statement after it,
+    // so a run of dropped statements is followed once.
+    {
+        var chain = std.ArrayList(*CFStmtId).empty;
+        defer chain.deinit(allocator);
+        var it = dropped.iterator();
+        while (it.next()) |entry| {
+            chain.clearRetainingCapacity();
+            var cursor = entry.value_ptr;
+            while (dropped.getPtr(cursor.*)) |next| {
+                try chain.append(allocator, cursor);
+                cursor = next;
+            }
+            for (chain.items) |link| link.* = cursor.*;
+        }
+    }
     const Resolve = struct {
         dropped: *const collections.DenseMapUnmanaged(CFStmtId, CFStmtId),
         fn call(self: @This(), id: CFStmtId) CFStmtId {
-            var target = id;
-            while (self.dropped.get(target)) |next| target = next;
-            return target;
+            return self.dropped.get(id) orelse id;
         }
     };
     const resolve: Resolve = .{ .dropped = &dropped };
@@ -1518,7 +1725,8 @@ pub fn markFrames(allocator: Allocator, store: *LirStore, layouts: *const layout
 /// aliases of it are never retained or released, are called only by calls
 /// that are made now and transfer nothing, and are passed only to callee
 /// parameters whose published mask keeps them, by calls that do not replace
-/// the frame.
+/// the frame. A closure placed at run time keeps its retains, releases and
+/// transfers, which find the frame marker when it is built in the frame.
 fn verifyFrames(allocator: Allocator, store: *const LirStore, layouts: *const layout_mod.Store) Allocator.Error!void {
     var group = std.ArrayList(LocalId).empty;
     defer group.deinit(allocator);
@@ -1551,7 +1759,7 @@ fn verifyFrames(allocator: Allocator, store: *const LirStore, layouts: *const la
                 for (facts.uses.of(member)) |stmt_id| {
                     const stmt = store.getCFStmt(stmt_id);
                     switch (classifyUse(store, stmt_id, member)) {
-                        .rc => frameInvariant("a frame callable is retained or released"),
+                        .rc => if (!packing.conditional) frameInvariant("a frame callable is retained or released"),
                         .alias => |alias| {
                             if (stmt != .assign_ref) frameInvariant("a frame callable flows into a variable");
                             if (std.mem.findScalar(LocalId, group.items, alias) == null) try group.append(allocator, alias);
@@ -1562,7 +1770,7 @@ fn verifyFrames(allocator: Allocator, store: *const LirStore, layouts: *const la
                                 store.stmtRow(stmt.assign_call_erased.data).reuse_closure
                             else
                                 store.stmtRow(stmt.dyn.data).call_erased.reuse_closure;
-                            if (transfers) frameInvariant("a call transfers a frame callable");
+                            if (transfers and !packing.conditional) frameInvariant("a call transfers a frame callable");
                         },
                         .direct_arg => |arg| {
                             if (arg.replaces_frame) frameInvariant("a frame callable is passed to a call that replaces its frame");
@@ -1588,17 +1796,6 @@ fn releaseReuse(store: *LirStore, pack: CFStmtId, reuse: ?LocalId, next: CFStmtI
         .rc = try rcHelperRef(store, .decref, store.localLayout(local)),
         .next = next,
     } }, releaseOrigin(store, pack, local));
-}
-
-fn siteOf(sites: []const FrameSite, local: LocalId) ?*const FrameSite {
-    for (sites) |*site| {
-        if (std.sort.binarySearch(LocalId, site.group, local, struct {
-            fn order(needle: LocalId, item: LocalId) std.math.Order {
-                return std.math.order(@backingInt(needle), @backingInt(item));
-            }
-        }.order) != null) return site;
-    }
-    return null;
 }
 
 // Tests
@@ -1900,6 +2097,39 @@ test "recursion keeps a parameter unless some path lets it escape" {
         const expected: u64 = if (escape_on_one_path) 0 else 1;
         try testing.expectEqual(expected, f.mask(a));
         try testing.expectEqual(expected, f.mask(b));
+    }
+}
+
+/// Use statements `solveParams` examines for a chain of `depth` procedures
+/// `p_i(f) = p_{i-1}(f)`, where `p_0(f)` returns `f`.
+fn forwardingChainUseVisits(depth: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var procs = std.ArrayList(ProcId).empty;
+    defer procs.deinit(testing.allocator);
+    const first_param = try f.fnLocal();
+    try procs.append(testing.allocator, try f.proc(&.{first_param}, try f.ret(first_param)));
+    for (1..depth) |index| {
+        const param = try f.fnLocal();
+        const result = try f.local(.u64);
+        const body = try f.call(procs.items[index - 1], &.{param}, result, try f.ret(result));
+        try procs.append(testing.allocator, try f.proc(&.{param}, body));
+    }
+    const visits = try solveParamsCountingUses(testing.allocator, &f.store, &f.layouts, &.{});
+    for (procs.items) |proc| try testing.expectEqual(@as(u64, 0), f.mask(proc));
+    return visits;
+}
+
+test "solving a forwarding chain examines a number of uses linear in its depth" {
+    const small = try forwardingChainUseVisits(16);
+    const medium = try forwardingChainUseVisits(32);
+    const large = try forwardingChainUseVisits(64);
+    // Doubling the chain at most doubles the work, so the second increase
+    // is at most twice the first.
+    try testing.expect(medium > small);
+    if (large - medium > 2 * (medium - small)) {
+        std.debug.print("use visits at depth 16, 32, 64: {d}, {d}, {d}\n", .{ small, medium, large });
+        return error.TestExpectedEqual;
     }
 }
 
@@ -2218,5 +2448,61 @@ test "a dynamic closure passed only to a keeping parameter gets frame storage si
         // released after the call.
         const after = p.f.store.getCFStmt(p.f.store.getCFStmt(call).assign_call.next);
         try testing.expect(after == .decref and after.decref.value == record);
+    }
+}
+
+test "a dynamic closure a callee may take over is placed at run time, keeping its retains, releases and transfers" {
+    const Case = enum { keeps, transfers, transfers_repacking };
+    for (std.enums.values(Case)) |case| {
+        var p = try PackFixture.initCapturing(.u64);
+        defer p.deinit();
+        const dynamic = try p.f.layouts.dynamicLayout();
+        const desc = try p.f.local(.opaque_ptr);
+        const record = try p.f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+        const reuse = try p.f.fnLocal();
+        const result = try p.f.local(.u64);
+        const plan = try p.f.store.internErasedCallArgsPlan(&p.f.layouts, &.{});
+        const use = switch (case) {
+            .keeps => try p.f.call(p.keeps, &.{p.callable}, result, try p.f.ret(result)),
+            .transfers, .transfers_repacking => try p.f.stmt(.{ .assign_call_erased = .{
+                .target = result,
+                .data = try p.f.store.addStmtRow(LIR.ErasedCallData, .{ .closure = p.callable, .args = .empty(), .arg_plan = plan, .reuse_closure = true }),
+                .next = try p.f.release(p.callable, try p.f.ret(result)),
+            } }),
+        };
+        const closure = try p.f.store.addDynStmt(p.callable, .{ .closure = .{
+            .proc = p.worker,
+            .capture = record,
+            .reuse = if (case == .transfers_repacking) reuse else null,
+        } }, use, .test_fixture);
+        const proc = try p.packer(&.{ desc, record, reuse }, closure);
+        const packer_frame_locals = try p.f.store.addLocalSpan(&.{ desc, record, p.callable, result });
+        p.f.store.getProcSpecPtr(proc).frame_locals = packer_frame_locals;
+        // A closure that repacks an allocation keeps it: the frame form
+        // would have to release it, whatever the descriptor says.
+        try testing.expectEqual(@as(usize, if (case == .transfers_repacking) 0 else 1), try p.run());
+        const op = p.f.store.stmtRow(p.f.store.getCFStmt(closure).dyn.data).closure;
+        switch (case) {
+            .keeps => {
+                // Nothing could update the captures in place: always in
+                // the frame, with the record released after the call.
+                try testing.expect(op.frame != null and !op.heap_if_refcounted);
+                const after = p.f.store.getCFStmt(p.f.store.getCFStmt(use).assign_call.next);
+                try testing.expect(after == .decref and after.decref.value == record);
+            },
+            .transfers => {
+                try testing.expect(op.frame != null and op.heap_if_refcounted);
+                try testing.expectEqual(LIR.DynLocal{ .desc = desc, .storage = .frame_callable }, p.f.store.localDyn(op.frame.?).?);
+                // The heap form needs everything ARC placed: the call still
+                // transfers the callable, which is still released, and the
+                // record is not released separately.
+                const call = p.f.store.getCFStmt(use).assign_call_erased;
+                try testing.expect(p.f.store.stmtRow(call.data).reuse_closure);
+                const after = p.f.store.getCFStmt(call.next);
+                try testing.expect(after == .decref and after.decref.value == p.callable);
+                try testing.expect(p.f.store.getCFStmt(after.decref.next) == .ret);
+            },
+            .transfers_repacking => try testing.expect(op.frame == null and op.reuse != null),
+        }
     }
 }

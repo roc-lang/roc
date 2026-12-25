@@ -61,6 +61,10 @@ pub const in_process_recorder_set = [_][:0]const u8{
     roc_expect_err_region,
     roc_checked_error_reached,
 };
+/// Runs the entrypoint an isolated-effects process was started for. The
+/// compiler defines it; a platform's isolated-effects host calls it once,
+/// between its own setup and teardown.
+pub const roc_isolated_run = "roc_isolated_run";
 /// The default platform's `main` implementation inside the machine-code shim.
 pub const roc_shim_default_main = "roc_shim_default_main";
 /// The default platform's pre-main runtime initialization hook.
@@ -154,6 +158,11 @@ pub const llvm_private_runtime_set = c_memory_set ++ c_math_set ++ [_][:0]const 
     // x64 MinGW.
     "__chkstk",
     "___chkstk_ms",
+    // Code optimized for size shifts a 128-bit integer by a runtime amount
+    // through these.
+    "__ashlti3",
+    "__lshrti3",
+    "__ashrti3",
 };
 
 /// Export the six fixed host callbacks using canonical names. Callback types

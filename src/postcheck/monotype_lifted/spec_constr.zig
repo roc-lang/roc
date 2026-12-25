@@ -276,7 +276,9 @@ fn checkedIdentityTotal(start: u32, count: u32) Allocator.Error!u32 {
 /// inlined at every call is left unreferenced, and its body is never lowered.
 pub const ProcedureUse = struct {
     external_calls: usize = 0,
+    /// The external call, when there is exactly one.
     external_call_expr: ?Ast.ExprId = null,
+    /// The function holding the external call, when there is exactly one.
     external_call_owner: ?Ast.FnId = null,
     value_refs: usize = 0,
     contains_return: bool = false,
@@ -351,6 +353,31 @@ pub const CloneInlining = enum {
     }
 };
 
+/// Whether a call-pattern worker may stay in the program beside the
+/// function it copies.
+///
+/// `.beside_original` keeps every admitted worker: calls with the worker's
+/// pattern run the specialized copy, and the original stays for every other
+/// use. Speed builds select this.
+///
+/// `.replacing_original` keeps a worker only when it replaces its function:
+/// each function gets at most one worker, and once every rewrite is done, a
+/// worker whose function the program's roots still reach has each call to it
+/// turned back into a call to the function, so the program holds one copy of
+/// every body. Size builds select this.
+pub const CallPatternCopies = enum {
+    beside_original,
+    replacing_original,
+
+    /// The most call-pattern workers one source function may hold.
+    fn workerBudget(self: CallPatternCopies) usize {
+        return switch (self) {
+            .beside_original => spec_constr_specialization_count,
+            .replacing_original => 1,
+        };
+    }
+};
+
 /// Independent work separated by coordinator-owned graph mutation barriers.
 pub const Phase = enum { discovery, unused_loop_results };
 
@@ -410,16 +437,17 @@ pub fn run(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInl
 
 /// Run SpecConstr and retain the exact use inventory from its final graph.
 pub fn runAndCollectProcedureUsage(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining) Common.LowerError!OwnedProcedureUsage {
-    return runAndCollectProcedureUsageWithOptions(allocator, program, clone_inlining, .{});
+    return runAndCollectProcedureUsageWithOptions(allocator, program, clone_inlining, .beside_original, .{});
 }
 
 /// Run with optional independent-body scheduling and retain final graph usage.
-pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining, options: Options) Common.LowerError!OwnedProcedureUsage {
+pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *Ast.Program, clone_inlining: CloneInlining, call_pattern_copies: CallPatternCopies, options: Options) Common.LowerError!OwnedProcedureUsage {
     if (options.metrics_out) |metrics| metrics.* = .{};
     var pass = try Pass.init(allocator, program);
     defer pass.deinit();
     pass.options = options;
     pass.clone_inlining = clone_inlining;
+    pass.call_pattern_copies = call_pattern_copies;
     return try pass.run();
 }
 
@@ -427,8 +455,8 @@ pub fn runAndCollectProcedureUsageWithOptions(allocator: Allocator, program: *As
 /// pass that changes which functions bodies reference.
 pub fn collectProcedureUsage(allocator: Allocator, program: *const Ast.Program) Allocator.Error!OwnedProcedureUsage {
     var usage = try ProgramProcedureUsage.collect(allocator, program);
-    defer usage.deinit(allocator);
-    return .{ .allocator = allocator, .items = usage.takeFnUses() };
+    defer usage.deinit();
+    return .{ .allocator = allocator, .items = usage.takeFnUses(program) };
 }
 
 const Shape = union(enum) {
@@ -957,9 +985,27 @@ const PrefixWrite = struct {
     source_fn: Ast.FnId,
     /// A block of the run's source statements ending in its live-outs.
     template: Ast.ExprId,
-    /// The run's live-ins, parallel to the prefix function's parameters.
-    live_ins: []const Ast.LocalId,
+    /// The live-ins the run reads whole, each with its parameter.
+    whole_reads: []const PrefixWholeRead,
+    /// The accesses in the run that read a parameter holding a part of a
+    /// live-in.
+    part_reads: PrefixPartReads,
 };
+
+/// A live-in passed whole to a prefix function.
+const PrefixWholeRead = struct {
+    live_in: Ast.LocalId,
+    param: Ast.TypedLocal,
+};
+
+/// What an access in a prefix function's template reads: a parameter, then
+/// any of the access's own segments past the part the parameter holds.
+const PrefixPartRead = struct {
+    param: Ast.TypedLocal,
+    rest: Ast.Span(Ast.FieldAccessSegment),
+};
+
+const PrefixPartReads = collections.DenseMapUnmanaged(Ast.ExprId, PrefixPartRead);
 
 /// A pattern binder paired with the monomorphic type it was bound at. A single
 /// source binder is reused across every monomorphization of its binding, so the
@@ -1393,6 +1439,9 @@ const Pass = struct {
     /// Direct-call inlining scope for this pass's value-aware clones. See
     /// `CloneInlining`.
     clone_inlining: CloneInlining = .all_calls,
+    /// Whether a call-pattern worker may stay beside its function. See
+    /// `CallPatternCopies`.
+    call_pattern_copies: CallPatternCopies = .beside_original,
     /// Direct callers recorded per function while the first argument-use walk
     /// runs; null outside `collectArgUses`.
     arg_use_callers: ?[]std.ArrayList(Ast.FnId) = null,
@@ -1498,6 +1547,7 @@ const Pass = struct {
                 .plans = self.source.plans,
                 .symbols = self.source.symbols,
                 .clone_inlining = self.source.clone_inlining,
+                .call_pattern_copies = self.source.call_pattern_copies,
                 .whole_body_cloned = self.source.whole_body_cloned,
                 .callable_workers = std.AutoHashMap(CallableWorkerIdentity, Ast.FnId).init(scratch),
                 .callable_sources = self.source.callable_sources,
@@ -2089,7 +2139,19 @@ const Pass = struct {
         try self.createSpecializations(original_fn_count);
         try self.renormalizeSplitBodies(original_fn_count);
         try self.projectUnusedLoopResults();
-        var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count);
+        var worker_calls: std.ArrayList(ProgramProcedureUsage.CallSite) = .empty;
+        defer worker_calls.deinit(self.allocator);
+        const recording: ?ProgramProcedureUsage.CallRecording = switch (self.call_pattern_copies) {
+            .beside_original => null,
+            .replacing_original => .{ .first = original_fn_count, .calls = &worker_calls },
+        };
+        var program_usage = try ProgramProcedureUsage.collectRecordingCalls(self.allocator, self.program, recording);
+        defer program_usage.deinit();
+        switch (self.call_pattern_copies) {
+            .beside_original => {},
+            .replacing_original => try self.callOriginalsInsteadOfWorkersBeside(&program_usage, worker_calls.items),
+        }
+        var procedure_usage = try self.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
         errdefer procedure_usage.deinit();
         try Lift.recomputeCaptures(self.allocator, self.program);
         self.verifyRewrittenCaptureGain(capture_snapshot);
@@ -2115,26 +2177,31 @@ const Pass = struct {
     /// exposed the worker's constructor leaves as scalar arguments here, so
     /// moving that exact ABI into the caller preserves the specialized loop
     /// without paying an out-of-line call or duplicating any code.
-    fn localizeSingleUseTailRecursiveWorkers(self: *Pass, original_fn_count: usize) Common.LowerError!OwnedProcedureUsage {
+    fn localizeSingleUseTailRecursiveWorkers(self: *Pass, original_fn_count: usize, program_usage: *ProgramProcedureUsage) Common.LowerError!OwnedProcedureUsage {
         const fn_count = self.program.fnCount();
-        var program_usage = try ProgramProcedureUsage.collect(self.allocator, self.program);
-        defer program_usage.deinit(self.allocator);
 
         for (original_fn_count..fn_count) |worker_index| {
             const worker_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(worker_index))));
             const worker = self.program.getFn(worker_id);
-            if (worker.body == .hosted) continue;
+            const worker_body = switch (worker.body) {
+                .roc => |body| body,
+                .hosted => continue,
+            };
 
             // A source-level return is relative to the worker procedure. It
             // cannot be moved across a procedure boundary until the IR gives
             // it an explicit continuation target.
-            if (program_usage.fn_uses[worker_index].contains_return) continue;
+            if (worker.shapes.contains_return) continue;
+            if (!worker.shapes.self_call) continue;
 
-            const tail = program_usage.tail_self_calls[worker_index];
+            const uses = program_usage.use(self.program, worker_id);
+            if (uses.external_calls != 1 or uses.value_refs != 0 or uses.is_root) continue;
+
+            // The worker's body is final once every earlier worker is
+            // localized, so its tail calls are summarized only now.
+            const tail = try tailSelfCallSummary(self.allocator, self.program, worker_body, worker_id);
             if (!tail.valid or tail.count == 0) continue;
 
-            const uses = program_usage.fn_uses[worker_index];
-            if (uses.external_calls != 1 or uses.value_refs != 0 or uses.is_root) continue;
             const call_expr = uses.external_call_expr orelse
                 Common.invariant("single-use specialized worker had no external call expression");
             const caller_id = uses.external_call_owner orelse
@@ -2142,32 +2209,36 @@ const Pass = struct {
             // The worker body cloned into the caller contributes its calls,
             // constructions, and loops to the caller's shapes.
             const outer_shapes = self.program.beginFnShapes(caller_id);
-            try self.localizeTailRecursiveWorker(worker_id, call_expr);
+            const localized_body = try self.localizeTailRecursiveWorker(worker_id, call_expr);
             var caller = self.program.getFn(caller_id);
             caller.shapes = self.program.finishFnShapes(outer_shapes).merged(caller.shapes);
             self.program.setFn(caller_id, caller);
 
-            // Localization clones one worker body into its caller, changing
-            // downstream use edges. Collect a fresh program-wide usage snapshot
-            // before considering another worker; stale use counts must never
-            // authorize a second localization.
-            var refreshed_usage = try ProgramProcedureUsage.collect(self.allocator, self.program);
-            program_usage.deinit(self.allocator);
-            program_usage = refreshed_usage;
-            refreshed_usage = undefined;
+            // Localization moves the worker's body into its caller, changing
+            // use edges. The inventory updates exactly the uses that move, so
+            // it stays equal to a fresh count before the next worker is
+            // considered; stale use counts must never authorize a second
+            // localization.
+            if (localized_body) |body| {
+                try program_usage.moveCalledBody(self.program, worker_id, caller_id, call_expr, worker_body, body);
+            }
         }
+        if (builtin.mode == .debug) try program_usage.verifyFresh(self.program);
 
         return .{
             .allocator = self.allocator,
-            .items = program_usage.takeFnUses(),
+            .items = program_usage.takeFnUses(self.program),
         };
     }
 
+    /// Replace the call `call_expr_id` with the worker's body as a recursive
+    /// join point, and return that body, or leave a cold call as it is and
+    /// return null.
     fn localizeTailRecursiveWorker(
         self: *Pass,
         worker_id: Ast.FnId,
         call_expr_id: Ast.ExprId,
-    ) Common.LowerError!void {
+    ) Common.LowerError!?Ast.ExprId {
         const worker = self.program.getFn(worker_id);
         const worker_body = switch (worker.body) {
             .roc => |body| body,
@@ -2179,7 +2250,7 @@ const Pass = struct {
         if (Ast.localDirectCallee(call) != worker_id) {
             Common.invariant("specialized worker use changed callee before localization");
         }
-        if (call.is_cold) return;
+        if (call.is_cold) return null;
 
         const source_args_rows = try ownedWalkRows(self.program, self.allocator, Ast.TypedLocal, worker.args);
         defer source_args_rows.deinit(self.allocator);
@@ -2228,12 +2299,13 @@ const Pass = struct {
             .target = loop_join,
             .args = try self.program.addExprSpan(initial_values.items),
         } } });
-        self.program.setExprData(call_expr_id, .{ .join_point = .{
+        try self.program.setExprData(call_expr_id, .{ .join_point = .{
             .id = loop_join,
             .params = try self.program.addTypedLocalSpan(params.items),
             .body = localized_body,
             .remainder = initial_jump,
         } });
+        return localized_body;
     }
 
     fn appendCaptureValuesForSlots(
@@ -2290,7 +2362,7 @@ const Pass = struct {
                     const args = self.program.exprSpan(call.args);
                     for (0..args.len) |index| try values.append(self.allocator, GuardedList.at(args, index));
                     try self.appendCaptureValuesForSlots(capture_slots, call.captures, &values);
-                    self.program.setExprData(expr_id, .{ .jump = .{
+                    try self.program.setExprData(expr_id, .{ .jump = .{
                         .target = loop_join,
                         .args = try self.program.addExprSpan(values.items),
                     } });
@@ -2540,17 +2612,20 @@ const Pass = struct {
     fn reserveSpecIds(self: *Pass) Allocator.Error!void {
         for (self.plans, 0..) |*plan, source_index| {
             const source_fn = self.program.getFnAt(source_index);
+            const source_identity = self.program.fnIdentity(@fromBackingInt(@intCast(source_index)));
             for (plan.specs.items) |*spec| {
                 const symbol = self.symbols.fresh();
-                const fn_id = try self.program.addFn(.{
+                const fn_id = try self.program.addFnWithIdentity(.{
                     .symbol = symbol,
-                    .source = source_fn.source,
-                    .root_identity = source_fn.root_identity,
-                    .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                     .args = .empty(),
                     .captures = try self.copySpecCaptures(source_fn.captures),
                     .body = .{ .hosted = .empty() },
                     .ret = source_fn.ret,
+                }, .{
+                    .source = source_identity.source,
+                    .root_identity = source_identity.root_identity,
+                    .decl_loc = source_identity.decl_loc,
+                    .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
                 });
                 spec.fn_id = fn_id;
                 try self.copyProcDebugName(source_fn.symbol, symbol);
@@ -2559,7 +2634,7 @@ const Pass = struct {
         // Each worker is a copy of its source body.
         for (0..self.plans.len) |source_index| {
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(source_index))));
-            for (0..self.plans[source_index].specs.items.len) |_| try self.notePrefixCopy(fn_id);
+            for (0..self.plans[source_index].specs.items.len) |_| try self.noteWorkerCopy(fn_id);
         }
     }
 
@@ -2622,6 +2697,16 @@ const Pass = struct {
     // same thing in every copy of the body, so once the body exists in two
     // copies the run moves into one prefix function that every copy calls
     // (design.md "SpecConstr And Loop Scalarization").
+
+    /// Record that a call-pattern worker copies `fn_id`'s body. A worker that
+    /// may only replace its function never runs beside the body it copies,
+    /// so there is no second copy to share runs with.
+    fn noteWorkerCopy(self: *Pass, fn_id: Ast.FnId) Common.LowerError!void {
+        switch (self.call_pattern_copies) {
+            .beside_original => try self.notePrefixCopy(fn_id),
+            .replacing_original => {},
+        }
+    }
 
     /// Record that a clone copies `fn_id`'s body: an inline admitted only
     /// because it is productive, or a call-pattern worker. A copy of a body
@@ -3045,31 +3130,32 @@ const Pass = struct {
 
     /// Reserve the prefix function for one run of `source_fn_id`'s body and
     /// return the statement that takes its place: a binding of the run's
-    /// live-out to a call of the prefix function on its live-ins. The
-    /// prefix function returns the live-out, so its result type is one the
-    /// program already has.
+    /// live-out to a call of the prefix function on its parameters'
+    /// arguments (`prefixInterface`). The prefix function returns the live-out,
+    /// so its result type is one the program already has.
     fn reservePrefixFn(self: *Pass, source_fn_id: Ast.FnId, run_stmts: []const Ast.StmtId, prefix_run: PrefixRun) Common.LowerError!Ast.StmtId {
         const program = self.program;
         const source_fn = program.getFn(source_fn_id);
         const ret_ty = program.getLocal(prefix_run.live_out).ty;
 
-        const params = try self.allocator.alloc(Ast.TypedLocal, prefix_run.live_ins.len);
-        defer self.allocator.free(params);
-        for (params, prefix_run.live_ins) |*param, local| {
-            const ty = program.getLocal(local).ty;
-            param.* = .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty };
-        }
+        var scratch = collections.SingleThreadArena.init(self.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const interface = try self.prefixInterface(arena, run_stmts, prefix_run.live_ins);
 
         const symbol = self.symbols.fresh();
-        const prefix_fn = try program.addFn(.{
+        const source_identity = program.fnIdentity(source_fn_id);
+        const prefix_fn = try program.addFnWithIdentity(.{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = prefixDigest(prefix_run),
-            .args = try program.addTypedLocalSpan(params),
+            .args = try program.addTypedLocalSpan(interface.params),
             .captures = .empty(),
             .body = .{ .hosted = .empty() },
             .ret = ret_ty,
+        }, .{
+            .source = source_identity.source,
+            .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
+            .spec_constr_pattern = prefixDigest(prefix_run),
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
         try self.prefix_fns.put(self.allocator, prefix_fn, {});
@@ -3082,18 +3168,243 @@ const Pass = struct {
             .prefix_fn = prefix_fn,
             .source_fn = source_fn_id,
             .template = template,
-            .live_ins = prefix_run.live_ins,
+            .whole_reads = interface.whole_reads,
+            .part_reads = interface.part_reads,
         });
 
-        const args = try self.allocator.alloc(Ast.ExprId, prefix_run.live_ins.len);
-        defer self.allocator.free(args);
-        for (args, prefix_run.live_ins) |*arg, local| arg.* = try program.addExpr(.{ .ty = program.getLocal(local).ty, .data = .{ .local = local } });
         const call = try program.addExpr(.{ .ty = ret_ty, .data = .{ .call_proc = .{
             .callee = .{ .lifted = prefix_fn },
-            .args = try program.addExprSpan(args),
+            .args = try program.addExprSpan(interface.args),
         } } });
         const pat = try program.addPat(.{ .ty = ret_ty, .data = .{ .bind = prefix_run.live_out } });
         return program.addStmt(.{ .let_ = .{ .pat = pat, .value = call } });
+    }
+
+    /// What a prefix function takes, and how its run reads it.
+    const PrefixInterface = struct {
+        params: []const Ast.TypedLocal,
+        /// The source body's argument for each parameter.
+        args: []const Ast.ExprId,
+        /// Both live as long as the pass.
+        whole_reads: []const PrefixWholeRead,
+        part_reads: PrefixPartReads,
+    };
+
+    /// One step of a path into a value: a record field or a tuple item.
+    const AccessStep = union(enum) {
+        field: names.RecordFieldNameId,
+        item: u32,
+    };
+
+    /// A read of a live-in through record field and tuple item accesses.
+    const AccessRead = struct {
+        root: Ast.LocalId,
+        /// The accesses from the one reading the live-in outward.
+        chain: []const Ast.ExprId,
+        /// The steps the whole chain takes, and how many steps each access
+        /// of `chain` has taken once it is read.
+        steps: []const AccessStep,
+        reached: []const u32,
+        /// The step count of the path the prefix function takes for it.
+        cut: u32 = 0,
+        param: u32 = 0,
+
+        /// The access in `chain` that takes the step ending the cut path,
+        /// and how many of its own segments lie before the cut, zero when
+        /// the cut ends with the access.
+        fn cutAccess(site: AccessRead) struct { index: usize, inside: u32 } {
+            for (site.reached, 0..) |count, index| {
+                if (count < site.cut) continue;
+                if (count == site.cut) return .{ .index = index, .inside = 0 };
+                const before: u32 = if (index == 0) 0 else site.reached[index - 1];
+                return .{ .index = index, .inside = site.cut - before };
+            }
+            Common.invariant("an access cut lay beyond its access chain");
+        }
+    };
+
+    /// The interface of the prefix function for a run reading `live_ins`.
+    /// A live-in the run reads only through record field and tuple item
+    /// accesses is not a parameter: the prefix function takes the parts it
+    /// reads instead. Each read takes the shortest access path of any read
+    /// of that live-in that begins its own path, so no chosen path begins
+    /// another and no two parameters share a part. Passing the whole value
+    /// would keep every part alive for the call, and a part another run
+    /// reads would then be shared with it, so updating the part in place in
+    /// either run would copy it. The run's expressions stay as they are,
+    /// since inlining decisions look its calls up by expression id
+    /// (`InlineCrossing.Index`); the clone that writes the prefix function
+    /// reads the parameters at the accesses `part_reads` names.
+    fn prefixInterface(
+        self: *Pass,
+        arena: Allocator,
+        run_stmts: []const Ast.StmtId,
+        live_ins: []const Ast.LocalId,
+    ) Common.LowerError!PrefixInterface {
+        const program = self.program;
+        var live: collections.DenseMapUnmanaged(Ast.LocalId, void) = .empty;
+        for (live_ins) |local| try live.put(arena, local, {});
+        // Live-ins read whole, and every access read of a live-in.
+        var whole: collections.DenseMapUnmanaged(Ast.LocalId, void) = .empty;
+        var sites: std.ArrayList(AccessRead) = .empty;
+        var stack: std.ArrayList(Ast.ExprChild) = .empty;
+        var children: std.ArrayList(Ast.ExprChild) = .empty;
+        var chain: std.ArrayList(Ast.ExprId) = .empty;
+        var index = run_stmts.len;
+        while (index > 0) {
+            index -= 1;
+            try stack.append(arena, .{ .stmt = run_stmts[index] });
+        }
+        while (stack.pop()) |item| {
+            children.clearRetainingCapacity();
+            switch (item) {
+                .stmt => |stmt_id| try Ast.appendStmtChildren(arena, program, stmt_id, &children),
+                .expr => |expr_id| site: {
+                    switch (program.getExpr(expr_id).data) {
+                        .local => |local| if (live.contains(local)) try whole.put(arena, local, {}),
+                        .uninitialized_payload => |payload| if (live.contains(payload.condition)) try whole.put(arena, payload.condition, {}),
+                        .if_initialized_payload => |payload_switch| if (live.contains(payload_switch.payload)) try whole.put(arena, payload_switch.payload, {}),
+                        .join_point => |join_point| {
+                            const retained = program.typedLocalSpan(join_point.retained);
+                            for (0..retained.len) |retained_index| {
+                                const local = GuardedList.at(retained, retained_index).local;
+                                if (live.contains(local)) try whole.put(arena, local, {});
+                            }
+                        },
+                        .field_access, .tuple_access => {
+                            chain.clearRetainingCapacity();
+                            var current = expr_id;
+                            const root = while (true) {
+                                const receiver = switch (program.getExpr(current).data) {
+                                    .field_access => |field| field.receiver,
+                                    .tuple_access => |access| access.tuple,
+                                    .local => |local| break if (live.contains(local)) local else null,
+                                    .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => break null,
+                                };
+                                try chain.append(arena, current);
+                                current = receiver;
+                            };
+                            if (root) |root_local| {
+                                std.mem.reverse(Ast.ExprId, chain.items);
+                                try sites.append(arena, try self.accessRead(arena, root_local, chain.items));
+                                break :site;
+                            }
+                        },
+                        .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
+                    }
+                    try Ast.appendChildren(arena, program, expr_id, &children);
+                },
+            }
+            var child_index = children.items.len;
+            while (child_index > 0) {
+                child_index -= 1;
+                try stack.append(arena, children.items[child_index]);
+            }
+        }
+
+        // Each access read's path is the shortest path of a read of the
+        // same live-in that begins it.
+        for (sites.items) |*site| {
+            site.cut = @intCast(site.steps.len);
+            for (sites.items) |other| {
+                if (other.root != site.root or other.steps.len >= site.cut) continue;
+                if (stepsBegin(site.steps, other.steps)) site.cut = @intCast(other.steps.len);
+            }
+        }
+
+        var params: std.ArrayList(Ast.TypedLocal) = .empty;
+        var args: std.ArrayList(Ast.ExprId) = .empty;
+        var whole_reads: std.ArrayList(PrefixWholeRead) = .empty;
+        // The path each parameter takes from its live-in, empty for a whole one.
+        var param_paths: std.ArrayList([]const AccessStep) = .empty;
+        for (live_ins) |local| {
+            if (whole.contains(local)) {
+                const ty = program.getLocal(local).ty;
+                const param: Ast.TypedLocal = .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty };
+                try params.append(arena, param);
+                try args.append(arena, try program.addExpr(.{ .ty = ty, .data = .{ .local = local } }));
+                try param_paths.append(arena, &.{});
+                try whole_reads.append(self.prefixArena(), .{ .live_in = local, .param = param });
+                continue;
+            }
+            const first_param = params.items.len;
+            for (sites.items) |*site| {
+                if (site.root != local) continue;
+                const path = site.steps[0..site.cut];
+                site.param = for (param_paths.items[first_param..], first_param..) |param_path, param_index| {
+                    if (param_path.len == path.len and stepsBegin(path, param_path)) break @intCast(param_index);
+                } else new_param: {
+                    const arg = try self.accessArg(site.*);
+                    const ty = program.getExpr(arg).ty;
+                    try params.append(arena, .{ .local = try program.addLocal(self.symbols.fresh(), ty), .ty = ty });
+                    try args.append(arena, arg);
+                    try param_paths.append(arena, path);
+                    break :new_param @intCast(params.items.len - 1);
+                };
+            }
+        }
+        var part_reads: PrefixPartReads = .empty;
+        for (sites.items) |site| {
+            if (whole.contains(site.root)) continue;
+            const cut = site.cutAccess();
+            const access = site.chain[cut.index];
+            const rest: Ast.Span(Ast.FieldAccessSegment) = if (cut.inside == 0) .empty() else rest: {
+                const segments = program.getExpr(access).data.field_access.segments;
+                break :rest .{ .start = segments.start + cut.inside, .len = segments.len - cut.inside };
+            };
+            try part_reads.put(self.prefixArena(), access, .{ .param = params.items[site.param], .rest = rest });
+        }
+        return .{
+            .params = params.items,
+            .args = args.items,
+            .whole_reads = whole_reads.items,
+            .part_reads = part_reads,
+        };
+    }
+
+    /// The source body's access of the part `site`'s cut path reaches.
+    fn accessArg(self: *Pass, site: AccessRead) Common.LowerError!Ast.ExprId {
+        const program = self.program;
+        const cut = site.cutAccess();
+        const access = site.chain[cut.index];
+        const access_expr = program.getExpr(access);
+        program.current_loc = program.exprLoc(access);
+        program.current_region = program.exprRegion(access);
+        program.current_inline_scope = program.exprInlineScope(access);
+        if (cut.inside == 0) return body_copy.copy(program, access);
+        // The path ends inside this access's segments: the argument reads
+        // the segments up to the cut, and the prefix function the rest.
+        const field = access_expr.data.field_access;
+        var ty = program.getExpr(field.receiver).ty;
+        for (0..cut.inside) |segment_index| {
+            ty = recordFieldType(program, ty, program.fieldAccessSegmentAt(field.segments, segment_index).field);
+        }
+        return program.addExpr(.{ .ty = ty, .data = .{ .field_access = .{
+            .receiver = try body_copy.copy(program, field.receiver),
+            .segments = .{ .start = field.segments.start, .len = cut.inside },
+        } } });
+    }
+
+    fn accessRead(self: *Pass, arena: Allocator, root: Ast.LocalId, chain: []const Ast.ExprId) Allocator.Error!AccessRead {
+        const program = self.program;
+        var steps: std.ArrayList(AccessStep) = .empty;
+        const reached = try arena.alloc(u32, chain.len);
+        for (chain, reached) |access, *count| {
+            switch (program.getExpr(access).data) {
+                .field_access => |field| for (0..field.segments.len) |segment_index| {
+                    try steps.append(arena, .{ .field = program.fieldAccessSegmentAt(field.segments, segment_index).field });
+                },
+                .tuple_access => |tuple_access| try steps.append(arena, .{ .item = tuple_access.elem_index }),
+                .local, .unit, .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .@"unreachable", .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .call_value, .call_proc, .low_level, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => Common.invariant("an access chain held an expression that is not an access"),
+            }
+            count.* = @intCast(steps.items.len);
+        }
+        return .{
+            .root = root,
+            .chain = try arena.dupe(Ast.ExprId, chain),
+            .steps = steps.items,
+            .reached = reached,
+        };
     }
 
     /// Write every reserved prefix function's body; whether any was written.
@@ -3121,13 +3432,11 @@ const Pass = struct {
         }
 
         const outer_shapes = self.program.beginFnShapes(write.prefix_fn);
-        const params = try GuardedList.dupe(self.allocator, Ast.TypedLocal, self.program.typedLocalSpan(prefix.args));
-        defer self.allocator.free(params);
-        if (params.len != write.live_ins.len) Common.invariant("prefix function parameters differed from its run's live-ins");
-        for (write.live_ins, params) |source, param| {
-            const local_expr = try self.program.addExpr(.{ .ty = param.ty, .data = .{ .local = param.local } });
-            try cloner.subst.put(self.program, source, .{ .expr = local_expr });
+        for (write.whole_reads) |read| {
+            const local_expr = try self.program.addExpr(.{ .ty = read.param.ty, .data = .{ .local = read.param.local } });
+            try cloner.subst.put(self.program, read.live_in, .{ .expr = local_expr });
         }
+        cloner.part_reads = &write.part_reads;
         const body = try cloner.cloneExpr(write.template);
         const shapes = self.program.finishFnShapes(outer_shapes);
 
@@ -3249,7 +3558,7 @@ const Pass = struct {
     fn newSpecAdmission(self: *const Pass, raw: usize) SpecAdmission {
         if (self.discovery_admission) |snapshot| return snapshot[raw];
         if (!self.plans[raw].source.size.admits()) return .denied_body_size;
-        if (self.plans[raw].specs.items.len >= spec_constr_specialization_count) return .denied_spec_count;
+        if (self.plans[raw].specs.items.len >= self.call_pattern_copies.workerBudget()) return .denied_spec_count;
         return .admitted;
     }
 
@@ -3397,23 +3706,26 @@ const Pass = struct {
         if (!self.admitDistinctPattern(raw)) return;
 
         const source_fn = self.program.getFnAt(raw);
+        const source_identity = self.program.fnIdentity(@fromBackingInt(@intCast(raw)));
         const symbol = self.symbols.fresh();
-        const fn_id_reserved = try self.program.addFn(.{
+        const fn_id_reserved = try self.program.addFnWithIdentity(.{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = try patternDigest(self.program, pattern),
             .args = .empty(),
             .captures = try self.copySpecCaptures(source_fn.captures),
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
+        }, .{
+            .source = source_identity.source,
+            .root_identity = source_identity.root_identity,
+            .decl_loc = source_identity.decl_loc,
+            .spec_constr_pattern = try patternDigest(self.program, pattern),
         });
         try self.plans[raw].specs.append(self.allocator, .{
             .pattern = pattern,
             .fn_id = fn_id_reserved,
         });
         try self.copyProcDebugName(source_fn.symbol, symbol);
-        try self.notePrefixCopy(fn_id);
+        try self.noteWorkerCopy(fn_id);
     }
 
     fn callPatternForValues(self: *Pass, fn_id: Ast.FnId, values: []const Value) Common.LowerError!?CallPattern {
@@ -3487,9 +3799,6 @@ const Pass = struct {
 
         self.program.setFn(spec_fn_id, .{
             .symbol = symbol,
-            .source = source_fn.source,
-            .root_identity = source_fn.root_identity,
-            .spec_constr_pattern = try patternDigest(self.program, spec.pattern),
             .args = args,
             .captures = reserved.captures,
             .body = body,
@@ -3603,6 +3912,18 @@ const Pass = struct {
         var cloner = Cloner.initForOriginalBodyRewrite(self);
         defer cloner.deinit();
         cloner.crossing_root_fn = fn_id;
+        // Record the function being rewritten as active on the inline stack so
+        // self-recursive and mutually recursive calls back to `fn_id` stay
+        // residual instead of unrolling `fn_id` into its own body. Keep
+        // `result_boundary` above this root frame so crossing queries start at
+        // `crossing_root_fn` and original-body subtree reuse still recognizes
+        // positions outside any inlined callee.
+        try cloner.inline_stack.append(self.allocator, .{ .fn_id = fn_id, .known_size = null });
+        cloner.result_boundary = cloner.inline_stack.items.len;
+        defer {
+            const popped = cloner.inline_stack.pop() orelse Common.invariant("whole-body inline stack underflow while rewriting function");
+            if (popped.fn_id != fn_id) Common.invariant("whole-body inline stack was corrupted while rewriting function");
+        }
         cloner.inline_calls = switch (self.clone_inlining) {
             .all_calls => .all,
             .no_calls => .none,
@@ -3632,9 +3953,6 @@ const Pass = struct {
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
             .symbol = fn_.symbol,
-            .source = fn_.source,
-            .spec_constr_pattern = fn_.spec_constr_pattern,
-            .root_identity = fn_.root_identity,
             .args = fn_.args,
             .captures = fn_.captures,
             .body = .{ .roc = cloned },
@@ -3675,9 +3993,6 @@ const Pass = struct {
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
             .symbol = fn_.symbol,
-            .source = fn_.source,
-            .spec_constr_pattern = fn_.spec_constr_pattern,
-            .root_identity = fn_.root_identity,
             .args = fn_.args,
             .captures = fn_.captures,
             .body = .{ .roc = cloned },
@@ -3721,6 +4036,101 @@ const Pass = struct {
         try Ast.walkExprs(self.allocator, self.program, .{ .expr = expr_id }, Visitor{ .pass = self, .done = done });
     }
 
+    /// The function a worker copies and the pattern it was copied for.
+    const WorkerSource = struct {
+        fn_id: Ast.FnId,
+        pattern: CallPattern,
+    };
+
+    /// Keep only the workers that replace their functions
+    /// (`CallPatternCopies.replacing_original`), keeping `usage` the use
+    /// inventory of the program as it is. `calls` are the reached direct
+    /// calls to functions SpecConstr added, in the order `usage` counted
+    /// them. A worker whose source function the program's roots still reach
+    /// would leave two copies of the body in the program, so each call to it
+    /// becomes a call to the source function, passing the pattern's
+    /// constructors rebuilt around the worker's arguments, and the worker is
+    /// left unreached. Each redirected call targets a function the roots
+    /// already reach, so a kept worker's function stays unreached. A call in
+    /// a redirected worker's own body is left as it is, since that body is
+    /// left unreached.
+    fn callOriginalsInsteadOfWorkersBeside(self: *Pass, usage: *ProgramProcedureUsage, calls: []const ProgramProcedureUsage.CallSite) Common.LowerError!void {
+        const fn_count = self.program.fnCount();
+        const sources = try self.allocator.alloc(?WorkerSource, fn_count);
+        defer self.allocator.free(sources);
+        @memset(sources, null);
+        var redirects = false;
+        for (self.plans, 0..) |plan, source_index| {
+            if (!usage.reached.isSet(source_index)) continue;
+            for (plan.specs.items) |spec| {
+                const worker = spec.fn_id orelse Common.invariant("call-pattern worker id was not assigned before its calls were redirected");
+                if (!usage.reached.isSet(@backingInt(worker))) continue;
+                sources[@backingInt(worker)] = .{ .fn_id = @fromBackingInt(@intCast(source_index)), .pattern = spec.pattern };
+                redirects = true;
+            }
+        }
+        if (!redirects) return;
+
+        // A call is counted before the calls among its arguments, so the
+        // reverse order rebuilds each call's arguments before the call.
+        var index = calls.len;
+        while (index > 0) {
+            index -= 1;
+            const site = calls[index];
+            if (sources[@backingInt(site.owner)] != null) continue;
+            const data = self.program.getExpr(site.expr).data;
+            if (data != .call_proc) Common.invariant("a recorded worker call was no longer a call");
+            const call = data.call_proc;
+            const callee = Ast.localDirectCallee(call) orelse Common.invariant("a recorded worker call had no direct callee");
+            const source = sources[@backingInt(callee)] orelse continue;
+            // A redirected call may make a worker's source function call
+            // itself; its shapes are recorded against this owner.
+            var owner = self.program.getFn(site.owner);
+            const outer_shapes = self.program.beginFnShapes(site.owner);
+            try self.callWorkerSource(site.expr, call, source);
+            owner.shapes = self.program.finishFnShapes(outer_shapes).merged(owner.shapes);
+            self.program.setFn(site.owner, owner);
+        }
+
+        const fresh = try ProgramProcedureUsage.collect(self.allocator, self.program);
+        usage.deinit();
+        usage.* = fresh;
+        if (builtin.mode == .debug) {
+            for (sources, 0..) |source, fn_index| {
+                if (source != null and usage.reached.isSet(fn_index)) {
+                    invariant("call-pattern worker {d} stayed reached after its calls were redirected to its source function", .{fn_index});
+                }
+            }
+        }
+    }
+
+    /// Turn `call`, a call to a worker copied from `source`, into a call to
+    /// the source function with the arguments the worker's pattern
+    /// describes. The pattern's leaves are the worker's arguments, in order.
+    fn callWorkerSource(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc, source: WorkerSource) Common.LowerError!void {
+        const leaves_rows = try ownedWalkRows(self.program, self.allocator, Ast.ExprId, call.args);
+        defer leaves_rows.deinit(self.allocator);
+        var cloner = Cloner.initForRewrite(self);
+        defer cloner.deinit();
+        cloner.inline_calls = .none;
+        cloner.rewrite_call_patterns = false;
+        cloner.emit_callable_workers = false;
+        const args = try self.allocator.alloc(Ast.ExprId, source.pattern.args.len);
+        defer self.allocator.free(args);
+        var next_leaf: usize = 0;
+        for (source.pattern.args, args) |shape, *arg| {
+            const value = try cloner.valueFromShape(shape, .{ .exprs = .{ .items = leaves_rows.items, .next = &next_leaf } });
+            arg.* = try cloner.materialize(value);
+        }
+        if (next_leaf != leaves_rows.items.len) Common.invariant("worker call passed more arguments than its pattern's leaves");
+        try self.program.setExprData(expr_id, .{ .call_proc = .{
+            .callee = .{ .lifted = source.fn_id },
+            .args = try self.program.addExprSpan(args),
+            .captures = call.captures,
+            .is_cold = call.is_cold,
+        } });
+    }
+
     fn rewriteCallProc(self: *Pass, expr_id: Ast.ExprId, call: @import("../monotype/ast.zig").CallProc) Allocator.Error!void {
         if (call.demand_shaped) return;
         const callee = Ast.localDirectCallee(call) orelse return;
@@ -3749,7 +4159,7 @@ const Pass = struct {
                     .is_cold = call.is_cold,
                 } };
                 if (bindings.isEmpty()) {
-                    self.program.setExprData(expr_id, new_call);
+                    try self.program.setExprData(expr_id, new_call);
                 } else {
                     // Decomposing the argument created bindings its leaves
                     // reference; the rewritten call site becomes a let chain
@@ -3757,7 +4167,7 @@ const Pass = struct {
                     const call_ty = self.program.getExpr(expr_id).ty;
                     const call_expr = try cloner.addExpr(.{ .ty = call_ty, .data = new_call });
                     const wrapped = try cloner.wrapBindings(bindings, call_expr);
-                    self.program.setExprData(expr_id, self.program.getExpr(wrapped).data);
+                    try self.program.setExprData(expr_id, self.program.getExpr(wrapped).data);
                 }
                 return;
             }
@@ -4128,7 +4538,10 @@ const Pass = struct {
             if (budget.* == 0) return .{ .proof = .unknown_budget_exhausted };
             budget.* -= 1;
             switch (value) {
-                .expr => |expr| return .{ .proof = if (try self.constructorShape(expr)) |shape| .{ .proven = shape } else .disproven },
+                // Opaque to every reader of a value's structure, whatever the
+                // expression is: a function too large to inline is held here
+                // as its reference.
+                .expr => return .{ .proof = .disproven },
                 .runtime_anchor => |anchor| value = anchor.structure.*,
                 .static_data_candidate => |candidate| value = candidate.structure.*,
                 .tag, .record, .tuple, .nominal, .callable => break,
@@ -4519,6 +4932,9 @@ const Subst = struct {
         }
     }
 
+    /// Undo changes newest first. A key restored to its previous value was
+    /// in its map when that change was recorded, so its page exists, and the
+    /// later changes already undone leave the dense columns the room it had.
     fn restore(self: *Subst, start: usize) void {
         var index = self.changes.items.len;
         while (index > start) {
@@ -4527,21 +4943,21 @@ const Subst = struct {
             switch (change.key) {
                 .local => |local| {
                     if (change.previous) |previous| {
-                        self.exact.putAssumeCapacity(local, previous);
+                        self.exact.putInReservedPage(local, previous);
                     } else {
                         _ = self.exact.remove(local);
                     }
                 },
                 .binder => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_subst.putAssumeCapacity(slot, previous);
+                        self.binder_subst.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_subst.remove(slot);
                     }
                 },
                 .alias => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_aliases.putAssumeCapacity(slot, previous);
+                        self.binder_aliases.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_aliases.remove(slot);
                     }
@@ -4826,6 +5242,9 @@ const Cloner = struct {
     /// The source function of the callable worker whose body this clone is
     /// writing, beneath every inline frame above `result_boundary`.
     worker_source_fn: ?Ast.FnId = null,
+    /// For a clone that writes a prefix function, the accesses in its source
+    /// that read a parameter (`Pass.prefixInterface`).
+    part_reads: ?*const PrefixPartReads = null,
     rewrite_call_patterns: bool,
     /// Pattern discovery and detect-only walks do not own output functions.
     /// Production clones reserve callable workers through the pass-wide table.
@@ -5637,11 +6056,13 @@ const Cloner = struct {
             },
             .field_access => |field| {
                 if (frame.cursor != 0) return self.finishExprValue(task, input.?.get(.value));
+                if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
                 frame.cursor = 1;
                 return .{ .call = .{ .field_access_value = .{ .original_expr = expr_id, .ty = expr.ty, .field = field, .bindings = bindings } } };
             },
             .tuple_access => |access| switch (frame.cursor) {
                 0 => {
+                    if (try self.partRead(expr_id)) |read| return self.finishExprValue(task, .{ .expr = read });
                     if (self.selectedTupleItem(access)) |item| return self.finishExprValue(task, .{ .expr = item });
                     task.binding_mark = bindings.mark();
                     frame.cursor = 1;
@@ -6329,6 +6750,7 @@ const Cloner = struct {
             },
             .field_access => |field| {
                 if (cursor == 0) {
+                    if (try self.partRead(expr_id)) |read| return self.finishPlainExpr(task, read);
                     const chain = try self.newChain();
                     return .{ .call = try self.wrappedValueTask(.{ .field_access_value = .{
                         .original_expr = expr_id,
@@ -6340,7 +6762,10 @@ const Cloner = struct {
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
             .tuple_access => |access| {
-                if (cursor == 0) return .{ .call = .{ .tuple_access = .{ .original_expr = expr_id, .ty = expr.ty, .access = access } } };
+                if (cursor == 0) {
+                    if (try self.partRead(expr_id)) |read| return self.finishPlainExpr(task, read);
+                    return .{ .call = .{ .tuple_access = .{ .original_expr = expr_id, .ty = expr.ty, .access = access } } };
+                }
                 return self.finishPlainExpr(task, input.?.get(.expr));
             },
             .structural_eq => |eq| switch (cursor) {
@@ -7646,6 +8071,9 @@ const Cloner = struct {
         join: *LetCaseJoin,
         site: LetCaseJumpSite,
         rest_ty: Type.TypeId,
+        /// The site's bindings, then the strict parts of its values.
+        bindings: *BindingChain = undefined,
+        values: []Value = &.{},
         change_start: usize = 0,
         value_expr: Ast.ExprId = undefined,
         bind: Ast.PatId = undefined,
@@ -7653,42 +8081,57 @@ const Cloner = struct {
 
     fn stepInlineLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *InlineLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const join = task.join;
-        const site = task.site;
         const body = switch (frame.cursor) {
-            0 => {
+            // The continuation can use a binder any number of times, so each
+            // value's strict parts are bound at the site, in the order they
+            // ran there, and the binders hold only reads of them.
+            0, 1 => {
+                if (frame.cursor == 0) {
+                    const arena = self.arena.allocator();
+                    task.bindings = try arena.create(BindingChain);
+                    task.bindings.* = task.site.bindings;
+                    task.values = try arena.alloc(Value, task.site.values.len);
+                    frame.cursor = 1;
+                } else {
+                    task.values[frame.index] = input.?.get(.value);
+                    frame.index += 1;
+                }
+                if (frame.index < task.values.len) {
+                    return .{ .call = try self.makeReusableTask(task.site.values[frame.index], task.bindings) };
+                }
                 task.change_start = self.subst.watermark();
                 switch (join.binding) {
                     .locals => |locals| {
-                        if (site.values.len != locals.len) {
+                        if (task.values.len != locals.len) {
                             Common.invariant("let-of-case jump site argument count differed from join binder count");
                         }
-                        for (locals, site.values) |local, value| try self.subst.put(self.pass.program, local, value);
-                        frame.cursor = 1;
+                        for (locals, task.values) |local, value| try self.subst.put(self.pass.program, local, value);
+                        frame.cursor = 2;
                         return .{ .call = .{ .expr = join.body } };
                     },
                     .pattern => |binding| {
-                        if (try self.bindPatToFlowValue(binding.pat, site.values[0])) {
-                            frame.cursor = 1;
+                        if (try self.bindPatToFlowValue(binding.pat, task.values[0])) {
+                            frame.cursor = 2;
                             return .{ .call = .{ .expr = join.body } };
                         }
                         // The pattern could not consume the value's structure; keep
                         // an ordinary let of the materialized value at the site.
                         self.subst.restore(task.change_start);
-                        frame.cursor = 2;
-                        return .{ .call = .{ .materialize = .{ .value = site.values[0] } } };
+                        frame.cursor = 3;
+                        return .{ .call = .{ .materialize = .{ .value = task.values[0] } } };
                     },
                 }
             },
-            1 => blk: {
+            2 => blk: {
                 const body = input.?.get(.expr);
                 self.subst.restore(task.change_start);
                 break :blk body;
             },
-            2 => {
+            3 => {
                 task.value_expr = input.?.get(.expr);
                 task.change_start = self.subst.watermark();
                 task.bind = try self.clonePat(join.binding.pattern.pat, .bind_runtime);
-                frame.cursor = 3;
+                frame.cursor = 4;
                 return .{ .call = .{ .expr = join.body } };
             },
             else => blk: {
@@ -7702,8 +8145,8 @@ const Cloner = struct {
                 } } });
             },
         };
-        const wrapped = try self.wrapBindings(site.bindings, body);
-        self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+        const wrapped = try self.wrapBindings(task.bindings.*, body);
+        try self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
         return .{ .ret = .none };
     }
 
@@ -7851,7 +8294,7 @@ const Cloner = struct {
                 .args = try self.pass.program.addExprSpan(list.items),
             } } });
             const wrapped = try self.wrapBindings(site.bindings, jump);
-            self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+            try self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
         }
 
         return .{
@@ -8227,11 +8670,6 @@ const Cloner = struct {
         // The failed clone is discarded and the attempt repeats. Each retry
         // erases at least one constructor leaf, so attempts are bounded by the
         // leaf count.
-        //
-        // Shape splitting is proved only by the local `continue` edges below.
-        // A `return` exits the enclosing function outside that fixed point, so
-        // a loop containing one must retain its whole runtime slots.
-        if (task.has_constructor and contents.contains_return) task.has_constructor = false;
         return try self.nextLoopAttempt(frame, task);
     }
 
@@ -8275,7 +8713,7 @@ const Cloner = struct {
         const param = task.params[index];
         const shape = task.shapes[index];
         const leaf_start = task.new_params.items.len;
-        const param_value = try self.valueFromShapeArgs(shape, task.new_params);
+        const param_value = try self.valueFromShape(shape, .{ .fresh_args = task.new_params });
         try self.subst.put(self.pass.program, param.local, param_value);
         if (task.carried_identities[index]) |identity| try self.subst.putLoopCarried(identity, param_value);
         // An `.any` slot keeps its whole value in one param, so a
@@ -9025,7 +9463,7 @@ const Cloner = struct {
     }
 
     /// Supply a loop slot's entry-shape leaves from a back edge's value,
-    /// appending one expr per leaf to `out` in the order `valueFromShapeArgs`
+    /// appending one expr per leaf to `out` in the order `valueFromShape`
     /// created the leaf params. Where the value structurally matches the shape,
     /// the split leaves are emitted directly (or read from an opaque expr via
     /// field access). Where a sub-path of the value cannot supply the shape's
@@ -9192,6 +9630,22 @@ const Cloner = struct {
     fn demoteLoopSlotLeaf(_: *Cloner, task: *SupplyLoopSlotTask) CloneStep {
         task.mode = .demote;
         return .{ .call = .{ .materialize = .{ .value = task.value } } };
+    }
+
+    /// The read of a prefix function's parameter that the source access
+    /// `expr_id` stands for, or null when it reads no parameter.
+    fn partRead(self: *Cloner, expr_id: Ast.ExprId) Common.LowerError!?Ast.ExprId {
+        const part_reads = self.part_reads orelse return null;
+        const part = part_reads.get(expr_id) orelse return null;
+        const read = try self.addExpr(.{ .ty = part.param.ty, .data = .{ .local = part.param.local } });
+        const ty = self.pass.program.getExpr(expr_id).ty;
+        if (part.rest.len == 0) {
+            if (std.debug.runtime_safety and !sameType(self.pass.program, ty, part.param.ty)) {
+                Common.invariant("a prefix function parameter's type differed from the access that reads it");
+            }
+            return read;
+        }
+        return try self.addExpr(.{ .ty = ty, .data = .{ .field_access = .{ .receiver = read, .segments = part.rest } } });
     }
 
     const FieldAccessValueTask = struct {
@@ -11119,7 +11573,6 @@ const Cloner = struct {
                 self.worker_source_fn = task.saved_worker_source_fn;
                 self.pass.program.setFn(task.worker_fn_id, .{
                     .symbol = task.symbol,
-                    .source = task.source_fn.source,
                     .args = task.args_span,
                     .captures = task.captures_span,
                     .body = .{ .roc = worker_body },
@@ -11142,6 +11595,7 @@ const Cloner = struct {
         if (self.pass.borrowed_worker) Common.invariant("SpecConstr body worker attempted callable-worker creation");
         const source_fn_id = self.pass.callable_sources.get(callable.fn_id) orelse callable.fn_id;
         const source_fn = self.pass.program.getFn(source_fn_id);
+        const source_template = self.pass.program.fnSource(source_fn_id) orelse Common.invariant("rewritten callable source had no Monotype template identity");
         task.source_fn = source_fn;
         const source_captures = try walkRows(self.pass.program, arena, Ast.TypedLocal, source_fn.captures);
         if (source_captures.len != callable.captures.len) {
@@ -11150,7 +11604,7 @@ const Cloner = struct {
 
         const worker_key: CallableWorkerIdentity = .{
             .template = Mono.fnTemplateDigest(
-                source_fn.source orelse Common.invariant("rewritten callable source had no Monotype template identity"),
+                source_template,
                 &self.pass.program.types,
                 &self.pass.program.names,
             ),
@@ -11227,16 +11681,13 @@ const Cloner = struct {
         // therefore reuse this exact function id, and cloning can never start
         // from a worker produced by an earlier materialization.
         task.symbol = self.pass.symbols.fresh();
-        var worker_source = source_fn.source orelse Common.invariant("callable worker lacks frozen source authority");
-        worker_source.frozen_worker = worker_key.template.bytes ++ worker_key.callable_abi.bytes ++ worker_key.capture_abi.bytes;
-        task.worker_fn_id = try self.pass.program.addFn(.{
+        task.worker_fn_id = try self.pass.program.addFnWithIdentity(.{
             .symbol = task.symbol,
-            .source = worker_source,
             .args = task.args_span,
             .captures = task.captures_span,
             .body = .{ .hosted = .empty() },
             .ret = source_fn.ret,
-        });
+        }, .{ .source = source_template, .decl_loc = self.pass.program.fnIdentity(source_fn_id).decl_loc });
         try self.pass.callable_workers.put(worker_key, task.worker_fn_id);
         try self.pass.callable_sources.put(task.worker_fn_id, source_fn_id);
         try self.pass.copyProcDebugName(source_fn.symbol, task.symbol);
@@ -11682,21 +12133,31 @@ const Cloner = struct {
         defer args.deinit(self.pass.allocator);
 
         for (source_args, self.pattern.args) |source_arg, shape| {
-            const value = try self.valueFromShapeArgs(shape, &args);
+            const value = try self.valueFromShape(shape, .{ .fresh_args = &args });
             try self.subst.put(self.pass.program, source_arg.local, value);
         }
 
         return try self.pass.program.addTypedLocalSpan(args.items);
     }
 
-    /// The value a shape describes, with a fresh argument local for each
-    /// `.any` position, appended to `args` in shape order. Shapes nest as
-    /// deeply as their constructors, so positions are filled from a
-    /// worklist, last-first so the first is filled next. Every leaf is one of
-    /// those locals, so every node is substitutable. A node is filled before
+    /// Where `valueFromShape` gets the value of each `.any` position.
+    const ShapeLeaves = union(enum) {
+        /// A fresh argument local for each position, appended in shape order.
+        fresh_args: *std.ArrayList(Ast.TypedLocal),
+        /// The expressions a call passes a worker for those positions, in
+        /// shape order, read from `next` on.
+        exprs: struct { items: []const Ast.ExprId, next: *usize },
+    };
+
+    /// The value a shape describes, with each `.any` position's value taken
+    /// from `leaves` in shape order. Shapes nest as deeply as their
+    /// constructors, so positions are filled from a worklist, last-first so
+    /// the first is filled next. Every node is marked substitutable: a fresh
+    /// argument is a local, and a call's expressions are materialized once,
+    /// in place of the call's arguments. A node is filled before
     /// its children, so expanded sizes are recorded afterwards, in reverse
     /// fill order, once each node's children are final.
-    fn valueFromShapeArgs(self: *Cloner, root_shape: Shape, args: *std.ArrayList(Ast.TypedLocal)) Allocator.Error!Value {
+    fn valueFromShape(self: *Cloner, root_shape: Shape, leaves: ShapeLeaves) Allocator.Error!Value {
         const Pending = struct { shape: Shape, target: *Value };
         var result: Value = undefined;
         var pending = std.ArrayList(Pending).empty;
@@ -11709,13 +12170,22 @@ const Cloner = struct {
             const mark = pending.items.len;
             try filled.append(self.pass.allocator, item.target);
             item.target.* = switch (item.shape) {
-                .any => |ty| blk: {
-                    const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
-                    try args.append(self.pass.allocator, .{ .local = local, .ty = ty });
-                    break :blk .{ .expr = try self.addExpr(.{
-                        .ty = ty,
-                        .data = .{ .local = local },
-                    }) };
+                .any => |ty| switch (leaves) {
+                    .fresh_args => |args| blk: {
+                        const local = try self.pass.program.addLocal(self.pass.symbols.fresh(), ty);
+                        try args.append(self.pass.allocator, .{ .local = local, .ty = ty });
+                        break :blk .{ .expr = try self.addExpr(.{
+                            .ty = ty,
+                            .data = .{ .local = local },
+                        }) };
+                    },
+                    .exprs => |exprs| blk: {
+                        if (exprs.next.* >= exprs.items.len) Common.invariant("worker call passed fewer arguments than its pattern's leaves");
+                        const expr = exprs.items[exprs.next.*];
+                        exprs.next.* += 1;
+                        if (!sameType(self.pass.program, self.pass.program.getExpr(expr).ty, ty)) Common.invariant("worker call argument type differed from its pattern leaf");
+                        break :blk .{ .expr = expr };
+                    },
                 },
                 .tag => |tag| blk: {
                     const payloads = try arena.alloc(Value, tag.payloads.len);
@@ -11844,7 +12314,28 @@ const Cloner = struct {
         // local the context does not have, so the call cannot stay residual
         // and must inline.
         if (self.callCapturesAreForeign(call.captures)) return .required;
-        return if (try self.crossingIsProductive(expr_id, callee, call)) .productive else .residual;
+        return switch (try self.crossingProductivity(expr_id, callee, call)) {
+            .none => .residual,
+            .inline_required => .productive,
+            // Outside a loop or callable worker, an argument-only crossing
+            // consumed inside the callee is specialized by an out-of-line
+            // call-pattern worker (`stepCallProc`) without merging the
+            // callee's body and loops into the caller.
+            .argument_specializable => if (self.loop_stack.items.len != 0 or
+                self.worker_source_fn != null or
+                !self.canSpecializeCallPattern(callee, call))
+                .productive
+            else
+                .residual,
+        };
+    }
+
+    fn canSpecializeCallPattern(self: *const Cloner, callee: Ast.FnId, call: Mono.CallProc) bool {
+        const raw = @backingInt(callee);
+        return self.rewrite_call_patterns and
+            !call.demand_shaped and
+            raw < self.pass.plans.len and
+            self.pass.plans[raw].source.size.admits();
     }
 
     fn crossingIndex(self: *const Cloner) *const InlineCrossing.Index {
@@ -11857,12 +12348,22 @@ const Cloner = struct {
             Common.invariant("a clone that admits only productive inlines ran without a crossing session");
     }
 
+    const CrossingProductivity = enum {
+        none,
+        inline_required,
+        argument_specializable,
+    };
+
     /// Whether inlining `expr_id` lets a known value cross the call and meet
     /// a consumer that simplifies on it: a part of the result the callee
     /// builds on every path that returns, met in the caller's continuation,
     /// or a known part of an argument or capture, met in the callee's extent
     /// or, through its result, in the caller's continuation.
     fn crossingIsProductive(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!bool {
+        return (try self.crossingProductivity(expr_id, callee, call)) != .none;
+    }
+
+    fn crossingProductivity(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!CrossingProductivity {
         // A query's scratch is its own: only the answer leaves it.
         const position = self.arena.mark();
         defer self.arena.restore(position);
@@ -11874,22 +12375,43 @@ const Cloner = struct {
 
         const root_fn = self.crossing_root_fn;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
-        if (try session.resultCrosses(result_seed.oracle(), root_fn, frames, expr_id)) return true;
+        if (try session.resultCrosses(result_seed.oracle(), root_fn, frames, expr_id)) return .inline_required;
 
         const program = self.pass.program;
-        const args = program.exprSpan(call.args);
-        for (0..args.len) |index| {
-            var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
-            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .arg, .index = @intCast(index) })) return true;
-        }
         const operands = program.captureOperandSpan(call.captures);
         for (0..operands.len) |index| {
             const operand = GuardedList.at(operands, index);
             var seed: ArgumentSeed = .{ .cloner = self, .expr = operand.value };
             const slot = InlineCrossing.captureSlot(program, callee, operand.id);
-            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return true;
+            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return .inline_required;
         }
-        return false;
+
+        const raw = @backingInt(callee);
+        const used_args: ?[]const bool = if (raw < self.pass.plans.len) self.pass.plans[raw].used_args else null;
+        // An out-of-line call-pattern worker specializes consumers inside the
+        // callee on its known arguments, but cannot propagate a tag or callable
+        // derived from those arguments back across its return boundary into the
+        // caller's continuation (e.g. `Iter.next` returning a step tag union or
+        // `range_len_if_known` returning `Try`). Only defer when the callee's
+        // return type holds neither a tag union nor a function.
+        const return_is_gainable = try typeHoldsTagOrFunction(arena, program, program.getFn(callee).ret);
+        const args = program.exprSpan(call.args);
+        var any_specializable = false;
+        for (0..args.len) |index| {
+            var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
+            const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
+            if (!try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, slot)) continue;
+            if (!return_is_gainable) {
+                if (used_args) |uses| {
+                    if (uses[index] and try session.calleeConsumes(seed.oracle(), callee, slot)) {
+                        any_specializable = true;
+                        continue;
+                    }
+                }
+            }
+            return .inline_required;
+        }
+        return if (any_specializable) .argument_specializable else .none;
     }
 
     /// The parts of an argument or capture this clone knows.
@@ -12215,12 +12737,12 @@ const Cloner = struct {
     fn placeSourceExpr(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!Ast.ExprId {
         if (@backingInt(expr_id) >= self.output_start) return expr_id;
         if (self.pass.program.getExpr(expr_id).data.isLeaf()) return expr_id;
-        if (self.source_reuse == .original_body and self.inline_stack.items.len == 0) return expr_id;
+        if (self.source_reuse == .original_body and self.inline_stack.items.len == self.result_boundary) return expr_id;
         return try body_copy.copyBindingOwnLocals(self.pass.program, expr_id, &self.pass.symbols);
     }
 
     fn canReuseOriginalExpr(self: *const Cloner, expr_id: Ast.ExprId) bool {
-        if (self.source_reuse != .original_body or self.inline_stack.items.len != 0) return false;
+        if (self.source_reuse != .original_body or self.inline_stack.items.len != self.result_boundary) return false;
 
         // Reuse is valid only when cloning would preserve the source metadata.
         // Missing child metadata otherwise inherits the surrounding clone's
@@ -14190,7 +14712,7 @@ const Cloner = struct {
         self.current_inline_scope = try self.pass.program.addInlineScope(.{
             .source_symbol = source_fn.symbol,
             .source_loc = switch (self.pass.sourceBody(callee)) {
-                .roc => |body| self.pass.program.exprLoc(body),
+                .roc => self.pass.program.fnIdentity(callee).decl_loc,
                 .hosted => SourceLoc.none,
             },
             .call_site = call_site,
@@ -14636,33 +15158,113 @@ fn exprBodySizeWithin(allocator: Allocator, program: *const Ast.Program, expr_id
     return .{ .exact = limit - remaining };
 }
 
-/// Program-wide procedure-use snapshot shared by SpecConstr graph rewrites.
-/// A transformation that changes edges requires a fresh snapshot; consumers
-/// never combine usage counts from different program generations.
+/// Exact program-wide procedure-use inventory shared by SpecConstr graph
+/// rewrites. Uses are counted only in the functions the roots reach. A
+/// rewrite that changes which bodies reference which functions reports the
+/// change (`moveCalledBody`), and the inventory updates exactly the counts
+/// and reachability that change, so it always equals a fresh `collect` of
+/// the program as it is now.
 const ProgramProcedureUsage = struct {
-    tail_self_calls: []TailSelfCallSummary,
+    allocator: Allocator,
     fn_uses: []ProcedureUse,
+    /// Each function's external call sites, as wrapping sums of their call
+    /// expression ids and owner ids. With exactly one site, the sums are
+    /// that site.
+    call_sites: []CallSiteSum,
+    reached: std.DynamicBitSetUnmanaged,
+    /// The functions reached whatever bodies reference: roots, literal roots
+    /// and layout requests.
+    seeds: std.DynamicBitSetUnmanaged,
+    /// Scratch for `moveCalledBody`: the functions the moved body
+    /// references, marked while it is counted and cleared afterwards.
+    referenced: std.DynamicBitSetUnmanaged,
+    referenced_list: std.ArrayList(Ast.FnId),
+    /// Scratch: functions whose bodies are counted but not yet walked.
+    pending: std.ArrayList(Ast.FnId),
+    /// Scratch: functions a removed body referenced.
+    lost: std.ArrayList(Ast.FnId),
+    /// Scratch for `unreachUnreferenced`: the functions it examines, the
+    /// uses their bodies make of each one, and those that stay reached.
+    scope: std.ArrayList(Ast.FnId),
+    in_scope: std.DynamicBitSetUnmanaged,
+    scope_uses: []usize,
+    live: std.DynamicBitSetUnmanaged,
+    /// Whether `countBody` records `referenced` and `lost` functions, which
+    /// only `moveCalledBody` reads.
+    tracking: bool,
+    /// While `collectRecordingCalls` counts the program, where it records
+    /// the calls it counts to functions from `first` on.
+    recording: ?CallRecording = null,
+    stack: std.ArrayList(Ast.ExprChild),
+
+    const CallSiteSum = struct {
+        expr: u32 = 0,
+        owner: u32 = 0,
+    };
+
+    /// A direct call to another function, and the function whose body holds
+    /// it.
+    const CallSite = struct {
+        expr: Ast.ExprId,
+        owner: Ast.FnId,
+    };
+
+    const CallRecording = struct {
+        first: usize,
+        calls: *std.ArrayList(CallSite),
+    };
+
+    const Direction = enum { add, remove };
 
     fn collect(allocator: Allocator, program: *const Ast.Program) Allocator.Error!ProgramProcedureUsage {
-        const fn_count = program.fnCount();
-        const tail_self_calls = try allocator.alloc(TailSelfCallSummary, fn_count);
-        errdefer allocator.free(tail_self_calls);
-        @memset(tail_self_calls, .{});
-        const fn_uses = try allocator.alloc(ProcedureUse, fn_count);
-        errdefer allocator.free(fn_uses);
-        @memset(fn_uses, .{});
+        return collectRecordingCalls(allocator, program, null);
+    }
 
-        for (0..fn_count) |owner_index| {
-            const owner: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(owner_index))));
-            const body = switch (program.getFnAt(owner_index).body) {
-                .roc => |body| body,
-                .hosted => continue,
-            };
-            // Both walks answer questions the body's recorded shapes already
-            // settle for a body without the shape: no return expression, and
-            // no self call means an empty summary.
-            const shapes = program.getFnAt(owner_index).shapes;
-            if (builtin.mode == .debug) {
+    /// `collect`, also appending to `recording.calls` each counted call to a
+    /// function at index `recording.first` or later, in the order the count
+    /// meets them: a call before every call among its arguments.
+    fn collectRecordingCalls(allocator: Allocator, program: *const Ast.Program, recording: ?CallRecording) Allocator.Error!ProgramProcedureUsage {
+        const fn_count = program.fnCount();
+        var self: ProgramProcedureUsage = .{
+            .allocator = allocator,
+            .fn_uses = &.{},
+            .call_sites = &.{},
+            .reached = .{},
+            .seeds = .{},
+            .referenced = .{},
+            .referenced_list = .empty,
+            .pending = .empty,
+            .lost = .empty,
+            .scope = .empty,
+            .in_scope = .{},
+            .scope_uses = &.{},
+            .live = .{},
+            .tracking = false,
+            .stack = .empty,
+        };
+        errdefer self.deinit();
+        self.fn_uses = try allocator.alloc(ProcedureUse, fn_count);
+        @memset(self.fn_uses, .{});
+        self.call_sites = try allocator.alloc(CallSiteSum, fn_count);
+        @memset(self.call_sites, .{});
+        self.reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.seeds = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.referenced = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.in_scope = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.scope_uses = try allocator.alloc(usize, fn_count);
+        @memset(self.scope_uses, 0);
+
+        if (builtin.mode == .debug) {
+            // Callers read whether a body returns or calls itself from its
+            // recorded shapes; check those against the bodies.
+            for (0..fn_count) |owner_index| {
+                const owner: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(owner_index))));
+                const body = switch (program.getFnAt(owner_index).body) {
+                    .roc => |body| body,
+                    .hosted => continue,
+                };
+                const shapes = program.getFnAt(owner_index).shapes;
                 if (try exprContainsReturn(allocator, program, body) and !shapes.contains_return) {
                     invariant("function {d} contains a return its shapes {any} do not record", .{ owner_index, shapes });
                 }
@@ -14673,100 +15275,342 @@ const ProgramProcedureUsage = struct {
                     }
                 }
             }
-            fn_uses[owner_index].contains_return = shapes.contains_return;
-            tail_self_calls[owner_index] = if (shapes.self_call) try tailSelfCallSummary(allocator, program, body, owner) else .{};
         }
 
-        // Count uses in the functions the roots reach, following each direct
-        // call and function reference as lowering does.
-        var reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
-        defer reached.deinit(allocator);
-        var pending: std.ArrayList(Ast.FnId) = .empty;
-        defer pending.deinit(allocator);
-        for (program.rootsView()) |root| try reachFn(allocator, root.fn_id, &reached, &pending);
-        for (program.literalRootsView()) |root| try reachFn(allocator, root.fn_id, &reached, &pending);
-        for (program.layoutRequestsView()) |request| {
-            if (request.fn_id) |fn_id| try reachFn(allocator, fn_id, &reached, &pending);
-        }
-        while (pending.pop()) |owner| {
-            const body = switch (program.getFn(owner).body) {
-                .roc => |body| body,
-                .hosted => continue,
-            };
-            try collectAllFnUsesInExpr(allocator, program, body, owner, fn_uses, &reached, &pending);
-        }
         for (program.rootsView()) |root| {
-            fn_uses[@backingInt(root.fn_id)].is_root = true;
+            self.seeds.set(@backingInt(root.fn_id));
+            self.fn_uses[@backingInt(root.fn_id)].is_root = true;
         }
-        return .{
-            .tail_self_calls = tail_self_calls,
-            .fn_uses = fn_uses,
-        };
+        for (program.literalRootsView()) |root| self.seeds.set(@backingInt(root.fn_id));
+        for (program.layoutRequestsView()) |request| {
+            if (request.fn_id) |fn_id| self.seeds.set(@backingInt(fn_id));
+        }
+        var seeds = self.seeds.iterator(.{});
+        while (seeds.next()) |index| try self.reach(@fromBackingInt(@intCast(index)));
+        self.recording = recording;
+        defer self.recording = null;
+        try self.countPending(program);
+        return self;
     }
 
-    fn takeFnUses(self: *ProgramProcedureUsage) []ProcedureUse {
+    fn deinit(self: *ProgramProcedureUsage) void {
+        const allocator = self.allocator;
+        if (self.fn_uses.len != 0) allocator.free(self.fn_uses);
+        if (self.call_sites.len != 0) allocator.free(self.call_sites);
+        self.reached.deinit(allocator);
+        self.seeds.deinit(allocator);
+        self.referenced.deinit(allocator);
+        self.referenced_list.deinit(allocator);
+        self.pending.deinit(allocator);
+        self.lost.deinit(allocator);
+        self.scope.deinit(allocator);
+        self.in_scope.deinit(allocator);
+        if (self.scope_uses.len != 0) allocator.free(self.scope_uses);
+        self.live.deinit(allocator);
+        self.stack.deinit(allocator);
+        self.* = undefined;
+    }
+
+    /// The use of `fn_id`, with its call site when it has exactly one.
+    fn use(self: *const ProgramProcedureUsage, program: *const Ast.Program, fn_id: Ast.FnId) ProcedureUse {
+        const index = @backingInt(fn_id);
+        var result = self.fn_uses[index];
+        if (result.external_calls == 1) {
+            const site = self.call_sites[index];
+            result.external_call_expr = @fromBackingInt(site.expr);
+            result.external_call_owner = @fromBackingInt(site.owner);
+        }
+        result.contains_return = switch (program.getFn(fn_id).body) {
+            .roc => program.getFn(fn_id).shapes.contains_return,
+            .hosted => false,
+        };
+        return result;
+    }
+
+    fn takeFnUses(self: *ProgramProcedureUsage, program: *const Ast.Program) []ProcedureUse {
+        for (self.fn_uses, 0..) |*fn_use, index| {
+            fn_use.* = self.use(program, @fromBackingInt(@intCast(index)));
+        }
         const fn_uses = self.fn_uses;
         self.fn_uses = &.{};
         return fn_uses;
     }
 
-    fn deinit(self: *ProgramProcedureUsage, allocator: Allocator) void {
-        if (self.fn_uses.len != 0) allocator.free(self.fn_uses);
-        if (self.tail_self_calls.len != 0) allocator.free(self.tail_self_calls);
-        self.* = undefined;
+    /// Record that the single external call `call_expr` in `caller` of
+    /// `callee` now holds `moved`, the body of `callee` copied into `caller`
+    /// with no reference to `callee`: `callee` loses its only use and
+    /// `moved` is counted where the call was.
+    fn moveCalledBody(
+        self: *ProgramProcedureUsage,
+        program: *const Ast.Program,
+        callee: Ast.FnId,
+        caller: Ast.FnId,
+        call_expr: Ast.ExprId,
+        callee_body: Ast.ExprId,
+        moved: Ast.ExprId,
+    ) Allocator.Error!void {
+        const callee_index = @backingInt(callee);
+        const callee_use = self.fn_uses[callee_index];
+        if (callee_use.external_calls != 1 or callee_use.value_refs != 0 or self.seeds.isSet(callee_index) or
+            self.call_sites[callee_index].expr != @backingInt(call_expr) or self.call_sites[callee_index].owner != @backingInt(caller))
+        {
+            Common.invariant("moved procedure body was not its procedure's only use");
+        }
+        self.fn_uses[callee_index].external_calls = 0;
+        self.call_sites[callee_index] = .{};
+
+        // `caller` reached the callee, so a path from a seed to `caller`
+        // avoids the callee, and `caller` stays reached.
+        self.reached.unset(callee_index);
+        self.tracking = true;
+        try self.countBody(program, callee, callee_body, .remove);
+        try self.countBody(program, caller, moved, .add);
+        try self.countPending(program);
+        self.tracking = false;
+
+        // A function the callee's body referenced and the moved body does
+        // not may now be reached only through unreached functions.
+        var suspects: std.ArrayList(Ast.FnId) = .empty;
+        defer suspects.deinit(self.allocator);
+        for (self.lost.items) |target| {
+            const index = @backingInt(target);
+            if (target == caller or self.referenced.isSet(index) or !self.reached.isSet(index)) continue;
+            self.referenced.set(index);
+            try self.referenced_list.append(self.allocator, target);
+            try suspects.append(self.allocator, target);
+        }
+        for (self.referenced_list.items) |target| self.referenced.unset(@backingInt(target));
+        self.referenced_list.clearRetainingCapacity();
+        self.lost.clearRetainingCapacity();
+        if (suspects.items.len != 0) try self.unreachUnreferenced(program, caller, suspects.items);
+    }
+
+    /// Unreach every function among `suspects`, and among the functions they
+    /// reach, that no seed reaches any more. A function stays reached when it
+    /// is a seed or `caller`, when a reached function outside that set
+    /// references it, or when a function that stays reached references it.
+    /// The search does not enter the bodies of seeds or `caller`: they stay
+    /// reached, so each function they use has a use from outside the set.
+    fn unreachUnreferenced(self: *ProgramProcedureUsage, program: *const Ast.Program, caller: Ast.FnId, suspects: []const Ast.FnId) Allocator.Error!void {
+        const allocator = self.allocator;
+        self.scope.clearRetainingCapacity();
+        for (suspects) |suspect| {
+            // `moveCalledBody` passes reached functions, each once.
+            self.in_scope.set(@backingInt(suspect));
+            try self.scope.append(allocator, suspect);
+        }
+        var next: usize = 0;
+        while (next < self.scope.items.len) : (next += 1) {
+            const fn_id = self.scope.items[next];
+            if (fn_id == caller or self.seeds.isSet(@backingInt(fn_id))) continue;
+            try self.forEachUse(program, fn_id, enterScope, {});
+        }
+
+        var live_pending: std.ArrayList(Ast.FnId) = .empty;
+        defer live_pending.deinit(allocator);
+        for (self.scope.items) |fn_id| {
+            const index = @backingInt(fn_id);
+            if (fn_id == caller or self.seeds.isSet(index)) {
+                self.live.set(index);
+                continue;
+            }
+            const all = self.fn_uses[index].external_calls + self.fn_uses[index].value_refs;
+            if (all > self.scope_uses[index]) {
+                self.live.set(index);
+                try live_pending.append(allocator, fn_id);
+            }
+        }
+        while (live_pending.pop()) |owner| try self.forEachUse(program, owner, keepLive, &live_pending);
+
+        for (self.scope.items) |fn_id| {
+            if (!self.live.isSet(@backingInt(fn_id))) self.reached.unset(@backingInt(fn_id));
+        }
+        for (self.scope.items) |fn_id| {
+            if (self.live.isSet(@backingInt(fn_id))) continue;
+            switch (program.getFn(fn_id).body) {
+                .roc => |body| try self.countBody(program, fn_id, body, .remove),
+                .hosted => {},
+            }
+        }
+        for (self.scope.items) |fn_id| {
+            const index = @backingInt(fn_id);
+            self.in_scope.unset(index);
+            self.live.unset(index);
+            self.scope_uses[index] = 0;
+        }
+        self.scope.clearRetainingCapacity();
+    }
+
+    /// Count one use a body in the examined set makes of `target`, adding
+    /// `target` to the set the first time.
+    fn enterScope(self: *ProgramProcedureUsage, _: void, target: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(target);
+        if (!self.reached.isSet(index)) return;
+        if (!self.in_scope.isSet(index)) {
+            self.in_scope.set(index);
+            try self.scope.append(self.allocator, target);
+        }
+        self.scope_uses[index] += 1;
+    }
+
+    /// Keep `target` reached when a function that stays reached uses it.
+    fn keepLive(self: *ProgramProcedureUsage, pending: *std.ArrayList(Ast.FnId), target: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(target);
+        if (!self.in_scope.isSet(index) or self.live.isSet(index)) return;
+        self.live.set(index);
+        try pending.append(self.allocator, target);
+    }
+
+    /// Call `visit` once for each use `owner`'s body makes of a function,
+    /// counted as `countBody` counts it.
+    fn forEachUse(
+        self: *ProgramProcedureUsage,
+        program: *const Ast.Program,
+        owner: Ast.FnId,
+        comptime visit: anytype,
+        context: anytype,
+    ) Allocator.Error!void {
+        const body = switch (program.getFn(owner).body) {
+            .roc => |body| body,
+            .hosted => return,
+        };
+        const stack = &self.stack;
+        stack.clearRetainingCapacity();
+        try stack.append(self.allocator, .{ .expr = body });
+        while (stack.pop()) |child| switch (child) {
+            .stmt => |stmt_id| try Ast.appendStmtChildren(self.allocator, program, stmt_id, stack),
+            .expr => |id| {
+                switch (useOf(program, id, owner)) {
+                    .none => {},
+                    .call, .value => |target| try visit(self, context, target),
+                }
+                try Ast.appendChildren(self.allocator, program, id, stack);
+            },
+        };
+    }
+
+    const Use = union(enum) {
+        none,
+        call: Ast.FnId,
+        value: Ast.FnId,
+    };
+
+    /// The procedure use expression `id` makes in `owner`'s body, counted as
+    /// lowering follows it: a direct call to another function or a function
+    /// reference. A function calling itself makes no external call.
+    fn useOf(program: *const Ast.Program, id: Ast.ExprId, owner: Ast.FnId) Use {
+        return switch (program.getExpr(id).data) {
+            .lambda,
+            .def_ref,
+            .fn_def,
+            => Common.invariant("pre-lift function expression reached specialized-worker use analysis"),
+            .fn_ref => |fn_ref| .{ .value = fn_ref.fn_id },
+            .call_proc => |call| if (Ast.localDirectCallee(call)) |callee|
+                (if (callee != owner) .{ .call = callee } else .none)
+            else
+                .none,
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => .none,
+        };
+    }
+
+    fn reach(self: *ProgramProcedureUsage, fn_id: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(fn_id);
+        if (self.reached.isSet(index)) return;
+        self.reached.set(index);
+        try self.pending.append(self.allocator, fn_id);
+    }
+
+    /// Count the body of every function reached but not yet counted.
+    fn countPending(self: *ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
+        while (self.pending.pop()) |owner| {
+            switch (program.getFn(owner).body) {
+                .roc => |body| try self.countBody(program, owner, body, .add),
+                .hosted => {},
+            }
+        }
+    }
+
+    /// Add or remove every procedure use in `root`, an expression in
+    /// `owner`'s body. Adding a use of an unreached function reaches it and
+    /// queues its body. While `tracking`, removing a use records the function
+    /// in `lost`, and adding one marks it `referenced`.
+    fn countBody(
+        self: *ProgramProcedureUsage,
+        program: *const Ast.Program,
+        owner: Ast.FnId,
+        root: Ast.ExprId,
+        direction: Direction,
+    ) Allocator.Error!void {
+        const allocator = self.allocator;
+        const stack = &self.stack;
+        stack.clearRetainingCapacity();
+        try stack.append(allocator, .{ .expr = root });
+        while (stack.pop()) |child| switch (child) {
+            .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, stack),
+            .expr => |id| {
+                const target: Ast.FnId, const is_call = switch (useOf(program, id, owner)) {
+                    .none => {
+                        try Ast.appendChildren(allocator, program, id, stack);
+                        continue;
+                    },
+                    .call => |callee| .{ callee, true },
+                    .value => |referenced| .{ referenced, false },
+                };
+                const index = @backingInt(target);
+                const fn_use = &self.fn_uses[index];
+                const count = if (is_call) &fn_use.external_calls else &fn_use.value_refs;
+                const site = &self.call_sites[index];
+                switch (direction) {
+                    .add => {
+                        count.* += 1;
+                        if (is_call) {
+                            site.expr +%= @backingInt(id);
+                            site.owner +%= @backingInt(owner);
+                            if (self.recording) |recording| {
+                                if (index >= recording.first) try recording.calls.append(allocator, .{ .expr = id, .owner = owner });
+                            }
+                        }
+                        if (self.tracking and !self.referenced.isSet(index)) {
+                            self.referenced.set(index);
+                            try self.referenced_list.append(allocator, target);
+                        }
+                        try self.reach(target);
+                    },
+                    .remove => {
+                        if (count.* == 0) Common.invariant("procedure use removal found no counted use");
+                        count.* -= 1;
+                        if (is_call) {
+                            site.expr -%= @backingInt(id);
+                            site.owner -%= @backingInt(owner);
+                        }
+                        if (self.tracking) try self.lost.append(allocator, target);
+                    },
+                }
+                try Ast.appendChildren(allocator, program, id, stack);
+            },
+        };
+    }
+
+    /// Check the inventory against a fresh count of the program.
+    fn verifyFresh(self: *const ProgramProcedureUsage, program: *const Ast.Program) Allocator.Error!void {
+        var fresh = try collect(self.allocator, program);
+        defer fresh.deinit();
+        for (0..self.fn_uses.len) |index| {
+            const fn_id: Ast.FnId = @fromBackingInt(@intCast(index));
+            const kept = self.use(program, fn_id);
+            const counted = fresh.use(program, fn_id);
+            if (self.reached.isSet(index) != fresh.reached.isSet(index) or
+                kept.external_calls != counted.external_calls or
+                kept.value_refs != counted.value_refs or
+                kept.is_root != counted.is_root or
+                kept.external_call_expr != counted.external_call_expr or
+                kept.external_call_owner != counted.external_call_owner)
+            {
+                invariant("kept procedure use of function {d} was {any}, a fresh count gives {any}", .{ index, kept, counted });
+            }
+        }
     }
 };
-
-fn reachFn(allocator: Allocator, fn_id: Ast.FnId, reached: *std.DynamicBitSetUnmanaged, pending: *std.ArrayList(Ast.FnId)) Allocator.Error!void {
-    const index = @backingInt(fn_id);
-    if (reached.isSet(index)) return;
-    reached.set(index);
-    try pending.append(allocator, fn_id);
-}
-
-/// Count every procedure use in `expr_id` into `uses`, and queue each
-/// function it uses on `pending` the first time any body reaches it. Only a
-/// procedure's counts and its single external call site are recorded, so
-/// visiting order does not matter and the walk runs on its own work stack.
-fn collectAllFnUsesInExpr(
-    allocator: Allocator,
-    program: *const Ast.Program,
-    expr_id: Ast.ExprId,
-    owner: Ast.FnId,
-    uses: []ProcedureUse,
-    reached: *std.DynamicBitSetUnmanaged,
-    pending: *std.ArrayList(Ast.FnId),
-) Allocator.Error!void {
-    var stack: std.ArrayList(Ast.ExprChild) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, .{ .expr = expr_id });
-    while (stack.pop()) |child| switch (child) {
-        .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, &stack),
-        .expr => |id| {
-            switch (program.getExpr(id).data) {
-                .lambda,
-                .def_ref,
-                .fn_def,
-                => Common.invariant("pre-lift function expression reached specialized-worker use analysis"),
-                .fn_ref => |fn_ref| {
-                    uses[@backingInt(fn_ref.fn_id)].value_refs += 1;
-                    try reachFn(allocator, fn_ref.fn_id, reached, pending);
-                },
-                .call_proc => |call| if (Ast.localDirectCallee(call)) |callee| {
-                    try reachFn(allocator, callee, reached, pending);
-                    if (callee != owner) {
-                        const summary = &uses[@backingInt(callee)];
-                        summary.external_calls += 1;
-                        summary.external_call_expr = id;
-                        summary.external_call_owner = owner;
-                    }
-                },
-                .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .call_value, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => {},
-            }
-            try Ast.appendChildren(allocator, program, id, &stack);
-        },
-    };
-}
 
 const TailSelfCallSummary = struct {
     valid: bool = true,
@@ -14997,11 +15841,9 @@ fn exprReferencesLocal(allocator: Allocator, program: *const Ast.Program, expr_i
     return Ast.anyExpr(allocator, program, expr_id, Search{ .program = program, .local = local });
 }
 
-/// What a loop body contains: whether it returns from the enclosing
-/// function (`exprContainsReturn`), and which of the loop's initial locals it
-/// references (`exprReferencesLocal`).
+/// Which of a loop's initial locals its body references
+/// (`exprReferencesLocal`).
 const LoopBodyContents = struct {
-    contains_return: bool,
     initial_locals: []const InitialLocalUse,
 
     fn references(contents: LoopBodyContents, local: Ast.LocalId) bool {
@@ -15026,7 +15868,6 @@ fn initialLocalUses(arena: Allocator, program: *const Ast.Program, initial_value
 /// A loop whose body the contents walk is inside.
 const OpenLoop = struct {
     body: Ast.ExprId,
-    contains_return: bool = false,
     uses: []InitialLocalUse,
 };
 
@@ -15035,8 +15876,8 @@ const LocalRegistration = struct { open_index: usize, use_index: usize };
 
 /// Walk one loop body on an explicit stack, recording the contents of it and
 /// of every loop nested in it. A reference marks each open loop whose initial
-/// locals include the referenced local, and a return marks every open loop,
-/// each at most once, so the walk is linear in the body.
+/// locals include the referenced local, each at most once, so the walk is
+/// linear in the body.
 fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []InitialLocalUse) Allocator.Error!LoopBodyContents {
     const allocator = pass.allocator;
     const program: *const Ast.Program = pass.program;
@@ -15082,7 +15923,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                     const list = registered.getPtr(use.local).?;
                     while (list.items.len > 0 and list.items[list.items.len - 1].open_index == open_index) _ = list.pop();
                 }
-                const contents: LoopBodyContents = .{ .contains_return = loop.contains_return, .initial_locals = loop.uses };
+                const contents: LoopBodyContents = .{ .initial_locals = loop.uses };
                 if (open_index == 0) {
                     root_contents = contents;
                 } else if (program.isFrozenExpr(loop.body)) {
@@ -15091,10 +15932,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                 continue;
             },
             .enter => |child| switch (child) {
-                .stmt => |stmt_id| {
-                    if (program.getStmt(stmt_id) == .return_) markOpenLoopsReturn(open.items);
-                    try Ast.appendStmtChildren(allocator, program, stmt_id, &children);
-                },
+                .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, &children),
                 .expr => |expr_id| switch (program.getExpr(expr_id).data) {
                     .lambda, .def_ref, .fn_def, .comptime_value => continue,
                     .local => |local| {
@@ -15112,10 +15950,6 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                         }
                         try Ast.appendChildren(allocator, program, expr_id, &children);
                     },
-                    .return_ => {
-                        markOpenLoopsReturn(open.items);
-                        try Ast.appendChildren(allocator, program, expr_id, &children);
-                    },
                     .loop_ => |nested| {
                         const initial_values = program.exprSpan(nested.initial_values);
                         try stack.append(allocator, .{ .open = .{
@@ -15126,7 +15960,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                             try children.append(allocator, .{ .expr = GuardedList.at(initial_values, index) });
                         }
                     },
-                    .unit, .@"unreachable", .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .jump, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => try Ast.appendChildren(allocator, program, expr_id, &children),
+                    .unit, .@"unreachable", .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => try Ast.appendChildren(allocator, program, expr_id, &children),
                 },
             },
         }
@@ -15137,15 +15971,6 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
         }
     }
     return root_contents;
-}
-
-fn markOpenLoopsReturn(open: []OpenLoop) void {
-    var index = open.len;
-    while (index > 0) {
-        index -= 1;
-        if (open[index].contains_return) return;
-        open[index].contains_return = true;
-    }
 }
 
 /// Mark every open loop that has `local` as an initial local. Each
@@ -15409,6 +16234,25 @@ fn recordUpdateBackingType(program: *const Ast.Program, ty: Type.TypeId) Type.Ty
             Common.invariant("record update had a named type without an explicit backing");
         current = backing.ty;
     }
+}
+
+/// The type of field `name` of a value of record type `ty`.
+fn recordFieldType(program: *const Ast.Program, ty: Type.TypeId, name: names.RecordFieldNameId) Type.TypeId {
+    const fields = program.types.fieldSpan(recordUpdateFieldSpan(program, ty));
+    for (0..fields.len) |index| {
+        const field = GuardedList.at(fields, index);
+        if (field.name == name) return field.ty;
+    }
+    Common.invariant("a field access named a field its record type lacks");
+}
+
+/// Whether `path` begins with every step of `prefix`.
+fn stepsBegin(path: []const Pass.AccessStep, prefix: []const Pass.AccessStep) bool {
+    if (prefix.len > path.len) return false;
+    for (path[0..prefix.len], prefix) |step, prefix_step| {
+        if (!std.meta.eql(step, prefix_step)) return false;
+    }
+    return true;
 }
 
 fn recordUpdateFieldSpan(program: *const Ast.Program, ty: Type.TypeId) Type.Span {
@@ -15798,8 +16642,8 @@ fn shapeMatchesValue(program: *Ast.Program, root_shape: Shape, root_value: Value
 
 fn callableTargetMatches(program: *const Ast.Program, expected: Ast.FnId, actual: Ast.FnId) bool {
     if (expected == actual) return true;
-    const expected_source = program.getFn(expected).source orelse return false;
-    const actual_source = program.getFn(actual).source orelse return false;
+    const expected_source = program.fnSource(expected) orelse return false;
+    const actual_source = program.fnSource(actual) orelse return false;
     return Mono.fnTemplateIdentityEql(expected_source, actual_source);
 }
 
@@ -17378,9 +18222,7 @@ test "a specialization call redirected to its own body records the self call in 
     try std.testing.expectEqual(@as(?Ast.FnId, spec_fn_id), Ast.localDirectCallee(redirected));
     try std.testing.expect(program.getFn(spec_fn_id).shapes.self_call);
 
-    var usage = try ProgramProcedureUsage.collect(allocator, &program);
-    defer usage.deinit(allocator);
-    const tail = usage.tail_self_calls[@backingInt(spec_fn_id)];
+    const tail = try tailSelfCallSummary(allocator, &program, program.getFn(spec_fn_id).body.roc, spec_fn_id);
     try std.testing.expect(tail.valid);
     try std.testing.expectEqual(@as(usize, 1), tail.count);
 }
@@ -17431,8 +18273,8 @@ test "procedure uses count only calls in functions the roots reach" {
     });
 
     var usage = try ProgramProcedureUsage.collect(allocator, &program);
-    defer usage.deinit(allocator);
-    const use = usage.fn_uses[@backingInt(callee)];
+    defer usage.deinit();
+    const use = usage.use(&program, callee);
     try std.testing.expectEqual(@as(usize, 1), use.external_calls);
     try std.testing.expectEqual(@as(?Ast.FnId, callers[0]), use.external_call_owner);
 }
@@ -18400,6 +19242,76 @@ test "a direct call inlines only where its surroundings consume the result it co
     cloner.crossing_root_fn = matching;
     try std.testing.expect((try cloner.cloneExprValueDemandingShape(matched_call)).value == .tag);
     try std.testing.expect((try cloner.cloneExprValue(matched_call)).value == .tag);
+}
+
+test "whole-body normalization does not inline a recursive function into itself" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const union_ty = try program.types.add(.{ .tag_union = Type.Span.empty() });
+    const tag_done = try program.names.internTagLabel("Done");
+    const tag_step = try program.names.internTagLabel("Step");
+
+    const rec_fn = try program.reserveFnSlot();
+    const arg = try program.addLocal(@fromBackingInt(@intCast(1)), union_ty);
+    const arg_ref = try program.addExpr(.{ .ty = union_ty, .data = .{ .local = arg } });
+    const done_expr = try program.addExpr(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_done, .payloads = .empty() } } });
+    const self_call = try program.addExpr(.{ .ty = union_ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = rec_fn },
+        .args = try program.addExprSpan(&.{arg_ref}),
+    } } });
+    const inner_done_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_done, .payloads = .empty() } } });
+    const inner_other_pat = try program.addPat(.{ .ty = union_ty, .data = .wildcard });
+    const match_self = try program.addExpr(.{ .ty = union_ty, .data = .{ .match_ = .{
+        .scrutinee = self_call,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = inner_done_pat, .body = done_expr },
+            .{ .pat = inner_other_pat, .body = done_expr },
+        }),
+    } } });
+    const step_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_step, .payloads = .empty() } } });
+    const outer_other_pat = try program.addPat(.{ .ty = union_ty, .data = .wildcard });
+    const body = try program.addExpr(.{ .ty = union_ty, .data = .{ .match_ = .{
+        .scrutinee = arg_ref,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = step_pat, .body = match_self },
+            .{ .pat = outer_other_pat, .body = done_expr },
+        }),
+    } } });
+    program.setFn(rec_fn, .{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(@intCast(2)),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = union_ty }}),
+        .captures = .empty(),
+        .body = .{ .roc = body },
+        .ret = union_ty,
+    });
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    var crossing_session = try InlineCrossing.Session.init(pass.allocator, crossing_index, pass.program);
+    defer crossing_session.deinit();
+    try crossing_index.classifyWrappers(&crossing_session);
+    pass.crossing_index = crossing_index;
+    pass.crossing_session = &crossing_session;
+
+    // Even though `rec_fn` constructs `Done` on every path and matches its own
+    // recursive call, rewriting `rec_fn` keeps the self-call residual instead
+    // of unrolling `rec_fn` into itself.
+    try pass.cloneFnBody(rec_fn);
+    const rewritten = switch (program.getFn(rec_fn).body) {
+        .roc => |expr| expr,
+        .hosted => return error.TestUnexpectedResult,
+    };
+    const outer_match = program.getExpr(rewritten).data.match_;
+    const step_arm = program.branchAt(outer_match.branches, 0).body;
+    const inner_match = program.getExpr(step_arm).data.match_;
+    try std.testing.expect(program.getExpr(inner_match.scrutinee).data == .call_proc);
+    // Unchanged non-leaf subtrees outside any inlined callee are still reused in place.
+    try std.testing.expectEqual(done_expr, program.branchAt(outer_match.branches, 1).body);
 }
 
 test "issue 10168 SpecConstr clones every capture when nested cloning grows the capture store" {
@@ -19555,10 +20467,6 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
     const u8_ty = try program.types.add(.{ .primitive = .u8 });
     const u64_ty = try program.types.add(.{ .primitive = .u64 });
     const list_ty = try program.types.add(.{ .list = u64_ty });
-    const fn_ty = try program.types.add(.{ .func = .{
-        .args = try program.types.addSpan(&.{u64_ty}),
-        .ret = u64_ty,
-    } });
     const zero: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 0)), .kind = .i128 };
     const one: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 1)), .kind = .i128 };
     const ninety_six: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 96)), .kind = .i128 };
@@ -19585,14 +20493,14 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .ret = u8_ty,
     });
 
-    // Builtin wrapper for `list_map_can_reuse(items, transform)`.
+    // Builtin wrapper for `list_map_can_reuse(items, output)`.
     const reuse_list_arg = try program.addLocal(@fromBackingInt(4), list_ty);
-    const reuse_fn_arg = try program.addLocal(@fromBackingInt(5), fn_ty);
+    const reuse_output_arg = try program.addLocal(@fromBackingInt(5), list_ty);
     const reuse_op = try program.addExpr(.{ .ty = u8_ty, .data = .{ .low_level = .{
         .op = .list_map_can_reuse,
         .args = try program.addExprSpan(&.{
             try program.addExpr(.{ .ty = list_ty, .data = .{ .local = reuse_list_arg } }),
-            try program.addExpr(.{ .ty = fn_ty, .data = .{ .local = reuse_fn_arg } }),
+            try program.addExpr(.{ .ty = list_ty, .data = .{ .local = reuse_output_arg } }),
         }),
     } } });
     const reuse_wrapper = try program.addFn(.{
@@ -19600,7 +20508,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .symbol = @fromBackingInt(6),
         .args = try program.addTypedLocalSpan(&.{
             .{ .local = reuse_list_arg, .ty = list_ty },
-            .{ .local = reuse_fn_arg, .ty = fn_ty },
+            .{ .local = reuse_output_arg, .ty = list_ty },
         }),
         .captures = .empty(),
         .body = .{ .roc = reuse_op },
@@ -19623,19 +20531,6 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         }),
         .captures = .empty(),
         .body = .{ .roc = len_op },
-        .ret = u64_ty,
-    });
-
-    // Known callable passed to `list_map_can_reuse`.
-    const transform_arg = try program.addLocal(@fromBackingInt(9), u64_ty);
-    const transform_fn = try program.addFn(.{
-        .shapes = program.finishFnShapes(.{}),
-        .symbol = @fromBackingInt(10),
-        .args = try program.addTypedLocalSpan(&.{
-            .{ .local = transform_arg, .ty = u64_ty },
-        }),
-        .captures = .empty(),
-        .body = .{ .roc = try program.addExpr(.{ .ty = u64_ty, .data = .{ .local = transform_arg } }) },
         .ret = u64_ty,
     });
 
@@ -19662,7 +20557,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .callee = .{ .lifted = reuse_wrapper },
         .args = try program.addExprSpan(&.{
             try program.addExpr(.{ .ty = list_ty, .data = .{ .local = caller_items } }),
-            try program.addExpr(.{ .ty = fn_ty, .data = .{ .fn_ref = .{ .fn_id = transform_fn, .captures = .empty() } } }),
+            try program.addExpr(.{ .ty = list_ty, .data = .{ .list = .empty() } }),
         }),
     } } });
     const reuse_arm = try program.addExpr(.{ .ty = u8_ty, .data = .{ .int_lit = one } });
@@ -19813,4 +20708,298 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
     try std.testing.expect(loop_inspector.size_branches_ok);
     try std.testing.expect(loop_inspector.saw_reuse_match);
     try std.testing.expect(loop_inspector.reuse_branch_ok);
+}
+
+test "issue 13419: argument-only crossing defers to call-pattern worker outside loops and workers" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const ty = try program.types.add(.zst);
+    const tag_a = try program.names.internTagLabel("A");
+    const unit_expr = try program.addExpr(.{ .ty = ty, .data = .unit });
+    const tag_expr = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
+
+    // Callee matches its argument after a preceding statement so it is not a wrapper.
+    const arg_local = try program.addLocal(@fromBackingInt(1), ty);
+    const arg_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg_local } });
+    const a_pat = try program.addPat(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
+    const other_pat = try program.addPat(.{ .ty = ty, .data = .wildcard });
+    const match_expr = try program.addExpr(.{ .ty = ty, .data = .{ .match_ = .{
+        .scrutinee = arg_ref,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = a_pat, .body = unit_expr },
+            .{ .pat = other_pat, .body = unit_expr },
+        }),
+    } } });
+    const callee_body = try program.addExpr(.{ .ty = ty, .data = .{ .block = .{
+        .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = unit_expr })}),
+        .final_expr = match_expr,
+    } } });
+    const callee = try program.addFn(.{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(2),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = ty }}),
+        .captures = .empty(),
+        .body = .{ .roc = callee_body },
+        .ret = ty,
+    });
+
+    const call_expr = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = callee },
+        .args = try program.addExprSpan(&.{tag_expr}),
+    } } });
+    const caller = try program.addFn(.{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(3),
+        .args = .empty(),
+        .captures = .empty(),
+        .body = .{ .roc = call_expr },
+        .ret = ty,
+    });
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    try pass.collectArgUses(program.fnCount());
+    try std.testing.expect(pass.plans[@backingInt(callee)].used_args[0]);
+
+    const index = try pass.buildCrossingIndex();
+    defer index.deinit();
+    var session = try InlineCrossing.Session.init(allocator, index, &program);
+    defer session.deinit();
+    try index.classifyWrappers(&session);
+    pass.crossing_index = index;
+    pass.crossing_session = &session;
+
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+    cloner.inline_direct_requires_productivity = true;
+    cloner.crossing_root_fn = caller;
+    const call_data = program.getExpr(call_expr).data.call_proc;
+
+    // Outside a loop or callable worker, the call stays residual so
+    // `stepCallProc` specializes it via an out-of-line call-pattern worker.
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.residual, try cloner.admitsDirectInline(call_expr, callee, call_data));
+
+    // Inside a loop, direct inlining is still admitted.
+    try cloner.loop_stack.append(allocator, .{ .values = &.{}, .any_demoted = false });
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    _ = cloner.loop_stack.pop();
+
+    // Inside a callable worker, direct inlining is still admitted.
+    cloner.worker_source_fn = caller;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    cloner.worker_source_fn = null;
+
+    // If the callee's return type holds a tag union or function, direct inlining
+    // stays admitted so tags/callables derived from arguments remain visible to
+    // the caller's continuation.
+    const tag_ret_ty = try program.types.add(.{ .tag_union = Type.Span.empty() });
+    var callee_fn = program.getFn(callee);
+    callee_fn.ret = tag_ret_ty;
+    program.setFn(callee, callee_fn);
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    callee_fn.ret = ty;
+    program.setFn(callee, callee_fn);
+
+    // If the argument is not tracked in `used_args`, direct inlining is still admitted.
+    pass.plans[@backingInt(callee)].used_args[0] = false;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+}
+
+/// Bytes SpecConstr allocates while localizing `worker_count` single-use
+/// tail-recursive workers, each called once from its own root.
+fn localizationAllocatedBytesForTest(worker_count: usize) (Common.LowerError || error{TestUnexpectedResult})!usize {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const unit_ty = try program.types.add(.zst);
+    const roots = try allocator.alloc(Ast.FnId, worker_count);
+    defer allocator.free(roots);
+    var next_symbol: u32 = 1;
+    for (roots) |*root| {
+        root.* = try program.addFn(.{
+            .shapes = program.finishFnShapes(.{}),
+            .symbol = @fromBackingInt(next_symbol),
+            .args = Ast.Span(Ast.TypedLocal).empty(),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) },
+            .ret = unit_ty,
+        });
+        next_symbol += 1;
+        try program.addRoot(.{
+            .fn_id = root.*,
+            .request = .{
+                .order = @intCast(next_symbol),
+                .module_idx = 0,
+                .kind = .dev_expr,
+                .source = undefined, // Localization never reads a root's checked source.
+                .checked_type = undefined, // Localization never reads a root's checked type.
+                .abi = .roc,
+                .exposure = .private,
+            },
+            .owner = .first,
+        });
+    }
+    const original_fn_count = program.fnCount();
+
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    var pass = try Pass.init(counting.allocator(), &program);
+    defer pass.deinit();
+
+    // Each specialized worker loops on itself in tail position and is called
+    // exactly once, from its own root.
+    for (roots) |root| {
+        const worker = try program.reserveFnSlot();
+        const arg = try program.addLocal(@fromBackingInt(next_symbol), unit_ty);
+        next_symbol += 1;
+        const worker_shapes = program.beginFnShapes(worker);
+        const arg_ref = try program.addExpr(.{ .ty = unit_ty, .data = .{ .local = arg } });
+        const self_call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = worker },
+            .args = try program.addExprSpan(&.{arg_ref}),
+            .captures = Ast.Span(Ast.CaptureOperand).empty(),
+        } } });
+        program.setFn(worker, .{
+            .shapes = program.finishFnShapes(worker_shapes),
+            .symbol = @fromBackingInt(next_symbol),
+            .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = unit_ty }}),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = self_call },
+            .ret = unit_ty,
+        });
+        next_symbol += 1;
+
+        const root_shapes = program.beginFnShapes(root);
+        const unit_arg = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
+        const call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = worker },
+            .args = try program.addExprSpan(&.{unit_arg}),
+            .captures = Ast.Span(Ast.CaptureOperand).empty(),
+        } } });
+        var root_fn = program.getFn(root);
+        root_fn.shapes = program.finishFnShapes(root_shapes);
+        root_fn.body = .{ .roc = call };
+        program.setFn(root, root_fn);
+    }
+    pass.symbols.next = next_symbol;
+
+    const bytes_before = counting.allocated_bytes;
+    var program_usage = try ProgramProcedureUsage.collect(pass.allocator, pass.program);
+    defer program_usage.deinit();
+    var usage = try pass.localizeSingleUseTailRecursiveWorkers(original_fn_count, &program_usage);
+    defer usage.deinit();
+    const bytes = counting.allocated_bytes - bytes_before;
+
+    // Every worker was localized into its root as a join point.
+    for (roots) |root| {
+        const body = switch (program.getFn(root).body) {
+            .roc => |body| body,
+            .hosted => return error.TestUnexpectedResult,
+        };
+        try std.testing.expect(program.getExpr(body).data == .join_point);
+    }
+    return bytes;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13499
+// Localizing K single-use tail-recursive workers must cost work linear in the
+// program, not a fresh whole-program procedure-use walk after every worker.
+// Doubling the workers (and with them the program) may at most about double
+// the work: the increase from 16 to 32 workers may be at most 2.5 times the
+// increase from 8 to 16. A whole-program rescan per worker makes the work
+// quadratic, so that ratio approaches 4.
+test "issue 13499: localizing single-use tail-recursive workers does linear work" {
+    const small = try localizationAllocatedBytesForTest(8);
+    const medium = try localizationAllocatedBytesForTest(16);
+    const large = try localizationAllocatedBytesForTest(32);
+    try std.testing.expect(medium > small);
+    try std.testing.expect(large > medium);
+    if ((large - medium) * 2 > (medium - small) * 5) {
+        std.debug.print("localization bytes: 8 workers={d} 16 workers={d} 32 workers={d}\n", .{ small, medium, large });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Whether a moved body that keeps (or drops) its reference into a mutually
+/// recursive pair leaves the pair reached, checked against a fresh count. A
+/// root calls `caller`, whose one call is to `callee`, whose body calls
+/// `first`; `first` and `second` call each other.
+fn movedBodyReachForTest(moved_keeps_reference: bool) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const unit_ty = try program.types.add(.zst);
+    var fns: [5]Ast.FnId = undefined;
+    for (&fns, 0..) |*fn_id, index| {
+        fn_id.* = try program.addFn(.{
+            .shapes = program.finishFnShapes(.{}),
+            .symbol = @fromBackingInt(@intCast(1 + index)),
+            .args = Ast.Span(Ast.TypedLocal).empty(),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) },
+            .ret = unit_ty,
+        });
+    }
+    const root, const caller, const callee, const first, const second = fns;
+    const calls = [_][2]Ast.FnId{ .{ root, caller }, .{ caller, callee }, .{ callee, first }, .{ first, second }, .{ second, first } };
+    var bodies: [calls.len]Ast.ExprId = undefined;
+    for (calls, &bodies) |edge, *body| {
+        body.* = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = edge[1] },
+            .args = Ast.Span(Ast.ExprId).empty(),
+        } } });
+        var owner = program.getFn(edge[0]);
+        owner.body = .{ .roc = body.* };
+        program.setFn(edge[0], owner);
+    }
+    try program.addRoot(.{
+        .fn_id = root,
+        .request = .{
+            .order = 0,
+            .module_idx = 0,
+            .kind = .dev_expr,
+            .source = undefined, // Use counting never reads a root's checked source.
+            .checked_type = undefined, // Use counting never reads a root's checked type.
+            .abi = .roc,
+            .exposure = .private,
+        },
+        .owner = .first,
+    });
+
+    var usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer usage.deinit();
+    try std.testing.expect(usage.reached.isSet(@backingInt(second)));
+
+    // The callee's body moves to its call site; it calls `first` again only
+    // when the move keeps that reference.
+    const call_expr = bodies[1];
+    try program.setExprData(call_expr, if (moved_keeps_reference) .{ .call_proc = .{
+        .callee = .{ .lifted = first },
+        .args = Ast.Span(Ast.ExprId).empty(),
+    } } else .unit);
+    try usage.moveCalledBody(&program, callee, caller, call_expr, bodies[2], call_expr);
+    try usage.verifyFresh(&program);
+
+    try std.testing.expect(!usage.reached.isSet(@backingInt(callee)));
+    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(first)));
+    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(second)));
+    const first_use = usage.use(&program, first);
+    if (moved_keeps_reference) {
+        try std.testing.expectEqual(@as(usize, 2), first_use.external_calls);
+        try std.testing.expectEqual(@as(?Ast.FnId, first), usage.use(&program, second).external_call_owner);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), first_use.external_calls);
+        try std.testing.expectEqual(@as(usize, 0), usage.use(&program, second).external_calls);
+    }
+}
+
+test "moving a body that drops its only reference to a recursive pair unreaches the pair" {
+    try movedBodyReachForTest(false);
+}
+
+test "moving a body that keeps its reference to a recursive pair keeps the pair reached" {
+    try movedBodyReachForTest(true);
 }

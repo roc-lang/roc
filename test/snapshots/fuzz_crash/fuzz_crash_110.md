@@ -35,7 +35,7 @@ TYPE MISMATCH - fuzz_crash_110.md:1:61:1:62
 		(document
 			(source-region (file "fuzz_crash_110.md") (start 1 61) (end 1 62) (annotation error) (line-text "R000ee(k):=[No0e(R000ee(o))].{e={||{match 0{R000ee.No0e(0)=>0}}()}}"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "fuzz_crash_110.md") (start 1 36) (end 1 66) (annotation error) (line-text "R000ee(k):=[No0e(R000ee(o))].{e={||{match 0{R000ee.No0e(0)=>0}}()}}"))
 			(line-break)
@@ -106,7 +106,7 @@ R000ee(k) := [No0e(R000ee(o))].{
 		(e-block
 			(e-lambda
 				(args)
-				(e-call (constraint-fn-var 250)
+				(e-runtime-error (tag "erroneous_value_expr")
 					(e-block
 						(e-runtime-error (tag "erroneous_value_expr")))))))
 	(s-nominal-decl

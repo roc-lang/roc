@@ -42,7 +42,7 @@ MISSING METHOD - statement_reassign_requirement.md:13:7:13:11
 			(line-break)
 			(source-region (file "statement_reassign_requirement.md") (start 2 14) (end 2 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -91,7 +91,7 @@ MISSING METHOD - statement_reassign_requirement.md:13:7:13:11
 			(line-break)
 			(source-region (file "statement_reassign_requirement.md") (start 11 14) (end 11 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -221,7 +221,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 253)
+						(e-dispatch-call (method "plus") (constraint-fn-var 250)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -252,7 +252,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 300)
+						(e-dispatch-call (method "plus") (constraint-fn-var 293)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))

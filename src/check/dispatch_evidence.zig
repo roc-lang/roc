@@ -104,6 +104,13 @@ pub const EvidenceParam = struct {
     path_node: collections.OptionalU32 = .none,
     path_len: u32 = 0,
 
+    /// The value the requirement's method is called on: for a requirement a
+    /// row variable holds about the record or tag union that row ends, that
+    /// value; otherwise the dispatcher (design.md "Methods On Open Rows").
+    pub fn receiver(self: EvidenceParam) Var {
+        return self.constraint.openRowValue() orelse self.dispatcher_var;
+    }
+
     pub const Source = union(enum) {
         scheme_callable,
         /// Exact checked expression whose dispatch constraint introduced the
@@ -701,13 +708,9 @@ fn pushTagChildren(
     try pushChildren(gpa, scratch, entry);
 }
 
-/// The record or tag union a row variable's requirement is about: its
-/// method's first argument.
+/// The record or tag union a row variable's requirement is about.
 fn openRowValueRoot(store: *const types_mod.Store, constraint: StaticDispatchConstraint) ?Var {
-    const func = store.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = store.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return store.resolveVar(args[0]).var_;
+    return store.resolveVar(constraint.openRowValue() orelse return null).var_;
 }
 
 fn emitConstraints(
@@ -755,7 +758,7 @@ fn emitConstraints(
             const param_index = existing.?;
             const param = &out.items[param_index];
             const callable = store.resolveVar(constraint.fn_var).var_;
-            if (callable != store.resolveVar(param.constraint.fn_var).var_) {
+            if (!store.callableHasRoot(param.constraint.fn_var, callable)) {
                 if (try scratch.recordContractClass(gpa, param_index, callable)) {
                     try scratch.contract_entries.append(gpa, .{ .param = param_index, .constraint = constraint });
                     param.contract_len += 1;

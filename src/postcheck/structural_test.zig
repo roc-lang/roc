@@ -738,7 +738,7 @@ test "Monotype indirect calls retain graph-native function provenance" {
     try std.testing.expect(direct_prepare < direct_complete);
     const prepare_source = sourceSliceBetween(lower_source, "fn stepPrepareArgs(", "fn stepRelate(");
     try expectContains(prepare_source, "if (direct_call) {");
-    try expectContains(prepare_source, ".relate = .{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] }");
+    try expectContains(prepare_source, "evidenceCallBoxed(self, .relate, RelateTask{ .expr = ExprSite.read(task.checked_exprs[task.index]), .expected_node = task.nodes[task.index] })");
     try expectContains(prepare_source, ".draft_nested = .{ .ctx = self, .expr = expr, .request_fn_node = request_fn_node }");
 }
 
@@ -764,7 +764,7 @@ test "Monotype open specialization lookup covers the complete function interface
         try expectContains(lookup_source, "if (selection.selected()) |raw_spec|");
         try expectNotContains(lookup_source, "functionInterfaceAnchor");
     }
-    try expectContains(template_source, "template_spec_lookup.openPairs(lookup_prefix)");
+    try expectContains(template_source, "template_spec_lookup.openPairs(prefix)");
     try expectContains(template_source, "if (open_pairs.len != 0)");
     try expectContains(template_source, ".interface_roots = interface_roots.items");
     try expectContains(template_source, "template_specs_by_template.get(template_ref)");
@@ -1106,8 +1106,8 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn exprImpossibilityProof(",
     );
     try expectContains(current_proof, "self.function_entry_demand_guards.len");
-    try expectContains(current_proof, "combined = try self.anyImpossibilityProof(&.{ combined, frame.proof })");
-    try expectContains(current_proof, "return try self.anyImpossibilityProof(&.{ combined, expression_proof })");
+    try expectContains(current_proof, "combined = try self.anyTwoImpossibilityProofs(combined, frame.proof)");
+    try expectContains(current_proof, "return try self.anyTwoImpossibilityProofs(combined, expression_proof)");
     try expectNotContains(current_proof, "std.ArrayList");
 
     const frame_addresses = sourceSliceBetween(
@@ -1116,7 +1116,7 @@ test "Monotype inspect-only unresolved values defer until final graph sealing" {
         "fn runtimeDemandGuardsForPattern(",
     );
     try expectNotContains(frame_addresses, "function_entry_demand_guards");
-    try expectContains(lower_source, "child.function_entry_demand_guards = self.function_entry_demand_guards");
+    try expectContains(lower_source, ".function_entry_demand_guards = self.function_entry_demand_guards");
     try expectContains(lower_source, "child.function_entry_demand_guards = &.{}");
 
     const seal_source = sourceSliceBetween(

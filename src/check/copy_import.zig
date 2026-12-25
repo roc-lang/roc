@@ -129,6 +129,11 @@ const Fill = struct {
     annotation_tag_union: bool,
     uncommitted_tag_tail: bool,
     requires_tag_row: bool,
+    requires_record_row: bool,
+    /// The tags a non-exhaustive declaration does not list yet are missing
+    /// from a row in every module (design.md "Non-Exhaustive Nominal Tag
+    /// Unions").
+    unlisted_tags_tail: bool,
 };
 
 const IdentityResult = enum { flex, rigid };
@@ -182,7 +187,7 @@ const IdentityFrame = struct {
     parts_base: u32 = 0,
     part_idx: u32 = 0,
     pending: StaticDispatchConstraint = undefined,
-    stage: enum { head, await_fn, parts, await_part, await_item, finish_constraint, finish } = .head,
+    stage: enum { head, await_fn, await_value, parts, await_part, await_item, finish_constraint, finish } = .head,
 };
 
 const AliasFrame = struct {
@@ -391,6 +396,8 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
         .annotation_tag_union = resolved.desc.flags.annotation_tag_union,
         .uncommitted_tag_tail = resolved.desc.flags.uncommitted_tag_tail,
         .requires_tag_row = resolved.desc.flags.requires_tag_row,
+        .requires_record_row = resolved.desc.flags.requires_record_row,
+        .unlisted_tags_tail = ctx.source_store.isUnlistedTagsTail(source_var),
     };
 
     // NOTE: a copied var whose content is a flex carrying a literal-conversion
@@ -561,8 +568,10 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
             .annotation_tag_union = fill.annotation_tag_union,
             .uncommitted_tag_tail = fill.uncommitted_tag_tail,
             .requires_tag_row = fill.requires_tag_row,
+            .requires_record_row = fill.requires_record_row,
         },
     });
+    if (fill.unlisted_tags_tail) try ctx.dest_store.markUnlistedTagsTail(fill.placeholder);
     try ctx.scratch.values.append(ctx.allocator, fill.placeholder);
 }
 
@@ -603,13 +612,18 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.pending.fn_name = try ctx.copyIdent(source_constraint.fn_name);
                 // Pool indexes name the source store's entries; the copy
                 // re-pools its own.
-                frame.pending.interpolation = .none;
+                frame.pending.extra = .ofNumeral(.none);
                 frame.stage = .await_fn;
                 if (!try request(ctx, source_constraint.fn_var)) return false;
             },
             .await_fn => {
                 frame.pending.fn_var = machine.values.pop().?;
-                if (frame.source_constraints[frame.idx].interpolation == .none) {
+                if (frame.source_constraints[frame.idx].openRowValue()) |value| {
+                    frame.stage = .await_value;
+                    if (!try request(ctx, value)) return false;
+                    continue;
+                }
+                if (frame.source_constraints[frame.idx].interpolationIdx() == .none) {
                     frame.stage = .finish_constraint;
                     continue;
                 }
@@ -617,8 +631,12 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                 frame.part_idx = 0;
                 frame.stage = .parts;
             },
+            .await_value => {
+                frame.pending.extra = .ofOpenRowValue(machine.values.pop().?);
+                frame.stage = .finish_constraint;
+            },
             .parts => {
-                const metadata = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation);
+                const metadata = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx());
                 const source_parts = ctx.source_store.sliceInterpolationParts(metadata.interpolated_parts);
                 if (frame.part_idx < source_parts.len) {
                     frame.stage = .await_part;
@@ -630,7 +648,7 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
             },
             .await_part => {
                 const source_parts = ctx.source_store.sliceInterpolationParts(
-                    ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation).interpolated_parts,
+                    ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx()).interpolated_parts,
                 );
                 try machine.pending_parts.append(ctx.allocator, .{
                     .var_ = machine.values.pop().?,
@@ -645,17 +663,17 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
                     machine.pending_parts.items[frame.parts_base..],
                 );
                 machine.pending_parts.items.len = frame.parts_base;
-                frame.pending.interpolation = try ctx.dest_store.appendInterpolationMetadata(.{
-                    .expr_region = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolation).expr_region,
+                frame.pending.extra = .ofInterpolation(try ctx.dest_store.appendInterpolationMetadata(.{
+                    .expr_region = ctx.source_store.getInterpolationMetadata(frame.source_constraints[frame.idx].interpolationIdx()).expr_region,
                     .item_var = dest_item_var,
                     .interpolated_parts = dest_parts_range,
                     .regions = .imported,
-                });
+                }));
                 frame.stage = .finish_constraint;
             },
             .finish_constraint => {
                 if (ctx.source_store.constraintNumeralInfo(frame.source_constraints[frame.idx])) |info| {
-                    frame.pending.numeral = try ctx.dest_store.appendNumeralInfo(info);
+                    frame.pending.extra = .ofNumeral(try ctx.dest_store.appendNumeralInfo(info));
                 }
                 // A copy of a derived `map`/`map!` relation's callable joins
                 // the relation.
@@ -1026,18 +1044,18 @@ fn ensureNominalDeclCopied(
 }
 
 /// Ensure the destination store has a declaration-table entry for the nominal
-/// declaration at `statement` in the source module env, keyed under the source
-/// module's own identity rebased into the destination env. No-op when the
-/// source store has no entry for that statement (e.g. an alias declaration) or
-/// when the destination already has one.
+/// declaration at each of `statements` in the source module env, keyed under
+/// the source module's own identity rebased into the destination env. A
+/// statement the source store has no entry for (e.g. an alias declaration), or
+/// the destination already has one for, copies nothing.
 ///
 /// Newly created destination vars are recorded in `var_mapping`; the caller
 /// owns follow-up bookkeeping for them (regions, worklists), exactly as with
 /// `copyVar`.
-pub fn ensureNominalDeclForStatement(
+pub fn ensureNominalDeclsForStatements(
     source_store: *const TypesStore,
     dest_store: *TypesStore,
-    statement: u32,
+    statements: []const u32,
     var_mapping: *VarMapping,
     source_env: *const ModuleEnv,
     dest_env: *ModuleEnv,
@@ -1055,13 +1073,15 @@ pub fn ensureNominalDeclForStatement(
     defer ctx.deinit();
 
     const source_origin = source_env.selfModuleIdentity();
-    const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse return;
-    const translated_origin = try ctx.copyOriginModule(source_origin);
-    if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) return;
+    for (statements) |statement| {
+        const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse continue;
+        const translated_origin = try ctx.copyOriginModule(source_origin);
+        if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) continue;
 
-    const frames_base = ctx.scratch.frames.items.len;
-    try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
-    try drive(&ctx, frames_base);
+        const frames_base = ctx.scratch.frames.items.len;
+        try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
+        try drive(&ctx, frames_base);
+    }
 }
 
 /// Reserve one declaration-table entry (formals + backing template) in the

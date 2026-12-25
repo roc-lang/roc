@@ -59,6 +59,9 @@ pub const State = struct {
     /// The merge of the binders the match reassigns, restored before each
     /// branch body and guard.
     merge: ?body_mod.MergeId,
+    /// For each guarded branch's guard and body, the locals holding the
+    /// versions its guard leaves of the merged binders it reassigns.
+    guard_versions: collections.DenseMapUnmanaged(bodies_mod.ExprId, []const body_mod.GuardVersion) = .empty,
     /// The hole the decision tree goes into.
     remainder: CFStmtId,
     /// The checked site a match lowered in a compile-time root's own body
@@ -66,6 +69,9 @@ pub const State = struct {
     /// exhaustiveness; null where no branch matching is a plain runtime
     /// error.
     comptime_failure: ?ComptimeFailure = null,
+    /// Whether the reuse allocation is unconsumed after the scrutinee,
+    /// where every branch body starts (`Builder.reuse_available`).
+    reuse_start: bool,
 
     /// The type of each occurrence local.
     occ_types: collections.DenseMapUnmanaged(LocalId, TypeId) = .empty,
@@ -315,15 +321,22 @@ pub const Ctx = struct {
 
     pub fn tagVariantCount(self: Ctx, ty: types.TypeId) ?u32 {
         if (self.isBool(ty) catch invariant("out of memory reading a tag pattern's type")) return 2;
-        const structural = self.b.structuralType(ty) catch invariant("out of memory reading a tag pattern's type");
-        if (!(self.b.closed(structural) catch invariant("out of memory reading a tag pattern's type"))) return null;
+        if (!(self.tagsKnown(ty) catch invariant("out of memory reading a tag pattern's type"))) return null;
         return @intCast((self.unionTags(ty) catch invariant("out of memory reading a tag pattern's type")).len);
     }
 
     pub fn tagTestKind(self: Ctx, ty: types.TypeId) match_tree.TestKind {
-        const structural = self.b.structuralType(ty) catch invariant("out of memory reading a tag pattern's type");
-        // A union a body knows only by its descriptor is tested by name.
-        return if (self.b.closed(structural) catch invariant("out of memory reading a tag pattern's type")) .tag else .tag_name;
+        // A union whose tags this worker knows is switched on by its
+        // discriminant; one whose row only its descriptor knows is tested
+        // by name.
+        return if (self.tagsKnown(ty) catch invariant("out of memory reading a tag pattern's type")) .tag else .tag_name;
+    }
+
+    /// Whether this worker knows every tag of the union `ty` and its
+    /// discriminant: its representation is closed, or its row is, so its
+    /// discriminants are the constants `Builder.tagIndex` gives.
+    fn tagsKnown(self: Ctx, ty: types.TypeId) Allocator.Error!bool {
+        return try self.b.closed(try self.b.structuralType(ty)) or try self.b.rowClosedUnion(ty) != null;
     }
 
     pub fn recordRest(self: Ctx, pat: PatternId, _: types.TypeId) Allocator.Error!?SubPat {
@@ -526,13 +539,10 @@ pub const Ctx = struct {
         return try self.b.store.addCFStmt(try ComptimeFailure.terminal(self.state.comptime_failure, self.b.store), self.b.origin(.lowering_glue));
     }
 
-    pub fn lirLocalForOcc(self: Ctx, step: match_tree.Step, ty: types.TypeId, parent: ?LIR.LocalId) Allocator.Error!LIR.LocalId {
+    pub fn lirLocalForOcc(self: Ctx, step: match_tree.Step, ty: types.TypeId) Allocator.Error!LIR.LocalId {
         const local = if (try self.b.closed(ty))
             try self.b.localOf(ty, .frame)
         else switch (step) {
-            // A dynamic nominal is its backing, read through its own
-            // descriptor.
-            .nominal_backing => parent.?,
             // Components of a dynamic value are views of its storage.
             .field, .tag_payload => try self.b.localOf(ty, .view),
             .root, .callable_payload, .list_elem_front, .list_elem_back, .list_rest, .str_capture, .record_rest, .retype => try self.b.localOf(ty, .frame),
@@ -562,7 +572,16 @@ pub const Ctx = struct {
     }
 
     pub fn readDiscriminant(self: Ctx, disc: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
-        return try self.b.store.addCFStmt(.{ .assign_ref = .{ .target = disc, .op = LIR.RefOp.discriminant(source), .next = next } }, self.b.origin(.source));
+        const union_ty = try self.b.structuralType(self.occType(source));
+        if (try self.b.closed(union_ty)) {
+            return try self.b.store.addCFStmt(.{ .assign_ref = .{ .target = disc, .op = LIR.RefOp.discriminant(source), .next = next } }, self.b.origin(.source));
+        }
+        // A union known by its descriptor whose row is closed: its
+        // discriminant reads through the descriptor, and its arms switch on
+        // the row's constant positions.
+        const start = try self.b.beginBackward();
+        try self.b.emitDyn(disc, .{ .tag_discriminant = .{ .base = source, .desc = try self.b.descOf(union_ty) } });
+        return try self.b.endBackward(start, next);
     }
 
     pub fn readField(self: Ctx, dest: LIR.LocalId, ty: types.TypeId, source: LIR.LocalId, index: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
@@ -644,16 +663,11 @@ pub const Ctx = struct {
         return try self.b.endBackward(start, next);
     }
 
-    pub fn readNominalBacking(self: Ctx, dest: LIR.LocalId, _: types.TypeId, source: LIR.LocalId, _: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
-        if (dest == source) return next;
-        return try self.b.store.addCFStmt(.{ .assign_ref = .{ .target = dest, .op = LIR.RefOp.local(source), .next = next } }, self.b.origin(.source));
-    }
-
     /// The fields of `source` a record pattern does not name, as the rest
-    /// record of type `ty` (`adapt` moves them by its plan).
+    /// record of type `ty` (`Builder.emitRecordRest`).
     pub fn readRecordRest(self: Ctx, dest: LIR.LocalId, ty: types.TypeId, source: LIR.LocalId, source_ty: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const start = try self.b.beginBackward();
-        try self.b.emitAdapt(dest, source, source_ty, ty);
+        try self.b.emitRecordRest(dest, source, source_ty, ty);
         return try self.b.endBackward(start, next);
     }
 

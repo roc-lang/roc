@@ -114,12 +114,8 @@ const SnapshotError =
     std.Io.File.Writer.Error ||
     error{
         BuiltinModuleLeakedInSnapshots,
-        BufferTooSmall,
         CacheRoundTripValidationFailed,
-        CacheVersionHashMismatch,
-        CorruptSerializedModuleEnv,
         ErrFinalizingHTMLWriter,
-        InvalidMagicNumber,
         MissingBuiltinModule,
         MonoFormattingFailed,
         MonoValidationFailed,
@@ -1191,7 +1187,7 @@ fn processSnapshotContent(
         defer allocator.free(cache_data);
 
         // Deserialize back
-        var loaded_cache = try CacheModule.fromMappedMemory(cache_data);
+        var loaded_cache = CacheModule.fromMappedMemory(cache_data);
 
         // Create arena for restore operation to handle temporary allocations
         var restore_arena = base.SingleThreadArena.init(allocator);
@@ -3944,7 +3940,7 @@ fn processDevObjectSnapshot(
             }
 
             const target_usize = base.target.TargetUsize.fromPtrBitWidth(target.ptrBitWidth());
-            const build_roots = try lir.CheckedPipeline.selectPlatformExportRoots(allocator, root_artifact.root_requests.runtime_requests.items());
+            const build_roots = try lir.CheckedPipeline.selectPlatformExportRoots(allocator, root_artifact.root_requests.runtimeRequests());
             defer allocator.free(build_roots);
 
             var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -4455,6 +4451,37 @@ fn compileSnapshotReplInspectedModule(
     return eval_mod.test_helpers.lowerInspectedProgram(allocator, app_io, resources);
 }
 
+/// Compile a REPL module whose runtime root is its top-level definition
+/// `root_name`.
+fn compileSnapshotReplNamedRootModule(
+    allocator: Allocator,
+    source: []const u8,
+    root_name: []const u8,
+    config: *const Config,
+) SnapshotError!eval_mod.test_helpers.CompiledProgram {
+    const pre_published_builtin: ?eval_mod.test_helpers.PrePublishedBuiltin = if (config.builtin_modules_ref) |bm| .{
+        .env = bm.builtin_module.env,
+        .indices = bm.builtin_indices,
+        .artifact = &bm.checked_artifact,
+    } else null;
+    var resources = try eval_mod.test_helpers.parseAndCanonicalizeNamedRootModuleWithBuiltin(
+        allocator,
+        app_io,
+        source,
+        root_name,
+        pre_published_builtin,
+    );
+
+    // As in `compileSnapshotReplInspectedModule`, entries with checker errors
+    // render those diagnostics instead of evaluating.
+    if (snapshotReplResourcesHaveErrors(&resources)) {
+        resources.deinit(allocator);
+        return error.TypeCheckError;
+    }
+
+    return eval_mod.test_helpers.lowerInspectedProgram(allocator, app_io, resources);
+}
+
 fn snapshotReplProblemIsError(problem: check.problem.Problem) bool {
     const tag = std.meta.activeTag(problem);
     return tag != .effectful_function_name and
@@ -4499,19 +4526,12 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.BadSectionHeader,
         error.BitcodeParseError,
         error.BrokenPipe,
-        error.BufferTooSmall,
-        error.BuiltinArtifactVersionMismatch,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.BuiltinModuleLeakedInSnapshots,
         error.CacheRoundTripValidationFailed,
-        error.CacheVersionHashMismatch,
         error.Canceled,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
-        error.CorruptArtifact,
-        error.CorruptBuiltinArtifact,
-        error.CorruptEmbeddedBuiltins,
-        error.CorruptSerializedModuleEnv,
         error.Crash,
         error.CreateFileMappingFailed,
         error.CurrentDirUnlinked,
@@ -4543,7 +4563,6 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.InvalidHandle,
         error.InvalidHostedFunctionSignature,
         error.InvalidLirImage,
-        error.InvalidMagicNumber,
         error.InvalidNodeType,
         error.InvalidNullByteInPath,
         error.InvalidUrl,
@@ -4605,7 +4624,6 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.ShmUnlinkFailed,
         error.SnapshotValidationFailed,
         error.SocketUnconnected,
-        error.StaleEmbeddedBuiltins,
         error.StreamTooLong,
         error.Streaming,
         error.SymLinkLoop,
@@ -4856,22 +4874,24 @@ fn snapshotReplExpressionStep(
     config: *const Config,
     statement_body: bool,
 ) SnapshotError![]const u8 {
-    const main_source = if (statement_body)
-        try std.fmt.allocPrint(allocator, "main = {{\n    {s}\n}}", .{input})
-    else
-        try std.fmt.allocPrint(allocator, "main = {s}", .{input});
-    defer allocator.free(main_source);
+    const definitions = try buildSnapshotReplModuleSource(allocator, session, null, null);
+    defer allocator.free(definitions);
 
-    const source = try buildSnapshotReplModuleSource(
+    // The input becomes a top-level value, and a second definition inspects
+    // it. Neither name occurs in the session's definitions or the input, so
+    // neither can shadow a user definition or be referred to by the input.
+    const value_name = parse.ReplRootName.fresh(&.{ definitions, input });
+    const root_name = parse.ReplRootName.fresh(&.{ definitions, input, value_name.slice() });
+    const value_open, const value_close = if (statement_body) .{ "{\n    ", "\n}" } else .{ "", "" };
+    const source = try std.fmt.allocPrint(
         allocator,
-        session,
-        .{ .kind = .value, .name = "main" },
-        main_source,
+        "{s}{s} = {s}{s}{s}\n{s} = || Str.inspect(({{ roc_eval_main: {s} }}).roc_eval_main)\n",
+        .{ definitions, value_name.slice(), value_open, input, value_close, root_name.slice(), value_name.slice() },
     );
     defer allocator.free(source);
 
     const use_expr_fallback = !statement_body and session.definitions.items.len == 0;
-    var compiled = compileSnapshotReplInspectedModule(allocator, source, config) catch |err| {
+    var compiled = compileSnapshotReplNamedRootModule(allocator, source, root_name.slice(), config) catch |err| {
         if (!isTypeCheckError(err)) return try std.fmt.allocPrint(allocator, "{s}", .{@errorName(err)});
 
         const module_problems = renderSnapshotReplTypeProblems(allocator, .module, source, config) catch |render_err| {
@@ -5364,7 +5384,7 @@ test "snapshot CSS covers every diagnostic annotation class" {
 
 test "snapshot diagnostic sections preserve semantics and render HTML" {
     const gpa = std.testing.allocator;
-    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error);
+    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error, .source);
     defer report.deinit();
     try report.document.addReflowingText("Compare <left> & right.");
     var reports = std.array_list.Managed(reporting.Report).init(gpa);
@@ -5393,7 +5413,7 @@ test "snapshot diagnostic sections preserve semantics and render HTML" {
 
 test "snapshot reporting sections populate both outputs including empty reports" {
     const gpa = std.testing.allocator;
-    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error);
+    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error, .source);
     defer report.deinit();
     try report.document.addReflowingText("Compare <left> & right.");
     var reports = std.array_list.Managed(reporting.Report).init(gpa);

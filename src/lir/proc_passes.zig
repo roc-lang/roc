@@ -16,11 +16,13 @@ const Trmc = @import("trmc.zig");
 const PruneJoinParams = @import("prune_join_params.zig");
 const ScalarizeJoins = @import("scalarize_joins.zig");
 const LoopAppendPromote = @import("loop_append_promote.zig");
+const OwnedQueryGate = @import("owned_query_gate.zig");
 const RangeProve = @import("range_prove.zig");
 const BoxReuse = @import("box_reuse.zig");
 const TagCaseFusion = @import("tag_case_fusion.zig");
 const BranchExpectation = @import("branch_expectation.zig");
 const KnownTagJump = @import("known_tag_jump.zig");
+const PassDump = @import("pass_dump.zig");
 
 const Allocator = std.mem.Allocator;
 const LIR = core.LIR;
@@ -43,13 +45,23 @@ pub const Phase = enum {
 pub const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 
 /// Phases a segment may hold several of: none reads another procedure's
-/// body, allocates fresh join identities, or prepares layouts from an
-/// earlier phase's output, so running them one after another on one shard
-/// gives each the input the commit of the phase before it would.
+/// body or prepares layouts from an earlier phase's output, so running them
+/// one after another on one shard gives each the input the commit of the
+/// phase before it would. The fresh joins a phase allocates continue from
+/// the segment's boundary on the shard, and the ordered commit rebases every
+/// one of them, whichever phase allocated it.
 pub fn fusible(phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation, .trmc, .scalarize, .prune_join_params => true,
-        .tag_fusion, .loop_append, .range, .box_reuse => false,
+        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
+        .loop_append => false,
+    };
+}
+
+/// Whether a phase allocates fresh join identities.
+fn allocatesJoins(phase: Phase) bool {
+    return switch (phase) {
+        .trmc, .tag_fusion, .range => true,
+        .branch_expectation, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
 
@@ -179,6 +191,9 @@ const TaskContext = struct {
     /// Static data reads the compile-time value guards will guard; see
     /// `runSegmentTimed`.
     guarded_reads: ?*const std.DynamicBitSetUnmanaged = null,
+    /// Shared bottom-up call-graph summary for `list_owned_unique` gating
+    /// during `.loop_append`.
+    owned_gate_callees: ?*const OwnedQueryGate.CalleeSummary = null,
     shard: ?LirStore = null,
     failed: bool = false,
     completed: bool = false,
@@ -221,7 +236,15 @@ const TaskContext = struct {
             // if it would rewrite anything.
             if (!admitted and (builtin.mode != .debug or changed)) continue;
             const started: i96 = if (self.timing) |active| active.now() else 0;
+            const dump_pre: ?[]u8 = if (PassDump.enabled()) PassDump.procText(std.heap.page_allocator, &shard, self.layouts, self.proc) else null;
             try self.runPhase(&shard, phase, &next_join, scratch_allocator, lane);
+            if (dump_pre) |pre| {
+                defer std.heap.page_allocator.free(pre);
+                if (PassDump.procText(std.heap.page_allocator, &shard, self.layouts, self.proc)) |post| {
+                    defer std.heap.page_allocator.free(post);
+                    PassDump.phase(@tagName(phase), self.proc, pre, post);
+                }
+            }
             if (self.timing) |active| active.lanes[lane_id].ns[@backingInt(phase)] +|= active.since(started);
             self.ran |= phaseMask(phase);
             const now_changed = shard.procRewriteChanged();
@@ -245,18 +268,23 @@ const TaskContext = struct {
         };
         switch (phase) {
             .branch_expectation => try BranchExpectation.runProc(shard, self.proc, scratch_allocator),
-            .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane)),
+            .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane), next_join),
             .tag_fusion => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
-                try TagCaseFusion.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                // Fusion rewrites tags that jumps carry into joins with
+                // parameters; known-tag jumps also fold a switch on a tag
+                // bound once, which needs no join.
+                if (shard.getProcSpecImmediate(self.proc).shapes.join_param) {
+                    try TagCaseFusion.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, &joins, analysis.?);
+                }
                 try KnownTagJump.runProc(shard, self.proc, scratch_allocator, &joins);
                 next_join.* = joins.next_join_point;
             },
             .prune_join_params => try PruneJoinParams.runProc(shard, self.proc, scratch_allocator, self.guarded_reads),
             .scalarize => try ScalarizeJoins.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(ScalarizeJoins.LaneScratch, lane)),
-            .loop_append => try LoopAppendPromote.runProcInLane(shard, self.layouts, self.proc, try laneScratch(LoopAppendPromote.LaneScratch, lane), analysis.?),
+            .loop_append => try LoopAppendPromote.runProcInLane(shard, self.layouts, self.proc, try laneScratch(LoopAppendPromote.LaneScratch, lane), analysis.?, self.owned_gate_callees),
             .range => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();
@@ -394,13 +422,24 @@ pub fn runSegmentTimed(
     if (timing) |active| active.prepare_ns[leader] +|= active.since(segment_started);
     if (contexts.items.len == 0) return;
 
-    // Only the coordinator scans the phase's identity domain. Workers reserve
-    // fresh joins above this boundary; ordered commit rebases only those IDs.
-    // A segment of several phases allocates none.
-    const first_fresh_join = switch (phases[0]) {
-        .tag_fusion, .range => BodyClone.firstFreshJoinPoint(store),
-        .branch_expectation, .trmc, .prune_join_params, .scalarize, .loop_append, .box_reuse => 0,
-    };
+    const has_loop_append = for (phases) |phase| {
+        if (phase == .loop_append) break true;
+    } else false;
+    var owned_gate_callees: ?OwnedQueryGate.CalleeSummary = if (has_loop_append)
+        try OwnedQueryGate.CalleeSummary.init(store, allocator)
+    else
+        null;
+    defer if (owned_gate_callees) |*summary| summary.deinit(allocator);
+    if (owned_gate_callees) |*summary| {
+        for (contexts.items) |*context| context.owned_gate_callees = summary;
+    }
+
+    // Only the coordinator scans the segment's identity domain. Workers
+    // reserve fresh joins above this boundary; ordered commit rebases only
+    // those IDs.
+    const first_fresh_join = for (phases) |phase| {
+        if (allocatesJoins(phase)) break BodyClone.firstFreshJoinPoint(store);
+    } else 0;
     for (contexts.items) |*context| context.first_fresh_join = first_fresh_join;
     const prefix = store.captureBodyPrefix();
     const layout_count = layouts.layoutCount();
@@ -533,7 +572,7 @@ fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
         .trmc => shapes.self_call,
         .loop_append => shapes.loop,
         .prune_join_params => shapes.join_param,
-        .tag_fusion => shapes.join_param and shapes.switch_stmt,
+        .tag_fusion => shapes.switch_stmt and (shapes.join_param or shapes.tag_build),
         .scalarize => shapes.join_aggregate_param or shapes.struct_build or shapes.tag_build,
         .range => shapes.checked_arithmetic or shapes.checked_division or shapes.switch_stmt or shapes.unsigned_compare or shapes.simd_concat_shift,
         .box_reuse => shapes.box_box,

@@ -18,6 +18,9 @@ pub const DeclaredTypeKind = enum(u8) {
     @"opaque",
     where_alias,
     nominal,
+    /// The body of a nominal or opaque declaration, as opposed to its header,
+    /// where a bare underscore would be a type parameter.
+    nominal_backing,
 
     /// The headline of an underscore diagnostic for this declaration.
     pub fn underscoreHeadline(self: DeclaredTypeKind) []const u8 {
@@ -26,6 +29,7 @@ pub const DeclaredTypeKind = enum(u8) {
             .where_alias => "Underscores are not allowed in where alias declarations.",
             .@"opaque" => "A bare underscore is not allowed in opaque type declarations.",
             .nominal => "A bare underscore is not allowed in nominal type declarations.",
+            .nominal_backing => "Underscores are not allowed in nominal type declarations.",
         };
     }
 
@@ -34,7 +38,7 @@ pub const DeclaredTypeKind = enum(u8) {
         return switch (self) {
             .alias, .where_alias => "Underscore In Type Alias",
             .@"opaque" => "Underscore In Opaque Type",
-            .nominal => "Underscore In Nominal Type",
+            .nominal, .nominal_backing => "Underscore In Nominal Type",
         };
     }
 };
@@ -50,6 +54,16 @@ pub const Diagnostic = union(enum) {
     pub const BindingMutability = enum(u1) {
         immutable,
         mutable,
+    };
+
+    /// How an unused binder was introduced, which decides how it can be
+    /// marked as intentionally unused.
+    pub const UnusedBinder = enum(u1) {
+        /// An ordinary binder, which can be renamed to `_name`.
+        variable,
+        /// A shorthand record field like `x` in `{ x, y }`. Its name is also
+        /// the field's label, so it is written as `x: _x` instead.
+        shorthand_record_field,
     };
 
     /// A pattern position whose binders can never be `var`s.
@@ -87,6 +101,8 @@ pub const Diagnostic = union(enum) {
     },
     ident_not_in_scope: struct {
         ident: Ident.Idx,
+        /// The resolvable name `ident` most likely misspells, or `NONE`.
+        suggestion: Ident.Idx,
         region: Region,
     },
     read_uninitialized_var: struct {
@@ -220,6 +236,22 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     var_across_function_boundary: struct {
+        region: Region,
+    },
+    /// The left side of a var update call (`x->f(args)`) names a binding
+    /// that is not a `var`.
+    var_update_call_target_immutable: struct {
+        ident: Ident.Idx,
+        region: Region,
+    },
+    /// The left side of a var update call is a field access
+    /// (`$r.field->f(args)`); the call updates a whole `var` binding.
+    var_update_call_target_field: struct {
+        region: Region,
+    },
+    /// The left side of a var update call is an expression other than a
+    /// name or a field access.
+    var_update_call_target_not_binding: struct {
         region: Region,
     },
     shadowing_warning: struct {
@@ -426,6 +458,7 @@ pub const Diagnostic = union(enum) {
     },
     unused_variable: struct {
         ident: Ident.Idx,
+        binder: UnusedBinder,
         region: Region,
     },
     used_underscore_variable: struct {
@@ -460,6 +493,11 @@ pub const Diagnostic = union(enum) {
         region: Region,
     },
     break_outside_loop: struct {
+        region: Region,
+    },
+    /// An `expect!` written anywhere but the top level of a module or of a
+    /// module-visible associated block.
+    effectful_expect_not_top_level: struct {
         region: Region,
     },
     infinite_loop_never_exits: struct {
@@ -571,6 +609,9 @@ pub const Diagnostic = union(enum) {
             .default_not_allowed_on_local_type_decl => |d| d.region,
             .record_default_reference_cycle => |d| d.region,
             .var_across_function_boundary => |d| d.region,
+            .var_update_call_target_immutable => |d| d.region,
+            .var_update_call_target_field => |d| d.region,
+            .var_update_call_target_not_binding => |d| d.region,
             .shadowing_warning => |d| d.region,
             .binding_name_does_not_match_mutability => |d| d.region,
             .var_in_binder_pattern => |d| d.region,
@@ -618,6 +659,7 @@ pub const Diagnostic = union(enum) {
             .type_var_starting_with_dollar => |d| d.region,
             .underscore_in_type_declaration => |d| d.region,
             .break_outside_loop => |d| d.region,
+            .effectful_expect_not_top_level => |d| d.region,
             .infinite_loop_never_exits => |d| d.region,
             .trailing_try_suffix => |d| d.region,
             .return_outside_fn => |d| d.region,
@@ -644,7 +686,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Shadowed", "", .warning);
+        var report = try Report.init(allocator, "Type Shadowed", "", .warning, .source);
         const owned_type_name = try report.addOwnedString(type_name);
 
         try report.headline.addText("The type ");
@@ -687,7 +729,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Builtin Type Shadowed", "", .warning);
+        var report = try Report.init(allocator, "Builtin Type Shadowed", "", .warning, .source);
         const owned_type_name = try report.addOwnedString(type_name);
 
         try report.headline.addText("The type ");
@@ -711,7 +753,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Reserved Type Name", "", .runtime_error);
+        var report = try Report.init(allocator, "Reserved Type Name", "", .runtime_error, .source);
         errdefer report.deinit();
         const owned_name = try report.addOwnedString(type_name);
         try report.headline.addText("This import cannot bind ");
@@ -734,7 +776,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Parameter Conflict", "", .runtime_error);
+        var report = try Report.init(allocator, "Type Parameter Conflict", "", .runtime_error, .source);
         const owned_type_name = try report.addOwnedString(type_name);
         const owned_parameter_name = try report.addOwnedString(parameter_name);
 
@@ -782,7 +824,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Duplicate Tag", "", .runtime_error);
+        var report = try Report.init(allocator, "Duplicate Tag", "", .runtime_error, .source);
         const owned_tag_name = try report.addOwnedString(tag_name);
 
         try report.headline.addReflowingText("The tag ");
@@ -828,7 +870,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Not Found", "", .runtime_error);
+        var report = try Report.init(allocator, "File Not Found", "", .runtime_error, .build);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("The file ");
@@ -852,7 +894,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Import Error", "", .runtime_error);
+        var report = try Report.init(allocator, "File Import Error", "", .runtime_error, .build);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("Could not read the file ");
@@ -876,7 +918,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Absolute File Import", "", .runtime_error);
+        var report = try Report.init(allocator, "Absolute File Import", "", .runtime_error, .source);
 
         const owned_path = try report.addOwnedString(path);
         try report.document.addReflowingText("File imports must use a relative path, but this import uses ");
@@ -900,7 +942,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Not UTF-8", "", .runtime_error);
+        var report = try Report.init(allocator, "File Not UTF-8", "", .runtime_error, .source);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("The file ");
@@ -925,7 +967,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Variable Starting With Dollar", "", .warning);
+        var report = try Report.init(allocator, "Type Variable Starting With Dollar", "", .warning, .source);
         const owned_type_var_name = try report.addOwnedString(type_var_name);
         const owned_suggested_name = try report.addOwnedString(suggested_name);
 

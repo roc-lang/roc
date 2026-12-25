@@ -826,6 +826,29 @@ const cases = [_]Case{
         ,
     },
     .{
+        // Repeated keys are counted in place: tally keeps the first equal
+        // string as the key and releases each later one.
+        .name = "list tally keeps the first equal heap string and releases the rest",
+        .source =
+        \\{
+        \\    first = Str.concat("a tallied string long enough to need the heap", "!")
+        \\    other = Str.concat("another tallied string long enough to need the heap", "!")
+        \\    shared = [first, other, Str.concat("a tallied string long enough to need the heap", "!"), first]
+        \\    holder = [shared, shared]
+        \\    unique_counts = List.tally([
+        \\        Str.concat("a unique tallied string long enough to need the heap", "!"),
+        \\        Str.concat("another unique tallied string long enough for the heap", "!"),
+        \\        Str.concat("a unique tallied string long enough to need the heap", "!"),
+        \\    ])
+        \\    shared_counts = List.tally(shared)
+        \\    unique_counts.len()
+        \\        + shared_counts.len()
+        \\        + (shared_counts.get(first) ?? 0)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
         .name = "boxed values are allocated, read, and updated",
         .source =
         \\{
@@ -1205,6 +1228,37 @@ const cases = [_]Case{
         ,
     },
     .{
+        // Arguments that ask for no change are not a third path: each of
+        // these still claims `result_unique`, so on a shared input it has to
+        // return a copy rather than the input itself.
+        .name = "copy-on-write ops given no-op arguments, shared inputs",
+        .source =
+        \\{
+        \\    shared = List.concat(
+        \\        ["a list element long enough to allocate", "another list element long enough"],
+        \\        ["a third list element long enough to allocate"],
+        \\    )
+        \\    holder = [shared, shared]
+        \\    swapped = List.swap(shared, 1, 1).ok_or([])
+        \\    copied = shared.copy_range_within(1, 1, 1).ok_or([])
+        \\    dropped = shared.drop_swap(2)
+        \\    source = List.concat(["a source element long enough to allocate"], ["another source element"])
+        \\    appended = shared.append_sublist(source, { start: 0, len: 0 })
+        \\    shared_bytes : List(U8)
+        \\    shared_bytes = List.concat([1, 2], [3])
+        \\    byte_holder = [shared_bytes, shared_bytes]
+        \\    no_bytes = 0xFF.U64.append_le_bytes_to(shared_bytes, 0).ok_or([])
+        \\    List.len(swapped)
+        \\        + List.len(copied)
+        \\        + List.len(dropped)
+        \\        + List.len(appended)
+        \\        + List.len(no_bytes)
+        \\        + List.len(holder)
+        \\        + List.len(byte_holder)
+        \\}
+        ,
+    },
+    .{
         // A self-append inside a promoted loop is rewritten by
         // `lir/loop_append_promote.zig` into a slack-guarded diamond whose hot
         // side is `list_append_range_within_unsafe`; an element overwrite on
@@ -1268,7 +1322,6 @@ const exemptions = [_]Exemption{
     .{ .op = .box_unbox, .reason = "allocation-consuming compiled variant is pinned by focused LIR and runtime-helper tests" },
     .{ .op = .erased_capture_load, .reason = "ARC normalizes the neutral capture load into a borrowing read or an owned capture take" },
     .{ .op = .list_prefetched, .reason = "no LIR producer: lowering splits List.prefetched into an alias of its list and list_prefetch" },
-    .{ .op = .list_reverse, .reason = "no producer: List.rev is written in Roc over list_get_unsafe" },
 };
 
 /// Loaded once and kept for the life of the test binary: publishing the
@@ -1345,6 +1398,9 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
     var runtime_env = RuntimeHostEnv.init(allocator);
     defer runtime_env.deinit();
 
+    // Some programs read frozen constants from static data; Dict code does.
+    var static_data = try eval.InterpreterStaticData.init(allocator, lowered.view.static_data, lowered.view.static_data_value_count);
+    defer static_data.deinit();
     var static_strings = try Interpreter.buildStaticStrings(allocator, &lowered.view.store);
     defer static_strings.deinit();
     var interp = try Interpreter.init(
@@ -1355,6 +1411,8 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
         runtime_env.get_ops(),
     );
     defer interp.deinit();
+    static_data.install(&interp);
+    static_data.ownByInterpreter(&interp);
 
     const arg_layouts = try helpers.mainProcArgLayouts(allocator, lowered);
     defer allocator.free(arg_layouts);

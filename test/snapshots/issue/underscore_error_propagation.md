@@ -20,38 +20,21 @@ goodValue : GoodDerived
 goodValue = "test"
 ~~~
 # EXPECTED
-UNDERSCORE IN TYPE ALIAS - underscore_error_propagation.md:1:12:1:13
-TYPE MISMATCH - underscore_error_propagation.md:6:9:6:15
+UNDERSCORE IN NOMINAL TYPE - underscore_error_propagation.md:1:12:1:13
 TYPE MISMATCH - underscore_error_propagation.md:13:13:13:19
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Underscore In Type Alias")
+		(title "Underscore In Nominal Type")
 		(region (start 1 12) (end 1 13))
 		(headline
-			(reflow "Underscores are not allowed in type alias declarations."))
+			(reflow "Underscores are not allowed in nominal type declarations."))
 		(document
 			(source-region (file "underscore_error_propagation.md") (start 1 12) (end 1 13) (annotation error) (line-text "BadBase := _"))
 			(line-break)
 			(reflow "Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead.")))
-	(report
-		(severity runtime_error)
-		(title "Type Mismatch")
-		(region (start 6 9) (end 6 15))
-		(headline
-			(reflow "This string literal is being used where a non-string type is needed."))
-		(document
-			(source-region (file "underscore_error_propagation.md") (start 6 9) (end 6 15) (annotation error) (line-text "value = \"test\""))
-			(line-break)
-			(reflow "The type was determined to be:")
-			(line-break)
-			(line-break)
-			(annotation-start code-block)
-			(indent 1)
-			(text "BadDerived")
-			(annotation-end)))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -61,13 +44,23 @@ TYPE MISMATCH - underscore_error_propagation.md:13:13:13:19
 		(document
 			(source-region (file "underscore_error_propagation.md") (start 13 13) (end 13 19) (annotation error) (line-text "goodValue = \"test\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "GoodDerived")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -134,7 +127,7 @@ NO CHANGE
 			(ty-lookup (name "GoodDerived") (local))))
 	(s-nominal-decl
 		(ty-header (name "BadBase"))
-		(ty-underscore))
+		(ty-malformed))
 	(s-nominal-decl
 		(ty-header (name "BadDerived"))
 		(ty-lookup (name "BadBase") (local)))
@@ -149,18 +142,18 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "BadDerived"))
+		(patt (type "Error"))
 		(patt (type "GoodDerived")))
 	(type_decls
-		(nominal (type "BadBase")
+		(nominal (type "Error")
 			(ty-header (name "BadBase")))
-		(nominal (type "BadDerived")
+		(nominal (type "Error")
 			(ty-header (name "BadDerived")))
 		(nominal (type "GoodBase")
 			(ty-header (name "GoodBase")))
 		(nominal (type "GoodDerived")
 			(ty-header (name "GoodDerived"))))
 	(expressions
-		(expr (type "BadDerived"))
+		(expr (type "Error"))
 		(expr (type "GoodDerived"))))
 ~~~

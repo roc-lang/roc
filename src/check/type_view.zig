@@ -127,7 +127,7 @@ const Formal = struct {
     }
 
     fn matches(self: Formal, value: types.ResolvedVarDesc) bool {
-        if (value.var_ == self.root) return true;
+        if (value.isRootedAt(self.root)) return true;
         const name = self.rigid_name orelse return false;
         return value.desc.content == .rigid and value.desc.content.rigid.name.eql(name);
     }
@@ -272,6 +272,14 @@ pub fn resolveVar(self: *Self, view_id: Var) Allocator.Error!Resolved {
     return .{ .var_ = view_id, .desc = descriptor };
 }
 
+/// Whether `view_id` is an unlisted-tags tail (`Descriptor.Word.unlistedTagsTail`):
+/// a view is one when the template root it projects is.
+pub fn isUnlistedTagsTail(self: *const Self, view_id: Var) bool {
+    if (@backingInt(view_id) < self.source_len) return self.source.isUnlistedTagsTail(view_id);
+    const node = self.nodes.items[@backingInt(view_id) - self.source_len];
+    return self.source.isUnlistedTagsTail(self.scopes.items[node.scope].dependencies.nodes.items[node.dependency].root);
+}
+
 /// Actuals are already in their caller's scope. Substitution returns them
 /// directly and never interprets their rigid names in the callee's scope.
 pub fn openNominalBacking(self: *Self, nominal: types.NominalType) Allocator.Error!?Var {
@@ -396,7 +404,10 @@ fn viewChild(self: *Self, projection: *Projection, source_var: Var) Allocator.Er
     const dependency = projection.children[projection.next];
     projection.next += 1;
     if (std.debug.runtime_safety) {
-        std.debug.assert(projection.dependencies.nodes.items[dependency].root == self.source.resolveVar(source_var).var_);
+        // Frozen classes merge while the graph is shared between analyses, so
+        // the node's root names its class without having to represent it.
+        const dependency_root = projection.dependencies.nodes.items[dependency].root;
+        std.debug.assert(self.source.sameClass(dependency_root, source_var));
     }
     return self.view(projection.dependencies, dependency, projection.scope);
 }

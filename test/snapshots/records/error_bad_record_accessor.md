@@ -30,6 +30,7 @@ EXPECTED RECORD ACCESSOR - error_bad_record_accessor.md:1:7:1:8
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "person.name")
@@ -42,11 +43,6 @@ EXPECTED RECORD ACCESSOR - error_bad_record_accessor.md:1:7:1:8
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(text "I found ")
-			(annotated code ".")
-			(text " here.")
-			(line-break)
-			(line-break)
 			(source-region (file "error_bad_record_accessor.md") (start 1 7) (end 1 8) (annotation error) (line-text "person.@")))))
 ~~~
 # TOKENS
@@ -56,15 +52,17 @@ EndOfFile,
 ~~~
 # PARSE
 ~~~clojure
-(e-malformed (reason "expr_dot_suffix_not_allowed"))
+(e-incomplete-access
+	(e-ident (raw "person")))
 ~~~
 # FORMATTED
 ~~~roc
-
+person.
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-runtime-error (tag "expr_syntax_error"))
+(e-runtime-error (tag "expr_syntax_error")
+	(e-runtime-error (tag "ident_not_in_scope")))
 ~~~
 # TYPES
 ~~~clojure

@@ -78,7 +78,7 @@ MISSING METHOD - statement_return_requirement.md:28:10:28:14
 			(line-break)
 			(source-region (file "statement_return_requirement.md") (start 3 14) (end 3 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -127,7 +127,7 @@ MISSING METHOD - statement_return_requirement.md:28:10:28:14
 			(line-break)
 			(source-region (file "statement_return_requirement.md") (start 12 14) (end 12 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -176,7 +176,7 @@ MISSING METHOD - statement_return_requirement.md:28:10:28:14
 			(line-break)
 			(source-region (file "statement_return_requirement.md") (start 18 14) (end 18 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -225,7 +225,7 @@ MISSING METHOD - statement_return_requirement.md:28:10:28:14
 			(line-break)
 			(source-region (file "statement_return_requirement.md") (start 26 14) (end 26 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -424,7 +424,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 321)
+						(e-dispatch-call (method "plus") (constraint-fn-var 304)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -455,7 +455,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 378)
+						(e-dispatch-call (method "plus") (constraint-fn-var 353)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -479,7 +479,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 399)
+						(e-dispatch-call (method "plus") (constraint-fn-var 374)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))
@@ -505,7 +505,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "a")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 435)
+						(e-dispatch-call (method "plus") (constraint-fn-var 406)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "a"))))

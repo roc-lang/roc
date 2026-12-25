@@ -3,7 +3,7 @@
 Statements are run as soon as they are encountered at runtime.
 They do not [evaluate](expressions#evaluation) to a [value](expressions#values).
 
-## [`=` (assignment)](#assignment) {#assignment}
+## `=` (assignment) {#assignment}
 
 An _assignment statement_ gives a name to a [value](expressions#values) inside the current scope.
 
@@ -13,7 +13,7 @@ answer = 42
 
 The name an assignment gives must be a valid Roc [lowercase name](naming#lowercase-names).
 
-### [Type Annotations](#type-annotations) {#type-annotations}
+### Type Annotations {#type-annotations}
 
 You can put a [type annotation](types#type-annotations) on the line before an assignment,
 using the same name followed by `:` and a type:
@@ -29,7 +29,7 @@ compile-time error if the value doesn't have that type, which is useful both as
 documentation and for getting errors reported where you meant something to be a certain type,
 rather than wherever the mismatch happens to show up later.
 
-### [Pattern matching in assignments](#assignment-patterns) {#assignment-patterns}
+### Pattern matching in assignments {#assignment-patterns}
 
 You can use [pattern matching](pattern-matching) in assignments to do things like destructuring:
 
@@ -37,15 +37,25 @@ You can use [pattern matching](pattern-matching) in assignments to do things lik
 (x, y) = (1.1, 2.2)
 ```
 
-The pattern you use here must be [exhaustive](pattern-matching#exhaustiveness). For example, the following would give an exhaustiveness error because it doesn't specify what to do if `list.first()` returned an `Err` instead of `Ok`:
+The pattern you use here must be [exhaustive](pattern-matching#exhaustiveness). For example, the following gives an exhaustiveness error because it doesn't specify what to do if `list.first()` returns an `Err` instead of `Ok`:
 
 ```roc
-Ok(item) = list.first()
+first_item : List(U64) -> U64
+first_item = |list| {
+    Ok(item) = list.first() # ERROR! list might be empty.
+    item
+}
 ```
 
 If you can't write an exhaustive pattern-match, you can use [`match`](pattern-matching#match) instead of an assignment.
 
-### [Assignment Order](#assignment-order) {#assignment-order}
+The exception is a value that's [computed at compile time](compile-time#patterns-on-compile-time-values). The compiler already knows that value, so the pattern only has to match it:
+
+```roc
+Ok(first_prime) = List.first([2, 3, 5, 7]) # Allowed, because the list isn't empty.
+```
+
+### Assignment Order {#assignment-order}
 
 Assignments inside expressions can only reference names that were assigned earlier in scope.
 For example, this would be an error:
@@ -67,7 +77,7 @@ x = y + 1
 y = 5
 ```
 
-### [Assignment Cycles](#assignment-cycles) {#assignment-cycles}
+### Assignment Cycles {#assignment-cycles}
 
 Top-level assignments can only mutually reference each other if they are all assigning to functions.
 This gives an error at compile time:
@@ -82,11 +92,12 @@ y = x + 1
 In contrast, this gives no error because all the assignments in the cycle are assigning to functions:
 
 ```roc
-x = |arg| if arg >= 1 { y(arg + 1) } else { 0 }
-y = |arg| if arg <= 9 { x(arg + 1) } else { 0 }
+x = |arg| if (arg >= 1) y(arg + 1) else 0
+
+y = |arg| if (arg <= 9) x(arg + 1) else 0
 ```
 
-### [Reassignment with `var`](#reassignment) {#reassignment}
+### Reassignment with `var` {#reassignment}
 
 Reassigning to an existing name is only allowed when the name was declared with
 [`var`](naming#var-keyword). This is allowed:
@@ -111,14 +122,14 @@ var $names = []
 $names = $names.append("Sam")
 ```
 
-Calling the method without reassigning, as in `$names.append("Sam")` on a line by
-itself, gives a warning, because the updated copy is thrown away and `$names` stays
-the same.
+A [var update call](#var-update-calls), `$names->append("Sam")`, is a shorter way to
+write that.
 
 An [`expect`](#expect) cannot reassign a `var` declared outside of it. (See
 [control flow and variables inside `expect`](#expect-control-flow).)
 
-Only an assignment with `=` changes a `var`. A [`match`](pattern-matching) branch
+Only an assignment with `=`, or a [var update call](#var-update-calls), changes a
+`var`. A [`match`](pattern-matching) branch
 pattern or a [`for`](loops) pattern can't bind a `var` at all, so this gives an
 error at compile time:
 
@@ -143,7 +154,122 @@ for name in names {
 }
 ```
 
-## [`import`](#import) {#import}
+### Var Update Calls (`->`) {#var-update-calls}
+
+A _var update call_ is a shorter way to call a method on a `var` and store the
+result back in it. `$names->append("Sam")` means the same thing as
+`$names = $names.append("Sam")`:
+
+```roc
+var $names = []
+$names->append("Sam")
+$names->append("Lee") # $names is now ["Sam", "Lee"]
+```
+
+Calling the method with `.` instead of `->`, as in `$names.append("Sam")` on a line
+by itself, gives a warning suggesting `$names->append("Sam")`, because the updated
+copy is thrown away and `$names` stays the same.
+
+Some methods return two things: a result, plus an updated copy of the value they
+were called on. When you use a var update call as a value, rather than as a statement
+on its own, the method has to return a pair like that. The call stores the pair's
+second element in the `var` and evaluates to the first element:
+
+```roc
+Counter := { count : U64 }.{
+    next : Counter -> (U64, Counter)
+    next = |{ count }| (count, { count: count + 1 })
+}
+
+count_three = |counter| {
+    var $counter = counter
+    first = $counter->next()  # Same as `(first, $counter) = $counter.next()`
+    second = $counter->next()
+    third = $counter->next()
+
+    [first, second, third]
+}
+```
+
+The updated copy is always the pair's second element, so any method that follows
+that convention works with `->`, and you can tell what a call stores without looking
+up the method.
+
+A var update call is a statement when it's an entire statement in a block or loop
+body, including the last line of a block. (A block that ends in one has the value
+`{}`, just like a block that ends in a reassignment.) Everywhere else—on the right
+side of `=`, as a function argument, inside parentheses, and so on—it's a value.
+Using the wrong form gives a type mismatch at compile time, which suggests the other
+form:
+
+```roc
+skip_one : Counter -> Counter
+skip_one = |counter| {
+    var $counter = counter
+    $counter->next() # Error: next returns a pair, which isn't a Counter
+
+    $counter
+}
+```
+
+#### `?` After a Var Update Call
+
+A [`?`](operators#-unwrap-if-ok-early-return-if-err) written right after a var update
+call applies to the method's result before anything is stored. If the method returns
+`Err`, the `?` returns early and the `var` keeps its value:
+
+```roc
+var $stack = stack
+$stack->checked_push(item)? # Same as `$stack = $stack.checked_push(item)?`
+top = $stack->pop()?        # Same as `(top, $stack) = $stack.pop()?`
+```
+
+The same goes for `? handler`, as in `$stack->checked_push(item) ? |_| StackFull`.
+To apply `?` to the call's value instead, wrap the call in parentheses:
+`($stack->pop())?`.
+
+Effectful methods work the same way: `$app->perform!()` calls `perform!` and stores
+its result in `$app`.
+
+#### What a Var Update Call Can't Do
+
+The left side of `->` must be a `var`. A name that isn't one, or a record field,
+gives an error at compile time:
+
+```roc
+names = []
+names->append("Sam") # Error: names is not a var
+
+var $config = { names: [] }
+$config.names->append("Sam") # Error: can't update a record field with ->
+$config = { ..$config, names: $config.names.append("Sam") } # Fine
+```
+
+The right side must be one method name followed by its arguments. A var update call
+covers exactly one method call, plus an optional `?`, so nothing else can follow it:
+
+```roc
+total = $counter->next().to_str() # Error: name the result first
+```
+
+By design, there's no way to chain var update calls. In `$x->f()->g()`, it would be
+unclear whether `g` is called on the updated `$x` or on what `f` returned, and either
+reading would surprise someone. Giving the result a name first makes it clear:
+
+```roc
+first = $counter->next()
+label = first.to_str()
+```
+
+`->` has no other meaning in an expression. To pass a value to a function, use the
+[pipe operator `|>`](operators#-pipe).
+
+A var update call is a reassignment, so every rule for reassigning a `var` applies to
+it. A nested function can't update a [variable it didn't declare](naming#var-keyword),
+and an `expect` can't update a variable declared outside of it (see [control flow
+and variables inside `expect`](#expect-control-flow)).
+
+## `import` {#import}
 
 The `import` statement imports a [type](types) into scope from a [type module](modules#type-modules).
 
@@ -154,7 +280,7 @@ import json.Parser
 
 See [`import` statements](modules#import-statements) for details on how imports work.
 
-### [`import` with `exposing`](#import-exposing) {#import-exposing}
+### `import` with `exposing` {#import-exposing}
 
 Adding `exposing` and a list of names to an `import` brings those associated items of the
 imported type into scope directly, so they can be used without the type's name in front:
@@ -167,7 +293,7 @@ red_str = to_str(Red) # instead of Color.to_str(Red)
 
 The type itself is still imported as usual, so `Color.to_str` also continues to work.
 
-### [Renaming Imports with `as`](#renaming-imports) {#renaming-imports}
+### Renaming Imports with `as` {#renaming-imports}
 
 Adding `as` and an [uppercase name](naming#uppercase-names) to an `import` makes the imported type
 available under that name instead of its original name:
@@ -181,7 +307,7 @@ parser : JsonParser
 This is useful when two imported types would otherwise have the same name, or when a name is
 long and used often.
 
-### [Importing non-Roc files](#importing-non-roc-files) {#importing-non-roc-files}
+### Importing non-Roc files {#importing-non-roc-files}
 
 An `import` can also bring the contents of an arbitrary file into scope, by giving the file's path
 as a string, then `as`, then a name and a type:
@@ -202,7 +328,7 @@ The type must be either `Str` or `List(U8)`:
 
 It's a compile-time error if the file can't be found.
 
-## [`dbg`](#dbg) {#dbg}
+## `dbg` {#dbg}
 
 The `dbg` statement prints the value of an expression, for debugging purposes:
 
@@ -226,7 +352,7 @@ program runs. `dbg` statements that run at runtime print their output each time 
 `dbg` is intended for temporary debugging, so building an optimized program (which is what `roc build`
 does by default) gives a warning for each `dbg` statement it contains.
 
-## [`expect`](#expect) {#expect}
+## `expect` {#expect}
 
 The `expect` statement states that a [`Bool`](../Bool) expression should evaluate to `True`.
 It can be used for tests, and for checking assumptions at runtime.
@@ -276,6 +402,69 @@ calls, or inside a method that `==` or a [parser](parsers) calls. An `expect` th
 containing an error, but never reaches the part with the error, runs as usual. The error itself is
 reported once. See [Code With Errors](compile-time#code-with-errors).
 
+### `expect!` {#effectful-expect}
+
+A top-level `expect` can't call [effectful functions](functions#effectful-functions). An
+`expect!` can:
+
+```roc
+greet! = |name| {
+    greeting = "Hello, ${name}!"
+    echo!(greeting)
+    greeting
+}
+
+expect! greet!("Sam") == "Hello, Sam!"
+
+expect! {
+    greeting = greet!("Ada")
+    greeting.starts_with("Hello")
+}
+```
+
+Other than being allowed to run effects, an `expect!` is a test like any other top-level `expect`.
+It has to evaluate to a [`Bool`](../Bool), [`?`](operators#-unwrap-if-ok-early-return-if-err)
+makes it fail when its expression is an `Err`, and a failure shows the values involved.
+
+Only `roc test` runs an `expect!`. `roc check`, `roc build`, and `roc run` check that it compiles,
+and then leave it out of the program. Nothing in it ever runs at compile time.
+
+Each `expect!` runs in a separate [process](https://en.wikipedia.org/wiki/Process_(computing)) of
+its own. That means one test can't see what another one did to memory the host manages, and a
+test that crashes takes down only itself. It doesn't isolate anything outside the process: if two
+tests write to the same file, they're both writing to the same file, and `roc test` runs several
+tests at once (as many as its `--jobs` flag allows).
+
+Whatever a passing `expect!` writes to stdout or stderr is discarded. When one fails, what it
+wrote is shown right above its failure report, along with any [`dbg`](#dbg) output.
+
+Since effects take time and tests of pure functions usually don't, `roc test` has a `--pure` flag
+for choosing which tests to run:
+
+- `--pure=included` runs both `expect` and `expect!`. This is the default.
+- `--pure=only` runs only `expect`.
+- `--pure=excluded` runs only `expect!`.
+
+An `expect!` is only allowed at the top level. This gives an error at compile time:
+
+```roc
+main! = |_args| {
+    expect! 1 == 1 # ERROR! An expect! can only be written at the top level of a module.
+    echo!("Hello, World!")
+    Ok({})
+}
+```
+
+That's because the only thing that runs an `expect!` is `roc test`, and a function body runs
+wherever the function gets called. A plain `expect` is the one that goes inside function bodies.
+
+Running effects in a test needs the platform's cooperation, because the platform's host is what
+implements those effects. A platform opts in by providing an
+[isolated host](modules#isolated-hosts). If your app's platform hasn't done that, writing an
+`expect!` gives a compile-time error from every command (rather than a test that silently never
+runs). A module that's tested without any platform, like a [type module](modules#type-modules) in a
+package, runs its `expect!`s using the same built-in host that provides `echo!`.
+
 ### Inline `expect`
 
 An `expect` inside a function body checks an assumption each time that code runs:
@@ -297,7 +486,7 @@ Inline `expect`s are for catching bugs during development, so they are omitted f
 builds (such as the default for `roc build`). As such, programs should never depend on
 an `expect` running.
 
-### [Control flow and variables inside `expect`](#expect-control-flow) {#expect-control-flow}
+### Control flow and variables inside `expect` {#expect-control-flow}
 
 Since programs should never depend on an `expect` running, an `expect` cannot change where
 the program goes next. These give a compile error when used directly inside an `expect`:
@@ -345,7 +534,7 @@ withdraw = |balance, amount| {
 }
 ```
 
-## [`return`](#return) {#return}
+## `return` {#return}
 
 The `return` statement immediately exits a function, returning the given value.
 
@@ -373,15 +562,15 @@ my_func = |arg| {
 }
 ```
 
-## [`break`](#break) {#break}
+## `break` {#break}
 
 The `break` statement immediately exits the innermost `for` or `while` loop. See [loops](loops#break-statement) for details.
 
-## [`continue`](#continue) {#continue}
+## `continue` {#continue}
 
 ⚠️ `continue` is planned for after 0.1.0 and has not been implemented yet. It is intended to skip to the next iteration of a `for` or `while` loop.
 
-## [`crash`](#crash) {#crash}
+## `crash` {#crash}
 
 A `crash` statement crashes the running application. All code following the `crash`
 becomes unreachable and will not be executed. Code written after a `crash` in the same
@@ -398,7 +587,7 @@ if some_condition {
 What happens after a `crash` is determined by the platform. Some may gracefully recover
 and have some way of continuing the process, but others may terminate the process immediately.
 
-## [Block Statements](#block-statements) {#block-statements}
+## Block Statements {#block-statements}
 
 A _block statement_ is a group of statements which has its own scope, so
 anything [assigned](#assignment) in it can't be accessed outside the block.

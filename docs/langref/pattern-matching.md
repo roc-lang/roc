@@ -221,8 +221,8 @@ swap = |pair| {
 }
 ```
 
-Like tuples themselves, tuple patterns have at least two elements. See
-[Destructuring Tuples](tuples#destructuring-tuples).
+Like tuples themselves, tuple patterns have at least two elements. A single pattern in parentheses
+is just that pattern. See [Destructuring Tuples](tuples#destructuring-tuples).
 
 ### Lists {#list-patterns}
 
@@ -329,6 +329,14 @@ is_ok = |result|
     }
 ```
 
+The one exception is a `match` on a value that's [computed at compile time](compile-time#patterns-on-compile-time-values).
+The compiler already knows that value, so the `match` only has to handle it.
+
+A [non-exhaustive tag union](tag-unions#non-exhaustive-tag-unions) (a nominal tag union whose tags
+end with `..`) always needs a branch for tags it doesn't list yet, such as `_`, even when the
+`match` has a branch for every tag it lists today, and even when its value is computed at compile
+time. That way, when the type gains a tag later, every `match` on it already has a branch for it.
+
 The compiler also tells you about branches that can never match, because every value they'd
 match was already handled by earlier branches. Here, the `Ok(_)` branch can never be reached:
 
@@ -365,12 +373,16 @@ coordinates = |point| {
 }
 ```
 
-This is useful for records, tuples, nominal types, and tag unions that only have one tag. It
-doesn't work with patterns that might not match. For example, `Ok(value) = result` gives an error
+This is useful for records, tuples, nominal types, and tag unions that only have one tag (unless
+the tag union is [non-exhaustive](tag-unions#non-exhaustive-tag-unions), since it might gain more
+tags later). It doesn't work with patterns that might not match. For example, `Ok(value) = result` gives an error
 if `result` could be an `Err`; use a `match` instead, so you can say what to do in that case.
 
 (If the error type is the [empty tag union](tag-unions#void), as in `Try(U64, [])`, then `result`
 can't be an `Err`, so `Ok(value) = result` is allowed.)
+
+`Ok(value) = result` is also allowed when `result` is [computed at compile time](compile-time#patterns-on-compile-time-values)
+and turns out to be an `Ok`. If it turns out to be an `Err`, that's an error at compile time.
 
 Function arguments are patterns too:
 

@@ -220,8 +220,8 @@ pub const Availability = enum {
 /// `RocModules.addAll`, the unit-test steps, and MiniCI's module jobs all
 /// read, each in `ModuleType` declaration order.
 pub const ModuleInfo = struct {
-    /// The module's root source file. Null only for `build_options`, whose
-    /// source the build generates.
+    /// The module's root source file. Null only for generated option/identity
+    /// modules (`build_options`, `compiler_identity`).
     root: ?[]const u8,
     /// The compiler modules it imports, each under its own name.
     deps: []const ModuleType = &.{},
@@ -251,6 +251,7 @@ pub const ModuleType = enum {
     builtins,
     ctx,
     build_options,
+    compiler_identity,
     layout_shape,
     layout,
     static_data,
@@ -282,7 +283,7 @@ pub const ModuleType = enum {
     lsp_unit,
     lsp_integration,
     host_alloc,
-    fast_memset,
+    fast_mem,
 
     /// The build's facts about this module. Adding a module means adding its
     /// arm here and its field to `RocModules`; both are checked at comptime.
@@ -346,6 +347,11 @@ pub const ModuleType = enum {
             .build_options => .{
                 .root = null,
                 .tests = .{ .no_tests = "generated constants" },
+            },
+            .compiler_identity => .{
+                .root = null,
+                .tests = .{ .no_tests = "generated constants" },
+                .available = .dependents_only,
             },
             // The std-only shape arithmetic and field order the layout store
             // and the Boxy runtime share.
@@ -446,7 +452,7 @@ pub const ModuleType = enum {
             },
             .echo_platform => .{
                 .root = "src/echo_platform/mod.zig",
-                .deps = &.{ .builtins, .roc_args },
+                .deps = &.{ .builtins, .roc_args, .host_alloc },
                 .tests = .{ .unit = .{} },
             },
             .docs => .{
@@ -461,13 +467,13 @@ pub const ModuleType = enum {
             },
             .glue => .{
                 .root = "src/glue/mod.zig",
-                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .boxy_runtime },
+                .deps = &.{ .base, .collections, .parse, .compile, .can, .check, .reporting, .echo_platform, .builtins, .roc_target, .types, .layout, .backend, .eval, .lir, .build_options, .compiler_identity, .boxy_runtime, .unbundle },
                 .extra_imports = &.{"compiler_platform_sources"},
                 .tests = .{ .unit = .{ .aggregators = &.{"glue tests"} } },
             },
             .compile => .{
                 .root = "src/compile/mod.zig",
-                .deps = &.{ .tracy, .build_options, .ctx, .builtins, .collections, .base, .types, .parse, .can, .check, .reporting, .layout, .static_data, .eval, .unbundle, .roc_target, .backend, .lir, .symbol, .sljmp },
+                .deps = &.{ .tracy, .build_options, .compiler_identity, .ctx, .builtins, .collections, .base, .types, .parse, .can, .check, .reporting, .layout, .static_data, .eval, .unbundle, .roc_target, .backend, .lir, .symbol, .sljmp },
                 .extra_imports = &.{"compiler_platform_sources"},
                 .tests = .{ .unit = .{ .aggregators = &.{"compile tests"} } },
             },
@@ -484,7 +490,7 @@ pub const ModuleType = enum {
             },
             .lsp => .{
                 .root = "src/lsp/mod.zig",
-                .deps = &.{ .collections, .compile, .reporting, .build_options, .ctx, .base, .parse, .can, .types, .fmt, .eval, .roc_target, .watch },
+                .deps = &.{ .collections, .compile, .reporting, .build_options, .compiler_identity, .ctx, .base, .parse, .can, .types, .fmt, .eval, .roc_target, .watch },
                 .tests = .{ .unit = .{} },
                 .available = .native,
             },
@@ -521,9 +527,9 @@ pub const ModuleType = enum {
             },
             // The compiler executable's `memset` on musl targets. It is
             // tested as it is built: with its stores kept as stores.
-            .fast_memset => .{
-                .root = "src/fast_memset.zig",
-                .tests = .{ .unit = .{ .root = "src/fast_memset_test.zig" } },
+            .fast_mem => .{
+                .root = "src/fast_mem.zig",
+                .tests = .{ .unit = .{ .root = "src/fast_mem_test.zig" } },
                 .no_builtin = true,
             },
         };
@@ -603,6 +609,7 @@ pub const RocModules = struct {
     tracy: *Module,
     ctx: *Module,
     build_options: *Module,
+    compiler_identity: *Module,
     layout_shape: *Module,
     layout: *Module,
     static_data: *Module,
@@ -632,7 +639,7 @@ pub const RocModules = struct {
     bump: *Module,
     glue: *Module,
     host_alloc: *Module,
-    fast_memset: *Module,
+    fast_mem: *Module,
     embedded_lld: *Module,
     compiler_platform_sources: *Module,
 
@@ -685,10 +692,17 @@ pub const RocModules = struct {
         return module;
     }
 
-    pub fn create(b: *Build, build_options_step: *Step.Options, zstd: ?*Dependency) RocModules {
+    pub fn create(b: *Build, build_options_step: *Step.Options, compiler_identity_root: Build.LazyPath, zstd: ?*Dependency) RocModules {
         var self: RocModules = undefined;
         inline for (comptime std.enums.values(ModuleType)) |module_type| {
-            const root = if (comptime module_type.info().root) |path| b.path(path) else build_options_step.getOutput();
+            const root = if (comptime module_type.info().root) |path|
+                b.path(path)
+            else if (comptime module_type == .build_options)
+                build_options_step.getOutput()
+            else if (comptime module_type == .compiler_identity)
+                compiler_identity_root
+            else
+                @compileError("unexpected generated root for module `" ++ @tagName(module_type) ++ "`");
             @field(self, @tagName(module_type)) = b.addModule(@tagName(module_type), .{
                 .root_source_file = root,
                 .no_builtin = if (comptime module_type.info().no_builtin) true else null,
@@ -707,7 +721,9 @@ pub const RocModules = struct {
         self.fmt.addAnonymousImport("builtin_source", .{ .root_source_file = b.path("src/build/builtin_source.zig") });
 
         // Link zstd to bundle module if available (it's unsupported on wasm32, so don't link it)
-        // Note: unbundle uses Zig's stdlib zstd for WASM compatibility
+        // `unbundle` calls the same library, which each native binary that
+        // extracts packages links; it is part of WebAssembly modules too, so
+        // the module itself links nothing.
         if (zstd) |z| linkZstd(b, self.bundle, z);
 
         // The interpreter's hosted-call trampoline is hand-written assembly (see
@@ -846,7 +862,11 @@ pub const RocModules = struct {
             // Add only the necessary dependencies for each module test
             self.addModuleDependencies(test_step, module_type);
 
-            // Link zstd for bundle module (unbundle uses stdlib zstd)
+            // `unbundle` calls zstd's C library.
+            if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
+                if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
+            }
+
             if (module_type == .bundle) {
                 if (zstd) |z| {
                     test_step.root_module.addImport("zstd", self.bundle.import_table.get("zstd").?);

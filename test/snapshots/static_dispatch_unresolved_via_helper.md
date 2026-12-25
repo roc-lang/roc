@@ -108,7 +108,7 @@ ok = conv(5.U8)
 		(e-lambda
 			(args
 				(p-assign (ident "x")))
-			(e-dispatch-call (method "to_i128") (constraint-fn-var 232)
+			(e-dispatch-call (method "to_i128") (constraint-fn-var 229)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))

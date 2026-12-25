@@ -7,6 +7,7 @@
 //! - Only the coordinator mutates state
 
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const parse = @import("parse");
@@ -28,6 +29,8 @@ pub const DiscoveredLocalImport = struct {
     import_name: []const u8,
     /// The single outcome lexical resolution selected for this import.
     target: Target,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 
     /// Lexical import resolution produces exactly one of these per import, so
     /// the coordinator never re-derives a rejected target from an absent entry.
@@ -52,6 +55,8 @@ pub const DiscoveredLocalImport = struct {
 pub const DiscoveredExternalImport = struct {
     /// The qualified import name (e.g., "pf.Stdout")
     import_name: []const u8,
+    /// Source span of the import, for reports about it.
+    region: base.Region,
 };
 
 /// The outcome import resolution selected for one import identity, passed into
@@ -121,6 +126,9 @@ pub const ParseTask = struct {
     /// Post-canonicalization validation this module receives. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     validation: can.Can.Validation,
+    /// Which top-level `expect`s record their intermediate values. A
+    /// canonicalization input, so the parse task's cache probe keys on it.
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
     /// True only for the module the compiler was pointed at. A
     /// canonicalization input, so the parse task's cache probe keys on it.
     /// See `Can.ModuleInitContext.is_entry_module`.
@@ -151,6 +159,8 @@ pub const CanonicalizeTask = struct {
     cached_ast: *AST,
     /// Post-canonicalization validation this module receives.
     validation: can.Can.Validation,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
     /// True only for the module the compiler was pointed at. Gates the
     /// `default_app` classification, and with it the synthetic `echo!` hosted
     /// lambda, so a module inside a package cannot reach the host by defining
@@ -266,12 +276,16 @@ pub const ParsedResult = struct {
     is_entry_module: bool,
     /// The canonicalized-module cache key this module's source missed on.
     canonicalized_cache_key: [32]u8,
-    /// Whether a `cached_parse` result already delivered this parse's reports
-    /// and imports: the cache entry's parse-stage record was read, but its
-    /// environment could not be loaded. The record and this parse come from
-    /// the same source bytes, so they are the same, and the coordinator takes
-    /// them from the earlier result alone.
-    parse_outputs_delivered: bool = false,
+};
+
+/// A module's source text, borrowed from the environment that owns it.
+pub const SourceText = struct {
+    text: []const u8,
+    line_starts: []const u32,
+
+    pub fn of(common: *const base.CommonEnv) SourceText {
+        return .{ .text = common.source, .line_starts = common.line_starts.items() };
+    }
 };
 
 /// The parse stage of a canonicalized-module cache hit: the reports and
@@ -281,8 +295,7 @@ pub const ParsedResult = struct {
 /// schedules their parses) while the environment is still loading. The
 /// coordinator handles it exactly like the reports and imports of a parse
 /// result, and the task's own result follows it: a `canonicalized_cached`
-/// result, or a `parsed` result with `parse_outputs_delivered` set when the
-/// environment could not be loaded and the module was parsed after all.
+/// result.
 pub const CachedParseResult = struct {
     /// Package this module belongs to
     package_name: []const u8,
@@ -302,6 +315,11 @@ pub const CachedParseResult = struct {
     /// message, so the module counts as consumed even if the build aborts
     /// before `canonicalized_cached` arrives.
     source_file_state: ?watch_inputs.State,
+    /// The module's source, for reports about its imports. The task's own
+    /// result owns the memory: the environment of a `canonicalized_cached`
+    /// result, or the `UnfinishedLoad` of a `worker_oom` one. That result is
+    /// always handled after this one.
+    source: SourceText,
 };
 
 /// Result of a canonicalized-module cache hit: the parse task loaded this
@@ -456,6 +474,36 @@ pub const WorkerOom = struct {
     module_id: ModuleId,
     /// Module name
     module_name: []const u8,
+    /// Set when the task had already delivered a `cached_parse` result, which
+    /// borrows this memory.
+    unfinished_load: ?UnfinishedLoad = null,
+};
+
+/// The memory of a canonicalized-module cache hit whose environment could not
+/// be completed.
+pub const UnfinishedLoad = struct {
+    /// Allocated everything here.
+    allocator: Allocator,
+    source: []const u8,
+    entry: Entry,
+
+    pub const Entry = union(enum) {
+        /// The loaded cache entry, which no environment owns.
+        bytes: ModuleEnv.LoadedEntry,
+        /// The environment that owns the loaded cache entry.
+        env: *ModuleEnv,
+    };
+
+    pub fn deinit(self: UnfinishedLoad) void {
+        switch (self.entry) {
+            .bytes => |entry| entry.release(entry.bytes, self.allocator),
+            .env => |env| {
+                env.deinit();
+                self.allocator.destroy(env);
+            },
+        }
+        if (self.source.len > 0) self.allocator.free(self.source);
+    }
 };
 
 /// Result sent from workers - contains ALL outputs from the operation
@@ -533,7 +581,7 @@ pub const WorkerResult = union(enum) {
                 r.reports.deinit(gpa);
             },
             .operation_failed => {},
-            .worker_oom => {},
+            .worker_oom => |r| if (r.unfinished_load) |load| load.deinit(),
             .wake => {},
         }
     }

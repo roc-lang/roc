@@ -77,6 +77,9 @@ pub const StaticDescs = struct {
     restricted_scopes: std.AutoHashMapUnmanaged(struct { scope: ScopeId, ty: TypeId }, ScopeId) = .empty,
     /// Each argument-record descriptor, by its words and element types.
     args_descs: std.StringHashMapUnmanaged(Reserved) = .empty,
+    /// The byte size of the record each argument-record descriptor
+    /// describes, by its node.
+    args_desc_sizes: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// Each type table, by its worker and inputs.
     tables: std.StringHashMapUnmanaged(Reserved) = .empty,
     /// The tables reserved, in reservation order; those from `next_unfilled`
@@ -90,16 +93,25 @@ pub const StaticDescs = struct {
     /// (`tableRecord`) as a stored function's capture edge does.
     captured_tables: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     captured_records: std.ArrayList(CapturedRecord) = .empty,
+    /// Each retained capture-record descriptor's position in
+    /// `captured_records`, by its node.
+    captured_record_ordinals: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// The procedure each static callable enters, from its reservation on.
     callable_procs: std.AutoHashMapUnmanaged(ExportIndex, LIR.LirProcSpecId) = .empty,
     next_unfilled: usize = 0,
-    /// The root callable of each static dictionary tree, by its root.
-    dictionary_trees: std.StringHashMapUnmanaged(ExportIndex) = .empty,
-    /// Whether each type table ends with its position among the reserved
-    /// tables, which reading a stored function value's table names
-    /// (`StoredFn.Retained`), in a program that stores function values.
-    table_identities: bool = false,
-    table_owner: [32]u8 = @splat(0),
+    /// The root callable of each static dictionary graph, by its root.
+    dictionary_graphs: std.StringHashMapUnmanaged(ExportIndex) = .empty,
+    /// Whether the producer records of immutable capture edges are kept
+    /// (`captured_callables`, `captured_records`): in a program that stores
+    /// function values, and in a unit whose function metadata is recorded.
+    retain_captures: bool = false,
+    /// Whether each type table and capture-record descriptor ends with its
+    /// ordinal among the reserved tables or the retained records, which
+    /// reading a stored function value names (`StoredFn.Retained`), in a
+    /// program that stores function values. A unit's metadata names them by
+    /// their image symbols instead, so its data is the same whether or not
+    /// anything reads that metadata.
+    data_ordinals: bool = false,
     /// The words of each cyclic recipe group a table evaluated, by the
     /// group's content (`tables.Evaluation`), in the group's own order.
     groups: std.StringHashMapUnmanaged([]const CaptureWord) = .empty,
@@ -107,8 +119,19 @@ pub const StaticDescs = struct {
     word_slots: std.HashMapUnmanaged(CaptureWord, LIR.StaticDataId, WordContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Each record update plan, by its base, result, and updated fields.
     update_plans: std.StringHashMapUnmanaged(ExportIndex) = .empty,
+    /// Each rest descriptor (`restDescriptor`), by its record's type and
+    /// scope and the fields its row names.
+    rest_descs: std.StringHashMapUnmanaged(ExportIndex) = .empty,
     /// Each coercion plan node, by the descriptors it converts between.
-    adapt_plans: std.AutoHashMapUnmanaged(struct { from: Key, to: Key }, ExportIndex) = .empty,
+    adapt_plans: std.AutoHashMapUnmanaged(KeyPair, ExportIndex) = .empty,
+    /// Whether each settled pair of descriptors represents its values alike
+    /// (`alike`).
+    alike_pairs: std.AutoHashMapUnmanaged(KeyPair, bool) = .empty,
+    /// The pairs `alike` is deciding, by their depth on its path.
+    alike_path: std.AutoHashMapUnmanaged(KeyPair, u32) = .empty,
+    /// The pairs `alike` found alike on assumptions of pairs still on its
+    /// path, in the order it decided them.
+    alike_assumed: std.ArrayList(KeyPair) = .empty,
     /// Each names block, by its descriptor's type and recursion box; null
     /// for a type with no label in its reach.
     names_blocks: std.AutoHashMapUnmanaged(Key, ?ExportIndex) = .empty,
@@ -129,6 +152,8 @@ pub const StaticDescs = struct {
     /// the override scope that supplies the overrides of the nominal types
     /// in its reach that no static descriptor holds on its own.
     const Key = struct { ty: TypeId, recursive_box: bool, scope: ScopeId = .none };
+    /// A pair of descriptors a coercion converts between.
+    const KeyPair = struct { from: Key, to: Key };
     const LabelWalk = @import("check").CheckedReachability.AnyReachable(Key, StaticDescs);
     pub const Reserved = struct { slot: LIR.StaticDataId, node: ExportIndex };
 
@@ -156,9 +181,12 @@ pub const StaticDescs = struct {
     pub const UnfilledTable = struct { worker: WorkerId, inputs: []const CaptureWord, reserved: Reserved, index: u32 };
 
     pub const CapturedCallable = struct { identity: LIR.ProcIdentity, words: []const CaptureWord };
-    pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord };
+    pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord, reserved: Reserved };
 
-    const Pending = struct { key: Key, node: ExportIndex };
+    /// A descriptor to fill: the descriptor of `key`, or for a rest
+    /// descriptor (`restDescriptor`) its record's with the fields `omit`
+    /// as padding.
+    const Pending = struct { key: Key, node: ExportIndex, omit: []const NameId = &.{} };
     const Demanded = struct { key: Key, op: DescOp };
 
     pub fn init(allocator: Allocator, store: *types.Store, layouts: *Layouts, result: *LirProgram.Result, target_usize: base.target.TargetUsize) StaticDescs {
@@ -192,6 +220,7 @@ pub const StaticDescs = struct {
         freeKeys(self.allocator, &self.scope_ids);
         self.restricted_scopes.deinit(self.allocator);
         freeKeys(self.allocator, &self.args_descs);
+        self.args_desc_sizes.deinit(self.allocator);
         freeKeys(self.allocator, &self.tables);
         for (self.unfilled_tables.items) |unfilled| self.allocator.free(unfilled.inputs);
         self.unfilled_tables.deinit(self.allocator);
@@ -202,7 +231,8 @@ pub const StaticDescs = struct {
         self.captured_tables.deinit(self.allocator);
         for (self.captured_records.items) |record| self.allocator.free(record.elems);
         self.captured_records.deinit(self.allocator);
-        freeKeys(self.allocator, &self.dictionary_trees);
+        self.captured_record_ordinals.deinit(self.allocator);
+        freeKeys(self.allocator, &self.dictionary_graphs);
         var groups = self.groups.iterator();
         while (groups.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -211,9 +241,14 @@ pub const StaticDescs = struct {
         self.groups.deinit(self.allocator);
         self.word_slots.deinit(self.allocator);
         freeKeys(self.allocator, &self.update_plans);
+        freeKeys(self.allocator, &self.rest_descs);
         self.adapt_plans.deinit(self.allocator);
+        self.alike_pairs.deinit(self.allocator);
+        self.alike_path.deinit(self.allocator);
+        self.alike_assumed.deinit(self.allocator);
         self.names_blocks.deinit(self.allocator);
         if (self.label_reachability) |*walk| walk.deinit();
+        for (self.pending.items) |item| self.allocator.free(item.omit);
         self.pending.deinit(self.allocator);
         self.demanded.deinit(self.allocator);
         self.demand_queue.deinit(self.allocator);
@@ -427,14 +462,18 @@ pub const StaticDescs = struct {
     /// declared order. `scope_id` supplies the overrides of the nominal types
     /// in the elements' reach that no static descriptor holds on its own.
     pub fn argsDescriptor(self: *StaticDescs, leading: u32, elems: []const TypeId, scope_id: ScopeId, capture_record: bool) Allocator.Error!Reserved {
-        const retain_capture = capture_record and self.table_identities;
+        const ends_with_ordinal = capture_record and self.data_ordinals;
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, leading);
-        if (self.table_identities) try appendKeyWord(self.allocator, &key, @intFromBool(capture_record));
+        if (self.data_ordinals) try appendKeyWord(self.allocator, &key, @intFromBool(capture_record));
         try appendKeyWord(self.allocator, &key, @backingInt(scope_id));
         for (elems) |ty| try appendKeyWord(self.allocator, &key, @backingInt(ty));
-        if (self.args_descs.get(key.items)) |existing| return existing;
+        if (self.args_descs.get(key.items)) |existing| {
+            if (capture_record) self.exports.items[existing.node].distinct = distinctId(existing);
+            if (capture_record) _ = try self.retainCaptureRecord(existing, leading, elems, scope_id);
+            return existing;
+        }
 
         const count = leading + @as(u32, @intCast(elems.len));
         const fields = try self.allocator.alloc(layout.StructField, count);
@@ -445,26 +484,18 @@ pub const StaticDescs = struct {
         };
         const committed = try self.result.layouts.putNominalStructFields(fields);
         const desc_layout = desc_format.TypeDesc.layout(self.width);
-        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (retain_capture) 36 else 0), desc_layout.alignment);
-        if (retain_capture) {
-            const words = try self.allocator.alloc(CaptureWord, elems.len);
-            errdefer self.allocator.free(words);
-            for (elems, words) |ty, *word| {
-                const scope = try self.restrictScope(scope_id, ty);
-                word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
-            }
-            const ordinal: u32 = @intCast(self.captured_records.items.len);
-            try self.captured_records.append(self.allocator, .{ .leading = leading, .elems = words });
-            const bytes = @constCast(self.exports.items[reserved.node].bytes);
-            @memcpy(bytes[desc_layout.size..][0..32], &self.table_owner);
-            writeU32(bytes, desc_layout.size + 32, ordinal);
-        }
+        const reserved = try self.addSlotWithNode(desc_layout.size + @as(u32, if (ends_with_ordinal) @sizeOf(u32) else 0), desc_layout.alignment);
+        // A stored function's capture record names this descriptor by address.
+        self.exports.items[reserved.node].distinct = if (capture_record) distinctId(reserved) else null;
+        if (capture_record) if (try self.retainCaptureRecord(reserved, leading, elems, scope_id)) |ordinal| {
+            if (ends_with_ordinal) writeU32(@constCast(self.exports.items[reserved.node].bytes), desc_layout.size, ordinal);
+        };
         var pointers: std.ArrayList(Pointer) = .empty;
         defer pointers.deinit(self.allocator);
         var recursive = false;
         for (elems) |ty| recursive = recursive or try self.layouts.onSizeCycle(ty);
         const committed_layout = self.layouts.layouts.getLayout(committed);
-        try self.fillFields(reserved.node, &pointers, committed_layout, .{ .leading = leading, .types = elems, .scope = scope_id }, null, null);
+        try self.fillFields(reserved.node, &pointers, committed_layout, .{ .leading = leading, .types = elems, .scope = scope_id }, null, null, &.{});
         self.writeHeader(reserved.node, committed_layout, .{
             .kind = .tuple,
             .count = count,
@@ -479,7 +510,38 @@ pub const StaticDescs = struct {
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.args_descs.put(self.allocator, owned_key, reserved);
+        try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// The identity of the table or capture-record descriptor `reserved`: the
+    /// position of its own slot, which it alone was reserved with.
+    pub fn distinctId(reserved: Reserved) LirProgram.DistinctConstantId {
+        return @fromBackingInt(@backingInt(reserved.slot));
+    }
+
+    /// Keep the producer record of the capture-record descriptor `reserved`,
+    /// once, when capture edges are retained, and return its ordinal.
+    fn retainCaptureRecord(self: *StaticDescs, reserved: Reserved, leading: u32, elems: []const TypeId, scope_id: ScopeId) Allocator.Error!?u32 {
+        if (!self.retain_captures) return null;
+        if (self.captured_record_ordinals.get(reserved.node)) |ordinal| return ordinal;
+        const words = try self.allocator.alloc(CaptureWord, elems.len);
+        errdefer self.allocator.free(words);
+        for (elems, words) |ty, *word| {
+            const scope = try self.restrictScope(scope_id, ty);
+            word.* = if (scope == .none) .{ .desc = ty } else .{ .scoped_desc = .{ .ty = ty, .scope = scope } };
+        }
+        const ordinal: u32 = @intCast(self.captured_records.items.len);
+        try self.captured_record_ordinals.ensureUnusedCapacity(self.allocator, 1);
+        try self.captured_records.append(self.allocator, .{ .leading = leading, .elems = words, .reserved = reserved });
+        self.captured_record_ordinals.putAssumeCapacity(reserved.node, ordinal);
+        return ordinal;
+    }
+
+    /// The byte size of the record the argument-record descriptor at `node`
+    /// describes.
+    pub fn argsDescSize(self: *const StaticDescs, node: ExportIndex) u32 {
+        return self.args_desc_sizes.get(node) orelse types.invariant("a step slot's capture descriptor is no argument-record descriptor");
     }
 
     /// The type table of `worker` at the inputs `inputs`, reserved on first
@@ -495,6 +557,8 @@ pub const StaticDescs = struct {
         for (inputs) |word| try appendCaptureWordKey(self.allocator, &key, word);
         if (self.tables.get(key.items)) |existing| return existing;
         const reserved = try self.addSlotWithNode(0, self.ptrSize());
+        // A stored function's captures name this table by address.
+        self.exports.items[reserved.node].distinct = distinctId(reserved);
         const owned_inputs = try self.allocator.dupe(CaptureWord, inputs);
         errdefer self.allocator.free(owned_inputs);
         try self.unfilled_tables.ensureUnusedCapacity(self.allocator, 1);
@@ -521,21 +585,16 @@ pub const StaticDescs = struct {
     }
 
     /// Fill the reserved table `unfilled` with `words`, word `index` at
-    /// `tables.entryOffset(index, pointer width)`. With `table_identities`,
-    /// a trailer names the producing unit's content key (zero for the current
-    /// root program) and its explicit table ordinal. Ordinary runtime tables
-    /// have no trailer.
+    /// `tables.entryOffset(index, pointer width)`. With `data_ordinals`, the
+    /// table's ordinal follows them.
     pub fn fillTable(self: *StaticDescs, unfilled: UnfilledTable, words: []const CaptureWord) Allocator.Error!void {
         const node = unfilled.reserved.node;
         const item = &self.exports.items[node];
         if (item.bytes.len != 0) types.invariant("a type table was filled twice");
         const ordinary_bytes = words.len * self.ptrSize();
-        const bytes = try self.allocator.alloc(u8, ordinary_bytes + @as(usize, if (self.table_identities) 36 else 0));
+        const bytes = try self.allocator.alloc(u8, ordinary_bytes + @as(usize, if (self.data_ordinals) @sizeOf(u32) else 0));
         @memset(bytes, 0);
-        if (self.table_identities) {
-            @memcpy(bytes[ordinary_bytes..][0..32], &self.table_owner);
-            writeU32(bytes, @intCast(ordinary_bytes + 32), unfilled.index);
-        }
+        if (self.data_ordinals) writeU32(bytes, @intCast(ordinary_bytes), unfilled.index);
         self.allocator.free(item.bytes);
         item.bytes = bytes;
         var pointers: std.ArrayList(Pointer) = .empty;
@@ -836,16 +895,16 @@ pub const StaticDescs = struct {
     }
 
     /// An immortal erased callable of `override`'s entry, through
-    /// `staticDictionaryTree`.
+    /// `staticDictionaryGraph`.
     fn staticCallable(self: *StaticDescs, owner: u32, index: u32, override: @FieldType(lower.NominalOverride, "procedure")) Allocator.Error!ExportIndex {
-        return try self.staticDictionaryTree(owner, index, .{ .target = .{
+        return try self.staticDictionaryGraph(owner, index, .{ .target = .{
             .target = override.target,
             .instance = .{ .bound = override.bound, .requirements = override.dicts },
         } }, override.entry);
     }
 
-    /// The static dictionary of the closed requirement tree `root`
-    /// (`Program.dictionaryTree`): each target an immortal erased callable of
+    /// The static dictionary of the closed requirement graph `root`
+    /// (`Program.dictionaryGraph`): each target an immortal erased callable of
     /// its dictionary entry (`root_entry` for a target root, which may name
     /// another entry than the target's own), each resolved requirement a
     /// static callable of its structural or crashing method. A target's
@@ -853,11 +912,11 @@ pub const StaticDescs = struct {
     /// its scheme's types, then its dictionaries, then its literal thunks.
     ///
     /// Every callable is reserved before any is filled, so the dictionaries
-    /// of a requirement that reaches itself capture one another. The tree is
+    /// of a requirement that reaches itself capture one another. The graph is
     /// a function of its closed root, so it is emitted once per root: a
     /// dictionary capturing itself is the same static data wherever its root
     /// is asked for, and so are the tables keyed by it.
-    pub fn staticDictionaryTree(self: *StaticDescs, owner: u32, index: u32, root: lower.DictionaryRoot, root_entry: ?WorkerId) Allocator.Error!ExportIndex {
+    pub fn staticDictionaryGraph(self: *StaticDescs, owner: u32, index: u32, root: lower.DictionaryRoot, root_entry: ?WorkerId) Allocator.Error!ExportIndex {
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, @backingInt(collections.OptionalId(WorkerId).of(root_entry)));
@@ -875,32 +934,32 @@ pub const StaticDescs = struct {
                 for (target.instance.requirements) |requirement| try appendRequirementKey(self.allocator, &key, requirement);
             },
         }
-        if (self.dictionary_trees.get(key.items)) |existing| return existing;
+        if (self.dictionary_graphs.get(key.items)) |existing| return existing;
 
         const program_ = self.program();
-        const tree = try program_.dictionaryTree(root);
-        const nodes = try self.allocator.alloc(ExportIndex, tree.len);
+        const graph = (try program_.dictionaryGraph(root)).nodes;
+        const nodes = try self.allocator.alloc(ExportIndex, graph.len);
         defer self.allocator.free(nodes);
-        const thunks = try self.allocator.alloc([]const WorkerId, tree.len);
+        const thunks = try self.allocator.alloc([]const WorkerId, graph.len);
         @memset(thunks, &.{});
         defer {
             for (thunks) |worker_thunks| self.allocator.free(worker_thunks);
             self.allocator.free(thunks);
         }
-        const entries = try self.allocator.alloc(WorkerId, tree.len);
+        const entries = try self.allocator.alloc(WorkerId, graph.len);
         defer self.allocator.free(entries);
-        // Parents precede their children, so each node's module is known by
+        // A target precedes the entries it requires, so each node's module is known by
         // the time its requirements resolve; a requirement root's is its own.
-        const modules = try self.allocator.alloc(types.ModuleIndex, tree.len);
+        const modules = try self.allocator.alloc(types.ModuleIndex, graph.len);
         defer self.allocator.free(modules);
         switch (root) {
             .requirement => |requirement| modules[0] = requirement.module,
             .target => {},
         }
-        for (tree, 0..) |node, position| {
+        for (graph, 0..) |node, position| {
             switch (node.kind) {
                 .target => |target| {
-                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.methodEntryWorker(target.target);
+                    entries[position] = if (position == 0 and root_entry != null) root_entry.? else try program_.targetEntry(target);
                     const entry = program_.worker(entries[position]).*;
                     modules[position] = entry.module;
                     for (target.children) |child| modules[child] = entry.module;
@@ -928,34 +987,28 @@ pub const StaticDescs = struct {
                         const worker = program_.worker(try program_.crashDictionaryWorker(modules[position], kind)).*;
                         nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, worker.proc, &.{});
                     },
-                    .derived => types.invariant("a closed requirement tree names a derived codec or map, which checking records with its plan at the dispatch it serves"),
-                    .scope_variable => types.invariant("a closed requirement tree names a scope variable"),
-                    .callable_eval => |entry| {
-                        self.extra_nodes += 1;
-                        nodes[position] = try self.staticCallableOf(owner, 16 + self.extra_nodes, program_.worker(entry).proc, &.{});
-                    },
-                    .target => types.invariant("a dictionary's target requirement is not a resolved node"),
+                    .derived => types.invariant("a closed requirement graph names a derived codec or map, which checking records with its plan at the dispatch it serves"),
+                    .scope_variable => types.invariant("a closed requirement graph names a scope variable"),
+                    .target, .callable_eval => types.invariant("a dictionary's target requirement is not a resolved node"),
                 },
-                .back_edge => |head| nodes[position] = nodes[head],
+                .shared => |head| nodes[position] = nodes[head],
             }
         }
         // A target's dictionary, at the callable type its requirement names:
         // an adapter around the target's entry where the two store the
         // method's signature differently (`Program.storageDifference`), as
         // a body's dictionary of the same requirement is adapted.
-        const adapted = try self.allocator.alloc(ExportIndex, tree.len);
+        const adapted = try self.allocator.alloc(ExportIndex, graph.len);
         defer self.allocator.free(adapted);
-        for (tree, adapted, 0..) |node, *adapted_node, position| {
+        for (graph, adapted, 0..) |node, *adapted_node, position| {
             adapted_node.* = nodes[position];
             const requirement = node.requirement orelse continue;
             const target = switch (node.kind) {
                 .target => |target| target,
-                .back_edge => |head| tree[head].kind.target,
+                .shared => |head| graph[head].kind.target,
                 .resolved => continue,
             };
-            const target_worker = program_.worker(target.target).*;
-            const own_fn = try program_.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-            const own_ty = try program_.substitute(self.allocator, own_fn, target.instance.bound);
+            const own_ty = try program_.substitute(self.allocator, try program_.targetFormal(target), target.instance.bound);
             switch (try program_.storageDifference(own_ty, requirement.callable)) {
                 .none => {},
                 .function => {
@@ -975,10 +1028,10 @@ pub const StaticDescs = struct {
                 .rows => types.invariant("two callable types of a dictionary differ outside the signature of the function it is"),
             }
         }
-        for (tree, 0..) |node, position| {
+        for (graph, 0..) |node, position| {
             const target = switch (node.kind) {
                 .target => |target| target,
-                .resolved, .back_edge => continue,
+                .resolved, .shared => continue,
             };
             var words: std.ArrayList(CaptureWord) = .empty;
             defer words.deinit(self.allocator);
@@ -999,7 +1052,7 @@ pub const StaticDescs = struct {
         }
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
-        try self.dictionary_trees.put(self.allocator, owned_key, adapted[0]);
+        try self.dictionary_graphs.put(self.allocator, owned_key, adapted[0]);
         return adapted[0];
     }
 
@@ -1023,7 +1076,7 @@ pub const StaticDescs = struct {
         const known = try self.callable_procs.getOrPut(self.allocator, node);
         if (known.found_existing and known.value_ptr.* != proc) types.invariant("a static callable was reserved for another procedure");
         known.value_ptr.* = proc;
-        if (self.table_identities) {
+        if (self.retain_captures) {
             const owned = try self.allocator.dupe(CaptureWord, words);
             errdefer self.allocator.free(owned);
             const entry = try self.captured_callables.getOrPut(self.allocator, node);
@@ -1095,7 +1148,53 @@ pub const StaticDescs = struct {
     }
 
     fn drain(self: *StaticDescs) Allocator.Error!void {
-        while (self.pending.pop()) |item| try self.fill(item);
+        while (self.pending.pop()) |item| {
+            defer self.allocator.free(item.omit);
+            try self.fill(item);
+        }
+    }
+
+    /// The descriptor of the rest of an open row's record (design.md
+    /// "Resources Over Layouts"): the descriptor of the record `word`
+    /// describes with the fields `names` its row names as padding. The rest
+    /// is the record's own bytes, so its descriptor reads exactly the
+    /// record's remaining fields, each stored as the record stores it.
+    pub fn restDescriptor(self: *StaticDescs, word: CaptureWord, names: []const NameId) Allocator.Error!ExportIndex {
+        const described: TypeId, const scope: ScopeId = switch (word) {
+            .desc => |ty| .{ ty, .none },
+            .scoped_desc => |scoped| .{ scoped.ty, scoped.scope },
+            .callable, .table, .node, .zero, .int => types.invariant("a rest descriptor's record word is not a descriptor"),
+        };
+        // A nominal over a record stores its backing record's bytes.
+        const ty = try self.peelNominals(described);
+        switch (self.store.get(ty)) {
+            .record => {},
+            // A row naming no fields over the empty record: the rest is the
+            // whole empty record.
+            .empty_record => {
+                if (names.len != 0) types.invariant("an empty record's rest omits named fields");
+                return (try self.reserveDescriptor(.{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) })).node;
+            },
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a rest descriptor's record is not a record"),
+        }
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(self.allocator);
+        try appendKeyWord(self.allocator, &key, @backingInt(ty));
+        try appendKeyWord(self.allocator, &key, @backingInt(scope));
+        for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
+        if (self.rest_descs.get(key.items)) |existing| return existing;
+        const desc_layout = desc_format.TypeDesc.layout(self.width);
+        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const pending_key: Key = .{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) };
+        const omit = try self.allocator.dupe(NameId, names);
+        self.pending.append(self.allocator, .{ .key = pending_key, .node = reserved.node, .omit = omit }) catch |err| {
+            self.allocator.free(omit);
+            return err;
+        };
+        const owned_key = try self.allocator.dupe(u8, key.items);
+        errdefer self.allocator.free(owned_key);
+        try self.rest_descs.put(self.allocator, owned_key, reserved.node);
+        return reserved.node;
     }
 
     /// The descriptor node of a component stored at `committed`, in the
@@ -1214,14 +1313,20 @@ pub const StaticDescs = struct {
                 const storage = try self.layouts.recordStorage(record);
                 defer self.allocator.free(storage);
                 count = @intCast(storage.len);
-                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null);
+                // A rest descriptor reads the fields its row names as padding.
+                const omitted = try self.allocator.alloc(bool, storage.len);
+                defer self.allocator.free(omitted);
+                @memset(omitted, false);
+                for (fields, omitted[0..fields.len]) |field, *omit| omit.* = std.mem.findScalar(NameId, item.omit, field.name) != null;
+                if (item.omit.len != 0) flags.contains_refcounted = try self.anyRefcountedField(storage[0..fields.len], omitted[0..fields.len]);
+                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null, omitted);
             },
             .tuple => |items_span| {
                 kind = .tuple;
                 const items = try self.allocator.dupe(TypeId, self.store.span(items_span));
                 defer self.allocator.free(items);
                 count = @intCast(items.len);
-                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = items, .scope = scope_id }, null, null);
+                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = items, .scope = scope_id }, null, null, &.{});
             },
             .tag_union => |tag_union| {
                 kind = .tag_union;
@@ -1295,6 +1400,7 @@ pub const StaticDescs = struct {
         components: Components,
         named_count: ?usize,
         declared: ?[]const u32,
+        omitted: []const bool,
     ) Allocator.Error!void {
         const storage_len = components.len();
         if (storage_len == 0) return;
@@ -1307,7 +1413,7 @@ pub const StaticDescs = struct {
             var position: u32 = 0;
             while (position < memory_count) : (position += 1) {
                 const field = layouts.getStructField(struct_idx, position);
-                if (!field.is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) refcounted_count += 1;
+                if (!isPadding(field.is_padding, omitted, field.index) and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) refcounted_count += 1;
             }
         }
         const fields_size = field_layout.size * @as(u32, @intCast(storage_len));
@@ -1334,8 +1440,9 @@ pub const StaticDescs = struct {
                 const bytes = @constCast(self.exports.items[entries].bytes);
                 writeU32(bytes, base_offset + field_layout.of(.field_index), field.index);
                 writeU32(bytes, base_offset + field_layout.of(.offset), layouts.getStructFieldOffset(struct_idx, position));
-                writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(field.is_padding));
-                if (!field.is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) {
+                const is_padding = isPadding(field.is_padding, omitted, field.index);
+                writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(is_padding));
+                if (!is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) {
                     writeU32(bytes, fields_size + next_refcounted * @sizeOf(u32), position);
                     next_refcounted += 1;
                 }
@@ -1352,7 +1459,7 @@ pub const StaticDescs = struct {
                 const bytes = @constCast(self.exports.items[entries].bytes);
                 writeU32(bytes, base_offset + field_layout.of(.field_index), @intCast(index));
                 writeU32(bytes, @as(u32, @intCast(index)) * field_layout.size + field_layout.of(.field_slot), @intCast(position));
-                const is_padding = if (named_count) |count| index >= count else false;
+                const is_padding = isPadding(if (named_count) |count| index >= count else false, omitted, @intCast(index));
                 writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(is_padding));
                 const committed: layout.Idx = if (index < components.leading) .opaque_ptr else try self.layouts.layoutOf(components.types[index - components.leading]);
                 try entry_pointers.append(self.allocator, .{ .offset = base_offset + field_layout.of(.desc), .target = try self.componentAt(components, index, committed) });
@@ -1360,6 +1467,23 @@ pub const StaticDescs = struct {
         }
         try self.setRelocations(entries, entry_pointers.items);
         try pointers.append(self.allocator, .{ .offset = desc_format.TypeDesc.layout(self.width).of(.entries), .target = entries });
+    }
+
+    /// Whether a field entry is padding: a padded record's unnamed field, or
+    /// one a rest descriptor omits.
+    fn isPadding(padding: bool, omitted: []const bool, index: u32) bool {
+        return padding or (index < omitted.len and omitted[index]);
+    }
+
+    /// Whether a record's named field other than those `omitted` holds a
+    /// reference count. A padded record's unnamed fields are padding, which
+    /// reference counting never visits.
+    fn anyRefcountedField(self: *StaticDescs, storage: []const TypeId, omitted: []const bool) Allocator.Error!bool {
+        for (storage, omitted) |ty, omit| {
+            if (omit) continue;
+            if (self.layouts.layouts.layoutContainsRefcounted(self.layouts.layouts.getLayout(try self.layouts.layoutOf(ty)))) return true;
+        }
+        return false;
     }
 
     fn fillVariants(
@@ -1617,9 +1741,11 @@ pub const StaticDescs = struct {
         for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
         if (self.update_plans.get(key.items)) |existing| return existing;
 
+        // An update can leave no field of an open row: its plan copies nothing.
         const result_fields = switch (self.store.get(result_record)) {
             .record => |record| try self.allocator.dupe(types.Field, self.store.fieldSpan(record.fields)),
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
+            .empty_record => try self.allocator.alloc(types.Field, 0),
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
         };
         defer self.allocator.free(result_fields);
         const result_order = try self.memoryOrder(result_record);
@@ -1860,19 +1986,34 @@ pub const StaticDescs = struct {
     }
 
     /// The plan converting descriptor `from`'s values to descriptor `to`'s,
-    /// in the order the conversion checks the two sides: one descriptor
-    /// copies; a presence slot on one side alone wraps or unwraps; a
-    /// nominal on one side alone is its backing; a tag union and Bool
-    /// re-tag by the names `False` and `True`; otherwise the two sides are
-    /// one kind of value, converted component by component. A pair of
+    /// in the order the conversion checks the two sides: two descriptors
+    /// representing their values alike (`alike`) copy; a recursion box on
+    /// one side alone unboxes or reboxes; a presence slot on one side alone
+    /// wraps or unwraps; a nominal on one side alone is its backing; a tag
+    /// union and Bool re-tag by the names `False` and `True`; otherwise the
+    /// two sides are one kind of value, converted component by component.
+    /// A pair of
     /// descriptors has one plan node, reserved before its components' plans
     /// are built, so a recursive type's plan reaches itself.
     fn planBetween(self: *StaticDescs, from: Key, to: Key) Allocator.Error!ExportIndex {
         if (self.adapt_plans.get(.{ .from = from, .to = to })) |known| return known;
-        if (from.ty == to.ty and from.recursive_box == to.recursive_box) {
+        if (try self.alike(.{ .from = from, .to = to })) {
             const node = try self.reservePlanNode(.copy, 0, 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
             try self.finishPlanNode(node, null, to, null, null);
+            return node;
+        }
+        // A recursion box on one side alone holds what the other side
+        // stores inline: the record holding it is on a size cycle and the
+        // other is not.
+        if (from.recursive_box != to.recursive_box) {
+            const node = try self.reservePlanNode(if (from.recursive_box) .unbox else .rebox, 0, 0);
+            try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
+            var from_value = from;
+            var to_value = to;
+            from_value.recursive_box = false;
+            to_value.recursive_box = false;
+            try self.finishPlanNode(node, from, to, try self.planBetween(from_value, to_value), null);
             return node;
         }
         const from_shape = try self.shapeOf(from);
@@ -1952,12 +2093,7 @@ pub const StaticDescs = struct {
                 var next: u32 = 0;
                 for (to_fields) |to_field| {
                     if (to_field.padding) continue;
-                    // Fields match by name, tuple elements by position.
-                    const source: ?FieldShape = for (from_fields) |candidate| {
-                        if (candidate.padding) continue;
-                        const same = if (to_shape == .tuple) candidate.field_index == to_field.field_index else candidate.name.? == to_field.name.?;
-                        if (same) break candidate;
-                    } else null;
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple);
                     const base_offset = next * field_layout.size;
                     writeU32(@constCast(self.exports.items[entries].bytes), base_offset + field_layout.of(.to_offset), to_field.offset);
                     const plan = if (source) |found| blk: {
@@ -1975,20 +2111,13 @@ pub const StaticDescs = struct {
                 const sources = from_shape.tag_union.variants;
                 const node = try self.reservePlanNode(.retag, @intCast(sources.len), 0);
                 try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
-                // The destination's variant is the source's by tag name; a
-                // label a joined row holds at several payload types names
-                // the variant whose payload describes the same values.
+                // The destination's variant is the source's (`targetVariant`).
                 const targets = try self.allocator.alloc(OptionalVariant, sources.len);
                 defer self.allocator.free(targets);
                 const payloads = try self.allocator.alloc(OptionalExport, sources.len);
                 defer self.allocator.free(payloads);
                 for (sources, targets, payloads) |source, *target, *payload| {
-                    target.* = .none;
-                    for (to_union.variants, 0..) |candidate, index| {
-                        if (candidate.name != source.name or candidate.payload_count != source.payload_count) continue;
-                        if (target.* != .none) types.invariant("a re-tagged variant matches two destination variants");
-                        target.* = .some(@fromBackingInt(@as(u32, @intCast(index))));
-                    }
+                    target.* = if (targetVariant(to_union.variants, source)) |index| .some(@fromBackingInt(@as(u32, @intCast(index)))) else .none;
                     payload.* = if (target.get()) |position| if (source.payload_count != 0)
                         .some(@fromBackingInt(try self.planBetween(source.payload, to_union.variants[@backingInt(position)].payload)))
                     else
@@ -2014,6 +2143,165 @@ pub const StaticDescs = struct {
                 return node;
             },
         }
+    }
+
+    /// Whether the descriptors of `pair` represent every value of the
+    /// conversion alike, so that its bytes, retained by the destination's
+    /// descriptor, are the converted value: the pair `planBetween` would
+    /// build a plan of only copies, record fields at their own offsets,
+    /// and variants keeping their discriminants. One descriptor, and two
+    /// leaves or two Bools, are alike. A nominal on one side alone is its
+    /// backing. Two records or tuples of one size are alike when each
+    /// destination field that is not padding is a source field at its
+    /// own offset of a pair alike, and the source has no other field.
+    /// Two lists, boxes, or recursion boxes are alike when their items'
+    /// or payloads' descriptors are. Two tag unions of one size and one
+    /// discriminant offset and size are alike when each source variant
+    /// is the destination's variant of its own discriminant, with a
+    /// payload of a pair alike. Every other pair, a presence slot on one
+    /// side alone or Bool against a tag union among them, converts.
+    ///
+    /// Alikeness is the greatest relation closed under these rules, so a
+    /// pair a recursive type's components reach again is assumed alike
+    /// while it is decided. A pair alike on no assumption of a pair
+    /// before it on the path settles; one alike on such an assumption
+    /// settles with the shallowest pair it assumed, and is dropped with it
+    /// when that pair is not alike.
+    fn alike(self: *StaticDescs, pair: KeyPair) Allocator.Error!bool {
+        var lowest: u32 = 0;
+        return try self.alikeAt(pair, 0, &lowest);
+    }
+
+    /// `alike` for a pair at `depth` on the path, lowering `lowest` to the
+    /// depth of the shallowest pair on the path the answer assumed alike.
+    fn alikeAt(self: *StaticDescs, pair: KeyPair, depth: u32, lowest: *u32) Allocator.Error!bool {
+        if (pair.from.ty == pair.to.ty and pair.from.recursive_box == pair.to.recursive_box) return true;
+        if (self.alike_pairs.get(pair)) |settled| return settled;
+        if (self.alike_path.get(pair)) |on_path| {
+            lowest.* = @min(lowest.*, on_path);
+            return true;
+        }
+        try self.alike_path.put(self.allocator, pair, depth);
+        const assumed_start = self.alike_assumed.items.len;
+        var reached: u32 = depth;
+        const result = try self.alikeShapes(pair, depth, &reached);
+        _ = self.alike_path.remove(pair);
+        if (result and reached < depth) {
+            // Alike on the assumption of a pair below it on the path: that
+            // pair settles it.
+            lowest.* = @min(lowest.*, reached);
+            try self.alike_assumed.append(self.allocator, pair);
+            return true;
+        }
+        // Settled: every pair it assumed alike since it was entered settles
+        // with it, and is alike exactly when it is.
+        for (self.alike_assumed.items[assumed_start..]) |assumed| {
+            if (result) try self.alike_pairs.put(self.allocator, assumed, true);
+        }
+        self.alike_assumed.shrinkRetainingCapacity(assumed_start);
+        try self.alike_pairs.put(self.allocator, pair, result);
+        return result;
+    }
+
+    /// `alike`'s rules for the components of `pair`, at `depth` on the path.
+    fn alikeShapes(self: *StaticDescs, pair: KeyPair, depth: u32, lowest: *u32) Allocator.Error!bool {
+        const from_shape = try self.shapeOf(pair.from);
+        defer from_shape.deinit(self.allocator);
+        const to_shape = try self.shapeOf(pair.to);
+        defer to_shape.deinit(self.allocator);
+        if (from_shape.isPresenceSlot() != to_shape.isPresenceSlot()) return false;
+        if (from_shape == .nominal or to_shape == .nominal) {
+            const inner: KeyPair = .{
+                .from = if (from_shape == .nominal) from_shape.nominal else pair.from,
+                .to = if (to_shape == .nominal) to_shape.nominal else pair.to,
+            };
+            return try self.alikeAt(inner, depth + 1, lowest);
+        }
+        if (from_shape.kind() != to_shape.kind()) return false;
+        switch (to_shape) {
+            .leaf, .bool_ => return true,
+            .nominal => unreachable, // a nominal on either side was handled above
+            .record, .tuple => |to_fields| {
+                const from_fields = switch (from_shape) {
+                    .record, .tuple => |fields| fields,
+                    .leaf, .bool_, .list, .box, .recursive_box, .nominal, .tag_union => unreachable, // the kinds are equal
+                };
+                if (try self.keySize(pair.from) != try self.keySize(pair.to)) return false;
+                var from_count: usize = 0;
+                for (from_fields) |field| from_count += @intFromBool(!field.padding);
+                var to_count: usize = 0;
+                for (to_fields) |to_field| {
+                    if (to_field.padding) continue;
+                    to_count += 1;
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple) orelse return false;
+                    if (source.offset != to_field.offset) return false;
+                    if (!try self.alikeAt(.{ .from = source.key, .to = to_field.key }, depth + 1, lowest)) return false;
+                }
+                return from_count == to_count;
+            },
+            .tag_union => |to_union| {
+                const sources = from_shape.tag_union.variants;
+                if (try self.keySize(pair.from) != try self.keySize(pair.to)) return false;
+                if (!std.meta.eql(try self.discriminantPlace(pair.from.ty), try self.discriminantPlace(pair.to.ty))) return false;
+                for (sources, 0..) |source, index| {
+                    const position = targetVariant(to_union.variants, source) orelse return false;
+                    if (position != index) return false;
+                    if (source.payload_count != 0 and !try self.alikeAt(.{ .from = source.payload, .to = to_union.variants[position].payload }, depth + 1, lowest)) return false;
+                }
+                return true;
+            },
+            .list => |to_elem| return try self.alikeAt(.{ .from = from_shape.list, .to = to_elem }, depth + 1, lowest),
+            .box, .recursive_box => |to_payload| {
+                const from_payload = switch (from_shape) {
+                    .box, .recursive_box => |payload| payload,
+                    .leaf, .bool_, .list, .nominal, .record, .tuple, .tag_union => unreachable, // the kinds are equal
+                };
+                return try self.alikeAt(.{ .from = from_payload, .to = to_payload }, depth + 1, lowest);
+            },
+        }
+    }
+
+    /// The size in bytes of a value descriptor `key` describes.
+    fn keySize(self: *StaticDescs, key: Key) Allocator.Error!u32 {
+        if (key.recursive_box) return self.ptrSize();
+        const layouts = self.layouts.layouts;
+        return layouts.layoutSizeAlign(layouts.getLayout(try self.layouts.layoutOf(key.ty))).size;
+    }
+
+    /// Where a tag union of type `ty` stores its discriminant, as its
+    /// descriptor's header records it (`fill`).
+    fn discriminantPlace(self: *StaticDescs, ty: TypeId) Allocator.Error!struct { offset: u32, size: u32 } {
+        const layouts = self.layouts.layouts;
+        const committed_layout = layouts.getLayout(try self.layouts.layoutOf(ty));
+        if (committed_layout.tag != .tag_union) return .{ .offset = 0, .size = 0 };
+        const info = layouts.getTagUnionInfo(committed_layout);
+        return .{ .offset = info.discriminant_offset, .size = info.data.discriminant_size };
+    }
+
+    /// The source field a destination field of a record or tuple plan reads:
+    /// a record's field of the same name, or a tuple's element at the same
+    /// position.
+    fn sourceField(from_fields: []const FieldShape, to_field: FieldShape, tuple: bool) ?FieldShape {
+        for (from_fields) |candidate| {
+            if (candidate.padding) continue;
+            const same = if (tuple) candidate.field_index == to_field.field_index else candidate.name.? == to_field.name.?;
+            if (same) return candidate;
+        }
+        return null;
+    }
+
+    /// The destination variant of source variant `source` in a re-tag plan:
+    /// the variant of the same tag name and payload count. A label a joined
+    /// row holds at several payload types names the variant whose payload
+    /// describes the same values.
+    fn targetVariant(targets: []const VariantShape, source: VariantShape) ?usize {
+        var found: ?usize = null;
+        for (targets, 0..) |candidate, index| {
+            if (candidate.name != source.name or candidate.payload_count != source.payload_count) continue;
+            if (found != null) types.invariant("a re-tagged variant matches two destination variants");
+            found = index;
+        }
+        return found;
     }
 
     /// The plan of the pair `from`, `to`, which is the plan of the pair
@@ -2309,12 +2597,16 @@ const TestFixture = struct {
     }
 };
 
-test "only function-storing capture record descriptors retain producer metadata" {
-    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for ([_]bool{ false, true }) |storing| {
+test "capture record descriptors retain producer records, and only a storing program's data names them" {
+    const Keeps = enum { nothing, unit, storing_program };
+    for ([_]base.target.TargetUsize{ .u32, .u64 }) |width| for (std.enums.values(Keeps)) |keeps| {
+        const retains = keeps != .nothing;
+        const storing = keeps == .storing_program;
         var fixture: TestFixture = undefined;
         try fixture.init(width);
         defer fixture.deinit();
-        fixture.descs.table_identities = storing;
+        fixture.descs.retain_captures = retains;
+        fixture.descs.data_ordinals = storing;
         const ty = try fixture.store.primitive(.u64);
         // Identical shapes cannot confer capture-record purpose.
         const arguments = try fixture.descs.argsDescriptor(3, &.{ty}, .none, false);
@@ -2322,10 +2614,11 @@ test "only function-storing capture record descriptors retain producer metadata"
         const capture = try fixture.descs.argsDescriptor(3, &.{ty}, .none, true);
         const size = desc_format.TypeDesc.layout(fixture.descs.width).size;
         try std.testing.expectEqual(@as(usize, size), fixture.descs.exports.items[arguments.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, size + @as(u32, if (storing) 36 else 0)), fixture.descs.exports.items[capture.node].bytes.len);
-        try std.testing.expectEqual(@as(usize, @intFromBool(storing)), fixture.descs.captured_records.items.len);
+        try std.testing.expectEqual(@as(usize, size + @as(u32, if (storing) @sizeOf(u32) else 0)), fixture.descs.exports.items[capture.node].bytes.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(retains)), fixture.descs.captured_records.items.len);
         if (!storing) try std.testing.expectEqual(arguments, capture);
         try std.testing.expectEqual(capture, try fixture.descs.argsDescriptor(3, &.{ty}, .none, true));
+        try std.testing.expectEqual(@as(usize, @intFromBool(retains)), fixture.descs.captured_records.items.len);
     };
 }
 
@@ -2474,4 +2767,28 @@ test "override scopes are interned by content and restricted to a type's reach" 
     try std.testing.expectEqual(both, try fixture.descs.restrictScope(both, holds_both));
     try std.testing.expect(std.meta.eql(local_methods.methods, fixture.descs.scopedMethods(both, local).?));
     try std.testing.expect(fixture.descs.scopedMethods(both, number) == null);
+}
+
+test "coercion plans copy a pair of descriptors that represent values alike" {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.u64);
+    defer fixture.deinit();
+    const store = &fixture.store;
+    const number = try store.primitive(.u64);
+    const a = try store.internName("A");
+    const b = try store.internName("B");
+    const c = try store.internName("C");
+    // Widening `[A, B(U64)]` by `C`, which sorts last and has no payload,
+    // keeps every discriminant and the union's size: a list of either is
+    // the same bytes.
+    const narrow = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = a, .payloads = &.{} }, .{ .name = b, .payloads = &.{number} } }, .ext = null } });
+    const wide = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = a, .payloads = &.{} }, .{ .name = b, .payloads = &.{number} }, .{ .name = c, .payloads = &.{} } }, .ext = null } });
+    const alike = try fixture.descs.adaptPlan(.{ .desc = try store.intern(.{ .list = narrow }) }, .{ .desc = try store.intern(.{ .list = wide }) });
+    const plan_layout = desc_format.AdaptPlan.layout(.u64);
+    try std.testing.expectEqual(@as(u8, @backingInt(desc_format.AdaptKind.copy)), fixture.descs.exports.items[alike].bytes[plan_layout.of(.kind)]);
+    // Widening `[B(U64), C]` by `A`, which sorts first, moves `B` and `C`
+    // to new discriminants: the list's items are re-tagged.
+    const shifted_from = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = b, .payloads = &.{number} }, .{ .name = c, .payloads = &.{} } }, .ext = null } });
+    const rebuilt = try fixture.descs.adaptPlan(.{ .desc = try store.intern(.{ .list = shifted_from }) }, .{ .desc = try store.intern(.{ .list = wide }) });
+    try std.testing.expectEqual(@as(u8, @backingInt(desc_format.AdaptKind.list)), fixture.descs.exports.items[rebuilt].bytes[plan_layout.of(.kind)]);
 }

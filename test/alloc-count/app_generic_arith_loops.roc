@@ -7,9 +7,10 @@ import pf.Host
 # changes a dynamic parameter, which the loop carries in its own frame rather
 # than handing to a frame-replacing call. A `for` over a range reads the
 # literals of `range_iter_standard` from the roots of Builtin's alias edge
-# rather than converting them on every step; each step still builds its
-# successor iterator, one allocation, and the range's iterator and its step
-# function are two more.
+# rather than converting them on every step. The range's iterator and its
+# step function are two allocations, and each step builds its successor
+# iterator in the allocation of the step it replaces where that allocation
+# is handed on, and in one fresh allocation where it is not.
 count_down = |remaining, acc, step| if remaining == 0 acc else count_down(remaining - 1, acc + step, step)
 
 count_to_zero = |remaining| if remaining == 0 0 else count_to_zero(remaining - 1)

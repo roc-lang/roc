@@ -31,6 +31,16 @@ pub const ExtraStringIdx = ByteListRange;
 /// A range of patterns
 pub const MissingPatternsRange = struct { start: u64, count: u64 };
 
+/// The missing patterns a non-exhaustive report does not list.
+pub const UnlistedMissingPatterns = union(enum) {
+    /// The list holds every missing pattern.
+    none,
+    /// This many more patterns are missing.
+    counted: u64,
+    /// More patterns are missing; the check stopped before counting them.
+    uncounted,
+};
+
 /// The checker relation that recorded a problem, or whose unification queued
 /// a dispatch obligation whose problems then belong to it, unless the
 /// obligation is an expression's own dispatch, which that expression's
@@ -114,6 +124,7 @@ pub const Problem = union(enum) {
     hosted_unboxed_function: HostedUnboxedFunction,
     hosted_function_not_effectful: HostedFunctionNotEffectful,
     hosted_type_variable_not_boxed: HostedTypeVariableNotBoxed,
+    hosted_type_variable_without_source: HostedTypeVariableWithoutSource,
     host_boundary_open_row: HostBoundaryOpenRow,
     host_boundary_optional_field: HostBoundaryOptionalField,
     polymorphic_provided_function: PolymorphicProvidedFunction,
@@ -146,6 +157,8 @@ pub const Problem = union(enum) {
     generalization_nesting_too_deep: GeneralizationNestingTooDeep,
     derived_parser_error_row: DerivedParserErrorRow,
     derived_codec_open_record: DerivedCodecOpenRecord,
+    row_kind_type_argument: RowKindTypeArgument,
+    row_kind_conflict: RowKindConflict,
 
     pub const Idx = enum(u32) { _ };
     pub const Tag = std.meta.Tag(@This());
@@ -209,6 +222,15 @@ pub const HostedFunctionNotEffectful = struct {
 /// variables may appear only where the host sees a pointer: inside a `Box`.
 pub const HostedTypeVariableNotBoxed = struct {
     region: base.Region,
+};
+
+/// The host never learns which type a caller chose for a hosted declaration's
+/// type variable, so it can hand Roc a value whose type mentions that variable
+/// only if Roc handed it one too. `variable` names the rejected variable when
+/// the annotation gave it a name.
+pub const HostedTypeVariableWithoutSource = struct {
+    region: base.Region,
+    variable: ?Ident.Idx,
 };
 
 /// Host-bound types must not contain open record or tag-union rows.
@@ -332,25 +354,80 @@ pub const PolymorphicValueAnnotation = struct {
     writes_named_variable: bool,
 };
 
-/// A top-level value definition performs effects while initializing.
+/// The operation that makes checked code effectful, which effect
+/// diagnostics name and highlight. When code holds several, it is the one
+/// that starts first in the source (`earlier`).
+pub const EffectCause = struct {
+    kind: Kind,
+    region: base.Region,
+
+    pub const Kind = enum(u8) {
+        /// A call of an effectful function, including a method call and an
+        /// operator or literal whose method is effectful.
+        effectful_call,
+        /// A `for!` loop, which pulls each item with an effectful `next!`.
+        stream_for_loop,
+    };
+
+    /// Of two causes, the one that starts first in the source; a cause
+    /// nested in another at the same start (a call that is the receiver of
+    /// an outer call) ends first and is the one evaluated first.
+    pub fn earlier(a: ?EffectCause, b: ?EffectCause) ?EffectCause {
+        const x = a orelse return b;
+        const y = b orelse return a;
+        if (y.region.start.offset != x.region.start.offset) {
+            return if (y.region.start.offset < x.region.start.offset) y else x;
+        }
+        return if (y.region.end.offset < x.region.end.offset) y else x;
+    }
+};
+
+/// A top-level value definition calls an effectful function or runs a `for!`
+/// loop while initializing.
 pub const EffectfulTopLevel = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An explicitly selected interactive expression performs an effect even
-/// though its value must be produced during compile-time finalization.
+/// An explicitly selected interactive expression is effectful even though
+/// its value must be produced during compile-time finalization.
 pub const EffectfulComptimeExpression = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An expect expression performs effects while evaluating its condition.
+/// An expect expression is effectful while evaluating its condition.
 pub const EffectfulExpect = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
 /// Warning for an effectful function binding whose name does not end in `!`.
 pub const EffectfulFunctionName = struct {
     region: base.Region,
+    cause: FunctionEffectCause,
+};
+
+/// Why a function binding is effectful.
+pub const FunctionEffectCause = union(enum) {
+    /// Its body performs this effectful operation.
+    body: EffectCause,
+    /// It is a hosted function, which the host provides.
+    hosted,
+};
+
+/// Diagnostic-only provenance for a type mismatch whose actual value is a
+/// function written in place (a lambda) with an effectful body, so the
+/// report can show what makes it effectful when a pure function was
+/// expected.
+pub const EffectfulBody = struct {
+    cause: EffectCause,
+    /// Set when the expected type is this function's own annotation: the
+    /// region of the annotation's type.
+    annotation_region: ?base.Region,
+    /// Whether the annotated binding's name lacks the trailing `!` an
+    /// effectful function's name needs.
+    name_lacks_bang: bool,
 };
 
 // comptime errors //
@@ -372,7 +449,15 @@ pub const ComptimeOrigin = struct {
 /// A crash that occurred during compile-time evaluation
 pub const ComptimeCrash = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation crashed, or the crash
+    /// itself when it lies inside that definition's source.
     region: base.Region,
+    /// Where, in this module's source, the crash happened when that is
+    /// outside the definition's source (in a helper function the definition
+    /// called); the report shows it after the definition. Null when the
+    /// crash lies inside the definition, or in another module (see
+    /// `origin`).
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`.
     origin: ?ComptimeOrigin = null,
 
@@ -415,7 +500,11 @@ pub const ComptimeInvalidInterpolation = struct {
 /// An expect that failed during compile-time evaluation
 pub const ComptimeExpectFailed = struct {
     message: ExtraStringIdx,
+    /// The definition whose compile-time evaluation failed the expect, or
+    /// the expect itself when it lies inside that definition's source.
     region: base.Region,
+    /// See `ComptimeCrash.failure_region`.
+    failure_region: ?base.Region = null,
     /// See `ComptimeOrigin`. Reachable cross-module: an inline `expect`
     /// inside a `??` field default fails while the consuming module's
     /// compile-time root evaluates the inlined copy.
@@ -581,6 +670,7 @@ pub const UnsetOfDefaultedField = struct {
 pub const EffectfulDefaultValue = struct {
     region: base.Region,
     field_name: Ident.Idx,
+    cause: EffectCause,
 };
 
 /// A `??` default whose check constrained one of the declaration's type
@@ -686,6 +776,11 @@ pub const RecordTailRefusal = union(enum) {
     plain_record: PlainRow,
     /// A nominal type over a tag union met a committed plain tag union.
     plain_tag_union: PlainRow,
+    /// A non-exhaustive nominal type met a tag union whose row a match or
+    /// pattern closed: the union has exactly the tags its branches handle,
+    /// and the type may gain others (design.md "Non-Exhaustive Nominal Tag
+    /// Unions"). The payload is the nominal type.
+    closed_tags_non_exhaustive: Ident.Idx,
 
     /// Which refusal this is.
     pub const Kind = std.meta.Tag(RecordTailRefusal);
@@ -736,7 +831,7 @@ pub const RecordTailRefusal = union(enum) {
         return switch (self) {
             .padded_nominal => |padded| padded.taken_apart,
             .added_field => |added| added.taken_apart,
-            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union => false,
+            .compared_plain, .compared_plain_tags, .plain_record, .plain_tag_union, .closed_tags_non_exhaustive => false,
         };
     }
 };
@@ -764,6 +859,9 @@ pub const TypeMismatch = struct {
     actual_region: base.Region,
     /// Where this type mismatch occurred (for contextual error messages)
     context: Context = .none,
+    /// Provenance for a failed method requirement copied from another definition.
+    /// Only the recorded failure needs it, not each expression's expectation.
+    copied_requirement: ?CopiedRequirement = null,
     /// Exact structural evidence retained by unification so reports can show
     /// a nested mismatch hidden behind the root operands. This is populated
     /// only for contexts that consume it.
@@ -794,10 +892,53 @@ pub const TypeMismatch = struct {
     /// How the report suggests turning the actual value into the expected
     /// builtin `Str`.
     str_conversion: StrConversion = .none,
+    /// Set while `str_conversion` waits for the solved types of the
+    /// conversion methods (`StrMethod`) of a type declared in the module
+    /// being checked; the checker decides `str_conversion` from them and
+    /// clears this once every binding group is checked, before any report is
+    /// built.
+    pending_str_methods: ?PendingStrMethods = null,
+    /// Set when the relation failed because a row variable's kind refused
+    /// the type related to it (design.md "Record Row Variables").
+    row_kind_refusal: ?RowKindRefusal = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
     tag_tail_closing: ?TagTailClosing = null,
+    /// Set when the actual value is a lambda whose body is effectful.
+    effectful_body: ?EffectfulBody = null,
+};
+
+/// The two kinds of row a variable written after `..` can be (design.md
+/// "Record Row Variables").
+pub const RowKind = enum { record, tag_union };
+
+/// A row variable whose kind refused the type a relation gave it.
+pub const RowKindRefusal = struct {
+    /// The variable, as the report names it.
+    variable: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A nominal type's argument for a formal its backing uses as a row's
+/// extension is not a row of that kind, such as `T(U8)` for
+/// `T(b) := { x : U8, ..b }`.
+pub const RowKindTypeArgument = struct {
+    /// The argument as written.
+    region: base.Region,
+    type_name: Ident.Idx,
+    argument: SnapshotContentIdx,
+    kind: RowKind,
+};
+
+/// A variable an annotation or type declaration writes after one kind of
+/// row's `..` is already the extension of the other kind.
+pub const RowKindConflict = struct {
+    /// The variable, where it is written after this row's `..`.
+    region: base.Region,
+    variable: SnapshotContentIdx,
+    /// The kind of the row whose `..` is at `region`.
+    kind: RowKind,
 };
 
 /// A `match` that closed an inferred tag row to the tags its branches name.
@@ -825,19 +966,57 @@ pub const MethodConflict = struct {
     second_type: ExtraStringIdx,
 };
 
+/// The conversion methods of a type declared in the module being checked,
+/// whose solved types decide a type mismatch's `str_conversion`.
+pub const PendingStrMethods = struct {
+    /// The type of each `StrMethod` the type has, indexed by the method.
+    method_vars: std.EnumArray(StrMethod, ?Var),
+    /// The type's declaration in its module.
+    owner_decl: ?u32,
+    /// The conversion when the type has no `to_str` method and neither other
+    /// method converts its values.
+    absent: StrConversion,
+};
+
+/// A method that converts a value to a `Str`, by name. `to_str` is the
+/// conventional one; a type without it may name a conversion that can fail
+/// `try_to_str` or `to_str_try`.
+pub const StrMethod = enum {
+    to_str,
+    try_to_str,
+    to_str_try,
+
+    /// The method's name, as written in source.
+    pub fn text(self: StrMethod) []const u8 {
+        return @tagName(self);
+    }
+
+    /// A call of the method on a value, as a hint writes it.
+    pub fn callText(self: StrMethod) []const u8 {
+        return switch (self) {
+            .to_str => ".to_str()",
+            .try_to_str => ".try_to_str()",
+            .to_str_try => ".to_str_try()",
+        };
+    }
+};
+
 /// The way a report suggests turning a value into a `Str` when it is used
 /// where the builtin `Str` is needed, decided by the checker from the value's
 /// type and that type's methods.
-pub const StrConversion = enum {
+pub const StrConversion = union(enum) {
     /// The value's type is not one a hint applies to.
     none,
-    /// The value's type has a `to_str` method.
-    to_str,
+    /// Calling the method on the value gives a `Str`.
+    call: StrMethod,
+    /// Calling the method on the value gives a `Try` whose `Ok` holds a
+    /// `Str`, so the caller also handles its `Err` case.
+    call_then_handle_err: StrMethod,
     /// The value's type is a nominal type declared in the module being
-    /// checked, and it has no `to_str` method.
+    /// checked, and it has no method that converts its values to a `Str`.
     define_to_str,
-    /// The value's type has no `to_str` method, and `Str.inspect` gives a
-    /// representation of it for debugging.
+    /// The value's type has no method that converts it to a `Str`, and
+    /// `Str.inspect` gives a representation of it for debugging.
     inspect,
 };
 
@@ -892,6 +1071,11 @@ pub const NonExhaustiveMatch = struct {
     condition_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -903,6 +1087,11 @@ pub const NonExhaustiveDestructure = struct {
     value_type: ExtraStringIdx,
     /// Range into the problems store's missing_patterns_backing for pattern indices
     missing_patterns: MissingPatternsRange,
+    /// The missing patterns `missing_patterns` leaves out.
+    unlisted_missing: UnlistedMissingPatterns,
+    /// The name of a non-exhaustive nominal type whose unlisted tags a
+    /// missing pattern needs; empty when no missing pattern needs one.
+    unlisted_tags_type: ExtraStringIdx,
     /// This was discovered by compile-time evaluation taking the generated miss branch.
     empirical: bool = false,
 };
@@ -989,6 +1178,8 @@ pub const MatchAltBinderMissing = struct {
 pub const DiscardedVarUpdate = struct {
     /// The discarded method call.
     expr_region: base.Region,
+    /// The called method's name, without the `.` before it.
+    method_name_region: base.Region,
     /// The `var` the method was called on.
     var_ident: Ident.Idx,
 };
@@ -1042,6 +1233,17 @@ pub const UndeterminedType = struct {
     /// can default to has `method_name`, so an annotation naming a built-in
     /// type cannot help. Always false for other subjects.
     builtin_candidates_lack_method: bool = false,
+    /// For a shared-literal subject: the two literals are arguments of two
+    /// calls to one mutable variable, which is why they share a type.
+    through_var: ?ThroughVar = null,
+
+    /// A mutable variable two literals of different kinds were passed to.
+    pub const ThroughVar = struct {
+        /// The variable's name.
+        ident: Ident.Idx,
+        /// The other literal, passed in another call to the variable.
+        other_literal_region: base.Region,
+    };
 
     pub const Subject = enum {
         number_literal,
@@ -1155,6 +1357,9 @@ pub const DispatcherDoesNotImplMethod = struct {
     /// Set when the method is called on a record or tag union whose row ends
     /// in a row variable an annotation names, whose `where` clause lacks it.
     annotated_row: ?AnnotatedRow = null,
+    /// Set when the dispatcher's type would derive the method from the types
+    /// it contains, but one of them can never support it.
+    derive_blocker: ?DeriveBlocker = null,
 
     /// Type of the dispatcher
     pub const DispatcherType = enum { nominal, rigid };
@@ -1170,11 +1375,30 @@ pub const DispatcherDoesNotImplMethod = struct {
     };
 };
 
+/// The part of a type that keeps a derived `is_eq` or `to_hash` from being
+/// built from the types it contains.
+pub const DeriveBlocker = struct {
+    snapshot: SnapshotContentIdx,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// A nominal type that has no such method.
+        missing_method,
+        /// A function type, which can never be compared or hashed.
+        function,
+    };
+};
+
 /// Error when an anonymous type (record, tuple, tag union) doesn't support equality
 /// because one or more of its components contain types that don't have is_eq
 pub const TypeDoesNotSupportEquality = struct {
     dispatcher_var: Var,
     dispatcher_snapshot: SnapshotContentIdx,
+    /// Set when the dispatcher's type derives `is_eq` from the types it
+    /// contains, but one of them can never support it. For an anonymous
+    /// structure, whose report explains each function inside it, only a
+    /// nominal part is set here.
+    derive_blocker: ?DeriveBlocker = null,
     fn_var: Var,
     /// The region of the constraint's callable, highlighted when there is no
     /// `owner_region`.
@@ -1304,8 +1528,16 @@ pub const RecursiveWhereAlias = struct {
 /// variable introduced by a different annotation.
 pub const WhereClauseReceiverNotIntroduced = struct {
     type_var_name: base.Ident.Idx,
-    method_name: base.Ident.Idx,
+    requirement: Requirement,
     region: base.Region,
+
+    /// What the where clause tried to add to the receiver.
+    pub const Requirement = union(enum) {
+        /// A method constraint, by the method's name.
+        method: base.Ident.Idx,
+        /// A where alias reference, by the where alias's name.
+        where_alias: base.Ident.Idx,
+    };
 };
 
 /// Error when a where clause requires a method whose type is not a function.

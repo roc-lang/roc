@@ -17,6 +17,7 @@ const builtin_static = @import("can").BuiltinStatic;
 const Check = @import("../Check.zig");
 const TypedCIR = @import("../typed_cir.zig");
 const report_mod = @import("../report.zig");
+const reporting = @import("reporting");
 
 const testing = std.testing;
 // Allocators was removed in Zig 0.16 migration
@@ -24,7 +25,7 @@ const testing = std.testing;
 const compiled_builtins = @import("compiled_builtins");
 
 /// Errors that can occur while constructing or using a check test environment.
-pub const TestEnvError = Allocator.Error || error{ WriteFailed, TestExpectedEqual, TestUnexpectedResult, CorruptEmbeddedBuiltins };
+pub const TestEnvError = Allocator.Error || error{ WriteFailed, TestExpectedEqual, TestUnexpectedResult };
 
 gpa: std.mem.Allocator,
 module_env: *ModuleEnv,
@@ -276,7 +277,19 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(module_name, source, &.{}, false, .sealed, deepest_rank);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank, .effectful);
+}
+
+/// `init` with every compilation allocation made through `gpa`, so a test
+/// can count the allocations checking a file performs.
+pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest, .effectful);
+}
+
+/// `init` with every top-level `expect` recording its intermediate values
+/// (design.md "Expect Failure Diagrams").
+pub fn initDiagrammed(module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, .deepest, .every);
 }
 
 fn initConfigured(
@@ -286,19 +299,19 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(module_name, source, explicit_root_names, hosted, store_after_check, .deepest);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest, .effectful);
 }
 
 fn initConfiguredWithDeepestRank(
+    gpa: std.mem.Allocator,
     module_name: []const u8,
     source: []const u8,
     explicit_root_names: []const []const u8,
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
+    expect_diagrams: ModuleEnv.ExpectDiagrams,
 ) TestEnvError!TestEnv {
-    const gpa = std.testing.allocator;
-
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
     // Allocate our ModuleEnv and Can on the heap
@@ -339,6 +352,7 @@ fn initConfiguredWithDeepestRank(
             .builtin_module_env = builtin_module.env,
             .builtin_indices = builtin_indices,
         },
+        .expect_diagrams = expect_diagrams,
         .is_entry_module = true,
     });
     errdefer can.deinit();
@@ -951,6 +965,71 @@ pub fn assertOneTypeErrorHighlightsWithin(self: *TestEnv, expected_title: []cons
     }
 }
 
+/// Assert that checking produced a single problem (error or warning) and that
+/// at least one of the source regions its report highlights, in any position
+/// within the report, lies within `within`. Unlike
+/// `assertOneTypeErrorHighlightsWithin`, this does not constrain the title or
+/// require the match to be the report's first highlight.
+pub fn assertOneTypeProblemAlsoHighlightsWithin(self: *TestEnv, within: SourceSpan) TestEnvError!void {
+    try self.assertNoParseProblems();
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+
+    if (self.checker.problems.problems.items.len != 1) {
+        std.debug.print("expected exactly one type problem, but found {d}\n", .{self.checker.problems.problems.items.len});
+        return error.TestUnexpectedResult;
+    }
+
+    var report = try report_builder.build(self.checker.problems.problems.items[0]);
+    defer report.deinit();
+
+    if (elementsHighlightWithin(report.document.elements.items, within)) return;
+
+    var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+    defer report_buf.deinit();
+    try renderReportToMarkdownBuffer(&report_buf, &report);
+    std.debug.print(
+        "expected the report to highlight a region within line {d}, columns {d}-{d}, but it does not:\n{s}\n",
+        .{ within.line, within.start_column, within.end_column, report_buf.items },
+    );
+    return error.TestUnexpectedResult;
+}
+
+fn spanWithin(start_line: u32, start_column: u32, end_line: u32, end_column: u32, within: SourceSpan) bool {
+    return start_line == within.line and end_line == within.line and
+        start_column >= within.start_column and end_column <= within.end_column;
+}
+
+fn elementsHighlightWithin(elements: []const reporting.DocumentElement, within: SourceSpan) bool {
+    for (elements) |element| {
+        switch (element) {
+            .source_code_region => |r| if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true,
+            .source_code_with_underlines => |u| for (u.underline_regions) |r| {
+                if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true;
+            },
+            .source_code_multi_region => |m| for (m.regions) |r| {
+                if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true;
+            },
+            .vertical_stack, .horizontal_concat => |children| if (elementsHighlightWithin(children, within)) return true,
+            .text,
+            .annotated,
+            .line_break,
+            .indent,
+            .space,
+            .horizontal_rule,
+            .annotation_start,
+            .annotation_end,
+            .raw,
+            .reflowing_text,
+            .link,
+            .source_location,
+            => {},
+        }
+    }
+    return false;
+}
+
 /// Assert that checking produced a single problem (error or warning) with the
 /// expected title, and that its rendered message contains `expected_substring`.
 pub fn assertOneTypeProblemMsgContains(self: *TestEnv, expected_title: []const u8, expected_substring: []const u8) TestEnvError!void {
@@ -1030,6 +1109,27 @@ pub fn assertTypeErrorMsgs(self: *TestEnv, expected: []const []const u8) TestEnv
         try renderReportToMarkdownBuffer(&report_buf, &report);
 
         try testing.expectEqualStrings(expected_msg, report_buf.items);
+    }
+}
+
+/// Assert that checking produced exactly as many problems (errors AND
+/// warnings) as `expected` lists, and that each one's rendered report contains
+/// the text listed for it, in order.
+pub fn assertTypeErrorsContain(self: *TestEnv, expected: []const []const u8) TestEnvError!void {
+    try self.assertNoParseProblems();
+    try testing.expectEqual(expected.len, self.checker.problems.problems.items.len);
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+    for (expected, self.checker.problems.problems.items) |expected_text, problem| {
+        var report = try report_builder.build(problem);
+        defer report.deinit();
+        var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+        defer report_buf.deinit();
+        try renderReportToMarkdownBuffer(&report_buf, &report);
+        if (std.mem.find(u8, report_buf.items, expected_text) == null) {
+            try testing.expectEqualStrings(expected_text, report_buf.items);
+        }
     }
 }
 
