@@ -55930,7 +55930,7 @@ fn processReturnConstraints(self: *Self, env: *Env, lambda_idx: CIR.Expr.Idx, an
             // exception: it never widens, so it is equated with the result
             // and a wider result is a mismatch (design.md "Row Joins").
             const heads_alone = self.tryReturnTailGainsNoTag(gathered.tail, composed.err) or
-                self.types.resolveVar(gathered.tail).var_ == self.types.resolveVar(self.tagRowTail(composed.err)).var_;
+                self.types.sameClass(gathered.tail, self.tagRowTail(composed.err));
             if (gathered.nested or (heads_alone and !gathered.host_fixed)) {
                 _ = try self.gatherTryReturnRow(root, true);
                 const projection = try self.projectTryReturnRow(gathered.tail, env, self.cir.store.getExprRegion(plan.expr));
@@ -61239,7 +61239,7 @@ fn closeOnDischargedObligation(
         // an instance of its predeclared scheme.
         if (edge.scheme_var.get() != scheme_root or
             self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
-            self.dispatchEdgeIsAncestor(entry.edge, parent_constraint_fn_var)) continue;
+            self.dispatchEdgeIsAbove(entry.edge, parent_constraint_fn_var)) continue;
         switch (try self.matchDispatchStates(edge, dispatcher_var, constraint.fn_var)) {
             .same => break entry.*,
             .unsolved => found = .unsolved,
@@ -61358,7 +61358,7 @@ fn dispatchStateIsRestated(self: *Self, state: HeldDispatchState, constraint_fn_
         const edge = self.dispatch_target_instantiations.items[entry.edge];
         if (edge.scheme_var.get() != state.scheme_root or
             self.types.varStaticDispatchRejected(edge.constraint_fn_var) or
-            self.dispatchEdgeIsAncestor(entry.edge, state.parent_constraint_fn_var)) continue;
+            self.dispatchEdgeIsAbove(entry.edge, state.parent_constraint_fn_var)) continue;
         if (try self.dispatchStateRestates(edge, state.receiver_var, constraint_fn_var)) return true;
     }
     return false;
@@ -61439,7 +61439,7 @@ fn dispatchStateRestates(self: *Self, edge: DispatchTargetInstantiation, dispatc
 /// Whether an edge whose parent is `parent_constraint_fn_var` is beneath
 /// `edge`. How a state relates to its ancestors' is for the repeated-state
 /// and growth rules alone to judge.
-fn dispatchEdgeIsAncestor(self: *const Self, edge: u32, parent_constraint_fn_var: ?Var) bool {
+fn dispatchEdgeIsAbove(self: *const Self, edge: u32, parent_constraint_fn_var: ?Var) bool {
     var ancestor_fn = parent_constraint_fn_var;
     while (ancestor_fn) |fn_var| {
         const ancestor = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return false;
@@ -62028,12 +62028,7 @@ fn rejectGrownSharedState(
 }
 
 fn dispatchEdgeIsAncestor(self: *const Self, ancestor: u32, edge: u32) bool {
-    var current = self.parentDispatchEdge(edge);
-    while (current) |above| {
-        if (above == ancestor) return true;
-        current = self.parentDispatchEdge(above);
-    }
-    return false;
+    return self.dispatchEdgeIsAbove(ancestor, self.dispatch_target_instantiations.items[edge].parent_constraint_fn_var.get());
 }
 
 /// Whether the state of the edge `small` embeds in that of `big`, strictly in
@@ -66056,7 +66051,7 @@ fn satisfyDerivedEqHashForShape(
         // Some part of the type cannot be compared or hashed (a function, or
         // a nominal without the method). The report names that part unless
         // it is the receiver itself.
-        const component: ?Var = if (self.types.resolveVar(blocking_var).var_ == self.types.resolveVar(receiver).var_)
+        const component: ?Var = if (self.types.sameClass(blocking_var, receiver))
             null
         else
             blocking_var;
