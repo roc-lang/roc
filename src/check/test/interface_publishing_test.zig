@@ -68,16 +68,16 @@ test "groups checked for the interface report in dependency order" {
     try expectMismatchLines(&.{ 3, 6, 9, 12 },
         \\A := [A].{
         \\    plain : U64
-        \\    plain = "one"
+        \\    plain = [1.U8]
         \\
         \\    generic : a -> U64
-        \\    generic = |_| "two"
+        \\    generic = |_| [2.U8]
         \\
         \\    also_plain : Str
-        \\    also_plain = 5.U64
+        \\    also_plain = [3.U8]
         \\
         \\    also_generic : a -> U64
-        \\    also_generic = |_| "four"
+        \\    also_generic = |_| [4.U8]
         \\}
     );
 }
