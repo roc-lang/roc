@@ -17,12 +17,16 @@ f = |n| {
 
 g : _$a -> _$a
 g = |x| x
+
+h : U64, U64, U64 -> U64
+h = |var _$unused, var _param, y| y
 ~~~
 # EXPECTED
 VAR NAME MISSING `$` - var_underscore_dollar_naming.md:6:6:6:12
 DOLLAR PREFIX WITHOUT `VAR` - var_underscore_dollar_naming.md:7:2:7:13
 UNDERSCORE VARIABLE USED - var_underscore_dollar_naming.md:8:6:8:12
 TYPE VARIABLE STARTING WITH DOLLAR - var_underscore_dollar_naming.md:11:5:11:8
+VAR NAME MISSING `$` - var_underscore_dollar_naming.md:15:24:15:30
 # PROBLEMS
 ~~~clojure
 (reports
@@ -104,7 +108,28 @@ TYPE VARIABLE STARTING WITH DOLLAR - var_underscore_dollar_naming.md:11:5:11:8
 			(annotated keyword "var")
 			(reflow ", and type variables can never be reassigned. Rename it to ")
 			(annotated code "_a")
-			(reflow " instead."))))
+			(reflow " instead.")))
+	(report
+		(severity warning)
+		(title "Var Name Missing `$`")
+		(region (start 15 24) (end 15 30))
+		(headline
+			(reflow "The mutable binding ")
+			(annotated symbol-unqualified "_param")
+			(reflow " is declared with ")
+			(annotated keyword "var")
+			(reflow " but its name does not start with ")
+			(annotated code "$")
+			(reflow "."))
+		(document
+			(reflow "Rename this binding and all of its uses to ")
+			(annotated symbol-unqualified "_$param")
+			(reflow ". The name is only a convention; mutability comes from the ")
+			(annotated keyword "var")
+			(reflow " declaration.")
+			(line-break)
+			(line-break)
+			(source-region (file "var_underscore_dollar_naming.md") (start 15 24) (end 15 30) (annotation warning) (line-text "h = |var _$unused, var _param, y| y")))))
 ~~~
 # TOKENS
 ~~~zig
@@ -119,6 +144,8 @@ LowerIdent,OpPlus,LowerIdent,
 CloseCurly,
 LowerIdent,OpColon,LowerIdent,OpArrow,LowerIdent,
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,LowerIdent,
+LowerIdent,OpColon,UpperIdent,Comma,UpperIdent,Comma,UpperIdent,OpArrow,UpperIdent,
+LowerIdent,OpAssign,OpBar,KwVar,LowerIdent,Comma,KwVar,NamedUnderscore,Comma,LowerIdent,OpBar,LowerIdent,
 EndOfFile,
 ~~~
 # PARSE
@@ -161,7 +188,21 @@ EndOfFile,
 			(e-lambda
 				(args
 					(p-ident (raw "x")))
-				(e-ident (raw "x"))))))
+				(e-ident (raw "x"))))
+		(s-type-anno (name "h")
+			(ty-fn
+				(ty (name "U64"))
+				(ty (name "U64"))
+				(ty (name "U64"))
+				(ty (name "U64"))))
+		(s-decl
+			(p-ident (raw "h"))
+			(e-lambda
+				(args
+					(p-var-ident (raw "_$unused"))
+					(p-var-ident (raw "_param"))
+					(p-ident (raw "y")))
+				(e-ident (raw "y"))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -191,7 +232,7 @@ NO CHANGE
 				(s-let
 					(p-assign (ident "_$immutable"))
 					(e-num (value "0")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 245)
+				(e-dispatch-call (method "plus") (constraint-fn-var 259)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "n"))))
@@ -212,15 +253,32 @@ NO CHANGE
 		(annotation
 			(ty-fn (effectful false)
 				(ty-rigid-var (name "_$a"))
-				(ty-rigid-var-lookup (ty-rigid-var (name "_$a")))))))
+				(ty-rigid-var-lookup (ty-rigid-var (name "_$a"))))))
+	(d-let
+		(p-assign (ident "h"))
+		(e-lambda
+			(args
+				(p-var-assign (ident "_$unused"))
+				(p-var-assign (ident "_param"))
+				(p-assign (ident "y")))
+			(e-lookup-local
+				(p-assign (ident "y"))))
+		(annotation
+			(ty-fn (effectful false)
+				(ty-lookup (name "U64") (builtin))
+				(ty-lookup (name "U64") (builtin))
+				(ty-lookup (name "U64") (builtin))
+				(ty-lookup (name "U64") (builtin))))))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs
 		(patt (type "U64 -> U64"))
-		(patt (type "_$a -> _$a")))
+		(patt (type "_$a -> _$a"))
+		(patt (type "U64, U64, U64 -> U64")))
 	(expressions
 		(expr (type "U64 -> U64"))
-		(expr (type "_$a -> _$a"))))
+		(expr (type "_$a -> _$a"))
+		(expr (type "U64, U64, U64 -> U64"))))
 ~~~
