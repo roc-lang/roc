@@ -44,6 +44,11 @@ const Undo = union(enum) {
     closing_removed: struct { index: u32, entry: TagTailClosingEntry },
     /// The closing the row at `index` of `tag_tail_closings` held.
     closing_replaced: struct { index: u32, old: TagTailClosing },
+    /// The list ending at `end` grew to `new_end` in the room up to `room_end`
+    /// (`static_dispatch_constraint_room`).
+    room_used: struct { end: u32, new_end: u32, room_end: u32 },
+    /// Room was reserved after the list ending here.
+    room_reserved: u32,
 };
 
 const Desc = types.Descriptor;
@@ -726,9 +731,9 @@ pub const Store = struct {
     /// Unused room reserved directly after a constraint range, keyed by the
     /// range's end and holding the room's end, so a receiver whose
     /// requirements grow one use at a time extends its own list in place
-    /// rather than copying it (`appendStaticDispatchConstraintsAfter`). Room
-    /// is neither reserved nor used while a probe is open, so discarding a
-    /// probe never has room to forget.
+    /// rather than copying it (`appendStaticDispatchConstraintsAfter`).
+    /// Discarding a probe gives back the room it used and forgets the room it
+    /// reserved.
     static_dispatch_constraint_room: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
     /// Relocate the self-contained type store and its explicit nominal lookup index.
@@ -1903,6 +1908,11 @@ pub const Store = struct {
                 .closing_inserted => |at| _ = self.tag_tail_closings.orderedRemove(at),
                 .closing_removed => |u| self.tag_tail_closings.insertAssumeCapacity(u.index, u.entry),
                 .closing_replaced => |u| self.tag_tail_closings.items[u.index].closing = u.old,
+                .room_used => |u| {
+                    if (u.new_end != u.room_end) std.debug.assert(self.static_dispatch_constraint_room.remove(u.new_end));
+                    self.static_dispatch_constraint_room.putAssumeCapacityNoClobber(u.end, u.room_end);
+                },
+                .room_reserved => |end| std.debug.assert(self.static_dispatch_constraint_room.remove(end)),
             }
         }
         self.undo_log.clearRetainingCapacity();
@@ -4057,9 +4067,9 @@ pub const Store = struct {
     }
 
     /// `appendStaticDispatchConstraintsAfter` written by the unifier (see
-    /// `WriteFamily`). An append while a probe is open neither uses nor
-    /// reserves room, so discarding the probe, which truncates the list, leaves
-    /// no room behind.
+    /// `WriteFamily`). While a probe is open it journals the room it uses or
+    /// reserves. The constraints it writes into room need no journal: no range
+    /// that predates the probe covers them.
     pub fn unifierAppendStaticDispatchConstraintsAfter(
         self: *Self,
         prefix: StaticDispatchConstraint.SafeList.Range,
@@ -4076,24 +4086,25 @@ pub const Store = struct {
     ) std.mem.Allocator.Error!StaticDispatchConstraint.SafeList.Range {
         self.debugAssertUnsealed();
         if (family == .plain) std.debug.assert(!self.probe_open);
-        const reserves_room = !self.probe_open;
         const list = &self.static_dispatch_constraints;
         const start: u32 = @backingInt(prefix.start);
         const end: u32 = start + @as(u32, @intCast(prefix.count));
-        if (reserves_room) {
-            if (self.static_dispatch_constraint_room.get(end)) |room_end| {
-                if (room_end - end >= suffix.len) {
-                    std.debug.assert(room_end <= list.items().len);
-                    @memcpy(list.items()[end..][0..suffix.len], suffix);
-                    std.debug.assert(self.static_dispatch_constraint_room.remove(end));
-                    const new_end: u32 = end + @as(u32, @intCast(suffix.len));
-                    if (new_end < room_end) try self.static_dispatch_constraint_room.put(self.gpa, new_end, room_end);
-                    return .{ .start = prefix.start, .count = @intCast(new_end - start) };
-                }
+        if (suffix.len == 0) return prefix;
+        if (self.probe_open) try self.undo_log.ensureUnusedCapacity(self.gpa, 1);
+        if (self.static_dispatch_constraint_room.get(end)) |room_end| {
+            if (room_end - end >= suffix.len) {
+                std.debug.assert(room_end <= list.items().len);
+                const new_end: u32 = end + @as(u32, @intCast(suffix.len));
+                try self.static_dispatch_constraint_room.ensureUnusedCapacity(self.gpa, 1);
+                @memcpy(list.items()[end..][0..suffix.len], suffix);
+                std.debug.assert(self.static_dispatch_constraint_room.remove(end));
+                if (new_end < room_end) self.static_dispatch_constraint_room.putAssumeCapacityNoClobber(new_end, room_end);
+                if (self.probe_open) self.undo_log.appendAssumeCapacity(.{ .room_used = .{ .end = end, .new_end = new_end, .room_end = room_end } });
+                return .{ .start = prefix.start, .count = @intCast(new_end - start) };
             }
         }
         const total: usize = @as(usize, prefix.count) + suffix.len;
-        const room = if (reserves_room and total >= min_constraint_room) total else 0;
+        const room = if (total >= min_constraint_room) total else 0;
         try list.ensureUnusedCapacity(self.gpa, total + room);
         if (room != 0) try self.static_dispatch_constraint_room.ensureUnusedCapacity(self.gpa, 1);
         const new_start: u32 = @intCast(list.items().len);
@@ -4105,7 +4116,8 @@ pub const Store = struct {
             const last = list.items()[list.items().len - 1];
             list.appendNTimesAssumeCapacity(last, room);
             const new_end: u32 = new_start + @as(u32, @intCast(total));
-            self.static_dispatch_constraint_room.putAssumeCapacity(new_end, new_end + @as(u32, @intCast(room)));
+            self.static_dispatch_constraint_room.putAssumeCapacityNoClobber(new_end, new_end + @as(u32, @intCast(room)));
+            if (self.probe_open) self.undo_log.appendAssumeCapacity(.{ .room_reserved = new_end });
         }
         return .{ .start = @fromBackingInt(new_start), .count = @intCast(total) };
     }
@@ -7588,6 +7600,49 @@ test "dangerousSetVarRedirect requires a declared rule by signature" {
     try std.testing.expectEqual(4, fn_info.param_types.len);
     try std.testing.expectEqual(Store.RedirectRule, fn_info.param_types[1].?);
     comptime std.debug.assert(@typeInfo(Store.RedirectRule).@"enum".mode == .exhaustive);
+}
+
+test "a probe grows a requirement list in place, and a discarded one gives the room back" {
+    const gpa = std.testing.allocator;
+    var idents = try base.Ident.Store.initCapacity(gpa, 1);
+    defer idents.deinit(gpa);
+    const method = try idents.insert(gpa, base.Ident.for_text("method"));
+    var store = try Store.init(gpa);
+    defer store.deinit();
+    const fn_var = try store.fresh();
+    const constraint: StaticDispatchConstraint = .{ .fn_name = method, .fn_var = fn_var, .origin = .method_call };
+
+    var list: StaticDispatchConstraint.SafeList.Range = .empty();
+    for (0..Store.min_constraint_room) |_| list = try store.appendStaticDispatchConstraintsAfter(list, &.{constraint});
+    const start = list.start;
+    const stored = store.static_dispatch_constraints.items().len;
+    const rooms = store.static_dispatch_constraint_room.count();
+    try std.testing.expectEqual(1, rooms);
+
+    for ([_]bool{ false, true }) |keep| {
+        const mark = store.beginProbe();
+        const was = store.enterUnifier();
+        var grown = list;
+        // The room holds these, and a longer list needs new room.
+        for (0..Store.min_constraint_room) |_| {
+            grown = try store.unifierAppendStaticDispatchConstraintsAfter(grown, &.{constraint});
+            try std.testing.expectEqual(start, grown.start);
+        }
+        try std.testing.expectEqual(stored, store.static_dispatch_constraints.items().len);
+        for (0..Store.min_constraint_room) |_| grown = try store.unifierAppendStaticDispatchConstraintsAfter(grown, &.{constraint});
+        try std.testing.expect(grown.start != start);
+        try std.testing.expectEqual(3 * Store.min_constraint_room, grown.len());
+        store.leaveUnifier(was);
+        if (keep) {
+            try store.endProbeYes();
+            try std.testing.expect(store.static_dispatch_constraints.items().len > stored);
+        } else {
+            store.endProbeNo(&mark);
+            try std.testing.expectEqual(stored, store.static_dispatch_constraints.items().len);
+        }
+        try std.testing.expectEqual(1, store.static_dispatch_constraint_room.count());
+        try std.testing.expectEqual(!keep, store.static_dispatch_constraint_room.contains(@backingInt(list.start) + list.len()));
+    }
 }
 
 test "settled classes survive content-preserving merges and clear on any observable change" {

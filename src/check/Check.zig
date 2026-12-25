@@ -48923,6 +48923,7 @@ fn probeKeep(self: *Self, probe: *Probe, b: Var) Allocator.Error!void {
 fn probeYes(self: *Self, probe: *Probe) Allocator.Error!void {
     self.noteProbeEnd(probe.site, true);
     try self.types.endProbeYes();
+    self.unify_scratch.keepProbe();
     try self.absorbed_defaults.appendSlice(self.gpa, self.probe_absorbed_defaults.items);
     self.probe_absorbed_defaults.clearRetainingCapacity();
     if (self.probe_determined_literals.items.len != 0) {
@@ -48959,6 +48960,7 @@ fn probeDiscard(self: *Self, probe: *Probe) void {
 fn discardProbe(self: *Self, probe: *Probe) void {
     self.noteProbeEnd(probe.site, false);
     self.types.endProbeNo(&probe.mark);
+    self.unify_scratch.discardProbe();
     self.var_regions.truncate(probe.regions_mark);
     for (self.probe_links.items) |link| {
         self.use_instances.items[link.use].deferred_linked = false;
@@ -49014,6 +49016,7 @@ fn instantiatingProbeYes(self: *Self, probing: *InstantiatingProbe) Allocator.Er
     std.debug.assert(self.commit_probe_active);
     self.noteProbeEnd(probing.probe.site, true);
     try self.types.endProbeYes();
+    self.unify_scratch.keepProbe();
     try self.absorbed_defaults.appendSlice(self.gpa, self.probe_absorbed_defaults.items);
     self.probe_absorbed_defaults.clearRetainingCapacity();
     if (self.probe_determined_literals.items.len != 0) {

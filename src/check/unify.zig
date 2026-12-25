@@ -5241,8 +5241,6 @@ const Unifier = struct {
         }
 
         // A receiver gaining requirements one use at a time keeps every one
-        // it had, so its list grows in place.
-        // A receiver gaining requirements one use at a time keeps every one
         // it had: its list is reused as it is, or grows in place, rather
         // than being copied whole for each use.
         const kept_a = self.scratch.only_in_a_static_dispatch_constraints.sliceRange(partitioned.only_in_a);
@@ -5288,8 +5286,8 @@ const Unifier = struct {
     ///
     /// The kept requirements follow the longer list, in evidence order
     /// among themselves. Null leaves the relation to the partition: a short
-    /// list, an open probe, or a join that would change one of the longer
-    /// list's own requirements.
+    /// list, or a join that would change one of the longer list's own
+    /// requirements.
     fn joinConstraints(
         self: *Self,
         receivers: RawTypePair,
@@ -5301,8 +5299,12 @@ const Unifier = struct {
         const longer_is_a = a_range.len() >= b_range.len();
         const longer = if (longer_is_a) a_range else b_range;
         const shorter = if (longer_is_a) b_range else a_range;
-        if (longer.len() < min_summarized_constraints or store.probeOpen()) return null;
+        if (longer.len() < min_summarized_constraints) return null;
         if (builtin.is_test) scratch.test_constraint_reads += shorter.len();
+        // What a discarded probe noted of a list is forgotten with it.
+        if (store.probeOpen()) {
+            try scratch.probe_constraint_list_summaries.append(scratch.gpa, @backingInt(longer.start));
+        }
         const summary = try self.constraintListSummary(longer);
 
         // The joining requirements, in evidence order.
@@ -5415,6 +5417,7 @@ const Unifier = struct {
             // summary owns its group index; never drop it on an OOM here.
             const moved = scratch.constraint_list_summaries.fetchRemove(@backingInt(longer.start)).?.value;
             scratch.constraint_list_summaries.putAssumeCapacityNoClobber(@backingInt(joined.start), moved);
+            if (store.probeOpen()) try scratch.probe_constraint_list_summaries.append(scratch.gpa, @backingInt(joined.start));
         }
         scratch.constraint_list_summaries.getPtr(@backingInt(joined.start)).?.count = joined.len();
         return joined;
@@ -6461,6 +6464,8 @@ pub const Scratch = struct {
     /// The parts of one merged composite while `keptParts` gathers them.
     kept_parts: std.ArrayList(Var) = .empty,
     constraint_list_summaries: std.AutoHashMapUnmanaged(u32, ConstraintListSummary) = .empty,
+    /// The lists whose summaries the open probe made or changed.
+    probe_constraint_list_summaries: std.ArrayList(u32) = .empty,
     /// How many requirements relating two requirement lists read.
     test_constraint_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     only_in_a_static_dispatch_constraints: StaticDispatchConstraint.SafeList,
@@ -6664,6 +6669,20 @@ pub const Scratch = struct {
         };
     }
 
+    /// The open probe was kept, and what it noted of requirement lists with it.
+    pub fn keepProbe(self: *Self) void {
+        self.probe_constraint_list_summaries.clearRetainingCapacity();
+    }
+
+    /// The open probe was discarded: forget what it noted of requirement lists.
+    pub fn discardProbe(self: *Self) void {
+        for (self.probe_constraint_list_summaries.items) |start| {
+            var forgotten = self.constraint_list_summaries.fetchRemove(start) orelse continue;
+            forgotten.value.groups.deinit(self.gpa);
+        }
+        self.probe_constraint_list_summaries.clearRetainingCapacity();
+    }
+
     /// Deinit scratch
     pub fn deinit(self: *Self) void {
         var indices = self.member_indices.valueIterator();
@@ -6687,6 +6706,7 @@ pub const Scratch = struct {
         var summaries = self.constraint_list_summaries.valueIterator();
         while (summaries.next()) |summary| summary.groups.deinit(self.gpa);
         self.constraint_list_summaries.deinit(self.gpa);
+        self.probe_constraint_list_summaries.deinit(self.gpa);
         self.gathered_fields.deinit(self.gpa);
         self.only_in_a_fields.deinit(self.gpa);
         self.only_in_b_fields.deinit(self.gpa);

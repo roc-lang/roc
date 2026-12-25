@@ -368,6 +368,7 @@ const Work = struct {
     schemes: usize,
     reached: usize,
     deduplicated: usize,
+    joined: usize,
 };
 
 /// The work of checking `count` matches or functions.
@@ -425,6 +426,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .schemes = checker.test_scheme_retirement_visits,
         .reached = checker.test_reachable_visits,
         .deduplicated = checker.test_deduplication_visits,
+        .joined = checker.unify_scratch.test_constraint_reads,
     };
 }
 
