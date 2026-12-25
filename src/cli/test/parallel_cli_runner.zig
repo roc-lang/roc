@@ -9472,7 +9472,7 @@ fn customIssue14415SignalEndsChild(
         const stdin_reader: std.Io.File = .{ .handle = pipe_fds[0], .flags = .{ .nonblocking = false } };
         const stdin_pipe: std.Io.File = .{ .handle = pipe_fds[1], .flags = .{ .nonblocking = false } };
         defer stdin_pipe.close(io);
-        _ = std.c.fcntl(stdin_pipe.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        for (pipe_fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
 
         // An ignored signal stays ignored across exec, so `roc` must start
         // with the default action even when this runner ignores the signal.
@@ -9531,11 +9531,20 @@ fn customIssue14415SignalEndsChild(
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
         }
 
-        // With no requested events, poll reports only that the readers are gone.
-        var poll_fds = [_]posix.pollfd{.{ .fd = stdin_pipe.handle, .events = 0, .revents = 0 }};
-        const ready = posix.poll(&poll_fds, grace_ms) catch |err|
-            return customInfraFailure(allocator, timer, "failed to poll stdin pipe: {}", .{err});
-        child_survived.* = ready == 0;
+        // Polling a pipe for writing also reports that it has no reader left.
+        // Darwin reports that only when some event is requested.
+        waited_ms = 0;
+        while (true) : (waited_ms += 20) {
+            var poll_fds = [_]posix.pollfd{.{ .fd = stdin_pipe.handle, .events = posix.POLL.OUT, .revents = 0 }};
+            _ = posix.poll(&poll_fds, 0) catch |err|
+                return customInfraFailure(allocator, timer, "failed to poll stdin pipe: {}", .{err});
+            if (poll_fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) break;
+            if (waited_ms >= grace_ms) {
+                child_survived.* = true;
+                break;
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        }
     }
 
     for (signals, survived) |signal, child_survived| {
