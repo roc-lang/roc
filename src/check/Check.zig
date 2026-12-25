@@ -64509,9 +64509,11 @@ fn satisfyDerivedEqHashForShape(
     try self.satisfyDerivedStructuralConstraint(derivation, deferred.var_, constraint, constraint.fn_var, env, region, failure_expr);
 }
 
-/// A nominal or var-shaped receiver relates the codec's expected shape and
-/// waits for its format; an anonymous structure does neither, and when
-/// nothing further can arrive it closes its open records instead.
+/// Every receiver relates the derived codec's signature to the call before its
+/// shape is decided, as selecting any method relates that method's signature. A
+/// nominal or var-shaped receiver also waits for its format; an anonymous
+/// structure does not, and when nothing further can arrive it closes its open
+/// records instead.
 fn satisfyDerivedCodecForShape(
     self: *Self,
     direction: DerivedCodecDirection,
@@ -64538,17 +64540,25 @@ fn satisfyDerivedCodecForShape(
         try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
         return .done;
     }
-    const support = if (anonymous) try self.derivedCodecShapeSupport(direction, shape) else support: {
-        const related = switch (direction) {
-            .parse => try self.relateDerivedParserShape(deferred.var_, constraint, env, region, failure_expr),
-            .encode => try self.relateDerivedEncoderShape(deferred.var_, constraint, env, region, failure_expr),
-        };
-        if (related == null) return .done;
-        break :support combineDerivedSupport(
+    const related = switch (direction) {
+        .parse => try self.relateDerivedParserShape(deferred.var_, constraint, env, region, failure_expr),
+        .encode => try self.relateDerivedEncoderShape(deferred.var_, constraint, env, region, failure_expr),
+    };
+    if (related == null) return .done;
+    const receiver = self.types.resolveThroughAliases(deferred.var_).desc.content;
+    if (anonymous and receiver == .structure and receiver.structure == .nominal_type) {
+        // The call uses the receiver's value at a nominal type, whose own
+        // method the next drain selects.
+        try self.scratch_deferred_static_dispatch_constraints.append(deferred);
+        return .redeferred;
+    }
+    const support = if (anonymous)
+        try self.derivedCodecShapeSupport(direction, .{ .flat = receiver.structure })
+    else
+        combineDerivedSupport(
             try self.derivedCodecShapeSupport(direction, shape),
             self.generatedCodecFormatSupport(constraint),
         );
-    };
     switch (support) {
         .supported => {
             if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
