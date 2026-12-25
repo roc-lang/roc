@@ -1777,6 +1777,93 @@ test "issue 13604: call argument end diagnostic spaces its example and omits the
     try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
 }
 
+test "issue 13892: header-only keywords are plain identifiers outside the module header" {
+    // Words that are keywords only in a module header (`targets`, `platform`, `app`,
+    // `package`, `module`, ...) parse as ordinary identifiers in defs, lambda
+    // arguments, pattern bindings, record fields and field accessors.
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        \\main = {
+        \\    targets = [1, 2, 3]
+        \\    platform = "windows"
+        \\    rec = { app: 1, package: 2 }
+        \\    rec.package
+        \\}
+        ,
+        \\app [main] { pf: platform "../basic-cli/main.roc" }
+        \\
+        \\module = |exposes, requires| exposes + requires
+        \\
+        \\main = match { provides: 1, packages: 2 } {
+        \\    { provides, packages } => module(provides, packages)
+        \\}
+        ,
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+    }
+}
+
+test "issue 13892: only header occurrences of header words get keyword tokens" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\platform ""
+        \\    requires { main : I64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_main": main_for_host }
+        \\    hosted {}
+        \\    targets: { inputs_dir: "targets/", x64glibc: { inputs: [app] } }
+        \\
+        \\main_for_host = { platform: requires, exposes: packages, provides: hosted, targets: app }
+    ;
+    var env = try CommonEnv.init(gpa, source);
+    defer env.deinit(gpa);
+    const ast = try file(gpa, &env);
+    defer ast.deinit();
+    try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+
+    const body_start = std.mem.find(u8, source, "main_for_host =").?;
+    var header_keywords: usize = 0;
+    for (ast.tokens.tokens.items(.tag), 0..) |tag, index| {
+        const region = ast.tokens.resolve(@intCast(index));
+        const text = source[region.start.offset..region.end.offset];
+        const header_keyword = tokenize.Token.header_keywords.get(text) orelse continue;
+        if (region.start.offset < body_start and !std.mem.eql(u8, text, "app")) {
+            try std.testing.expectEqual(header_keyword, tag);
+            header_keywords += 1;
+        } else {
+            try std.testing.expectEqual(tokenize.Token.Tag.LowerIdent, tag);
+        }
+    }
+    // platform, requires, exposes, packages, provides, hosted, targets
+    try std.testing.expectEqual(@as(usize, 7), header_keywords);
+}
+
+test "issue 13892: a headerless file may start with a definition named after a header keyword" {
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        "platform = \"windows\"\n",
+        "module : Str\nmodule = \"English Lesson\"\n",
+        "app = 1\n",
+    };
+    for (sources) |source| {
+        var env = try CommonEnv.init(gpa, source);
+        defer env.deinit(gpa);
+        const ast = try file(gpa, &env);
+        defer ast.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ast.parse_diagnostics.items.len);
+        const file_header = ast.store.getHeader(ast.store.getFile().header);
+        try std.testing.expect(file_header == .type_module);
+    }
+}
+
 test "issue 14065: toSExprStr handles 10,000 nested unary operators without stack overflow" {
     const gpa = std.testing.allocator;
     const depth = 10_000;
