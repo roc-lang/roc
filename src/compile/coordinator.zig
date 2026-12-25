@@ -2367,10 +2367,10 @@ pub const Coordinator = struct {
     /// Persistent lane used when the executor runs inline. Keeping it on the
     /// coordinator gives lane-local state the same lifetime in both modes.
     inline_worker_allocs: WorkerAllocators,
-    /// Results a task running on this thread delivered before its own result
-    /// (see `deliverEarlyResult`). `handleResult` handles them first.
     /// The modules each published interface names.
     interface_owners: compile_package.InterfaceOwners = .{},
+    /// Results a task running on this thread delivered before its own result
+    /// (see `deliverEarlyResult`). `handleResult` handles them first.
     inline_early_results: std.ArrayList(WorkerResult) = .empty,
 
     /// Number of tasks queued or being processed by workers, frontend and
@@ -7072,6 +7072,8 @@ pub const Coordinator = struct {
         var typing_context: ?*checked_cache_entry.Context = null;
         errdefer if (typing_context) |context| context.deinit();
         if (self.cache_manager) |manager| if (manager.config.enabled) {
+            // The entry's address covers the imports' digests.
+            std.debug.assert(whole);
             var scope = try check.CheckingInterface.makeScope(task_payload_alloc, mod.moduleEnv().?, self.builtin_modules.builtin_module.env, imported_envs, owner_envs);
             errdefer scope.deinit();
             const context = try task_payload_alloc.create(checked_cache_entry.Context);
@@ -7896,8 +7898,6 @@ pub const Coordinator = struct {
         };
     }
 
-    /// Wake every module in another package whose external import selects the
-    /// module that just completed successfully.
     /// Start or finish every importer that `mod` was the last to hold back.
     fn wakeDependents(self: *Coordinator, pkg: *PackageState, mod: *const ModuleState) Allocator.Error!void {
         for (mod.dependents.items) |dep_id| {

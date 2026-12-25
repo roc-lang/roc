@@ -6685,9 +6685,8 @@ The coordinator starts a module once every import has published its interface. I
 an import is not complete when the module's second part ends, the module waits as
 a `ModuleCheck` and its third part is a task of its own. That task goes ahead of
 every queued one, because the waiting module holds its whole checker until it
-runs. A build with a cache
-starts each module once its imports are complete, because a cached entry's
-address covers their digests.
+runs. A build with a cache starts each module once its imports are complete,
+because a cached entry's address covers their digests.
 
 Stored-constant eligibility of a foreign callable is a producer result. Checking
 scans the own body of each module-global definition and of each method

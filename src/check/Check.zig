@@ -17775,10 +17775,11 @@ pub fn checkInterface(self: *Self) std.mem.Allocator.Error!bool {
     try self.collectHostBoundaryAnnotations();
 
     // Create a solver env
-    self.file_check = .{
-        .env = try self.env_pool.acquire(),
-        .scope = try checking_interface.makeScope(self.gpa, self.cir, self.builtin_ctx.builtin_module, self.imported_modules, self.owner_modules),
-    };
+    {
+        var scope = try checking_interface.makeScope(self.gpa, self.cir, self.builtin_ctx.builtin_module, self.imported_modules, self.owner_modules);
+        errdefer scope.deinit();
+        self.file_check = .{ .env = try self.env_pool.acquire(), .scope = scope };
+    }
     const env = &self.file_check.?.env;
 
     std.debug.assert(env.rank() == .generalized);
