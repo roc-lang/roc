@@ -2302,9 +2302,9 @@ pub const Store = struct {
     }
 
     /// Watch a class's kind and, for an uncommitted row tail, that it is not
-    /// committed. A change of either, an occurrence leaving the class, or
-    /// rollback invalidates every such read made under the previous
-    /// generation. A read that also needs an uncommitted tail to be
+    /// committed. A change of either, an occurrence leaving the class, rollback
+    /// or, when it is watched for `itself`, a merge invalidates every such read
+    /// made under the previous generation. A read that also needs an uncommitted tail to be
     /// unquantified compares `watchedTailsQuantified` too.
     pub fn watchClass(self: *Self, class: DescStore.Idx, watched_for: WatchedFor) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class, watched_for);

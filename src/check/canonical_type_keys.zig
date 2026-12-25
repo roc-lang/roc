@@ -432,6 +432,15 @@ pub const TypeWriter = struct {
         try out.appendSlice(self.inspector.allocator, self.inspector.identity_variables.items);
     }
 
+    /// Like `appendIdentityVarsFromVar`, enumerating only the identities an
+    /// anchored key alpha-normalizes (`fromVarWithAnchoredIdentities`): two
+    /// callables with one anchored key enumerate theirs in corresponding order.
+    pub fn appendPrivateIdentityVars(self: *TypeWriter, var_: Var, anchors: *const collections.DenseMap(Var, void), out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        self.inspector.adapter.identity_anchors = anchors;
+        defer self.inspector.adapter.identity_anchors = null;
+        try self.appendIdentityVarsFromVar(var_, out);
+    }
+
     /// Like `appendIdentityVarsFromVar`, enumerating ordinary structure only:
     /// the method requirements attached to an identity are not followed.
     pub fn appendIdentityVarsFromVarIgnoringConstraints(self: *TypeWriter, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
