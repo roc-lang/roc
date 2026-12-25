@@ -35,9 +35,7 @@ pub fn source(env: *const ModuleEnv) Self {
 /// is complete before any module that imports it is checked.
 pub fn imported(env: *const ModuleEnv) Self {
     if (env.module_role == .builtin) return source(env);
-    return .{ .env = env, .interface = if (env.checking_dependency.interface) |*interface|
-        interface
-    else
+    return .{ .env = env, .interface = env.checking_dependency.interface orelse
         base.invariant("a module reads an import only after its interface is published", .{}) };
 }
 

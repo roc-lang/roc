@@ -139,7 +139,7 @@ pub fn bindOwners(env: *ModuleEnv, current: *const Scope) Allocator.Error!void {
 
     var identities = try reboundIdentities(env.gpa, &env.module_identities, &replacements);
     errdefer identities.deinit(env.gpa);
-    if (env.checking_dependency.interface) |*interface| {
+    if (env.checking_dependency.interface) |interface| {
         const interface_identities = try reboundIdentities(env.gpa, &interface.identities, &replacements);
         interface.identities.deinit(env.gpa);
         interface.identities = interface_identities;

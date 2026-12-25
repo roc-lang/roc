@@ -818,7 +818,7 @@ const Publication = struct {
     /// empty one. Hashing named every source reference by its published slot;
     /// importers read source nodes, so each slot is resolved back to its node
     /// first.
-    fn takeInterface(self: *Publication) Allocator.Error!can.ModuleInterface {
+    fn takeInterface(self: *Publication) Allocator.Error!*can.ModuleInterface {
         const gpa = self.env.gpa;
         const interface = &self.projected;
         var mapper = SlotBinding{ .publication = self };
@@ -836,8 +836,10 @@ const Publication = struct {
         try interface.types.canonicalizeAndSeal(&interface.idents, 0, interface);
         try interface.pack(gpa);
 
+        const finished = try gpa.create(can.ModuleInterface);
+        errdefer gpa.destroy(finished);
         const empty = try can.ModuleInterface.init(gpa);
-        const finished = interface.*;
+        finished.* = interface.*;
         interface.* = empty;
         return finished;
     }

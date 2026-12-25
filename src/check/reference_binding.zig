@@ -322,7 +322,7 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
         }
     }
     try env.types.rebindSourceReferences(mapper);
-    if (env.checking_dependency.interface) |*interface| {
+    if (env.checking_dependency.interface) |interface| {
         var interface_mapper = InterfaceMapper(@TypeOf(mapper)){ .mapper = mapper, .env = env, .interface = interface };
         try interface.types.rebindSourceReferences(&interface_mapper);
         for (interface.declarations.items()) |*declaration| {

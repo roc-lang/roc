@@ -303,7 +303,7 @@ pub const InterfaceOwners = struct {
             const known = try reachable.getOrPut(owner.contentIdentityHash().?.*);
             if (!known.found_existing) known.value_ptr.* = owner;
         }
-        const interface = &env.checking_dependency.interface.?;
+        const interface = env.checking_dependency.interface.?;
         var named = std.ArrayList(*const ModuleEnv).empty;
         errdefer named.deinit(allocator);
         for (0..interface.identities.count()) |index| {

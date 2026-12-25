@@ -1143,10 +1143,13 @@ pub const CheckingDependency = struct {
     published: bool = false,
     /// The types importers read. Builtin has none: it is complete before any
     /// module that imports it is checked, so importers read its own store.
-    interface: ?ModuleInterface = null,
+    interface: ?*ModuleInterface = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
-        if (self.interface) |*interface| interface.deinit(allocator);
+        if (self.interface) |interface| {
+            interface.deinit(allocator);
+            allocator.destroy(interface);
+        }
         self.owners.deinit(allocator);
         self.references.deinit(allocator);
     }
@@ -1165,20 +1168,22 @@ pub const CheckingDependency = struct {
             try self.owners.serialize(&value.owners, allocator, writer);
             try self.references.serialize(&value.references, allocator, writer);
             self.has_interface = @intFromBool(value.interface != null);
-            if (value.interface) |*interface| {
+            if (value.interface) |interface| {
                 try self.interface.serialize(interface, allocator, writer);
             } else {
                 self.interface = std.mem.zeroes(ModuleInterface.Serialized);
             }
         }
 
-        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) CheckingDependency {
+        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Allocator.Error!CheckingDependency {
+            const interface = if (self.has_interface != 0) try gpa.create(ModuleInterface) else null;
+            if (interface) |loaded| loaded.* = self.interface.deserializeInto(address, gpa, access);
             return .{
                 .digest = self.digest,
                 .owners = self.owners.deserializeInto(address),
                 .references = self.references.deserializeInto(address),
                 .published = self.published != 0,
-                .interface = if (self.has_interface != 0) self.interface.deserializeInto(address, gpa, access) else null,
+                .interface = interface,
             };
         }
     };
@@ -4854,7 +4859,7 @@ pub const Serialized = extern struct {
             .invoking_defs = self.invoking_defs.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
-            .checking_dependency = self.checking_dependency.deserializeInto(base_addr, gpa, access),
+            .checking_dependency = try self.checking_dependency.deserializeInto(base_addr, gpa, access),
             .runtime_prepared = self.runtime_prepared,
             .idents = self.idents,
             .import_mapping = types_mod.import_mapping.ImportMapping.init(gpa),
@@ -4887,6 +4892,7 @@ pub const Serialized = extern struct {
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
         };
+        errdefer env.checking_dependency.deinit(gpa);
         if (access == .writable) try env.store.ensureScratch();
 
         env.debugAssertModuleBasename();
