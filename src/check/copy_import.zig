@@ -1392,6 +1392,43 @@ test "copy_import copies a spine deeper than any native-stack budget" {
     var mapping = VarMapping.init(allocator);
     defer mapping.deinit();
 
-    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, .of(&source_env), .of(&dest_env), allocator);
+    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, null, .of(&source_env), .of(&dest_env), allocator);
     try std.testing.expect(dest_store.resolveVar(copied).desc.content == .structure);
+}
+
+test "copy_import shares equal finished types and keeps every other class apart" {
+    const allocator = std.testing.allocator;
+    var source_env = try ModuleEnv.init(allocator, "");
+    defer source_env.deinit();
+    var dest_env = try ModuleEnv.init(allocator, "");
+    defer dest_env.deinit();
+    var source_store = try TypesStore.initCapacity(allocator, 32, 8);
+    defer source_store.deinit();
+    var dest_store = try TypesStore.initCapacity(allocator, 32, 8);
+    defer dest_store.deinit();
+    var mapping = VarMapping.init(allocator);
+    defer mapping.deinit();
+    var finished = FinishedTypes.init(allocator);
+    defer finished.deinit();
+
+    const Part = enum { finished, variable };
+    var copies: [2][2]Var = undefined;
+    for ([_]Part{ .finished, .variable }, &copies) |part, *pair| {
+        for (pair) |*copied| {
+            const element = switch (part) {
+                .finished => try source_store.freshFromContent(.{ .structure = .empty_record }),
+                .variable => try source_store.fresh(),
+            };
+            const elems = try source_store.appendVars(&.{ element, try source_store.freshFromContent(.{ .structure = .empty_tag_union }) });
+            const tuple = try source_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } });
+            copied.* = try copyVar(&source_store, &dest_store, tuple, &mapping, null, &finished, .of(&source_env), .of(&dest_env), allocator);
+        }
+    }
+    try std.testing.expectEqual(copies[0][0], copies[0][1]);
+    try std.testing.expect(copies[1][0] != copies[1][1]);
+
+    // A type without parts is one class per position, even inside equal types.
+    const first = dest_store.sliceVars(dest_store.resolveVar(copies[1][0]).desc.content.structure.tuple.elems)[1];
+    const second = dest_store.sliceVars(dest_store.resolveVar(copies[1][1]).desc.content.structure.tuple.elems)[1];
+    try std.testing.expect(first != second);
 }
