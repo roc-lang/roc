@@ -158,7 +158,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "lines"))
 				(p-assign (ident "functions")))
-			(e-dispatch-call (method "join_map") (constraint-fn-var 350)
+			(e-dispatch-call (method "join_map") (constraint-fn-var 263)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "lines"))))
@@ -169,7 +169,7 @@ NO CHANGE
 						(e-lambda
 							(args
 								(p-assign (ident "line")))
-							(e-dispatch-call (method "join_map") (constraint-fn-var 349)
+							(e-dispatch-call (method "join_map") (constraint-fn-var 262)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "functions"))))
@@ -180,7 +180,7 @@ NO CHANGE
 										(e-lambda
 											(args
 												(p-assign (ident "f")))
-											(e-call (constraint-fn-var 348)
+											(e-call (constraint-fn-var 261)
 												(e-lookup-local
 													(p-assign (ident "f")))
 												(e-lookup-local
@@ -209,95 +209,16 @@ NO CHANGE
 				(ty-apply (name "List") (builtin)
 					(ty-lookup (name "Str") (builtin))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_4"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "#expect_value_4"))
-								(e-call (constraint-fn-var 409)
-									(e-lookup-external
-										(builtin))
-									(e-runtime-error (tag "erroneous_value_expr"))
-									(e-list
-										(elems
-											(e-string
-												(e-literal (string "a")))
-											(e-string
-												(e-literal (string "a")))))))
-							(s-reassign
-								(p-var-assign (ident "#expect_slot_4"))
-								(e-nominal-external
-									(builtin)
-									(e-tag (name "Ok")
-										(args
-											(e-lookup-local
-												(p-assign (ident "#expect_value_4")))))))
-							(e-lookup-local
-								(p-assign (ident "#expect_value_4"))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect apply(["a"], [pure_one, shout!]) |> List.is_eq(["a", "a"])")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 420)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0"))))
-								(e-call (constraint-fn-var 423)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 426)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 429)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))
-								(e-call (constraint-fn-var 433)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_4"))))))))))))
+		(e-call (constraint-fn-var 303)
+			(e-lookup-external
+				(builtin))
+			(e-runtime-error (tag "erroneous_value_expr"))
+			(e-list
+				(elems
+					(e-string
+						(e-literal (string "a")))
+					(e-string
+						(e-literal (string "a"))))))))
 ~~~
 # TYPES
 ~~~clojure
