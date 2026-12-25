@@ -14649,8 +14649,10 @@ point (`groundUnquantifiedLiteralParameters`): after the value-row
 commitments, the uncommitted tails' commitment, and the decision of the
 module's open rows (`commitUncommittedTails`, `decideOpenRowsAtModuleEnd`,
 Methods On Open Rows), so no row that a commitment or an open-row requirement
-still decides is a candidate, and before the dispatch work those commitments
-create is drained, which it joins without a round of its own. A variable
+still decides is a candidate, and after the dispatch work those commitments
+and decisions create is checked, since a component's method can be what fixes
+the variable. Only when it grounds a variable is the work that creates checked
+after it, together with any open row that work leaves undecided. A variable
 carrying a requirement, a row holder's among them, is never a candidate. The
 literal's
 conversion is then closed: it gets its own conversion root

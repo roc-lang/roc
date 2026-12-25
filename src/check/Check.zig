@@ -17952,8 +17952,10 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
     // A comparison these decide can fix a literal's type parameter, so they
     // are checked before the parameters nothing fixes are grounded.
     try self.decideOpenRowsAtModuleEnd(&env, .module);
-    try self.groundUnquantifiedLiteralParameters(&env);
-    try self.checkRelationsAtModuleEnd(&env, .module);
+    if (try self.groundUnquantifiedLiteralParameters(&env)) {
+        // A grounded literal's own relations can now be checked.
+        try self.decideOpenRowsAtModuleEnd(&env, .module);
+    }
     try self.freezeBoundaryCodecDerivations(&env);
     try self.reportPolymorphicTopLevelValues();
 
@@ -53517,7 +53519,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
 ///
 /// Deciding a comparison states the comparisons of its components, which an
 /// open row or a plain record inside the compared value holds in turn, so the
-/// boundary repeats until it decides nothing more. Each repetition follows a
+/// boundary repeats while one may be waiting. Each repetition follows a
 /// codec, an open row or a requirement that was settled for good.
 fn quiesceSchemeRequirementsAtBoundary(
     self: *Self,
@@ -53543,7 +53545,9 @@ fn quiesceSchemeRequirementsAtBoundary(
         const decided_rows = try self.decideUnreachedOpenRowsAtBoundary(roots, env);
         const checked_requirements = try self.checkGroundedSchemeRequirementsAtBoundary(env);
         try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
-        if (boundary_codecs.items.len == 0 and !decided_rows and !checked_requirements) break;
+        if (boundary_codecs.items.len != 0) continue;
+        if (!decided_rows and !checked_requirements) break;
+        if (!self.plain_decisions_waiting and self.open_row_holders.items.len == 0) break;
     }
     self.assertSchemeRequirementBoundaryDecided(roots, env);
 }
@@ -54484,8 +54488,8 @@ fn rowDefaultDischargesConstraints(self: *Self, range: StaticDispatchConstraint.
 /// exactly one instantiation, the uninhabited `[]` that sealing gives an
 /// unconstrained variable, so it is unified with `[]` here, where the checked
 /// output records it, and the conversion is closed rather than waiting on an
-/// instance no edge supplies.
-fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator.Error!void {
+/// instance no edge supplies. Returns whether it grounded any.
+fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     var candidates = std.ArrayList(Var).empty;
     defer candidates.deinit(self.gpa);
     var visited = collections.DenseMap(Var, void).init(self.gpa);
@@ -54498,7 +54502,7 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
     for (self.interpolation_dispatchers.items) |dispatcher| {
         try self.collectUnconstrainedLiteralParameters(dispatcher, &visited, &candidates);
     }
-    if (candidates.items.len == 0) return;
+    if (candidates.items.len == 0) return false;
 
     // The variables some binding's type reaches: a scheme's quantified
     // variables, its where-clause signatures', and a top-level value's.
@@ -54527,6 +54531,7 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
         for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try stack.append(self.gpa, constraint.fn_var);
     }
 
+    var grounded = false;
     for (candidates.items) |candidate| {
         const resolved = self.types.resolveVar(candidate);
         if (reached.contains(resolved.var_)) continue;
@@ -54536,7 +54541,9 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
         }
         const empty = try self.freshFromContent(.{ .structure = .empty_tag_union }, env, self.getRegionAt(resolved.var_));
         _ = try self.unify(resolved.var_, empty, env);
+        grounded = true;
     }
+    return grounded;
 }
 
 /// The unconstrained flex variables of a literal's type outside every row
@@ -64141,12 +64148,13 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     var next: usize = 0;
     while (true) {
         try self.checkRelationsAtModuleEnd(env, scope);
-        if (next == self.open_row_holders.items.len) return;
+        var decided = false;
         while (next < self.open_row_holders.items.len) : (next += 1) {
             const resolved = self.types.resolveVar(self.open_row_holders.items[next]);
             if (resolved.desc.rank == .generalized) continue;
-            _ = try self.decideOpenRowAsPlain(resolved.var_, env);
+            if (try self.decideOpenRowAsPlain(resolved.var_, env)) decided = true;
         }
+        if (!decided) return;
     }
 }
 
