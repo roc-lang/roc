@@ -45,7 +45,7 @@ const echo_platform = [_]struct { path: []const u8, source: []const u8 }{
     },
 };
 
-test "linked Boxy CTFE roots omit unrelated workers while both producer modes export them" {
+test "linked Boxy CTFE roots omit unrelated workers, and recording function metadata changes none of a producer's data" {
     if (is_freestanding) return error.SkipZigTest;
     const boxy = @import("postcheck").Boxy;
     const allocator = std.testing.allocator;
@@ -62,13 +62,17 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         \\main! = |_args| Ok(Library.answer)
     });
     try tmp_dir.dir.writeFile(io, .{ .sub_path = "Library.roc", .data =
-        \\module [answer, used, unrelated]
+        \\module [answer, used, unrelated, holding, holding_number]
         \\import Other
         \\used : {} -> {}
         \\used = |value| Other.identity(value)
         \\answer = used({})
         \\unrelated : a -> a
         \\unrelated = |value| value
+        \\holding : a -> (b -> (a, b))
+        \\holding = |held| |value| (held, value)
+        \\holding_number : U64 -> (Str -> (U64, Str))
+        \\holding_number = |held| holding(held)
     });
     try tmp_dir.dir.writeFile(io, .{ .sub_path = "Other.roc", .data =
         \\module [identity]
@@ -151,15 +155,17 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
 
     const Case = struct {
         compile_time: bool,
-        stored_functions: bool = false,
-        function_unit: ?[32]u8 = null,
+        function_metadata: bool = false,
         exports_unrelated: bool,
     };
+    // The static data of the producer that records no metadata.
+    var plain_data: std.ArrayList(u8) = .empty;
+    defer plain_data.deinit(allocator);
     var completed = false;
     for ([_]Case{
         .{ .compile_time = true, .exports_unrelated = false },
         .{ .compile_time = false, .exports_unrelated = true },
-        .{ .compile_time = false, .stored_functions = true, .function_unit = @splat(17), .exports_unrelated = true },
+        .{ .compile_time = false, .function_metadata = true, .exports_unrelated = true },
     }) |case| {
         // Runtime producers consume completed roots, unlike the evaluator
         // consumer above whose pending roots are the subject of the test.
@@ -198,8 +204,7 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
             .roots = .{ .requests = if (case.compile_time) roots else &.{} },
             .target_usize = base.target.TargetUsize.native,
             .compile_time = case.compile_time,
-            .stored_functions = case.stored_functions,
-            .function_unit = case.function_unit,
+            .function_metadata = case.function_metadata,
             .unit = .{ .module = .{ .imports = &interfaces, .root = false, .names = &names } },
         });
         defer output.lir_result.deinit();
@@ -226,7 +231,22 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         try std.testing.expectEqual(case.exports_unrelated, has_unrelated_body);
         try std.testing.expectEqual(case.exports_unrelated, exports_unrelated);
         try std.testing.expectEqual(case.exports_unrelated, output.lir_result.boxy_table_needs.contains(unrelated_identity));
-        try std.testing.expectEqual(case.stored_functions, output.retained != null);
+        try std.testing.expectEqual(case.function_metadata, output.retained != null);
+        if (!case.compile_time) {
+            var data: std.ArrayList(u8) = .empty;
+            defer data.deinit(allocator);
+            for (output.static_data) |item| {
+                try data.appendSlice(allocator, item.symbol_name);
+                try data.appendSlice(allocator, item.bytes);
+                for (item.relocations) |relocation| try data.appendSlice(allocator, relocation.target_symbol_name);
+            }
+            try std.testing.expect(data.items.len != 0);
+            if (case.function_metadata) {
+                try std.testing.expectEqualSlices(u8, plain_data.items, data.items);
+                try std.testing.expect(output.retained.?.program.static_descs.unfilled_tables.items.len != 0);
+                try std.testing.expect(output.retained.?.program.static_descs.captured_records.items.len != 0);
+            } else try plain_data.appendSlice(allocator, data.items);
+        }
         if (case.compile_time) {
             try std.testing.expectEqual(roots.len, output.lir_result.const_roots.items.len);
             try std.testing.expectEqual(@as(usize, 0), output.lir_result.exported_procs.items.len);

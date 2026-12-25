@@ -236,6 +236,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/structural_codec_worker_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_list_int_worker_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_list_map_reuse_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_reuse_variant_adapter_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_stored_constant_read_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11175_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11233_test.zig"));
@@ -400,6 +401,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13000_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13653_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14076_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13703_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13759_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));

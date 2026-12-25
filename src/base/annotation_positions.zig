@@ -85,7 +85,27 @@ pub const Positions = packed struct(u8) {
     }
 };
 
+/// What a frontend already knows of a declaration's positions
+/// (`Adapter.solved`).
+pub const Solved = union(enum) {
+    /// No analysis has solved this declaration.
+    unknown,
+    /// Its positions reach a rejected declaration, reference or arity.
+    invalid,
+    /// Its solved positions, borrowed from the frontend.
+    positions: []const Positions,
+};
+
 /// Finite formal-flow solver; adapters supply only declaration and syntax facts.
+///
+/// One analysis solves every declaration its root reaches, and each one's
+/// positions are the least solution of equations closed over the
+/// declarations it references, so they are that declaration's own answer
+/// whichever root reached it. The frontend files them all
+/// (`Solver.Solution`) and hands back what it has filed (`Adapter.solved`),
+/// which an analysis reads without walking the declaration's body again.
+/// Solving a program's declarations in any order therefore walks each body
+/// once per time its positions grow.
 pub fn Solver(comptime Adapter: type) type {
     return struct {
         const Self = @This();
@@ -107,37 +127,26 @@ pub fn Solver(comptime Adapter: type) type {
             function: struct { args: []const Adapter.Annotation, ret: Adapter.Annotation },
             apply: struct { reference: Reference, args: []const Adapter.Annotation },
         };
-        /// What the adapter knows of a declaration.
-        pub const Definition = union(enum) {
-            /// A body to analyze.
-            body: struct {
-                annotation: Adapter.Annotation,
-                formal_count: usize,
-                transparent: bool,
-            },
-            /// Positions an earlier analysis found. Nothing this analysis
-            /// visits can add to them.
-            solved: []const Positions,
-
-            pub fn formalCount(self: @This()) usize {
-                return switch (self) {
-                    .body => |body| body.formal_count,
-                    .solved => |positions| positions.len,
-                };
-            }
-        };
         const Declaration = struct {
             key: Adapter.Key,
-            /// Null when `positions` was already solved.
-            body: ?Adapter.Annotation,
+            /// Null for a declaration an earlier analysis solved.
+            body: ?Adapter.Annotation = null,
             /// Whether a reference stands for the body itself: an alias, but
             /// not a nominal type.
-            transparent: bool,
-            positions: []Positions,
+            transparent: bool = false,
+            /// What an earlier analysis solved, borrowed from the frontend;
+            /// null for a declaration this analysis solves.
+            solved: ?[]const Positions = null,
+            /// The positions this analysis solves.
+            positions: []Positions = &.{},
             /// Declarations whose bodies reference this one, so they are
             /// re-solved whenever its positions grow.
             users: std.ArrayList(usize) = .empty,
             queued: bool = false,
+
+            fn current(self: *const Declaration) []const Positions {
+                return self.solved orelse self.positions;
+            }
         };
         const Pending = struct { annotation: Adapter.Annotation, positions: Positions };
         const Phase = enum { discover, solve };
@@ -163,16 +172,20 @@ pub fn Solver(comptime Adapter: type) type {
 
         fn register(self: *Self, key: Adapter.Key) Allocator.Error!?usize {
             if (self.by_declaration.get(key)) |index| return index;
-            const declaration = (try self.adapter.declaration(key)) orelse return null;
-            const positions = try self.allocator.alloc(Positions, declaration.formalCount());
-            errdefer self.allocator.free(positions);
-            switch (declaration) {
-                .body => @memset(positions, .{}),
-                .solved => |solved| @memcpy(positions, solved),
-            }
+            const registered: Declaration = switch (self.adapter.solved(key)) {
+                .invalid => return null,
+                .positions => |positions| .{ .key = key, .solved = positions },
+                .unknown => unsolved: {
+                    const declaration = (try self.adapter.declaration(key)) orelse return null;
+                    const positions = try self.allocator.alloc(Positions, declaration.formal_count);
+                    @memset(positions, .{});
+                    break :unsolved .{ .key = key, .body = declaration.body, .transparent = declaration.transparent, .positions = positions };
+                },
+            };
+            errdefer self.allocator.free(registered.positions);
             const index = self.declarations.items.len;
             try self.by_declaration.put(self.allocator, key, index);
-            try self.declarations.append(self.allocator, .{ .key = key, .body = if (declaration == .body) declaration.body.annotation else null, .transparent = declaration == .body and declaration.body.transparent, .positions = positions });
+            try self.declarations.append(self.allocator, registered);
             return index;
         }
 
@@ -192,10 +205,9 @@ pub fn Solver(comptime Adapter: type) type {
         /// written there makes the same demands on its record rows.
         fn evaluate(self: *Self, index: usize, phase: Phase) Allocator.Error!bool {
             const key = self.declarations.items[index].key;
-            const body = self.declarations.items[index].body orelse return false;
             var changed = false;
             self.pending.clearRetainingCapacity();
-            try self.push(body, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
+            try self.push(self.declarations.items[index].body.?, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
             while (self.pending.pop()) |item| {
                 switch (try self.adapter.node(key, item.annotation)) {
                     .formal => |formal| {
@@ -240,13 +252,13 @@ pub fn Solver(comptime Adapter: type) type {
                                 self.invalid = true;
                                 continue;
                             };
-                            if (phase == .discover) {
+                            if (phase == .discover and self.declarations.items[target_index].solved == null) {
                                 const users = &self.declarations.items[target_index].users;
                                 // Discovery walks one body at a time, so a
                                 // repeated reference repeats the last user.
                                 if (users.items.len == 0 or users.items[users.items.len - 1] != index) try users.append(self.allocator, index);
                             }
-                            const target_positions = self.declarations.items[target_index].positions;
+                            const target_positions = self.declarations.items[target_index].current();
                             if (target_positions.len != apply.args.len) {
                                 self.invalid = true;
                                 continue;
@@ -281,13 +293,15 @@ pub fn Solver(comptime Adapter: type) type {
             // still empty never reads as an unused formal.
             var index: usize = 0;
             while (index < self.declarations.items.len and !self.invalid) : (index += 1) {
-                _ = try self.evaluate(index, .discover);
+                if (self.declarations.items[index].solved == null) _ = try self.evaluate(index, .discover);
             }
             if (self.invalid) return;
             // Least fixed point: positions only grow, each formal has two
             // sides and two row facts to gain, and a declaration is re-solved
             // only when one it references grew.
-            for (0..self.declarations.items.len) |decl_index| try self.enqueue(decl_index);
+            for (self.declarations.items, 0..) |*decl, decl_index| {
+                if (decl.solved == null) try self.enqueue(decl_index);
+            }
             while (self.worklist.pop()) |decl_index| {
                 self.declarations.items[decl_index].queued = false;
                 if (!try self.evaluate(decl_index, .solve)) continue;
@@ -296,13 +310,40 @@ pub fn Solver(comptime Adapter: type) type {
             std.debug.assert(!self.invalid);
         }
 
-        /// Analyze one resolved declaration. The caller owns the returned slice.
-        pub fn analyze(self: *Self, key: Adapter.Key) Allocator.Error!?[]Positions {
-            const root = (try self.register(key)) orelse return null;
+        /// Solve the declarations `key` reaches that the frontend has not
+        /// filed. False when `key` is rejected: its positions reach a
+        /// rejected declaration, reference or arity, and the analysis solves
+        /// nothing.
+        pub fn analyze(self: *Self, key: Adapter.Key) Allocator.Error!bool {
+            if (try self.register(key) == null) return false;
             try self.solve();
-            if (self.invalid) return null;
-            return try self.allocator.dupe(Positions, self.declarations.items[root].positions);
+            return !self.invalid;
         }
+
+        /// The declarations a successful analysis solved, the root first.
+        pub fn solution(self: *Self) Solution {
+            std.debug.assert(!self.invalid);
+            return .{ .declarations = self.declarations.items };
+        }
+
+        /// Iterates the declarations an analysis solved.
+        pub const Solution = struct {
+            declarations: []Declaration,
+
+            /// The next declaration's positions, whose ownership moves to
+            /// the caller.
+            pub fn next(self: *Solution) ?struct { key: Adapter.Key, positions: []Positions } {
+                while (self.declarations.len != 0) {
+                    const decl = &self.declarations[0];
+                    self.declarations = self.declarations[1..];
+                    if (decl.solved != null) continue;
+                    const positions = decl.positions;
+                    decl.positions = &.{};
+                    return .{ .key = decl.key, .positions = positions };
+                }
+                return null;
+            }
+        };
 
         /// Create an analysis using a frontend's explicit declaration adapter.
         pub fn init(allocator: Allocator, adapter: Adapter) Self {
@@ -314,4 +355,88 @@ pub fn Solver(comptime Adapter: type) type {
 /// Only the entire signature's function return is adapter-reachable.
 pub fn functionReturnReach(reach: anytype) @TypeOf(reach) {
     return if (reach == .signature) .result else .nested;
+}
+
+/// A program for the solver tests: declarations of one formal each.
+const TestProgram = struct {
+    /// The declaration each body applies to its formal, if any: declaration
+    /// `i` is `Di(a) := Dj(a) -> a`, or `Di(a) := a -> a` for none.
+    references: []const ?usize,
+    filed: []?[]Positions,
+    /// The annotations visited.
+    visits: usize = 0,
+
+    const Test = Solver(TestAdapter);
+    const TestAdapter = struct {
+        program: *TestProgram,
+
+        pub const Key = usize;
+        /// A declaration's body, the application it takes as its argument,
+        /// or its formal.
+        pub const Annotation = enum { body, reference, formal };
+
+        pub fn solved(self: *const TestAdapter, key: Key) Solved {
+            return if (self.program.filed[key]) |positions| .{ .positions = positions } else .unknown;
+        }
+
+        pub fn declaration(_: *TestAdapter, _: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
+            return .{ .body = .body, .formal_count = 1, .transparent = false };
+        }
+
+        pub fn node(self: *TestAdapter, key: Key, annotation: Annotation) Allocator.Error!Test.Node {
+            self.program.visits += 1;
+            return switch (annotation) {
+                .body => .{ .function = .{ .args = if (self.program.references[key] != null) &.{.reference} else &.{.formal}, .ret = .formal } },
+                .reference => .{ .apply = .{ .reference = .{ .declaration = self.program.references[key].? }, .args = &.{.formal} } },
+                .formal => .{ .formal = 0 },
+            };
+        }
+    };
+
+    fn positionsOf(self: *TestProgram, allocator: Allocator, key: usize) Allocator.Error![]const Positions {
+        if (self.filed[key]) |positions| return positions;
+        var analysis = Test.init(allocator, .{ .program = self });
+        defer analysis.deinit();
+        if (!try analysis.analyze(key)) unreachable; // every reference in the test program is valid
+        var solution = analysis.solution();
+        while (solution.next()) |declared| {
+            std.debug.assert(self.filed[declared.key] == null);
+            self.filed[declared.key] = declared.positions;
+        }
+        return self.filed[key].?;
+    }
+};
+
+test "solving every declaration of a chain visits each body a constant number of times" {
+    const allocator = std.testing.allocator;
+    const count = 200;
+    var references: [count]?usize = undefined;
+    for (&references, 0..) |*reference, index| reference.* = if (index + 1 < count) index + 1 else null;
+
+    // Asking for the chain's head first solves every declaration in one
+    // analysis; asking for its tail first solves each from the one before.
+    for ([_]bool{ false, true }) |tail_first| {
+        var filed: [count]?[]Positions = @splat(null);
+        defer for (filed) |positions| if (positions) |slice| allocator.free(slice);
+        var program: TestProgram = .{ .references = &references, .filed = &filed };
+        for (0..count) |step| {
+            const positions = try program.positionsOf(allocator, if (tail_first) count - 1 - step else step);
+            try std.testing.expect(positions[0].isInvariant());
+        }
+        try std.testing.expect(program.visits <= 20 * count);
+    }
+}
+
+test "declarations of a cycle get the same positions whichever is analyzed first" {
+    const allocator = std.testing.allocator;
+    const references = [_]?usize{ 1, 2, 0 };
+    for (0..references.len) |first| {
+        var filed: [references.len]?[]Positions = @splat(null);
+        defer for (filed) |positions| if (positions) |slice| allocator.free(slice);
+        var program: TestProgram = .{ .references = &references, .filed = &filed };
+        for (0..references.len) |step| {
+            const positions = try program.positionsOf(allocator, (first + step) % references.len);
+            try std.testing.expect(positions[0].isInvariant());
+        }
+    }
 }

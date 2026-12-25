@@ -603,10 +603,23 @@ pub const OpenRows = struct {
         var analysis = PositionAnalysis.init(self.gpa, .{ .allocator = self.gpa });
         defer analysis.adapter.children.deinit(self.gpa);
         defer analysis.deinit();
-        const result = try analysis.analyze(.{ .owner = self, .statement = statement });
-        errdefer if (result) |items| self.gpa.free(items);
-        try self.position_cache.put(self.gpa, statement, result);
-        return result;
+        if (!try analysis.analyze(.{ .owner = self, .statement = statement })) {
+            try self.position_cache.put(self.gpa, statement, null);
+            return null;
+        }
+        // The analysis solved every declaration this one reaches, in this
+        // file and in the builtins.
+        var solution = analysis.solution();
+        while (solution.next()) |declared| {
+            defer self.gpa.free(declared.positions);
+            // The builtins can be shared by files with allocators of their
+            // own, and each owner frees what it files.
+            const owner = declared.key.owner;
+            const filed = try owner.gpa.dupe(Positions, declared.positions);
+            errdefer owner.gpa.free(filed);
+            try owner.position_cache.putNoClobber(owner.gpa, declared.key.statement, filed);
+        }
+        return self.position_cache.get(statement).?;
     }
 
     /// Drop syntax only when every possible declaration has the same transfer.
@@ -742,10 +755,15 @@ const PositionAdapter = struct {
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
 
-    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?PositionAnalysis.Definition {
+    pub fn solved(_: *const PositionAdapter, key: Key) base.annotation_positions.Solved {
+        const positions = key.owner.position_cache.get(key.statement) orelse return .unknown;
+        return if (positions) |known| .{ .positions = known } else .invalid;
+    }
+
+    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
         const decl = key.owner.ast.store.getStatement(key.statement).type_decl;
         const header = key.owner.ast.store.getTypeHeader(decl.header) catch return null;
-        return .{ .body = .{ .annotation = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len, .transparent = decl.kind == .alias } };
+        return .{ .body = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len, .transparent = decl.kind == .alias };
     }
 
     fn reference(owner: *OpenRows, head: Annotation) Allocator.Error!PositionAnalysis.Reference {
