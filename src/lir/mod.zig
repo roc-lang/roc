@@ -55,6 +55,8 @@ pub const TagReachability = @import("tag_reachability.zig");
 pub const ScopedGvn = @import("scoped_gvn.zig");
 /// Exact bottom-up `PureTotal` procedure summary before ARC.
 pub const PureTotal = @import("pure_total.zig");
+/// Whole-program summary of the procedures that can reach the host.
+pub const HostReach = @import("host_reach.zig");
 /// Exact single-arm `PureTotal` sinking before ARC.
 pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
@@ -201,6 +203,7 @@ test "lir tests" {
     std.testing.refAllDecls(TagReachability);
     std.testing.refAllDecls(ScopedGvn);
     std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(HostReach);
     std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
