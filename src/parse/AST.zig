@@ -1377,6 +1377,10 @@ pub const PatternStringPart = union(enum) {
     capture: struct {
         name: ?Token.Idx,
         region: TokenizedRegion,
+        /// Whether another capture comes before this one with no text between
+        /// them. The earlier capture takes all the text, so this one never
+        /// matches anything and binds no name.
+        unreachable_after_capture: bool,
     },
 
     pub const Idx = enum(u32) { _ };
