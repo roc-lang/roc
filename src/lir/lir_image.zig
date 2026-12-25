@@ -129,7 +129,10 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 ///      runtime uniqueness check (`rc_checked_params`).
 /// v97: a `set_local` states where its join parameter's unit comes from
 ///      (`JoinParamUnit`).
-pub const FORMAT_VERSION: u32 = 97;
+/// v98: a field read can be a supply read (`TakeKind.supply`), and whole-move
+///      sites retain kept fields (`moved_aggregate_kept_fields`) rather than
+///      release dead ones.
+pub const FORMAT_VERSION: u32 = 98;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.
