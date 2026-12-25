@@ -9,6 +9,7 @@
 //! `test/cli/Issue14123OkDestructureOuterString.roc` runs the constant programs
 //! through evaluation.
 
+const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
 // https://github.com/roc-lang/roc/issues/14123
@@ -327,4 +328,77 @@ test "issue 14123: recursive function whose peer calls a top-level string's meth
     );
     defer test_env.deinit();
     try test_env.assertDefType("result", "U64");
+}
+
+const Shape = enum {
+    /// Functions that each match a method result on one outer string.
+    shared_string,
+    /// Functions that each have an outer string of their own.
+    own_strings,
+    /// The same strings, all defined before the first function.
+    earlier_strings,
+    /// One function with every match, on an outer string.
+    one_function,
+    /// One function with every match, on its parameter.
+    parameter,
+    /// One function whose matches each have a local string.
+    local_strings,
+    /// Functions nested in one that defines the string.
+    nested_functions,
+    /// Functions that each match one outer method result.
+    shared_result,
+};
+
+/// How many facts about open method choices checking `count` matches reads and
+/// writes.
+fn choiceWork(shape: Shape, count: usize) TestEnv.TestEnvError!usize {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    switch (shape) {
+        .shared_string, .one_function, .shared_result => try w.writeAll("str = \"12\"\n\n"),
+        .earlier_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
+        .own_strings, .parameter, .local_strings, .nested_functions => {},
+    }
+    switch (shape) {
+        .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
+        .one_function, .local_strings => try w.writeAll("f = |i| {\n"),
+        .parameter => try w.writeAll("f = |str, i| {\n"),
+        .nested_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
+        .shared_string, .own_strings, .earlier_strings => {},
+    }
+    for (0..count) |i| {
+        switch (shape) {
+            .shared_string => try w.print("f{d} = |i| match str.to_utf8().get(i)", .{i}),
+            .own_strings => try w.print("str{d} = \"12\"\n\nf{d} = |i| match str{d}.to_utf8().get(i)", .{ i, i, i }),
+            .earlier_strings => try w.print("f{d} = |i| match str{d}.to_utf8().get(i)", .{ i, i }),
+            .one_function, .parameter => try w.print("    _r{d} = match str.to_utf8().get(i)", .{i}),
+            .local_strings => try w.print("    str{d} = \"12\"\n    _r{d} = match str{d}.to_utf8().get(i)", .{ i, i, i }),
+            .nested_functions => try w.print("    _f{d} = |j| match str.to_utf8().get(i + j)", .{i}),
+            .shared_result => try w.print("f{d} = |_| match shared", .{i}),
+        }
+        try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n");
+    }
+    switch (shape) {
+        .one_function, .parameter, .local_strings, .nested_functions => try w.writeAll("    i\n}\n"),
+        .shared_string, .own_strings, .earlier_strings, .shared_result => {},
+    }
+
+    var env = try TestEnv.init("Test", source.written());
+    defer env.deinit();
+    try env.assertNoErrors();
+    return env.checker.pending_choices.test_work;
+}
+
+// Asking which open method choices decide a row costs the same however many
+// choices the module has open, so each further match adds the same work.
+test "issue 14123: matches on outer method results take linear work" {
+    for (std.enums.values(Shape)) |shape| {
+        const small = try choiceWork(shape, 16);
+        const middle = try choiceWork(shape, 32);
+        const large = try choiceWork(shape, 64);
+        errdefer std.debug.print("{t}: 16 matches: {d}; 32: {d}; 64: {d}\n", .{ shape, small, middle, large });
+        try std.testing.expect(small > 0);
+        try std.testing.expectEqual(2 * (middle - small), large - middle);
+    }
 }

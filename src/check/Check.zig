@@ -26,6 +26,7 @@ const occurs = @import("occurs.zig");
 const problem = @import("problem.zig");
 const snapshot_mod = @import("snapshot.zig");
 const exhaustive = @import("exhaustive.zig");
+const PendingChoices = @import("pending_choices.zig");
 const ExhaustivenessContext = @import("exhaustiveness_context.zig");
 const hoist_roots = @import("can").HoistRoots;
 const output_type_roots = @import("output_type_roots.zig");
@@ -1345,22 +1346,11 @@ test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (buil
 /// whole prefix; afterward committed target probes only append a suffix and
 /// each compatibility round visits that suffix once.
 ambiguity_candidates_residual_checked: usize = 0,
-/// The receivers on `ambiguity_candidates` whose method choice may still be
-/// pending: each is a flex or rigid variable carrying static-dispatch
-/// constraints, and no generalization has quantified it. A receiver that
-/// stops being one never becomes one again, so `pendingMethodReceivers`
-/// drops it for good.
-pending_method_receivers: std.ArrayListUnmanaged(Var) = .empty,
-/// How much of `ambiguity_candidates` `pending_method_receivers` has taken
-/// in. Only a probe's rollback shrinks that list, and the receivers are taken
-/// in only while no probe is open, so the prefix stays valid.
-pending_method_receivers_taken: usize = 0,
-/// For each quantified class a walk of method signatures entered, its range of
-/// `quantified_outer_items`: the unquantified classes it reaches through
-/// quantified ones. A quantified type no longer changes, so later walks go
-/// straight to those (`collectDecidedVars`).
-quantified_outer_vars: collections.DenseMapUnmanaged(Var, QuantifiedOuterRange) = .empty,
-quantified_outer_items: std.ArrayListUnmanaged(Var) = .empty,
+/// Which type variables a method choice that is still open can decide.
+pending_choices: PendingChoices = .{},
+/// In debug builds, the variables the choices last asked about decide, which
+/// each of the index's answers is checked against.
+debug_decided_vars: if (builtin.mode == .debug) collections.DenseMapUnmanaged(Var, void) else void = if (builtin.mode == .debug) .empty else {},
 /// Ambiguity verdicts produced by the local judgment, applied (problem
 /// reports + runtime-error poisoning) in one batch at end of check so that
 /// problem order and CIR mutation timing follow the settled-state contract:
@@ -2313,10 +2303,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
-    .pending_method_receivers = .keyed,
-    .pending_method_receivers_taken = .keyed,
-    .quantified_outer_vars = .keyed,
-    .quantified_outer_items = .keyed,
+    .pending_choices = .keyed,
+    .debug_decided_vars = .scratch,
     .ambiguity_verdicts = .settled,
     .default_materializations = .settled,
     .checked_lambda_params_def_start = .lexical,
@@ -6633,123 +6621,10 @@ fn collectRelationVars(self: *Self, roots: []const Var, reached: *collections.De
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if ((try reached.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
-        try self.appendRelationChildren(resolved.desc.content, &pending, scope);
+        if (PendingChoices.constraintsOf(resolved.desc.content)) |constraints| {
+            try self.appendConstraintSignatures(constraints, &pending);
+        } else try PendingChoices.appendParts(self.types, self.gpa, resolved.desc.content, &pending, scope);
     }
-}
-
-fn appendRelationChildren(self: *Self, content: Content, pending: *std.ArrayListUnmanaged(Var), comptime scope: bool) Allocator.Error!void {
-    switch (content) {
-        .err, .field_presence => {},
-        .flex => |flex| for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
-        .rigid => |rigid| for (self.types.sliceStaticDispatchConstraints(rigid.constraints)) |constraint| try pending.append(self.gpa, constraint.fn_var),
-        .alias => |alias| {
-            try pending.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
-            try pending.append(self.gpa, self.types.getAliasBackingVar(alias));
-        },
-        .structure => |flat| switch (flat) {
-            .empty_record, .empty_tag_union => {},
-            .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-            .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-            .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                try pending.append(self.gpa, func.ret);
-                if (scope) try pending.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-            },
-            .record => |record| {
-                for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
-                    try pending.append(self.gpa, presence.typeVar());
-                    if (scope) if (presence.presenceVar()) |kind| try pending.append(self.gpa, kind);
-                }
-                try pending.append(self.gpa, record.ext);
-            },
-            .tag_union => |tag_union| {
-                for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| try pending.appendSlice(self.gpa, self.types.sliceVars(args));
-                try pending.append(self.gpa, tag_union.ext);
-            },
-        },
-    }
-}
-
-/// Which of the classes a pending method choice decides a judgment asks about.
-const DecidedExtent = enum {
-    all,
-    /// Only the ones no generalization has quantified.
-    unquantified,
-
-    /// The extent that answers for each of `vars`.
-    fn covering(checker: *const Self, vars: []const Var) DecidedExtent {
-        for (vars) |var_| {
-            if (checker.types.resolveVar(var_).desc.rank == .generalized) return .all;
-        }
-        return .unquantified;
-    }
-};
-
-const QuantifiedOuterRange = struct { start: u32, len: u32 };
-
-/// Collect the classes of `extent` that `signatures`, the types of pending
-/// method choices, reach. Every definition that calls a method on a variable
-/// of an enclosing scope adds a signature it has quantified to that variable,
-/// so the `unquantified` extent does not walk those again.
-fn collectDecidedVars(self: *Self, signatures: []const Var, extent: DecidedExtent, reached: *collections.DenseMapUnmanaged(Var, void)) Allocator.Error!void {
-    if (extent == .all) return self.collectReachedVars(signatures, reached);
-    var pending: std.ArrayListUnmanaged(Var) = .empty;
-    defer pending.deinit(self.gpa);
-    try pending.appendSlice(self.gpa, signatures);
-    while (pending.pop()) |var_| {
-        const resolved = self.types.resolveVar(var_);
-        if (resolved.desc.rank == .generalized) {
-            try pending.appendSlice(self.gpa, try self.quantifiedOuterVars(resolved.var_));
-            continue;
-        }
-        if ((try reached.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
-        try self.appendRelationChildren(resolved.desc.content, &pending, false);
-    }
-    if (builtin.mode == .debug) {
-        var every: collections.DenseMapUnmanaged(Var, void) = .empty;
-        defer every.deinit(self.gpa);
-        try self.collectReachedVars(signatures, &every);
-        var classes = every.keyIterator();
-        while (classes.next()) |class| {
-            const desc = self.types.resolveVar(class.*).desc;
-            switch (desc.content) {
-                .flex, .rigid => std.debug.assert(desc.rank == .generalized or reached.contains(class.*)),
-                .alias, .structure, .field_presence, .err => {},
-            }
-        }
-    }
-}
-
-/// The unquantified classes the quantified class `root` reaches through
-/// quantified ones. A nominal type without arguments is left out: it has no
-/// parts, and no relation makes it a type that has some, as one can make an
-/// anonymous structure a nominal type with arguments.
-fn quantifiedOuterVars(self: *Self, root: Var) Allocator.Error![]const Var {
-    std.debug.assert(self.probe_depth == 0);
-    if (self.quantified_outer_vars.get(root)) |range| return self.quantified_outer_items.items[range.start..][0..range.len];
-    const start = self.quantified_outer_items.items.len;
-    var seen = self.reach_marks.acquire();
-    defer self.reach_marks.release(&seen);
-    var pending: std.ArrayListUnmanaged(Var) = .empty;
-    defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, root);
-    while (pending.pop()) |var_| {
-        const resolved = self.types.resolveVar(var_);
-        if (try seen.testAndInsert(resolved.var_)) continue;
-        if (resolved.desc.rank == .generalized) {
-            try self.appendRelationChildren(resolved.desc.content, &pending, false);
-            continue;
-        }
-        const can_hold_parts = switch (resolved.desc.content) {
-            .flex, .rigid, .alias => true,
-            .structure => |flat| flat != .nominal_type or self.types.sliceNominalArgs(flat.nominal_type).len != 0,
-            .field_presence, .err => false,
-        };
-        if (can_hold_parts) try self.quantified_outer_items.append(self.gpa, resolved.var_);
-    }
-    const outer = self.quantified_outer_items.items[start..];
-    try self.quantified_outer_vars.put(self.gpa, root, .{ .start = @intCast(start), .len = @intCast(outer.len) });
-    return outer;
 }
 
 /// Commit an uncommitted tail. A record tail commits to the empty record by
@@ -43800,157 +43675,104 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
     return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, constructed_root, enclosing_lambdas, env, region, awaiting);
 }
 
-/// Append the signature of every pending method choice that can decide a
-/// variable `roots` reach: a static-dispatch constraint on a variable they
-/// reach, the constraints of every receiver whose method choice is still
-/// open (`pendingMethodReceivers`), every requirement a use copied for such a
-/// receiver and holds apart from it, every constraint deferred to a
-/// generalization boundary, and every generated-codec relation parked for
-/// finalization. A pending method choice decides every variable its
-/// signature mentions.
-fn appendPendingMethodChoiceSignatures(self: *Self, roots: []const Var, extent: DecidedExtent, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
-    try self.linkPendingMethodChoices();
-    {
-        var roots_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
-        defer roots_reach.deinit(self.gpa);
-        try self.collectDecidedVars(roots, extent, &roots_reach);
-        var reached = roots_reach.keyIterator();
-        while (reached.next()) |reached_var| try self.appendReceiverConstraintSignatures(reached_var.*, signature_vars);
+/// Ask which variables the method choices of `scope` that are still open
+/// decide (`choiceDecides`). A choice decides every variable its signature
+/// mentions. The open choices are those of every receiver still a variable
+/// that no generalization has quantified (`ambiguity_candidates`), every
+/// requirement a use copied for such a receiver and holds apart from it,
+/// every constraint deferred to a generalization boundary, and, for the scope
+/// `any`, every generated-codec relation parked for finalization and every
+/// constraint on a variable `values` reach.
+///
+/// An enclosing scope's choice is one whose receiver is at a lower rank than
+/// this boundary's, so this boundary does not quantify it. The signature's own
+/// variables can be ones this boundary quantifies, or one inside it did. The
+/// ranks of the enclosing scopes' variables must already have reached what
+/// they hold (`Generalizer.adjustEscapes`).
+fn askPendingChoices(self: *Self, scope: PendingChoices.Scope, values: []const Var, env: *Env) Allocator.Error!void {
+    // Until a use's deferred callable is linked, the signature of its choice
+    // is a placeholder that mentions nothing (design.md "Deferred requirement
+    // callables"). A site's own check links every open choice's.
+    const deferred = env.deferred_static_dispatch_constraints.items();
+    try self.pending_choices.ask(self, scope, deferred, values, scope == .any);
+    if (builtin.mode == .debug) try self.debugWalkPendingChoices(scope, values, env);
+}
+
+/// Whether one of the method choices last asked about (`askPendingChoices`)
+/// decides `var_`.
+fn choiceDecides(self: *Self, var_: Var) Allocator.Error!bool {
+    const decided = try self.pending_choices.decides(self, var_);
+    if (builtin.mode == .debug) {
+        const walked = self.debug_decided_vars.contains(self.types.resolveVar(var_).var_);
+        // A type error can cut a type off from what it reached, which the
+        // index does not follow.
+        std.debug.assert(decided == walked or (decided and
+            (self.pending_choices.met_error or self.has_can_diagnostics or self.problems.problems.items.len != 0)));
     }
-    // A receiver reaches the signatures of its own constraints.
-    try signature_vars.appendSlice(self.gpa, try self.pendingMethodReceivers());
+    return decided;
+}
+
+/// Collect what `askPendingChoices` asks about by walking the signature of
+/// every open choice, to check the index's answers against.
+fn debugWalkPendingChoices(self: *Self, scope: PendingChoices.Scope, values: []const Var, env: *Env) Allocator.Error!void {
+    var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
+    defer signature_vars.deinit(self.gpa);
+    if (scope == .any) {
+        var values_reach: collections.DenseMapUnmanaged(Var, void) = .empty;
+        defer values_reach.deinit(self.gpa);
+        try self.collectReachedVars(values, &values_reach);
+        var reached = values_reach.keyIterator();
+        while (reached.next()) |reached_var| {
+            const constraints = PendingChoices.constraintsOf(self.types.resolveVar(reached_var.*).desc.content) orelse continue;
+            try self.appendConstraintSignatures(constraints, &signature_vars);
+        }
+        for (self.final_codec_dispatch_constraints.items) |parked| {
+            try signature_vars.append(self.gpa, parked.dispatcher_var);
+            try signature_vars.append(self.gpa, parked.constraint.fn_var);
+        }
+    }
+    for (self.ambiguity_candidates.items) |candidate| {
+        const receiver = self.types.resolveVar(candidate.var_).desc;
+        const constraints = PendingChoices.constraintsOf(receiver.content) orelse continue;
+        if (constraints.len() == 0 or !scope.includes(receiver.rank)) continue;
+        if (scope == .any) try signature_vars.append(self.gpa, candidate.var_);
+        try self.appendConstraintSignatures(constraints, &signature_vars);
+    }
     for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
         const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
         if (dispatcher.deferred_enqueued) continue;
-        try signature_vars.append(self.gpa, dispatcher.dispatcher_var);
-        try self.appendConstraintSignatures(dispatcher.constraints, signature_vars);
+        if (scope == .any) {
+            try signature_vars.append(self.gpa, dispatcher.dispatcher_var);
+        } else if (!self.isOpenReceiver(dispatcher.dispatcher_var, scope)) continue;
+        try self.appendConstraintSignatures(dispatcher.constraints, &signature_vars);
     }
     for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        try signature_vars.append(self.gpa, deferred.var_);
-        try self.appendConstraintSignatures(deferred.constraints, signature_vars);
+        if (scope == .any) {
+            try signature_vars.append(self.gpa, deferred.var_);
+        } else if (!self.isOpenReceiver(deferred.var_, scope)) continue;
+        try self.appendConstraintSignatures(deferred.constraints, &signature_vars);
     }
-    for (self.final_codec_dispatch_constraints.items) |parked| {
-        try signature_vars.append(self.gpa, parked.dispatcher_var);
-        try signature_vars.append(self.gpa, parked.constraint.fn_var);
-    }
+    self.debug_decided_vars.clearRetainingCapacity();
+    try self.collectReachedVars(signature_vars.items, &self.debug_decided_vars);
 }
 
-/// Append the signature of every pending method choice an enclosing scope
-/// makes: one whose receiver is at a lower rank than this boundary's, so this
-/// boundary does not quantify it. The signature's own variables can be ones
-/// this boundary quantifies, or one inside it did. The ranks of the enclosing
-/// scopes' variables must already have reached what they hold
-/// (`Generalizer.adjustEscapes`).
-fn appendEnclosingMethodChoiceSignatures(self: *Self, env: *Env, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
-    for (try self.pendingMethodReceivers()) |receiver| {
-        if (self.enclosingScopeDecides(receiver, env)) try self.appendReceiverConstraintSignatures(receiver, signature_vars);
-    }
-    for (self.pending_scheme_requirement_dispatchers.items) |dispatcher_idx| {
-        const dispatcher = self.instantiation_dispatchers.items[dispatcher_idx];
-        if (dispatcher.deferred_enqueued or !self.enclosingScopeDecides(dispatcher.dispatcher_var, env)) continue;
-        try self.appendConstraintSignatures(dispatcher.constraints, signature_vars);
-    }
-    for (env.deferred_static_dispatch_constraints.items()) |deferred| {
-        if (self.enclosingScopeDecides(deferred.var_, env)) try self.appendConstraintSignatures(deferred.constraints, signature_vars);
-    }
-}
-
-/// Whether `receiver` is an unresolved variable of a scope enclosing this
-/// boundary's.
-fn enclosingScopeDecides(self: *const Self, receiver: Var, env: *const Env) bool {
-    const resolved = self.types.resolveVar(receiver);
-    return switch (resolved.desc.content) {
-        .flex, .rigid => resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(env.rank()),
-        .alias, .structure, .field_presence, .err => false,
-    };
+fn isOpenReceiver(self: *const Self, receiver: Var, scope: PendingChoices.Scope) bool {
+    const desc = self.types.resolveVar(receiver).desc;
+    return PendingChoices.constraintsOf(desc.content) != null and scope.includes(desc.rank);
 }
 
 fn appendConstraintSignatures(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
     for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| try signature_vars.append(self.gpa, constraint.fn_var);
 }
 
-/// Link the deferred callables of every use that still has a method choice to
-/// make: until then the signature of its choice is a placeholder that mentions
-/// nothing (design.md "Deferred requirement callables").
-fn linkPendingMethodChoices(self: *Self) Allocator.Error!void {
-    if (self.uses_with_deferred_callables.items.len == 0) return;
-    // Linking a use can record receivers of its own.
-    var linked_any = true;
-    while (linked_any) {
-        linked_any = false;
-        const receivers = (try self.pendingMethodReceivers()).len;
-        for (0..receivers) |index| {
-            const constraints = switch (self.types.resolveVar(self.pending_method_receivers.items[index]).desc.content) {
-                .flex => |flex| flex.constraints,
-                .rigid => |rigid| rigid.constraints,
-                .alias, .structure, .field_presence, .err => continue,
-            };
-            if (try self.linkConstraintUses(constraints)) linked_any = true;
-        }
-    }
-    var index: usize = 0;
-    while (index < self.pending_scheme_requirement_dispatchers.items.len) : (index += 1) {
-        _ = try self.linkConstraintUses(self.instantiation_dispatchers.items[self.pending_scheme_requirement_dispatchers.items[index]].constraints);
-    }
-}
-
-/// Link the deferred callables of every use that owns one of `constraints`,
-/// and return whether there was one to link.
-fn linkConstraintUses(self: *Self, constraints: StaticDispatchConstraint.SafeList.Range) Allocator.Error!bool {
-    var linked_any = false;
-    var remaining = self.types.static_dispatch_constraints.iterRange(constraints);
-    while (remaining.next()) |constraint| {
-        const use_idx = self.use_instance_by_fn_var.get(constraint.fn_var) orelse continue;
-        const use = self.use_instances.items[use_idx];
-        if (use.state == .replayed or use.deferred_linked) continue;
-        try self.linkUseCallables(.checker, use_idx);
-        linked_any = true;
-    }
-    return linked_any;
-}
-
-/// Append the function type of each static-dispatch constraint `receiver`
-/// carries.
-fn appendReceiverConstraintSignatures(self: *Self, receiver: Var, signature_vars: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
-    const constraints = switch (self.types.resolveVar(receiver).desc.content) {
-        .flex => |flex| flex.constraints,
-        .rigid => |rigid| rigid.constraints,
-        .alias, .structure, .field_presence, .err => return,
-    };
-    try self.appendConstraintSignatures(constraints, signature_vars);
-}
-
-/// The receivers whose method choice is still open: a dispatch-constrained
-/// receiver (`ambiguity_candidates`) still a flex or rigid variable with
-/// constraints, which no generalization has quantified. Takes in the
-/// receivers recorded since the last call and drops every one that has
-/// stopped being pending.
-fn pendingMethodReceivers(self: *Self) Allocator.Error![]const Var {
-    std.debug.assert(self.probe_depth == 0);
-    std.debug.assert(self.pending_method_receivers_taken <= self.ambiguity_candidates.items.len);
-    for (self.ambiguity_candidates.items[self.pending_method_receivers_taken..]) |candidate| {
-        try self.pending_method_receivers.append(self.gpa, candidate.var_);
-    }
-    self.pending_method_receivers_taken = self.ambiguity_candidates.items.len;
-    // A receiver is recorded each time it gains a constraint.
-    var seen = self.reach_marks.acquire();
-    defer self.reach_marks.release(&seen);
-    var kept: usize = 0;
-    for (self.pending_method_receivers.items) |receiver| {
-        const resolved = self.types.resolveVar(receiver);
-        if (resolved.desc.rank == .generalized) continue;
-        const pending = switch (resolved.desc.content) {
-            .flex => |flex| flex.constraints.len() != 0,
-            .rigid => |rigid| rigid.constraints.len() != 0,
-            .alias, .structure, .field_presence, .err => false,
-        };
-        if (!pending) continue;
-        if (try seen.testAndInsert(resolved.var_)) continue;
-        self.pending_method_receivers.items[kept] = receiver;
-        kept += 1;
-    }
-    self.pending_method_receivers.shrinkRetainingCapacity(kept);
-    return self.pending_method_receivers.items;
+/// Link the deferred callables of the use that owns the constraint of
+/// `fn_var`, and return whether there was one to link.
+pub fn linkCallableUse(self: *Self, fn_var: Var) Allocator.Error!bool {
+    const use_idx = self.use_instance_by_fn_var.get(fn_var) orelse return false;
+    const use = self.use_instances.items[use_idx];
+    if (use.state == .replayed or use.deferred_linked) return false;
+    try self.linkUseCallables(.checker, use_idx);
+    return true;
 }
 
 /// Close each free payload variable of an alternative of `unions` that
@@ -44017,12 +43839,7 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
     var bound: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer bound.deinit(self.gpa);
     try self.collectReachedVars(signature_vars.items, &bound);
-    signature_vars.clearRetainingCapacity();
-    const extent = DecidedExtent.covering(self, self.tested_payload_vars.items);
-    try self.appendPendingMethodChoiceSignatures(unions, extent, env, &signature_vars);
-    var decided: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer decided.deinit(self.gpa);
-    try self.collectDecidedVars(signature_vars.items, extent, &decided);
+    try self.askPendingChoices(.any, unions, env);
 
     var closed_any = false;
     for (self.tested_payload_vars.items) |payload_var| {
@@ -44034,7 +43851,7 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
         };
         if (!unconstrained) continue;
         if (bound.contains(resolved.var_)) continue;
-        if (decided.contains(resolved.var_)) {
+        if (try self.choiceDecides(resolved.var_)) {
             try awaiting.append(self.gpa, resolved.var_);
             continue;
         }
@@ -44173,37 +43990,32 @@ fn exhaustivenessAwaitsMethodChoice(
     }
     const payloads: []const Var = if (result.is_exhaustive) &.{} else awaiting_payloads;
     if (payloads.len == 0 and result.ext_vars_to_close.len == 0) return false;
-    var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
-    defer signature_vars.deinit(self.gpa);
-    // Every variable an enclosing scope's method choice decides. A site's own
-    // check waits for every choice, so it does not ask whose the choice is.
-    var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
+    // Whether each payload, then each row, waits for a choice of an enclosing
+    // scope. A site's own check waits for every choice, so it does not ask
+    // whose the choice is.
+    var enclosing: std.ArrayListUnmanaged(bool) = .empty;
     defer enclosing.deinit(self.gpa);
-    // A boundary inside this one may have quantified a row the site waits for.
-    const extent: DecidedExtent = if (DecidedExtent.covering(self, payloads) == .all) .all else .covering(self, result.ext_vars_to_close);
     if (judgment == .boundary) {
-        try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
-        try self.collectDecidedVars(signature_vars.items, extent, &enclosing);
-        signature_vars.clearRetainingCapacity();
+        try self.askPendingChoices(.{ .enclosing = env.rank() }, &.{}, env);
+        for ([_][]const Var{ payloads, result.ext_vars_to_close }) |vars| {
+            for (vars) |var_| try enclosing.append(self.gpa, try self.choiceDecides(var_));
+        }
     }
     var awaits = false;
-    for (payloads) |payload| {
-        if (judgment == .at_site or self.enclosingScopeKeeps(payload, &enclosing, env)) awaits = true;
+    for (payloads, 0..) |payload, index| {
+        if (judgment == .at_site or enclosing.items[index] or self.enclosingScopeOwns(payload, env)) awaits = true;
     }
-    // Every variable any pending method choice decides, collected for the
-    // first row that an enclosing scope's choice does not already decide.
-    var decided: ?collections.DenseMapUnmanaged(Var, void) = null;
-    defer if (decided) |*vars| vars.deinit(self.gpa);
-    for (result.ext_vars_to_close) |row| {
-        const row_root = self.types.resolveVar(row).var_;
-        if (!enclosing.contains(row_root)) {
-            if (judgment == .boundary and !self.enclosingScopeKeeps(row_root, &enclosing, env)) continue;
-            if (decided == null) {
-                decided = .empty;
-                try self.appendPendingMethodChoiceSignatures(&.{scrutinee}, extent, env, &signature_vars);
-                try self.collectDecidedVars(signature_vars.items, extent, &decided.?);
+    // Every other choice is asked about for the first row that an enclosing
+    // scope's choice does not already decide.
+    var asked_any = false;
+    for (result.ext_vars_to_close, 0..) |row, index| {
+        if (judgment == .at_site or !enclosing.items[payloads.len + index]) {
+            if (judgment == .boundary and !self.enclosingScopeOwns(row, env)) continue;
+            if (!asked_any) {
+                asked_any = true;
+                try self.askPendingChoices(.any, &.{scrutinee}, env);
             }
-            if (!decided.?.contains(row_root)) continue;
+            if (!try self.choiceDecides(row)) continue;
         }
         try waiting_rows.append(self.gpa, row);
         awaits = true;
@@ -44211,16 +44023,15 @@ fn exhaustivenessAwaitsMethodChoice(
     return awaits;
 }
 
-/// Whether a boundary leaves `decided`, a variable a pending method choice
-/// decides, to an enclosing scope: it is that scope's variable, or that
-/// scope's receiver chooses the method (`enclosing`), even though this
-/// boundary quantifies the variable. A choice on a receiver this boundary
-/// quantifies is one its scheme's callers make, through a `where`
-/// requirement, so the boundary decides what such a choice decides.
-fn enclosingScopeKeeps(self: *const Self, decided: Var, enclosing: *const collections.DenseMapUnmanaged(Var, void), env: *const Env) bool {
-    const resolved = self.types.resolveVar(decided);
-    if (enclosing.contains(resolved.var_)) return true;
-    return resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(env.rank());
+/// Whether `decided`, a variable a pending method choice decides, is an
+/// enclosing scope's. A boundary leaves such a variable to that scope, and
+/// likewise one it quantifies itself whose method an enclosing scope's
+/// receiver chooses. A choice on a receiver this boundary quantifies is one
+/// its scheme's callers make, through a `where` requirement, so the boundary
+/// decides what such a choice decides.
+fn enclosingScopeOwns(self: *const Self, decided: Var, env: *const Env) bool {
+    const rank = self.types.resolveVar(decided).desc.rank;
+    return rank != .generalized and @backingInt(rank) < @backingInt(env.rank());
 }
 
 /// Judge one pattern in an irrefutable binding position against its
@@ -44368,35 +44179,38 @@ fn judgePostponedExhaustivenessAtBoundary(self: *Self, env: *Env) Allocator.Erro
     // quantifies its variables.
     if (!env.var_pool.generalizesInnermostScope()) return;
     const rank = env.rank();
-    var copies: SchemeUseCopies = .{
-        .first_use = for (self.postponed_exhaustiveness.items) |postponed| {
-            if (@backingInt(postponed.rank) >= @backingInt(rank)) break postponed.first_use;
-        } else return,
-        .by_source = .init(self.gpa),
-    };
+    // The sites of the enclosing scopes were all postponed before this scope
+    // was entered, so this boundary's are the last ones.
+    const sites = self.postponed_exhaustiveness.items;
+    var start = sites.len;
+    while (start > 0 and @backingInt(sites[start - 1].rank) >= @backingInt(rank)) start -= 1;
+    if (builtin.mode == .debug) {
+        for (sites[0..start]) |postponed| std.debug.assert(@backingInt(postponed.rank) < @backingInt(rank));
+    }
+    if (start == sites.len) return;
+    var copies: SchemeUseCopies = .{ .first_use = sites[start].first_use, .by_source = .init(self.gpa) };
     defer copies.deinit(self.gpa);
     try self.generalizer.adjustEscapes(&env.var_pool);
+    self.pending_choices.beginRound(.enclosing);
 
-    var kept: usize = 0;
-    for (0..self.postponed_exhaustiveness.items.len) |index| {
+    var kept = start;
+    for (start..self.postponed_exhaustiveness.items.len) |index| {
         var postponed = self.postponed_exhaustiveness.items[index];
-        if (@backingInt(postponed.rank) >= @backingInt(rank)) {
-            switch (try self.judgePostponedSite(postponed, &copies, .boundary, env)) {
-                .covered, .uncovered => continue,
-                .waiting => {},
-            }
-            for (self.waiting_exhaustiveness_rows.items) |waiting_row| {
-                const row = self.types.resolveVar(waiting_row);
-                if (row.desc.rank != rank) continue;
-                const row_idx = try collections.nextBiasedId(self.postponed_exhaustiveness_rows.items.len);
-                try self.postponed_exhaustiveness_rows.append(self.gpa, .{ .row = row.var_, .next = postponed.rows });
-                postponed.rows = .some(row_idx);
-            }
-            postponed.rank = rank.prev();
-            if (postponed.rank == .outermost) {
-                try self.module_end_exhaustiveness.append(self.gpa, postponed);
-                continue;
-            }
+        switch (try self.judgePostponedSite(postponed, &copies, .boundary, env)) {
+            .covered, .uncovered => continue,
+            .waiting => {},
+        }
+        for (self.waiting_exhaustiveness_rows.items) |waiting_row| {
+            const row = self.types.resolveVar(waiting_row);
+            if (row.desc.rank != rank) continue;
+            const row_idx = try collections.nextBiasedId(self.postponed_exhaustiveness_rows.items.len);
+            try self.postponed_exhaustiveness_rows.append(self.gpa, .{ .row = row.var_, .next = postponed.rows });
+            postponed.rows = .some(row_idx);
+        }
+        postponed.rank = rank.prev();
+        if (postponed.rank == .outermost) {
+            try self.module_end_exhaustiveness.append(self.gpa, postponed);
+            continue;
         }
         self.postponed_exhaustiveness.items[kept] = postponed;
         kept += 1;
@@ -61878,6 +61692,7 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
         }, relation.owner);
     }
     self.final_codec_dispatch_constraints.clearRetainingCapacity();
+    self.pending_choices.releaseParked();
     self.final_codec_dispatch_constraint_fns.clearRetainingCapacity();
 
     try self.checkStaticDispatchConstraints(env, true);
@@ -64946,16 +64761,12 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
     // Numeric ranks alone do not identify a pool. Another definition can
     // be suspended at the same rank; decide only members of this boundary.
     try self.generalizer.adjustEscapes(&env.var_pool);
-    var signature_vars: std.ArrayListUnmanaged(Var) = .empty;
-    defer signature_vars.deinit(self.gpa);
-    try self.appendEnclosingMethodChoiceSignatures(env, &signature_vars);
-    var enclosing: collections.DenseMapUnmanaged(Var, void) = .empty;
-    defer enclosing.deinit(self.gpa);
-    try self.collectDecidedVars(signature_vars.items, .unquantified, &enclosing);
+    self.pending_choices.beginRound(.enclosing);
+    try self.askPendingChoices(.{ .enclosing = rank }, &.{}, env);
     var decided = false;
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const row = self.types.resolveVarWord(pool_var);
-        if (row.word.rank != rank or !candidates.remove(row.var_) or enclosing.contains(row.var_)) continue;
+        if (row.word.rank != rank or !candidates.remove(row.var_) or try self.choiceDecides(row.var_)) continue;
         if (try self.decideOpenRowAsPlain(row.var_, env)) decided = true;
     }
     if (decided) {

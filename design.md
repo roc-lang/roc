@@ -16046,7 +16046,7 @@ only when the variable is free at the use:
     being checked, which an in-group reference relates to monomorphically,
     so the variable belongs to a signature still being inferred;
   - the signature of every pending method choice
-    (`Check.appendPendingMethodChoiceSignatures`): a static-dispatch
+    (`Check.askPendingChoices`): a static-dispatch
     constraint on any variable the tested unions reach, the constraints of
     every receiver whose method choice is still open, every constraint
     deferred to the current generalization boundary, and every
@@ -16114,7 +16114,7 @@ before then would reject that `Try`, whose backing also has `Err`.
 
 So each exhaustiveness analysis first asks whether a pending method choice
 (the same set the free-payload rule above consults,
-`Check.appendPendingMethodChoiceSignatures`) can still change it
+`Check.askPendingChoices`) can still change it
 (`Check.exhaustivenessAwaitsMethodChoice`): the choice reaches a row the
 analysis would close, or, when the analysis leaves values uncovered, a
 payload variable the free-payload rule left open only because that choice
@@ -16125,19 +16125,41 @@ once, because the patterns decide it. The site records itself
 (`Check.postponed_exhaustiveness`, by the rank it was checked at, with the
 lambdas around it) and records a provisional pending diagnostic, so
 compile-time evaluation and hoisting treat it as a site that may need
-deciding, exactly as they treat a non-exhaustive one. The receivers whose choice is open come from the
-ambiguity worklist, which records every receiver the moment it gains a
-constraint; `Check.pendingMethodReceivers` keeps the ones still pending, and
-drops one for good once it is resolved or quantified. A use also holds the
-requirements it copied for a receiver it shares with its definition apart
-from that receiver (`pending_scheme_requirement_dispatchers`), so those are
-pending choices too, and a use's deferred callables are linked before the
-signatures of its choices are read (Deferred requirement callables).
-Many functions can call methods on one outer receiver, and each function's
-quantified signature stays among the receiver's constraints. A quantified type
-no longer changes, so the unquantified classes it reaches are recorded the
-first time a walk enters it (`Check.quantified_outer_vars`), and a judgment
-that asks only about unquantified variables goes straight to those.
+deciding, exactly as they treat a non-exhaustive one. The receivers whose
+choice is open come from the ambiguity worklist, which records every receiver
+the moment it gains a constraint. A use also holds the requirements it copied
+for a receiver it shares with its definition apart from that receiver
+(`pending_scheme_requirement_dispatchers`), so those are pending choices too,
+and a use's deferred callables are linked before the signatures of its choices
+are read (Deferred requirement callables).
+
+Every `match` and destructure that closes a row asks this, and a module can
+have any number of choices open at once: many functions can call methods on
+one outer receiver, and each function's quantified signature stays among the
+receiver's constraints. So the answer is never computed from the open choices.
+`src/check/pending_choices.zig` keeps, for each type class, the choices whose
+signatures reach it, and a question reads only the choices on the class it is
+about. The index is brought up to date when a question is asked:
+
+- A choice the module gained since is recorded on every class its signature
+  reaches. The walk stops at a class that has the choice already, because
+  that class's parts then have it too.
+- The type store records each change of a class the index holds
+  (`Store.trackClass`): that it has new content, or joined another class. A
+  class's new parts gain the choices that reach the class, and joined classes
+  share theirs. A discarded probe takes back the changes it recorded.
+- A choice on a constraint is open for as long as its receiver is a variable.
+  When a definition quantifies the receiver, the choice is decided by whatever
+  decides the receiver, so a question follows the receiver's own choices
+  outward to one that is still open.
+- When a class loses parts, because a record or tag union was lifted into a
+  nominal type, the choices that reached the class are recorded anew. A type
+  error can cut a type off from its parts too. Those keep the choices they
+  had, which can only make a site in a module that already has an error wait
+  for a later judgment.
+
+Debug builds check each answer against a walk of every open choice's
+signature (`Check.debugWalkPendingChoices`).
 
 A postponed site is judged again, against its settled scrutinee, by the
 scope whose method choice decides it:
@@ -16195,7 +16217,8 @@ the language reference describes, so the example above checks and binds
 non-exhaustive report naming `Err(_)`.
 
 Pinned by `src/check/test/issue_13677_test.zig` and
-`src/check/test/issue_14123_test.zig`, and run by
+`src/check/test/issue_14123_test.zig`, which also pins that each further site
+adds the same work however many choices are open, and run by
 `test/cli/Issue14123OkDestructureOuterString.roc`.
 
 ### Hosted Try Question Widening Removed

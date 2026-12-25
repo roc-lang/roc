@@ -223,6 +223,67 @@ const ClassWatch = struct {
     }
 };
 
+/// What happened to a tracked class (`Store.trackClass`).
+pub const ClassEvent = union(enum) {
+    /// The class holds other content.
+    changed: ClassIdx,
+    /// Every variable of `from` joined `into`, which is tracked from here on.
+    merged: struct { from: ClassIdx, into: ClassIdx, into_was_tracked: bool },
+    /// No variable is left in the class.
+    freed: ClassIdx,
+};
+
+/// The classes whose changes are recorded for one reader, and those changes
+/// since it last took them, in order. A discarded probe's are taken back.
+const ClassLog = struct {
+    tracked: std.DynamicBitSetUnmanaged = .{},
+    events: std.ArrayListUnmanaged(ClassEvent) = .empty,
+
+    fn deinit(self: *ClassLog, gpa: Allocator) void {
+        self.tracked.deinit(gpa);
+        self.events.deinit(gpa);
+    }
+
+    inline fn isTracked(self: *const ClassLog, class: ClassIdx) bool {
+        const index: u32 = @backingInt(class);
+        return index < self.tracked.bit_length and self.tracked.isSet(index);
+    }
+
+    fn track(self: *ClassLog, gpa: Allocator, class: ClassIdx) Allocator.Error!void {
+        const index: u32 = @backingInt(class);
+        if (index >= self.tracked.bit_length) try self.tracked.resize(gpa, @max(index + 1, self.tracked.bit_length * 2), false);
+        self.tracked.set(index);
+    }
+
+    fn noteChanged(self: *ClassLog, gpa: Allocator, class: ClassIdx) Allocator.Error!void {
+        if (self.events.getLastOrNull()) |last| {
+            if (last == .changed and last.changed == class) return;
+        }
+        try self.events.append(gpa, .{ .changed = class });
+    }
+
+    fn noteMerged(self: *ClassLog, gpa: Allocator, from: ClassIdx, into: ClassIdx) Allocator.Error!void {
+        const into_was_tracked = self.isTracked(into);
+        try self.track(gpa, into);
+        try self.events.append(gpa, .{ .merged = .{ .from = from, .into = into, .into_was_tracked = into_was_tracked } });
+        self.tracked.unset(@backingInt(from));
+    }
+
+    /// Take back every change recorded past the first `len`.
+    fn undoTo(self: *ClassLog, len: usize) void {
+        while (self.events.items.len > len) {
+            switch (self.events.pop().?) {
+                .changed => {},
+                .merged => |merge| {
+                    self.tracked.set(@backingInt(merge.from));
+                    self.tracked.setValue(@backingInt(merge.into), merge.into_was_tracked);
+                },
+                .freed => unreachable, // a probe frees no descriptor before it is kept
+            }
+        }
+    }
+};
+
 /// Descriptors a scan recorded as settled: the content reachable from each
 /// one has been found to need no further work by that scan. Every descriptor
 /// reachable from a settled one is settled too, so the set stays exact as long
@@ -551,6 +612,10 @@ pub const Store = struct {
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
     class_watch: ClassWatch = .{},
+
+    /// The changes of tracked classes (`trackClass`).
+    /// Runtime-only: never serialized, cloned, or relocated.
+    class_log: ClassLog = .{},
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -1578,6 +1643,8 @@ pub const Store = struct {
         self.frozen_anchors = .init(self.gpa);
         self.class_watch.deinit(self.gpa);
         self.class_watch = .{};
+        self.class_log.deinit(self.gpa);
+        self.class_log = .{};
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
@@ -1711,6 +1778,7 @@ pub const Store = struct {
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
         frozen_anchors_count: usize,
+        class_events_len: usize,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1766,6 +1834,7 @@ pub const Store = struct {
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
             .frozen_anchors_count = self.frozen_anchors.count(),
+            .class_events_len = self.class_log.events.items.len,
         };
     }
 
@@ -1780,6 +1849,7 @@ pub const Store = struct {
     /// appended since.
     fn restoreTo(self: *Self, mark: *const ProbeMark) void {
         self.class_watch.invalidateAll();
+        self.class_log.undoTo(mark.class_events_len);
         self.settled_descs.clear();
         self.function_free_descs.clear();
         // Rows for classes appended since the probe began sort after every
@@ -2117,6 +2187,9 @@ pub const Store = struct {
             if (self.settled_descs.contains(idx)) self.settled_descs.clear();
             if (self.function_free_descs.contains(idx)) self.function_free_descs.clear();
         }
+        if (self.class_log.isTracked(idx) and !DescStore.sameContent(self.descs.getRow(idx), row)) {
+            try self.class_log.noteChanged(self.gpa, idx);
+        }
         self.descs.setRow(idx, row);
     }
 
@@ -2178,6 +2251,36 @@ pub const Store = struct {
     /// How many uncommitted tails boundaries have quantified while watched.
     pub fn watchedTailsQuantified(self: *const Self) u64 {
         return self.class_watch.tails_quantified;
+    }
+
+    /// Record every change of `class` for the one reader of `classEvents`: a
+    /// change of its content and, when it joins another class, the class it
+    /// joined. A rank or flag write is no change. An occurrence that leaves
+    /// the class, as an erroneous one does, is not recorded.
+    pub fn trackClass(self: *Self, class: ClassIdx) Allocator.Error!void {
+        std.debug.assert(!self.probe_open);
+        try self.class_log.track(self.gpa, class);
+    }
+
+    pub fn untrackClass(self: *Self, class: ClassIdx) void {
+        std.debug.assert(!self.probe_open);
+        if (self.class_log.isTracked(class)) self.class_log.tracked.unset(@backingInt(class));
+    }
+
+    /// The changes of tracked classes since `clearClassEvents`, in order.
+    pub fn classEvents(self: *const Self) []const ClassEvent {
+        std.debug.assert(!self.probe_open);
+        return self.class_log.events.items;
+    }
+
+    pub fn clearClassEvents(self: *Self) void {
+        std.debug.assert(!self.probe_open);
+        self.class_log.events.clearRetainingCapacity();
+    }
+
+    /// The checked representative of `class`.
+    pub fn classVar(self: *const Self, class: ClassIdx) Var {
+        return self.getRootMeta(class).checked_var;
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
@@ -2294,6 +2397,7 @@ pub const Store = struct {
             .plain => std.debug.assert(!self.probe_open),
         }
         try self.free_descs.ensureUnusedCapacity(self.gpa, 1);
+        if (self.class_log.isTracked(desc_idx)) try self.class_log.events.ensureUnusedCapacity(self.gpa, 1);
         self.recycleDesc(desc_idx);
     }
 
@@ -2307,6 +2411,11 @@ pub const Store = struct {
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
         if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
+        if (self.class_log.isTracked(desc_idx)) {
+            // `freeDesc` reserved the event's room.
+            self.class_log.events.appendAssumeCapacity(.{ .freed = desc_idx });
+            self.class_log.tracked.unset(index);
+        }
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
         const closing_slot = self.tagTailClosingSlot(desc_idx);
@@ -4865,6 +4974,10 @@ pub const Store = struct {
         try self.setUnionRank(family, parent.storage_var, combined_rank);
         try self.setSlot(family, Self.varToSlotIdx(parent.storage_var), .{ .root = destination_desc_idx });
         try self.setSlot(family, Self.varToSlotIdx(child.storage_var), .{ .redirect = parent.storage_var });
+        const orphaned = if (destination_desc_idx == a.desc_idx) b.desc_idx else a.desc_idx;
+        if (orphaned != destination_desc_idx and self.class_log.isTracked(orphaned)) {
+            try self.class_log.noteMerged(self.gpa, orphaned, destination_desc_idx);
+        }
     }
 
     /// Link the variables and update their class descriptor.
@@ -5971,6 +6084,9 @@ const SlotStore = struct {
 /// Represents a store of descriptors
 ///
 /// Indexes into the list are typesafe
+/// Names a type class by its descriptor.
+pub const ClassIdx = DescStore.Idx;
+
 const DescStore = struct {
     const Self = @This();
     /// One stored row per descriptor (`Descriptor.Row`): a column of words and
