@@ -473,6 +473,8 @@ pub const Constants = struct {
 /// whether its statistics are printed.
 pub const CacheConfig = struct {
     enabled: bool = true,
+    /// When false, reads still work but new entries are not written.
+    write_enabled: bool = true,
     cache_dir: ?[]const u8 = null, // null = use default
     verbose: bool = false, // Print cache statistics
     roc_ctx: CoreCtx = undefined,

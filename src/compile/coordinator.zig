@@ -5438,11 +5438,15 @@ pub const Coordinator = struct {
         self: *Coordinator,
         task_allocs: WorkerTaskAllocators,
         cache_key: [32]u8,
+        source_path: []const u8,
         env: *const ModuleEnv,
         parse_record: canonicalized_cache_entry.ParseStageRecord,
     ) void {
         const manager = self.cache_manager orelse return;
         if (!manager.config.enabled) return;
+        if (manager.suppress_store_for_path) |suppressed_path| {
+            if (std.mem.eql(u8, suppressed_path, source_path)) return;
+        }
 
         const scratch = task_allocs.scratch;
         const entries_dir = self.cache_entry_dirs.canonicalized orelse {
@@ -5639,6 +5643,9 @@ pub const Coordinator = struct {
     fn storeCheckedModuleInCache(self: *Coordinator, mod: *const ModuleState, artifact: *const check.CheckedArtifact.CheckedModuleArtifact, reports: *const check.CheckedReports) void {
         const manager = self.cache_manager orelse return;
         if (!manager.config.enabled) return;
+        if (manager.suppress_store_for_path) |suppressed_path| {
+            if (std.mem.eql(u8, suppressed_path, mod.path)) return;
+        }
         const storage_key = mod.typing_storage_key orelse return;
         const metadata = mod.typing_metadata orelse return;
 
@@ -8453,7 +8460,7 @@ pub const Coordinator = struct {
             });
         }
 
-        self.storeCanonicalizedModuleInCache(task_allocs, task.canonicalized_cache_key, env, .{
+        self.storeCanonicalizedModuleInCache(task_allocs, task.canonicalized_cache_key, task.path, env, .{
             .diagnostics = diagnostics.items,
             .local_imports = local_imports.items,
             .external_imports = external_imports.items,
