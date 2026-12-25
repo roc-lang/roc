@@ -14,6 +14,7 @@ pub const semantic_tokens = @import("semantic_tokens.zig");
 pub const capabilities = @import("capabilities.zig");
 pub const scope_map = @import("scope_map.zig");
 pub const uri = @import("uri.zig");
+pub const main_files = @import("main_files.zig");
 pub const cir_visitor = @import("cir_visitor.zig");
 pub const cir_queries = @import("cir_queries.zig");
 pub const completion = @import("completion/mod.zig");

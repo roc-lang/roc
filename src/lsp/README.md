@@ -34,11 +34,34 @@ Diagnostics and locations for an open document always use the URI the client ope
 exactly as the client spelled it, since a URI rebuilt from the file's path can name the same file
 differently (percent-encoding, drive-letter case, or a path through a symlink).
 
-A `main.roc` at the top of the workspace folder is the package root for the module files in the
-workspace. Without one, a module file belongs to the nearest `main.roc` in its own folder or a
-parent folder. A module file in the workspace that no `main.roc` owns belongs to a package whose
-root folder is the workspace folder, so its `../` and `/` imports can reach anything inside the
-workspace.
+A module file belongs to the nearest `main.roc` in its own folder or a parent folder, exactly as it
+does for `roc check`. A module file in the workspace that no main file owns belongs to a package
+whose root folder is the workspace folder, so its `../` and `/` imports can reach anything inside
+the workspace.
+
+### Main files with other names
+
+The `mainFiles` initialization option lists main files that are not named `main.roc`, such as a
+platform's `main-default.roc`. Paths are relative to the workspace folder:
+
+```json
+"initializationOptions": { "mainFiles": ["platform/main-default.roc"] }
+```
+
+Each listed file acts as the `main.roc` of its own folder: it owns the module files in that folder
+and the folders below it, up to any nearer main file. It is used instead of a `main.roc` in the same
+folder. Projects whose main files are all named `main.roc` need no setting.
+
+The option is read once, when the server starts, so restart the server after changing it. An entry
+the server cannot use is ignored and reported with a `window/showMessage` warning:
+
+- `mainFiles: platform/main-defualt.roc does not exist.`
+- `mainFiles: platform/main-default.roc and platform/main-wayland.roc are in the same folder. List
+  only one of them.` The one listed first is used.
+- `mainFiles must be a list of paths to .roc files.`
+
+Relative paths need a workspace folder to start from. When the client opens none (`rootUri` is
+null), they are ignored without a warning.
 
 ### Inlay hints
 

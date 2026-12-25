@@ -399,6 +399,21 @@ pub fn ServerWithSyntaxDriver(comptime ReaderType: type, comptime WriterType: ty
             });
         }
 
+        /// Ask the client to show the user a warning.
+        pub fn showWarning(self: *Self, message: []const u8) (Allocator.Error || error{WriteFailed})!void {
+            const Notification = struct {
+                jsonrpc: []const u8 = "2.0",
+                method: []const u8 = "window/showMessage",
+                params: struct {
+                    /// `MessageType.Warning` in the LSP specification.
+                    type: u8 = 2,
+                    message: []const u8,
+                },
+            };
+
+            try self.transport.sendJson(Notification{ .params = .{ .message = message } });
+        }
+
         /// The `textDocument.uri` a request names, if any.
         fn requestDocumentUri(maybe_params: ?std.json.Value) ?[]const u8 {
             const params = maybe_params orelse return null;

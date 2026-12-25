@@ -353,12 +353,18 @@ pub const BuildEnv = struct {
     main_url: ?package_source.UrlSource = null,
 
     /// A source root the caller selected for discovery roots that no
-    /// `main.roc` owns, such as an editor's workspace folder. A module file
-    /// inside it that carries no packages and has no owning `main.roc` is
+    /// main file owns, such as an editor's workspace folder. A module file
+    /// inside it that carries no packages and has no owning main file is
     /// built as a module of the package whose source root is this directory,
     /// so its imports resolve exactly as they do from a module this directory
     /// roots. Null means such a file roots its own directory. Borrowed.
     workspace_source_root: ?[]const u8 = null,
+
+    /// Main files the caller selected by path, because `main.roc` is not
+    /// their name. Each is the main file of its own folder, as a `main.roc`
+    /// there would be, and is used instead of one (see `findOwningMain`).
+    /// Resolved absolute paths, no two in the same folder. Borrowed.
+    workspace_main_files: []const []const u8 = &.{},
 
     /// Size limits applied during package version resolution.
     resolution_config: package_resolution.Config = .{},
@@ -771,13 +777,23 @@ pub const BuildEnv = struct {
         try self.setDiscoveredEntryModule(root_file);
     }
 
-    /// Walk `start_dir` and its parents for a file named `main.roc`.
+    /// Walk `start_dir` and its parents for the nearest folder with a main
+    /// file: one of `main_files` (see `workspace_main_files`), or otherwise a
+    /// file named `main.roc`.
     /// Returns an owned absolute path the caller must free, or null if none exists.
-    pub fn findOwningMainRoc(gpa: Allocator, filesystem: CoreCtx, start_dir: []const u8) Allocator.Error!?[]u8 {
+    fn findOwningMain(gpa: Allocator, filesystem: CoreCtx, main_files: []const []const u8, start_dir: []const u8) Allocator.Error!?[]u8 {
         var current = try std.fs.path.resolve(gpa, &.{start_dir});
         errdefer gpa.free(current);
 
         while (true) {
+            for (main_files) |main_file| {
+                const folder = std.fs.path.dirname(main_file) orelse continue;
+                if (!std.mem.eql(u8, folder, current) or !filesystem.fileExists(main_file)) continue;
+                const abs = try gpa.dupe(u8, main_file);
+                gpa.free(current);
+                return abs;
+            }
+
             const candidate = try std.fs.path.join(gpa, &.{ current, "main.roc" });
             defer gpa.free(candidate);
 
@@ -803,7 +819,7 @@ pub const BuildEnv = struct {
 
     /// Whether `candidate`, the path `dir`/`main.roc`, names a file that
     /// owns `dir` as its package's `main.roc`.
-    pub fn isMainRocIn(gpa: Allocator, filesystem: CoreCtx, dir: []const u8, candidate: []const u8) Allocator.Error!bool {
+    fn isMainRocIn(gpa: Allocator, filesystem: CoreCtx, dir: []const u8, candidate: []const u8) Allocator.Error!bool {
         return filesystem.fileExists(candidate) and try isExactlyMainRoc(gpa, filesystem, dir, candidate);
     }
 
@@ -841,16 +857,16 @@ pub const BuildEnv = struct {
     }
 
     /// Build `root_file`, using package aliases from an owning app/package/platform
-    /// `main.roc` when the checked file is a child module.
+    /// main file when the checked file is a child module.
     ///
     /// A root file that carries its own packages (app/default_app/package/platform)
     /// always uses its own header, regardless of `preferred_main`: `preferred_main`
     /// exists to supply package aliases for files that declare none of their own
     /// (module/type_module/hosted), not to override a root's own dependency graph.
     ///
-    /// `preferred_main` (e.g. LSP workspace `{root}/main.roc` or CLI `--main`) wins
-    /// when set and different from `root_file`. Otherwise module/type_module/hosted
-    /// roots walk ancestor directories for `main.roc` (same convention as #6538).
+    /// `preferred_main` (CLI `--main`) wins when set and different from
+    /// `root_file`. Otherwise module/type_module/hosted roots walk ancestor
+    /// directories for the nearest main file (see `findOwningMain`).
     pub fn buildResolvingMain(self: *BuildEnv, root_file: []const u8, preferred_main: ?[]const u8) BuildWithMainError!void {
         try self.discoverResolvingMain(root_file, preferred_main);
         try self.compileDiscovered();
@@ -903,7 +919,7 @@ pub const BuildEnv = struct {
         }
 
         const start_dir = std.fs.path.dirname(root_abs) orelse ".";
-        if (try findOwningMainRoc(self.gpa, self.filesystem, start_dir)) |main_abs| {
+        if (try findOwningMain(self.gpa, self.filesystem, self.workspace_main_files, start_dir)) |main_abs| {
             defer self.gpa.free(main_abs);
             if (!std.mem.eql(u8, root_abs, main_abs)) {
                 try self.discoverWithMain(root_file, main_abs);

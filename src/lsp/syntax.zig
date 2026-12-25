@@ -15,6 +15,7 @@ const types = @import("types");
 
 const Diagnostics = @import("diagnostics.zig");
 const uri_util = @import("uri.zig");
+const main_files_mod = @import("main_files.zig");
 const compiled_builtins = @import("compiled_builtins");
 const scope_map = @import("scope_map.zig");
 const BuildSession = @import("build_session.zig").BuildSession;
@@ -197,9 +198,11 @@ pub const SyntaxChecker = struct {
     /// Content hash of the last text built for each absolute document path,
     /// used to skip rebuilding unchanged documents. Keys are owned.
     content_hashes: std.StringHashMapUnmanaged([32]u8) = .{},
-    /// Absolute workspace root from LSP initialize (`rootUri`), used to prefer
-    /// `{workspace_root}/main.roc` for package-alias resolution.
+    /// Absolute workspace root from LSP initialize (`rootUri`), the source
+    /// root of the module files in it that no main file owns.
     workspace_root: ?[]u8 = null,
+    /// Main files the client listed (see `main_files.zig`). Owned.
+    main_files: []const []const u8 = &.{},
     /// URIs for which we last published a non-empty diagnostic set. Used to
     /// emit empty clears when those diagnostics are no longer valid.
     published_diagnostic_uris: std.StringHashMapUnmanaged(void) = .{},
@@ -301,6 +304,7 @@ pub const SyntaxChecker = struct {
             self.allocator.free(root);
             self.workspace_root = null;
         }
+        main_files_mod.freeStrings(self.allocator, self.main_files);
         self.clearPublishedDiagnosticUris();
         self.published_diagnostic_uris.deinit(self.allocator);
 
@@ -418,6 +422,26 @@ pub const SyntaxChecker = struct {
         try publish_list.append(self.allocator, .{ .uri = uri, .diagnostics = diagnostics });
     }
 
+    /// Select the main files that own the modules in and below their folders,
+    /// each an absolute path as `MainFiles.paths` holds them.
+    pub fn setMainFiles(self: *SyntaxChecker, paths: []const []const u8) Allocator.Error!void {
+        const owned = try self.allocator.alloc([]const u8, paths.len);
+        var copied: usize = 0;
+        errdefer {
+            for (owned[0..copied]) |path| self.allocator.free(path);
+            self.allocator.free(owned);
+        }
+        for (paths, owned) |path, *slot| {
+            slot.* = try self.allocator.dupe(u8, path);
+            copied += 1;
+        }
+
+        self.mutex.lockUncancelable(self.std_io);
+        defer self.mutex.unlock(self.std_io);
+        main_files_mod.freeStrings(self.allocator, self.main_files);
+        self.main_files = owned;
+    }
+
     fn updateWorkspaceRoot(self: *SyntaxChecker, workspace_root: ?[]const u8) Allocator.Error!void {
         if (self.workspace_root) |old| {
             self.allocator.free(old);
@@ -509,7 +533,7 @@ pub const SyntaxChecker = struct {
         const env_handle = try self.createFreshBuildEnv();
         const env = env_handle.envPtr();
 
-        var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root);
+        var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root, self.main_files);
         errdefer session.deinit();
 
         const has_reports = self.documentHasReports(session.absolute_path, session.drained_reports);
@@ -658,7 +682,7 @@ pub const SyntaxChecker = struct {
         const env = env_handle.envPtr();
         env.setCancelRequest(cancel_request);
 
-        var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root);
+        var session = try BuildSession.init(self.allocator, self.std_io, env, uri, override_text, self.workspace_root, self.main_files);
         defer session.deinit();
         // The flag is reused for later checks, which this build, once
         // retained for queries, must not observe.
@@ -3130,7 +3154,7 @@ pub const SyntaxChecker = struct {
         defer edit.deinit();
         const candidate = try self.createBuildEnv();
         defer candidate.release(owner_build);
-        var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root);
+        var session = try BuildSession.init(self.allocator, self.std_io, candidate.envPtr(), uri, edit.text.items, self.workspace_root, self.main_files);
         defer session.deinit();
         if (!session.build_succeeded or !documentParsedCleanly(candidate.envPtr(), session.absolute_path)) return false;
         if (!original.has_reports and self.documentHasReports(session.absolute_path, session.drained_reports)) return false;

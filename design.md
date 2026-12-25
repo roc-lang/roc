@@ -6264,9 +6264,13 @@ runtime-only field of the env, never serialized, so no cache entry carries it,
 and no canonicalized or checked data is keyed by or derived from it: checked
 procedure names use the module's own name, which is part of its content
 identity. Identical modules in different packages therefore share cache
-entries while each keeps its own package's name. Likewise the platform hosted transform (annotation-only
-declarations in platform modules becoming hosted lambdas) is workspace input
-applied to the env after the canonicalized-cache boundary, before the drain.
+entries while each keeps its own package's name. The platform hosted transform (annotation-only
+declarations in platform modules becoming hosted lambdas) is also workspace input
+applied to the env after the canonicalized-cache boundary, before the drain. Unlike
+a display name, it changes what checking reads, so the module's source-input hash
+records the hosted definitions it made: a platform's module and an identical module
+of another package share a canonicalized entry but not a checked one, unless
+neither has a hosted definition.
 
 ### Source digests
 
@@ -6768,8 +6772,10 @@ ids. Source bytes are only one input. The id also includes the module identity,
 the checking context identity, and the ordered direct import checked module ids.
 
 `source_hash` is the module's source-input hash. For a module that imports no
-data files it is the module's source digest itself. Otherwise it is the SHA-256
-of the source digest and, for each file dependency in order, its
+data files and has no hosted definitions it is the module's source digest
+itself. Otherwise it is the SHA-256 of the source digest, the number of hosted
+definitions (the source decides which definitions the hosted transform rewrites,
+so the number says whether it ran) and, for each file dependency in order, its
 source-relative path, its state, and, when the file is present, its content
 digest. It is computed from the digests the module already carries and never
 from file bytes (see "Source digests").

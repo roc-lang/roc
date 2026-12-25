@@ -110,8 +110,8 @@ fn symlinkedWorkspaceDirectoryResolves() integration_spec.SpecError!void {
 /// move the package's source root to the link target's directory. The
 /// package stays rooted at the workspace, so the existing rule that a
 /// package's source files lie physically inside its source root rejects the
-/// linked `main.roc`, and a module beside the link target is outside the
-/// package rather than silently adopted by it.
+/// linked `main.roc`. A module beside the link target belongs to the
+/// `main.roc` there, whatever the workspace is.
 fn symlinkedMainKeepsWorkspaceSourceRoot() integration_spec.SpecError!void {
     const allocator = test_env.allocator;
     var tmp = test_env.tmpDir(.{});
@@ -134,7 +134,7 @@ fn symlinkedMainKeepsWorkspaceSourceRoot() integration_spec.SpecError!void {
 
     const outside = try checkModule(base, "elsewhere/Src/Widget.roc", "workspace");
     defer allocator.free(outside);
-    try std.testing.expect(std.mem.find(u8, outside, outside_package_message) != null);
+    try std.testing.expectEqualStrings("", outside);
 }
 
 /// A workspace `main.roc` that links to another file inside the workspace is

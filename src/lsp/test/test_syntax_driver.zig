@@ -94,6 +94,8 @@ pub const TestSyntaxDriver = struct {
         self.forget_calls += 1;
     }
 
+    pub fn setMainFiles(_: *TestSyntaxDriver, _: []const []const u8) std.mem.Allocator.Error!void {}
+
     pub fn check(
         self: *TestSyntaxDriver,
         _: []const u8,

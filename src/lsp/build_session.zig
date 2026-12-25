@@ -43,7 +43,7 @@ pub const BuildSession = struct {
     /// This handles:
     /// - URI to path conversion
     /// - File override setup
-    /// - Building (with owning main.roc / workspace package aliases when needed)
+    /// - Building (with the package of the main file that owns the module)
     /// - Report draining
     pub fn init(
         allocator: Allocator,
@@ -52,6 +52,7 @@ pub const BuildSession = struct {
         uri: []const u8,
         override_text: ?[]const u8,
         workspace_root: ?[]const u8,
+        main_files: []const []const u8,
     ) InitError!BuildSession {
         // Convert URI to path
         const path = try uri_util.uriToPath(allocator, uri);
@@ -74,18 +75,22 @@ pub const BuildSession = struct {
             env.filesystem = saved_io;
         };
 
-        const workspace = try WorkspaceRoot.init(allocator, std_io, env.filesystem, workspace_root);
-        defer workspace.deinit(allocator);
-
         // The workspace folder is the source root of every module in it that
-        // no `main.roc` owns, just as its own `main.roc` would make it.
+        // no main file owns, just as a `main.roc` of its own would make it.
+        const workspace_source_root = try resolveWorkspaceRoot(allocator, std_io, workspace_root);
+        defer if (workspace_source_root) |root| allocator.free(root);
         const saved_workspace_source_root = env.workspace_source_root;
-        env.workspace_source_root = workspace.source_root;
-        defer env.workspace_source_root = saved_workspace_source_root;
+        const saved_workspace_main_files = env.workspace_main_files;
+        env.workspace_source_root = workspace_source_root;
+        env.workspace_main_files = main_files;
+        defer {
+            env.workspace_source_root = saved_workspace_source_root;
+            env.workspace_main_files = saved_workspace_main_files;
+        }
 
         // Build. A canceled build has no result to report.
         const build_succeeded = blk: {
-            env.buildResolvingMain(absolute_path, workspace.main) catch |err| switch (err) {
+            env.buildResolvingMain(absolute_path, null) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => break :blk false,
             };
@@ -110,48 +115,17 @@ pub const BuildSession = struct {
         };
     }
 
-    /// The LSP workspace folder as the build sees it. The folder is resolved
-    /// the same way as the checked file's own path, so a checked file inside
-    /// a symlinked workspace folder is inside it.
-    const WorkspaceRoot = struct {
-        /// The resolved workspace folder, or null without a workspace.
-        source_root: ?[:0]const u8,
-        /// The folder's `main.roc`, preferred as the package-alias root. The
-        /// final `main.roc` component is kept as written: the package's
-        /// source root is the workspace folder even when `main.roc` itself
-        /// links to a file elsewhere.
-        main: ?[]const u8,
-
-        const none: WorkspaceRoot = .{ .source_root = null, .main = null };
-
-        fn init(
-            allocator: Allocator,
-            std_io: std.Io,
-            filesystem: CoreCtx,
-            workspace_root: ?[]const u8,
-        ) InitError!WorkspaceRoot {
-            const root = workspace_root orelse return none;
-            // A workspace folder that is gone or is not a directory roots nothing.
-            const resolved_root = std.Io.Dir.cwd().realPathFileAlloc(std_io, root, allocator) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => return none,
-                else => |e| return e,
-            };
-            errdefer allocator.free(resolved_root);
-
-            const candidate = try std.fs.path.join(allocator, &.{ root, "main.roc" });
-            defer allocator.free(candidate);
-            const main = if (try BuildEnv.isMainRocIn(allocator, filesystem, root, candidate))
-                try std.fs.path.join(allocator, &.{ resolved_root, "main.roc" })
-            else
-                null;
-            return .{ .source_root = resolved_root, .main = main };
-        }
-
-        fn deinit(self: WorkspaceRoot, allocator: Allocator) void {
-            if (self.source_root) |root| allocator.free(root);
-            if (self.main) |main| allocator.free(main);
-        }
-    };
+    /// The LSP workspace folder as the build sees it, or null without one. The
+    /// folder is resolved the same way as the checked file's own path, so a
+    /// checked file inside a symlinked workspace folder is inside it.
+    fn resolveWorkspaceRoot(allocator: Allocator, std_io: std.Io, workspace_root: ?[]const u8) InitError!?[:0]const u8 {
+        const root = workspace_root orelse return null;
+        // A workspace folder that is gone or is not a directory roots nothing.
+        return std.Io.Dir.cwd().realPathFileAlloc(std_io, root, allocator) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => |e| e,
+        };
+    }
 
     /// Clean up the build session and free allocated memory.
     pub fn deinit(self: *BuildSession) void {
