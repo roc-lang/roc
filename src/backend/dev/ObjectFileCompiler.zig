@@ -1382,7 +1382,7 @@ fn compileStaticDataObjectBytes(
         rodata_relocations.items,
         .{},
         // No code: nothing to branch to.
-        .of(target, false),
+        .of(target),
         null,
         &output,
     ) catch |err| switch (err) {
