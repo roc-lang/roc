@@ -16,17 +16,37 @@ const Allocator = std.mem.Allocator;
 const ModuleEnv = can.ModuleEnv;
 const CIR = can.CIR;
 const Var = types.Var;
+const Positions = base.annotation_positions.Positions;
 const CompactWriter = collections.CompactWriter;
 
-/// The source checker owns this classification, shared with ordinary lookup.
-pub const Definition = union(enum) {
-    derived_method: @FieldType(CIR.Expr, "e_derived_method"),
-    valueless,
-    non_effectful_hosted,
-    /// A definition whose annotation is erroneous declares no type, so each
-    /// use is erroneous at the use.
-    erroneous_annotation,
-    value,
+/// What only the producing checker knows about the module it publishes.
+pub const Producer = struct {
+    context: *anyopaque,
+    /// The variable holding the type importers see for a source node.
+    typeOf: *const fn (*anyopaque, CIR.Node.Idx) Var,
+    /// Whether that type is a scheme its uses instantiate.
+    isBindingScheme: *const fn (*anyopaque, CIR.Node.Idx) bool,
+    /// Where each formal of an alias or nominal declaration stands, or null
+    /// when the declaration is invalid.
+    positions: *const fn (*anyopaque, CIR.Statement.Idx) Allocator.Error!?[]const Positions,
+    /// Whether nothing the producer has still to check can change what it
+    /// publishes for a node (`settled` in `publish`).
+    isSettled: *const fn (*anyopaque, CIR.Node.Idx) bool,
+};
+
+/// What a published interface leaves for `complete`: its digest, and the
+/// parts of the module that only its finished bodies describe.
+pub const Published = struct {
+    interface_digest: [32]u8 = @splat(0),
+    /// Every published definition, in publication order.
+    definitions: std.ArrayList(CIR.Def.Idx) = .empty,
+    /// Every default value of a published record field, in publication order.
+    defaults: std.ArrayList(CIR.Expr.Idx) = .empty,
+
+    pub fn deinit(self: *Published, allocator: Allocator) void {
+        self.definitions.deinit(allocator);
+        self.defaults.deinit(allocator);
+    }
 };
 
 /// The exact ordered environment scope supplied to checking.
@@ -60,40 +80,82 @@ pub fn makeScope(
     return scope;
 }
 
-/// Publish one immutable checking dependency while source types are still live.
+/// Publish what the module's importers read while they check. Nothing the
+/// module does afterwards changes it, so importers may start at once.
+///
+/// With `settled`, every published type must already be decided: a type that
+/// still has a variable no scheme quantifies, or that is erroneous, could be
+/// changed by what remains to be checked. Then nothing is published and the
+/// result is null.
 pub fn publish(
     env: *ModuleEnv,
     scope: *const dependencies.Scope,
-    classify: *const fn (*const ModuleEnv, CIR.Def) Definition,
-) Allocator.Error!void {
+    producer: Producer,
+    settled: enum { required, given },
+) Allocator.Error!?Published {
+    std.debug.assert(env.checking_dependency.interface == null);
+    // Builtin is compiler-owned input, fixed for the compiler compatibility
+    // domain: importers read it whole.
+    if (env.module_role == .builtin) return .{};
+
+    var publication = try Publication.init(env, scope, producer);
+    defer publication.deinit();
+    try publication.writeInterface();
+    if (settled == .required and !publication.isSettled()) return null;
+    publication.published.interface_digest = try publication.finish();
     var owners = try scope.copyOwners(env.gpa);
     errdefer owners.deinit(env.gpa);
+    const dependency = &env.checking_dependency;
+    dependency.interface = try publication.takeInterface();
+    dependency.references.deinit(env.gpa);
+    dependency.references = publication.references;
+    publication.references = .{};
+    dependency.owners.deinit(env.gpa);
+    dependency.owners = owners;
+    const published = publication.published;
+    publication.published = .{};
+    return published;
+}
 
-    // Builtin is compiler-owned input, fixed for the compiler compatibility
-    // domain. Its complete content identity is its checking contract.
-    var references: collections.SafeList(u32) = .{};
-    errdefer references.deinit(env.gpa);
-    var interface: ?can.InterfaceTypes = null;
-    errdefer if (interface) |*kept| kept.deinit(env.gpa);
-    const digest = if (env.module_role == .builtin) env.contentIdentityHash().?.* else blk: {
-        var publication = try Publication.init(env, scope);
-        defer publication.deinit();
-        try publication.writeInterface(classify);
-        const result = try publication.finish();
-        interface = try publication.takeInterface();
-        references = publication.references;
-        publication.references = .{};
-        break :blk result;
-    };
-    env.checking_dependency.deinit(env.gpa);
-    env.checking_dependency = .{ .digest = digest, .owners = owners, .references = references, .published = true, .interface = interface };
+/// Record the identity of everything an importer's checking can depend on,
+/// once the module and every module in its scope is completely checked. The
+/// interface itself is already published and stays as it is.
+pub fn complete(env: *ModuleEnv, scope: *const dependencies.Scope, published: *const Published) Allocator.Error!void {
+    const dependency = &env.checking_dependency;
+    if (env.module_role == .builtin) {
+        // Its complete content identity is its checking contract.
+        dependency.owners.deinit(env.gpa);
+        dependency.owners = .{};
+        dependency.owners = try scope.copyOwners(env.gpa);
+        dependency.digest = env.contentIdentityHash().?.*;
+        dependency.published = true;
+        return;
+    }
+    var hasher = base.Sha256.init(.{});
+    hasher.update("roc-checking-dependency-v1");
+    hasher.update(&scope.digest());
+    hasher.update(&published.interface_digest);
+    dependencies.hashU32(&hasher, @intCast(published.definitions.items.len));
+    for (published.definitions.items) |def| {
+        dependencies.hashU32(&hasher, @intFromBool(env.defInvokes(def)));
+        dependencies.hashU32(&hasher, @intFromBool(env.callableAllowsStoredConst(def)));
+        try dependencies.hashBytes(&hasher, if (env.diagnosticHostedReturn(def)) |origin| env.getIdent(origin) else "");
+    }
+    dependencies.hashU32(&hasher, @intCast(published.defaults.items.len));
+    for (published.defaults.items) |default| {
+        const key = try canonical_type_keys.schemeFromVar(env.gpa, &env.types, env, ModuleEnv.varFrom(default));
+        hasher.update(&key.bytes);
+        dependencies.hashU32(&hasher, @intFromBool(env.store.exprKind(default) == .e_runtime_error));
+    }
+    dependency.digest = hasher.finalResult();
+    dependency.published = true;
 }
 
 const Publication = struct {
     env: *const ModuleEnv,
     scope: *const dependencies.Scope,
     /// The interface under construction.
-    projected: can.InterfaceTypes,
+    projected: can.ModuleInterface,
     copied: collections.EpochMap(Var, Var),
     seen_nodes: collections.DenseMap(CIR.Node.Idx, void),
     seen_annos: collections.DenseMap(CIR.TypeAnno.Idx, void),
@@ -102,9 +164,11 @@ const Publication = struct {
     annos: std.ArrayList(CIR.TypeAnno.Idx) = .empty,
     hasher: base.Sha256 = base.Sha256.init(.{}),
     rooted: collections.DenseMap(CIR.Node.Idx, void),
+    producer: Producer,
+    published: Published = .{},
 
-    fn init(env: *const ModuleEnv, scope: *const dependencies.Scope) Allocator.Error!Publication {
-        var projected = try can.InterfaceTypes.init(env.gpa);
+    fn init(env: *const ModuleEnv, scope: *const dependencies.Scope, producer: Producer) Allocator.Error!Publication {
+        var projected = try can.ModuleInterface.init(env.gpa);
         errdefer projected.deinit(env.gpa);
         var result = Publication{
             .env = env,
@@ -115,9 +179,9 @@ const Publication = struct {
             .seen_annos = collections.DenseMap(CIR.TypeAnno.Idx, void).init(env.gpa),
             .slots = collections.DenseMap(CIR.Node.Idx, u32).init(env.gpa),
             .rooted = collections.DenseMap(CIR.Node.Idx, void).init(env.gpa),
+            .producer = producer,
         };
-        result.hasher.update("roc-checking-interface-v3");
-        result.hasher.update(&scope.digest());
+        result.hasher.update("roc-checking-interface-v4");
         return result;
     }
 
@@ -130,6 +194,34 @@ const Publication = struct {
         self.references.deinit(self.env.gpa);
         self.annos.deinit(self.env.gpa);
         self.rooted.deinit();
+        self.published.deinit(self.env.gpa);
+    }
+
+    /// Whether what was written can no longer change: every variable the
+    /// published types reach is quantified by a scheme, and none is erroneous.
+    fn isSettled(self: *const Publication) bool {
+        for (self.projected.roots.items()) |root| {
+            if (!self.producer.isSettled(self.producer.context, @fromBackingInt(root.node))) return false;
+        }
+        for (self.copied.keys.items) |source| {
+            const desc = self.env.types.resolveVar(source).desc;
+            switch (desc.content) {
+                .flex, .rigid => if (desc.rank != .generalized) return false,
+                .err => return false,
+                .structure, .alias, .field_presence => {},
+            }
+        }
+        return true;
+    }
+
+    /// A name of this module, in the interface's own identifiers.
+    fn publishedName(self: *Publication, ident: base.Ident.Idx) Allocator.Error!base.Ident.Idx {
+        if (ident.isNone()) return ident;
+        return self.projected.idents.insert(self.env.gpa, base.Ident.for_text(self.env.getIdent(ident)));
+    }
+
+    fn typeOf(self: *const Publication, node_id: CIR.Node.Idx) Var {
+        return self.producer.typeOf(self.producer.context, node_id);
     }
 
     fn bytes(self: *Publication, data: []const u8) Allocator.Error!void {
@@ -247,9 +339,13 @@ const Publication = struct {
 
     /// Publish the type of a source node, which importers look up by the node.
     fn nodeType(self: *Publication, node_id: CIR.Node.Idx) Allocator.Error!void {
-        const copied = try self.ty(ModuleEnv.varFrom(node_id));
+        const copied = try self.ty(self.typeOf(node_id));
         if ((try self.rooted.getOrPut(node_id)).found_existing) return;
-        _ = try self.projected.roots.append(self.env.gpa, .{ .node = @backingInt(node_id), .type_var = @backingInt(copied) });
+        _ = try self.projected.roots.append(self.env.gpa, .{
+            .node = @backingInt(node_id),
+            .type_var = @backingInt(copied),
+            .is_binding_scheme = @intFromBool(self.producer.isBindingScheme(self.producer.context, node_id)),
+        });
     }
 
     /// Publish one type; the result is its variable in the projected store.
@@ -272,7 +368,7 @@ const Publication = struct {
         try self.node(node_id);
         const first_publication = !self.rooted.contains(node_id);
         try self.nodeType(node_id);
-        try self.value(self.env.nodeIsBindingScheme(node_id));
+        try self.value(self.producer.isBindingScheme(self.producer.context, node_id));
         const requirements = self.env.bindingSchemeCodecRequirementsForNode(node_id);
         dependencies.hashU32(&self.hasher, std.math.cast(u32, requirements.len) orelse return error.OutOfMemory);
         for (requirements) |requirement| {
@@ -295,7 +391,7 @@ const Publication = struct {
             const range = try self.projected.types.appendStaticDispatchConstraints(&.{published});
             _ = try self.projected.codec_requirements.append(self.env.gpa, .{
                 .node_idx = @backingInt(node_id),
-                .scheme_root = @backingInt(self.copied.get(self.env.types.resolveVar(ModuleEnv.varFrom(node_id)).var_).?),
+                .scheme_root = @backingInt(self.copied.get(self.env.types.resolveVar(self.typeOf(node_id)).var_).?),
                 .receiver_var = @backingInt(receiver_var),
                 .constraint_index = @backingInt(range.start),
                 .requires_instantiation = requirement.requires_instantiation,
@@ -304,14 +400,29 @@ const Publication = struct {
         }
     }
 
-    fn definition(self: *Publication, id: CIR.Def.Idx, classify: *const fn (*const ModuleEnv, CIR.Def) Definition) Allocator.Error!void {
+    fn definition(self: *Publication, id: CIR.Def.Idx) Allocator.Error!void {
         try self.node(id);
         const entry = try self.seen_nodes.getOrPut(ModuleEnv.nodeIdxFrom(id));
         if (entry.found_existing) return;
         const def = self.env.store.getDef(id);
         try self.node(def.pattern);
         try self.node(def.expr);
-        try self.value(classify(self.env, def));
+        const use = can.ModuleView.sourceUse(self.env, id, if (def.annotation) |annotation|
+            self.env.types.resolveThroughAliases(self.typeOf(ModuleEnv.nodeIdxFrom(annotation))).desc.content
+        else
+            null);
+        try self.value(use);
+        const derived: ?@FieldType(can.ModuleView.Use, "derived_method") = if (use == .derived_method) use.derived_method else null;
+        _ = try self.projected.definitions.append(self.env.gpa, .{
+            .def = id,
+            .pattern = def.pattern,
+            .use = use,
+            .annotation_erroneous = @intFromBool(if (def.annotation) |annotation| self.env.store.getAnnotation(annotation).erroneous else false),
+            .derived_ident = if (derived) |method| try self.publishedName(method.ident) else .NONE,
+            .derived_kind = if (derived) |method| @backingInt(method.kind) else 0,
+            .derived_owner = if (derived) |method| @backingInt(method.owner) else 0,
+        });
+        try self.published.definitions.append(self.env.gpa, id);
         try self.value(def.annotation != null);
         if (def.annotation) |annotation_id| {
             try self.node(annotation_id);
@@ -321,16 +432,9 @@ const Publication = struct {
             try self.value(annotation.introduces_type_var);
             try self.value(annotation.contains_underscore);
             try self.anno(annotation.anno);
-            // Whether a hosted declaration is effectful is read off its
-            // annotation's type.
-            if (self.env.store.exprKind(def.expr) == .e_hosted_lambda) try self.nodeType(ModuleEnv.nodeIdxFrom(annotation_id));
         }
         try self.scheme(ModuleEnv.nodeIdxFrom(def.pattern));
         try self.scheme(ModuleEnv.nodeIdxFrom(id));
-        try self.nodeType(ModuleEnv.nodeIdxFrom(def.expr));
-        try self.value(self.env.defInvokes(id));
-        try self.value(self.env.callableAllowsStoredConst(id));
-        try self.value(self.env.diagnosticHostedReturn(id));
     }
 
     fn declaration(self: *Publication, id: CIR.Statement.Idx) Allocator.Error!void {
@@ -340,6 +444,7 @@ const Publication = struct {
         const statement = self.env.store.getStatement(id);
         try self.bytes(@tagName(statement));
         try self.scheme(ModuleEnv.nodeIdxFrom(id));
+        try self.declarationFacts(id);
         switch (statement) {
             inline .s_alias_decl, .s_nominal_decl => |decl| {
                 const header = self.env.store.getTypeHeader(decl.header);
@@ -379,6 +484,54 @@ const Publication = struct {
             .s_break,
             => base.invariant("checking interface type declarations have canonical declaration kinds", .{}),
         }
+    }
+
+    /// What an importer looks up about a type declaration besides its type.
+    fn declarationFacts(self: *Publication, id: CIR.Statement.Idx) Allocator.Error!void {
+        const gpa = self.env.gpa;
+        const env = self.env;
+        const interface = &self.projected;
+        const kind = can.ModuleView.sourceDeclarationKind(env, id) orelse
+            base.invariant("published type declarations have canonical declaration kinds", .{});
+        var facts = can.ModuleInterface.Declaration{
+            .node = @backingInt(id),
+            .kind = kind,
+            .name = if (can.ModuleView.sourceDeclarationName(env, id)) |declared| try self.publishedName(declared) else .NONE,
+            .alias_module = .none,
+            .alias_node = 0,
+            .parameters = .{ .start = @intCast(interface.parameter_nodes.len()), .len = 0 },
+            .positions = .{ .start = @intCast(interface.positions.len()), .len = 0 },
+            .formals = .invalid,
+        };
+        if (can.ModuleView.sourceAliasTarget(env, id)) |target| {
+            const module = env.lookupModuleIdentity(&target.module) orelse
+                base.invariant("an alias names a module its own module names", .{});
+            const display = try self.publishedName(env.module_identity_displays.items()[@backingInt(module)]);
+            facts.alias_module = .some(try copy_import.DestNames.ofInterface(interface, gpa).internIdentity(&target.module, display));
+            facts.alias_node = target.node;
+        }
+        switch (kind) {
+            .where_alias => {
+                const header = env.store.getTypeHeader(env.store.statementView(id).s_where_alias_decl.get(.header));
+                const parameters = env.store.sliceTypeAnnos(header.args);
+                for (parameters) |parameter| _ = try interface.parameter_nodes.append(gpa, @backingInt(parameter));
+                facts.parameters.len = @intCast(parameters.len);
+            },
+            .alias, .nominal => {
+                const abstract = for (env.for_clause_aliases.items()) |alias| {
+                    if (alias.alias_stmt_idx == id) break true;
+                } else false;
+                if (abstract) {
+                    facts.formals = .abstract;
+                } else if (try self.producer.positions(self.producer.context, id)) |positions| {
+                    _ = try interface.positions.appendSlice(gpa, positions);
+                    facts.positions.len = @intCast(positions.len);
+                    facts.formals = .positioned;
+                }
+            },
+            .rejected => {},
+        }
+        _ = try interface.declarations.append(gpa, facts);
     }
 
     fn annoSpan(self: *Publication, span: CIR.TypeAnno.Span) Allocator.Error!void {
@@ -428,7 +581,7 @@ const Publication = struct {
                         const field = self.env.store.getAnnoRecordField(field_id);
                         try self.value(field);
                         try self.anno(field.ty);
-                        if (field.default_value) |default| try self.nodeType(ModuleEnv.nodeIdxFrom(default));
+                        if (field.default_value) |default| try self.published.defaults.append(self.env.gpa, default);
                     }
                     try self.value(record.ext != null);
                     if (record.ext) |ext| try self.anno(ext);
@@ -443,10 +596,11 @@ const Publication = struct {
         }
     }
 
-    fn writeInterface(
-        self: *Publication,
-        classify: *const fn (*const ModuleEnv, CIR.Def) Definition,
-    ) Allocator.Error!void {
+    fn valueNode(self: *Publication, node_id: CIR.Node.Idx, def: CIR.Def.Idx) Allocator.Error!void {
+        _ = try self.projected.value_nodes.append(self.env.gpa, .{ .node = @backingInt(node_id), .def = def });
+    }
+
+    fn writeInterface(self: *Publication) Allocator.Error!void {
         const env = self.env;
         try self.bytes(env.module_name);
         // The type-module header payload is assigned by header validation,
@@ -476,20 +630,26 @@ const Publication = struct {
         try self.section("exposures", order.len);
         for (order) |index| {
             const entry = exposed[index];
-            try self.value(@as(base.Ident.Idx, @bitCast(entry.key)));
+            const exposed_name: base.Ident.Idx = @bitCast(entry.key);
+            try self.value(exposed_name);
             try self.value(entry.value.tag());
+            _ = try self.projected.exposures.append(env.gpa, .{ .name = try self.publishedName(exposed_name), .target = entry.value });
             switch (entry.value.tag()) {
                 .unresolved => {},
                 .type_decl => try self.declaration(@fromBackingInt(entry.value.node_idx)),
                 .value_def => {
                     const node_id: CIR.Node.Idx = @fromBackingInt(entry.value.node_idx);
                     if (env.store.nodes.get(node_id).tag == .def) {
-                        try self.definition(@fromBackingInt(entry.value.node_idx), classify);
+                        try self.definition(@fromBackingInt(entry.value.node_idx));
+                        try self.valueNode(node_id, @fromBackingInt(entry.value.node_idx));
                     } else {
                         try self.scheme(node_id);
                         const owner = env.topLevelDefOwner(node_id);
                         try self.value(owner != null);
-                        if (owner) |def| try self.definition(def, classify);
+                        if (owner) |def| {
+                            try self.definition(def);
+                            try self.valueNode(node_id, def);
+                        }
                     }
                 },
             }
@@ -516,7 +676,12 @@ const Publication = struct {
                 env.gpa,
             );
             try self.scheme(entry.value.type_node_idx);
-            try self.definition(entry.value.def_idx, classify);
+            try self.definition(entry.value.def_idx);
+            _ = try self.projected.methods.append(env.gpa, .{
+                .owner = @backingInt(owner.owner),
+                .name = try self.publishedName(entry.key.methodIdent()),
+                .binding = entry.value,
+            });
         }
         try self.section("method identifiers", env.method_idents.entries.items().len);
         for (env.method_idents.entries.items()) |entry| {
@@ -594,7 +759,7 @@ const Publication = struct {
     /// empty one. Hashing named every source reference by its published slot;
     /// importers read source nodes, so each slot is resolved back to its node
     /// first.
-    fn takeInterface(self: *Publication) Allocator.Error!can.InterfaceTypes {
+    fn takeInterface(self: *Publication) Allocator.Error!can.ModuleInterface {
         const gpa = self.env.gpa;
         const interface = &self.projected;
         var mapper = SlotBinding{ .publication = self };
@@ -603,13 +768,7 @@ const Publication = struct {
             interface.self_identity = .some(@fromBackingInt(identity));
         }
 
-        std.mem.sort(can.InterfaceTypes.Root, interface.roots.items(), {}, can.InterfaceTypes.Root.lessThan);
-        const Requirement = ModuleEnv.BindingSchemeCodecRequirement;
-        std.mem.sort(Requirement, interface.codec_requirements.items(), {}, struct {
-            fn lessThan(_: void, a: Requirement, b: Requirement) bool {
-                return a.node_idx < b.node_idx;
-            }
-        }.lessThan);
+        interface.sortTables();
 
         // Importers read each row in one piece, exactly as every reader of a
         // checked module's own store does. No variable keeps its number: the
@@ -617,7 +776,7 @@ const Publication = struct {
         try interface.types.canonicalizeAndSeal(&interface.idents, 0, interface);
         try interface.pack(gpa);
 
-        const empty = try can.InterfaceTypes.init(gpa);
+        const empty = try can.ModuleInterface.init(gpa);
         const finished = interface.*;
         interface.* = empty;
         return finished;

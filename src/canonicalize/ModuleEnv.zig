@@ -18,7 +18,7 @@ const NodeStore = @import("NodeStore.zig");
 const CIR = @import("CIR.zig");
 const HoistRoots = @import("hoist_roots.zig");
 const DependencyGraph = @import("DependencyGraph.zig");
-const InterfaceTypes = @import("InterfaceTypes.zig");
+const ModuleInterface = @import("ModuleInterface.zig");
 
 const TypeWriter = types_mod.TypeWriter;
 const CompactWriter = collections.CompactWriter;
@@ -1143,7 +1143,7 @@ pub const CheckingDependency = struct {
     published: bool = false,
     /// The types importers read. Builtin has none: it is complete before any
     /// module that imports it is checked, so importers read its own store.
-    interface: ?InterfaceTypes = null,
+    interface: ?ModuleInterface = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
         if (self.interface) |*interface| interface.deinit(allocator);
@@ -1156,7 +1156,7 @@ pub const CheckingDependency = struct {
         owners: collections.SafeList(base.ModuleIdentity.Hash).Serialized,
         references: collections.SafeList(u32).Serialized,
         published: u64,
-        interface: InterfaceTypes.Serialized,
+        interface: ModuleInterface.Serialized,
         has_interface: u64,
 
         pub fn serialize(self: *@This(), value: *const CheckingDependency, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
@@ -1168,7 +1168,7 @@ pub const CheckingDependency = struct {
             if (value.interface) |*interface| {
                 try self.interface.serialize(interface, allocator, writer);
             } else {
-                self.interface = std.mem.zeroes(InterfaceTypes.Serialized);
+                self.interface = std.mem.zeroes(ModuleInterface.Serialized);
             }
         }
 

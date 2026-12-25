@@ -17,6 +17,7 @@ const collections = @import("collections");
 
 const CIR = @import("CIR.zig");
 const ModuleEnv = @import("ModuleEnv.zig");
+const ModuleView = @import("ModuleView.zig");
 const CoreCtx = @import("ctx").CoreCtx;
 
 const Ident = base.Ident;
@@ -98,6 +99,10 @@ pub const Inputs = struct {
     /// selected nested type its module does not define. Every other header
     /// exposure names a type that exists, or is no public module target.
     missing_public_types: []const []const u8 = &.{},
+    /// Where the modules the drain reaches are read. A module that is being
+    /// checked, or will be read by one that is, is read through its published
+    /// interface; `source` is for modules only canonicalization has seen.
+    read: enum { interface, source } = .interface,
 };
 
 /// Read the `import "path" as name` file imports on the module's deferred
@@ -181,9 +186,9 @@ const Prefix = struct {
     exclusive: bool = false,
 };
 
-/// A module environment plus the declaration node selected inside it.
+/// A module plus the declaration node selected inside it.
 const DeclRef = struct {
-    env: *const ModuleEnv,
+    module: ModuleView,
     node_idx: u32,
 };
 
@@ -201,7 +206,7 @@ const ValueTarget = union(enum) {
     /// An associated item of a declaration in a module reached through an
     /// exposed alias, already resolved to its exact definition.
     resolved_associated: struct {
-        owner_env: *const ModuleEnv,
+        owner: ModuleView,
         type_node_idx: u32,
         def_idx: CIR.Def.Idx,
         source_ident: Ident.Idx,
@@ -289,13 +294,12 @@ const Resolver = struct {
         if (!gop.found_existing) gop.value_ptr.* = other;
     }
 
-    fn envForIdentity(
-        self: *const Resolver,
-        owner: *const ModuleEnv,
-        identity: base.ModuleIdentity.Idx,
-    ) ?*const ModuleEnv {
-        const hash = owner.moduleIdentityHash(identity);
-        return self.by_identity.get(hash.*);
+    /// How the drain reads one of the modules it may reach.
+    fn view(self: *const Resolver, other: *const ModuleEnv) ModuleView {
+        return switch (self.inputs.read) {
+            .interface => .imported(other),
+            .source => .source(other),
+        };
     }
 
     /// The outcome recorded for one of this module's imports.
@@ -334,7 +338,7 @@ const Resolver = struct {
 
     fn exposedTarget(
         self: *Resolver,
-        other: *const ModuleEnv,
+        other: ModuleView,
         prefix: Prefix,
         path: []const u8,
     ) std.mem.Allocator.Error!?collections.ExposedItemTarget {
@@ -343,7 +347,7 @@ const Resolver = struct {
 
     fn exposedTypeNode(
         self: *Resolver,
-        other: *const ModuleEnv,
+        other: ModuleView,
         prefix: Prefix,
         path: []const u8,
     ) std.mem.Allocator.Error!?u32 {
@@ -353,7 +357,7 @@ const Resolver = struct {
 
     fn exposedValueNode(
         self: *Resolver,
-        other: *const ModuleEnv,
+        other: ModuleView,
         prefix: Prefix,
         path: []const u8,
     ) std.mem.Allocator.Error!?u32 {
@@ -362,62 +366,12 @@ const Resolver = struct {
     }
 
     /// The declaration an exposed alias names, when the alias's annotation is
-    /// a plain type reference. This is how a re-exported type
-    /// (`Files : Resource.Files`) reaches the module it was declared in.
-    fn followAlias(self: *const Resolver, other: *const ModuleEnv, node_idx: u32) ?DeclRef {
-        const stmt_idx: Statement.Idx = @fromBackingInt(@intCast(node_idx));
-        const alias = switch (other.store.statementKind(stmt_idx)) {
-            .s_alias_decl => other.store.statementView(stmt_idx).s_alias_decl.decode(),
-            .s_nominal_decl,
-            .s_where_alias_decl,
-            .s_decl,
-            .s_var,
-            .s_var_uninitialized,
-            .s_reassign,
-            .s_crash,
-            .s_dbg,
-            .s_expr,
-            .s_expect,
-            .s_for,
-            .s_while,
-            .s_infinite_loop,
-            .s_breakable_loop,
-            .s_break,
-            .s_return,
-            .s_import,
-            .s_type_anno,
-            .s_type_var_alias,
-            .s_runtime_error,
-            => return null,
-        };
-        const anno_base = switch (other.store.typeAnnoKind(alias.anno)) {
-            .lookup => other.store.typeAnnoView(alias.anno).lookup.get(.base),
-            .apply => other.store.typeAnnoView(alias.anno).apply.get(.base),
-            .rigid_var,
-            .rigid_var_lookup,
-            .underscore,
-            .tag_union,
-            .tag,
-            .tuple,
-            .record,
-            .@"fn",
-            .parens,
-            .malformed,
-            => return null,
-        };
-        return switch (anno_base) {
-            .local => |local| DeclRef{ .env = other, .node_idx = @backingInt(local.decl_idx) },
-            .external => |external| blk: {
-                const identity = other.importIdentity(external.module_idx) orelse break :blk null;
-                const target_env = self.envForIdentity(other, identity) orelse break :blk null;
-                break :blk DeclRef{ .env = target_env, .node_idx = external.target_node_idx };
-            },
-            .external_identity => |external| blk: {
-                const target_env = self.envForIdentity(other, external.module_identity) orelse break :blk null;
-                break :blk DeclRef{ .env = target_env, .node_idx = external.target_node_idx };
-            },
-            .builtin, .pending => null,
-        };
+    /// a plain type reference to a module the drain reaches.
+    fn followAlias(self: *const Resolver, other: ModuleView, node_idx: u32) ?DeclRef {
+        const target = other.aliasTarget(node_idx) orelse return null;
+        const own = other.env.contentIdentityHash();
+        if (own != null and base.ModuleIdentity.eql(own.?, &target.module)) return .{ .module = other, .node_idx = target.node };
+        return .{ .module = self.view(self.by_identity.get(target.module) orelse return null), .node_idx = target.node };
     }
 
     // Path resolution.
@@ -426,13 +380,13 @@ const Resolver = struct {
     /// out of it when a prefix of the path names one.
     fn resolveTypePath(
         self: *Resolver,
-        other: *const ModuleEnv,
+        other: ModuleView,
         prefix: Prefix,
         path: []const u8,
         depth: u8,
     ) std.mem.Allocator.Error!?DeclRef {
         if (try self.exposedTypeNode(other, prefix, path)) |node_idx| {
-            return DeclRef{ .env = other, .node_idx = node_idx };
+            return DeclRef{ .module = other, .node_idx = node_idx };
         }
         if (depth == 0) return null;
 
@@ -447,10 +401,10 @@ const Resolver = struct {
             // The alias names one declaration, so the walk continues inside
             // that declaration and nothing else in its module.
             const next_prefix = Prefix{
-                .text = declPrefix(alias_target.env, alias_target.node_idx),
+                .text = alias_target.module.declarationName(alias_target.node_idx),
                 .exclusive = true,
             };
-            if (try self.resolveTypePath(alias_target.env, next_prefix, rest, depth - 1)) |found| {
+            if (try self.resolveTypePath(alias_target.module, next_prefix, rest, depth - 1)) |found| {
                 return found;
             }
         }
@@ -469,7 +423,7 @@ const Resolver = struct {
     /// Resolve a dotted value path inside `other`.
     fn resolveValuePath(
         self: *Resolver,
-        other: *const ModuleEnv,
+        other: ModuleView,
         prefix: Prefix,
         path: []const u8,
         module_ident: Ident.Idx,
@@ -481,7 +435,7 @@ const Resolver = struct {
             const head = path[0..dot];
             const item_text = path[dot + 1 ..];
             if (try self.exposedTypeNode(other, prefix, head)) |type_node_idx| {
-                if (other.store.statementKind(@fromBackingInt(@intCast(type_node_idx))) == .s_alias_decl) {
+                if (other.declarationKind(type_node_idx) == .alias) {
                     return ValueTarget{ .associated = .{
                         .type_node_idx = type_node_idx,
                         .type_ident = try self.env.insertIdent(Ident.for_text(head)),
@@ -502,12 +456,10 @@ const Resolver = struct {
             const head = path[0..dot];
             const item_text = path[dot + 1 ..];
             if (try self.resolveTypePath(other, prefix, head, max_alias_depth)) |decl| {
-                if (decl.env != other) {
-                    const item_ident = decl.env.common.findIdent(item_text) orelse return null;
-                    const owner = ModuleEnv.MethodOwner.initSelf(@fromBackingInt(@intCast(decl.node_idx)));
-                    if (decl.env.lookupMethodBindingForMethodOwnerConst(owner, item_ident)) |binding| {
+                if (decl.module.env != other.env) {
+                    if (decl.module.method(decl.node_idx, item_text)) |binding| {
                         return ValueTarget{ .resolved_associated = .{
-                            .owner_env = decl.env,
+                            .owner = decl.module,
                             .type_node_idx = @backingInt(binding.type_node_idx),
                             .def_idx = binding.def_idx,
                             .source_ident = try self.env.insertQualifiedIdent(
@@ -560,7 +512,7 @@ const Resolver = struct {
             .source_not_found => return self.failMissingModule(entry, .reported_at_import),
         };
 
-        const prefix = importPrefix(available);
+        const prefix = self.importPrefix(available);
 
         self.path_buf.clearRetainingCapacity();
         try self.path_buf.appendSlice(self.env.gpa, self.env.getIdent(entry.path()));
@@ -569,7 +521,7 @@ const Resolver = struct {
         if (entry.has(DeferredImportRef.Flags.names_import_main_type)) {
             const node_idx = (try self.importMainTypeNode(available)) orelse
                 return self.failEntry(entry, entry.not_found_failure);
-            return self.rewriteResolvedType(entry, available.module_env, node_idx, true);
+            return self.rewriteResolvedType(entry, self.view(available.module_env), node_idx, true);
         }
 
         if (entry.has(DeferredImportRef.Flags.tag_after_import_alias)) {
@@ -579,7 +531,7 @@ const Resolver = struct {
             // selects none, the qualifier denotes the module and `Name`
             // denotes one of its exposed types, which `entry.path()` spells.
             if (try self.importMainTypeNode(available)) |node_idx| {
-                return self.rewriteResolvedType(entry, available.module_env, node_idx, true);
+                return self.rewriteResolvedType(entry, self.view(available.module_env), node_idx, true);
             }
         }
 
@@ -608,7 +560,7 @@ const Resolver = struct {
         const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(entry.node_idx));
         const import_idx = entryImport(entry);
 
-        if (try self.resolveValuePath(available.module_env, prefix, path_text, entry.moduleName())) |found| {
+        if (try self.resolveValuePath(self.view(available.module_env), prefix, path_text, entry.moduleName())) |found| {
             switch (found) {
                 .value => |node_idx| self.env.store.resolveDeferredExprToExternalLookup(
                     expr_idx,
@@ -624,9 +576,9 @@ const Resolver = struct {
                     assoc.item_ident,
                 ),
                 .resolved_associated => |assoc| {
-                    const hash = assoc.owner_env.contentIdentityHash() orelse
+                    const hash = assoc.owner.env.contentIdentityHash() orelse
                         return self.failEntry(entry, entry.not_found_failure);
-                    const display = try self.env.insertIdent(Ident.for_text(assoc.owner_env.module_name));
+                    const display = try self.env.insertIdent(Ident.for_text(assoc.owner.env.module_name));
                     const identity = try self.env.internModuleIdentity(hash, display);
                     self.env.store.replaceExprWithResolvedAssociatedLookup(
                         expr_idx,
@@ -681,42 +633,23 @@ const Resolver = struct {
     ) std.mem.Allocator.Error!bool {
         const member_dot = lastDot(path_text) orelse return false;
         const tag_path = path_text[0..member_dot];
-        if ((try self.resolveTypePath(available.module_env, prefix, tag_path, max_alias_depth)) != null) return false;
+        if ((try self.resolveTypePath(self.view(available.module_env), prefix, tag_path, max_alias_depth)) != null) return false;
 
         const tag_dot = lastDot(tag_path);
-        const owner_env: *const ModuleEnv, const owner_node = if (tag_dot) |dot| owner: {
-            const decl = (try self.resolveTypePath(available.module_env, prefix, tag_path[0..dot], max_alias_depth)) orelse
+        const owner: ModuleView, const owner_node = if (tag_dot) |dot| through_type: {
+            const decl = (try self.resolveTypePath(self.view(available.module_env), prefix, tag_path[0..dot], max_alias_depth)) orelse
                 return false;
-            break :owner .{ decl.env, decl.node_idx };
-        } else .{ available.module_env, (try self.importMainTypeNode(available)) orelse return false };
-        switch (owner_env.store.statementKind(@fromBackingInt(@intCast(owner_node)))) {
+            break :through_type .{ decl.module, decl.node_idx };
+        } else .{ self.view(available.module_env), (try self.importMainTypeNode(available)) orelse return false };
+        switch (owner.declarationKind(owner_node) orelse return false) {
             // An alias names the nominal type checking resolves it to.
-            .s_nominal_decl, .s_alias_decl => {},
-            .s_decl,
-            .s_var,
-            .s_var_uninitialized,
-            .s_reassign,
-            .s_crash,
-            .s_dbg,
-            .s_expr,
-            .s_expect,
-            .s_for,
-            .s_while,
-            .s_infinite_loop,
-            .s_breakable_loop,
-            .s_break,
-            .s_return,
-            .s_import,
-            .s_where_alias_decl,
-            .s_type_anno,
-            .s_type_var_alias,
-            .s_runtime_error,
-            => return false,
+            .nominal, .alias => {},
+            .where_alias, .rejected => return false,
         }
-        const owner_module: CIR.Expr.NominalExternalModule = if (owner_env == available.module_env)
+        const owner_module: CIR.Expr.NominalExternalModule = if (owner.env == available.module_env)
             .{ .import = entryImport(entry) }
         else
-            .{ .identity = (try self.identityFor(owner_env)) orelse return false };
+            .{ .identity = (try self.identityFor(owner.env)) orelse return false };
 
         const tag_text = if (tag_dot) |dot| tag_path[dot + 1 ..] else tag_path;
         const tag_name = try self.env.insertIdent(Ident.for_text(tag_text));
@@ -766,16 +699,16 @@ const Resolver = struct {
         prefix: Prefix,
         path_text: []const u8,
     ) std.mem.Allocator.Error!void {
-        const decl = (try self.resolveTypePath(available.module_env, prefix, path_text, max_alias_depth)) orelse
+        const decl = (try self.resolveTypePath(self.view(available.module_env), prefix, path_text, max_alias_depth)) orelse
             return self.failEntry(entry, entry.not_found_failure);
 
-        try self.rewriteResolvedType(entry, decl.env, decl.node_idx, decl.env == available.module_env);
+        try self.rewriteResolvedType(entry, decl.module, decl.node_idx, decl.module.env == available.module_env);
     }
 
     fn rewriteResolvedType(
         self: *Resolver,
         entry: DeferredImportRef,
-        decl_env: *const ModuleEnv,
+        decl_module: ModuleView,
         decl_node_idx: u32,
         in_import: bool,
     ) std.mem.Allocator.Error!void {
@@ -787,7 +720,7 @@ const Resolver = struct {
                     .{ .external = .{ .import_idx = import_idx, .target_node_idx = decl_node_idx } }
                 else
                     .{ .external_identity = .{
-                        .module_identity = (try self.identityFor(decl_env)) orelse
+                        .module_identity = (try self.identityFor(decl_module.env)) orelse
                             return self.failEntry(entry, entry.not_found_failure),
                         .target_node_idx = decl_node_idx,
                     } };
@@ -798,7 +731,7 @@ const Resolver = struct {
                 if (in_import) {
                     self.env.store.resolveDeferredTypeAnnoLookupBase(anno_idx, import_idx, decl_node_idx);
                 } else {
-                    const identity = (try self.identityFor(decl_env)) orelse
+                    const identity = (try self.identityFor(decl_module.env)) orelse
                         return self.failEntry(entry, entry.not_found_failure);
                     self.env.store.resolveDeferredTypeAnnoLookupBaseIdentity(anno_idx, identity, decl_node_idx);
                 }
@@ -808,47 +741,30 @@ const Resolver = struct {
                 if (in_import) {
                     self.env.store.resolveDeferredTypeAnnoApplyBase(anno_idx, import_idx, decl_node_idx);
                 } else {
-                    const identity = (try self.identityFor(decl_env)) orelse
+                    const identity = (try self.identityFor(decl_module.env)) orelse
                         return self.failEntry(entry, entry.not_found_failure);
                     self.env.store.resolveDeferredTypeAnnoApplyBaseIdentity(anno_idx, identity, decl_node_idx);
                 }
             },
             .expr_nominal, .pattern_nominal => {
-                switch (decl_env.store.statementKind(@fromBackingInt(@intCast(decl_node_idx)))) {
+                const kind = decl_module.declarationKind(decl_node_idx) orelse return self.failEntry(entry, .type_not_exposed);
+                switch (kind) {
                     // A construction through an alias names the nominal type
                     // checking resolves the alias to (design.md "Nominal
                     // Construction Through Aliases"). A declaration reached by
                     // following an alias out of the import is named by its
                     // module's content identity.
-                    .s_nominal_decl, .s_alias_decl => {
+                    .nominal, .alias => {
                         const module: CIR.Expr.NominalExternalModule = if (in_import)
                             .{ .import = import_idx }
                         else
-                            .{ .identity = (try self.identityFor(decl_env)) orelse
+                            .{ .identity = (try self.identityFor(decl_module.env)) orelse
                                 return self.failEntry(entry, entry.not_found_failure) };
                         try self.rewriteNominal(entry, module, decl_node_idx);
                     },
                     // A where alias names no type a construction can build.
-                    .s_where_alias_decl => try self.failEntry(entry, .type_alias_but_needed_nominal),
-                    .s_decl,
-                    .s_var,
-                    .s_var_uninitialized,
-                    .s_reassign,
-                    .s_crash,
-                    .s_dbg,
-                    .s_expr,
-                    .s_expect,
-                    .s_for,
-                    .s_while,
-                    .s_infinite_loop,
-                    .s_breakable_loop,
-                    .s_break,
-                    .s_return,
-                    .s_import,
-                    .s_type_anno,
-                    .s_type_var_alias,
-                    .s_runtime_error,
-                    => try self.failEntry(entry, .type_not_exposed),
+                    .where_alias => try self.failEntry(entry, .type_alias_but_needed_nominal),
+                    .rejected => try self.failEntry(entry, .type_not_exposed),
                 }
             },
             .expr_value,
@@ -905,6 +821,25 @@ const Resolver = struct {
         }
     }
 
+    /// The declaration selected by the import, or a type module's main type.
+    fn importPrefix(self: *const Resolver, available: ResolvedImport.Available) Prefix {
+        const selected = if (available.selected_type_decl) |decl| self.view(available.module_env).declarationName(@backingInt(decl)) else null;
+        if (selected) |prefix| {
+            // A header that made a declaration nested inside another one public
+            // reaches that declaration and nothing else in its module. A header
+            // that made the module's own main type public reaches the module's
+            // exposed names as an ordinary import of it does.
+            return .{
+                .text = prefix,
+                .exclusive = !Ident.textEql(prefix, available.module_env.module_name),
+            };
+        }
+        if (available.module_env.module_kind != .type_module) return .{};
+        // A type module's main type carries the module's basename, which is the
+        // prefix its exposed declarations are named under.
+        return .{ .text = available.module_env.module_name };
+    }
+
     /// The declaration node an import's own name denotes: the declaration a
     /// package header makes public, or a type module's main type.
     fn importMainTypeNode(
@@ -914,8 +849,8 @@ const Resolver = struct {
         if (available.selected_type_decl) |decl| {
             return available.module_env.getExposedNodeIndexByStatementIdx(decl);
         }
-        const main_text = importPrefix(available).text orelse return null;
-        return try self.exposedTypeNode(available.module_env, .{}, main_text);
+        const main_text = self.importPrefix(available).text orelse return null;
+        return try self.exposedTypeNode(self.view(available.module_env), .{}, main_text);
     }
 
     /// Read an `import "path" as name` file and bind its contents, recording
@@ -1005,7 +940,7 @@ const Resolver = struct {
         path_text: []const u8,
     ) std.mem.Allocator.Error!void {
         const hosted = &self.env.hosted_entries.items()[entry.node_idx];
-        const target_node_idx = (try self.exposedValueNode(available.module_env, prefix, path_text)) orelse {
+        const target_node_idx = (try self.exposedValueNode(self.view(available.module_env), prefix, path_text)) orelse {
             hosted.target_status = .missing_value;
             return;
         };
@@ -1027,7 +962,7 @@ const Resolver = struct {
         const main_node = try self.importMainTypeNode(available);
         const exposes_constructors = entry.has(DeferredImportRef.Flags.exposes_constructors);
         const member_prefix: Prefix = if (main_node != null and !exposes_constructors) .{ .text = prefix.text, .exclusive = true } else prefix;
-        const target = try self.exposedTarget(available.module_env, member_prefix, path_text);
+        const target = try self.exposedTarget(self.view(available.module_env), member_prefix, path_text);
         if (main_node != null and !exposes_constructors and !entry.parentName().eql(Ident.Idx.NONE) and
             entry.qualifiedName().eql(entry.parentName()))
         {
@@ -1232,77 +1167,22 @@ const Resolver = struct {
     }
 };
 
-/// The declaration prefix a module's exposed names carry for a selected
-/// public declaration, or null when the import names the whole module.
-fn selectedPrefix(other: *const ModuleEnv, selected: ?Statement.Idx) ?[]const u8 {
-    const stmt_idx = selected orelse return null;
-    const header_idx = switch (other.store.statementKind(stmt_idx)) {
-        inline .s_alias_decl, .s_nominal_decl, .s_where_alias_decl => |kind| @field(other.store.statementView(stmt_idx), @tagName(kind)).get(.header),
-        .s_decl,
-        .s_var,
-        .s_var_uninitialized,
-        .s_reassign,
-        .s_crash,
-        .s_dbg,
-        .s_expr,
-        .s_expect,
-        .s_for,
-        .s_while,
-        .s_infinite_loop,
-        .s_breakable_loop,
-        .s_break,
-        .s_return,
-        .s_import,
-        .s_type_anno,
-        .s_type_var_alias,
-        .s_runtime_error,
-        => return null,
-    };
-    return other.getIdent(other.store.getTypeHeader(header_idx).name);
-}
-
-/// The prefix a declaration's own nested names carry inside its module.
-fn declPrefix(other: *const ModuleEnv, node_idx: u32) ?[]const u8 {
-    return selectedPrefix(other, @fromBackingInt(@intCast(node_idx)));
-}
-
 /// Resolve a source-local platform header slot against its checked module's
 /// normal exposed-value namespace, without checking the platform body.
 pub fn hostedTarget(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), env: *const ModuleEnv, path: []const u8) std.mem.Allocator.Error!?u32 {
-    const target = try lookupExposed(gpa, scratch, env, .{}, path) orelse return null;
+    const target = try lookupExposed(gpa, scratch, .source(env), .{}, path) orelse return null;
     return target.valueDefNode();
 }
 
-fn lookupExposed(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), other: *const ModuleEnv, prefix: Prefix, path: []const u8) std.mem.Allocator.Error!?collections.ExposedItemTarget {
-    for ([_]?[]const u8{ prefix.text, other.module_name }, 0..) |maybe, index| {
+fn lookupExposed(gpa: std.mem.Allocator, scratch: *std.ArrayList(u8), other: ModuleView, prefix: Prefix, path: []const u8) std.mem.Allocator.Error!?collections.ExposedItemTarget {
+    for ([_]?[]const u8{ prefix.text, other.env.module_name }, 0..) |maybe, index| {
         const text = maybe orelse continue;
         scratch.clearRetainingCapacity();
         try scratch.appendSlice(gpa, text);
         try scratch.append(gpa, '.');
         try scratch.appendSlice(gpa, path);
-        if (other.common.findIdent(scratch.items)) |ident| {
-            if (other.getExposedTargetById(ident)) |target| return target;
-        }
+        if (other.exposed(scratch.items)) |target| return target;
         if (index == 0 and prefix.exclusive) return null;
     }
-    const ident = other.common.findIdent(path) orelse return null;
-    return other.getExposedTargetById(ident);
-}
-
-/// The declaration selected by the import, or a type module's main type.
-fn importPrefix(available: ResolvedImport.Available) Prefix {
-    if (selectedPrefix(available.module_env, available.selected_type_decl)) |prefix| {
-        // A header that made a declaration nested inside another one public
-        // reaches that declaration and nothing else in its module. A header
-        // that made the module's own main type public reaches the module's
-        // exposed names as an ordinary import of it does.
-        return .{
-            .text = prefix,
-            .exclusive = !Ident.textEql(prefix, available.module_env.module_name),
-        };
-    }
-    if (available.module_env.module_kind != .type_module) return .{};
-    // A type module's main type carries the module's basename, which is the
-    // prefix its exposed declarations are named under.
-    return .{ .text = available.module_env.module_name };
+    return other.exposed(path);
 }

@@ -107,9 +107,29 @@ pub fn Solver(comptime Adapter: type) type {
             function: struct { args: []const Adapter.Annotation, ret: Adapter.Annotation },
             apply: struct { reference: Reference, args: []const Adapter.Annotation },
         };
+        /// What the adapter knows of a declaration.
+        pub const Definition = union(enum) {
+            /// A body to analyze.
+            body: struct {
+                annotation: Adapter.Annotation,
+                formal_count: usize,
+                transparent: bool,
+            },
+            /// Positions an earlier analysis found. Nothing this analysis
+            /// visits can add to them.
+            solved: []const Positions,
+
+            pub fn formalCount(self: @This()) usize {
+                return switch (self) {
+                    .body => |body| body.formal_count,
+                    .solved => |positions| positions.len,
+                };
+            }
+        };
         const Declaration = struct {
             key: Adapter.Key,
-            body: Adapter.Annotation,
+            /// Null when `positions` was already solved.
+            body: ?Adapter.Annotation,
             /// Whether a reference stands for the body itself: an alias, but
             /// not a nominal type.
             transparent: bool,
@@ -144,12 +164,15 @@ pub fn Solver(comptime Adapter: type) type {
         fn register(self: *Self, key: Adapter.Key) Allocator.Error!?usize {
             if (self.by_declaration.get(key)) |index| return index;
             const declaration = (try self.adapter.declaration(key)) orelse return null;
-            const positions = try self.allocator.alloc(Positions, declaration.formal_count);
+            const positions = try self.allocator.alloc(Positions, declaration.formalCount());
             errdefer self.allocator.free(positions);
-            @memset(positions, .{});
+            switch (declaration) {
+                .body => @memset(positions, .{}),
+                .solved => |solved| @memcpy(positions, solved),
+            }
             const index = self.declarations.items.len;
             try self.by_declaration.put(self.allocator, key, index);
-            try self.declarations.append(self.allocator, .{ .key = key, .body = declaration.body, .transparent = declaration.transparent, .positions = positions });
+            try self.declarations.append(self.allocator, .{ .key = key, .body = if (declaration == .body) declaration.body.annotation else null, .transparent = declaration == .body and declaration.body.transparent, .positions = positions });
             return index;
         }
 
@@ -169,9 +192,10 @@ pub fn Solver(comptime Adapter: type) type {
         /// written there makes the same demands on its record rows.
         fn evaluate(self: *Self, index: usize, phase: Phase) Allocator.Error!bool {
             const key = self.declarations.items[index].key;
+            const body = self.declarations.items[index].body orelse return false;
             var changed = false;
             self.pending.clearRetainingCapacity();
-            try self.push(self.declarations.items[index].body, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
+            try self.push(body, .{ .same = true, .whole_body = self.declarations.items[index].transparent });
             while (self.pending.pop()) |item| {
                 switch (try self.adapter.node(key, item.annotation)) {
                     .formal => |formal| {

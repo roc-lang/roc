@@ -57,7 +57,11 @@ pub const SourceNames = struct {
         };
     }
 
-    pub fn ofInterface(interface: *const can.InterfaceTypes) SourceNames {
+    pub fn ofView(view: can.ModuleView) SourceNames {
+        return if (view.interface) |interface| .ofInterface(interface) else .of(view.env);
+    }
+
+    pub fn ofInterface(interface: *const can.ModuleInterface) SourceNames {
         return .{
             .idents = &interface.idents,
             .identities = &interface.identities,
@@ -90,7 +94,7 @@ pub const DestNames = struct {
         };
     }
 
-    pub fn ofInterface(interface: *can.InterfaceTypes, gpa: std.mem.Allocator) DestNames {
+    pub fn ofInterface(interface: *can.ModuleInterface, gpa: std.mem.Allocator) DestNames {
         return .{
             .gpa = gpa,
             .idents = &interface.idents,
@@ -99,7 +103,7 @@ pub const DestNames = struct {
         };
     }
 
-    fn internIdentity(
+    pub fn internIdentity(
         self: DestNames,
         hash: *const base.ModuleIdentity.Hash,
         display: base.Ident.Idx,

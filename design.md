@@ -6602,7 +6602,7 @@ or a payload-integrity checksum. Changing this independent native-code reuse
 contract requires its own correctness and performance evaluation.
 
 The interface also carries the types themselves. Publishing copies every type
-the fingerprint covers into one self-contained store (`can.InterfaceTypes`) with
+the fingerprint covers into one self-contained store (`can.ModuleInterface`) with
 the identifiers and module identities those types name, a table from each
 published source node to its variable, the codec relations of published schemes,
 and each platform requirement's identity variables in canonical slot order. The

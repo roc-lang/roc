@@ -742,10 +742,10 @@ const PositionAdapter = struct {
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
 
-    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
+    pub fn declaration(_: *PositionAdapter, key: Key) Allocator.Error!?PositionAnalysis.Definition {
         const decl = key.owner.ast.store.getStatement(key.statement).type_decl;
         const header = key.owner.ast.store.getTypeHeader(decl.header) catch return null;
-        return .{ .body = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len, .transparent = decl.kind == .alias };
+        return .{ .body = .{ .annotation = decl.anno, .formal_count = key.owner.ast.store.typeAnnoSlice(header.args).len, .transparent = decl.kind == .alias } };
     }
 
     fn reference(owner: *OpenRows, head: Annotation) Allocator.Error!PositionAnalysis.Reference {

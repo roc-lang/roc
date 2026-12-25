@@ -33,7 +33,10 @@ pub const Scope = struct {
     imported: []const *const ModuleEnv = &.{},
     environments: std.AutoHashMapUnmanaged(Hash, *const ModuleEnv) = .empty,
     ordinals: std.AutoHashMapUnmanaged(Hash, u32) = .empty,
+    /// The owners' ordinals, in order. Known before any dependency is checked.
     hasher: base.Sha256 = base.Sha256.init(.{}),
+    /// Every dependency, in scope order.
+    dependencies: std.ArrayList(*const ModuleEnv) = .empty,
 
     pub fn init(allocator: Allocator, own_identity: Hash) Allocator.Error!Scope {
         var scope = Scope{ .allocator = allocator };
@@ -47,6 +50,7 @@ pub const Scope = struct {
         self.owners.deinit(self.allocator);
         self.ordinals.deinit(self.allocator);
         self.environments.deinit(self.allocator);
+        self.dependencies.deinit(self.allocator);
     }
 
     pub fn appendOwner(self: *Scope, identity: Hash) Allocator.Error!u32 {
@@ -58,19 +62,14 @@ pub const Scope = struct {
         return entry.value_ptr.*;
     }
 
-    /// Add an already-published dependency at its explicit position in the
-    /// checking scope. Missing producer data is an invariant, never a full-key
-    /// substitute or an inferred public signature.
+    /// Add a dependency at its explicit position in the checking scope.
     pub fn appendDependency(self: *Scope, env: *const ModuleEnv) Allocator.Error!void {
         const identity = env.contentIdentityHash() orelse
             base.invariant("checking dependency owners have finalized content identities", .{});
         try self.environments.put(self.allocator, identity.*, env);
         const owner_ordinal = try self.appendOwner(identity.*);
         hashU32(&self.hasher, owner_ordinal);
-        if (!env.checking_dependency.published) {
-            base.invariant("checking consumes a dependency only after its checking interface is published", .{});
-        }
-        self.hasher.update(&env.checking_dependency.digest);
+        try self.dependencies.append(self.allocator, env);
     }
 
     pub fn ordinal(self: *const Scope, identity: Hash) u32 {
@@ -78,8 +77,18 @@ pub const Scope = struct {
             base.invariant("a checking reference's owner belongs to the producer's explicit scope", .{});
     }
 
+    /// The scope's identity, which includes what each dependency's checking
+    /// can depend on, so every dependency must be completely checked. Missing
+    /// producer data is an invariant, never a full-key substitute or an
+    /// inferred public signature.
     pub fn digest(self: *const Scope) Hash {
         var hasher = self.hasher;
+        for (self.dependencies.items) |env| {
+            if (!env.checking_dependency.published) {
+                base.invariant("a checking scope's identity is taken once every dependency is completely checked", .{});
+            }
+            hasher.update(&env.checking_dependency.digest);
+        }
         return hasher.finalResult();
     }
 

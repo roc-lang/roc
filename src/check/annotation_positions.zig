@@ -12,7 +12,34 @@ pub const OwnerResolver = struct {
     context: *const anyopaque,
     builtin_owner: ?*const ModuleEnv,
     resolve: *const fn (*const anyopaque, *const ModuleEnv, base.ModuleIdentity.Idx) *const ModuleEnv,
+    /// What is known about a declaration without reading its module's syntax.
+    known: *const fn (*const anyopaque, *const ModuleEnv, CIR.Statement.Idx) Known,
 };
+
+/// What a resolver knows about a declaration's formals.
+pub const Known = union(enum) {
+    /// Nothing: its module's syntax is analyzed.
+    unknown,
+    /// The declaration is no type, or its body names a rejected one.
+    invalid,
+    /// The abstract type a platform's `for` clause declares.
+    abstract,
+    positioned: []const Positions,
+};
+
+/// Whether a declaration is the abstract type a platform's `for` clause
+/// declares. Such an alias carries an abstract rigid backing: its application
+/// arguments are explicit source bookkeeping, with no structural function
+/// position supplied by the declaration.
+pub fn isAbstract(resolver: OwnerResolver, owner: *const ModuleEnv, statement: CIR.Statement.Idx) bool {
+    return switch (resolver.known(resolver.context, owner, statement)) {
+        .abstract => true,
+        .invalid, .positioned => false,
+        .unknown => for (owner.for_clause_aliases.items()) |alias| {
+            if (alias.alias_stmt_idx == statement) break true;
+        } else false,
+    };
+}
 
 const Analysis = base.annotation_positions.Solver(Adapter);
 const Adapter = struct {
@@ -21,24 +48,18 @@ const Adapter = struct {
     resolver: OwnerResolver,
     allocator: Allocator,
     children: std.ArrayList(Annotation) = .empty,
-    fn declarationReference(key: Key) Analysis.Reference {
-        // Platform for-clause aliases carry an abstract rigid backing. Their
-        // application arguments are explicit source bookkeeping, with no
-        // structural function position supplied by the abstract declaration.
-        for (key.owner.for_clause_aliases.items()) |alias| {
-            if (alias.alias_stmt_idx == key.statement) return .builtin;
-        }
-        return .{ .declaration = key };
+    fn declarationReference(self: *const Adapter, key: Key) Analysis.Reference {
+        return if (isAbstract(self.resolver, key.owner, key.statement)) .builtin else .{ .declaration = key };
     }
 
     fn reference(self: *const Adapter, owner: *const ModuleEnv, base_ref: CIR.TypeAnno.LocalOrExternal) Analysis.Reference {
         return switch (base_ref) {
             .builtin => .builtin,
-            .local => |local| declarationReference(.{ .owner = owner, .statement = local.decl_idx }),
+            .local => |local| self.declarationReference(.{ .owner = owner, .statement = local.decl_idx }),
             .external => |external| blk: {
                 const import_name = owner.common.getString(owner.imports.imports.items()[@backingInt(external.module_idx)]);
                 if (CIR.Import.isCompilerBuiltinImportName(import_name)) {
-                    break :blk declarationReference(.{
+                    break :blk self.declarationReference(.{
                         .owner = self.resolver.builtin_owner orelse base.invariant("check invariant violated: a compiler-builtin import is resolved only by modules checked with the Builtin module available", .{}),
                         .statement = @fromBackingInt(@intCast(external.target_node_idx)),
                     });
@@ -49,12 +70,12 @@ const Adapter = struct {
                     std.debug.assert(owner.imports.getResolvedModule(external.module_idx) == null);
                     break :blk .invalid;
                 };
-                break :blk declarationReference(.{
+                break :blk self.declarationReference(.{
                     .owner = self.resolver.resolve(self.resolver.context, owner, identity),
                     .statement = @fromBackingInt(@intCast(external.target_node_idx)),
                 });
             },
-            .external_identity => |external| declarationReference(.{
+            .external_identity => |external| self.declarationReference(.{
                 .owner = self.resolver.resolve(self.resolver.context, owner, external.module_identity),
                 .statement = @fromBackingInt(@intCast(external.target_node_idx)),
             }),
@@ -62,7 +83,13 @@ const Adapter = struct {
         };
     }
 
-    pub fn declaration(_: *Adapter, key: Key) Allocator.Error!?struct { body: Annotation, formal_count: usize, transparent: bool } {
+    pub fn declaration(self: *Adapter, key: Key) Allocator.Error!?Analysis.Definition {
+        switch (self.resolver.known(self.resolver.context, key.owner, key.statement)) {
+            .unknown => {},
+            .invalid => return null,
+            .abstract => base.invariant("a reference to a platform's abstract type is classified as a builtin one", .{}),
+            .positioned => |positions| return .{ .solved = positions },
+        }
         const header, const body, const transparent = switch (key.owner.store.statementKind(key.statement)) {
             .s_alias_decl => decl_blk: {
                 const decl = key.owner.store.statementView(key.statement).s_alias_decl.decode();
@@ -95,7 +122,7 @@ const Adapter = struct {
         if (body == .placeholder) return null;
         const formals = key.owner.store.sliceTypeAnnos(key.owner.store.getTypeHeader(header).args);
 
-        return .{ .body = body, .formal_count = formals.len, .transparent = transparent };
+        return .{ .body = .{ .annotation = body, .formal_count = formals.len, .transparent = transparent } };
     }
 
     pub fn node(self: *Adapter, key: Key, initial: Annotation) Allocator.Error!Analysis.Node {
@@ -183,7 +210,7 @@ pub fn classify(allocator: Allocator, resolver: OwnerResolver, owner: *const Mod
         .invalid => .invalid,
         .declaration => |key| blk: {
             const declaration = (try adapter.declaration(key)) orelse break :blk .invalid;
-            if (declaration.formal_count != args.len) break :blk .invalid;
+            if (declaration.formalCount() != args.len) break :blk .invalid;
             break :blk .{ .declaration = .{ .owner = key.owner, .statement = key.statement } };
         },
     };

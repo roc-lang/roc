@@ -96,7 +96,7 @@ fn drainImports(
         });
     }
     try ImportResolution.resolveDeferredFileImports(env, .skip);
-    try ImportResolution.resolveDeferredImports(env, .{ .imports = .{ .explicit = imports.items } });
+    try ImportResolution.resolveDeferredImports(env, .{ .imports = .{ .explicit = imports.items }, .read = .source });
 }
 
 test "file imports reject absolute paths before recording dependencies" {
@@ -1021,7 +1021,7 @@ test "issue 13262: qualified type lookup rejects a private sibling alias" {
     var importer_can = try Can.initModule(ctx, &importer, importer_ast, builtins.canInitContext());
     defer importer_can.deinit();
     try importer_can.canonicalizeFile();
-    try ImportResolution.resolveDeferredImports(&importer, .{ .imports = .{ .explicit = &.{
+    try ImportResolution.resolveDeferredImports(&importer, .{ .read = .source, .imports = .{ .explicit = &.{
         .{ .import_name = "Shape", .resolution = .{ .available = .{ .module_env = &shape } } },
     } } });
 

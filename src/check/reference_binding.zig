@@ -325,6 +325,10 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
     if (env.checking_dependency.interface) |*interface| {
         var interface_mapper = InterfaceMapper(@TypeOf(mapper)){ .mapper = mapper, .env = env, .interface = interface };
         try interface.types.rebindSourceReferences(&interface_mapper);
+        for (interface.declarations.items()) |*declaration| {
+            const module = declaration.alias_module.get() orelse continue;
+            declaration.alias_node = try interface_mapper.node(module, declaration.alias_node);
+        }
     }
 }
 
@@ -335,7 +339,7 @@ fn InterfaceMapper(comptime Mapper: type) type {
         pub const Error = @typeInfo(Mapper).pointer.child.Error;
         mapper: Mapper,
         env: *const ModuleEnv,
-        interface: *const can.InterfaceTypes,
+        interface: *const can.ModuleInterface,
 
         pub fn node(self: *@This(), owner: base.ModuleIdentity.Idx, raw: u32) Error!u32 {
             const identity = self.env.lookupModuleIdentity(self.interface.identityHash(owner)) orelse

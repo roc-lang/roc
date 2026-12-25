@@ -864,6 +864,9 @@ pub const TypeMismatch = struct {
     /// wrote, which never widens (design.md "Row Joins"); the report says
     /// how to write the value again, tag by tag, instead.
     host_fixed_row: bool = false,
+    /// The value whose host function `host_fixed_origin`, or a `?` context's
+    /// `hosted_origin`, names, until the end of checking traces it.
+    host_origin_value: ?CIR.Expr.Idx = null,
     /// The hosted function the actual value's row is forwarded from, when the
     /// forwarding path is unchanged. Diagnostic-only provenance.
     host_fixed_origin: ?Ident.Idx = null,

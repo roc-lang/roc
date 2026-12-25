@@ -1,7 +1,8 @@
-//! The types a module's importers read while they check: a self-contained copy
-//! of every type the module's checking interface publishes, with the names
-//! those types refer to. Importers reach a published type by the source node
-//! that owns it, and never read the module's own solver store.
+//! What a module's importers read while they check: a self-contained copy of
+//! every type the module's checking interface publishes, and of the names,
+//! declarations, definitions and methods an importer looks up in it. An
+//! importer never reads the module's solver store, syntax or identifiers,
+//! which the module's own checking still changes after it publishes.
 
 const std = @import("std");
 const base = @import("base");
@@ -12,7 +13,11 @@ const Allocator = std.mem.Allocator;
 const CompactWriter = collections.CompactWriter;
 const Ident = base.Ident;
 const Var = types_mod.Var;
-const CodecRequirement = @import("ModuleEnv.zig").BindingSchemeCodecRequirement;
+const ModuleEnv = @import("ModuleEnv.zig");
+const CIR = @import("CIR.zig");
+const CodecRequirement = ModuleEnv.BindingSchemeCodecRequirement;
+const Positions = base.annotation_positions.Positions;
+const Hash = base.ModuleIdentity.Hash;
 
 const Self = @This();
 
@@ -20,6 +25,8 @@ const Self = @This();
 pub const Root = extern struct {
     node: u32,
     type_var: u32,
+    /// Whether the type is a scheme its uses instantiate.
+    is_binding_scheme: u32 = 0,
 
     pub const SafeList = collections.SafeList(@This());
 
@@ -37,8 +44,122 @@ pub const IdentityRange = extern struct {
     pub const SafeList = collections.SafeList(@This());
 };
 
+/// A name the module exposes, and what it names.
+pub const Exposure = extern struct {
+    name: Ident.Idx,
+    target: collections.ExposedItemTarget,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn lessThan(_: void, a: Exposure, b: Exposure) bool {
+        return identOrder(a.name, b.name) == .lt;
+    }
+};
+
+/// A method the module declares on one of its own types.
+pub const Method = extern struct {
+    owner: u32,
+    name: Ident.Idx,
+    binding: ModuleEnv.MethodBinding,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    fn order(owner: u32, name: Ident.Idx, entry: Method) std.math.Order {
+        const owners = std.math.order(owner, entry.owner);
+        return if (owners == .eq) identOrder(name, entry.name) else owners;
+    }
+
+    pub fn lessThan(_: void, a: Method, b: Method) bool {
+        return order(a.owner, a.name, b) == .lt;
+    }
+};
+
+/// A type declaration of the module.
+pub const Declaration = extern struct {
+    node: u32,
+    kind: Kind,
+    name: Ident.Idx,
+    /// What an alias whose whole annotation refers to one declaration names:
+    /// the module's index in `identities`, and the declaration's node there.
+    alias_module: collections.OptionalId(base.ModuleIdentity.Idx),
+    alias_node: u32,
+    /// A where alias's parameters, in `parameter_nodes`.
+    parameters: IdentityRange,
+    /// Where each formal of an alias or nominal type stands, in `positions`.
+    positions: IdentityRange,
+    formals: Formals,
+
+    pub const Kind = enum(u32) { alias, nominal, where_alias, rejected };
+
+    /// What `positions` says about the declaration's formals.
+    pub const Formals = enum(u32) {
+        /// The declaration is no type, or its body names a rejected one.
+        invalid,
+        /// The abstract type a platform's `for` clause declares. Its
+        /// arguments stand wherever a builtin type's do.
+        abstract,
+        positioned,
+    };
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn lessThan(_: void, a: Declaration, b: Declaration) bool {
+        return a.node < b.node;
+    }
+};
+
+/// A value definition of the module, as a use of it is checked.
+pub const Definition = extern struct {
+    def: CIR.Def.Idx,
+    pattern: CIR.Pattern.Idx,
+    use: Use,
+    /// Whether the definition has an annotation that was rejected.
+    annotation_erroneous: u32,
+    /// For a derived method, what it derives.
+    derived_ident: Ident.Idx,
+    derived_kind: u32,
+    derived_owner: u32,
+
+    pub const Use = enum(u32) { value, derived_method, valueless, unsupported_generated_method, non_effectful_hosted, erroneous_annotation };
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn lessThan(_: void, a: Definition, b: Definition) bool {
+        return @backingInt(a.def) < @backingInt(b.def);
+    }
+};
+
+/// The definition that a node importers name a value by belongs to.
+pub const ValueNode = extern struct {
+    node: u32,
+    def: CIR.Def.Idx,
+
+    pub const SafeList = collections.SafeList(@This());
+
+    pub fn lessThan(_: void, a: ValueNode, b: ValueNode) bool {
+        return a.node < b.node;
+    }
+};
+
+fn identOrder(a: Ident.Idx, b: Ident.Idx) std.math.Order {
+    return std.math.order(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+}
+
 types: types_mod.Store,
+/// Every name the interface's types and tables refer to.
 idents: Ident.Store,
+/// Sorted by name.
+exposures: Exposure.SafeList = .{},
+/// Sorted by owner, then name.
+methods: Method.SafeList = .{},
+/// Sorted by node.
+declarations: Declaration.SafeList = .{},
+parameter_nodes: collections.SafeList(u32) = .{},
+positions: collections.SafeList(Positions) = .{},
+/// Sorted by definition.
+definitions: Definition.SafeList = .{},
+/// Sorted by node.
+value_nodes: ValueNode.SafeList = .{},
 identities: base.SerialStringInterner,
 /// One display identifier per identity. Diagnostics only.
 identity_displays: collections.SafeList(Ident.Idx),
@@ -56,6 +177,83 @@ requirement_identity_ranges: IdentityRange.SafeList,
 /// Null while the interface is being built, and for one loaded in place inside
 /// a cache entry, which the module's environment owns.
 block: ?[]align(CompactWriter.SERIALIZATION_ALIGNMENT.toByteUnits()) u8 = null,
+
+/// The columns that hold no type variables.
+const tables = .{ "exposures", "methods", "declarations", "parameter_nodes", "positions", "definitions", "value_nodes" };
+
+/// Put every table in the order its lookups search.
+pub fn sortTables(self: *Self) void {
+    std.mem.sort(Root, self.roots.items(), {}, Root.lessThan);
+    std.mem.sort(CodecRequirement, self.codec_requirements.items(), {}, struct {
+        fn lessThan(_: void, a: CodecRequirement, b: CodecRequirement) bool {
+            return a.node_idx < b.node_idx;
+        }
+    }.lessThan);
+    std.mem.sort(Exposure, self.exposures.items(), {}, Exposure.lessThan);
+    std.mem.sort(Method, self.methods.items(), {}, Method.lessThan);
+    std.mem.sort(Declaration, self.declarations.items(), {}, Declaration.lessThan);
+    std.mem.sort(Definition, self.definitions.items(), {}, Definition.lessThan);
+    std.mem.sort(ValueNode, self.value_nodes.items(), {}, ValueNode.lessThan);
+}
+
+/// What the module exposes under `name`.
+pub fn exposed(self: *const Self, name: []const u8) ?collections.ExposedItemTarget {
+    const ident = self.idents.findByString(name) orelse return null;
+    const entries = self.exposures.items();
+    const index = std.sort.binarySearch(Exposure, entries, ident, struct {
+        fn order(wanted: Ident.Idx, entry: Exposure) std.math.Order {
+            return identOrder(wanted, entry.name);
+        }
+    }.order) orelse return null;
+    return entries[index].target;
+}
+
+/// The method the declaration at `owner` declares under `name`.
+pub fn method(self: *const Self, owner: u32, name: []const u8) ?ModuleEnv.MethodBinding {
+    const ident = self.idents.findByString(name) orelse return null;
+    const Wanted = struct { owner: u32, name: Ident.Idx };
+    const entries = self.methods.items();
+    const index = std.sort.binarySearch(Method, entries, Wanted{ .owner = owner, .name = ident }, struct {
+        fn order(wanted: Wanted, entry: Method) std.math.Order {
+            return Method.order(wanted.owner, wanted.name, entry);
+        }
+    }.order) orelse return null;
+    return entries[index].binding;
+}
+
+/// The type declaration at `node`, when that node is one.
+pub fn declaration(self: *const Self, node: u32) ?*const Declaration {
+    const entries = self.declarations.items();
+    const index = std.sort.binarySearch(Declaration, entries, node, struct {
+        fn order(wanted: u32, entry: Declaration) std.math.Order {
+            return std.math.order(wanted, entry.node);
+        }
+    }.order) orelse return null;
+    return &entries[index];
+}
+
+/// The definition `def`. Asking for one the producer did not publish is a
+/// compiler bug.
+pub fn definition(self: *const Self, def: CIR.Def.Idx) *const Definition {
+    const entries = self.definitions.items();
+    const index = std.sort.binarySearch(Definition, entries, def, struct {
+        fn order(wanted: CIR.Def.Idx, entry: Definition) std.math.Order {
+            return std.math.order(@backingInt(wanted), @backingInt(entry.def));
+        }
+    }.order) orelse base.invariant("an importer read definition {d}, which its producer did not publish", .{@backingInt(def)});
+    return &entries[index];
+}
+
+/// The definition the value at `node` belongs to.
+pub fn definitionOfNode(self: *const Self, node: u32) ?CIR.Def.Idx {
+    const entries = self.value_nodes.items();
+    const index = std.sort.binarySearch(ValueNode, entries, node, struct {
+        fn order(wanted: u32, entry: ValueNode) std.math.Order {
+            return std.math.order(wanted, entry.node);
+        }
+    }.order) orelse return null;
+    return entries[index].def;
+}
 
 /// An empty interface, ready to be written.
 pub fn init(gpa: Allocator) Allocator.Error!Self {
@@ -97,6 +295,7 @@ pub fn pack(self: *Self, gpa: Allocator) Allocator.Error!void {
 
 pub fn deinit(self: *Self, gpa: Allocator) void {
     self.types.deinit();
+    inline for (tables) |name| @field(self, name).deinit(gpa);
     self.idents.deinit(gpa);
     self.identities.deinit(gpa);
     self.identity_displays.deinit(gpa);
@@ -134,16 +333,26 @@ pub fn requirementIdentities(self: *const Self, index: usize) []const Var {
     return self.requirement_identities.items()[range.start..][0..range.len];
 }
 
-/// The variable in `types` that holds the published type of `node`. Asking for
-/// a node the producer did not publish is a compiler bug.
+/// The variable in `types` that holds the published type of `node`.
 pub fn varOf(self: *const Self, node: u32) Var {
+    return @fromBackingInt(self.rootAt(node).type_var);
+}
+
+/// The published type of `node`. Asking for a node the producer did not
+/// publish is a compiler bug.
+fn rootAt(self: *const Self, node: u32) *const Root {
     const roots = self.roots.items();
     const index = std.sort.binarySearch(Root, roots, node, struct {
         fn order(wanted: u32, root: Root) std.math.Order {
             return std.math.order(wanted, root.node);
         }
     }.order) orelse base.invariant("an importer read the type of node {d}, which its producer did not publish", .{node});
-    return @fromBackingInt(roots[index].type_var);
+    return &roots[index];
+}
+
+/// Whether the type published for `node` is a scheme its uses instantiate.
+pub fn isBindingScheme(self: *const Self, node: u32) bool {
+    return self.rootAt(node).is_binding_scheme != 0;
 }
 
 /// The codec relations of the published scheme at `node`.
@@ -159,6 +368,13 @@ pub fn codecRequirementsOf(self: *const Self, node: u32) []const CodecRequiremen
 /// Persisted form, relocated in place inside a cache entry.
 pub const Serialized = extern struct {
     types: types_mod.Store.Serialized,
+    exposures: Exposure.SafeList.Serialized,
+    methods: Method.SafeList.Serialized,
+    declarations: Declaration.SafeList.Serialized,
+    parameter_nodes: collections.SafeList(u32).Serialized,
+    positions: collections.SafeList(Positions).Serialized,
+    definitions: Definition.SafeList.Serialized,
+    value_nodes: ValueNode.SafeList.Serialized,
     idents: Ident.Store.Serialized,
     identities: base.SerialStringInterner.Serialized,
     identity_displays: collections.SafeList(Ident.Idx).Serialized,
@@ -171,6 +387,7 @@ pub const Serialized = extern struct {
 
     pub fn serialize(self: *Serialized, value: *const Self, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
         try self.types.serialize(&value.types, allocator, writer);
+        inline for (tables) |name| try @field(self, name).serialize(&@field(value, name), allocator, writer);
         try self.idents.serialize(&value.idents, allocator, writer);
         try self.identities.serialize(&value.identities, allocator, writer);
         try self.identity_displays.serialize(&value.identity_displays, allocator, writer);
@@ -184,6 +401,13 @@ pub const Serialized = extern struct {
 
     pub fn deserializeInto(self: *const Serialized, address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Self {
         return .{
+            .exposures = self.exposures.deserializeInto(address),
+            .methods = self.methods.deserializeInto(address),
+            .declarations = self.declarations.deserializeInto(address),
+            .parameter_nodes = self.parameter_nodes.deserializeInto(address),
+            .positions = self.positions.deserializeInto(address),
+            .definitions = self.definitions.deserializeInto(address),
+            .value_nodes = self.value_nodes.deserializeInto(address),
             .types = self.types.deserializeInto(address, gpa, access),
             .idents = self.idents.deserializeInto(address),
             .identities = self.identities.deserialize(address),
