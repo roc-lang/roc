@@ -4393,7 +4393,10 @@ const Pass = struct {
             if (budget.* == 0) return .{ .proof = .unknown_budget_exhausted };
             budget.* -= 1;
             switch (value) {
-                .expr => |expr| return .{ .proof = if (try self.constructorShape(expr)) |shape| .{ .proven = shape } else .disproven },
+                // Opaque to every reader of a value's structure, whatever the
+                // expression is: a function too large to inline is held here
+                // as its reference.
+                .expr => return .{ .proof = .disproven },
                 .runtime_anchor => |anchor| value = anchor.structure.*,
                 .static_data_candidate => |candidate| value = candidate.structure.*,
                 .tag, .record, .tuple, .nominal, .callable => break,
