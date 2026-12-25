@@ -25082,6 +25082,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// Point the landing stub at `stub` to its target, now placed.
         pub fn bindLandingStub(self: *Self, stub: usize, target_offset: usize) Allocator.Error!void {
             switch (isa) {
                 .aarch64 => try self.codegen.bindLandingStub(stub, target_offset),

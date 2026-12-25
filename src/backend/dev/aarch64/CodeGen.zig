@@ -510,7 +510,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // reaches the whole image. Where Branch Target Identification
         // applies, that register branch is a BR to the target's landing stub
         // when it has one, and otherwise a `RET x16`, which BTI does not
-        // check but a CPU predicts poorly. Veneers are grouped in islands behind a B over them, so an
+        // check but a CPU predicts poorly.
+        // Veneers are grouped in islands behind a B over them, so an
         // island can sit at any instruction boundary. Every branch site is
         // registered when it is emitted: `maybeEmitBranchIsland` gives open
         // sites veneers before they age out of direct reach of the emission
@@ -782,6 +783,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return stub;
         }
 
+        /// Point the landing stub at `stub` to its target, now placed.
         pub fn bindLandingStub(self: *Self, stub: usize, target_loc: usize) Allocator.Error!void {
             self.writeInst(stub + 4, encodeB(@divExact(branchByteOffset(stub + 4, target_loc), 4)));
             try self.landing_stubs.append(self.allocator, .{ .stub = stub, .target = target_loc });
@@ -950,7 +952,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Give an `extern_call` site a stub: ADRP/ADD carrying page
         /// relocations against the symbol, then a register branch. Only a
         /// support function is known to start with a landing pad
-        /// (`SymbolTable.Scope`). The site's own branch relocation retires and its BL branches to the stub instead.
+        /// (`SymbolTable.Scope`). The site's own branch relocation retires
+        /// and its BL branches to the stub instead.
         fn emitExternStub(self: *Self, index: u32) Allocator.Error!void {
             const site = self.branch_sites.items[index];
             std.debug.assert(site.kind == .extern_call and site.veneer == null);
