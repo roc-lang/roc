@@ -1536,12 +1536,13 @@ fn compilePiecesWithCodeGen(
     detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "piece_extraction_ns");
     // The unit's constants under their content names, so pieces of
     // different units can meet in one program.
-    var named = CodeExcerpt.combineDistinct(allocator, &.{&staged}) catch return CompilationError.OutOfMemory;
-    errdefer named.deinit();
-    detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "content_naming_ns");
     var arena = collections.SingleThreadArena.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var distinct_data = CodeExcerpt.DistinctData{ .arena = a };
+    var named = CodeExcerpt.combineUnit(allocator, &staged, &distinct_data) catch return CompilationError.OutOfMemory;
+    errdefer named.deinit();
+    detail_started = ObjectFileCompiler.Timing.lapDetail(timing, detail_started, "content_naming_ns");
     var host_visible = std.ArrayList(CodeExcerpt.DataItem).empty;
     defer host_visible.deinit(allocator);
     {
@@ -1560,6 +1561,7 @@ fn compilePiecesWithCodeGen(
     // the units compose.
     var exported_names = CodeExcerpt.ContentNames.initItems(allocator, host_visible.items) catch return CompilationError.OutOfMemory;
     defer exported_names.deinit();
+    distinct_data.collect(&exported_names) catch return CompilationError.OutOfMemory;
     const exported_data = a.alloc(CodeExcerpt.DataItem, host_visible.items.len) catch return CompilationError.OutOfMemory;
     for (host_visible.items, exported_data) |item, *owned| owned.* = CodeExcerpt.renamedData(a, item, &exported_names) catch return CompilationError.OutOfMemory;
     const helper_aliases = a.alloc(UnitPieces.HelperAlias, static_rc_helpers.len) catch return CompilationError.OutOfMemory;
@@ -1578,6 +1580,7 @@ fn compilePiecesWithCodeGen(
             .identity = identity,
         };
     }
+    const distinct_names = distinct_data.toOwnedSlice() catch return CompilationError.OutOfMemory;
     // The host-visible constants share the catalog's payload bytes, so the
     // pieces retain its owner, and they retain the exports' keeper, which
     // keeps the exports alive for the caller as long as the pieces
@@ -1593,6 +1596,7 @@ fn compilePiecesWithCodeGen(
         .exported_data = exported_data,
         .data_owners = data_owners,
         .helper_aliases = helper_aliases,
+        .distinct_data = distinct_names,
     };
 }
 
