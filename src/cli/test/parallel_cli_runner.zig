@@ -9525,7 +9525,12 @@ fn customIssue14415SignalEndsChild(
         // does nothing to a process that is running already.
         waited_ms = 0;
         while (true) : (waited_ms += 20) {
-            posix.kill(-roc_pid, .CONT) catch |err| if (err == error.ProcessNotFound) break;
+            posix.kill(-roc_pid, .CONT) catch |err| switch (err) {
+                error.ProcessNotFound => break,
+                // Darwin reports this while the last one waits to be reaped.
+                error.PermissionDenied => {},
+                error.Unexpected => return customInfraFailure(allocator, timer, "failed to look for the processes of roc", .{}),
+            };
             if (waited_ms >= grace_ms) {
                 child_survived.* = true;
                 break;
