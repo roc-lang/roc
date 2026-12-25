@@ -434,7 +434,7 @@ pub const Generalizer = struct {
                 try var_pool.addVarToRank(ranked.var_, word.rank);
             } else {
                 // Safe to generalize
-                try self.store.setDescRank(ranked.desc_idx, Rank.generalized);
+                try self.store.quantifyClass(ranked.desc_idx);
             }
         }
 

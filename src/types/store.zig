@@ -150,12 +150,22 @@ const TagTailClosingEntry = struct {
     closing: TagTailClosing,
 };
 
-/// Watched class kinds. Changing one or relinking one of its slots advances
-/// the generation for every consumer; a rank or flag write changes no kind.
+/// Whether a class is an uncommitted record or tag tail that no boundary has
+/// quantified.
+inline fn openUncommittedTail(word: Desc.Word) bool {
+    return word.rank != .generalized and word.uncommittedTail();
+}
+
+/// Watched classes. Changing one's kind, committing one that is an uncommitted
+/// row tail, or relinking one of its slots advances the generation for every
+/// consumer; a rank or any other flag write does not. A boundary quantifying a
+/// watched uncommitted tail is counted apart (`tails_quantified`), so it ends
+/// no read of a class's kind.
 const ClassWatch = struct {
     watched: std.DynamicBitSetUnmanaged = .{},
     watched_list: std.ArrayListUnmanaged(u32) = .empty,
     generation: u64 = 0,
+    tails_quantified: u64 = 0,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
 
@@ -165,9 +175,16 @@ const ClassWatch = struct {
     }
 
     fn noteWrite(self: *ClassWatch, desc_idx: DescStore.Idx) void {
-        if (self.stale) return;
+        if (self.isWatched(desc_idx)) self.advance();
+    }
+
+    fn noteQuantifiedTail(self: *ClassWatch, desc_idx: DescStore.Idx) void {
+        if (self.isWatched(desc_idx)) self.tails_quantified += 1;
+    }
+
+    fn isWatched(self: *const ClassWatch, desc_idx: DescStore.Idx) bool {
         const index: u32 = @backingInt(desc_idx);
-        if (index < self.watched.bit_length and self.watched.isSet(index)) self.advance();
+        return !self.stale and index < self.watched.bit_length and self.watched.isSet(index);
     }
 
     fn invalidateAll(self: *ClassWatch) void {
@@ -2034,7 +2051,8 @@ pub const Store = struct {
         // whole row that keeps the class an empty tag union must carry it.
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
-        if (self.descs.getWord(idx).kind != row.word.kind) self.class_watch.noteWrite(idx);
+        const old_word = self.descs.getWord(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -2055,6 +2073,7 @@ pub const Store = struct {
     /// `setDescWord` without the frozen-class guard, for freezing and thawing.
     inline fn setDescWordUnguarded(self: *Self, comptime family: WriteFamily, idx: DescStore.Idx, word: Desc.Word) Allocator.Error!void {
         std.debug.assert(word.kind == self.descs.getWord(idx).kind and word.literal() == self.descs.getWord(idx).literal());
+        std.debug.assert(word.uncommittedTail() == self.descs.getWord(idx).uncommittedTail());
         try self.journalDescWrite(family, idx);
         self.descs.setWord(idx, word);
     }
@@ -2084,21 +2103,34 @@ pub const Store = struct {
         for (vars) |var_| try self.settled_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
     }
 
-    /// A change of content kind, an occurrence leaving its class, or rollback
-    /// invalidates every kind read made under the previous generation.
-    pub fn watchClassKind(self: *Self, class: DescStore.Idx) Allocator.Error!void {
+    /// Watch a class's kind and, for an uncommitted row tail, that it is not
+    /// committed. A change of either, an occurrence leaving the class, or
+    /// rollback invalidates every such read made under the previous
+    /// generation. A read that also needs an uncommitted tail to be
+    /// unquantified compares `watchedTailsQuantified` too.
+    pub fn watchClass(self: *Self, class: DescStore.Idx) Allocator.Error!void {
         try self.class_watch.watch(self.gpa, class);
     }
 
-    /// The generation under which the watched kinds are still valid.
+    /// The generation under which reads of the watched classes are still valid.
     pub fn watchedClassGeneration(self: *const Self) u64 {
         return self.class_watch.generation;
+    }
+
+    /// How many uncommitted tails boundaries have quantified while watched.
+    pub fn watchedTailsQuantified(self: *const Self) u64 {
+        return self.class_watch.tails_quantified;
     }
 
     /// Whether a checking scan recorded `var_`'s class as settled (see
     /// `markSettled`). This scan hint is discarded when checking seals the store.
     pub fn isSettled(self: *const Self, var_: Var) bool {
-        return self.settled_descs.contains(self.resolveVar(var_).desc_idx);
+        return self.isSettledClass(self.resolveVar(var_).desc_idx);
+    }
+
+    /// `isSettled` for a class whose descriptor the caller already resolved.
+    pub fn isSettledClass(self: *const Self, desc_idx: DescStore.Idx) bool {
+        return self.settled_descs.contains(desc_idx);
     }
 
     /// Record the class of each of `vars` as reaching no function type. The
@@ -3151,7 +3183,8 @@ pub const Store = struct {
     /// transparent; a known non-row is rejected by the annotation checker. A
     /// flex that must stay a record row keeps that requirement: relating it
     /// to the tag row's other uses reports the conflict. A rigid can hold
-    /// both, and checking rejects the tag row (`validateSettledValueRows`).
+    /// both; an annotation that writes one variable after both kinds of `..`
+    /// is reported where it writes the second (`Check.requireAnnotatedRowExtKind`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3189,8 +3222,9 @@ pub const Store = struct {
     /// Aliases are transparent. An uncommitted record tail is a record row
     /// already, and a flex that must stay a tag row keeps that requirement:
     /// relating it to the record's other uses reports the conflict. A rigid
-    /// can hold both, and checking rejects the tag row
-    /// (`validateSettledValueRows`).
+    /// can hold both; an annotation that writes one variable after both kinds
+    /// of `..` is reported where it writes the second
+    /// (`Check.requireAnnotatedRowExtKind`).
     pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireRecordRowWith(.plain, target_var);
     }
@@ -4087,8 +4121,22 @@ pub const Store = struct {
         var word = self.descs.getWord(desc_idx);
         // A frozen class is ground, so no rank changes what it means.
         if (word.flags().frozen) return;
+        // Only a boundary quantifies an uncommitted tail (`quantifyClass`).
+        std.debug.assert(rank != .generalized or !openUncommittedTail(word));
         word.rank = rank;
         try self.setDescWord(family, desc_idx, word);
+    }
+
+    /// Quantify a class at its definition's boundary: set its rank to
+    /// `generalized`.
+    pub inline fn quantifyClass(self: *Self, desc_idx: DescStore.Idx) Allocator.Error!void {
+        self.debugAssertUnsealed();
+        var word = self.descs.getWord(desc_idx);
+        // A frozen class is ground, so no rank changes what it means.
+        if (word.flags().frozen) return;
+        if (word.uncommittedTail()) self.class_watch.noteQuantifiedTail(desc_idx);
+        word.rank = .generalized;
+        try self.setDescWord(.plain, desc_idx, word);
     }
 
     // generalization marks //
