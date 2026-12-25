@@ -4914,6 +4914,22 @@ pub fn build(b: *std.Build) void {
 
     // Build-helper unit tests: test_harness.zig and stack_probe.zig are only
     // consumed as module imports by executables, so they need their own test root.
+    // `worker_pool_test.zig` runs the harness's process pool in a program of its
+    // own, because on Windows the pool starts copies of the running program.
+    const worker_pool_fixture_exe = b.addExecutable(.{
+        .name = "worker_pool_fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/worker_pool_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "test_harness", .module = createTestHarnessModule(b, roc_modules) },
+            },
+        }),
+    });
+    const worker_pool_test_options = b.addOptions();
+    worker_pool_test_options.addOptionPathUntracked("fixture_path", worker_pool_fixture_exe.getEmittedBin());
     const build_helpers_test = b.addTest(.{
         .name = "build_helpers",
         .root_module = b.createModule(.{
@@ -4924,6 +4940,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "collections", .module = roc_modules.collections },
                 .{ .name = "build_options", .module = roc_modules.build_options },
+                .{ .name = "worker_pool_test_options", .module = worker_pool_test_options.createModule() },
             },
         }),
         .filters = test_filters,
@@ -4932,6 +4949,7 @@ pub fn build(b: *std.Build) void {
         .step_suffix = "build-helpers",
         .description = "Run build-helper Zig unit tests",
         .compile = build_helpers_test,
+        .deps = &.{&worker_pool_fixture_exe.step},
     });
 
     // CLI runner unit tests: parallel_cli_runner.zig is an executable root, so
