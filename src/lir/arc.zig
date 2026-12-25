@@ -5935,6 +5935,14 @@ const Inserter = struct {
             } else if (stmt == .assign_low_level) {
                 if (self.spanContainsAlias(stmt.assign_low_level.args, &aliases)) return null;
                 cursor = stmt.assign_low_level.next;
+            } else if (stmt == .dyn) {
+                // A dynamic operation that names no alias of the root, such
+                // as an erased call that computes another argument, does not
+                // mention the container.
+                for (try self.dynOperands(self.store.stmtRow(stmt.dyn.data))) |operand| {
+                    if (aliases.contains(operand)) return null;
+                }
+                cursor = stmt.dyn.next;
             } else if (stmt == .assign_call) {
                 const args = self.store.getLocalSpan(stmt.assign_call.args);
                 var carrier_position: ?usize = null;
@@ -8762,10 +8770,9 @@ const Inserter = struct {
 
     fn fieldRestitutionForEmission(self: *const Inserter, stmt: LIR.CFStmtId, position: usize) ?arc_dismantle.FieldRestitutionArg {
         const receipt = self.dismantles.fieldRestitutionArg(stmt, position) orelse return null;
-        // An ownership-complete projection transfers the root unit. Treating
-        // that same read as a partial field take would publish two receipts
-        // for one call position and restore the same committed place twice.
-        if (self.dismantles.completeTakeRoot(receipt.projection) != null) return null;
+        // An ownership-complete projection transfers the root unit, so
+        // dismantle analysis records no partial-field receipt for its read.
+        std.debug.assert(self.dismantles.completeTakeRoot(receipt.projection) == null);
         if (self.dismantles.ownedOnlyContainerOf(receipt.place.root) != null and
             !self.ownership.overridesOwned(receipt.place.root)) return null;
         // A tag-union container's fields are numbered in its payload view,
@@ -22633,6 +22640,74 @@ test "RC field takes through a nested complete projection whose outer read repea
     try testing.expectEqual(first_middle, second_projection_stmt.assign_ref.op.source);
 }
 
+test "RC field death keeps a union field a later owned complete read folds into a taking read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A record of a scalar and a union whose second variant carries a record
+    // of a list and a string. A match on the union takes the list out of
+    // the payload into a join parameter; after the join the union is read
+    // again, owned because it is moved into the result, and so is the
+    // scalar. The second union read is materialized as an owned alias of
+    // the first, which retains the stored union at its definition, so the
+    // record observes the union there and must not release it in the
+    // match's arms although it still reads the scalar afterwards.
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .str },
+    });
+    const tagged_layout = try f.layouts.putTagUnion(&.{ .str, payload_layout });
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .i64 },
+        .{ .index = 1, .layout = tagged_layout },
+    });
+    const result_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = tagged_layout },
+        .{ .index = 1, .layout = .i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+    const record = try f.local(record_layout);
+    const first_union = try f.local(tagged_layout);
+    const discriminant = try f.local(.u32);
+    const payload = try f.local(payload_layout);
+    const taken = try f.local(f.list_i64);
+    const empty = try f.local(f.list_i64);
+    const parts = try f.local(f.list_i64);
+    const second_union = try f.local(tagged_layout);
+    const scalar = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(result);
+    const make_result = try f.assignStruct(result, &.{ second_union, scalar, parts }, ret);
+    const read_scalar = try f.assignRefField(scalar, record, 0, make_result);
+    const project_again = try f.assignRefField(second_union, record, 1, read_scalar);
+    const jump = struct {
+        fn to(fix: *ArcTest, id: LIR.JoinPointId) Allocator.Error!LIR.CFStmtId {
+            return fix.store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
+        }
+    }.to;
+    const take_arm = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(first_union, 1, 1),
+        .next = try f.assignRefField(taken, payload, 0, try f.setLocal(parts, taken, .initialize_join_param, try jump(&f, join_id))),
+    } }, .test_fixture);
+    const empty_arm = try f.assignList(empty, &.{}, try f.setLocal(parts, empty, .initialize_join_param, try jump(&f, join_id)));
+    const branch = try f.switchStmt(discriminant, take_arm, empty_arm, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, first_union, branch);
+    const project_first = try f.assignRefField(first_union, record, 1, read_discriminant);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{parts}),
+        .body = project_again,
+        .remainder = project_first,
+    } }, .test_fixture);
+    const body = try f.assignCall(record, &.{}, join);
+    _ = try f.addProc(&.{}, body, result_layout);
+
+    try f.run();
+}
+
 test "RC repeated union projections keep their field across a result join" {
     // `model.map(first)` and later `model.map(second)` over a captured
     // `[Fixed(record), Varies(Str)]`: the first match lends the record to
@@ -23702,33 +23777,34 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
     const base_proc_count = f.store.procSpecCount();
     try f.run();
 
-    // The public recursive entry still borrows its external argument. The
-    // borrowed result backed by a locally created lender instead materializes
-    // a unit and moves it into one mandatory owned variant, whose recursive
-    // edge targets itself with no cleanup after the call.
-    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
-    const owned_variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
+    // The borrowed result backed by a locally created lender materializes a
+    // unit the recursive tail call must hand over, so the procedure's own
+    // signature owns that position rather than gaining an owned copy of its
+    // body. Its recursive edge targets itself with no cleanup after the
+    // call.
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    const solved: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(recurse).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.owned, solved.paramMode(0));
     const base_switch = f.walkToSwitch(f.store.getProcSpecImmediate(recurse).body.get().?);
     const base_borrow_call = f.walkToDirectCall(base_switch.default_branch);
     try testing.expectEqual(identity, base_borrow_call.proc);
     const base_call = f.walkToDirectCall(base_borrow_call.next);
-    try testing.expectEqual(owned_variant, base_call.proc);
-    const variant_switch = f.walkToSwitch(f.store.getProcSpecImmediate(owned_variant).body.get().?);
-    const variant_borrow_call = f.walkToDirectCall(variant_switch.default_branch);
-    try testing.expectEqual(identity, variant_borrow_call.proc);
-    const variant_call = f.walkToDirectCall(variant_borrow_call.next);
-    try testing.expectEqual(owned_variant, variant_call.proc);
-    const after_variant_call = f.store.getCFStmt(variant_call.next);
-    try testing.expect(after_variant_call == .ret and after_variant_call.ret.value == variant_call.target);
-    try f.expectReachableRcBefore(variant_switch.default_branch, .decref, text, .ret);
-    // The owned variant releases its entry value on either branch: at the
-    // base return, or before the recursive tail edge replaces its frame.
+    try testing.expectEqual(recurse, base_call.proc);
+    const after_base_call = f.store.getCFStmt(base_call.next);
+    try testing.expect(after_base_call == .ret and after_base_call.ret.value == base_call.target);
+    try f.expectReachableRcBefore(base_switch.default_branch, .decref, text, .ret);
+    // The procedure releases its entry value on either branch: at the base
+    // return, or before the recursive tail edge replaces its frame.
     try f.expectRc(text, 0, 2, 0);
-    // Both emitted recursive bodies retain the borrowed identity result into
-    // its tail-call unit and release the SCC-local lender before the edge.
-    try f.expectRc(next_text, 2, 0, 0);
-    try f.expectRc(local_lender, 0, 2, 0);
-    try f.expectRc(value, 0, 1, 0);
+    // The recursive body retains the borrowed identity result into its
+    // tail-call unit and releases the SCC-local lender before the edge.
+    try f.expectRc(next_text, 1, 0, 0);
+    try f.expectRc(local_lender, 0, 1, 0);
+    // The caller reads its string after the call, so it retains the unit it
+    // hands over and releases its own after that read.
+    try f.expectRc(value, 1, 1, 0);
 }
 
 test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {

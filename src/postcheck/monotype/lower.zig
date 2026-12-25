@@ -26551,8 +26551,6 @@ const BodyContext = struct {
         equality_expansion_stack: collections.DenseMap(Type.TypeId, void),
         /// Structural hash types currently being expanded in this context.
         hash_expansion_stack: collections.DenseMap(Type.TypeId, void),
-        /// Cursors on the current path of a structural codec support check.
-        codec_support_path: std.AutoHashMap(CheckedCodecCursorKey, void),
         inspect_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         equality_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
         hash_defs: std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry),
@@ -26563,7 +26561,6 @@ const BodyContext = struct {
             return .{
                 .equality_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
                 .hash_expansion_stack = collections.DenseMap(Type.TypeId, void).init(allocator),
-                .codec_support_path = std.AutoHashMap(CheckedCodecCursorKey, void).init(allocator),
                 .inspect_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .equality_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
                 .hash_defs = std.AutoHashMap(GeneratedHelperDefAddress, DraftGeneratedHelperDefEntry).init(allocator),
@@ -26580,7 +26577,6 @@ const BodyContext = struct {
             self.inspect_defs.deinit();
             self.hash_expansion_stack.deinit();
             self.equality_expansion_stack.deinit();
-            self.codec_support_path.deinit();
         }
     };
 
@@ -52860,14 +52856,21 @@ const BodyContext = struct {
             if (!try self.graph.typeIsResolved(request_node)) {
                 try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(ty));
             }
+            // Every root of the constant at this type holds one value, so
+            // the read takes the first whose value this program has: stored,
+            // or evaluated by this program. A root of a module whose
+            // evaluation comes after this program's (an app's root, read by
+            // the platform's evaluation) has neither.
+            var found_root = false;
             for (self.builder.literalArgumentRootIndex().instanceRootsOf(.{ .module = view.key.bytes, .node = @backingInt(constant), .kind = .constant_instance })) |candidate| {
                 const root_view = &self.builder.moduleViews()[candidate.view];
                 const argument = root_view.compile_time_roots.root(candidate.root).literal_argument orelse Common.invariant("a constant instance index entry named a root that is no instance");
-                const root_ty = try self.constantInstanceRootMono(root_view, argument);
+                const root_ty = try self.literalArgumentRootMono(root_view, argument);
                 if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+                found_root = true;
                 if (try self.readConstantInstanceRoot(root_view, candidate.root, request_node)) |restored| return restored;
-                Common.invariant("a polymorphic constant's instance root is not evaluated before a program that reads it");
             }
+            if (found_root) Common.invariant("no instance root of a polymorphic constant at a read's type is evaluated before a program that reads it");
         }
         return switch (read) {
             .open_inspect_override => null,
@@ -52875,13 +52878,14 @@ const BodyContext = struct {
         };
     }
 
-    /// The Monotype of the type of a polymorphic constant's instance root
-    /// `argument` of `view`. A sealed root's type still names the variables
-    /// no use fixes (design.md "Literal Arguments"); each takes the one type
-    /// Monotype gives an unresolved checked variable, as it does in the
-    /// root's own request and in every reading body's relation freeze. Any
-    /// other root's type is closed.
-    fn constantInstanceRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
+    /// The Monotype of the type of `literal_argument` root `argument` of
+    /// `view`: a polymorphic constant's instance, or a literal's conversion.
+    /// A sealed root's type still names the variables no use fixes
+    /// (design.md "Literal Arguments"); each takes the one type Monotype
+    /// gives an unresolved checked variable, as it does in the root's own
+    /// request and in every reading body's relation freeze. Any other root's
+    /// type is closed.
+    fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
         if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
     }
@@ -52897,7 +52901,7 @@ const BodyContext = struct {
             // closed type, which the read relates to its request as a read
             // of a monomorphic constant's stored value does.
             .const_node => |node| blk: {
-                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(root_view, argument)));
+                const stored_node = try self.relateCheckedNodeToProducedValue(request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(root_view, argument)));
                 try relateRequestComponent(self.graph, request_node, stored_node);
                 break :blk if (root_view.const_store.imageOf(node)) |image|
                     try self.restoredRootImage(root_view, node, image, argument.ty, stored_node)
@@ -52949,7 +52953,7 @@ const BodyContext = struct {
             .discarded, .expect, .runtime => false,
         };
         if (!readable) return null;
-        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.constantInstanceRootMono(self.view, argument)));
+        try relateRequestComponent(self.graph, request_node, try self.graph.importMonoIndependent(try self.literalArgumentRootMono(self.view, argument)));
         return try self.readConstantInstanceRoot(self.view, root_id, request_node);
     }
 
@@ -57172,8 +57176,7 @@ const BodyContext = struct {
         const kind = specializedLiteralKind(site);
         const candidates = self.builder.literalArgumentRootIndex().storedRootsOf(.{ .module = self.view.key.bytes, .node = site.node, .kind = kind });
         if (candidates.len == 0) return null;
-        if (!try self.graph.typeIsResolved(value_node)) return null;
-        const ty = try self.activeTypeFromNode(value_node);
+        const ty = (try self.literalArgumentLookupType(value_node)) orelse return null;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const root = view.compile_time_roots.root(candidate.root);
@@ -57182,8 +57185,9 @@ const BodyContext = struct {
                 .const_node => |stored| stored,
                 .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => Common.invariant("a literal argument root index entry named a root with no stored value"),
             };
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
+            const root_ty = try self.literalArgumentRootMono(view, argument);
             if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(value_node, ty);
             if (@import("builtin").mode == .debug) try self.assertLiteralArgumentValuesAgree(candidates, view, node, ty);
             const restored = if (view.const_store.imageOf(node)) |image| try self.restoredRootImage(view, node, image, argument.ty, value_node) else switch (view.const_store.get(node)) {
                 // The root's conversion failed and the root reported it in
@@ -57313,16 +57317,36 @@ const BodyContext = struct {
         const literal = expr_id.rawNode() orelse Common.invariant("a converted literal had no CIR node");
         const candidates = self.builder.literalArgumentRootIndex().validatingRootsOf(.{ .module = self.view.key.bytes, .node = literal, .kind = kind });
         if (candidates.len == 0) return false;
-        if (!try self.graph.typeIsResolved(node)) return false;
-        const ty = try self.activeTypeFromNode(node);
+        const ty = (try self.literalArgumentLookupType(node)) orelse return false;
         for (candidates) |candidate| {
             const view = &self.builder.moduleViews()[candidate.view];
             const argument = view.compile_time_roots.root(candidate.root).literal_argument orelse
                 Common.invariant("a validating literal argument root index entry named a root that converts no literal");
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
-            if (root_ty == ty or try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) return true;
+            const root_ty = try self.literalArgumentRootMono(view, argument);
+            if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
+            try self.takeLiteralArgumentLookupType(node, ty);
+            return true;
         }
         return false;
+    }
+
+    /// The type a literal at `node` matches `literal_argument` roots at: its
+    /// resolved type, or, when its only open cells are ones relation freeze
+    /// closes to a default they declare, the type they close to. Each such
+    /// variable is decided (design.md "Decided Variables"), and checking
+    /// sealed a root converting the literal there at the same type. Null
+    /// while other evidence is still open.
+    fn literalArgumentLookupType(self: *BodyContext, node: NodeId) Allocator.Error!?Type.TypeId {
+        if (try self.graph.typeIsResolved(node)) return try self.activeTypeFromNode(node);
+        if (try self.graph.typeIsSpecializationChoiceDefaultable(node)) return try self.graph.specializationChoiceTypeViewForNode(node);
+        return null;
+    }
+
+    /// Give the live cells of `node` the type `ty` a root matched it at
+    /// (`literalArgumentLookupType`), before the literal is read there.
+    fn takeLiteralArgumentLookupType(self: *BodyContext, node: NodeId, ty: Type.TypeId) Allocator.Error!void {
+        if (try self.graph.typeIsResolved(node)) return;
+        try relateRequestComponent(self.graph, node, try self.graph.importMonoIndependent(ty));
     }
 
     /// Every root converting one literal at one type stores one value.
@@ -57336,7 +57360,7 @@ const BodyContext = struct {
         for (candidates) |candidate| {
             const other_view = &self.builder.moduleViews()[candidate.view];
             const other = other_view.compile_time_roots.root(candidate.root);
-            const other_ty = try self.closedCheckedMonoOf(other_view, other.literal_argument.?.ty);
+            const other_ty = try self.literalArgumentRootMono(other_view, other.literal_argument.?);
             if (other_ty != ty and !try self.typeStore().typeEql(self.nameStore(), other_ty, ty)) continue;
             if (!try view.const_store.graphEql(self.allocator, node, other_view.const_store, other.payload.const_node))
                 Common.invariant("two literal argument roots converting one literal at one type stored different values");
@@ -62393,9 +62417,7 @@ const BodyContext = struct {
         const runtime_arg_tys = TypeSpanReader.of(self.typeStore(), runtime_fn.args);
         if (runtime_arg_tys.len != 1) Common.invariant("structural parser runtime function must have one state argument");
 
-        if (!try self.codecFieldTypeIsSupported(.parser, shape_ty, root_cursor, true, false)) {
-            Common.invariant("structural parser dispatcher was not a supported structural type");
-        }
+        try self.assertCodecTypeIsSupported(.parser, shape_ty, root_cursor, "structural parser dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -62501,7 +62523,7 @@ const BodyContext = struct {
         defer self.allocator.free(runtime_arg_tys);
         if (runtime_arg_tys.len != 2) Common.invariant("structural encoder_for runtime function must have value and state arguments");
 
-        if (!try self.codecFieldTypeIsSupported(.encoder, shape_ty, root_cursor, true, false)) Common.invariant("structural encoder_for dispatcher was not a supported structural type");
+        try self.assertCodecTypeIsSupported(.encoder, shape_ty, root_cursor, "structural encoder_for dispatcher was not a supported structural type");
 
         const encoding_value = self.preLoweredOperandAt(pre_lowered, 0) orelse
             try arg_ctx.lowerDispatchOperandAtType(plan_args[0], arg_tys.get(0));
@@ -64828,25 +64850,19 @@ const BodyContext = struct {
         };
     }
 
-    /// A pending step of a codec support check: a type/cursor to check, or a
-    /// cursor key to take back off `codec_support_path` once its components
-    /// pass. A cursor already on the path is assumed supported, which closes
-    /// recursive types. An encoder's `field` is a record field type whose
-    /// payload type is read when the check reaches it.
+    /// A type and cursor a codec support check has still to look at. An
+    /// encoder's `field` is a record field type whose payload type is read
+    /// when the check reaches it.
     const CodecSupportStep = union(enum) {
         check: struct { ty: Type.TypeId, cursor: CheckedCodecCursor, enter_contract: bool = false, allow_missing: bool = false },
         field: struct { ty: Type.TypeId, cursor: CheckedCodecCursor },
-        leave: CheckedCodecCursorKey,
     };
 
-    /// Take every cursor the unfinished steps hold back off the support path.
-    fn abandonCodecSupportCheck(self: *BodyContext, pending: []const CodecSupportStep) void {
-        const helpers = self.generated_helpers orelse return;
-        for (pending) |step| switch (step) {
-            .leave => |key| _ = helpers.codec_support_path.remove(key),
-            .check, .field => {},
-        };
-    }
+    /// The cursors a codec support check has reached, by whether a parsed
+    /// value may be missing there. Each is looked at once: the check ends at
+    /// the first unsupported type, so a cursor reached again is supported or
+    /// is still being looked at, which closes recursive types.
+    const CodecSupportSeen = std.AutoHashMap(struct { cursor: CheckedCodecCursorKey, may_be_missing: bool }, void);
 
     /// Push `tys` with tuple item cursors so they are checked in order.
     fn pushCodecTupleSupportChecks(
@@ -64891,25 +64907,25 @@ const BodyContext = struct {
         return true;
     }
 
-    /// Whether a structural codec of `kind` supports `(root_ty, root_cursor)`.
-    /// A parser field may be missing exactly when `root_allow_missing` holds.
-    fn codecFieldTypeIsSupported(
+    /// Debug-only check that a structural codec of `kind` supports every type
+    /// reachable from `(root_ty, root_cursor)`, entering the root's contract.
+    /// Checking permits a structural codec only for such a type.
+    fn assertCodecTypeIsSupported(
         self: *BodyContext,
         comptime kind: CodecKind,
         root_ty: Type.TypeId,
         root_cursor: CheckedCodecCursor,
-        root_enter_contract: bool,
-        root_allow_missing: bool,
-    ) Allocator.Error!bool {
-        const helpers = try self.ensureGeneratedHelpers();
+        comptime message: []const u8,
+    ) Allocator.Error!void {
+        if (!std.debug.runtime_safety) return;
+        var seen = CodecSupportSeen.init(self.allocator);
+        defer seen.deinit();
         var pending = std.ArrayList(CodecSupportStep).empty;
         defer pending.deinit(self.allocator);
-        errdefer self.abandonCodecSupportCheck(pending.items);
         try pending.append(self.allocator, .{ .check = .{
             .ty = root_ty,
             .cursor = root_cursor,
-            .enter_contract = root_enter_contract,
-            .allow_missing = root_allow_missing,
+            .enter_contract = true,
         } });
         while (pending.pop()) |step| {
             const check_step: @FieldType(CodecSupportStep, "check") = switch (step) {
@@ -64924,17 +64940,9 @@ const BodyContext = struct {
                             field.cursor,
                     },
                 },
-                .leave => |key| {
-                    _ = helpers.codec_support_path.remove(key);
-                    continue;
-                },
             };
-            if (!try self.stepCodecFieldSupport(kind, &pending, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) {
-                self.abandonCodecSupportCheck(pending.items);
-                return false;
-            }
+            if (!try self.stepCodecFieldSupport(kind, &pending, &seen, check_step.ty, check_step.cursor, check_step.enter_contract, check_step.allow_missing)) Common.invariant(message);
         }
-        return true;
     }
 
     /// Check `(raw_ty, raw_cursor)` itself, pushing its components; false when
@@ -64943,6 +64951,7 @@ const BodyContext = struct {
         self: *BodyContext,
         comptime kind: CodecKind,
         pending: *std.ArrayList(CodecSupportStep),
+        seen: *CodecSupportSeen,
         raw_ty: Type.TypeId,
         raw_cursor: CheckedCodecCursor,
         enter_contract: bool,
@@ -64972,14 +64981,8 @@ const BodyContext = struct {
                 may_be_missing = false;
             }
         }
-        const helpers = self.generated_helpers.?;
-        const cursor_key = try cursor.key(self.allocator);
-        if (helpers.codec_support_path.contains(cursor_key)) return true;
-        try helpers.codec_support_path.put(cursor_key, {});
-        pending.append(self.allocator, .{ .leave = cursor_key }) catch |err| {
-            _ = helpers.codec_support_path.remove(cursor_key);
-            return err;
-        };
+        const reached = try seen.getOrPut(.{ .cursor = try cursor.key(self.allocator), .may_be_missing = may_be_missing });
+        if (reached.found_existing) return true;
         // An encoder never runs on a value of a proven-uninhabited type: the
         // checker discharged that dispatch as statically unreachable
         // (`unpinnedDispatchResolution`), and the enclosing tag union gives
