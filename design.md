@@ -8235,13 +8235,23 @@ A use whose instance no edge names (a frame that derives its literal
 arguments from its types, a dictionary entry) reads the root of some module
 holding that constant at that closed type (`Program.constantInstance`,
 Monotype's instance index): every root of one constant at one type holds
-one value, so the read takes the first such root whose value the reading
-program has, stored or evaluated by that program. A root of a module whose
-evaluation comes later has neither: the platform's evaluation, which runs
-before the app's, passes over the app's root of a platform constant the app
-also reads at that type. Under `.boxy` a program can lower code reading an
-instance none of whose roots has a value there; that read's callable is the
-root's entry wrapper, which computes the instance where the code is reached.
+one value, so the read takes a root whose value the reading program has,
+stored or evaluated by that program. A root of a module whose evaluation
+comes later has neither: the platform's evaluation, which runs before the
+app's, passes over the app's root of a platform constant the app also reads
+at that type. Under `.boxy` a program can lower code reading an instance
+none of whose roots has a value there; that read's callable is the root's
+entry wrapper, which computes the instance where the code is reached. Among
+the roots a read could take, Boxy chooses by the modules' checked identities
+alone, never by the order a program lists its modules in: the constant's own
+module's root, otherwise the root of the module with the least checked key.
+The root a compile-time program reads can lie in a module importing the
+module whose value it computes (an app reading a library's constant at the
+type the library reads it at), so a stored function value names such an
+instance by its constant and type, never by the root
+(`stored_fn.Tag.constant_instance`), and a lowering restoring it reads the
+root its own modules hold. The storing module's import closure always holds
+one, since the closed use the instance came from lies in it.
 
 An instance root's value is stored whatever it holds: an image for data, and
 nodes for a value holding a function. The evaluator of the compilation's own
@@ -16235,8 +16245,12 @@ residual (Row Subsumption), and a row whose extension an annotation bounds
 (an annotated local or top-level value's row, Value Rows: Uses Share One
 Row), which the unifier refuses to extend, so relating it to a wider result
 would be a mismatch. Neither has a residual dependency. The composed result's
-own tail is never such a source: it is the destination. The body's own result
-follows the same rule. A host-boundary row is the exception: it never widens,
+own tail is never such a source: it is the destination. A contribution with
+tags whose row ends in that destination tail itself (an annotation that writes
+the same `..others` in a callback's error row and in the result's) is included
+by its heads alone as well: its residual is already the result's, and
+equating the rows would forbid the result any tag the source lacks. The body's
+own result follows the same rule. A host-boundary row is the exception: it never widens,
 so it is related whole, and a result wider than it is a mismatch (Row Joins).
 This inclusion is the whole of what widens a `Try`'s error row, and it happens
 only at a `?`: no other relation descends into the arguments of `Try`, which
@@ -21594,10 +21608,14 @@ is filed per strategy only because of its stored images, Stored Images).
   polymorphic constant's instance at such a type is a sealed root too, and
   reads restore it: a constant is never `.unbound`. Monotype relates such
   a read to the root's type with each variable no use fixes at the one type
-  it gives an unresolved checked variable (`constantInstanceRootMono`),
+  it gives an unresolved checked variable (`literalArgumentRootMono`),
   which is the type the root's own request lowers to and the one a reading
   body's relation freeze gives the same variable; measuring it as a closed
-  type would find none. A
+  type would find none. A literal whose node still has open cells that
+  relation freeze closes to their declared default matches a sealed
+  conversion root the same way, at the type they close to
+  (`literalArgumentLookupType`), and its cells take that type before the
+  literal is read. A
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.
