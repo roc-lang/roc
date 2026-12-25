@@ -17698,11 +17698,13 @@ have seven states and 42 requirements, and 1,956 paths through them. An edge
 whose counterpart was rejected, or whose types are only equal to another's up
 to renaming, selects its own target. When the two differ only where a variable
 is still unsolved, another relation may solve it and make them the same, so the
-edge is held back (`holdDispatchSelection`). Held edges are released one at a
-time, the longest held first, each once the queue has nothing else to process
-and, before a definition's boundary, once every unchecked method the definition
+edge is held back (`holdDispatchSelection`) until the boundary of the definition
+or inner lambda it belongs to: a call's own arguments are checked after its
+method is selected, and anything later in the body can solve a type too. There,
+held edges are released one at a time, the longest held first, each once the
+queue has nothing else to process and every unchecked method the definition
 dispatches to has been checked. A released edge that still differs selects its
-own target. Every held edge is released before its boundary defaults a literal
+own target. The boundary releases every held edge before it defaults a literal
 or generalizes, so holding one changes only the order in which targets are
 selected.
 
