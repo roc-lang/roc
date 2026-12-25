@@ -24639,6 +24639,36 @@ test "classifyNativeRunTermination preserves signal termination" {
     try testing.expectEqual(@as(std.posix.SIG, @fromBackingInt(@intCast(11))), result.signal);
 }
 
+test "issue 11899: a unit's hosted import crashes when it is called in the compiler's process" {
+    if (comptime !backend.host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var images: LoadedUnitImages = .{ .gpa = allocator };
+    defer images.deinit();
+    try images.bindHostedStubs(arena.allocator(), &.{ "roc_fx_first", "roc_fx_second" });
+
+    var host = eval.RuntimeHost.init(allocator);
+    defer host.deinit();
+    const Call = struct {
+        function: *const fn () callconv(.c) void,
+
+        fn call(self: *@This()) void {
+            @call(.never_tail, self.function, .{});
+        }
+    };
+    var call: Call = .{ .function = @ptrFromInt(images.hosted.get("roc_fx_second").?) };
+    var crash_boundary = host.enterCrashBoundary();
+    defer crash_boundary.deinit();
+    const entered = @import("builtins").in_process_host.enter(host.get_ops(), null);
+    defer @import("builtins").in_process_host.leave(entered);
+    _ = try crash_boundary.run(Call, &call, Call.call);
+    try std.testing.expectEqualStrings(
+        "hosted function `roc_fx_second` is not available while evaluating at compile time",
+        host.crashState().crashed,
+    );
+}
+
 test "check errors determine command failure after work completes" {
     const testing = std.testing;
 

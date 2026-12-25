@@ -9050,6 +9050,26 @@ test "CTFE image demand keeps registration bindings independent of load order" {
     try std.testing.expectEqual(@as(usize, 0), pointer.*);
 }
 
+fn callHostedImportOfImage(function: *const fn () callconv(.c) void) error{}!void {
+    function();
+}
+
+test "issue 11899: a loaded image's hosted import stops at an invariant violation when it is called" {
+    if (comptime boxy_object_code != .image) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const image = try ctfeSelectionTestImage(allocator, "caller", "function_value", "roc_fx_test", false);
+    defer allocator.free(image);
+    var images = BoxyLinkedImages{ .allocator = allocator };
+    defer images.deinit();
+    try images.prepare(&.{
+        .{ .module = @splat(1), .code = .{ .image = .{ .bytes = image, .code_locations = &.{0}, .function_metadata = &.{} } }, .hosted_symbols = &.{"roc_fx_test"} },
+    }, null);
+    const selection = try images.select(allocator, &.{"function_value"}, false, null);
+    defer selection.deinit(allocator);
+    const held: *const *const fn () callconv(.c) void = @ptrFromInt(images.lookup("function_value").?);
+    try base.death_test.expectPanic("compile-time code called a hosted function", callHostedImportOfImage, .{held.*});
+}
+
 test "CTFE native emission uses worker callbacks and retains reusable code without its image" {
     if (comptime !backend.host_lir_codegen_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
