@@ -675,7 +675,7 @@ pub fn VariantPair(comptime Operand: type) type {
 ///
 /// ```
 /// Operand, WalkError, Aggregate, TagUnion, List, Entries, Lookup
-/// eqStep(lhs, rhs) WalkError!Step
+/// eqStep(lhs, rhs) WalkError!Step   // inline: both walks below switch on it at once
 /// eqLeaf(lhs, rhs) ?bool   // `eqStep`'s answer for values without parts, null for any others
 /// componentCount(Aggregate) u32
 /// componentOperands(Aggregate, index) WalkError!?OperandPair   // null: padding, which holds no value
@@ -983,7 +983,8 @@ pub fn HashVariant(comptime Operand: type) type {
 ///
 /// ```
 /// Operand, Hasher, WalkError, Aggregate, TagUnion, List, Entries
-/// hashStep(value, hasher) WalkError!Step
+/// hashStep(value, hasher) WalkError!Step   // inline: both walks below switch on it at once
+/// hashLeaf(value, hasher) ?Hasher   // `hashStep`'s answer for values without parts, null for any others
 /// componentCount(Aggregate) u32
 /// componentOperand(Aggregate, index) WalkError!?Operand   // null: padding
 /// variant(TagUnion) WalkError!HashVariant
@@ -1061,7 +1062,7 @@ pub fn HashEval(comptime Ctx: type) type {
                                 value = component;
                                 continue :next;
                             }
-                            hasher = try hashWithin(ctx, levels - 1, component, hasher);
+                            hasher = try partHash(ctx, levels, component, hasher);
                         }
                         return hasher;
                     },
@@ -1084,7 +1085,7 @@ pub fn HashEval(comptime Ctx: type) type {
                                 value = item;
                                 continue :next;
                             }
-                            hasher = try hashWithin(ctx, levels - 1, item, hasher);
+                            hasher = try partHash(ctx, levels, item, hasher);
                         }
                         return hasher;
                     },
@@ -1106,10 +1107,15 @@ pub fn HashEval(comptime Ctx: type) type {
                         value = payload;
                         continue :next;
                     }
-                    hasher = try hashWithin(ctx, levels - 1, payload, hasher);
+                    hasher = try partHash(ctx, levels, payload, hasher);
                 }
                 return hasher;
             }
+        }
+
+        /// Hash a part of a value that `levels` levels may be below.
+        inline fn partHash(ctx: Ctx, levels: u32, part: Operand, hasher: Hasher) Error!Hasher {
+            return ctx.hashLeaf(part, hasher) orelse try hashWithin(ctx, levels - 1, part, hasher);
         }
 
         /// Hash with every unfinished value in `pending`.

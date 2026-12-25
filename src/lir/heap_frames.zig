@@ -17,12 +17,11 @@
 //!
 //! Those segments are for deep values only. The procedure's own body stays
 //! ordinary native recursion, as its **native form**, with one more parameter:
-//! how many more levels may wait in native frames. Each call into the cycle
-//! passes one less, and a native form given none calls the procedure's **deep
-//! form**, which owns a frame stack and runs the segments on it. The number a
-//! walk starts with comes from the sizes of the cycle's locals, so the native
-//! stack a walk uses is bounded by the type. The procedure other code calls
-//! keeps its id and signature and starts a native form with that number.
+//! how many bytes of native frames may still wait. Each call into the cycle
+//! passes that less the caller's own frame, and a native form given less than
+//! its own calls the procedure's **deep form**, which owns a frame stack and
+//! runs the segments on it. The procedure other code calls keeps its id and
+//! signature and starts a native form with a fixed number of bytes.
 //!
 //! The pass runs after ARC and moves values as bytes: a record's slot holds
 //! exactly what the local held, so every reference count, borrow and transfer
@@ -58,11 +57,15 @@ const ProcId = LIR.LirProcSpecId;
 const CompilerCall = @import("arc.zig").CompilerCall;
 const BitSet = std.bit_set.DynamicBitSetUnmanaged;
 
-/// The native stack the locals of a cycle's native forms may take in one walk,
-/// before it continues on a frame stack. Small beside the smallest stack a
-/// thread is commonly given (128 KiB), and enough for a few dozen levels of an
-/// ordinary type.
-const native_walk_bytes: u64 = 32 * 1024;
+/// The native frames one walk of a cycle may have waiting before it continues
+/// on a frame stack. A walk pays more per level beyond this, so it holds the
+/// values programs commonly nest, such as a balanced tree of millions of
+/// items, and it is a small share of the 8 MiB a main thread usually has.
+const native_walk_bytes: u64 = 256 * 1024;
+
+/// What a native frame takes besides its locals: the return address and saved
+/// registers.
+const frame_overhead_bytes: u64 = 64;
 
 /// Rewrite every cycle of compiler-written procedures that follows the
 /// structure of a type. `calls` holds every direct call between procedures
@@ -194,10 +197,11 @@ const Body = struct {
     /// Takes the procedure's arguments and the frame stack; the first segment
     /// of an activation the cycle itself starts.
     entry: ProcId = undefined, // set once every member's segments are known
-    /// The native form, and the deep form it leaves to when no more levels may
-    /// wait in native frames. Set once every member is analyzed; a cycle whose
-    /// frames are too large for one level to wait natively has neither.
+    /// The native form, and the deep form it leaves to when its frame would
+    /// take more room than is left. Set once every member is analyzed; a cycle
+    /// with a frame too large for a walk to start with has neither.
     forms: ?Forms = null,
+    native_bytes: u64 = undefined, // set with `forms`
     nodes: []const Node,
     index_of: collections.DenseMap(CFStmtId, u32),
     /// The body of each join, whose first statement is not a jump, or the
@@ -376,8 +380,12 @@ const Cycle = struct {
         for (self.bodies) |*body| {
             for (0..body.heads.len + 1) |segment| try self.buildSegment(body, @intCast(segment));
         }
-        const levels = self.nativeLevels();
-        if (levels == 0) {
+        var largest: u64 = 0;
+        for (self.bodies) |*body| {
+            body.native_bytes = self.nativeBytes(body);
+            largest = @max(largest, body.native_bytes);
+        }
+        if (largest > native_walk_bytes) {
             for (self.bodies) |*body| try self.buildDeep(body, body.source);
             return;
         }
@@ -388,27 +396,25 @@ const Cycle = struct {
         for (self.bodies) |*body| {
             try self.buildDeep(body, body.forms.?.deep);
             try self.buildNative(body);
-            try self.buildStart(body, levels);
+            try self.buildStart(body);
         }
     }
 
-    /// How many activations of the cycle may wait in native frames at once.
-    fn nativeLevels(self: *const Cycle) u32 {
-        var largest: u64 = 1;
-        for (self.bodies) |*body| {
-            var bytes: u64 = 0;
-            const locals = self.store.getLocalSpan(self.store.getProcSpecImmediate(body.source).frame_locals);
-            for (0..locals.len) |index| {
-                const local = GuardedList.at(locals, index);
-                const size = if (self.store.localDyn(local) != null)
-                    self.layouts.targetUsize().size()
-                else
-                    self.layouts.layoutSize(self.layouts.getLayout(self.store.localLayout(local)));
-                bytes += std.mem.alignForward(u64, size, 8);
-            }
-            largest = @max(largest, bytes);
+    /// The bytes a native activation of `body` is counted as. A backend may
+    /// give locals that are never live together the same bytes, so its frame
+    /// can be smaller.
+    fn nativeBytes(self: *const Cycle, body: *const Body) u64 {
+        var bytes = frame_overhead_bytes;
+        const locals = self.store.getLocalSpan(self.store.getProcSpecImmediate(body.source).frame_locals);
+        for (0..locals.len) |index| {
+            const local = GuardedList.at(locals, index);
+            const size = if (self.store.localDyn(local) != null)
+                self.layouts.targetUsize().size()
+            else
+                self.layouts.layoutSize(self.layouts.getLayout(self.store.localLayout(local)));
+            bytes += std.mem.alignForward(u64, size, 8);
         }
-        return @intCast(native_walk_bytes / largest);
+        return bytes;
     }
 
     const Role = enum(u8) { entry, segment, resume_waiting, native, deep };
@@ -1175,12 +1181,12 @@ const Cycle = struct {
     }
 
     /// Give a member's native form the member's own statements, calling the
-    /// native forms of the cycle. A call that waits leaves one level fewer.
+    /// native forms of the cycle. A call that waits leaves less room.
     fn buildNative(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
-        const levels = try store.addLocal(.{ .layout_idx = .u64 });
-        const fewer = try store.addLocal(.{ .layout_idx = .u64 });
-        const one = try store.addLocal(.{ .layout_idx = .u64 });
+        const room = try store.addLocal(.{ .layout_idx = .u64 });
+        const less = try store.addLocal(.{ .layout_idx = .u64 });
+        const own = try store.addLocal(.{ .layout_idx = .u64 });
         for (body.nodes[1..]) |node| {
             const stmt = store.getCFStmt(node.stmt);
             if (stmt != .assign_call) continue;
@@ -1189,11 +1195,12 @@ const Cycle = struct {
             const waits = store.stmtRowOrDefault(stmt.assign_call.extra).frame_call == .ordinary;
             var call = stmt;
             call.assign_call.proc = self.bodies[callee].forms.?.native;
-            call.assign_call.args = try self.argsAnd(stmt.assign_call.args, if (waits) fewer else levels);
+            call.assign_call.args = try self.argsAnd(stmt.assign_call.args, if (waits) less else room);
             if (waits) {
                 var chain: Chain = .{ .cycle = self, .origin = origin };
-                try chain.append(.{ .assign_literal = .{ .target = one, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = undefined } }); // `finish` links the chain
-                try chain.lowLevel(fewer, .num_int_sub_proven_cannot_overflow, &.{ levels, one }, 0);
+                try chain.literal(own, body.native_bytes);
+                // The entry check found at least this much room.
+                try chain.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
                 call = store.getCFStmt(try chain.finish(try store.addCFStmt(call, origin)));
             }
             try store.replaceCFStmt(node.stmt, call, origin);
@@ -1201,30 +1208,31 @@ const Cycle = struct {
 
         const spec = store.getProcSpec(body.source);
         const origin = scaffoldOrigin(store, body.source);
-        const first = try store.addCFStmt(.{ .switch_stmt = .{
-            .cond = levels,
-            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = try self.callSame(body, body.forms.?.deep, spec.args, origin) }}),
+        const too_little = try store.addLocal(.{ .layout_idx = .bool });
+        var entry: Chain = .{ .cycle = self, .origin = origin };
+        try entry.literal(own, body.native_bytes);
+        try entry.lowLevel(too_little, .num_is_lt, &.{ room, own }, 0);
+        const first = try entry.finish(try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = too_little,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = try self.callSame(body, body.forms.?.deep, spec.args, origin) }}),
             .default_branch = spec.arcBody().?,
-        } }, origin);
-        const args = try self.localsOf(try self.argsAnd(spec.args, levels));
+        } }, origin));
+        const args = try self.localsOf(try self.argsAnd(spec.args, room));
         const joins = store.getJoinPointSpan(spec.join_points);
         const own_joins = try self.arena.alloc(LIR.JoinPoint, joins.len);
         for (own_joins, 0..) |*join, index| join.* = GuardedList.at(joins, index);
         try self.setBody(body.forms.?.native, args, first, own_joins, body.region_locals);
     }
 
-    /// Make the procedure other code calls start its native form, which may
-    /// keep `levels` activations waiting in native frames.
-    fn buildStart(self: *Cycle, body: *Body, levels: u32) Allocator.Error!void {
+    /// Make the procedure other code calls start its native form.
+    fn buildStart(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
         const origin = scaffoldOrigin(store, body.source);
-        const all = try store.addLocal(.{ .layout_idx = .u64 });
+        const room = try store.addLocal(.{ .layout_idx = .u64 });
         const args = store.getProcSpecImmediate(body.source).args;
-        const first = try store.addCFStmt(.{ .assign_literal = .{
-            .target = all,
-            .value = .{ .i64_literal = .{ .value = levels, .layout_idx = .u64 } },
-            .next = try self.callSame(body, body.forms.?.native, try self.argsAnd(args, all), origin),
-        } }, origin);
+        var chain: Chain = .{ .cycle = self, .origin = origin };
+        try chain.literal(room, native_walk_bytes);
+        const first = try chain.finish(try self.callSame(body, body.forms.?.native, try self.argsAnd(args, room), origin));
         const spec = store.getProcSpecPtr(body.source);
         // Only the native form's body makes the calls these describe.
         spec.tail_group = .none;
@@ -1400,6 +1408,16 @@ const Chain = struct {
 
     fn append(self: *Chain, stmt: CFStmt) Allocator.Error!void {
         try self.stmts.append(self.cycle.arena, stmt);
+    }
+
+    fn literal(self: *Chain, target: LocalId, value: u64) Allocator.Error!void {
+        try self.append(.{
+            .assign_literal = .{
+                .target = target,
+                .value = .{ .i64_literal = .{ .value = @intCast(value), .layout_idx = .u64 } },
+                .next = undefined, // `finish` links the chain
+            },
+        });
     }
 
     fn lowLevel(self: *Chain, target: LocalId, op: LIR.LowLevel, args: []const LocalId, immediate: u32) Allocator.Error!void {
@@ -2263,19 +2281,27 @@ test "a walk starts in native frames and continues on a frame stack once no more
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
-    // Two `U64` locals wait at each level.
     const start = f.store.getCFStmt(f.store.getProcSpecImmediate(proc).body.get().?).assign_literal;
-    try testing.expectEqual(@as(i64, native_walk_bytes / 16), start.value.i64_literal.value);
+    try testing.expectEqual(@as(i64, native_walk_bytes), start.value.i64_literal.value);
     const native = (try f.callsOf(arena.allocator(), proc))[0].proc;
-    // Given no levels, the native form calls the deep form with the arguments
-    // it got. Otherwise it calls itself with one level fewer.
-    const entry = f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).switch_stmt;
+    // Given less room than its frame takes, the native form calls the deep
+    // form with the arguments it got. Otherwise it calls itself with that much
+    // less room. Two `U64` locals wait at each level.
+    const own = f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).assign_literal;
+    try testing.expectEqual(@as(i64, frame_overhead_bytes + 16), own.value.i64_literal.value);
+    const compare = f.store.getCFStmt(own.next).assign_low_level;
+    try testing.expectEqual(LIR.LowLevel.num_is_lt, compare.op);
+    const compared = f.store.getLocalSpan(compare.args);
+    try testing.expectEqual(own.target, GuardedList.at(compared, 1));
+    const room = GuardedList.at(compared, 0);
+    const entry = f.store.getCFStmt(compare.next).switch_stmt;
     const native_args = f.store.getLocalSpan(f.store.getProcSpecImmediate(native).args);
     try testing.expectEqual(@as(usize, 2), native_args.len);
-    try testing.expectEqual(entry.cond, GuardedList.at(native_args, 1));
-    const out_of_levels = GuardedList.at(f.store.getCFSwitchBranches(entry.branches), 0);
-    try testing.expectEqual(@as(u64, 0), out_of_levels.value);
-    const deep_call = f.store.getCFStmt(out_of_levels.body).assign_call;
+    try testing.expectEqual(room, GuardedList.at(native_args, 1));
+    try testing.expectEqual(compare.target, entry.cond);
+    const too_deep = GuardedList.at(f.store.getCFSwitchBranches(entry.branches), 0);
+    try testing.expectEqual(@as(u64, 1), too_deep.value);
+    const deep_call = f.store.getCFStmt(too_deep.body).assign_call;
     const deep_args = f.store.getLocalSpan(deep_call.args);
     try testing.expectEqual(@as(usize, 1), deep_args.len);
     try testing.expectEqual(param, GuardedList.at(deep_args, 0));
@@ -2283,7 +2309,7 @@ test "a walk starts in native frames and continues on a frame stack once no more
     for (try f.callsOf(arena.allocator(), native)) |reached| {
         if (reached.proc != native) continue;
         waiting += 1;
-        try testing.expect(GuardedList.at(f.store.getLocalSpan(reached.args), 1) != entry.cond);
+        try testing.expect(GuardedList.at(f.store.getLocalSpan(reached.args), 1) != room);
     }
     try testing.expectEqual(@as(usize, 1), waiting);
     // The deep form enters the cycle's tail group.
@@ -2301,11 +2327,11 @@ test "a procedure whose locals are too large for one level to wait natively star
     const nested = try f.local(.u64);
     const proc = try f.declare(&.{param}, .derived);
     f.define(proc, try f.unlessZero(param, try f.call(nested, proc, &.{param}, .ordinary, try f.ret(param))));
-    var locals: [native_walk_bytes / 8 + 1]LocalId = undefined;
+    const locals = try arena.allocator().alloc(LocalId, native_walk_bytes / 8);
     locals[0] = param;
     locals[1] = nested;
     for (locals[2..]) |*local| local.* = try f.local(.u64);
-    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(&locals);
+    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(locals);
     const before = f.store.procSpecCount();
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
@@ -2497,7 +2523,12 @@ test "a join parameter only some jumps give a value crosses a cut" {
 
     try f.expectConstantStack(arena, before);
     try expectAssignedBeforeRead(&f, arena, proc);
-    for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
+    // The native form keeps the statements above, which read `payload` only
+    // where it has a value.
+    const native = (try f.callsOf(arena, proc))[0].proc;
+    for (before..f.store.procSpecCount()) |index| {
+        if (procAt(index) != native) try expectAssignedBeforeRead(&f, arena, procAt(index));
+    }
 }
 
 test "a value given only if a flag says so crosses the cut its one segment loops through" {
@@ -2540,7 +2571,12 @@ test "a value given only if a flag says so crosses the cut its one segment loops
 
     try f.expectConstantStack(arena, before);
     try expectAssignedBeforeRead(&f, arena, proc);
-    for (before..f.store.procSpecCount()) |index| try expectAssignedBeforeRead(&f, arena, procAt(index));
+    // The native form keeps the statements above, which read `payload` only
+    // where it has a value.
+    const native = (try f.callsOf(arena, proc))[0].proc;
+    for (before..f.store.procSpecCount()) |index| {
+        if (procAt(index) != native) try expectAssignedBeforeRead(&f, arena, procAt(index));
+    }
 }
 
 /// What happens to a struct after a call that waits.
@@ -2617,10 +2653,9 @@ test "a record holds a struct's one field a later segment reads, not the struct"
                 saved_structs += @intFromBool(stored == wide);
             }
         }
-        // What is saved is saved where a walk starts and at each level below,
-        // and the walk's result goes to whoever started it.
-        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 3), saved_fields);
-        try testing.expectEqual(@as(usize, if (later == .whole_name) 2 else 0), saved_structs);
+        // The walk's result goes to whoever started it.
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 2), saved_fields);
+        try testing.expectEqual(@as(usize, if (later == .whole_name) 1 else 0), saved_structs);
     }
 }
 
