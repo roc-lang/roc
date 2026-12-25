@@ -6149,8 +6149,12 @@ const Certifier = struct {
     /// value they reach, and every value still holding a unit or claims (so
     /// an uncarried one is still found).
     fn mergeFrameRecord(self: *Certifier, frame: *const State, region: u32, record_state: *const State) Allocator.Error!State {
-        // Frames are stored forked, so a copy shares their tree.
+        // Frames are stored forked, so a copy shares their tree. The copy
+        // takes one record's facts about its values, which other records of
+        // the same walk may not share, so it is no fork of the frame and
+        // what it proves live must not be cached under the frame's id.
         var merged = frame.*;
+        merged.mayEndLives();
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         var bound = record_state.local_value.iterator();

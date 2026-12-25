@@ -19156,7 +19156,16 @@ const EvidencePass = struct {
         defer entries.deinit(self.allocator);
         try entries.ensureTotalCapacity(self.allocator, scope_params.len);
         for (scope_params) |param| {
-            if ((param.path_len > 0 and param.source != .constraint_callable) or param.source == .scheme_requirement) {
+            // A scheme requirement resolves from the scheme, and a scheme
+            // parameter with a path from the eventual callable. A row
+            // variable's requirement publishes no path (`appendEvidenceParams`),
+            // so like a constraint-callable one it resolves now.
+            const projects_from_callable = switch (param.source) {
+                .scheme_callable => param.path_len > 0,
+                .scheme_requirement => true,
+                .constraint_callable, .open_row_value, .row_remainder => false,
+            };
+            if (projects_from_callable) {
                 // A callable-derived scope's type can also reach a receiver
                 // an enclosing scope binds, which forwards to that scope.
                 if (param.source != .scheme_requirement) {
