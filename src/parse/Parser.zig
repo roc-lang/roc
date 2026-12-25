@@ -753,7 +753,7 @@ fn recordValueDecl(
 /// - a record pattern field whose label an earlier field of the same pattern
 ///   already has, with every name its sub-pattern contains
 /// - a list rest after the first rest of its list, and a rest outside a list
-/// - an `as` whose inner pattern is malformed
+/// - an `as` whose inner pattern is malformed, in parentheses or not
 ///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
@@ -769,7 +769,7 @@ fn recordDestructuredValueNames(
         switch (self.store.getPattern(pattern_idx)) {
             .ident => |p| try self.addDeclValueName(scope_idx, decl_idx, p.ident_tok),
             .as => |p| {
-                if (self.store.getPattern(p.pattern) == .malformed) continue;
+                if (self.patternIsMalformed(p.pattern)) continue;
                 try self.addDeclValueName(scope_idx, decl_idx, p.name);
                 try pending.append(self.gpa, p.pattern);
             },
@@ -828,6 +828,18 @@ fn recordDestructuredValueNames(
             => {},
         }
     }
+}
+
+/// Whether a pattern is malformed. Canonicalization reads a single pattern in
+/// parentheses, which parses as a tuple of one item, as that pattern.
+fn patternIsMalformed(self: *const Parser, root: AST.Pattern.Idx) bool {
+    var pattern = self.store.getPattern(root);
+    while (pattern == .tuple) {
+        const items = self.store.patternSlice(pattern.tuple.patterns);
+        if (items.len != 1) return false;
+        pattern = self.store.getPattern(items[0]);
+    }
+    return pattern == .malformed;
 }
 
 fn addDeclValueName(

@@ -177,3 +177,25 @@ test "issue 13762: an `as` over a malformed pattern binds nothing" {
     );
     try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 2 }, counts);
 }
+
+test "issue 13762: an `as` over a malformed pattern in parentheses binds nothing" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\{ r: (({ a? })) as b } = { r: 1 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .name_not_in_scope = 1, .other_errors = 2 }, counts);
+}
+
+test "issue 13762: an `as` over a pattern in parentheses binds its name" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b + c
+        \\{ r: (c) as b } = { r: 1 }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{}, counts);
+}
