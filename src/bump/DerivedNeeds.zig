@@ -12,7 +12,9 @@
 //! `Check.pushStructuralDeriveComponents`, `Check.analyzeDerivedMap`), with
 //! the type's own parameters in place of a use's arguments. A nominal type in
 //! the backing is reached the way a use reaches it: through its backing when
-//! its method is derived, and through the signature it declares otherwise.
+//! its method is derived, and through the signature it declares otherwise. A
+//! type variable that ends a row holds the rest of it, so it needs the method
+//! as the row's fields or payloads do.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -218,12 +220,19 @@ fn step(self: *DerivedNeeds, goal: Goal) ExtractError!void {
 }
 
 fn alreadySeen(self: *DerivedNeeds, goal: Goal) ExtractError!bool {
-    const ids: []const TypeId = switch (goal) {
-        .equality, .hash => |subject| &.{subject},
-        .encode, .encode_key, .parse, .parse_key => |codec| &.{ codec.subject, codec.format, codec.state, codec.err },
+    var named: [4]TypeId = undefined;
+    const ids = named[0..switch (goal) {
+        .equality, .hash => |subject| count: {
+            named[0] = subject;
+            break :count 1;
+        },
+        .encode, .encode_key, .parse, .parse_key => |codec| count: {
+            named = .{ codec.subject, codec.format, codec.state, codec.err };
+            break :count named.len;
+        },
         // Each names the variables of one instance of one signature.
         .method => return false,
-    };
+    }];
     const gpa = self.extractor.gpa;
     var key = std.ArrayListUnmanaged(u8).empty;
     try key.appendSlice(self.api().allocator(), @tagName(goal));
@@ -247,10 +256,16 @@ fn stepComparison(self: *DerivedNeeds, subject: TypeId, goal: Goal, name: []cons
     switch (subject_type) {
         .variable => try self.needMethod(subject, name, callable),
         .function => self.unavailable = true,
-        .record => |record| for (record.fields) |field| try self.push(sameGoal(goal, field.ty)),
+        .record => |record| {
+            for (record.fields) |field| try self.push(sameGoal(goal, field.ty));
+            if (record.ext) |ext| try self.push(sameGoal(goal, ext));
+        },
         .tuple => |elems| for (elems) |elem| try self.push(sameGoal(goal, elem)),
-        .tag_union => |tag_union| for (tag_union.tags) |tag| {
-            for (tag.args) |arg| try self.push(sameGoal(goal, arg));
+        .tag_union => |tag_union| {
+            for (tag_union.tags) |tag| {
+                for (tag.args) |arg| try self.push(sameGoal(goal, arg));
+            }
+            if (tag_union.ext) |ext| try self.push(sameGoal(goal, ext));
         },
         .empty_record, .empty_tag_union => {},
         .named => |named| {
@@ -297,13 +312,14 @@ fn stepEncode(self: *DerivedNeeds, codec: Codec) ExtractError!void {
             for (record.fields) |field| {
                 try self.push(.{ .encode = codec.of(self.tryOkWhenErrorIs(field.ty, "Missing") orelse field.ty) });
             }
+            if (record.ext) |ext| try self.push(.{ .encode = codec.of(ext) });
         },
         .tuple => |elems| {
             try self.needFormatMethod(codec, "encode_tuple");
             for (elems) |elem| try self.push(.{ .encode = codec.of(elem) });
         },
         .tag_union => |tag_union| {
-            if (tag_union.tags.len == 0) {
+            if (tag_union.tags.len == 0 and tag_union.ext == null) {
                 self.unavailable = true;
                 return;
             }
@@ -311,6 +327,7 @@ fn stepEncode(self: *DerivedNeeds, codec: Codec) ExtractError!void {
             for (tag_union.tags) |tag| {
                 for (tag.args) |arg| try self.push(.{ .encode = codec.of(arg) });
             }
+            if (tag_union.ext) |ext| try self.push(.{ .encode = codec.of(ext) });
         },
         .named => |named| {
             const ref = self.nominals.get(codec.subject).?;
@@ -372,13 +389,14 @@ fn stepParse(self: *DerivedNeeds, codec: Codec) ExtractError!void {
                 if (required) try self.needFormatMethod(codec, "missing_field");
                 try self.push(.{ .parse = codec.of(present orelse field.ty) });
             }
+            if (record.ext) |ext| try self.push(.{ .parse = codec.of(ext) });
         },
         .tuple => |elems| {
             try self.needFormatMethods(codec, &.{ "parse_tuple_start", "parse_tuple_next", "parse_tuple_end" });
             for (elems) |elem| try self.push(.{ .parse = codec.of(elem) });
         },
         .tag_union => |tag_union| {
-            if (tag_union.tags.len == 0) {
+            if (tag_union.tags.len == 0 and tag_union.ext == null) {
                 self.unavailable = true;
                 return;
             }
@@ -386,6 +404,7 @@ fn stepParse(self: *DerivedNeeds, codec: Codec) ExtractError!void {
             for (tag_union.tags) |tag| {
                 for (tag.args) |arg| try self.push(.{ .parse = codec.of(arg) });
             }
+            if (tag_union.ext) |ext| try self.push(.{ .parse = codec.of(ext) });
         },
         .named => |named| {
             const ref = self.nominals.get(codec.subject).?;
@@ -483,7 +502,7 @@ fn keyForm(self: *DerivedNeeds, key: TypeId) KeyForm {
             for (tag_union.tags) |tag| {
                 if (tag.args.len > 0) return .composite;
             }
-            return if (tag_union.tags.len > 0) .tag_name else .composite;
+            return if (tag_union.tags.len > 0 and tag_union.ext == null) .tag_name else .composite;
         },
         .named => {
             const builtin = self.nominals.get(key).?.builtin orelse return .composite;
@@ -987,6 +1006,13 @@ fn mapPayloads(self: *DerivedNeeds, subject: TypeId) ExtractError!?[]PackageApi.
     var payloads = std.ArrayListUnmanaged(PackageApi.TypeText).empty;
     for (row.tags) |tag| {
         for (tag.args) |arg| try payloads.append(alloc, try self.api().describeTypes(&.{arg}));
+    }
+    if (row.ext) |ext| {
+        const rest = try self.api().describeTypes(&.{ext});
+        try payloads.append(alloc, .{
+            .canonical = try std.fmt.allocPrint(alloc, "(row {s})", .{rest.canonical}),
+            .rendered = try std.fmt.allocPrint(alloc, "..{s}", .{rest.rendered}),
+        });
     }
     if (payloads.items.len == 0) return null;
     // Neither the tags' names nor their order decides what `map` maps.
