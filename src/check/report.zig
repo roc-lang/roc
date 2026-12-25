@@ -6951,14 +6951,19 @@ pub const ReportBuilder = struct {
 
     /// Build a report for compile-time expect failure
     fn buildComptimeExpectFailedReport(self: *Self, data: ComptimeExpectFailed) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Expect Failed", "This expect failed during compile-time evaluation.", .runtime_error, .source);
+        // The headline names what the first snippet shows.
+        const headline = if (data.origin != null or data.failure_region != null)
+            "This definition failed an expect during compile-time evaluation."
+        else
+            "This expect failed during compile-time evaluation.";
+        var report = try Report.init(self.gpa, "Compile Time Expect Failed", headline, .runtime_error, .source);
         errdefer report.deinit();
         const owned_message = try report.addOwnedString(
             self.problems.getExtraString(data.message),
         );
 
         // The expect itself, or the definition whose evaluation failed it when
-        // the expect is in a function that definition called.
+        // the expect is outside that definition's source.
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreaks(2);
         if (data.origin) |origin| {
