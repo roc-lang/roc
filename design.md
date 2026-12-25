@@ -16167,7 +16167,8 @@ the moment it gains a constraint. A use also holds the requirements it copied
 for a receiver it shares with its definition apart from that receiver
 (`pending_scheme_requirement_dispatchers`), so those are pending choices too,
 and a use's deferred callables are linked before the signatures of its choices
-are read (Deferred requirement callables).
+are read (Deferred requirement callables). A requirement whose dispatch is
+queued behind a receiver that is still unknown is one as well.
 
 Every `match` and destructure that closes a row asks this, and a module can
 have any number of choices open at once: many functions can call methods on
@@ -16178,7 +16179,8 @@ signatures reach it, and a question reads only the choices on the class it is
 about. The index is brought up to date when a question is asked:
 
 - A choice the module gained since is recorded on every class its signature
-  reaches. The walk stops at a class that has the choice already, because
+  reaches. A requirement whose dispatch is queued is one from the moment it is
+  queued, and is recorded once however often its queue is tried again. The walk stops at a class that has the choice already, because
   that class's parts then have it too.
 - The type store records each change of a class the index holds
   (`Store.trackClass`): that it has new content, or joined another class. A
@@ -20303,7 +20305,8 @@ Other solved-graph mutations:
   live requirement once no use can instantiate it; the relation establishes
   unless a use, whose mismatch is then already reported, gave the live
   requirement a tag the template's closed row lacks (`closeRowCopy`), and the
-  template's dispatch is then rejected too. It then relates each requirement
+  template's dispatch is then rejected too. Before the next template is
+  identified, it relates each requirement
   an identified variable holds from the nested definition to the copy the
   use's scheme-use record pairs it with
   (`relateIdentifiedVariableRequirements`, committed probe, then
@@ -20316,12 +20319,20 @@ Other solved-graph mutations:
   boundary's definitions, so a deferred check that later fails reports the
   method conflict and retires those definitions.
 - `deduplicateGeneralizedDispatchRequirements` (`setVarContent` of a retained
-  constraint list, `unifyEquivalentGeneralizedCallables` committed probe)—
+  constraint list, `unifyEquivalentGeneralizedCallables` committed probe,
+  `mergeEquivalentGeneralizedCallables` `setVarContent` of a merged private
+  variable's constraint list)—
   policy: evidence-param collapse of same-shape requirements as declared in
   Static Dispatch At The Checked Boundary ("Evidence params"). The duplicate
   callable is unified with the retained one through an ordinary committed
   probe before the receiver's constraint list is rewritten without it; a probe
-  that cannot establish the pair rolls back and keeps both. Only a receiver the
+  that cannot establish the pair rolls back and keeps both. Callables of one
+  shape differ only in their private variables, so a requirement on one's
+  private variable has a counterpart at the same position on the other's. The
+  counterparts are unified the same way, and the variable the two become keeps
+  one of the two lists, so a merged callable has the requirements one of its
+  sources had. Lists that are not counterparts, or that hold a literal's
+  conversion or a requirement about an open row's value, stay joined. Only a receiver the
   scheme quantifies carries its evidence parameters. The requirements attached
   to a receiver of an enclosing scope are those of every definition that uses
   it, so they are left alone whether or not the scheme's type mentions the
