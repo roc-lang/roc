@@ -1,9 +1,8 @@
 //! An optimized build hands LLVM functions whose size does not depend on how
 //! many procedures the program has. Several LLVM passes scan a whole function
-//! or block for each instruction in it, so their cost grows with the square of
-//! a function's size: inlining a program's calls into ever larger functions
-//! makes LLVM's time quadratic in the program, while adding more functions of
-//! bounded size keeps it proportional.
+//! or block for each instruction in it, so inlining a program's calls into
+//! ever larger functions makes LLVM's cost outgrow the program, while adding
+//! more functions of bounded size keeps the two proportional.
 const std = @import("std");
 const builtin = @import("builtin");
 const lir = @import("lir");
@@ -55,8 +54,8 @@ fn measure(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLi
     measured_work = quadraticPassWork(ir.written());
 }
 
-/// Lower, as `--opt=speed` does, a binary call tree of `procs` procedures.
-/// Each has exactly one call site, so nothing but the inliner's size bound
+/// Lower a binary call tree of `procs` procedures with an optimized build's
+/// inlining. Each has exactly one call site, so only the inliner's size bound
 /// keeps the tree from collapsing into one function.
 fn workAt(procs: usize) (std.Io.Writer.Error || harness.LowerToLirHarnessError)!usize {
     var app: std.Io.Writer.Allocating = .init(std.testing.allocator);
