@@ -240,6 +240,61 @@ test "issue 14123: use needs a tag the enclosing definition's pattern leaves out
     try test_env.assertOneTypeProblemMsgContains("Type Mismatch", "But you are trying to use it as:");
 }
 
+// Each use's copy meets the same declared type, and each use is a mismatch of
+// its own.
+test "issue 14123: every use that needs a tag the definition leaves out is reported" {
+    var test_env = try TestEnv.init("Test",
+        \\Got : [Ok(U8), Bad]
+        \\
+        \\outer = |s| {
+        \\    g = |_| {
+        \\        r = s.get()
+        \\        Ok(_) = r
+        \\        r
+        \\    }
+        \\    first : Got
+        \\    first = g(1.U8)
+        \\    second : Got
+        \\    second = g(2.U8)
+        \\    third : Got
+        \\    third = g(3.U8)
+        \\    (first, second, third)
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "first = g(1.U8)", "second = g(2.U8)", "third = g(3.U8)" });
+}
+
+// `fold` leaves its state's row open, so `f`'s pattern closes it once `str` is
+// a `Str`. By then every use has settled at one type, and each is a mismatch.
+test "issue 14123: identical uses that need a tag the definition leaves out are each reported" {
+    var test_env = try TestEnv.init("Test",
+        \\Got : [Ok(U8), Bad]
+        \\
+        \\str = "12"
+        \\
+        \\f = |start| {
+        \\    r = str.to_utf8().fold(Ok(start), |_, byte| Ok(byte))
+        \\    Ok(_) = r
+        \\    r
+        \\}
+        \\
+        \\first : U8 -> Got
+        \\first = |n| f(n)
+        \\
+        \\second : U8 -> Got
+        \\second = |n| f(n)
+        \\
+        \\third : U8 -> Got
+        \\third = |n| f(n)
+        \\
+        \\fits : U8 -> [Ok(U8)]
+        \\fits = |n| f(n)
+    );
+    defer test_env.deinit();
+    try test_env.assertTypeErrorsContain(&.{ "first = |n| f(n)", "second = |n| f(n)", "third = |n| f(n)" });
+}
+
 // `get` decides what `r` is, so `is_ok` is `Try`'s method, not one looked up
 // on the plain tag union the branches name.
 test "issue 14123: method called on a matched result of a top-level string's method" {
