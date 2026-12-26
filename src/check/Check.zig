@@ -1547,7 +1547,7 @@ nested_template_links: std.ArrayListUnmanaged(NestedTemplateLink) = .empty,
 /// obligations from unrelated caller constraints merely grounded by the same
 /// unification.
 dispatch_derivations: std.ArrayListUnmanaged(DispatchDerivation) = .empty,
-dispatch_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
+dispatch_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, DerivationLink) = .empty,
 /// Per method name, the constraint names that instantiating any binding of
 /// that name can mint as child dispatch relations. A name is summarized once
 /// every binding's scheme is final, which it then stays. Keys and names are
@@ -1603,11 +1603,24 @@ scratch_row_chain_seen: std.ArrayListUnmanaged(Var) = .empty,
 /// that operation evaluates the component's dispatch. Kept apart from
 /// `dispatch_derivations`, whose lineage is a dispatch target's own.
 component_derivations: std.ArrayListUnmanaged(DispatchDerivation) = .empty,
-component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
-/// For each of `component_derivations`, the callable at the top of its chain
-/// of component obligations: the comparison or hash that is no component
-/// itself.
-component_derivation_top_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
+component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, ComponentLink) = .empty,
+/// Whether the type store's class log is open because this definition's
+/// dispatches derive from one another more than `nested_dispatch_log_depth`
+/// deep (`logNestedDispatch`).
+nested_dispatch_log_open: bool = false,
+/// The `state_type_key` of each of the first `recorded_dispatch_states_len`
+/// of `dispatch_target_instantiations` that has one, and of some that a probe
+/// took back (`dispatchStateRecorded`).
+recorded_dispatch_states: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+recorded_dispatch_states_len: usize = 0,
+/// For an entry of `dispatch_target_instantiations`, the smallest receiver
+/// count among it and its ancestors, as `scratch_size_memo` has them
+/// (`smallestLineageReceiver`).
+smallest_lineage_receivers: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+scratch_lineage: std.ArrayListUnmanaged(u32) = .empty,
+/// The classes proved to reach only quantified and frozen classes
+/// (`collectFrozenRelationEnclosingVars`).
+quantified_proven: ProvenClasses,
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
@@ -2441,7 +2454,12 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_owner_parents = .keyed,
     .captured_scheme_owners = .keyed,
     .component_derivation_by_child_fn_var = .keyed,
-    .component_derivation_top_by_child_fn_var = .keyed,
+    .nested_dispatch_log_open = .lexical,
+    .recorded_dispatch_states = .scratch,
+    .recorded_dispatch_states_len = .scratch,
+    .smallest_lineage_receivers = .scratch,
+    .scratch_lineage = .scratch,
+    .quantified_proven = .scratch,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
     .dispatch_candidate_frames = .keyed,
@@ -3264,6 +3282,33 @@ const DispatchDerivation = struct {
     child_fn_var: Var,
     parent_fn_var: Var,
 };
+
+/// What the derivation edge to a callable records.
+const DerivationLink = struct {
+    parent: Var,
+    /// The nearest callable above that an expression, a loop or a use can own
+    /// where none between the two is owned, or else the top of the chain.
+    /// `dispatchSiteOfFn` goes straight to it, so finding the site of a
+    /// dispatch does not climb through every one it derives from.
+    site: Var,
+    /// How many edges lay above the callable, counting this one.
+    depth: u32,
+};
+
+/// The link of a component obligation.
+const ComponentLink = struct {
+    derivation: DerivationLink,
+    /// The comparison or hash at the top of the chain of component
+    /// obligations this one ends: no component itself.
+    comparison: Var,
+};
+
+/// Dispatches that derive from one another deeper than this keep what they
+/// learn about their types from one level to the next (`logNestedDispatch`).
+/// Every answer is the same either way. Below it, asking again at each level
+/// costs a bounded number of walks, which is less than logging every class
+/// the definition changes.
+const nested_dispatch_log_depth = 16;
 
 /// One gathered literal's method signatures reaching another
 /// (`runLiteralDefaultingRounds`).
@@ -5365,6 +5410,7 @@ fn initAssumePrepared(
         .size_memo_row_parts = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
         .derive_proven = .{ .equality = .init(gpa), .hash = .init(gpa) },
+        .quantified_proven = .init(gpa),
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
@@ -6844,8 +6890,44 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
     if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
         if (self.dispatch_target_instantiations.items[raw_index].parent_constraint_fn_var.get()) |parent| return parent;
     }
-    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |parent| return parent;
-    return self.component_derivation_by_child_fn_var.get(fn_var);
+    return (self.derivationLink(fn_var) orelse return null).parent;
+}
+
+/// The recorded derivation edge above `fn_var`.
+fn derivationLink(self: *const Self, fn_var: Var) ?DerivationLink {
+    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |link| return link;
+    return (self.component_derivation_by_child_fn_var.get(fn_var) orelse return null).derivation;
+}
+
+/// The link for a new derivation edge from a callable that `use` owns, if any
+/// does, to `parent`.
+fn linkToParent(self: *const Self, parent: Var, use: ?u32) DerivationLink {
+    const above = self.derivationLink(parent) orelse return .{ .parent = parent, .site = parent, .depth = 1 };
+    // A callable the same use owns has the same site as its child.
+    const parent_use = self.use_instance_by_fn_var.get(parent);
+    const owned = self.own_dispatch_exprs.contains(parent) or
+        self.loop_dispatch_iterables.contains(parent) or
+        (parent_use != null and parent_use != use);
+    return .{ .parent = parent, .site = if (owned) parent else above.site, .depth = above.depth + 1 };
+}
+
+/// Log every class changed from here to the end of the definition once a
+/// dispatch derives from others `depth` deep. Checking each of many nested
+/// dispatches asks about everything inside its receiver, and while changes
+/// are logged, the answers for one level serve the next (`ProvenClasses`,
+/// `refreshDispatchReceiverSizes`, `TypeWriter.dispatchStateKey`).
+fn logNestedDispatch(self: *Self, depth: u32) void {
+    if (depth <= nested_dispatch_log_depth or self.nested_dispatch_log_open or self.types.probe_open) return;
+    _ = self.types.beginClassLog();
+    self.nested_dispatch_log_open = true;
+}
+
+/// Stop logging for nested dispatches. What was learned is learned again by
+/// the next definition that nests them.
+fn endNestedDispatchLog(self: *Self) void {
+    if (!self.nested_dispatch_log_open) return;
+    self.types.endClassLog();
+    self.nested_dispatch_log_open = false;
 }
 
 /// The parent a relation's dispatch edge records when its target is selected:
@@ -6857,8 +6939,16 @@ fn dispatchDerivationParent(self: *const Self, fn_var: Var) ?Var {
 /// structural component would start a new chain at every step, and neither
 /// detector would ever see the repeated state.
 fn dispatchLineageParent(self: *const Self, fn_var: Var) ?Var {
-    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |parent| return parent;
-    var current = self.component_derivation_by_child_fn_var.get(fn_var) orelse return null;
+    if (self.dispatch_derivation_by_child_fn_var.get(fn_var)) |link| return link.parent;
+    // A comparison with components is structural and selects no target, so no
+    // component above another one has an edge.
+    var current = (self.component_derivation_by_child_fn_var.get(fn_var) orelse return null).comparison;
+    if (builtin.mode == .debug) {
+        var component = self.component_derivation_by_child_fn_var.get(fn_var).?.derivation.parent;
+        while (component != current) : (component = self.component_derivation_by_child_fn_var.get(component).?.derivation.parent) {
+            std.debug.assert(!self.dispatch_target_instantiation_by_fn_var.contains(component));
+        }
+    }
     var steps: usize = 0;
     while (true) {
         if (self.dispatch_target_instantiation_by_fn_var.contains(current)) return current;
@@ -18157,6 +18247,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
     var group_index: u32 = 0;
     while (group_index < group_count) : (group_index += 1) {
         try self.ensureGroupChecked(group_index, env);
+        self.endNestedDispatchLog();
         try self.reportHeldGroup(group_index);
         std.debug.assert(env.rank() == .outermost);
     }
@@ -18214,6 +18305,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
 
     try self.instantiatePlatformRequirementUses(env);
     try self.finalizeTypes(env, .{ .module = .{ .skip_numeric_defaults = skip_numeric_defaults } });
+    self.endNestedDispatchLog();
 
     // Check generated-codec error demands against their owners' annotated
     // rows now that nothing further unifies: a codec can be validated during
@@ -21370,14 +21462,18 @@ fn dispatchSiteOf(self: *const Self, constraint: StaticDispatchConstraint) ?Disp
 fn dispatchSiteOfFn(self: *const Self, constraint_fn_var: Var) ?DispatchSite {
     if (self.own_dispatch_exprs.get(constraint_fn_var)) |expr| return .{ .expr = expr, .kind = .own };
     if (self.calleeUseConsumer(constraint_fn_var)) |call| return .{ .expr = call, .kind = .use_owned };
+    const site = self.derivedDispatchSite(constraint_fn_var, .site);
+    if (builtin.mode == .debug) std.debug.assert(std.meta.eql(site, self.derivedDispatchSite(constraint_fn_var, .parent)));
+    return site;
+}
+
+/// The site a callable has through what it derives from, climbing by `step`.
+fn derivedDispatchSite(self: *const Self, constraint_fn_var: Var, comptime step: std.meta.FieldEnum(DerivationLink)) ?DispatchSite {
     var fn_var = constraint_fn_var;
     var guard = types_mod.debug.IterationGuard.init("dispatchSiteOf");
     while (true) {
         guard.tick();
-        // A component obligation is minted by its derivation, so no expression,
-        // loop or use owns one: only the top of a chain of them can have an owner.
-        fn_var = self.dispatch_derivation_by_child_fn_var.get(fn_var) orelse
-            self.component_derivation_top_by_child_fn_var.get(fn_var) orelse return null;
+        fn_var = @field(self.derivationLink(fn_var) orelse return null, @tagName(step));
         if (self.own_dispatch_exprs.get(fn_var)) |expr| return .{ .expr = expr, .kind = .own_derived };
         if (self.loop_dispatch_iterables.get(fn_var)) |iterable| return .{ .expr = iterable, .kind = .loop_derived };
         if (self.calleeUseConsumer(fn_var)) |call| return .{ .expr = call, .kind = .use_owned };
@@ -22051,8 +22147,7 @@ fn poisonSourceLiteralConversionFailure(
     var guard = types_mod.debug.IterationGuard.init("poisonSourceLiteralConversionFailure");
     while (plan_kind == null) {
         guard.tick();
-        fn_var = self.dispatch_derivation_by_child_fn_var.get(fn_var) orelse
-            self.component_derivation_by_child_fn_var.get(fn_var) orelse return false;
+        fn_var = (self.derivationLink(fn_var) orelse return false).parent;
         // A derivation's parent is a dispatch that selected a target. Only a
         // literal relation's callable is named by a literal dispatch plan.
         if (self.literalDispatchPlanKindForFn(fn_var)) |kind| plan_kind = kind;
@@ -22240,7 +22335,8 @@ fn poisonConstraintFailureSource(
 fn recordRejectedInstantiations(self: *Self, constraint: StaticDispatchConstraint) Allocator.Error!void {
     var relation_fn = constraint.fn_var;
     var followed_edges: usize = 0;
-    while (self.dispatch_derivation_by_child_fn_var.get(relation_fn)) |parent| {
+    while (self.dispatch_derivation_by_child_fn_var.get(relation_fn)) |link| {
+        const parent = link.parent;
         relation_fn = parent;
         followed_edges += 1;
         std.debug.assert(followed_edges <= self.dispatch_derivations.items.len);
@@ -22277,7 +22373,8 @@ fn rejectedRequirementInstantiatedElsewhere(
 ) bool {
     var relation_fn = constraint.fn_var;
     var followed_edges: usize = 0;
-    while (self.dispatch_derivation_by_child_fn_var.get(relation_fn)) |parent| {
+    while (self.dispatch_derivation_by_child_fn_var.get(relation_fn)) |link| {
+        const parent = link.parent;
         relation_fn = parent;
         followed_edges += 1;
         std.debug.assert(followed_edges <= self.dispatch_derivations.items.len);
@@ -48792,6 +48889,7 @@ const InstantiationMark = struct {
             const did_remove = self.check.dispatch_target_instantiation_by_fn_var.remove(removed.constraint_fn_var);
             std.debug.assert(did_remove);
         }
+        self.check.recorded_dispatch_states_len = @min(self.check.recorded_dispatch_states_len, self.dispatch_target_instantiations_len);
         self.check.probe_depth -= 1;
         // A link made inside the probe is undone with the copies it made.
         for (self.check.probe_links.items[self.probe_links_len..]) |link| {
@@ -57151,17 +57249,17 @@ fn recordDispatchDerivations(
         const entry = try self.dispatch_derivation_by_child_fn_var.getOrPut(self.gpa, constraint.fn_var);
         if (entry.found_existing) continue;
         errdefer _ = self.dispatch_derivation_by_child_fn_var.remove(constraint.fn_var);
-        entry.value_ptr.* = derived_parent;
+        const settles = self.probe_depth == 0 and !self.commit_probe_active;
+        // A probe can roll the child back, and its var with it.
+        const parent_use = if (settles) self.use_instance_by_fn_var.get(parent_fn_var) else null;
+        entry.value_ptr.* = self.linkToParent(derived_parent, parent_use orelse self.use_instance_by_fn_var.get(constraint.fn_var));
+        const depth = entry.value_ptr.depth;
         try self.dispatch_derivations.append(self.gpa, .{
             .child_fn_var = constraint.fn_var,
             .parent_fn_var = derived_parent,
         });
-        // A probe can roll the child back, and its var with it.
-        if (self.probe_depth == 0 and !self.commit_probe_active) {
-            if (self.use_instance_by_fn_var.get(parent_fn_var)) |use_idx| {
-                try self.setUseOwner(constraint.fn_var, use_idx);
-            }
-        }
+        if (parent_use) |use_idx| try self.setUseOwner(constraint.fn_var, use_idx);
+        self.logNestedDispatch(depth);
     }
 }
 
@@ -57177,7 +57275,8 @@ fn dispatchDerivationHasRejectedAncestor(self: *const Self, fn_var: Var) bool {
 
     var current = fn_var;
     var followed_edges: usize = 0;
-    while (self.dispatch_derivation_by_child_fn_var.get(current)) |parent| {
+    while (self.dispatch_derivation_by_child_fn_var.get(current)) |link| {
+        const parent = link.parent;
         if (self.types.varStaticDispatchRejected(parent)) return true;
         current = parent;
         followed_edges += 1;
@@ -57225,7 +57324,7 @@ fn dispatchDerivationParentOutsideClass(
     var followed_edges: usize = 0;
     while (true) {
         if (!self.types.callableHasRoot(ancestor_fn_var, child_root)) return ancestor_fn_var;
-        ancestor_fn_var = self.dispatch_derivation_by_child_fn_var.get(ancestor_fn_var) orelse return null;
+        ancestor_fn_var = (self.dispatch_derivation_by_child_fn_var.get(ancestor_fn_var) orelse return null).parent;
         followed_edges += 1;
         // The walk follows one recorded edge per step and the graph is
         // acyclic, so the recorded edge count bounds it. Exhausting that
@@ -57243,8 +57342,6 @@ fn shrinkComponentDerivationsTo(self: *Self, new_len: usize) void {
         const derivation = self.component_derivations.pop().?;
         const did_remove = self.component_derivation_by_child_fn_var.remove(derivation.child_fn_var);
         std.debug.assert(did_remove);
-        const did_remove_top = self.component_derivation_top_by_child_fn_var.remove(derivation.child_fn_var);
-        std.debug.assert(did_remove_top);
     }
 }
 
@@ -57475,6 +57572,9 @@ fn repeatedDispatchState(
     env: *Env,
 ) Allocator.Error!DispatchStateRepeat {
     var repeat: DispatchStateRepeat = .none;
+    const recorded = !self.nested_dispatch_log_open or try self.dispatchStateRecorded(state_type_key);
+    // No edge at all has the state, so no ancestor does.
+    if (!recorded and builtin.mode != .debug) return .none;
     var steps: usize = 0;
     var ancestor_fn = parent_constraint_fn_var;
     while (ancestor_fn) |fn_var| {
@@ -57491,6 +57591,7 @@ fn repeatedDispatchState(
             // mints, so the ancestor was keyed
             // (`dispatchEdgeCanBeSameTargetAncestor`).
             if (std.meta.eql(state_type_key, ancestor.state_type_key.?)) {
+                std.debug.assert(recorded);
                 if (try self.dispatchStateIsAncestorObligation(ancestor, dispatcher_var, constraint.fn_var, state_type_key, value, env)) {
                     return .{ .same_obligation = ancestor_idx };
                 }
@@ -57500,6 +57601,16 @@ fn repeatedDispatchState(
         ancestor_fn = ancestor.parent_constraint_fn_var.get();
     }
     return repeat;
+}
+
+/// Whether any dispatch edge recorded so far has the state `state_type_key`.
+fn dispatchStateRecorded(self: *Self, state_type_key: [32]u8) Allocator.Error!bool {
+    const edges = self.dispatch_target_instantiations.items;
+    while (self.recorded_dispatch_states_len < edges.len) : (self.recorded_dispatch_states_len += 1) {
+        const key = edges[self.recorded_dispatch_states_len].state_type_key orelse continue;
+        try self.recorded_dispatch_states.put(self.gpa, key, {});
+    }
+    return self.recorded_dispatch_states.contains(state_type_key);
 }
 
 /// Whether a state with `state_type_key` is `ancestor`'s state over the very
@@ -57927,6 +58038,17 @@ fn dispatchStateGrowsAlongLineage(
     // cyclic structure has no finite measure, so it runs the embedding walk
     // (which cuts cycles pairwise) instead of pruning.
     var dispatcher_size: ?DispatchSizeResult = null;
+    var can_embed = true;
+    if (self.nested_dispatch_log_open and self.types.classLogReadable()) {
+        // Every level of a nested value peels structure off the receiver, so
+        // the smallest ancestor alone settles most edges.
+        dispatcher_size = try self.dispatchReceiverSize(dispatcher_var);
+        can_embed = switch (dispatcher_size.?) {
+            .cyclic => true,
+            .acyclic => |measure| try self.smallestLineageReceiver(parent_constraint_fn_var.?) <= measure.count,
+        };
+        if (!can_embed and builtin.mode != .debug) return null;
+    }
 
     var steps: usize = 0;
     var ancestor_fn = parent_constraint_fn_var;
@@ -57951,6 +58073,7 @@ fn dispatchStateGrowsAlongLineage(
                 },
             };
             if (!ancestor_cannot_embed) {
+                std.debug.assert(can_embed);
                 const receiver_grade = try self.dispatchReceiverEmbedGrade(ancestor.receiver_var, dispatcher_var);
                 if (receiver_grade != .none) {
                     const callable_grade = try self.dispatchReceiverEmbedGrade(ancestor.constraint_fn_var, constraint.fn_var);
@@ -57964,6 +58087,36 @@ fn dispatchStateGrowsAlongLineage(
         ancestor_fn = ancestor.parent_constraint_fn_var.get();
     }
     return null;
+}
+
+/// The smallest count (`DispatchMeasure`) among the receivers of the dispatch
+/// edge selected for `fn_var` and its ancestors, whatever their targets; zero
+/// when one has no finite measure. Kept as long as the measures are, so the
+/// next edge below costs one step.
+fn smallestLineageReceiver(self: *Self, fn_var: Var) Allocator.Error!u64 {
+    const lineage = &self.scratch_lineage;
+    lineage.clearRetainingCapacity();
+    var smallest: u64 = std.math.maxInt(u64);
+    var above: ?Var = fn_var;
+    while (above) |edge_fn| {
+        const index = self.dispatch_target_instantiation_by_fn_var.get(edge_fn) orelse break;
+        if (self.smallest_lineage_receivers.get(index)) |known| {
+            smallest = known;
+            break;
+        }
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
+        try lineage.append(self.gpa, index);
+        above = self.dispatch_target_instantiations.items[index].parent_constraint_fn_var.get();
+    }
+    while (lineage.pop()) |index| {
+        const count = switch (try self.dispatchReceiverSize(self.dispatch_target_instantiations.items[index].receiver_var)) {
+            .cyclic => 0,
+            .acyclic => |measure| measure.count,
+        };
+        smallest = @min(smallest, count);
+        try self.smallest_lineage_receivers.put(self.gpa, index, smallest);
+    }
+    return smallest;
 }
 
 const DispatchEmbedPair = struct { small: Var, big: Var };
@@ -58676,7 +58829,10 @@ fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
     }
     self.scratch_size_memo.clearRetainingCapacity();
     self.size_memo_row_parts.clearRetainingCapacity();
-    if (self.types.classLogReadable()) self.size_memo_log.catchUp(self.types);
+    if (self.smallest_lineage_receivers.count() != 0) self.smallest_lineage_receivers.clearRetainingCapacity();
+    // Measures taken while nothing logs, or inside a probe, serve no later
+    // refresh.
+    if (self.types.classLogReadable()) self.size_memo_log.catchUp(self.types) else self.size_memo_log = .{};
 }
 
 /// Measuring every kept class afresh gives the measure kept for it.
@@ -62494,22 +62650,97 @@ fn collectFrozenRelationEnclosingVars(
     entry: DeferredConstraintCheck,
     out: *std.ArrayList(EnclosingVarRank),
 ) Allocator.Error!void {
-    const reachable = &self.frozen_relation_reachable;
+    const proven = try self.quantifiedProven() orelse {
+        return self.appendEnclosingVarsReached(entry, &self.frozen_relation_reachable, out);
+    };
+    errdefer proven.clearRetainingCapacity();
+    var unproven = UnprovenReach{ .proven = proven, .reached = &self.frozen_relation_reachable };
+    try self.appendEnclosingVarsReached(entry, &unproven, out);
+    if (out.items.len == 0) try unproven.prove();
+    if (builtin.mode == .debug) {
+        var walked: std.ArrayList(EnclosingVarRank) = .empty;
+        defer walked.deinit(self.gpa);
+        try self.appendEnclosingVarsReached(entry, &self.frozen_relation_reachable, &walked);
+        std.debug.assert(walked.items.len == out.items.len);
+        for (walked.items, out.items) |a, b| std.debug.assert(std.meta.eql(a, b));
+    }
+}
+
+/// Classes a walk reaches that are not `proven`, below which it need not look.
+const UnprovenReach = struct {
+    proven: *collections.EpochBitSet(Var, .unlisted),
+    reached: *collections.EpochBitSet(Var, .insertion),
+
+    pub fn clearRetainingCapacity(self: *UnprovenReach) void {
+        self.reached.clearRetainingCapacity();
+    }
+
+    pub fn contains(self: *const UnprovenReach, var_: Var) bool {
+        return self.proven.contains(var_) or self.reached.contains(var_);
+    }
+
+    pub fn insert(self: *UnprovenReach, var_: Var) Allocator.Error!void {
+        try self.reached.insert(var_);
+    }
+
+    pub fn iterator(self: *const UnprovenReach) collections.EpochBitSet(Var, .insertion).Iterator {
+        return self.reached.iterator();
+    }
+
+    /// Everything the walk reached holds what `proven` says.
+    fn prove(self: *UnprovenReach) Allocator.Error!void {
+        var reached = self.reached.iterator();
+        while (reached.next()) |entry| try self.proven.insert(entry.key_ptr.*);
+    }
+};
+
+/// The classes proved to reach nothing but quantified and frozen classes, brought up
+/// to date, or null while nothing logs what changes.
+fn quantifiedProven(self: *Self) Allocator.Error!?*collections.EpochBitSet(Var, .unlisted) {
+    if (!self.nested_dispatch_log_open or !self.types.classLogReadable()) return null;
+    const proven = &self.quantified_proven;
+    errdefer proven.classes.clearRetainingCapacity();
+    var unproven = UnprovenReach{ .proven = &proven.classes, .reached = &self.frozen_relation_reachable };
+    while (proven.takeChanged(self.types)) |changed| {
+        unproven.clearRetainingCapacity();
+        try self.collectReachableVars(changed, &unproven);
+        var reached = unproven.iterator();
+        const quantified = while (reached.next()) |entry| {
+            const word = self.types.resolveVarWord(entry.key_ptr.*).word;
+            if (word.rank != .generalized and !word.flags().frozen) break false;
+        } else true;
+        // Any proven class may reach the one that now reaches a live variable.
+        if (quantified) try unproven.prove() else proven.restart(self.types);
+    }
+    return &proven.classes;
+}
+
+/// Append the variables of `collectFrozenRelationEnclosingVars`, walking into
+/// `reachable`.
+fn appendEnclosingVarsReached(
+    self: *Self,
+    entry: DeferredConstraintCheck,
+    reachable: anytype,
+    out: *std.ArrayList(EnclosingVarRank),
+) Allocator.Error!void {
     reachable.clearRetainingCapacity();
+    var any_frozen = false;
     const constraints_start: usize = @backingInt(entry.constraints.start);
     for (0..entry.constraints.len()) |offset| {
         const constraint = self.types.static_dispatch_constraints.items()[constraints_start + offset];
         const owner = (self.dispatch_relation_owners.get(constraint.fn_var) orelse continue).get() orelse continue;
         if (!self.captured_scheme_owners.contains(owner)) continue;
+        any_frozen = true;
         try self.collectReachableVars(constraint.fn_var, reachable);
     }
-    if (reachable.count() == 0) return;
+    if (!any_frozen) return;
     try self.collectReachableVars(entry.var_, reachable);
     var iter = reachable.iterator();
     while (iter.next()) |reached| {
-        const rank = self.types.resolveVar(reached.key_ptr.*).desc.rank;
-        if (rank == .generalized) continue;
-        try out.append(self.gpa, .{ .var_ = reached.key_ptr.*, .rank = rank });
+        const word = self.types.resolveVarWord(reached.key_ptr.*).word;
+        // A frozen class is ground, so nothing quantifies it.
+        if (word.rank == .generalized or word.flags().frozen) continue;
+        try out.append(self.gpa, .{ .var_ = reached.key_ptr.*, .rank = word.rank });
     }
     std.mem.sort(EnclosingVarRank, out.items, {}, EnclosingVarRank.lowerRankFirst);
 }
@@ -62533,6 +62764,7 @@ fn restoreEnclosingVarRanks(
             const resolved = self.types.resolveVar(reached.key_ptr.*);
             if (resolved.desc.rank != .generalized) continue;
             try self.types.setDescRank(resolved.desc_idx, entry.rank);
+            try self.types.noteLoweredRank(resolved.desc_idx);
             try env.var_pool.addVarToRank(resolved.var_, entry.rank);
         }
     }
@@ -64187,13 +64419,14 @@ fn mkDerivedComponentConstraint(
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
-    const top = self.component_derivation_top_by_child_fn_var.get(parent_constraint.fn_var) orelse parent_constraint.fn_var;
-    {
-        try self.component_derivation_top_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, top);
-        errdefer _ = self.component_derivation_top_by_child_fn_var.remove(constraint_fn_var);
-        try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
-    }
+    const parent_link = self.component_derivation_by_child_fn_var.get(parent_constraint.fn_var);
+    const link: ComponentLink = .{
+        .derivation = self.linkToParent(parent_constraint.fn_var, null),
+        .comparison = if (parent_link) |above| above.comparison else parent_constraint.fn_var,
+    };
+    try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, link);
     self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var });
+    self.logNestedDispatch(link.derivation.depth);
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
     const constrained_var = try self.freshFromContent(
@@ -64987,7 +65220,10 @@ fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     // What comparing nested values proves about their types stays proven from
     // one round to the next (`ProvenClasses`).
     _ = self.types.beginClassLog();
-    defer self.types.endClassLog();
+    defer {
+        self.types.endClassLog();
+        self.endNestedDispatchLog();
+    }
     var next: usize = 0;
     while (true) {
         try self.checkRelationsAtModuleEnd(env, scope);
@@ -67795,8 +68031,8 @@ test "dispatch derivation edge hops out of the child's class instead of recordin
     try checker.recordDispatchDerivations(constraint_range, unrelated_parent);
     try std.testing.expectEqual(derivations_before + 1, checker.dispatch_derivations.items.len);
     try std.testing.expectEqual(
-        @as(?Var, unrelated_parent),
-        checker.dispatch_derivation_by_child_fn_var.get(class_root),
+        unrelated_parent,
+        checker.dispatch_derivation_by_child_fn_var.get(class_root).?.parent,
     );
 }
 
@@ -67825,8 +68061,8 @@ test "dispatch derivation of a child merged into its parent's class points at th
     }});
     try checker.recordDispatchDerivations(parent_range, grandparent_fn_var);
     try std.testing.expectEqual(
-        @as(?Var, grandparent_fn_var),
-        checker.dispatch_derivation_by_child_fn_var.get(parent_fn_var),
+        grandparent_fn_var,
+        checker.dispatch_derivation_by_child_fn_var.get(parent_fn_var).?.parent,
     );
 
     // The child's callable joins the parent's class, exactly as a scheme
@@ -67846,8 +68082,8 @@ test "dispatch derivation of a child merged into its parent's class points at th
     try checker.recordDispatchDerivations(child_range, parent_fn_var);
     try std.testing.expectEqual(derivations_before + 1, checker.dispatch_derivations.items.len);
     try std.testing.expectEqual(
-        @as(?Var, grandparent_fn_var),
-        checker.dispatch_derivation_by_child_fn_var.get(child_fn_var),
+        grandparent_fn_var,
+        checker.dispatch_derivation_by_child_fn_var.get(child_fn_var).?.parent,
     );
 }
 

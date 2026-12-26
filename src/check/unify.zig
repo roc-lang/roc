@@ -741,7 +741,7 @@ const Unifier = struct {
 
     /// Merge two classes into the content `desc` states.
     fn unionInto(self: *Self, a_var: Var, b_var: Var, desc: types_mod.Descriptor) std.mem.Allocator.Error!void {
-        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
+        const index_holds = self.scratch.visited_index_pairs != 0 and self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnion(a_var, b_var, desc);
         if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
@@ -749,7 +749,7 @@ const Unifier = struct {
 
     /// Merge two classes into the content `kept`'s stores.
     fn unionKeepingContent(self: *Self, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) std.mem.Allocator.Error!void {
-        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
+        const index_holds = self.scratch.visited_index_pairs != 0 and self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnionKeepingContent(a_var, b_var, kept, rank);
         if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
@@ -757,7 +757,7 @@ const Unifier = struct {
 
     /// Merge two classes into `content`, a stored row.
     fn unionStoringContent(self: *Self, a_var: Var, b_var: Var, content: types_mod.Descriptor.Row, rank: Rank) std.mem.Allocator.Error!void {
-        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
+        const index_holds = self.scratch.visited_index_pairs != 0 and self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnionStoringContent(a_var, b_var, content, rank);
         if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
@@ -968,14 +968,14 @@ const Unifier = struct {
     /// `b_var`'s classes merge: it does unless a pair in it names either one.
     /// Most often the innermost pair is the one that merges, its parts now
     /// related, so the merge takes that pair out of the index first. The
-    /// next lookup indexes it again as the one class it then names.
+    /// next lookup indexes it again as the one class it then names. Callers
+    /// ask only while the index holds a pair.
     fn visitedIndexOutlivesMerge(self: *Self, a_var: Var, b_var: Var) bool {
         const scratch = self.scratch;
-        const indexed = scratch.visited_index_pairs;
-        if (indexed == 0 or scratch.visited_index_generation != self.types_store.slot_generation) return false;
+        if (scratch.visited_index_generation != self.types_store.slot_generation) return false;
         const merging = self.visitedPairKey(a_var, b_var);
         const items = scratch.visited_vars.items();
-        const last = (indexed - 1) * 2;
+        const last = (scratch.visited_index_pairs - 1) * 2;
         if (std.meta.eql(self.visitedPairKey(items[last], items[last + 1]), merging)) self.unindexLastVisitedPair(merging);
         return !scratch.visited_classes.contains(merging.low) and !scratch.visited_classes.contains(merging.high);
     }
@@ -6517,7 +6517,8 @@ pub const Scratch = struct {
     /// while the type store's `slot_generation` equals `visited_index_generation`
     /// and covering the first `visited_index_pairs` pairs.
     visited_index: std.AutoHashMapUnmanaged(VisitedPairKey, u32) = .empty,
-    /// How often the indexed pairs name each class.
+    /// How often the indexed pairs name each class. Empty exactly when
+    /// `visited_index` is.
     visited_classes: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     visited_index_generation: u64 = 0,
     visited_index_pairs: usize = 0,
@@ -6801,8 +6802,10 @@ pub const Scratch = struct {
         self.visited_vars.clearRetainingCapacity();
         // Clearing a hash map rewrites its whole metadata array, so an empty
         // index is left alone rather than paying for its retained capacity.
-        if (self.visited_index.count() != 0) self.visited_index.clearRetainingCapacity();
-        if (self.visited_classes.count() != 0) self.visited_classes.clearRetainingCapacity();
+        if (self.visited_index.count() != 0) {
+            self.visited_index.clearRetainingCapacity();
+            self.visited_classes.clearRetainingCapacity();
+        }
         self.visited_index_pairs = 0;
         self.constraint_visited_vars.clearRetainingCapacity();
         self.opened_nominals.clearRetainingCapacity();

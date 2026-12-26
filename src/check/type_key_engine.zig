@@ -478,6 +478,7 @@ pub const Tags = struct {
     cycle: u8,
     child_key: u8,
     child_key_mapped: u8,
+    child_key_run: u8,
 };
 
 /// Keys for the graph an `Adapter` describes: it resolves a node to its
@@ -559,6 +560,9 @@ pub fn Engine(comptime Adapter: type) type {
         active: std.ArrayListUnmanaged(u32) = .empty,
         entries: std.ArrayListUnmanaged(PersistentMap.Entry) = .empty,
         pairs: std.ArrayListUnmanaged(PersistentMap.Entry) = .empty,
+        /// The current walk's references that placed only new variables, in
+        /// order of `base`.
+        placements: std.ArrayListUnmanaged(Placement) = .empty,
 
         /// What the engine knows about one node: its description, then its
         /// class, and while it is being classified its Tarjan index.
@@ -690,6 +694,7 @@ pub fn Engine(comptime Adapter: type) type {
             self.active.deinit(gpa);
             self.entries.deinit(gpa);
             self.pairs.deinit(gpa);
+            self.placements.deinit(gpa);
         }
 
         /// Forget every description, class, and key. Required whenever the
@@ -1304,6 +1309,10 @@ pub fn Engine(comptime Adapter: type) type {
             contains_identity: bool = false,
         };
 
+        /// A reference whose variables were all new to the walk: the child's
+        /// variable `i` has index `base + i`.
+        const Placement = struct { base: u32, order: PersistentMap.Handle };
+
         /// The canonical encoding of `root` and its key. Classes of `root`'s
         /// component are written in place; every other child is a reference
         /// to its key.
@@ -1311,6 +1320,7 @@ pub fn Engine(comptime Adapter: type) type {
             self.buf.clearRetainingCapacity();
             self.walk_frames.clearRetainingCapacity();
             self.active.clearRetainingCapacity();
+            self.placements.clearRetainingCapacity();
             var state = WalkState{};
             const scc = self.classes.items[root].key_scc.get().?;
             const desc = self.classDesc(root);
@@ -1376,6 +1386,7 @@ pub fn Engine(comptime Adapter: type) type {
                 state.order = try self.maps.put(self.gpa, state.order, entry.key, @intCast(index));
             }
             state.defined = @intCast(self.entries.items.len);
+            self.placements.clearRetainingCapacity();
             std.debug.assert(state.defined < renumber_count);
         }
 
@@ -1422,7 +1433,11 @@ pub fn Engine(comptime Adapter: type) type {
 
         /// Refer to a class outside the component by its key. Its variables
         /// the walk already defined are listed as (child index, distance)
-        /// pairs; the rest become defined here, in the child's order.
+        /// pairs; the rest become defined here, in the child's order. When the
+        /// walk already defined every one of them at the same distance, as a
+        /// second reference to one child does, that distance alone is written:
+        /// a function over two values of one type then costs the same however
+        /// many variables the type holds.
         fn writeReference(self: *Self, state: *WalkState, class: u32) Allocator.Error!void {
             const summary = self.summaries.items[self.classes.items[class].summary.get().?];
             if (summary.contains_identity) state.contains_identity = true;
@@ -1439,6 +1454,9 @@ pub fn Engine(comptime Adapter: type) type {
             self.entries.clearRetainingCapacity();
             const child_count = self.maps.count(summary.order);
             const own_count = self.maps.count(state.order);
+            if (self.placementOf(state, summary.order)) |distance| {
+                return try self.writeRun(state, &summary, distance);
+            }
             if (child_count <= own_count) {
                 try self.maps.appendEntries(self.gpa, summary.order, &self.entries);
                 for (self.entries.items) |entry| {
@@ -1455,6 +1473,13 @@ pub fn Engine(comptime Adapter: type) type {
                 }
             }
             self.work += self.entries.items.len;
+            if (self.pairs.items.len == child_count) {
+                const distance = self.pairs.items[0].key + self.pairs.items[0].value;
+                const one_run = for (self.pairs.items) |pair| {
+                    if (pair.key + pair.value != distance) break false;
+                } else true;
+                if (one_run) return try self.writeRun(state, &summary, distance);
+            }
             std.mem.sort(PersistentMap.Entry, self.pairs.items, {}, struct {
                 fn lessThan(_: void, a: PersistentMap.Entry, b: PersistentMap.Entry) bool {
                     return a.key < b.key;
@@ -1473,6 +1498,9 @@ pub fn Engine(comptime Adapter: type) type {
             // The child's variables take the next `nvars` indices; a variable
             // already defined keeps its earlier index. Merge the smaller map
             // into the larger.
+            if (self.pairs.items.len == 0) {
+                try self.placements.append(self.gpa, .{ .base = state.defined, .order = summary.order });
+            }
             const placed = summary.order.shifted(state.defined);
             self.entries.clearRetainingCapacity();
             if (own_count >= child_count) {
@@ -1492,6 +1520,34 @@ pub fn Engine(comptime Adapter: type) type {
             state.defined += summary.nvars;
         }
 
+        /// Write a reference to a child whose variable `i` the walk already
+        /// defined `distance - i` back, for every `i`.
+        fn writeRun(self: *Self, state: *WalkState, summary: *const Summary, distance: u32) Allocator.Error!void {
+            try self.buf.append(self.gpa, self.tags.child_key_run);
+            try self.buf.appendSlice(self.gpa, &summary.key);
+            try appendVarint(&self.buf, self.gpa, summary.nvars);
+            try appendVarint(&self.buf, self.gpa, distance);
+            state.defined += summary.nvars;
+        }
+
+        /// The distance back to a reference that placed the variables of
+        /// `order`, or null when none recorded did. A child placed so but
+        /// not recorded here is found variable by variable.
+        fn placementOf(self: *const Self, state: *const WalkState, order: PersistentMap.Handle) ?u32 {
+            if (self.placements.items.len == 0) return null;
+            const root = self.maps.nodes.items[order.root.get().?];
+            const index = self.maps.get(state.order, root.key) orelse return null;
+            const base = index -% (root.value +% order.delta);
+            // Each placement's base is past every earlier one's.
+            const found = std.sort.binarySearch(Placement, self.placements.items, base, struct {
+                fn compare(sought: u32, placement: Placement) std.math.Order {
+                    return std.math.order(sought, placement.base);
+                }
+            }.compare) orelse return null;
+            if (!std.meta.eql(self.placements.items[found].order, order)) return null;
+            return state.defined - base;
+        }
+
         /// Call only while the owning writer is idle or locked. Counts owned
         /// allocations without computing any keys or changing memo state.
         pub fn retainedBytes(self: *const Self) RetainedBytes {
@@ -1507,7 +1563,7 @@ pub fn Engine(comptime Adapter: type) type {
                 "pending",        "tarjan_low",       "tarjan_on_stack",   "tarjan_stack", "tarjan_frames", "scc_members",
                 "signature",      "step_words",       "state_nodes",       "state_class",  "local_class",   "local_globals",
                 "block_existing", "next_local_class", "local_group_bytes", "dfs_frames",   "buf",           "walk_frames",
-                "active",         "entries",          "pairs",
+                "active",         "entries",          "pairs",             "placements",
             }) |field| result.scratch += listRetainedBytes(@field(self, field));
             inline for (.{ "local_of", "state_of_class", "dfs_index" }) |field| result.scratch += @field(self, field).retainedBytes();
             result.scratch += hashRetainedBytes(Span, u32, self.local_groups) + listRetainedBytes(self.maps.walk_stack);

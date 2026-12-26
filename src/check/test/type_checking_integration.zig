@@ -16514,18 +16514,28 @@ const NestedComparisonWork = struct {
     keying: u64,
     vars: u64,
 
-    fn of(comptime opening: []const u8, comptime closing: []const u8, comptime leaf: []const u8, depth: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!NestedComparisonWork {
+    const Shape = struct {
+        opening: []const u8,
+        closing: []const u8,
+        leaf: []const u8 = "\"x\"",
+        /// Whether each level opens with a tag of its own.
+        tagged: bool = true,
+    };
+
+    fn of(shape: Shape, depth: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!NestedComparisonWork {
         const gpa = testing.allocator;
         var value: std.ArrayListUnmanaged(u8) = .empty;
         defer value.deinit(gpa);
         for (0..depth) |level| {
-            const tag = try std.fmt.allocPrint(gpa, "T{d}", .{level});
-            defer gpa.free(tag);
-            try value.appendSlice(gpa, tag);
-            try value.appendSlice(gpa, opening);
+            if (shape.tagged) {
+                const tag = try std.fmt.allocPrint(gpa, "T{d}", .{level});
+                defer gpa.free(tag);
+                try value.appendSlice(gpa, tag);
+            }
+            try value.appendSlice(gpa, shape.opening);
         }
-        try value.appendSlice(gpa, leaf);
-        for (0..depth) |_| try value.appendSlice(gpa, closing);
+        try value.appendSlice(gpa, shape.leaf);
+        for (0..depth) |_| try value.appendSlice(gpa, shape.closing);
         const source = try std.fmt.allocPrint(gpa,
             \\same = |a, b| a == b
             \\
@@ -16540,7 +16550,8 @@ const NestedComparisonWork = struct {
         test_env.assertNoErrors() catch return error.TestUnexpectedResult;
         return .{
             .visits = test_env.checker.test_comparison_walk_visits,
-            .keying = test_env.checker.canonical_key_writer.state_digester.engine.work,
+            .keying = test_env.checker.canonical_key_writer.state_digester.engine.work +
+                test_env.checker.canonical_key_writer.mode_digester.engine.work,
             .vars = test_env.checker.types.len(),
         };
     }
@@ -16548,10 +16559,10 @@ const NestedComparisonWork = struct {
     /// Doubling the depth added less than three times what the doubling
     /// before it did. Linear growth adds twice as much, and quadratic growth
     /// four times.
-    fn expectLinear(comptime opening: []const u8, comptime closing: []const u8, comptime leaf: []const u8) (std.mem.Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
-        const shallow = try of(opening, closing, leaf, 16);
-        const middle = try of(opening, closing, leaf, 32);
-        const deep = try of(opening, closing, leaf, 64);
+    fn expectLinear(shape: Shape) (std.mem.Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+        const shallow = try of(shape, 16);
+        const middle = try of(shape, 32);
+        const deep = try of(shape, 64);
         inline for (.{ "visits", "keying", "vars" }) |field| {
             const first = @field(middle, field) -| @field(shallow, field);
             const second = @field(deep, field) -| @field(middle, field);
@@ -16562,23 +16573,31 @@ const NestedComparisonWork = struct {
 };
 
 test "comparing nested tags checks work linear in their depth" {
-    try NestedComparisonWork.expectLinear("(", ")", "\"x\"");
+    try NestedComparisonWork.expectLinear(.{ .opening = "(", .closing = ")" });
 }
 
 test "comparing nested tags of records checks work linear in their depth" {
-    try NestedComparisonWork.expectLinear("({ f: ", " })", "\"x\"");
+    try NestedComparisonWork.expectLinear(.{ .opening = "({ f: ", .closing = " })" });
 }
 
 test "comparing nested tags of tuples checks work linear in their depth" {
-    try NestedComparisonWork.expectLinear("((1, ", "))", "\"x\"");
+    try NestedComparisonWork.expectLinear(.{ .opening = "((1, ", .closing = "))" });
 }
 
 test "comparing nested tags of lists checks work linear in their depth" {
-    try NestedComparisonWork.expectLinear("([", "])", "\"x\"");
+    try NestedComparisonWork.expectLinear(.{ .opening = "([", .closing = "])" });
 }
 
 test "comparing nested tags of a type parameter checks work linear in their depth" {
-    try NestedComparisonWork.expectLinear("(x, ", ")", "\"x\"");
+    try NestedComparisonWork.expectLinear(.{ .opening = "(x, ", .closing = ")" });
+}
+
+test "comparing nested lists checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear(.{ .opening = "[", .closing = "]", .tagged = false });
+}
+
+test "comparing nested lists of records checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear(.{ .opening = "{ f: [", .closing = "] }", .tagged = false });
 }
 
 test "methods on open rows - an annotated row variable carries only its where clause" {

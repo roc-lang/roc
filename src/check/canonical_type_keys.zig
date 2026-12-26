@@ -531,6 +531,7 @@ pub const key_engine_tags = type_key_engine.Tags{
     .cycle = @backingInt(KeyTag.cycle),
     .child_key = @backingInt(KeyTag.child_key),
     .child_key_mapped = @backingInt(KeyTag.child_key_mapped),
+    .child_key_run = @backingInt(KeyTag.child_key_run),
 };
 
 /// Keys source types through the shared engine. Without `retain`, every
@@ -1115,6 +1116,10 @@ pub const KeyTag = enum(u8) {
     /// with what the enclosing encoding already defined (see
     /// `type_key_engine`).
     child_key_mapped,
+    /// A reference to a child's key plus the one distance back to every
+    /// identity variable in it, all of which the enclosing encoding already
+    /// defined in the child's order.
+    child_key_run,
 };
 
 /// Append a key node's one-byte tag.
@@ -1775,6 +1780,43 @@ test "type writer resets checker digest modes between requests" {
     }
 }
 
+test "a repeated part's key reference is one distance however many variables it holds" {
+    const allocator = std.testing.allocator;
+    var env = try ModuleEnv.init(allocator, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(allocator, 32, 16);
+    defer store.deinit();
+
+    const Pairs = struct {
+        /// The encoding of a function from two tuples of `a` and `b`.
+        fn encoding(types_store: *TypeStore, module: *const ModuleEnv, a: []const Var, b: []const Var) !struct { key: canonical.CanonicalTypeKey, len: usize } {
+            const first = try types_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types_store.appendVars(a) } } });
+            const second = try types_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types_store.appendVars(b) } } });
+            const function = try types_store.freshFromContent(.{ .structure = .{ .fn_pure = .{
+                .args = try types_store.appendVars(&.{ first, second }),
+                .ret = try types_store.freshFromContent(.{ .structure = .empty_record }),
+            } } });
+            var digester = Digester.init(std.testing.allocator, types_store, module);
+            defer digester.deinit();
+            const key = (try digester.info(function)).key;
+            return .{ .key = key, .len = (try digester.engine.encodingOf(digester.engine.classOf(@backingInt(types_store.resolveVar(function).var_)).?)).len };
+        }
+    };
+    var vars: [6]Var = undefined;
+    for (&vars) |*var_| var_.* = try store.fresh();
+    const x, const y, const z, const u, const v, const w = vars;
+
+    // The same part twice, over two variables and over six.
+    const twice = try Pairs.encoding(&store, &env, &.{ x, y }, &.{ x, y });
+    const wider = try Pairs.encoding(&store, &env, &vars, &vars);
+    try std.testing.expectEqual(twice.len, wider.len);
+    // Renamed variables make no difference, and any other sharing does.
+    try std.testing.expectEqual(twice.key, (try Pairs.encoding(&store, &env, &.{ z, u }, &.{ z, u })).key);
+    try std.testing.expect(!std.meta.eql(twice.key, (try Pairs.encoding(&store, &env, &.{ x, y }, &.{ y, x })).key));
+    try std.testing.expect(!std.meta.eql(twice.key, (try Pairs.encoding(&store, &env, &.{ x, y }, &.{ x, z })).key));
+    try std.testing.expect(!std.meta.eql(twice.key, (try Pairs.encoding(&store, &env, &.{ x, y }, &.{ v, w })).key));
+}
+
 test "dispatch state keys kept while changes are logged are those of a fresh walk" {
     const allocator = std.testing.allocator;
     var env = try ModuleEnv.init(allocator, "");
@@ -2265,6 +2307,11 @@ const KeyEncodingReader = struct {
                     if (try self.varint() == 0) return error.TestUnexpectedResult;
                 }
             },
+            .child_key_run => {
+                try self.skip(32);
+                if (try self.varint() == 0) return error.TestUnexpectedResult;
+                if (try self.varint() == 0) return error.TestUnexpectedResult;
+            },
             .cycle, .identity_var_ref => if (try self.varint() == 0) return error.TestUnexpectedResult,
             .identity_var_anchor, .err_var, .opaque_root => _ = try self.varint(),
             .flex, .rigid => {
@@ -2326,6 +2373,7 @@ const KeyEncodingReader = struct {
                             .canonical_type_scheme,
                             .child_key,
                             .child_key_mapped,
+                            .child_key_run,
                             .named,
                             .padding,
                             => return error.TestUnexpectedResult,
@@ -2364,6 +2412,7 @@ test "key encodings decode back into their tag sequence" {
     defer store.deinit();
     const empty = try store.freshFromContent(.{ .structure = .empty_record });
     const open = try store.fresh();
+    const other = try store.fresh();
     const record = try store.freshFromContent(.{ .structure = .{ .record = .{
         .fields = try store.appendRecordFields(&.{
             .{ .name = a_name, .presence = .required(empty) },
@@ -2387,10 +2436,14 @@ test "key encodings decode back into their tag sequence" {
     const root = try store.freshFromContent(.{ .structure = .{ .tuple = .{
         .elems = try store.appendVars(&.{ nominal, function }),
     } } });
+    const left = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ open, other }) } } });
+    const right = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ other, open }) } } });
+    const crossed = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ left, right }) } } });
 
     var digester = Digester.init(allocator, &store, &env);
     defer digester.deinit();
     _ = try digester.info(root);
+    _ = try digester.info(crossed);
 
     // Every class has its own encoding; each must decode completely.
     var reader = KeyEncodingReader{ .bytes = &.{}, .allocator = allocator };
@@ -2402,7 +2455,7 @@ test "key encodings decode back into their tag sequence" {
         try reader.node();
         try std.testing.expectEqual(bytes.len, reader.pos);
     }
-    for ([_]KeyTag{ .tuple, .nominal, .flex, .child_key, .child_key_mapped, .fn_pure, .record, .identity_var_ref, .tag_union, .alias }) |expected| {
+    for ([_]KeyTag{ .tuple, .nominal, .flex, .child_key, .child_key_mapped, .child_key_run, .fn_pure, .record, .identity_var_ref, .tag_union, .alias }) |expected| {
         const found = for (reader.tags.items) |seen| {
             if (seen == expected) break true;
         } else false;

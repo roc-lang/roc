@@ -5252,8 +5252,11 @@ pub const Store = struct {
             self.ground_epoch +%= 1;
         }
 
+        // `b_data` can keep its slot and its kind while its rank and its
+        // constraints change. Relinking `a_data` logs its class.
+        if (self.class_watch.logs_open != 0) try self.logClass(b_data.desc_idx);
+
         if (a_data.storage_var == b_data.storage_var) {
-            if (self.class_watch.logs_open != 0) try self.logClass(a_data.desc_idx);
             try self.setDescRow(family, a_data.desc_idx, merged_row);
             return;
         }
