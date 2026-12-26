@@ -5543,11 +5543,14 @@ pub const Interpreter = struct {
                 const result = builtins.str.strJoinWithC(self.valueToRocListForLayout(args[0], arg_layout), valueToRocStr(args[1]), &self.roc_ops);
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
-            .str_from_parts => blk: {
+            .str_from_parts, .str_from_parts_borrowed => blk: {
                 const parts = try self.allocator.alloc(RocStr, args.len);
                 defer self.allocator.free(parts);
                 for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
-                const result = try self.callGuarded(builtins.str.strFromParts, .{ parts, &self.roc_ops });
+                const result = if (ll.op == .str_from_parts)
+                    try self.callGuarded(builtins.str.strFromParts, .{ parts, updateModeForArg0(ll.unique_args), &self.roc_ops })
+                else
+                    try self.callGuarded(builtins.str.strFromPartsBorrowed, .{ parts, &self.roc_ops });
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {

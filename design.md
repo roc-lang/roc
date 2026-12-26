@@ -4108,8 +4108,9 @@ item, ignoring `Skip` steps. `reserve` takes an additional item count;
 `capacity` reports how many items the set holds before growing: the smaller of
 the entry list's room and the hash table's growth threshold, which rounds up to
 a power of two and so can exceed the room `with_capacity` or `reserve` gave the
-entries. `clear` keeps that capacity for a unique set; a shared one clears to an
-empty set with capacity 0 without allocating, as `List.clear` does.
+entries. `clear` keeps that capacity for a unique set; one that shares its
+entries or its hash table clears to an empty set with capacity 0 without
+allocating, as `List.clear` does.
 `release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
@@ -10955,8 +10956,15 @@ A literal whose type is `Str`, whether the checker proved it (a `str` checked
 expression over its segments and values) or a generalized literal
 instantiated at `Str`, never calls the assembler. Its non-empty segments and
 its values are written once by the `str_from_parts` low-level op: the builtin
-sums the lengths, allocates one small or heap string, and copies each part in,
-borrowing every part. An empty segment writes nothing, so it is not a part
+sums the lengths and copies each part into one string. It consumes the first
+part and borrows the others. When nothing else holds the first part's
+allocation, the others are appended to it, growing it by the same geometric
+step as `Str.concat`, so `$out = "${$out}, ${item}"` is linear; otherwise one
+small or heap string of exactly the total length is allocated. A first part
+that lives on after the literal could never be appended to, so ARC selects
+`str_from_parts_borrowed` for it, which borrows every part and needs no
+reference count traffic. An empty segment
+writes nothing, so it is not a part
 (`CheckedBodyStoreView.isEmptyStrSegment`); a literal that is one part is
 that part. The op takes any number of parts and every backend marshals them
 through a stack array sized by the call.
@@ -30992,7 +31000,11 @@ before solving and never weakened:
 - low-level ops: each concrete operation's `RcEffect` is its signature; it is
   explicit static data on the op, never inferred. An ARC-only borrowed-result
   variant is likewise an explicit operation and signature, selected only by
-  the ARC rule above.
+  the ARC rule above. So is an ARC-only live-arguments variant
+  (`LowLevel.arcLiveArgsVariant`), which borrows every argument the source
+  operation consumes. Emission selects it when each of those arguments would
+  need a retain before the operation: the operation could then take none of
+  them over, and would only copy what it was given and release it.
 
 ### Interprocedural Solving
 
@@ -31994,6 +32006,18 @@ For a low-level operation, ownership-transferring positions are exactly
 operand supplies a stored unit to the result, and emission may move its existing
 unit instead of retaining it. That entry unit is therefore spent on this path,
 just like an aggregate operand; it cannot also be promised back to the caller.
+Moving a refcounted component read out of a parameter, a record field or a tag
+payload at any depth, spends the parameter's entry unit on that path too: the
+component's unit leaves with it, so the container cannot be handed back whole.
+Several components may move on one path, and a component may move from a
+container that itself moves, since each adds a retain rather than a second
+transfer of the entry unit. Only the path that moves the component is spent, so
+a function that takes a list out of its record argument, updates it, and
+rebuilds the record on success restitutes the untouched record on failure.
+When every outcome's paths move a component, as when a function takes a field
+before it knows its outcome, no outcome could hand the container back whole that
+way; the components are then retained instead of moved, and every outcome
+restitutes the container, unless a path spends the container itself.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture
@@ -32037,16 +32061,24 @@ result variants. A work item or visited key containing the complete remaining
 parameter mask is forbidden, because independent branches can otherwise
 materialize every subset of sixteen parameters.
 
-Every write to the returned local first kills the current discriminant witness;
-only an `assign_tag` or a `dyn.tag` with an immediate discriminant to that
-exact binding establishes a replacement. A fixed tag row has the same
+A procedure may return through several locals: each `ret` names the one its
+path constructed, as a tag built in one arm and a nested construct's join
+parameter in another do. The witness is the returned local last constructed on
+the path together with its discriminant, so it stays one finite control state
+however many locals the procedure returns. A `ret`, or a jump to one, has a
+witness only when the witness names the local it returns. A descriptor-backed
+result has one storage local, so every `ret` of such a procedure names it.
+
+Every write to the witnessed local first kills the current witness; only an
+`assign_tag` or a `dyn.tag` with an immediate discriminant to a returned local
+establishes a replacement. A fixed tag row has the same
 label-ordered discriminants at every instantiation, even if a payload needs a
 descriptor. Lowering emits those indices directly; when the row itself is
 open, a table-supplied index proves no outcome. Thus an
 alias, `set_local`, call result, store, or other rebind between tag construction
 and return rejects the capability rather than reusing stale tag information.
 The initial join rule carries a known witness only across a jump whose body is
-the exact `ret` of that returned local; any other join-carried witness is
+the exact `ret` of the witnessed local; any other join-carried witness is
 unsupported. The capability is rejected as a whole, rather than weakened or
 guessed, when any normal return lacks a current witness; a returned
 discriminant is not covered; the procedure or an invoked ownership operation
@@ -34250,6 +34282,22 @@ guards; that check is never answered from a proof. `List.keep_if_try` swaps
 kept items down the same way: it can stop at an `Err`, and a swap leaves
 every slot holding a live item, so the list is released like any other on
 that path.
+
+`Dict.keep_if` filters its entry list with `List.keep_if`, and so do the Dict
+and Set filters built on it. When no entry was dropped, every entry kept its
+index, so the bucket table is still right and passes through unread. Otherwise
+the table is rebuilt. `dict_empty_table` picks the table to fill: it empties
+the old one in place when `list_owned_unique` says nothing else refers to it,
+and otherwise allocates one for the entries that were kept, or none when no
+entry was. A shared table is therefore never copied.
+
+`Dict.clear` runs `List.clear` on the entries and then on the bucket table. The
+two are shared separately: overwriting or mapping the values of a shared
+dictionary copies its entries and leaves the table shared. When either comes
+back with no room, the cleared dictionary has no table and so no capacity, and
+the clear allocates nothing. Entries that kept their room stay with it, and
+`dict_ensure_capacity` sizes the next table for that room, so refilling the
+dictionary allocates one table instead of growing from the smallest.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
