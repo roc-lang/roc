@@ -16345,6 +16345,13 @@ Entries of a class's list that no such question follows, such as an
 instantiation's pending copies, come after the ones it does, so many uses of a
 nested definition cost its siblings' judgments nothing.
 
+A use of a local scheme queues the scheme's own requirements beside its copies,
+unless the deferred queue holds them already. The queue can hold an entry for
+every sibling that shares an outer receiver, so it is not searched:
+`src/check/queued_relations.zig` counts the receiver and callable pairs its
+entries hold, taking in the entries queued since the last question and giving
+back those the queue lost. Debug builds check each answer against the queue.
+
 Debug builds check each answer against a walk forward from everything that
 pins (`Check.debugWalkPins`).
 
@@ -17713,6 +17720,14 @@ generalized interpolation's scheme relates its parts to the item type
 `a -> b where [b.from_interpolation : List(Str) -> Try(Iter(a) -> b, [InvalidInterpolation(Str)])]`),
 so a body compiled once for every instantiation builds its items from its parts
 without consulting any use.
+
+An interpolation once related stays related. A receiver of an enclosing scope
+gains requirements from every nested definition that uses it, so each nested
+boundary reads only the requirements no boundary has read
+(`Check.related_interpolation_lens`), and many functions that share a receiver
+do not reread one another's. A requirement list only grows at its end, and one
+that changes otherwise is a new list, read whole. A discarded probe undoes its
+relations, so nothing read inside a probe counts as read.
 
 An interpolation whose target this boundary's literal defaulting decides is not
 related there: a receiver of the boundary's rank that no root's interface
