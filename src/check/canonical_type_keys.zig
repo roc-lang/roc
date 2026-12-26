@@ -394,8 +394,17 @@ pub const TypeWriter = struct {
     /// Enumerate a callable and its explicit relations under one fresh
     /// numbering, retaining only scratch capacity between schemes. The walk
     /// also notes whether it reached an uncommitted tag tail
-    /// (`lastSchemeHeldUncommittedTagTail`).
-    pub fn identityVarsFromScheme(self: *TypeWriter, root: Var, relation_roots: []const Var) Allocator.Error![]Var {
+    /// (`lastSchemeHeldUncommittedTagTail`). It lists a variable in
+    /// `enclosing`, which a scope around the scheme owns, without entering the
+    /// requirements on it.
+    pub fn identityVarsFromScheme(
+        self: *TypeWriter,
+        root: Var,
+        relation_roots: []const Var,
+        enclosing: ?*const collections.DenseMap(Var, void),
+    ) Allocator.Error![]Var {
+        self.inspector.adapter.enclosing = enclosing;
+        defer self.inspector.adapter.enclosing = null;
         self.inspector.resetDigest();
         self.inspector.adapter.saw_uncommitted_tag_tail = false;
         try self.inspector.writeVar(root);
@@ -544,6 +553,8 @@ const SourceAdapter = struct {
     /// Whether a type variable's attached constraints are left out of its
     /// description.
     omit_identity_constraints: bool = false,
+    /// Variables whose constraints alone are left out of their description.
+    enclosing: ?*const collections.DenseMap(Var, void) = null,
     /// Whether a row that repeats a label along its extension chain is
     /// reported to the caller (the checker, which normalizes the row and
     /// asks again) instead of violating the settled-row invariant.
@@ -692,7 +703,8 @@ const SourceAdapter = struct {
             try sink.boolean(name != null);
             if (name) |text| try self.ident(sink, text);
         }
-        const items: []const types.StaticDispatchConstraint = if (self.omit_identity_constraints)
+        const is_enclosing = if (self.enclosing) |enclosing| enclosing.contains(var_) else false;
+        const items: []const types.StaticDispatchConstraint = if (self.omit_identity_constraints or is_enclosing)
             &.{}
         else
             self.store.sliceStaticDispatchConstraints(constraints);
@@ -1743,17 +1755,17 @@ test "scheme identity enumeration reuses scratch and recovers from every allocat
     var counter = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
     var writer = TypeWriter.init(counter.allocator(), &store, &env);
     defer writer.deinit();
-    const warm = try writer.identityVarsFromScheme(root, &relations);
+    const warm = try writer.identityVarsFromScheme(root, &relations, null);
     counter.allocator().free(warm);
     const allocation_count = counter.allocations;
     for (0..32) |_| {
         const allocated = counter.allocated_bytes;
-        const result = try writer.identityVarsFromScheme(root, &relations);
+        const result = try writer.identityVarsFromScheme(root, &relations, null);
         defer counter.allocator().free(result);
         try std.testing.expectEqualSlices(Var, expected, result);
         // Only the caller-owned result allocates after warming the traversal.
         try std.testing.expectEqual(allocated + expected.len * @sizeOf(Var), counter.allocated_bytes);
-        const fresh = try writer.identityVarsFromScheme(identities[127], &.{root});
+        const fresh = try writer.identityVarsFromScheme(identities[127], &.{root}, null);
         defer counter.allocator().free(fresh);
         try std.testing.expectEqualSlices(Var, &.{ identities[127], root }, fresh);
     }
@@ -1761,12 +1773,12 @@ test "scheme identity enumeration reuses scratch and recovers from every allocat
         var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at, .resize_fail_index = 0 });
         var retry = TypeWriter.init(failing.allocator(), &store, &env);
         defer retry.deinit();
-        try std.testing.expectError(error.OutOfMemory, retry.identityVarsFromScheme(root, &relations));
+        try std.testing.expectError(error.OutOfMemory, retry.identityVarsFromScheme(root, &relations, null));
         failing.fail_index = std.math.maxInt(usize);
-        const fresh = try retry.identityVarsFromScheme(identities[127], &.{root});
+        const fresh = try retry.identityVarsFromScheme(identities[127], &.{root}, null);
         defer failing.allocator().free(fresh);
         try std.testing.expectEqualSlices(Var, &.{ identities[127], root }, fresh);
-        const result = try retry.identityVarsFromScheme(root, &relations);
+        const result = try retry.identityVarsFromScheme(root, &relations, null);
         defer failing.allocator().free(result);
         try std.testing.expectEqualSlices(Var, expected, result);
     }
@@ -1866,7 +1878,7 @@ test "inspection enumerates identities in first-encounter key order across share
         const relations = vars[1..4];
         const expected = try referenceIdentityOrder(gpa, &store, &env, vars[0..4]);
         defer gpa.free(expected);
-        const actual = try writer.identityVarsFromScheme(vars[0], relations);
+        const actual = try writer.identityVarsFromScheme(vars[0], relations, null);
         defer gpa.free(actual);
         try std.testing.expectEqualSlices(Var, expected, actual);
     }

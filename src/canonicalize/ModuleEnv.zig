@@ -1224,6 +1224,18 @@ pub const BindingSchemeCodecRequirement = extern struct {
     pub const SafeList = collections.SafeList(@This());
 };
 
+/// One variable of an enclosing scope that a function-body binding's published
+/// scheme mentions: the scheme shares it with that scope, whose scheme holds
+/// every requirement on it (design.md "Enclosing Variables Of A Nested
+/// Scheme").
+pub const BindingSchemeEnclosingVar = extern struct {
+    /// A variable of the class of the binding's type.
+    scheme_root: u32,
+    enclosing_var: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
 /// A loaded cache entry an environment is relocated in place inside. The
 /// environment's lists read and write its bytes until they grow, so the entry
 /// lives exactly as long as the environment.
@@ -1460,6 +1472,8 @@ exhaustiveness_obligations: ExhaustivenessObligation.SafeList,
 /// Generated-codec relations carried by those schemes. Sorted by source node;
 /// multiple requirements for one binding occupy one contiguous run.
 binding_scheme_codec_requirements: BindingSchemeCodecRequirement.SafeList,
+/// Variables of enclosing scopes that function-body bindings' schemes mention.
+binding_scheme_enclosing_vars: BindingSchemeEnclosingVar.SafeList,
 /// Generated codec derivations validated by checking and consumed by checked
 /// artifact publication.
 generated_codec_derivations: GeneratedCodecDerivation.SafeList,
@@ -1900,6 +1914,7 @@ pub fn initWithSourceDigest(
         .platform_requirement_identity_vars = try collections.SafeList(types_mod.Var).initCapacity(gpa, 0),
         .exhaustiveness_obligations = try ExhaustivenessObligation.SafeList.initCapacity(gpa, 0),
         .binding_scheme_codec_requirements = try BindingSchemeCodecRequirement.SafeList.initCapacity(gpa, 4),
+        .binding_scheme_enclosing_vars = try BindingSchemeEnclosingVar.SafeList.initCapacity(gpa, 0),
         .generated_codec_derivations = try GeneratedCodecDerivation.SafeList.initCapacity(gpa, 4),
         .generated_codec_calls = try GeneratedCodecCall.SafeList.initCapacity(gpa, 16),
         .generated_codec_renamings = try GeneratedCodecRenaming.SafeList.initCapacity(gpa, 4),
@@ -1970,6 +1985,7 @@ pub fn deinit(self: *Self) void {
     self.platform_requirement_identity_vars.deinit(self.gpa);
     self.exhaustiveness_obligations.deinit(self.gpa);
     self.binding_scheme_codec_requirements.deinit(self.gpa);
+    self.binding_scheme_enclosing_vars.deinit(self.gpa);
     self.generated_codec_derivations.deinit(self.gpa);
     self.generated_codec_calls.deinit(self.gpa);
     self.generated_codec_renamings.deinit(self.gpa);
@@ -4632,6 +4648,7 @@ pub const Serialized = extern struct {
     platform_requirement_identity_vars: collections.SafeList(types_mod.Var).Serialized,
     exhaustiveness_obligations: ExhaustivenessObligation.SafeList.Serialized,
     binding_scheme_codec_requirements: BindingSchemeCodecRequirement.SafeList.Serialized,
+    binding_scheme_enclosing_vars: BindingSchemeEnclosingVar.SafeList.Serialized,
     generated_codec_derivations: GeneratedCodecDerivation.SafeList.Serialized,
     generated_codec_calls: GeneratedCodecCall.SafeList.Serialized,
     generated_codec_renamings: GeneratedCodecRenaming.SafeList.Serialized,
@@ -4778,6 +4795,7 @@ pub const Serialized = extern struct {
         try self.platform_requirement_identity_vars.serialize(&env.platform_requirement_identity_vars, allocator, writer);
         try self.exhaustiveness_obligations.serialize(&env.exhaustiveness_obligations, allocator, writer);
         try self.binding_scheme_codec_requirements.serialize(&env.binding_scheme_codec_requirements, allocator, writer);
+        try self.binding_scheme_enclosing_vars.serialize(&env.binding_scheme_enclosing_vars, allocator, writer);
         try self.generated_codec_derivations.serialize(&env.generated_codec_derivations, allocator, writer);
         try self.generated_codec_calls.serialize(&env.generated_codec_calls, allocator, writer);
         try self.generated_codec_renamings.serialize(&env.generated_codec_renamings, allocator, writer);
@@ -4903,6 +4921,7 @@ pub const Serialized = extern struct {
             .platform_requirement_identity_vars = self.platform_requirement_identity_vars.deserializeInto(base_addr),
             .exhaustiveness_obligations = self.exhaustiveness_obligations.deserializeInto(base_addr),
             .binding_scheme_codec_requirements = self.binding_scheme_codec_requirements.deserializeInto(base_addr),
+            .binding_scheme_enclosing_vars = self.binding_scheme_enclosing_vars.deserializeInto(base_addr),
             .generated_codec_derivations = self.generated_codec_derivations.deserializeInto(base_addr),
             .generated_codec_calls = self.generated_codec_calls.deserializeInto(base_addr),
             .generated_codec_renamings = self.generated_codec_renamings.deserializeInto(base_addr),
@@ -5274,6 +5293,10 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&requirement.scheme_root);
         visitor.rawVar(&requirement.receiver_var);
         visitor.constraintIndex(&requirement.constraint_index);
+    }
+    for (self.binding_scheme_enclosing_vars.items()) |*mention| {
+        visitor.rawVar(&mention.scheme_root);
+        visitor.rawVar(&mention.enclosing_var);
     }
     self.store.visitSealHolders(visitor);
 }

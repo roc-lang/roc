@@ -8073,15 +8073,56 @@ requirement again, relating its own copy of that type to `r`'s method. `h`'s
 type reaches none of it.
 
 When the closing boundary drops `h`'s checker-only scheme, it records each
-such requirement, one whose callable reaches a quantified variable the scheme's
-type and the constraints on it do not, on the binding scheme
-(`ModuleEnv.BindingSchemeCodecRequirement`, beside the generated-codec
-relations). The evidence pass walks that callable, so the variable's
-own requirements, `from_quote` here, become parameters of `h`'s scope, and each
-use's scheme-use substitution supplies them from the caller's copy. A
-requirement whose callable reaches only variables the type reaches is not
-recorded separately: evidence already finds them through the type.
+such requirement, one whose callable the scheme's type does not reach through
+its parts and the requirements on the variables the scheme quantifies, on the
+binding scheme (`ModuleEnv.BindingSchemeCodecRequirement`, beside the
+generated-codec relations). The evidence pass walks that callable, so the
+variable's own requirements, `from_quote` here, become parameters of `h`'s
+scope, and each use's scheme-use substitution supplies them from the caller's
+copy. A requirement whose callable the type does reach that way is not recorded
+separately: evidence already finds it through the type. Which one a requirement
+is gets decided when the scheme's own boundary closes
+(`SchemeDispatchRequirement.outside_type`), while ranks still tell the
+scheme's variables from those of the scopes around it.
 `test/cli/GeneralizedLocalReturnsEvidenceClosure.roc` pins the program above.
+
+### Enclosing Variables Of A Nested Scheme
+
+A function-body binding's type or requirements can mention a variable that a
+scope around it quantifies: in
+
+```roc
+f = |str, i| {
+    g = |p| if str == "a${p}b" str else str
+    g(i)
+}
+```
+
+`g : p -> a`, where `a` is `f`'s. Each use of `g` instantiates `p` and shares
+`a`, so `a` has one set of requirements, those of every definition in `f` that
+uses `str`, and one scheme that holds them, `f`'s. `g`'s published scheme lists
+`a` among its variables, since `g`'s type mentions it, but holds none of the
+requirements on it and nothing reached only through them. A dispatch in `g`'s
+body on `a` resolves outward to `f`'s evidence parameter, exactly as one on a
+value `g` captures and its type never mentions does. Only a requirement that
+`g`'s own scheme records (above) is a parameter of `g`. Were `a`'s
+requirements repeated in `g`'s scheme, each of `n` definitions in `f` that
+uses `str` would publish the requirements of all `n`.
+
+A closing boundary records the variables of enclosing scopes that its
+bindings' types and recorded requirements mention
+(`Check.recordSchemeEnclosingVars`), since ranks stop telling them apart once
+the enclosing scope generalizes. At the end of checking, the ones that a scope
+still quantifies with a requirement are published
+(`ModuleEnv.binding_scheme_enclosing_vars`), and both of the evidence pass's
+walks of a scheme, for its parameters and for its variables, stop at them.
+
+A local function whose scheme mentions such a variable reads the enclosing
+scope's evidence, so it is never promoted to a procedure of its own, which has
+no enclosing scope to read. It can mention one without capturing anything, by
+calling the enclosing function: in `f = |x| { k = |y| f(y) == y ... }`, the
+type of `k` is over `f`'s own variable.
+`test/cli/NestedFunctionsShareOuterTypeVariable.roc` pins both.
 
 ### Value Bindings Generalize By Expression
 
@@ -22171,8 +22212,10 @@ is filed per strategy only because of its stored images, Stored Images).
   an instance of it, since an importing module substitutes the scheme's
   variables at its uses. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
-  literal, type key, and the type's variables, so a recursive call at the same
-  types adds nothing, however many roots its instantiations produce.
+  literal, type structure, and the variables that structure mentions, so a
+  recursive call at the same types adds nothing, however many roots its
+  instantiations produce. The requirements on those variables follow from
+  them, so they are no part of the identity.
 - Each edge's *literal arguments* (`literalEdgeArgs`): for every literal requirement
   of the instantiated scheme, where the body gets the value from. An
   instantiation at a closed type is a `literal_argument` compile-time root

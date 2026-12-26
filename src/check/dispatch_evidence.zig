@@ -255,8 +255,13 @@ pub fn PathMemo(comptime T: type) type {
     };
 }
 
+/// Resolved variables that a scope enclosing a nested scheme owns.
+pub const EnclosingVars = collections.DenseMap(Var, void);
+
 /// Reusable scratch state for `enumerateEvidenceParams`.
 pub const Scratch = struct {
+    /// The variables whose requirements the current enumeration leaves out.
+    enclosing: ?*const EnclosingVars = null,
     visited: collections.DenseMapUnmanaged(Var, void) = .empty,
     stack: std.ArrayListUnmanaged(StackEntry) = .empty,
     fn_var_queue: std.ArrayListUnmanaged(QueuedCallable) = .empty,
@@ -391,7 +396,7 @@ pub fn enumerateEvidenceParams(
     scratch: *Scratch,
     out: *std.ArrayListUnmanaged(EvidenceParam),
 ) Allocator.Error!void {
-    return enumerateEvidenceParamsWithRequirements(gpa, store, root, &.{}, scratch, out);
+    return enumerateEvidenceParamsWithRequirements(gpa, store, root, &.{}, null, scratch, out);
 }
 
 /// Captured codec requirement retaining its receiver, callable constraint, and
@@ -404,15 +409,20 @@ pub const SchemeRequirement = struct {
 
 /// Append the complete scheme contract. Explicit requirements retain producer
 /// order and exact callable identity, even when their receivers share a type.
+/// The requirements on a variable in `enclosing`, which a scope around the
+/// scheme owns, belong to that scope's scheme and are left out.
 pub fn enumerateEvidenceParamsWithRequirements(
     gpa: Allocator,
     store: *const types_mod.Store,
     root: Var,
     requirements: []const SchemeRequirement,
+    enclosing: ?*const EnclosingVars,
     scratch: *Scratch,
     out: *std.ArrayListUnmanaged(EvidenceParam),
 ) Allocator.Error!void {
     scratch.clear();
+    scratch.enclosing = enclosing;
+    defer scratch.enclosing = null;
 
     const out_base = out.items.len;
     try walk(gpa, store, root, .scheme_callable, scratch, out);
@@ -724,6 +734,7 @@ fn emitConstraints(
     scratch: *Scratch,
     out: *std.ArrayListUnmanaged(EvidenceParam),
 ) Allocator.Error!void {
+    if (scratch.enclosing) |enclosing| if (enclosing.contains(dispatcher_root)) return;
     scratch.emitted_methods.clearRetainingCapacity();
     const first_param = out.items.len;
     for (store.sliceStaticDispatchConstraints(constraints)) |constraint| {

@@ -15378,6 +15378,10 @@ const EvidencePass = struct {
     /// One complete schema per checker-authored owner. Aliases and local
     /// scopes borrow both its enumeration and its published pool ranges.
     schemas_by_root: collections.DenseMap(Var, SchemeSchema),
+    /// For the class of each function-body binding's scheme that mentions
+    /// variables of the scopes around it, those variables.
+    enclosing_vars_by_scheme: std.AutoHashMapUnmanaged(Var, std.ArrayListUnmanaged(Var)) = .empty,
+    enclosing_scratch: dispatch_evidence.EnclosingVars,
     /// Reuse traversal capacity while giving each schema fresh identity slots.
     identity_writer: canonical_type_keys.TypeWriter,
     /// Value-use record index by source node, including explicit shared uses.
@@ -15561,6 +15565,7 @@ const EvidencePass = struct {
             .value_use_by_node = collections.DenseMap(u32, u32).init(allocator),
             .target_by_fn_var = collections.DenseMap(u32, u32).init(allocator),
             .schemas_by_root = collections.DenseMap(Var, SchemeSchema).init(allocator),
+            .enclosing_scratch = dispatch_evidence.EnclosingVars.init(allocator),
             .identity_writer = canonical_type_keys.TypeWriter.init(allocator, module.typeStoreConst(), module.moduleEnvConst()),
             .generated_codec_by_source = collections.DenseMap(Var, GeneratedCodecsByKind).init(allocator),
             .where_method_use_by_fn_var = collections.DenseMap(u32, u32).init(allocator),
@@ -15596,6 +15601,10 @@ const EvidencePass = struct {
         self.deferred_use_sites.deinit(self.allocator);
         var schemas = self.schemas_by_root.valueIterator();
         while (schemas.next()) |schema| self.allocator.free(schema.identity_vars);
+        var mentioned = self.enclosing_vars_by_scheme.valueIterator();
+        while (mentioned.next()) |vars| vars.deinit(self.allocator);
+        self.enclosing_vars_by_scheme.deinit(self.allocator);
+        self.enclosing_scratch.deinit();
         self.schemas_by_root.deinit();
         self.identity_writer.deinit();
         self.value_use_by_node.deinit();
@@ -16339,6 +16348,11 @@ const EvidencePass = struct {
 
     fn buildIndexes(self: *EvidencePass) Allocator.Error!void {
         const module_env = self.module.moduleEnvConst();
+        for (module_env.binding_scheme_enclosing_vars.items()) |mention| {
+            const scheme = self.types.resolveVar(@fromBackingInt(@intCast(mention.scheme_root))).var_;
+            const mentioned = try self.enclosing_vars_by_scheme.getOrPutValue(self.allocator, scheme, .empty);
+            try mentioned.value_ptr.append(self.allocator, @fromBackingInt(@intCast(mention.enclosing_var)));
+        }
         for (module_env.generated_codec_derivations.items(), 0..) |derivation, index| {
             const kind: static_dispatch.GeneratedCodecDerivationKind = switch (@as(ModuleEnv.GeneratedCodecDerivation.Kind, @fromBackingInt(@intCast(derivation.kind)))) {
                 .parser => .parser,
@@ -17065,7 +17079,8 @@ const EvidencePass = struct {
         }
         var params = std.ArrayListUnmanaged(EvidenceParam).empty;
         defer params.deinit(self.allocator);
-        try dispatch_evidence.enumerateEvidenceParamsWithRequirements(self.allocator, self.types, root, explicit.items, &self.enum_scratch, &params);
+        const enclosing = try self.enclosingVarsOf(root);
+        try dispatch_evidence.enumerateEvidenceParamsWithRequirements(self.allocator, self.types, root, explicit.items, enclosing, &self.enum_scratch, &params);
         const arena = self.enumerated_path_arena.allocator();
         for (params.items) |*param| {
             // An attached codec parameter has a variable receiver, not a
@@ -17081,7 +17096,7 @@ const EvidencePass = struct {
             }
             param.callable_contracts = try arena.dupe(types.StaticDispatchConstraint, param.callable_contracts);
         }
-        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, relation_roots.items);
+        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, relation_roots.items, enclosing);
         errdefer self.allocator.free(identity_vars);
         const holds_uncommitted_tag_tail = self.identity_writer.lastSchemeHeldUncommittedTagTail();
         var dispatcher_row_count: usize = 0;
@@ -17110,6 +17125,21 @@ const EvidencePass = struct {
         return schema;
     }
 
+    /// The variables, resolved, that the scheme of `root` mentions and a scope
+    /// around it owns, or null when it mentions none. Valid until the next
+    /// call.
+    fn enclosingVarsOf(self: *EvidencePass, root: Var) Allocator.Error!?*const dispatch_evidence.EnclosingVars {
+        const mentioned = self.enclosing_vars_by_scheme.get(self.types.resolveVar(root).var_) orelse
+            self.enclosing_vars_by_scheme.get(self.types.resolveVar(self.schemeOwner(root)).var_) orelse return null;
+        self.enclosing_scratch.clearRetainingCapacity();
+        for (mentioned.items) |var_| {
+            const identity_vars = try self.identity_writer.identityVarsFromVarIgnoringConstraints(var_);
+            defer self.allocator.free(identity_vars);
+            for (identity_vars) |identity_var| try self.enclosing_scratch.put(identity_var, {});
+        }
+        return &self.enclosing_scratch;
+    }
+
     /// Debug builds verify that walking the scheme rooted at `root` finds
     /// what its type's published facts say: no variable, no evidence
     /// parameter, and exactly the uncommitted tag tail they name.
@@ -17118,7 +17148,7 @@ const EvidencePass = struct {
         var params = std.ArrayListUnmanaged(EvidenceParam).empty;
         defer params.deinit(self.allocator);
         try dispatch_evidence.enumerateEvidenceParams(self.allocator, self.types, root, &self.enum_scratch, &params);
-        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, &.{});
+        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, &.{}, null);
         defer self.allocator.free(identity_vars);
         std.debug.assert(params.items.len == 0 and identity_vars.len == 0);
         std.debug.assert(self.identity_writer.lastSchemeHeldUncommittedTagTail() == holds_uncommitted_tag_tail);

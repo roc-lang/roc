@@ -10255,6 +10255,71 @@ test "deeply nested tuple literal publishes evidence paths linear in its depth" 
     try std.testing.expect((try resources.checked_artifact.validateDispatchEvidence()) == null);
 }
 
+// Functions nested in one that owns `str` each record only what they quantify
+// themselves. Every requirement on `str` is in the enclosing function's record,
+// so another nested function adds the same to the module however many share it.
+test "functions nested around one shared value publish records linear in their number" {
+    const bodies = [_][]const u8{
+        "|p| str == \"a${p}b\"",
+        "|p| if str == \"a${p}b\" str else str",
+        "|p| [str, \"a${p}b\"]",
+        "|p| str == \"a${p}b\" and str.concat(p) == \"a\"",
+        "|p| (str.concat(p), str)",
+        "|p| {\n        k = |q| str == \"a${q}b\"\n        k(p)\n    }",
+    };
+    var linear = true;
+    for (bodies) |body| {
+        for ([_]bool{ false, true }) |called| {
+            var sizes: [3]PublishedRecordSizes = undefined;
+            for (&sizes, [_]usize{ 8, 16, 32 }) |*size, count| size.* = try publishedRecordSizes(body, count, called);
+            inline for (@typeInfo(PublishedRecordSizes).@"struct".field_names) |name| {
+                const counts = [_]usize{ @field(sizes[0], name), @field(sizes[1], name), @field(sizes[2], name) };
+                // Each count can only grow with the program.
+                if (counts[2] - counts[1] != 2 * (counts[1] - counts[0])) {
+                    linear = false;
+                    std.debug.print("{s}, called: {}, {s}: 8: {d}; 16: {d}; 32: {d}\n", .{ body, called, name, counts[0], counts[1], counts[2] });
+                }
+            }
+        }
+    }
+    try std.testing.expect(linear);
+}
+
+const PublishedRecordSizes = struct {
+    params: usize,
+    scheme_vars: usize,
+    callables: usize,
+    substitutions: usize,
+    literal_requirements: usize,
+};
+
+/// The sizes of what `count` functions with `body`, nested in one that owns
+/// `str`, publish for dispatch evidence.
+fn publishedRecordSizes(body: []const u8, count: usize, called: bool) anyerror!PublishedRecordSizes {
+    const allocator = std.testing.allocator;
+    var source = std.Io.Writer.Allocating.init(allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("f = |str, i| {\n");
+    for (0..count) |index| {
+        try w.print("    {s}g{d} = {s}\n", .{ if (called) "" else "_", index, body });
+        if (called) try w.print("    _a{d} = g{d}(i)\n", .{ index, index });
+    }
+    try w.writeAll("    i\n}\n\nmain : Str\nmain = \"ok\"\n");
+
+    var resources = try helpers.parseProgram(allocator, .module, source.written(), &.{}, .{ .io = std.testing.io, .pre_published_builtin = try sharedPrePublishedBuiltin() });
+    defer helpers.cleanupParseAndCanonical(allocator, resources);
+    try std.testing.expect((try resources.checked_artifact.validateDispatchEvidence()) == null);
+    const templates = &resources.checked_artifact.checked_procedure_templates;
+    return .{
+        .params = templates.evidence_params_pool.items().len,
+        .scheme_vars = templates.scheme_vars_pool.items().len,
+        .callables = templates.evidence_param_callables.items().len,
+        .substitutions = resources.checked_artifact.static_dispatch_plans.site_substitutions.items().len,
+        .literal_requirements = templates.literal_requirements_pool.items().len,
+    };
+}
+
 test "literal conversion ownership includes nested codec evidence" {
     const allocator = std.testing.allocator;
     const prefix =

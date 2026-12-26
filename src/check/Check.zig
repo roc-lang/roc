@@ -688,6 +688,9 @@ type_schemes: std.ArrayListUnmanaged(TypeScheme) = .empty,
 /// Local schemes leave the solver's active scope before module publication.
 /// Preserve their codec contracts for checked local-procedure bodies.
 retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(PublishedBindingSchemeRequirement) = .empty,
+/// The variables of enclosing scopes that function-body bindings' schemes
+/// mention, recorded as each binding's boundary closes.
+scheme_enclosing_vars: std.ArrayListUnmanaged(SchemeEnclosingVar) = .empty,
 /// Active scheme lookup by stable source vars. Union-find representatives are
 /// deliberately not identities: unification may replace one at any time. Each
 /// binding explicitly registers its expression, pattern, and definition vars
@@ -2231,6 +2234,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_predeclared_scheme_uses = .frame_partitioned,
     .type_schemes = .boundary,
     .retired_binding_scheme_codec_requirements = .keyed,
+    .scheme_enclosing_vars = .keyed,
     .type_scheme_by_var = .keyed,
     .binding_scheme_nodes = .keyed,
     .synthetic_binding_schemes = .keyed,
@@ -2942,6 +2946,10 @@ const SchemeDispatchRequirement = struct {
     /// Finalization validates a private instance of this scheme-only relation,
     /// whose derivation serves a procedure that runs as a root with no caller.
     validates_final_instance: bool = false,
+    /// Whether the scheme's own type leaves the callable out: as the scheme's
+    /// boundary closed, the type's parts and the requirements on the variables
+    /// the scheme quantifies did not reach it.
+    outside_type: bool = false,
     /// The expression in this scheme whose use created the pending copy.
     /// Creation requirements already have exact constraint provenance; copied
     /// requirements need this separate use-site provenance because their
@@ -5871,11 +5879,21 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
 
     try self.finalizeLocalTypeContexts();
 
+    // A scheme that mentions a variable of an enclosing scope with a
+    // requirement reads that variable's evidence from the scope.
+    var sharing_schemes: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer sharing_schemes.deinit(self.gpa);
+    for (self.cir.binding_scheme_enclosing_vars.items()) |mention| {
+        try sharing_schemes.put(self.gpa, self.types.resolveVar(@fromBackingInt(@intCast(mention.scheme_root))).var_, {});
+    }
+
     var candidates = self.local_procedure_candidates.constIterator();
     while (candidates.next()) |entry| {
         const pattern = entry.key_ptr.*;
         const candidate = entry.value_ptr.*;
         if (candidate.contextual) continue;
+        if (sharing_schemes.contains(self.types.resolveVar(ModuleEnv.varFrom(candidate.expr)).var_) or
+            sharing_schemes.contains(self.types.resolveVar(ModuleEnv.varFrom(pattern)).var_)) continue;
         if (self.erroneous_value_patterns.contains(pattern)) continue;
         if (self.erroneous_value_exprs.contains(candidate.expr)) continue;
         if (self.hoistExprInvalidated(candidate.expr)) continue;
@@ -37025,6 +37043,7 @@ const ExprCheckFrame = struct {
             env,
         );
         try checker.publishBindingScheme(self.expr_var_raw);
+        try checker.recordSchemeEnclosingVars(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }}, env);
         try checker.retireNonGeneralizedTypeSchemes(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }});
         try checker.retireStructurallyPublishedTypeSchemeRequirements(
             &.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }},
@@ -40029,6 +40048,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.deduplicateGeneralizedDispatchRequirements(decl_pattern_var, decl_pattern_var, env);
                 try self.publishBindingScheme(decl_pattern_var);
                 try self.bindTypeSchemeVar(decl_pattern_var, decl_expr_var);
+                try self.recordSchemeEnclosingVars(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }}, env);
                 try self.retireNonGeneralizedTypeSchemes(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
                 try self.retireStructurallyPublishedTypeSchemeRequirements(
                     &.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }},
@@ -53202,6 +53222,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 retained.deferred_generated_codec = retained.deferred_generated_codec or requirement.deferred_generated_codec;
                 retained.pristine_codec_is_scheme_only = retained.pristine_codec_is_scheme_only or requirement.pristine_codec_is_scheme_only;
                 retained.validates_final_instance = retained.validates_final_instance or requirement.validates_final_instance;
+                retained.outside_type = retained.outside_type or requirement.outside_type;
                 continue;
             }
         } else {
@@ -54372,10 +54393,10 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // module-level schemes that this boundary must leave intact.
             //
             // A generated-codec requirement is published for downstream
-            // revalidation. So is a requirement whose callable reaches a
-            // variable the scheme quantifies but its type does not: such a
-            // variable is related to the program only through the
-            // requirement, as the type of `"."` in
+            // revalidation. So is a requirement whose callable the scheme's
+            // type does not reach: a variable the scheme quantifies can be
+            // related to the program only through the requirement, as the
+            // type of `"."` in
             // `h = |_| { g = |s| r.to_str().concat(s); g(".") }` is related
             // to `r`'s method only through `h`'s copy of `g`'s requirement.
             // Evidence for the binding's body reads that variable as a
@@ -54384,7 +54405,8 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             var requirements = scheme.dispatch_requirements.iterator();
             while (requirements.next()) |requirement| {
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
-                if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement.*))
+                if (requirement.deferred_generated_codec or
+                    (requirement.outside_type and self.types.resolveVar(requirement.constraint.fn_var).desc.rank == .generalized))
                     try self.publishBindingSchemeCodecRequirement(scheme, requirement.*, &self.retired_binding_scheme_codec_requirements);
             }
             if (try self.schemeBindsLocalMethod(scheme)) {
@@ -54460,18 +54482,64 @@ fn debugAssertSchemesOutsideBoundaryKeep(self: *Self, roots: []const BoundaryRoo
     }
 }
 
-/// Whether `requirement`'s callable mentions a quantified variable that the
-/// type of the scheme rooted at `scheme_root` does not reach through its parts
-/// and the requirements on them. A callable that mentions one is quantified
-/// itself, and the scheme's type reaches it only through a requirement, which
-/// then reaches all that it mentions.
-fn requirementReachesUnrootedSchemeVar(self: *Self, scheme_root: Var, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
-    const callable = self.types.resolveVar(requirement.constraint.fn_var);
-    if (callable.desc.rank != .generalized) return false;
-    var rooted = self.acquireInterfaceReach();
-    defer self.releaseInterfaceReach(&rooted);
-    try self.addInterfaceReach(scheme_root, .requirements, &rooted);
-    return !try self.interfaceReaches(&rooted, callable.var_);
+/// A variable of an enclosing scope that the scheme of `scheme_root`, a
+/// binding in a function body, mentions.
+const SchemeEnclosingVar = struct { scheme_root: Var, enclosing_var: Var };
+
+/// Record what the schemes of the function-body bindings `roots`, whose
+/// boundary generalized them, share with the scopes around it: the variables
+/// of those scopes that each one's type and requirements mention, and which of
+/// its requirements its type leaves out (design.md "Enclosing Variables Of A
+/// Nested Scheme"). Only here do ranks still tell the two apart.
+fn recordSchemeEnclosingVars(self: *Self, roots: []const BoundaryRoot, env: *const Env) Allocator.Error!void {
+    const rank = env.rank();
+    if (!hasEnclosingDefinition(rank)) return;
+    const limit: ReachLimit = .{ .boundary = rank };
+    var reached = self.reach_sets.acquire();
+    defer self.reach_sets.release(&reached);
+    for (roots) |root| {
+        reached.clearRetainingCapacity();
+        _ = try self.collectReachableVarsWithin(root.interface, limit, &reached);
+        if (self.typeSchemeIndexForRoot(root.owner)) |scheme_idx| {
+            var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
+                requirement.outside_type = !reached.contains(self.types.resolveVar(requirement.constraint.fn_var).var_);
+            }
+            requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
+                _ = try self.collectReachableVarsWithin(requirement.receiver_var, limit, &reached);
+                _ = try self.collectReachableVarsWithin(requirement.constraint.fn_var, limit, &reached);
+            }
+        }
+        var iter = reached.keyIterator();
+        while (iter.next()) |var_| {
+            const resolved = self.types.resolveVar(var_.*);
+            switch (resolved.desc.content) {
+                .flex, .rigid => {},
+                .alias, .structure, .field_presence, .err => continue,
+            }
+            if (resolved.desc.rank == .generalized or @backingInt(resolved.desc.rank) >= @backingInt(rank)) continue;
+            try self.scheme_enclosing_vars.append(self.gpa, .{ .scheme_root = root.owner, .enclosing_var = resolved.var_ });
+        }
+    }
+}
+
+/// Publish the enclosing variables that function-body schemes mention and that
+/// a scheme around them quantifies with a requirement. A variable that
+/// inference decided, or that nothing constrains, takes no evidence.
+fn publishSchemeEnclosingVars(self: *Self) Allocator.Error!void {
+    const published = &self.cir.binding_scheme_enclosing_vars;
+    published.clearRetainingCapacity();
+    var reached = self.reach_marks.acquire();
+    defer self.reach_marks.release(&reached);
+    for (self.scheme_enclosing_vars.items) |mention| {
+        reached.clearRetainingCapacity();
+        if (!try self.collectReachableVarsWithin(mention.enclosing_var, .requirements, &reached)) continue;
+        _ = try published.append(self.gpa, .{
+            .scheme_root = @backingInt(mention.scheme_root),
+            .enclosing_var = @backingInt(mention.enclosing_var),
+        });
+    }
 }
 
 /// A relation published on a binding's scheme, when the binding left scope or
@@ -54543,6 +54611,7 @@ fn publishBindingSchemeCodecRequirement(
 /// is serialized on the binding scheme for downstream revalidation.
 fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!void {
     try self.retireResolvedTypeSchemeRequirements();
+    try self.publishSchemeEnclosingVars();
 
     var published: std.ArrayListUnmanaged(PublishedBindingSchemeRequirement) = .empty;
     defer published.deinit(self.gpa);
@@ -59374,6 +59443,7 @@ fn appendSchemeMintNames(
         store,
         root,
         requirements,
+        null,
         &self.scratch_method_mint_evidence,
         &self.scratch_method_mint_params,
     );
