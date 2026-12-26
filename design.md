@@ -16304,6 +16304,14 @@ around every receiver, then whether any reaches it at all, and asks for the
 requirements of each receiver on their own only when the first answer is no and
 the second is yes.
 
+Neither direction is always the short one. An outer variable that many nested
+functions use is reached by a requirement of each, so a search backward that
+meets it passes all of them, although the type of the function being judged may
+reach next to nothing; and a type that mentions such a variable reaches a part
+of each. So a search backward takes a walk forward from the question's own types
+along with it, a step for each of its own, and whichever ends first answers. A
+judgment therefore costs at most twice the shorter of the two.
+
 Entries of a class's list that no such question follows, such as an
 instantiation's pending copies, come after the ones it does, so many uses of a
 nested definition cost its siblings' judgments nothing.

@@ -3353,6 +3353,7 @@ const ImportedScheme = struct {
     scheme_var: Var,
 };
 
+/// The names of the methods that convert literals.
 pub fn literalMethodIdents(self: *const Self) literal_defaulting.LiteralMethodIdents {
     return .{
         .from_numeral = self.cir.idents.from_numeral,
@@ -21290,6 +21291,7 @@ fn debugWalkPins(self: *Self, first_literal: usize, first_lambda: usize) Allocat
     }
 }
 
+/// The parameter patterns of a lambda in `checked_lambda_params`.
 pub fn lambdaParamPatterns(self: *const Self, params: CIR.Pattern.Span) []const CIR.Pattern.Idx {
     return self.cir.store.slicePatterns(params);
 }

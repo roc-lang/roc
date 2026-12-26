@@ -12,7 +12,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const base = @import("base");
 const collections = @import("collections");
 const types_mod = @import("types");
 const ModuleEnv = @import("can").ModuleEnv;
@@ -140,6 +139,7 @@ pub const Pinned = enum {
 
 /// A requirement that waits in the queue of the scope `env`.
 const Waiting = struct { env: u32, receiver: Var, open: bool = true };
+/// A requirement that waits, in the order the index learned of them.
 pub const WaitingIdx = enum(u32) { _ };
 
 const NodeIdx = enum(u32) { _ };
@@ -191,6 +191,9 @@ const Node = struct {
     /// answers for the class to the last one of each kind of `Pinned`.
     interface_reach: u32 = 0,
     pinned: [std.enums.values(Pinned).len]Answer = @splat(.{ .round = 0, .decided = false }),
+    /// The question whose walk forward (`Forward`) last reached the class, for
+    /// each kind of walk.
+    walked: [std.enums.values(ForwardKind).len]u32 = @splat(0),
     /// The last answer for this class for each kind of `Scope`, which holds
     /// while `Answer.round` is that scope's.
     answers: [2]Answer = @splat(.{ .round = 0, .decided = false }),
@@ -262,6 +265,16 @@ relation_receiver_index: std.AutoHashMapUnmanaged(ClassIdx, u32) = .empty,
 /// receiver and for all of them.
 relation_sources: std.AutoHashMapUnmanaged(RelationNode, void) = .empty,
 relation_answers: std.AutoHashMapUnmanaged(RelationNode, bool) = .empty,
+relations: std.ArrayListUnmanaged(Relation) = .empty,
+/// The classes the walk forward from the relations of each receiver reached.
+relation_walked: std.AutoHashMapUnmanaged(RelationNode, void) = .empty,
+/// The walks forward from what the last questions start from.
+forward: [std.enums.values(ForwardKind).len]Forward = @splat(.{}),
+/// The interfaces the last question about pins names, and the ends of the
+/// checker's literals and lambdas when it was asked.
+pin_interfaces: std.ArrayListUnmanaged(Var) = .empty,
+literals_end: usize = 0,
+lambdas_end: usize = 0,
 /// The names that make a requirement a literal's conversion.
 literal_idents: ?literal_defaulting.LiteralMethodIdents = null,
 /// How many recorded facts the index has read or written.
@@ -286,6 +299,10 @@ pub fn deinit(self: *PendingChoices, gpa: Allocator) void {
     self.relation_receiver_index.deinit(gpa);
     self.relation_sources.deinit(gpa);
     self.relation_answers.deinit(gpa);
+    self.relations.deinit(gpa);
+    self.relation_walked.deinit(gpa);
+    for (&self.forward) |*walk| walk.pending.deinit(gpa);
+    self.pin_interfaces.deinit(gpa);
     self.literals_taken.gaps.deinit(gpa);
     self.lambdas_taken.gaps.deinit(gpa);
 }
@@ -1108,6 +1125,11 @@ pub fn askPins(self: *PendingChoices, checker: anytype, interfaces: []const Var,
     self.first_lambda = first_lambda;
     self.pin_question += 1;
     self.pins_asked_at = self.class_changes;
+    self.literals_end = literals.len;
+    self.lambdas_end = lambdas.len;
+    self.pin_interfaces.clearRetainingCapacity();
+    try self.pin_interfaces.appendSlice(gpa, interfaces);
+    for (std.enums.values(Pinned)) |by| self.forward[@backingInt(ForwardKind.of(by))].begin(self.pin_question);
     self.parts.clearRetainingCapacity();
     try self.parts.appendSlice(gpa, interfaces);
     try self.walkTypes(gpa, store, .interface_reach);
@@ -1135,12 +1157,137 @@ pub fn holds(self: *const PendingChoices, store: *const Store, var_: Var) bool {
 /// Whether `by` can pin `var_`: its types reach it, through the signatures of
 /// the requirements on the variables they reach.
 pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allocator.Error!bool {
-    const gpa = checker.gpa;
     const store: *Store = checker.types;
     std.debug.assert(store.classEvents(.method_choices).len == 0);
     const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
 
-    return self.searchBackward(gpa, start, PinSearch{ .choices = self, .store = store, .by = by });
+    const forward: ForwardKind = .of(by);
+    if (self.walkedForward(forward, start)) |reached| return reached;
+    return switch (try self.searchBackward(checker, start, forward, PinSearch{ .choices = self, .store = store, .by = by })) {
+        .found, .walked_there => true,
+        .not_found, .walked_all => false,
+    };
+}
+
+/// The walks forward: what each `Pinned` pins, and what the relations of
+/// `askRelations` reach.
+const ForwardKind = enum {
+    interface,
+    interface_or_literal,
+    lambda_param,
+    relations,
+
+    fn of(by: Pinned) ForwardKind {
+        return switch (by) {
+            .interface => .interface,
+            .interface_or_literal => .interface_or_literal,
+            .lambda_param => .lambda_param,
+        };
+    }
+};
+
+/// A walk forward from the types a question starts from, through the
+/// signatures of the requirements on the variables they reach.
+///
+/// A search backward from a class can pass every definition that shares an
+/// outer variable with the one being judged, when the question's own types
+/// reach next to nothing, and the other way around. So each search takes the
+/// walk forward one step for each of its own, and whichever ends first
+/// answers: a question costs at most twice the shorter of the two. The walk
+/// goes on from one search to the next for as long as the question is asked.
+const Forward = struct {
+    question: u32 = 0,
+    ended: bool = true,
+    /// How many of the types the question starts from the walk has taken.
+    taken: usize = 0,
+    /// Which relations the walk is following (`ForwardKind.relations`).
+    of: RelationsOf = .all,
+    pending: std.ArrayListUnmanaged(Pending) = .empty,
+
+    const Pending = union(enum) {
+        part: Var,
+        /// The requirements of a class from the one at `next` on.
+        requirements: struct { node: NodeIdx, next: u32 },
+    };
+
+    fn begin(self: *Forward, question: u32) void {
+        self.question = question;
+        self.ended = false;
+        self.taken = 0;
+        self.pending.clearRetainingCapacity();
+    }
+};
+
+/// Whether the walk forward reaches the class of `idx`, if it already tells.
+fn walkedForward(self: *PendingChoices, kind: ForwardKind, idx: NodeIdx) ?bool {
+    const walk = &self.forward[@backingInt(kind)];
+    if (self.nodeAt(idx).walked[@backingInt(kind)] == walk.question) return true;
+    return if (walk.ended) false else null;
+}
+
+/// Take the walk forward one step.
+fn stepForward(self: *PendingChoices, checker: anytype, kind: ForwardKind) Allocator.Error!void {
+    const gpa = checker.gpa;
+    const store: *const Store = checker.types;
+    const walk = &self.forward[@backingInt(kind)];
+    self.work();
+    const pending = walk.pending.pop() orelse return self.startForward(checker, kind);
+    const idx = switch (pending) {
+        .requirements => |requirements| {
+            const own = self.nodeAt(requirements.node).own.items;
+            if (requirements.next + 1 < own.len) try walk.pending.append(gpa, .{ .requirements = .{ .node = requirements.node, .next = requirements.next + 1 } });
+            return walk.pending.append(gpa, .{ .part = self.choiceAt(own[requirements.next]).fn_var });
+        },
+        // Nothing past a class without a node holds a variable.
+        .part => |var_| self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return,
+    };
+    const node = self.nodeAt(idx);
+    if (kind == .relations) {
+        if (self.relation_receiver_index.get(node.class)) |receiver| {
+            if (RelationsOf.receiver(receiver) == walk.of) return;
+        }
+        if ((try self.relation_walked.getOrPut(gpa, .{ .of = walk.of, .node = idx })).found_existing) return;
+    } else if (node.walked[@backingInt(kind)] == walk.question) return;
+    node.walked[@backingInt(kind)] = walk.question;
+    if (node.own.items.len != 0) try walk.pending.append(gpa, .{ .requirements = .{ .node = idx, .next = 0 } });
+    if (node.content == .alias) return walk.pending.append(gpa, .{ .part = store.getAliasBackingVar(node.content.alias) });
+    self.parts.clearRetainingCapacity();
+    try appendParts(store, gpa, node.content, &self.parts, false);
+    for (self.parts.items) |part| try walk.pending.append(gpa, .{ .part = part });
+}
+
+/// Take the next type the question starts from into the walk forward, or end
+/// the walk when it has taken all of them.
+fn startForward(self: *PendingChoices, checker: anytype, kind: ForwardKind) Allocator.Error!void {
+    const gpa = checker.gpa;
+    const store: *Store = checker.types;
+    const walk = &self.forward[@backingInt(kind)];
+    var index = walk.taken;
+    walk.taken += 1;
+    switch (kind) {
+        .interface, .interface_or_literal => {
+            if (index < self.pin_interfaces.items.len) return walk.pending.append(gpa, .{ .part = self.pin_interfaces.items[index] });
+            index -= self.pin_interfaces.items.len;
+            if (kind == .interface_or_literal and index < self.literals_end - self.first_literal) {
+                const literal = checker.open_literal_vars.items[self.first_literal + index];
+                const idx = self.nodeOfClass(store.resolveVar(literal).desc_idx) orelse return;
+                if (self.isOpenLiteral(store, idx)) try walk.pending.append(gpa, .{ .part = literal });
+                return;
+            }
+        },
+        .lambda_param => if (index < self.lambdas_end - self.first_lambda) {
+            for (checker.lambdaParamPatterns(checker.checked_lambda_params.items[self.first_lambda + index])) |param| {
+                try walk.pending.append(gpa, .{ .part = ModuleEnv.varFrom(param) });
+            }
+            return;
+        },
+        .relations => if (index < self.relations.items.len) {
+            const relation = self.relations.items[index];
+            walk.of = .receiver(self.relation_receiver_index.get(store.resolveVar(relation.receiver_var).desc_idx).?); // `askRelations` recorded each relation's receiver
+            return walk.pending.append(gpa, .{ .part = relation.fn_var });
+        },
+    }
+    walk.ended = true;
 }
 
 /// What `pins` asks of each class on its way.
@@ -1163,10 +1310,19 @@ const PinSearch = struct {
     }
 };
 
+const Searched = enum {
+    found,
+    not_found,
+    /// The walk forward reached the class, or ended without reaching it, first.
+    walked_there,
+    walked_all,
+};
+
 /// Whether a source of `search` reaches the class of `start`: it is the class,
 /// or it reaches the receiver of a requirement whose signature reaches the
 /// class.
-fn searchBackward(self: *PendingChoices, gpa: Allocator, start: NodeIdx, search: anytype) Allocator.Error!bool {
+fn searchBackward(self: *PendingChoices, checker: anytype, start: NodeIdx, forward: ForwardKind, search: anytype) Allocator.Error!Searched {
+    const gpa = checker.gpa;
     self.last_mark += 1;
     const mark = self.last_mark;
     self.frames.clearRetainingCapacity();
@@ -1214,13 +1370,15 @@ fn searchBackward(self: *PendingChoices, gpa: Allocator, start: NodeIdx, search:
         }
         entering = receiver;
         frame.previous = .some(index);
+        try self.stepForward(checker, forward);
+        if (self.walkedForward(forward, start)) |reached| return if (reached) .walked_there else .walked_all;
     };
     if (found) {
         for (self.frames.items) |frame| try search.remember(gpa, frame.node, true);
     } else {
         for (self.visited.items) |idx| try search.remember(gpa, idx, false);
     }
-    return found;
+    return if (found) .found else .not_found;
 }
 
 /// A requirement on `receiver_var` that a scheme holds, with its callable.
@@ -1282,6 +1440,10 @@ pub fn askRelations(self: *PendingChoices, checker: anytype, relations: []const 
     self.relation_receiver_index.clearRetainingCapacity();
     self.relation_sources.clearRetainingCapacity();
     self.relation_answers.clearRetainingCapacity();
+    if (self.relation_walked.count() != 0) self.relation_walked.clearRetainingCapacity();
+    self.forward[@backingInt(ForwardKind.relations)].begin(self.relation_question);
+    self.relations.clearRetainingCapacity();
+    try self.relations.appendSlice(gpa, relations);
     for (relations) |relation| {
         self.work();
         const receiver_class = store.resolveVar(relation.receiver_var).desc_idx;
@@ -1318,17 +1480,29 @@ pub fn answersRelations(self: *const PendingChoices, store: *const Store, questi
 /// Whether a relation of the question reaches `var_` without passing through
 /// its own receiver.
 pub fn relationsReach(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Error!bool {
-    const gpa = checker.gpa;
     const store: *Store = checker.types;
     std.debug.assert(store.classEvents(.method_choices).len == 0);
     const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
+    if (self.walkedForward(.relations, start)) |reached| return reached;
     // What reaches the variable around every receiver goes around each
     // relation's own, and what none reaches at all none reaches that way.
     // Only between the two does the answer depend on whose relation it is.
-    if (try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .all_around_receivers })) return true;
-    if (!try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .all })) return false;
+    switch (try self.searchBackward(checker, start, .relations, RelationSearch{ .choices = self, .of = .all_around_receivers })) {
+        .found, .walked_there => return true,
+        .walked_all => return false,
+        .not_found => {},
+    }
+    switch (try self.searchBackward(checker, start, .relations, RelationSearch{ .choices = self, .of = .all })) {
+        .walked_there => return true,
+        .not_found, .walked_all => return false,
+        .found => {},
+    }
     for (0..self.relation_receivers.items.len) |index| {
-        if (try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .receiver(index) })) return true;
+        switch (try self.searchBackward(checker, start, .relations, RelationSearch{ .choices = self, .of = .receiver(index) })) {
+            .found, .walked_there => return true,
+            .walked_all => return false,
+            .not_found => {},
+        }
     }
     return false;
 }

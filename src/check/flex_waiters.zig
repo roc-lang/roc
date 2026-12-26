@@ -79,6 +79,7 @@ pub fn waitingFor(self: *const FlexWaiters, store: *const Store, kind: Kind, var
     return .{ .waiters = self.waiters.items, .kind = kind, .next_waiter = chain.first };
 }
 
+/// The waiters of one kind on one class.
 pub const Iterator = struct {
     waiters: []const Waiter,
     kind: Kind,

@@ -351,6 +351,11 @@ const Shape = enum {
     parameter_functions,
     /// The same functions, each called by the one around them.
     called_parameter_functions,
+    /// Functions nested in one whose parameters give both the string and the
+    /// index, so that nothing of either is in their own types.
+    outer_index_functions,
+    /// The same functions, each called by the one around them.
+    called_outer_index_functions,
     /// Functions that each have a parameter, a function nested in them that
     /// matches a method result on it, and one nested in that calling it.
     own_nested_functions,
@@ -394,13 +399,13 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     switch (shape) {
         .shared_string, .one_function, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses => try w.writeAll("str = \"12\"\n\n"),
         .earlier_strings, .decided_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
-        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .own_nested_functions => {},
+        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .own_nested_functions => {},
     }
     switch (shape) {
         .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
         .uses => try w.writeAll("f = |i| match str.to_utf8().get(i) { Ok(x) => x, Err(_) => 0 }\n\n"),
         .one_function, .local_strings => try w.writeAll("f = |i| {\n"),
-        .parameter, .parameter_functions, .called_parameter_functions => try w.writeAll("f = |str, i| {\n"),
+        .parameter, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions => try w.writeAll("f = |str, i| {\n"),
         .nested_functions, .called_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
         .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .decided_strings => {},
     }
@@ -413,6 +418,8 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
             .local_strings => try w.print("    str{d} = \"12\"\n    _r{d} = match str{d}.to_utf8().get(i)", .{ i, i, i }),
             .nested_functions, .parameter_functions => try w.print("    _f{d} = |j| match str.to_utf8().get(i + j)", .{i}),
             .called_functions, .called_parameter_functions => try w.print("    f{d} = |j| match str.to_utf8().get(i + j)", .{i}),
+            .outer_index_functions => try w.print("    _f{d} = |_| match str.to_utf8().get(i + 1)", .{i}),
+            .called_outer_index_functions => try w.print("    f{d} = |_| match str.to_utf8().get(i + 1)", .{i}),
             .own_nested_functions => try w.print(
                 \\f{d} = |str, i| {{
                 \\    g = |j| {{
@@ -432,16 +439,16 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
             .decided_strings => try w.print("f{d} = |s| Str.concat(str{d}, s)\n", .{ i, i }),
         }
         switch (shape) {
-            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
+            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
             .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => {},
         }
         switch (shape) {
-            .called_functions, .called_parameter_functions => try w.print("    _a{d} = f{d}(i)\n", .{ i, i }),
-            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => {},
+            .called_functions, .called_parameter_functions, .called_outer_index_functions => try w.print("    _a{d} = f{d}(i)\n", .{ i, i }),
+            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .outer_index_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => {},
         }
     }
     switch (shape) {
-        .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions => try w.writeAll("    i\n}\n"),
+        .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions => try w.writeAll("    i\n}\n"),
         .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => {},
     }
 
