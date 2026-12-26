@@ -26,12 +26,13 @@ test "issue 13765: an alias inside a nested type of a shadowing block-local type
         \\    Ok({})
         \\}
     ;
-    // The block-local `U` shadows the outer one, which is the only report:
-    // its `U.B` is its own type, not a redeclaration of the outer `U.B`.
+    // The block-local `U` shadows the outer `U`, and its nested `B` shadows the
+    // outer `B`. Both are "Type Shadowed" warnings: the inner `U.B` is its own
+    // type, not a redeclaration of the outer `U.B`.
     try expectLowersToLirWithOptions(source, .{
         .allow_user_errors = true,
         .expected_report_title = "Type Shadowed",
-        .expected_report_count = 1,
+        .expected_report_count = 2,
         .specialization_strategy = .boxy,
     });
 }
@@ -70,7 +71,7 @@ test "issue 13765: a block names the nested types of its local types by their pa
     ;
     try expectLowersToLirWithOptions(source, .{
         .expected_report_title = "Type Shadowed",
-        .expected_report_count = 1,
+        .expected_report_count = 2,
         .specialization_strategy = .boxy,
     });
 }
