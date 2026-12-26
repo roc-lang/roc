@@ -13387,17 +13387,23 @@ states between the two types.
 
 Body exposure is bounded by the existing source-body admission and cumulative
 65,536-unit growth budget. The active inline stack is an explicit termination
-proof: an acyclic call needs no constructor-size measure, and re-entry to an
-active function needs one only when it repeats that frame. A call repeats a
-frame of its callee unless some argument is known to be one source function in
-the frame and a different one in the call; a repeating call is admitted only
-when both frames have exact constructor sizes and the new size is strictly
-smaller. A program has finitely many source functions, so an endless chain of
-frames would repeat one choice of known functions endlessly, and the size
-strictly decreases along those. A format's field writer calls the encoder of
-the field it writes, and a record in that field calls the same writer with its
-own field's encoder, so this is what resolves every field of a nested record
-to its encoder. Exhausting either bound retains the ordinary call.
+proof: an acyclic call needs no constructor-size measure, and a call of a
+function already being inlined is admitted in two cases. The first is that both
+frames have exact constructor sizes and the new size is strictly smaller. The
+second is that some argument is known to be one source function in the active
+frame and a different one in the call, and neither the call nor any frame
+between the two copies code the program shares between places. A frame copies
+shared code unless its function is one the program refers to once, or it is
+passed such a function. A program has finitely many source functions, so an
+endless chain of frames would repeat one choice of known functions endlessly,
+and the size strictly decreases along those. Each copy the second case makes is
+made for a function referred to in one place, so the copies grow with the
+program and not with the number of paths through it, which can double with
+every type that holds another twice. A format's field writer calls the encoder
+of the field it writes, and a record in that field calls the same writer with
+its own field's encoder, so the second case is what resolves every field of a
+nested record to its encoder. Exhausting either bound retains the ordinary
+call.
 
 Tag-case fusion runs under both lowering strategies, in every
 inline mode, at every optimization level, and in every procedure: literal tag
