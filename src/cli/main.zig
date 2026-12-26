@@ -10570,8 +10570,8 @@ fn failLink(ctx: *CliCtx, err: linker.LinkError, target: []const u8) CliError {
         error.OutOfMemory,
         error.InvalidArguments,
         error.LLVMNotAvailable,
-        => ctx.fail(.{ .linker_failed = .{
-            .err = err,
+        => |link_err| ctx.fail(.{ .linker_failed = .{
+            .err = link_err,
             .target = target,
         } }),
     };
