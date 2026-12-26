@@ -2644,9 +2644,9 @@ test "scalarize keeps parameters with whole-value uses" {
     try testing.expectEqual(wrapper, unchanged_set.value);
 }
 
-test "scalarize keeps a procedure parameter that holds a demand hole" {
-    // The same loop over a parameter with and without a hole: only the one
-    // without is split.
+test "scalarize keeps procedure parameters that hold a demand hole" {
+    // The same loop, which swaps its two parameters, with and without a hole
+    // in them: only the parameters without one are split.
     for ([_]bool{ true, false }) |holds_hole| {
         var f = try ScalarizeTest.init(testing.allocator);
         defer f.deinit();
@@ -2657,26 +2657,46 @@ test "scalarize keeps a procedure parameter that holds a demand hole" {
             .{ .index = 0, .layout = try f.layouts.insertList(item) },
             .{ .index = 1, .layout = .str },
         });
-        const param = try store.addLocal(.{ .layout_idx = record });
-        const result = try store.addLocal(.{ .layout_idx = .i64 });
+        const left = try store.addLocal(.{ .layout_idx = record });
+        const right = try store.addLocal(.{ .layout_idx = record });
+        const saved = try store.addLocal(.{ .layout_idx = record });
+        const again = try store.addLocal(.{ .layout_idx = .i64 });
         const join_id = f.freshJoinPointId();
-        const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
-        const body = try store.addCFStmt(.{ .assign_literal = .{
-            .target = result,
-            .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .i64 } },
-            .next = ret,
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = again } }, .test_fixture);
+        const back = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const write_right = try store.addCFStmt(.{ .set_local = .{
+            .target = right,
+            .value = saved,
+            .mode = .initialize_join_param,
+            .next = back,
+        } }, .test_fixture);
+        const write_left = try store.addCFStmt(.{ .set_local = .{
+            .target = left,
+            .value = right,
+            .mode = .initialize_join_param,
+            .next = write_right,
+        } }, .test_fixture);
+        const save_left = try store.addCFStmt(.{ .assign_ref = .{
+            .target = saved,
+            .op = .local(left),
+            .next = write_left,
+        } }, .test_fixture);
+        const body = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = again,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = save_left }}),
+            .default_branch = ret,
         } }, .test_fixture);
         const enter = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
         const join = try store.addCFStmt(.{ .join = .{
             .id = join_id,
-            .params = try store.addLocalSpan(&.{param}),
+            .params = try store.addLocalSpan(&.{ left, right }),
             .body = body,
             .remainder = enter,
         } }, .test_fixture);
         const proc = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
             .identity = LIR.ProcIdentity.forTest(10),
-            .args = try store.addLocalSpan(&.{param}),
+            .args = try store.addLocalSpan(&.{ left, right, again }),
             .body = .some(join),
             .ret_layout = .i64,
         }, .none);
@@ -2684,7 +2704,7 @@ test "scalarize keeps a procedure parameter that holds a demand hole" {
         try run(store, &f.layouts);
 
         const loop = store.getCFStmtImmediate(store.getProcSpecImmediate(proc).body.get().?).join;
-        try testing.expectEqual(@as(usize, if (holds_hole) 1 else 2), store.getLocalSpan(loop.params).len);
+        try testing.expectEqual(@as(usize, if (holds_hole) 2 else 4), store.getLocalSpan(loop.params).len);
     }
 }
 

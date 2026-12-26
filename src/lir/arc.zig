@@ -10442,12 +10442,10 @@ const ArcTest = struct {
             const stmt = self.store.getCFStmtImmediate(cursor);
             switch (stmt.*) {
                 .assign_call => |call| return call,
-                inline .assign_ref, .assign_literal, .assign_low_level, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free => |s| cursor = s.next,
+                inline .assign_ref, .assign_literal, .assign_low_level, .assign_list, .assign_struct, .init_uninitialized, .incref, .decref, .decref_if_initialized, .free => |s| cursor = s.next,
                 .assign_call_erased,
                 .assign_packed_erased_fn,
-                .assign_list,
                 .dyn,
-                .assign_struct,
                 .assign_tag,
                 .store_struct,
                 .store_tag,
@@ -24643,14 +24641,7 @@ test "RC mutual tail call releases an argument its callee holds a demand hole fo
     try testing.expectEqual(arc_sig.Mode.borrowed, sig.paramMode(0));
     try f.expectRc(param, 0, 0, 0);
     try f.expectRc(record, 0, 1, 0);
-    var cursor = f.store.getProcSpecImmediate(build).body.get().?;
-    const call = while (true) {
-        switch (f.store.getCFStmtImmediate(cursor).*) {
-            .assign_call => |call| break call,
-            inline .assign_list, .assign_struct, .assign_literal, .assign_low_level, .incref, .decref => |stmt| cursor = stmt.next,
-            else => return error.TestUnexpectedResult,
-        }
-    };
+    const call = f.walkToDirectCall(f.store.getProcSpecImmediate(build).body.get().?);
     try testing.expectEqual(ignore, call.proc);
     try testing.expectEqual(LIR.FrameCall.forward, f.store.stmtRowOrDefault(call.extra).frame_call);
 }
