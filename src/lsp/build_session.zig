@@ -66,12 +66,15 @@ pub const BuildSession = struct {
         // This is safe because env.buildResolvingMain() is synchronous and we restore the Io before returning.
         var override: CoreCtx.ReadFileOverride = undefined;
         const saved_io = env.filesystem;
+        const saved_suppressed_store_path = if (env.cache_manager) |m| m.suppress_store_for_path else null;
         if (override_text) |text| {
             override = .{ .path = absolute_path, .content = text, .base = env.filesystem };
             env.filesystem = override.io();
+            if (env.cache_manager) |m| m.suppress_store_for_path = absolute_path;
         }
         errdefer if (override_text != null) {
             env.filesystem = saved_io;
+            if (env.cache_manager) |m| m.suppress_store_for_path = saved_suppressed_store_path;
         };
 
         const workspace = try WorkspaceRoot.init(allocator, std_io, env.filesystem, workspace_root);
@@ -92,9 +95,10 @@ pub const BuildSession = struct {
             break :blk true;
         };
 
-        // Restore the original Io now that the build is complete.
+        // Restore the original Io and cache store policy now that the build is complete.
         if (override_text != null) {
             env.filesystem = saved_io;
+            if (env.cache_manager) |m| m.suppress_store_for_path = saved_suppressed_store_path;
         }
 
         // Drain reports regardless of build success to capture parse errors

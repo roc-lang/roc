@@ -42,6 +42,9 @@ pub const CacheManager = struct {
     store: ?*artifacts.Store = null,
     store_mutex: threading.Mutex = .init,
 
+    /// When set, stores for this absolute module path are skipped (reads still work).
+    suppress_store_for_path: ?[]const u8 = null,
+
     const Self = @This();
 
     /// Whether this compiler keeps `stats`: test builds and Debug builds do,
@@ -224,7 +227,7 @@ pub const CacheManager = struct {
 
     fn storeEntry(self: *Self, allocator: Allocator, kind: Kind, family: artifacts.Family, key: [32]u8, source: EntrySource, size: usize, scope: []const u8, name: []const u8) void {
         if (comptime threading.is_freestanding) return;
-        if (!self.config.enabled) return;
+        if (!self.config.enabled or !self.config.write_enabled) return;
         const store = self.storeHandle() orelse {
             self.recordStoreFailureFor(kind);
             return;
@@ -364,7 +367,7 @@ pub const CacheManager = struct {
     pub fn storeFamilyFile(self: *Self, family: artifacts.Family, key: [32]u8, scope: []const u8, source_path: []const u8, name: []const u8) void {
         std.debug.assert(!family.framed());
         if (comptime threading.is_freestanding) return;
-        if (!self.config.enabled) return;
+        if (!self.config.enabled or !self.config.write_enabled) return;
         const store = self.storeHandle() orelse {
             self.recordStoreFailureFor(.checked);
             return;
