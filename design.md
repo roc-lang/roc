@@ -32124,7 +32124,8 @@ holds only if the receipt's own read takes the field. When it does not, for
 example because another read between it and the call observes the field, the
 receipt's read retains, the call has nothing to return to the container, and
 the container is solved again without that receipt. A round only declines more
-receipts, representatives or views, so this terminates. Dismantle analysis records `(call statement, argument position) -> (root,
+receipts, representatives or views, so this terminates. Dismantle analysis
+records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
 aggregate resource is still present as a residual shell, a restituting edge
