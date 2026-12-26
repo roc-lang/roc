@@ -635,6 +635,12 @@ const CustomCase = enum {
     watch_completed_run_refresh_reruns,
     watch_missing_inputs_rest,
     issue_13420_watch_leaves_no_zig_cache_in_cwd,
+    issue_14418_percent_in_output_folder,
+    issue_14418_percent_in_cache_folder,
+    issue_14418_percent_in_output_folder_arm64musl,
+    issue_14418_percent_in_output_folder_x64win,
+    issue_14418_percent_in_output_folder_x64mac,
+    issue_14418_percent_in_output_folder_wasm32,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -965,6 +971,10 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_stack_overflow_arm64win,
         => .{ .target = .arm64win },
         .issue_13338_coff_host_dwarf_sections_contiguous => .{ .target = .x64mingw },
+        .issue_14418_percent_in_output_folder_arm64musl => .{ .target = .arm64musl },
+        .issue_14418_percent_in_output_folder_x64win => .{ .target = .x64win },
+        .issue_14418_percent_in_output_folder_x64mac => .{ .target = .x64mac },
+        .issue_14418_percent_in_output_folder_wasm32 => .{ .target = .wasm32 },
         .issue_12569_wasm_callables,
         .default_platform_build_wasm32,
         .default_platform_wasm32_archive_reproducible,
@@ -1027,6 +1037,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .watch_completed_run_refresh_reruns,
         .watch_missing_inputs_rest,
         .issue_13420_watch_leaves_no_zig_cache_in_cwd,
+        .issue_14418_percent_in_output_folder,
+        .issue_14418_percent_in_cache_folder,
         .hot_reload_dev_shim,
         .hot_reload_dev_shim_boxy_unit_images,
         .hot_reload_model_boundary,
@@ -3925,6 +3937,12 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch rests while its missing imports stay missing", .body = .{ .custom = .watch_missing_inputs_rest } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build writes to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc runs an app with a percent sign in the cache folder name", .body = .{ .custom = .issue_14418_percent_in_cache_folder } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=arm64musl writes to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_arm64musl } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64win writes to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64win } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=x64mac writes to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_x64mac } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14418: roc build --target=wasm32 writes to a folder with a percent sign in its name", .body = .{ .custom = .issue_14418_percent_in_output_folder_wasm32 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -8468,6 +8486,12 @@ fn runCustomCase(
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
         .watch_missing_inputs_rest => customWatchMissingInputsRest(io, allocator, &env, &timer, timeout_ms),
         .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
+        .issue_14418_percent_in_output_folder => customIssue14418PercentInOutputFolder(io, allocator, &env, &timer, timeout_ms, null),
+        .issue_14418_percent_in_cache_folder => customIssue14418PercentInCacheFolder(io, allocator, &env, &timer, timeout_ms),
+        .issue_14418_percent_in_output_folder_arm64musl => customIssue14418PercentInOutputFolder(io, allocator, &env, &timer, timeout_ms, .arm64musl),
+        .issue_14418_percent_in_output_folder_x64win => customIssue14418PercentInOutputFolder(io, allocator, &env, &timer, timeout_ms, .x64win),
+        .issue_14418_percent_in_output_folder_x64mac => customIssue14418PercentInOutputFolder(io, allocator, &env, &timer, timeout_ms, .x64mac),
+        .issue_14418_percent_in_output_folder_wasm32 => customIssue14418PercentInOutputFolder(io, allocator, &env, &timer, timeout_ms, .wasm32),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -9288,6 +9312,94 @@ fn customIssue13420WatchLeavesNoZigCacheInCwd(
     } else |_| {}
 
     return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
+// A folder name may contain a `%`, so `roc build` must write its output into
+// such a folder for every target, and the program it builds for the host must
+// run. A null `target` builds for the host without a `--target` argument.
+fn customIssue14418PercentInOutputFolder(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    target: ?DefaultPlatformTarget,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "app.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const output_dir = createWorkSubdir(io, allocator, env, "p%c") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create output folder: {}", .{err});
+    const output_path = std.fs.path.join(allocator, &.{ output_dir, "app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+
+    var args: std.ArrayList([]const u8) = .empty;
+    args.appendSlice(allocator, &.{ "build", "--opt=speed", "--no-cache", out_arg }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate build args: {}", .{err});
+    if (target) |cross_target| {
+        const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{cross_target.cliName()}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+        args.append(allocator, target_arg) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate build args: {}", .{err});
+    }
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = args.items,
+        .roc_file = app_path,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+
+    const built_path = runnableOutputPath(io, allocator, output_path) catch |err|
+        return customFailure(allocator, timer, "roc build did not write {s}: {}", .{ output_path, err });
+    const runs_on_host = if (target) |cross_target| cross_target.canRunOnHost() else true;
+    if (!runs_on_host) return null;
+
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{built_path}, env.dirs.work_dir, .{
+        .args = &.{},
+        .stdout_exact = "Hello, World!",
+        .stderr_exact = "",
+    });
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/14418
+// `roc app.roc` must run the app when a folder in the cache path has a `%` in
+// its name. The cache starts empty, so the run also links the host into it.
+fn customIssue14418PercentInCacheFolder(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "app.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write app: {}", .{err});
+
+    const cache_home = createWorkSubdir(io, allocator, env, "h%2Fx") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create cache folder: {}", .{err});
+    var isolated: CaseEnv = .{
+        .dirs = env.dirs,
+        .env_map = env.env_map.clone(allocator) catch |err|
+            return customInfraFailure(allocator, timer, "environment clone failed: {}", .{err}),
+    };
+    defer isolated.env_map.deinit();
+    for ([_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" }) |key| {
+        isolated.env_map.put(key, cache_home) catch |err|
+            return customInfraFailure(allocator, timer, "cache environment setup failed: {}", .{err});
+    }
+
+    return runRocAndCheck(io, allocator, &isolated, timer, timeout_ms, .{
+        .args = &.{},
+        .roc_file = app_path,
+        .stdout_exact = "Hello, World!",
+        .stderr_exact = "",
+    });
 }
 
 const NativeMuslTarget = struct {
