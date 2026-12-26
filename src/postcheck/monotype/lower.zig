@@ -3499,19 +3499,6 @@ fn relateFunctionRequestInterface(graph: *InstGraph, public_fn: NodeId, private_
     try relateRequestComponentAtWidth(graph, public_fn, private_fn, .exact);
 }
 
-/// Relate a fresh checked root to a request carrying generated-private
-/// evidence: first to the request's checked-source interface, then to the
-/// request itself. A root whose checked signature leaves a slot polymorphic
-/// takes that slot's public interface from the source, so the opaque
-/// relation to the request's private representation always meets the
-/// matching public nominal (design.md, generated-private requests).
-fn relateGeneratedPrivateRequestInterface(graph: *InstGraph, root_fn: NodeId, request_fn: NodeId) Allocator.Error!void {
-    if (graph.requestSourceInterface(request_fn)) |source_fn| {
-        try relateFunctionRequestInterface(graph, root_fn, source_fn);
-    }
-    try relateFunctionRequestInterface(graph, root_fn, request_fn);
-}
-
 /// Relate a fresh checked procedure-template instance to a caller request that the
 /// checker formed through a construction-width relation. Ordinary structure
 /// still unifies exactly; only explicit optional/defaulted record fields may
@@ -4031,9 +4018,9 @@ fn checkedResultRowIsClosed(view: ModuleView, root: checked.CheckedTypeId) bool 
     Common.invariant("checked result row extension chain was cyclic");
 }
 
-/// Whether the template's checked result is a closed row, so a request at a
-/// row that includes it widens that row and the template is specialized at
-/// the request's row (design.md "Closed Result Rows At Template Boundaries").
+/// Whether a function type's checked result is a closed row, so a request at
+/// a row that includes it specializes the function there (design.md "Closed
+/// Result Rows At Template Boundaries").
 fn hasClosedResultRow(view: ModuleView, checked_fn_root: checked.CheckedTypeId) bool {
     const function = switch (resolvedPayload(view, checked_fn_root).payload) {
         .function => |function| function,
@@ -4046,29 +4033,33 @@ fn hasClosedResultRow(view: ModuleView, checked_fn_root: checked.CheckedTypeId) 
     };
 }
 
-/// A checked function type's request-determined result row variable, or
+/// A template's request-determined result row variable, or
 /// `none` (see `requestDeterminedResultRowVariable`).
 const RequestDeterminedResultRow = union(enum) {
     none,
     variable: checked.CheckedTypeId,
 };
 
-/// The variable a function type's result row ends in, when nothing else in
-/// the type reaches it and it carries no constraint that closing a row does
-/// not discharge: the function's direct result row, the position
-/// `hasClosedResultRow` reads. The variable may be flex or rigid, with or
-/// without a row default, and may be the whole row. Such a variable is determined by the function's result alone, so a
-/// template that quantifies it is specialized at whatever row its request's
-/// result holds there (design.md "Closed Result Rows At Template
+/// The variable a template's result row ends in, when nothing else in its
+/// function type reaches it, no literal requirement of the template names it,
+/// and it carries no constraint that closing a row does not discharge: the
+/// function's direct result row, the position `hasClosedResultRow` reads. The
+/// variable may be flex or rigid, with or without a row default, and may be
+/// the whole row. Such a variable is determined by the function's result
+/// alone, so a template that quantifies it is specialized at whatever row its
+/// request's result holds there (design.md "Closed Result Rows At Template
 /// Boundaries"). The type reaches the variable only through the chain of
 /// links from the result down to it; any other path—an argument, a payload,
 /// a link shared with another position, the signature of a where-clause
 /// constraint on a variable the type reaches—makes the variable an input the
-/// request does not determine.
+/// request does not determine. So does a literal requirement whose type
+/// reaches it: the use's edge names the converted literal or constant
+/// instance at the row checking evaluated it at.
 fn requestDeterminedResultRowVariable(
     allocator: Allocator,
     view: ModuleView,
     checked_fn_root: checked.CheckedTypeId,
+    literal_requirements: []const checked.LiteralRequirement,
 ) Allocator.Error!?checked.CheckedTypeId {
     const function = switch (resolvedPayload(view, checked_fn_root).payload) {
         .function => |function| function,
@@ -4079,6 +4070,7 @@ fn requestDeterminedResultRowVariable(
     var others: std.ArrayList(checked.CheckedTypeId) = .empty;
     defer others.deinit(allocator);
     try others.appendSlice(allocator, function.args);
+    for (literal_requirements) |requirement| try others.append(allocator, requirement.ty);
 
     var current = function.ret;
     const variable = while (true) {
@@ -4177,12 +4169,6 @@ fn graphTagByName(
     return null;
 }
 
-/// A public/request node pair this relation still owes a graph relation.
-const RequestNodePair = struct {
-    public: NodeId,
-    request: NodeId,
-};
-
 /// Whether a node is directly function-shaped.
 fn isFunctionNode(graph: *InstGraph, node: NodeId) Allocator.Error!bool {
     return switch ((try graph.content(node))) {
@@ -4202,23 +4188,27 @@ fn isBareTagRowNode(graph: *InstGraph, node: NodeId) Allocator.Error!bool {
     };
 }
 
-/// Whether `request_row` lists every label of the closed `public_row` at the
-/// same payload arity, plus at least one more. Nothing is related here.
-fn requestRowIncludesClosedRow(
+/// Whether `request_row` lists every label of the closed `own_row` at the same
+/// payload arity: the labels alone, or those plus others. Null when it does
+/// not, or when either node is no bare tag row. Nothing is related here.
+fn requestRowInclusion(
     graph: *InstGraph,
-    public_row: NodeId,
+    own_row: NodeId,
     request_row: NodeId,
-) Allocator.Error!bool {
-    if (!(try isBareTagRowNode(graph, public_row)) or !(try isBareTagRowNode(graph, request_row))) return false;
-    const public = (try graph.tagRowNodesOrNull(public_row)) orelse return false;
-    const request = (try graph.tagRowNodesOrNull(request_row)) orelse return false;
-    if (request.tags.len <= public.tags.len) return false;
-    if (!try graph.tagRowIsClosed(public_row)) return false;
-    for (public.tags) |public_tag| {
-        const request_tag = graphTagByName(request.tags, public_tag.name) orelse return false;
-        if (public_tag.payloads.len != request_tag.payloads.len) return false;
+) Allocator.Error!?enum { same_labels, more_labels } {
+    if (!(try isBareTagRowNode(graph, own_row)) or !(try isBareTagRowNode(graph, request_row))) return null;
+    const own = (try graph.tagRowNodesOrNull(own_row)) orelse return null;
+    const request = (try graph.tagRowNodesOrNull(request_row)) orelse return null;
+    if (request.tags.len < own.tags.len) return null;
+    if (!try graph.tagRowIsClosed(own_row)) return null;
+    // Both rows list their tags in label order.
+    var request_tags = request.tags;
+    for (own.tags) |own_tag| {
+        while (request_tags.len != 0 and request_tags[0].name != own_tag.name) request_tags = request_tags[1..];
+        if (request_tags.len == 0 or request_tags[0].payloads.len != own_tag.payloads.len) return null;
+        request_tags = request_tags[1..];
     }
-    return true;
+    return if (request.tags.len == own.tags.len) .same_labels else .more_labels;
 }
 
 /// The row a result node presents for widening: a bare tag row itself; a
@@ -4236,117 +4226,265 @@ fn resultRowNodeOrNull(graph: *InstGraph, node: NodeId) Allocator.Error!?NodeId 
     };
 }
 
-/// The one result position a request widens past the template's closed row.
-const ResultRowWidening = union(enum) {
-    /// The function's own result row.
-    result: RequestNodePair,
-    /// A row under the result's own: one payload of one tag of the rows the
-    /// two results present (`resultRowNodeOrNull`).
-    payload: struct {
-        name: names.TagNameId,
-        index: usize,
-        rows: RequestNodePair,
-        pair: RequestNodePair,
-    },
+/// A function's own result rows and the rows a request holds at the same
+/// positions: the result row, and each row that is a tag payload of a paired
+/// row whose own labels the request's includes. A pair is visited once however
+/// many positions reach it. Nothing is related here.
+const ResultRowPairs = struct {
+    const Key = struct { own: NodeId, request: NodeId };
+    const Pair = struct {
+        key: Key,
+        /// Whether the request's row here, or at a payload row under it, lists
+        /// more tags than the function's own.
+        wider: bool = false,
+        /// Whether the request's row includes the function's own, so payloads
+        /// under it are paired.
+        includes: bool = false,
+        /// The first of this pair's `edges`, one per position whose payload it
+        /// is.
+        first_edge: ?u32 = null,
+    };
+    const Edge = struct { parent: u32, next: ?u32 };
 
-    fn pair(self: ResultRowWidening) RequestNodePair {
-        return switch (self) {
-            .result => |result| result,
-            .payload => |payload| payload.pair,
-        };
-    }
-};
+    pairs: std.AutoArrayHashMapUnmanaged(Key, Pair) = .empty,
+    edges: std.ArrayList(Edge) = .empty,
 
-/// Recognize the one result cell a request may widen past the closed result
-/// row of a template (`hasClosedResultRow`): the function's own result row,
-/// or a payload row the two results share at one label. The graph may present
-/// either side as a bare row or as a nominal, so both are read as rows. Every
-/// other component relates exactly, through the ordinary relation that
-/// follows the widening. Nothing is related here.
-fn resultRowWideningOrNull(
-    graph: *InstGraph,
-    public_ret: NodeId,
-    request_ret: NodeId,
-) Allocator.Error!?ResultRowWidening {
-    const public_row = (try resultRowNodeOrNull(graph, public_ret)) orelse return null;
-    const request_row = (try resultRowNodeOrNull(graph, request_ret)) orelse return null;
-    if ((try graph.content(public_row)) == .tag_union and
-        try requestRowIncludesClosedRow(graph, public_row, request_row))
-    {
-        return .{ .result = .{ .public = public_row, .request = request_row } };
+    fn deinit(self: *ResultRowPairs, allocator: Allocator) void {
+        self.pairs.deinit(allocator);
+        self.edges.deinit(allocator);
     }
-    const public = (try graph.tagRowNodesOrNull(public_row)) orelse return null;
-    const request = (try graph.tagRowNodesOrNull(request_row)) orelse return null;
-    for (public.tags) |public_tag| {
-        const request_tag = graphTagByName(request.tags, public_tag.name) orelse continue;
-        if (public_tag.payloads.len != request_tag.payloads.len) continue;
-        for (public_tag.payloads, request_tag.payloads, 0..) |public_payload, request_payload, index| {
-            if (try requestRowIncludesClosedRow(graph, public_payload, request_payload)) {
-                return .{ .payload = .{
-                    .name = public_tag.name,
-                    .index = index,
-                    .rows = .{ .public = public_row, .request = request_row },
-                    .pair = .{ .public = public_payload, .request = request_payload },
-                } };
+
+    /// Pair the rows of two results. Either result can be a nominal, read as
+    /// its backing row (`resultRowNodeOrNull`). True when the request's result
+    /// is wider than the function's own.
+    fn collect(self: *ResultRowPairs, graph: *InstGraph, own_ret: NodeId, request_ret: NodeId) Allocator.Error!bool {
+        if (graph.sameClass(own_ret, request_ret)) return false;
+        const own_result = (try resultRowNodeOrNull(graph, own_ret)) orelse return false;
+        const request_result = (try resultRowNodeOrNull(graph, request_ret)) orelse return false;
+        if (graph.sameClass(own_result, request_result)) return false;
+        const result_key = keyOf(graph, own_result, request_result);
+        // Most results hold the function's own labels and no payload rows.
+        switch ((try requestRowInclusion(graph, own_result, request_result)) orelse return false) {
+            .same_labels => {
+                var payloads = try PayloadIterator.init(graph, result_key);
+                while (payloads.next()) |payload| {
+                    if (try payloadIsRowPair(graph, payload)) break;
+                } else return false;
+            },
+            .more_labels => {},
+        }
+        try self.pairs.put(graph.allocator, result_key, .{ .key = result_key });
+
+        var pending: std.ArrayList(u32) = .empty;
+        defer pending.deinit(graph.allocator);
+        var index: u32 = 0;
+        while (index < self.pairs.count()) : (index += 1) {
+            const key = self.pairs.values()[index].key;
+            const inclusion = (try requestRowInclusion(graph, key.own, key.request)) orelse continue;
+            self.pairs.values()[index].includes = true;
+            if (inclusion == .more_labels) {
+                self.pairs.values()[index].wider = true;
+                try pending.append(graph.allocator, index);
+            }
+            var payloads = try PayloadIterator.init(graph, key);
+            while (payloads.next()) |payload| {
+                if (!try payloadIsRowPair(graph, payload)) continue;
+                const payload_key = keyOf(graph, payload.own, payload.request);
+                const entry = try self.pairs.getOrPut(graph.allocator, payload_key);
+                if (!entry.found_existing) entry.value_ptr.* = .{ .key = payload_key };
+                try self.edges.append(graph.allocator, .{ .parent = index, .next = entry.value_ptr.first_edge });
+                entry.value_ptr.first_edge = @intCast(self.edges.items.len - 1);
             }
         }
+        while (pending.pop()) |wider| {
+            var edge = self.pairs.values()[wider].first_edge;
+            while (edge) |edge_index| {
+                const parent = self.edges.items[edge_index].parent;
+                edge = self.edges.items[edge_index].next;
+                if (self.pairs.values()[parent].wider) continue;
+                self.pairs.values()[parent].wider = true;
+                try pending.append(graph.allocator, parent);
+            }
+        }
+        return self.pairs.values()[0].wider;
     }
-    return null;
-}
 
-/// Widen the closed result row of a template (`hasClosedResultRow`) to a
-/// request whose row includes it, so the template is specialized at the
-/// request's row (design.md "Closed Result Rows At Template Boundaries"). A
-/// request at the template's own row widens nothing. The caller relates the
-/// two interfaces afterwards.
-fn widenClosedResultRow(
-    graph: *InstGraph,
-    public_ret: NodeId,
-    request_ret: NodeId,
-) Allocator.Error!void {
-    const widening = (try resultRowWideningOrNull(graph, public_ret, request_ret)) orelse return;
-    const pair = widening.pair();
-    if ((try graph.content(pair.public)) != .empty_tag_union) {
-        try graph.widenClosedTagRow(pair.public, pair.request);
-        return;
+    /// Relate every payload the wider rows share that is not itself wider. The
+    /// payloads are gathered first, since relating one can join classes that
+    /// name others.
+    fn relateSharedPayloads(self: *const ResultRowPairs, graph: *InstGraph) Allocator.Error!void {
+        var shared: std.ArrayList(Key) = .empty;
+        defer shared.deinit(graph.allocator);
+        for (self.pairs.values()) |pair| {
+            if (!pair.wider or !pair.includes) continue;
+            var payloads = try PayloadIterator.init(graph, pair.key);
+            while (payloads.next()) |payload| {
+                if (self.pairs.get(keyOf(graph, payload.own, payload.request))) |payload_pair| {
+                    if (payload_pair.wider) continue;
+                }
+                try shared.append(graph.allocator, payload);
+            }
+        }
+        for (shared.items) |payload| try relateRequestComponent(graph, payload.own, payload.request);
     }
-    // The empty row's node stands for every empty row in the graph, so the
-    // position that holds it is pointed at the request's row instead: the
-    // tag payload, and a named type's argument that names the same row.
-    const payload = switch (widening) {
-        .payload => |payload| payload,
-        .result => Common.invariant("a function result widened from an empty row"),
+
+    fn payloadIsRowPair(graph: *InstGraph, payload: Key) Allocator.Error!bool {
+        return !graph.sameClass(payload.own, payload.request) and
+            try isBareTagRowNode(graph, payload.own) and
+            try isBareTagRowNode(graph, payload.request);
+    }
+
+    fn keyOf(graph: *InstGraph, own: NodeId, request: NodeId) Key {
+        return .{ .own = graph.rootNode(own), .request = graph.rootNode(request) };
+    }
+
+    /// The payload nodes two rows hold at each label of the function's own.
+    const PayloadIterator = struct {
+        own: []const InstTag,
+        request: []const InstTag,
+        own_payloads: []const NodeId = &.{},
+        request_payloads: []const NodeId = &.{},
+
+        fn init(graph: *InstGraph, key: Key) Allocator.Error!PayloadIterator {
+            const own = (try graph.tagRowNodesOrNull(key.own)) orelse unreachable; // `requestRowInclusion` read the row
+            const request = (try graph.tagRowNodesOrNull(key.request)) orelse unreachable; // `requestRowInclusion` read the row
+            return .{ .own = own.tags, .request = request.tags };
+        }
+
+        fn next(self: *PayloadIterator) ?Key {
+            while (self.own_payloads.len == 0) {
+                if (self.own.len == 0) return null;
+                const own_tag = self.own[0];
+                self.own = self.own[1..];
+                // The request includes every label, in the same order.
+                while (self.request[0].name != own_tag.name) self.request = self.request[1..];
+                self.own_payloads = own_tag.payloads;
+                self.request_payloads = self.request[0].payloads;
+            }
+            const payload: Key = .{ .own = self.own_payloads[0], .request = self.request_payloads[0] };
+            self.own_payloads = self.own_payloads[1..];
+            self.request_payloads = self.request_payloads[1..];
+            return payload;
+        }
     };
-    try graph.replaceTagPayloadNode(payload.rows.public, payload.name, payload.index, pair.request);
-    switch ((try graph.content(public_ret))) {
-        .named => |named| for (named.args, 0..) |arg, index| {
-            if (graph.sameClass(arg, pair.public)) try graph.replaceNamedArgNode(public_ret, index, pair.request);
-        },
-        .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => {},
-    }
+};
+
+/// Whether a request's result row is wider than a function's own closed one,
+/// at the row itself or at a payload row under it (design.md "Closed Result
+/// Rows At Template Boundaries"). Nothing is related here.
+fn requestResultIsWider(graph: *InstGraph, own_ret: NodeId, request_ret: NodeId) Allocator.Error!bool {
+    var rows: ResultRowPairs = .{};
+    defer rows.deinit(graph.allocator);
+    return try rows.collect(graph, own_ret, request_ret);
 }
 
-/// `widenClosedResultRow` for a template's checked function type and a
-/// request function node.
-fn widenClosedResultRowToRequest(
+/// Whether a function type's checked result can be a tag row, the one result a
+/// request may hold a wider row at: a row, or a type variable, which a use can
+/// bind to one. A result that is a named type, `Try` included, relates
+/// exactly.
+fn resultCanBeTagRow(view: ModuleView, checked_fn_root: checked.CheckedTypeId) bool {
+    const function = switch (resolvedPayload(view, checked_fn_root).payload) {
+        .function => |function| function,
+        .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .empty_record, .tag_union, .empty_tag_union => return false,
+    };
+    return switch (resolvedPayload(view, function.ret).payload) {
+        .tag_union, .empty_tag_union, .flex, .rigid => true,
+        .pending, .field_kind, .err, .alias, .record, .tuple, .nominal, .function, .empty_record => false,
+    };
+}
+
+/// The function node `own_fn` is requested at when `request_ret` is wider than
+/// its own closed result row: its own arguments, and the request's result. The
+/// two results stay two rows, because the function's own row can be a row its
+/// arguments or its body use elsewhere; every component they share outside the
+/// wider rows is related. Null, relating nothing, when the request's result is
+/// not wider.
+fn widerResultFunction(
     graph: *InstGraph,
     view: ModuleView,
     checked_fn_ty: checked.CheckedTypeId,
-    public_fn: NodeId,
-    request_fn: NodeId,
-) Allocator.Error!void {
-    if (!hasClosedResultRow(view, checked_fn_ty)) return;
-    if (graph.sameClass(public_fn, request_fn)) return;
-    // Only a directly function-shaped pair is inspected here. Reading a
+    own_fn: NodeId,
+    request_ret: NodeId,
+) Allocator.Error!?NodeId {
+    if (!resultCanBeTagRow(view, checked_fn_ty)) return null;
+    // Only a directly function-shaped node is inspected here. Reading a
     // function interface through a named backing is the caller's ordinary
     // relation's business, not this one's.
-    if (!(try isFunctionNode(graph, public_fn)) or !(try isFunctionNode(graph, request_fn))) return;
-    const public = try graph.functionNodes(public_fn);
+    if (!(try isFunctionNode(graph, own_fn))) return null;
+    const own = try graph.functionNodes(own_fn);
+    var rows: ResultRowPairs = .{};
+    defer rows.deinit(graph.allocator);
+    if (!try rows.collect(graph, own.ret, request_ret)) return null;
+    try rows.relateSharedPayloads(graph);
+    return try graph.newNode(.{ .func = .{
+        .args = try graph.arena().dupe(NodeId, own.args),
+        .ret = request_ret,
+    } });
+}
+
+/// `widerResultFunction` for a request function node, or `own_fn` itself when
+/// the request's result is not wider. The caller relates the node returned to
+/// the request at `row_width`.
+fn functionAtRequestResult(
+    graph: *InstGraph,
+    view: ModuleView,
+    checked_fn_ty: checked.CheckedTypeId,
+    own_fn: NodeId,
+    request_fn: NodeId,
+    row_width: solve.RowWidthRelation,
+) Allocator.Error!NodeId {
+    if (graph.sameClass(own_fn, request_fn)) return own_fn;
+    if (!resultCanBeTagRow(view, checked_fn_ty)) return own_fn;
+    if (!(try isFunctionNode(graph, own_fn)) or !(try isFunctionNode(graph, request_fn))) return own_fn;
+    const own = try graph.functionNodes(own_fn);
     const request = try graph.functionNodes(request_fn);
-    if (public.args.len != request.args.len) {
-        Common.compilerBug("result-row widening request changed arity from its checked interface");
+    if (own.args.len != request.args.len) {
+        Common.compilerBug("a function request changed arity from its checked interface");
     }
-    try widenClosedResultRow(graph, public.ret, request.ret);
+    // An open result can be one the arguments decide, as in `Cell(a) -> a`.
+    // They settle it before it is compared with the request's.
+    if (try resultRowIsOpen(graph, own.ret)) {
+        for (own.args, request.args) |own_arg, request_arg| {
+            try relateRequestComponentAtWidth(graph, own_arg, request_arg, row_width);
+        }
+    }
+    return try widerResultFunction(graph, view, checked_fn_ty, own_fn, request.ret) orelse own_fn;
+}
+
+/// Whether a result is a row, or an unbound variable, that can still gain
+/// tags.
+fn resultRowIsOpen(graph: *InstGraph, ret: NodeId) Allocator.Error!bool {
+    return switch ((try graph.content(ret))) {
+        .unresolved => true,
+        .tag_union => !try graph.tagRowIsClosed(ret),
+        .redirect, .leaf, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .named, .erased, .zst, .hole => false,
+    };
+}
+
+/// Relate a procedure's checked root to a request for it, and return the node
+/// its specialization has: the root, or, when the request's result row is
+/// wider than the root's own closed one, the root at the request's result
+/// (design.md "Closed Result Rows At Template Boundaries"). A request carrying
+/// generated-private evidence is related through its checked-source interface
+/// first, so a slot the checked signature leaves polymorphic takes its public
+/// interface from the source before it meets the private representation
+/// (design.md, generated-private requests).
+fn relateRootToRequest(
+    graph: *InstGraph,
+    view: ModuleView,
+    checked_fn_ty: checked.CheckedTypeId,
+    root_fn: NodeId,
+    request_fn: NodeId,
+) Allocator.Error!NodeId {
+    if (try graph.containsGeneratedPrivate(request_fn)) {
+        if (graph.requestSourceInterface(request_fn)) |source_fn| {
+            const at_source = try functionAtRequestResult(graph, view, checked_fn_ty, root_fn, source_fn, .exact);
+            try relateFunctionRequestInterface(graph, at_source, source_fn);
+        }
+    }
+    const at_request = try functionAtRequestResult(graph, view, checked_fn_ty, root_fn, request_fn, .exact);
+    try relateFunctionRequestInterface(graph, at_request, request_fn);
+    return at_request;
 }
 
 /// Rendered length `hostedExternAbiViolationMessage` never exceeds.
@@ -7215,9 +7353,9 @@ const Builder = struct {
     /// Whether each checked type reaches the error type (see
     /// `checkedTypeContainsError`).
     checked_type_contains_error: CheckedTypeMemo(bool) = .empty,
-    /// Each checked function type's request-determined result row variable
-    /// (see `requestDeterminedResultRowVariable`).
-    request_determined_result_rows: CheckedTypeMemo(RequestDeterminedResultRow) = .empty,
+    /// Each requested template's request-determined result row variable (see
+    /// `requestDeterminedResultRowVariable`).
+    request_determined_result_rows: std.AutoHashMapUnmanaged(CheckedTemplateAddress, RequestDeterminedResultRow) = .empty,
     /// Whether each checked type is representation-fixed (see
     /// `checkedTypeRepresentationFixed`).
     checked_type_representation_fixed: CheckedTypeMemo(bool) = .empty,
@@ -7759,7 +7897,7 @@ const Builder = struct {
         subst: SpecSubstitution,
     ) Allocator.Error!SpecSubstitution {
         if (subst.len == 0) return subst;
-        const variable = switch (try self.requestDeterminedResultRow(view, template.checked_fn_root)) {
+        const variable = switch (try self.requestDeterminedResultRow(view, template)) {
             .none => return subst,
             .variable => |variable| variable,
         };
@@ -7781,32 +7919,35 @@ const Builder = struct {
         return released;
     }
 
-    /// `requestDeterminedResultRowVariable` for a checked function type,
-    /// memoized per compilation.
+    /// `requestDeterminedResultRowVariable` for a template, memoized per
+    /// compilation.
     fn requestDeterminedResultRow(
         self: *Builder,
         view: ModuleView,
-        checked_fn_root: checked.CheckedTypeId,
+        template: *const checked.CheckedProcedureTemplate,
     ) Allocator.Error!RequestDeterminedResultRow {
-        const address = checkedTypeAddress(view, checked_fn_root);
+        const address: CheckedTemplateAddress = .{
+            .module = checkedTypeAddress(view, template.checked_fn_root).module,
+            .template = template.template_id,
+        };
         if (self.request_determined_result_rows.get(address)) |known| return known;
         const found: RequestDeterminedResultRow = if (try requestDeterminedResultRowVariable(
             self.allocator,
             view,
-            checked_fn_root,
+            template.checked_fn_root,
+            view.templates.templateLiteralRequirements(template),
         )) |variable| .{ .variable = variable } else .none;
         try self.request_determined_result_rows.put(self.allocator, address, found);
         return found;
     }
 
-    /// Whether specializing `template` at a request whose result row is
-    /// wider than the template's own takes the request's row: the template's
-    /// root has a closed result row (`widenClosedResultRowToRequest`) or a
-    /// request-determined result row variable
-    /// (`requestDeterminedSubstitution`). Any other result row is shared with
-    /// another position of the template's type, so the request's result row
-    /// is the template's own (design.md "Closed Result Rows At Template
-    /// Boundaries").
+    /// Whether a direct call whose result flows into a wider row requests
+    /// `template` at that row: the template's root has a closed result row
+    /// (`relateRootToRequest`) or a request-determined result row variable
+    /// (`requestDeterminedSubstitution`). Any other result row is one the use
+    /// chose, through an argument or a literal requirement, so the call keeps
+    /// it and is widened by a `row_widen` (design.md "Closed Result Rows At
+    /// Template Boundaries").
     fn templateTakesWiderResultRow(
         self: *Builder,
         template_ref: names.ProcTemplate,
@@ -7814,7 +7955,7 @@ const Builder = struct {
         const view = self.moduleForDigest(names.procTemplateModuleDigest(template_ref));
         const template = view.templates.get(template_ref.template);
         if (hasClosedResultRow(view, template.checked_fn_root)) return true;
-        return switch (try self.requestDeterminedResultRow(view, template.checked_fn_root)) {
+        return switch (try self.requestDeterminedResultRow(view, &template)) {
             .none => false,
             .variable => true,
         };
@@ -12499,7 +12640,8 @@ const Builder = struct {
                 );
                 const partial_recursive_allowed = active_recursive_edge and
                     request_edge == .recursive_reference and
-                    substitutionsShareClasses(source_ctx.graph, active_root.subst, edge.subst);
+                    substitutionsShareClasses(source_ctx.graph, active_root.subst, edge.subst) and
+                    try recursiveRequestJoins(source_ctx.graph, active_root.request_fn_node, request_fn_node);
                 if (exact_interface or partial_recursive_allowed) {
                     try source_ctx.graph.unify(active_root.request_fn_node, request_fn_node);
                     if (std.debug.runtime_safety and !(try source_ctx.graph.sameFunctionInterface(active_root.request_fn_node, request_fn_node))) {
@@ -12619,7 +12761,8 @@ const Builder = struct {
                         );
                         const partial_recursive_allowed = active_recursive_edge and
                             request_edge == .recursive_reference and
-                            substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst);
+                            substitutionsShareClasses(source_ctx.graph, spec.subst, edge.subst) and
+                            try recursiveRequestJoins(source_ctx.graph, spec.request_fn_node, request_fn_node);
                         if (!draftOpenCandidateQualifies(
                             spec.state,
                             exact_interface,
@@ -12813,31 +12956,19 @@ const Builder = struct {
         defer body_ctx.deinit();
         if (lexical) |captured| try body_ctx.restoreCodecLexicalContext(captured);
         const root_node = try body_ctx.instNode(template.checked_fn_root);
-        // A request whose result row includes this template's closed checked
-        // row widens that row: the template is specialized at the request's
-        // row (design.md "Closed Result Rows At Template Boundaries").
-        try widenClosedResultRowToRequest(
-            source_ctx.graph,
-            view,
-            template.checked_fn_root,
-            root_node,
-            request_fn_node,
-        );
-        if (!local_context_dependent and
-            template.target != .hosted)
-        {
+        // The checked root keeps the template's own result row, which its
+        // checked relations and its body read; the specialization returns the
+        // request's (design.md "Closed Result Rows At Template Boundaries").
+        const specialized_node = if (!local_context_dependent and template.target != .hosted) blk: {
             const public_request = source_ctx.graph.requestSourceInterface(request_fn_node) orelse request_fn_node;
             try constrainDeferredTemplateTypeArguments(source_ctx.graph, root_node, public_request);
-            try relateConstructionFunctionRequestInterface(source_ctx.graph, root_node, request_fn_node);
-        } else {
-            if (template.target == .hosted) {
-                try relateFunctionRequestInterface(source_ctx.graph, root_node, request_fn_node);
-            } else if (try source_ctx.graph.containsGeneratedPrivate(request_fn_node)) {
-                try relateGeneratedPrivateRequestInterface(source_ctx.graph, root_node, request_fn_node);
-            } else {
-                try source_ctx.graph.unify(root_node, request_fn_node);
-            }
-        }
+            const at_request = try functionAtRequestResult(source_ctx.graph, view, template.checked_fn_root, root_node, request_fn_node, .construction);
+            try relateConstructionFunctionRequestInterface(source_ctx.graph, at_request, request_fn_node);
+            break :blk at_request;
+        } else if (template.target == .hosted) blk: {
+            try relateFunctionRequestInterface(source_ctx.graph, root_node, request_fn_node);
+            break :blk root_node;
+        } else try relateRootToRequest(source_ctx.graph, view, template.checked_fn_root, root_node, request_fn_node);
         if (codec_contract) |contract| {
             try body_ctx.instantiateCodecContractAtCall(
                 contract.anchor,
@@ -12852,13 +12983,19 @@ const Builder = struct {
             // those relations' input, so they run in this body.
             if (!try templateInterfaceIsClosed(view, &template) and templateHasInterfaceRelations(view, &template)) {
                 if (codec_contract == null) {
+                    // The relations are the checked root's, so a request at a
+                    // wider result row asks about them at the root's own.
+                    const interface_request = if (specialized_node == root_node) request_fn_node else try source_ctx.graph.newNode(.{ .func = .{
+                        .args = try source_ctx.graph.arena().dupe(NodeId, (try source_ctx.graph.functionNodes(request_fn_node)).args),
+                        .ret = (try source_ctx.graph.functionNodes(root_node)).ret,
+                    } });
                     if (try source_ctx.applyTemplateInterfaceRelations(
                         template_ref,
                         view,
                         template,
                         stored_evidence,
                         edge,
-                        request_fn_node,
+                        interface_request,
                         &source_ctx.draft.interface_replay,
                     )) |expansion| try source_ctx.runInterfaceRelationFrames(.{ .callee = expansion });
                 } else {
@@ -12874,7 +13011,7 @@ const Builder = struct {
             Common.invariant("hosted template specialization depended on a local procedure context");
         }
         body_ctx.owner_context_fn_key = source_fn_key;
-        body_ctx.owner_fn_node = root_node;
+        body_ctx.owner_fn_node = specialized_node;
         body_ctx.current_fn_key = source_fn_key;
         // A generated-private request is the exact runtime interface owned by
         // this specialization. The checked root remains the public interface
@@ -12884,7 +13021,7 @@ const Builder = struct {
         const body_fn_node = if (try source_ctx.graph.containsGeneratedPrivate(request_fn_node))
             request_fn_node
         else
-            root_node;
+            specialized_node;
         try source_ctx.draft.lowerInDraftWithDemand(self.allocator, source_ctx.draft.template_specs.items[spec_index].demand);
         const lowered = lowered: {
             defer _ = source_ctx.draft.demand_overrides.pop();
@@ -13048,7 +13185,8 @@ const Builder = struct {
         const public_request = source_ctx.graph.requestSourceInterface(spec.request_fn_node) orelse
             spec.request_fn_node;
         try constrainDeferredTemplateTypeArguments(source_ctx.graph, root_node, public_request);
-        try relateConstructionFunctionRequestInterface(source_ctx.graph, root_node, spec.request_fn_node);
+        const specialized_node = try functionAtRequestResult(source_ctx.graph, view, template.checked_fn_root, root_node, spec.request_fn_node, .construction);
+        try relateConstructionFunctionRequestInterface(source_ctx.graph, specialized_node, spec.request_fn_node);
         if (spec.codec_contract) |contract| {
             try body_ctx.instantiateCodecContractAtCall(
                 contract.anchor,
@@ -13059,7 +13197,7 @@ const Builder = struct {
         try body_ctx.instantiateTemplateDispatchRelations(template, null);
         try body_ctx.applyCheckedTemplateInterfaceRelations(template, root_node);
         body_ctx.owner_context_fn_key = spec.source_fn_key;
-        body_ctx.owner_fn_node = root_node;
+        body_ctx.owner_fn_node = specialized_node;
         body_ctx.current_fn_key = spec.source_fn_key;
 
         // A generated-private request is the exact runtime interface owned by
@@ -13070,7 +13208,7 @@ const Builder = struct {
         const body_fn_node = if (try source_ctx.graph.containsGeneratedPrivate(spec.request_fn_node))
             spec.request_fn_node
         else
-            root_node;
+            specialized_node;
         try source_ctx.draft.lowerInDraftWithDemand(self.allocator, spec.demand);
         const lowered = lowered: {
             defer _ = source_ctx.draft.demand_overrides.pop();
@@ -15335,7 +15473,7 @@ const Builder = struct {
                                     source_ctx.graph,
                                     spec.evidence.subst,
                                     requested_evidence.subst,
-                                ),
+                                ) and try recursiveRequestJoins(source_ctx.graph, spec_fn_node, request_fn_node),
                             )) continue;
                             if (!selection.add(raw_spec, exact_interface)) {
                                 Common.invariant("draft nested request matched more than one partial active recursive specialization");
@@ -15377,6 +15515,7 @@ const Builder = struct {
                 if (!substitutionsShareClasses(source_ctx.graph, spec.evidence.subst, requested_evidence.subst)) continue;
                 if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
                 if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
+                if (!try recursiveRequestJoins(source_ctx.graph, spec.request_fn_node, request_fn_node)) continue;
                 if (!selection.add(raw_spec, false)) {
                     Common.invariant("checked recursive nested reference matched more than one in-progress specialization on its ownership chain");
                 }
@@ -15398,6 +15537,7 @@ const Builder = struct {
                 if (!draftCaptureEntryGuardsMatch(source_ctx.graph, spec.capture_entry_guards, capture_entry_guards)) continue;
                 if (!draftCodecContractSpecializationEql(spec.codec_contract, codec_contract)) continue;
                 if (!source_ctx.draft.ownerDescendsFromDraftFn(request_owner, spec.fn_id)) continue;
+                if (!try recursiveRequestJoins(source_ctx.graph, spec.request_fn_node, request_fn_node)) continue;
                 const raw_spec: u32 = @intCast(raw_spec_usize);
                 if (!selection.add(raw_spec, false)) {
                     Common.invariant("checked recursive nested reference matched more than one in-progress specialization of its site on its ownership chain");
@@ -15559,11 +15699,7 @@ const Builder = struct {
                 .default_root => {},
             }
         }
-        if (try nested_ctx.graph.containsGeneratedPrivate(request_fn_node)) {
-            try relateGeneratedPrivateRequestInterface(nested_ctx.graph, root_node, request_fn_node);
-        } else {
-            try relateFunctionRequestInterface(nested_ctx.graph, root_node, request_fn_node);
-        }
+        _ = try relateRootToRequest(nested_ctx.graph, nested_ctx.view, source_fn_ty, root_node, request_fn_node);
         return .{ .lowering = .{
             .request_fn_node = request_fn_node,
             .capture_entry_guards = capture_entry_guards,
@@ -18430,13 +18566,15 @@ const DraftFnSlot = union(enum(u8)) {
     /// binding, not a value, so one slot serves every call site.
     callable_binding: DraftCallableBindingCallee,
     /// A `callable_binding` a generated body calls after relation freeze,
-    /// where no value can be restored: the entry definition that calls the
-    /// value (`callableBindingEntry`).
+    /// where no value can be restored, or one requested at a wider result
+    /// row: the entry definition that calls the value
+    /// (`callableBindingEntry`).
     callable_entry: DraftCallableBindingEntry,
 };
 
 /// A computed callable's entry definition: a procedure of type `fn_node`
-/// whose body calls the binding's function value with its own arguments.
+/// whose body calls the binding's function value with its own arguments, and
+/// widens the result when the request's result row is wider.
 const DraftCallableBindingEntry = struct {
     def: DraftDefId,
     fn_node: NodeId,
@@ -18451,12 +18589,17 @@ const DraftPreparedCallableEntry = struct {
 };
 
 /// A computed callable's callee: the binding whose value a call restores,
-/// the request node the value is restored at, and the evidence the call's
-/// edge supplies for the requirements the binding's entry wrapper takes.
+/// the request node the call has, and the evidence the call's edge supplies
+/// for the requirements the binding's entry wrapper takes.
 const DraftCallableBindingCallee = struct {
     module: names.CheckedModuleDigest,
     template: checked.CallableEvalTemplateId,
     fn_node: NodeId,
+    /// The node the value is restored at: the request, or the binding's own
+    /// function type when the request's result row is wider than the
+    /// binding's own closed one (design.md "Closed Result Rows At Template
+    /// Boundaries").
+    value_fn_node: NodeId,
     evidence: []const SpecEvidence,
     read: InstanceRead = .named,
 };
@@ -18953,6 +19096,17 @@ fn runtimeDemandGuardFrameSetsEql(
         } else return false;
     }
     return true;
+}
+
+/// Whether a recursive reference's request joins the interface of the
+/// specialization in progress it names. A reference at the function's own
+/// closed result row, inside a specialization that returns a wider one,
+/// requests the function at its own row instead (design.md "Closed Result
+/// Rows At Template Boundaries").
+fn recursiveRequestJoins(graph: *InstGraph, active_fn: NodeId, request_fn: NodeId) Allocator.Error!bool {
+    const active = try graph.functionNodes(active_fn);
+    const request = try graph.functionNodes(request_fn);
+    return !try requestResultIsWider(graph, request.ret, active.ret);
 }
 
 fn draftOpenCandidateQualifies(
@@ -33742,7 +33896,6 @@ const BodyContext = struct {
         callee_ctx.evidence = rootEvidenceWithSubstitution(template_ref, templateSchemaIn(callee_view, &template), edge);
         try callee_ctx.seedSubstitution(callee_ctx.evidence.schema.?, edge.subst);
         const root_node = try callee_ctx.instNode(template.checked_fn_root);
-        try widenClosedResultRowToRequest(self.graph, callee_view, template.checked_fn_root, root_node, roots[0]);
         if (template.target == .hosted) {
             try relateFunctionRequestInterface(self.graph, root_node, roots[0]);
         } else {
@@ -35480,6 +35633,9 @@ const BodyContext = struct {
     /// The body and every ordinary `return` can have a checked type that is
     /// not the function's checked result: a composed `?` result includes their
     /// row rather than equals it (design.md "Try Return-Row Composition").
+    /// A value whose type is the checked result has it too when the
+    /// specialization returns a row wider than the checked one (design.md
+    /// "Closed Result Rows At Template Boundaries").
     /// When every value such an expression ends in takes the result's row—a
     /// direct call whose callee is specialized at that row, or a
     /// construction—it lowers at the result's cell all the same. So does a
@@ -35492,9 +35648,11 @@ const BodyContext = struct {
     ) Allocator.Error!?DraftTypeCell {
         const value_ty = checkedExpr(self.view, value).ty;
         const fn_ret_ty = self.checkedFunctionType(checkedExpr(self.view, lambda_id).ty).ret;
-        if (resolvedPayload(self.view, value_ty).root == resolvedPayload(self.view, fn_ret_ty).root) return null;
+        const ret_node = try ret_cell.toGraphNode(self.graph);
+        if (resolvedPayload(self.view, value_ty).root == resolvedPayload(self.view, fn_ret_ty).root and
+            !try requestResultIsWider(self.graph, try self.lowerTypeNode(fn_ret_ty), ret_node)) return null;
         if (try self.checkedExprDivergesInLoweredRuntime(value)) return null;
-        if (try self.coercedValueTakesRow(value, try ret_cell.toGraphNode(self.graph))) return null;
+        if (try self.coercedValueTakesRow(value, ret_node)) return null;
         return DraftTypeCell.fromGraphNode(try self.lowerTypeNode(value_ty));
     }
 
@@ -36594,7 +36752,7 @@ const BodyContext = struct {
                 .target => |lookup| {
                     const relation_lookup = lookup;
                     const target_node = try self.methodTargetNodeFromPlan(relation_lookup, call_ctx, plan.callable_ty);
-                    try self.relateDispatchTargetRequestInterface(relation_lookup, target_node, callable_node);
+                    _ = try self.relateDispatchTargetRequestInterface(relation_lookup, target_node, callable_node);
                     if (task.phase == .expression_lowering) {
                         callable_node = try self.lowerAndCompleteCodecMethodResultAtNode(
                             relation_lookup,
@@ -36752,10 +36910,10 @@ const BodyContext = struct {
         if (self.instantiation.direct_call_requests.get(task.expr)) |request| {
             self.builder.countBodyDiagnostic("direct_call_request_reuses");
             if (task.expected_ret_node) |expected| {
-                const fn_nodes = try self.graph.functionNodes(request.fn_node);
-                if (hasClosedResultRow(self.view, task.source_fn_ty)) {
-                    try widenClosedResultRow(self.graph, fn_nodes.ret, expected);
+                if (try widerResultFunction(self.graph, self.view, task.source_fn_ty, request.fn_node, expected)) |at_expected| {
+                    return .{ .ret = .{ .node = at_expected } };
                 }
+                const fn_nodes = try self.graph.functionNodes(request.fn_node);
                 _ = try checkedMonoRequestNode(self.graph, fn_nodes.ret, expected, .exact);
             }
             return .{ .ret = .{ .node = request.fn_node } };
@@ -36869,12 +37027,13 @@ const BodyContext = struct {
             if (try self.graph.containsGeneratedPrivate(expected)) {
                 request_ret = expected;
             } else {
-                // A request at a row that includes the callee's closed result
-                // row widens the callee's row: a procedure is specialized at
-                // the row its result flows into, so a function value's row,
-                // which every call shares, is never widened.
-                if (!task.callee_value and hasClosedResultRow(caller.view, task.source_fn_ty)) {
-                    try widenClosedResultRow(self.graph, task.ret_node, expected);
+                // A procedure is specialized at the row its result flows
+                // into. A function value has one row, which every call of it
+                // shares, so a call through one is requested at that row.
+                if (!task.callee_value) {
+                    if (try widerResultFunction(self.graph, caller.view, task.source_fn_ty, fn_node, expected)) |at_expected| {
+                        return .{ .ret = .{ .node = try functionRequestNode(self.graph, at_expected, request_args, expected) } };
+                    }
                 }
                 request_ret = try checkedMonoRequestNode(self.graph, task.ret_node, expected, .exact);
             }
@@ -36974,8 +37133,8 @@ const BodyContext = struct {
             if (try self.graph.containsGeneratedPrivate(expected)) {
                 request_ret = expected;
             } else {
-                if (hasClosedResultRow(caller.view, plan.callable_ty)) {
-                    try widenClosedResultRow(self.graph, task.ret_node, expected);
+                if (try widerResultFunction(self.graph, caller.view, plan.callable_ty, task.fn_node, expected)) |at_expected| {
+                    return .{ .ret = .{ .node = try functionRequestNode(self.graph, at_expected, task.request_args, expected) } };
                 }
                 request_ret = try checkedMonoRequestNode(self.graph, task.ret_node, expected, .exact);
             }
@@ -40000,7 +40159,7 @@ const BodyContext = struct {
 
         const callable_node = try call_ctx.instantiateIteratorPlanCallNodeFromCaller(plan.callable_ty, self, plan_args, task.pre_lowered, task.expected_ret_ty);
         const target_node = try self.methodTargetNodeFromPlan(lookup, call_ctx, plan.callable_ty);
-        try self.relateDispatchTargetRequestInterface(lookup, target_node, callable_node);
+        _ = try self.relateDispatchTargetRequestInterface(lookup, target_node, callable_node);
         const plan_fn = try self.graph.functionNodes(callable_node);
         task.callee = try self.methodTargetCalleeAtNodeWithEvidence(
             lookup,
@@ -42032,7 +42191,7 @@ const BodyContext = struct {
                 const relation_lookup = initial_lookup;
                 if (task.direct_parametric_low_level == null and !task.direct_graph_call) {
                     const target_node = try self.methodTargetNodeFromPlan(relation_lookup, call_ctx, plan.callable_ty);
-                    try self.relateDispatchTargetRequestInterface(relation_lookup, target_node, callable_node);
+                    _ = try self.relateDispatchTargetRequestInterface(relation_lookup, target_node, callable_node);
                 }
                 callable_node = try self.lowerAndCompleteCodecMethodResultAtNode(
                     relation_lookup,
@@ -42978,9 +43137,9 @@ const BodyContext = struct {
         // Monotype TypeId would emit an incomplete output.
         //
         // A direct call whose callee's closed result row the expected row
-        // includes is requested at the expected result: the callee's row
-        // widens to it, so the callee is specialized at the row its result
-        // flows into (design.md "Closed Result Rows At Template Boundaries").
+        // includes is requested at the expected result, so the callee is
+        // specialized at the row its result flows into (design.md "Closed
+        // Result Rows At Template Boundaries").
         const widens_closed_result = try self.directCallWidensClosedResult(checked_expr, call, expected_node);
         frame.cursor = 1;
         return try requestLowerBoxed(self, .call, CallLowerTask{
@@ -42999,9 +43158,9 @@ const BodyContext = struct {
     /// a wider row, and only one whose own result row is closed or
     /// request-determined (`Builder.templateTakesWiderResultRow`): the
     /// call's instance can close a row that the template shares with an
-    /// argument, which the request cannot widen. A local procedure's request
-    /// relates its instance exactly, and a closed row in that instance
-    /// belongs to the enclosing body, so a call to one keeps its own row.
+    /// argument, which the use chose. A closed row in a local procedure's
+    /// instance belongs to the enclosing body, so a call to one keeps its own
+    /// row.
     fn directCallWidensClosedResult(
         self: *BodyContext,
         call_expr: ExprSite,
@@ -43020,7 +43179,7 @@ const BodyContext = struct {
         };
         if (!try self.builder.templateTakesWiderResultRow(self.builder.templateRefForProcedureUse(proc))) return false;
         const call_ret_node = try self.instNode(checkedExpr(self.view, call_expr).ty);
-        return (try resultRowWideningOrNull(self.graph, call_ret_node, expected_node)) != null;
+        return try requestResultIsWider(self.graph, call_ret_node, expected_node);
     }
 
     /// Whether a row coercion's value is lowered at the coercion's row rather
@@ -45359,9 +45518,9 @@ const BodyContext = struct {
     }
 
     /// Relate a procedure template's checked function type to the Monotype
-    /// type a specialization requests. When the template's checked result row
-    /// is closed and the request's row includes it, the row widens to the
-    /// request's and the body lowers there (design.md "Closed Result Rows At
+    /// type a specialization requests, and return the specialization's
+    /// function node. Its result is the request's when that row is wider than
+    /// the template's own closed one (design.md "Closed Result Rows At
     /// Template Boundaries").
     fn relateCheckedFunctionToRequest(
         self: *BodyContext,
@@ -45370,8 +45529,8 @@ const BodyContext = struct {
     ) Allocator.Error!NodeId {
         const checked_node = try self.instNode(checked_fn_ty);
         const request_node = try self.graph.importMonoIndependent(mono_fn_ty);
-        try widenClosedResultRowToRequest(self.graph, self.view, checked_fn_ty, checked_node, request_node);
-        return try checkedMonoRequestNode(self.graph, checked_node, request_node, .construction);
+        const specialized_node = try functionAtRequestResult(self.graph, self.view, checked_fn_ty, checked_node, request_node, .construction);
+        return try checkedMonoRequestNode(self.graph, specialized_node, request_node, .construction);
     }
 
     fn lowerFieldNamesValueIter(
@@ -50465,28 +50624,6 @@ const BodyContext = struct {
         return (try self.runEvidence(.{ .instantiate_dispatch = try self.boxEvidenceTask(InstantiateDispatchTask, .{ .callable_plan = callable_plan, .caller = caller, .checked_ret_ty = checked_ret_ty, .expected_ret_node = expected_ret_node, .phase = phase }) })).nodeValue();
     }
 
-    fn instantiateTargetFromPlanNode(
-        self: *BodyContext,
-        source_fn_ty: checked.CheckedTypeId,
-        plan_ctx: *BodyContext,
-        plan_fn_ty: checked.CheckedTypeId,
-    ) Allocator.Error!NodeId {
-        const function = self.checkedFunctionType(source_fn_ty);
-        const plan_function = plan_ctx.checkedFunctionType(plan_fn_ty);
-        if (function.args.len != plan_function.args.len) {
-            Common.invariant("checked dispatch target arity differed from its dispatch plan");
-        }
-        const fn_node = try self.instNode(source_fn_ty);
-        const plan_node = try plan_ctx.instNode(plan_fn_ty);
-        // A plan whose result row includes the implementation's closed
-        // published row widens that row, so the implementation is specialized
-        // at the plan's row (design.md "Closed Result Rows At Template
-        // Boundaries").
-        try widenClosedResultRowToRequest(self.graph, self.view, source_fn_ty, fn_node, plan_node);
-        try relateFunctionRequestInterface(self.graph, fn_node, plan_node);
-        return fn_node;
-    }
-
     fn instantiateTargetCallTypeFromMonoArgs(
         self: *BodyContext,
         source_fn_ty: checked.CheckedTypeId,
@@ -50972,7 +51109,7 @@ const BodyContext = struct {
             self.evidence = previous_evidence;
         }
         try self.seedSubstitution(evidence.schema.?, edge.subst);
-        try relateFunctionRequestInterface(self.graph, try self.instNode(scope.scheme_root), request_fn_node);
+        _ = try relateRootToRequest(self.graph, self.view, scope.scheme_root, try self.instNode(scope.scheme_root), request_fn_node);
         return try self.forwardedLookupCalleeAtNode(alias.expr, request_fn_node);
     }
 
@@ -51019,10 +51156,10 @@ const BodyContext = struct {
         body_ctx.owner_context_fn_key = root_fn_key;
         body_ctx.current_fn_key = root_fn_key;
 
-        const wrapper_fn_node = try body_ctx.graphFunctionNode(&.{}, request_fn_node);
-        try self.graph.unify(try body_ctx.instNode(wrapper.checked_fn_root), wrapper_fn_node);
-        try self.graph.unify(try body_ctx.instNode(template.checked_fn_root), request_fn_node);
-        try self.graph.unify(try body_ctx.instNode(root.checked_type), request_fn_node);
+        const alias_fn_node = try body_ctx.instNode(template.checked_fn_root);
+        try self.graph.unify(try body_ctx.instNode(root.checked_type), alias_fn_node);
+        try self.graph.unify(try body_ctx.instNode(wrapper.checked_fn_root), try body_ctx.graphFunctionNode(&.{}, alias_fn_node));
+        _ = try relateRootToRequest(self.graph, view, template.checked_fn_root, alias_fn_node, request_fn_node);
         return try body_ctx.forwardedLookupCalleeAtNode(lookup, request_fn_node);
     }
 
@@ -51036,7 +51173,7 @@ const BodyContext = struct {
         const target = self.view.resolved_ref_index.resolvedRef(lookup) orelse
             Common.invariant("forwarded procedure alias lookup had no resolved value");
         const lookup_ty = checkedExpr(self.view, ExprSite.read(lookup)).ty;
-        try relateFunctionRequestInterface(self.graph, try self.instNode(lookup_ty), request_fn_node);
+        _ = try relateRootToRequest(self.graph, self.view, lookup_ty, try self.instNode(lookup_ty), request_fn_node);
         return try self.fnTemplateForDirectCallAtNode(
             target,
             lookup_ty,
@@ -59325,7 +59462,7 @@ const BodyContext = struct {
         );
         defer scheme_ctx.deinit();
         const root_node = try scheme_ctx.instNode(root);
-        try relateFunctionRequestInterface(self.graph, root_node, request_node);
+        _ = try relateRootToRequest(self.graph, schema.view, root, root_node, request_node);
         return try self.substitutionFromSchemeVars(&scheme_ctx, schema.scheme_vars);
     }
 
@@ -59573,6 +59710,10 @@ const BodyContext = struct {
                             .view = target.view,
                             .target = target.target,
                             .instantiation = null,
+                            // A copy of the slot's own signature instantiates
+                            // the target as the slot does
+                            // (`dependentCallableSubstitution`).
+                            .substitution = if (constraint.reuse_slot_nested_evidence) target.substitution else null,
                             .local_proc_context = target.local_proc_context,
                             .nested = self.dependentCallableNestedEvidence(constraint, target),
                         };
@@ -59902,6 +60043,10 @@ const BodyContext = struct {
                 // this evidence was materialized; synthesis elsewhere does not
                 // have it.
                 if (target.local_proc_context != null) return true;
+                // The recorded substitution names the instances the target's
+                // literal requirements were evaluated at, which a use at a
+                // wider result row cannot derive.
+                if (target.substitution != null and targetHasLiteralRequirements(target)) return true;
                 switch (target.nested) {
                     .resolved => return true,
                     .synthesize => {},
@@ -59911,6 +60056,18 @@ const BodyContext = struct {
             .from_callable, .from_scheme, .unreachable_value, .checked_error => return true,
         };
         return false;
+    }
+
+    /// Whether a target's scheme takes literal arguments (design.md "Literal
+    /// Arguments").
+    fn targetHasLiteralRequirements(target: *const SpecEvidenceTarget) bool {
+        const templates = target.view.templates;
+        return switch (target.target.kind) {
+            .procedure => |procedure| templates.get(procedure.template.template).literal_requirements.len != 0,
+            .local_proc => |local| if (local.dispatch_scope) |scope| templates.dispatch_scopes.items()[@backingInt(scope)].literal_requirements.len != 0 else false,
+            .callable_binding => |binding| templates.get(callableBindingOwnerTemplate(target.view, binding.template).template).literal_requirements.len != 0,
+            .structural => false,
+        };
     }
 
     /// Overlay a checked contract on evidence already selected from the
@@ -60319,7 +60476,7 @@ const BodyContext = struct {
             .checked_error => .checked_error,
         };
         const target_node = try self.instantiateEvidenceTargetSignature(target, address.family, detached_subst);
-        try self.relateEvidenceTargetRootToRequest(root_view, root_fn_ty, target_node, detached);
+        _ = try relateRootToRequest(self.graph, root_view, root_fn_ty, target_node, detached);
         const constraints = try InterfaceConstraints.capture(self.graph, scratch.allocator(), &.{detached});
         const summary: InterfaceSummary = if (try constraints.identityEql(self.graph, request))
             .unchanged
@@ -60710,7 +60867,7 @@ const BodyContext = struct {
         );
         defer target_ctx.deinit();
         const subst = try target_ctx.substitutionFromCheckedTypes(lookup.view, templateSchemaIn(lookup.view, &template).scheme_vars);
-        try relateFunctionRequestInterface(self.graph, try target_ctx.instNode(template.checked_fn_root), callable_node);
+        _ = try relateRootToRequest(self.graph, lookup.view, template.checked_fn_root, try target_ctx.instNode(template.checked_fn_root), callable_node);
         return subst;
     }
 
@@ -61240,7 +61397,7 @@ const BodyContext = struct {
         var target_ctx = try self.substitutedMethodTargetContext(lookup);
         defer target_ctx.deinit();
         const target_root_node = try target_ctx.instNode(source_fn_ty);
-        try self.relateEvidenceTargetRootToRequest(lookup.view, source_fn_ty, target_root_node, request_fn_node);
+        const at_request = try relateRootToRequest(self.graph, lookup.view, source_fn_ty, target_root_node, request_fn_node);
         // The binding's type may keep a variable a requirement is on: the
         // dispatch supplies it, as a read of the binding does.
         const edge = try self.deriveTargetEdge(&target_ctx, self.methodTargetSchema(lookup), evidence_source);
@@ -61248,7 +61405,7 @@ const BodyContext = struct {
             if (try lookup.view.types.rootHasIdentityVariables(override_ty)) .open_inspect_override else .named
         else
             .named;
-        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .evidence = edge.vector, .read = read } };
+        return .{ .callable_binding = .{ .module = binding.module, .template = binding.template, .fn_node = request_fn_node, .value_fn_node = if (at_request == target_root_node) request_fn_node else target_root_node, .evidence = edge.vector, .read = read } };
     }
 
     /// The procedure callee a call of `slot` names. A computed callable's
@@ -61256,19 +61413,33 @@ const BodyContext = struct {
     fn draftProcCalleeForSlot(self: *BodyContext, slot: DraftFnSlot) Allocator.Error!DraftProcCallee {
         return switch (slot) {
             .local => .{ .func = slot },
-            .callable_binding => |binding| .{ .value = try self.lowerCallableEvalBindingValueAtNode(
-                self.builder.moduleForDigest(binding.module),
-                binding.template,
-                binding.fn_node,
-                binding.evidence,
-                null,
-                binding.read,
-            ) },
-            .callable_entry => |entry| .{ .value = try self.addExprWithTypeCell(
-                DraftTypeCell.fromGraphNode(entry.fn_node),
-                .{ .def_ref = .{ .draft = entry.def } },
-            ) },
+            // Every use of the value shares its result row, so a wider
+            // request is the entry's, which widens the value's result.
+            .callable_binding => |binding| if (self.graph.sameClass(binding.value_fn_node, binding.fn_node))
+                .{ .value = try self.callableBindingValue(binding) }
+            else
+                try self.callableEntryCallee(try self.callableBindingEntry(binding)),
+            .callable_entry => |entry| try self.callableEntryCallee(entry),
         };
+    }
+
+    fn callableEntryCallee(self: *BodyContext, entry: DraftCallableBindingEntry) Allocator.Error!DraftProcCallee {
+        return .{ .value = try self.addExprWithTypeCell(
+            DraftTypeCell.fromGraphNode(entry.fn_node),
+            .{ .def_ref = .{ .draft = entry.def } },
+        ) };
+    }
+
+    /// The function value of the computed callable `binding`.
+    fn callableBindingValue(self: *BodyContext, binding: DraftCallableBindingCallee) Allocator.Error!DraftExprId {
+        return try self.lowerCallableEvalBindingValueAtNode(
+            self.builder.moduleForDigest(binding.module),
+            binding.template,
+            binding.value_fn_node,
+            binding.evidence,
+            null,
+            binding.read,
+        );
     }
 
     /// `slot` as a body generated after relation freeze calls it. Such a body
@@ -61311,10 +61482,7 @@ const BodyContext = struct {
             self.draft.active_callable_eval_bindings = enclosing;
         }
 
-        const callee = switch (try self.draftProcCalleeForSlot(.{ .callable_binding = binding })) {
-            .value => |value| value,
-            .declared_root, .func, .lifted => Common.invariant("a computed callable's callee is not a function value"),
-        };
+        const callee = try self.callableBindingValue(binding);
         const function = try self.graph.functionNodes(binding.fn_node);
         const params = try self.allocator.alloc(DraftTypedLocal, function.args.len);
         defer self.allocator.free(params);
@@ -61326,10 +61494,15 @@ const BodyContext = struct {
             arg.* = try self.addExprWithTypeCell(cell, .{ .local = param.local });
         }
         const ret_cell = DraftTypeCell.fromGraphNode(function.ret);
-        const body = try self.addExprWithTypeCell(ret_cell, .{ .call_value = .{
+        const value_ret = (try self.graph.functionNodes(binding.value_fn_node)).ret;
+        const call = try self.addExprWithTypeCell(DraftTypeCell.fromGraphNode(value_ret), .{ .call_value = .{
             .callee = callee,
             .args = try self.addExprSpan(args),
         } });
+        const body = if (self.graph.sameClass(value_ret, function.ret))
+            call
+        else
+            try self.addExprWithTypeCell(ret_cell, .{ .row_widen = .{ .value = call } });
         self.draft.setDef(entry.def, .{
             .symbol = self.builder.symbols.fresh(),
             .fn_id = null,
@@ -61377,21 +61550,21 @@ const BodyContext = struct {
         Common.invariant("local method declaration had no checked nested procedure site");
     }
 
-    /// `relateFunctionRequestInterface` for a resolved dispatch target. When
-    /// the implementation publishes a closed result row and the request's row
-    /// includes it, the row widens to the request's, so the implementation
-    /// is specialized there (design.md "Closed Result Rows At Template
-    /// Boundaries").
+    /// Relate a resolved dispatch target to a request for it, and return the
+    /// target's node there (`functionAtRequestResult`).
     fn relateDispatchTargetRequestInterface(
         self: *BodyContext,
         lookup: MethodLookup,
         target_node: NodeId,
         request_node: NodeId,
-    ) Allocator.Error!void {
-        try widenClosedResultRowToRequest(self.graph, lookup.view, lookup.target.callable_ty, target_node, request_node);
-        try relateFunctionRequestInterface(self.graph, target_node, request_node);
+    ) Allocator.Error!NodeId {
+        const at_request = try functionAtRequestResult(self.graph, lookup.view, lookup.target.callable_ty, target_node, request_node, .exact);
+        try relateFunctionRequestInterface(self.graph, at_request, request_node);
+        return at_request;
     }
 
+    /// A resolved dispatch target's function node, related to the plan that
+    /// calls it and returned at the plan's result.
     fn methodTargetNodeFromPlan(
         self: *BodyContext,
         lookup: MethodLookup,
@@ -61400,18 +61573,18 @@ const BodyContext = struct {
     ) Allocator.Error!NodeId {
         var target_ctx = try self.substitutedMethodTargetContext(lookup);
         defer target_ctx.deinit();
-        const target_node = try target_ctx.instantiateTargetFromPlanNode(
-            lookup.target.callable_ty,
-            plan_ctx,
-            plan_callable_ty,
-        );
+        const target_ty = lookup.target.callable_ty;
+        if (target_ctx.checkedFunctionType(target_ty).args.len != plan_ctx.checkedFunctionType(plan_callable_ty).args.len) {
+            Common.invariant("checked dispatch target arity differed from its dispatch plan");
+        }
+        const target_node = try target_ctx.instNode(target_ty);
         if (lookup.instantiation) |instantiation| {
             var edge_ctx = try BodyContext.init(self.allocator, self.builder, instantiation.view, self.owner_template, self.graph, self.draft);
             defer edge_ctx.deinit();
             const edge_node = try edge_ctx.instNode(instantiation.callable_ty);
-            try self.relateDispatchTargetRequestInterface(lookup, target_node, edge_node);
+            _ = try self.relateDispatchTargetRequestInterface(lookup, target_node, edge_node);
         }
-        return target_node;
+        return try self.relateDispatchTargetRequestInterface(lookup, target_node, try plan_ctx.instNode(plan_callable_ty));
     }
 
     fn methodTargetMonoTypeFromArgs(
@@ -61698,27 +61871,6 @@ const BodyContext = struct {
         ) orelse Common.invariant("sealed structural codec requested a format method absent from its checked contract");
     }
 
-    /// Apply a checked target root to its live call request: exactly, unless
-    /// the request carries a generated private iterator representation, which
-    /// only its public interface relates.
-    /// A request whose result row includes the target's closed published row
-    /// widens that row first (design.md "Closed Result Rows At Template
-    /// Boundaries").
-    fn relateEvidenceTargetRootToRequest(
-        self: *BodyContext,
-        root_view: ModuleView,
-        root_fn_ty: checked.CheckedTypeId,
-        root_node: NodeId,
-        request_fn_node: NodeId,
-    ) Allocator.Error!void {
-        try widenClosedResultRowToRequest(self.graph, root_view, root_fn_ty, root_node, request_fn_node);
-        if (try self.graph.containsGeneratedPrivate(request_fn_node)) {
-            try relateGeneratedPrivateRequestInterface(self.graph, root_node, request_fn_node);
-        } else {
-            try self.graph.unify(root_node, request_fn_node);
-        }
-    }
-
     /// Request the specialization of a method target at a callable request.
     /// The target's scheme root is instantiated in the target's own context
     /// and related to the request, which binds every quantified variable of
@@ -61817,7 +61969,7 @@ const BodyContext = struct {
                 } else try self.substitutedMethodTargetContext(lookup);
                 defer target_ctx.deinit();
                 const target_root_node = try target_ctx.instNode(template.checked_fn_root);
-                try self.relateEvidenceTargetRootToRequest(lookup.view, template.checked_fn_root, target_root_node, request_fn_node);
+                _ = try relateRootToRequest(self.graph, lookup.view, template.checked_fn_root, target_root_node, request_fn_node);
                 const edge = alias_edge orelse try self.deriveTargetEdge(&target_ctx, schema, evidence_source);
                 break :blk try self.builder.lowerDraftTemplateFromContext(
                     self,
@@ -61835,7 +61987,7 @@ const BodyContext = struct {
                 var target_ctx = try self.substitutedMethodTargetContext(lookup);
                 defer target_ctx.deinit();
                 const target_root_node = try target_ctx.instNode(source_fn_ty);
-                try self.relateEvidenceTargetRootToRequest(lookup.view, source_fn_ty, target_root_node, request_fn_node);
+                _ = try relateRootToRequest(self.graph, lookup.view, source_fn_ty, target_root_node, request_fn_node);
                 const edge = try self.deriveTargetEdge(&target_ctx, schema, evidence_source);
                 break :blk .{ .local = try self.lowerDraftLocalProcAtNode(
                     .{
@@ -77479,6 +77631,12 @@ const CheckedTypeMemo = solve.CheckedTypeMemo;
 const SchemeVarsAddress = struct {
     ptr: usize,
     len: usize,
+};
+
+/// A checked template by its owning module's dense lowering id.
+const CheckedTemplateAddress = struct {
+    module: Common.LoweringModuleId,
+    template: names.CheckedProcedureTemplateId,
 };
 
 fn checkedTypeAddress(view: ModuleView, checked_ty: checked.CheckedTypeId) CheckedTypeAddress {

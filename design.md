@@ -15444,9 +15444,9 @@ An implementation whose checked scheme result row is CLOSED (its body returns a
 closed-source value: a top-level constant, an input-position parameter, a
 nominal field) still serves a widened use: Monotype relates the request to
 the template component-wise without unifying the two result rows, so the
-implementation is specialized at its own declared row, and the two rows are
-one join set where the call's result flows (Row Joins), so the value needs no
-conversion. Per-use opening applies at exactly one output position: the
+implementation is specialized to return the use's row, its body keeps its own
+declared row, and the two are one join set where the body returns (Closed
+Result Rows At Template Boundaries), so the value needs no conversion. Per-use opening applies at exactly one output position: the
 signature's direct result row. A tag union in any OTHER output position
 (a record field, a tuple, a tag payload, an argument of any named type, `Try`
 and `List` included) keeps its row as written, exactly as a negative position
@@ -15904,7 +15904,8 @@ row is closed is specialized at the row its result flows into, so a call
 whose result is widened requests the callee at the widened row and the two
 rows are one before Lambda Solved sees them (Closed Result Rows At Template
 Boundaries); a join therefore never travels backwards through a callee into
-the rows of its other callers. The LIR builder lowers a `row_widen` as
+the rows of its other callers. Inside that specialization, a returned value
+with a row of its own joins the result at the return boundary. The LIR builder lowers a `row_widen` as
 its child into the destination and asserts the two solved types are
 value-encoding equivalent, and a tag-union boundary asserts both sides list
 the same tags: no LIR re-tags a value. A top-level value's compile-time root
@@ -16022,7 +16023,13 @@ its scrutinee's row has an arm (`tagVariantCount`), since the other variant
 of a repeated label cannot reach it. Variants of one label are ordered by the
 digests of their payload types when the row is lowered
 (`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
-Lambda Mono type. `.boxy` never meets a repeated label: a checked row lists a
+Lambda Mono type. A compile-time value follows the same rule: its const plan
+is built from its program type and its static type together
+(`Lowerer.constPlanOfType`), and where a row repeats a label the plan lists
+only the variants the static type names, each at its discriminant in the
+joined row. Every const plan therefore names a label once, and storing,
+re-encoding or restoring a value matches tags by name. A program without a
+repeated label plans every type alone. `.boxy` never meets a repeated label: a checked row lists a
 label once, and Boxy's rows are checked rows, so its descriptors and its
 runtime treat a label named twice in one row as a compiler bug.
 
@@ -16776,21 +16783,55 @@ and `lir_inline_test.zig` executes both lowering strategies with leak checking.
 ### Closed Result Rows At Template Boundaries
 
 A procedure template whose checked result row is CLOSED may be requested at a
-row that INCLUDES it—the same tags with usable payloads, plus others. Monotype
-widens the template's row to the request's (`widenClosedResultRowToRequest`):
-the closed row takes the request's labels, the two rows become one class, and
-the template is specialized at the request's row, once per distinct row its
-result flows into. Nothing adapts the result: the body constructs its tags at
-the widened row, so the value already has the caller's representation. The
-request itself is formed at the widened row: a direct call whose result flows
-into a wider row, through a row coercion or a lambda body whose composed `?`
-result is wider than its own, is lowered at that row's cell, and a callee
-request whose row includes the callee's closed row widens it
-(`stepCallExprAtNode`, `coercedValueTakesRow`). That holds for a procedure
-template, which is instantiated afresh for each request. A local
-procedure's request relates the instance the enclosing body holds exactly,
-so a closed row in its result is the enclosing body's own, such as the row
-of a captured function value it calls, and a direct call to it keeps that
+row that INCLUDES it: the same tags with usable payloads, plus others, at the
+result itself or at a tag payload under it. The template is specialized once
+per distinct row its result flows into, and the specialization returns the
+REQUEST's row while everything else in it keeps the template's own
+(`functionAtRequestResult`): its function type is the checked root's
+arguments with the request's result. The two rows stay two rows in the
+instantiation graph, because the checked row can be used for more than the
+result. A field of an argument, an argument, a record or list the body
+builds, or a constant the body reads can all name it, and each of those has
+one type that other code shares. Making the checked row itself wider would
+change them all.
+
+Relating a checked root to a wider request pairs the two results' rows from
+the top (`ResultRowPairs`): a pair is WIDER when the function's own
+row is closed and the request's lists all its labels, at the same payload
+arity, and others, or when a payload pair under it is wider. Wider pairs stay
+apart, and every other component they share is related as usual, so the
+request still binds the template's payload types. When the result pair is not
+wider, the two function types relate whole. A result that is a named type,
+`Try` included, always relates whole, so its call keeps its own row and a `?`
+or a `row_widen` joins it. The graph may present either side as a bare row or
+as a nominal, and both are read as rows.
+
+The specialization's body meets the wider row only where it returns. A value
+delivered to the result takes the request's row when it is built there: a
+construction, or a direct call that is itself specialized at that row
+(`coercedValueTakesRow`), through blocks and branches. Any other value—a read
+of a constant, a parameter or a field, a call through a function value—lowers
+at its own checked type and crosses the function's explicit return boundary
+(`returnedValueOwnCell`), which Lambda Solved joins (Row Joins), so nothing
+adapts the result at run time. The template's checked relations apply to its
+own checked root, never to the specialization's. A method bound to a computed
+callable has no body to return from, and every use of its function value
+shares the value's result row. Its value is restored at the binding's own type
+(`DraftCallableBindingCallee.value_fn_node`) and called there by an entry
+procedure at the request's type, where a `row_widen` joins the call's result to
+the request (`callableBindingEntry`).
+
+A recursive reference at the template's own row, such as one the body matches
+on, does not join a specialization in progress that returns a wider row
+(`recursiveRequestJoins`). It requests the template at its own row, whose own
+recursion is then at the row it returns.
+
+A direct call whose result flows into a wider row, through a row coercion or
+a lambda body whose composed `?` result is wider than its own, is requested at
+that row (`stepCallExprAtNode`, `coercedValueTakesRow`). That holds for a
+procedure template, which is instantiated afresh for each request. A closed
+row in a local procedure's result is the enclosing body's own, such as the
+row of a captured function value it calls, so a direct call to one keeps that
 row like any other value. A construction builds only
 its own row: each payload whose type is not already the destination's slot
 for it must take that slot by the same rule, so `Err(tag)` forwarding a
@@ -16798,31 +16839,27 @@ parameter whose row the `?` result widens is not lowered at the result's
 cell. A value that is not such a call—a read of a value, whose row every use
 shares, or a call through a function value—keeps its own row and is widened
 into the destination by a `row_widen`, which Lambda Solved joins (Row Joins).
-Only a template whose DIRECT result is a closed row takes a wider request
-(`hasClosedResultRow`): the request widens that row, or one payload row the
-two results hold under the same label. A result that is a named type, `Try`
-included, relates exactly, so its call keeps its own row and a `?` or a
-`row_widen` joins it. The graph may present either side as a bare row or as a
-nominal, and the empty row's node stands for every empty row, so an empty
-payload row is widened by pointing its position—the tag payload, and a named
-type's argument naming the same row—at the request's row rather than by
-rewriting the node.
 
-When the closed row ends in a variable the template QUANTIFIES, and nothing
+When the closed row ends in a variable the template QUANTIFIES, nothing
 else in the template's type reaches that variable—no argument, payload,
 other position, or signature of a where-clause constraint on a variable the
-type reaches—the variable is determined by the result alone
+type reaches—and no literal requirement of the template (Literal Arguments)
+has a type that reaches it, the variable is determined by the result alone
 (`requestDeterminedResultRowVariable`). The specialization's substitution
 gives that slot a fresh cell instead of the variable the use site recorded
 (`requestDeterminedSubstitution`), so relating the template's root to the
 request binds it to the request's row, and the root and the body read that
-row. Nothing is widened in place. The recorded variable is the USE's own
+row. The recorded variable is the USE's own
 row. For a reference inside the template's own recursive group, the checker
 records no instantiation, so it is the enclosing specialization's binding,
-which can be narrower than the row the request's result flows into. Seeding
-the template with it and widening afterwards would rewrite cells that other
-types share, such as an indexed nominal backing, while the body still read
-the narrower row.
+which can be narrower than the row the request's result flows into.
+
+A literal requirement makes the variable an input because the use's edge
+names what satisfies it: a polymorphic constant's instance, or a converted
+literal, which checking evaluated at the row the use recorded (Polymorphic
+Constants). A method `|_| value`, where `value` is an annotated constant, is
+such a template. It keeps the recorded row, reads the instance the edge names,
+and its result joins the request's row like any other closed one.
 
 The rule asks only whether the result alone determines the variable, so
 the variable may be flex or rigid, with or without a row default, and may
@@ -16838,18 +16875,18 @@ then never counts as closed, and the call keeps its own row and is
 widened by a `row_widen`. The template side and the use side apply the
 same discharge rule (`row_default_discharges_constraints`, which the
 checked module data records for flex and rigid variables alike).
-Specialization therefore never meets a request wider than a template
-that cannot take it.
 
-A direct call is lowered at the wider row only when its template takes
-one by these two rules: the template's OWN root has a closed result row or
-a request-determined result row variable
+A direct call is lowered at the wider row only when its template's OWN root
+has a closed result row or a request-determined result row variable
 (`Builder.templateTakesWiderResultRow`). The call's instantiated type is
 not enough. A template whose result row variable it shares with an
 argument, like `same : [Done, ..rest] -> [Done, ..rest]`, is closed at a call
-whose argument builds no other tag (`same(Done)`), yet its request's
-result row is its argument's, which the request does not widen. Such a
-call keeps its own row and is widened by a `row_widen`.
+whose argument builds no other tag (`same(Done)`), yet that row is the
+argument's, which the use chose. Such a
+call keeps its own row and is widened by a `row_widen`, which needs no second
+specialization. A dispatch has no such choice, because its method is
+requested at the row the use reads, so the template returns that row whatever
+its own row is shared with.
 
 The set of positions a use may WIDEN is kept within the row coercion's reach
 by construction rather than by a second rule that could drift: polarity's
@@ -36091,7 +36128,10 @@ tag as the stored union's variant of the same name, at the discriminant and
 payload layout the stored type gives it, and each part at its stored
 offsets. The declared row holds each of its labels once, and the value
 inhabits it, so a tag whose name the stored union lacks is a compiler bug. A
-part whose evaluated and stored shapes are one is copied by the ordinary
+stored function's capture follows the root's rule: its stored type is the
+capture's own Monotype type in the function that captures it, never the row
+the program joined it to, so restoring the function binds each capture at the
+type its body was checked with. A part whose evaluated and stored shapes are one is copied by the ordinary
 pass. This is the inverse of a read's re-encoding below, so every image is at
 the layout of the type it is stored at, whichever program evaluated it.
 A value-form root (Value-Form Roots) is written as its image straight
