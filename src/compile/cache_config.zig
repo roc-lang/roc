@@ -467,9 +467,11 @@ pub const Constants = struct {
     /// 223: each module carries the types and names its importers read.
     /// 224: a selected hoisted root records the range of destructure validations
     /// inside its expression.
-    /// 225: each module records the component comparisons of its derived
+    /// 225: each module lists the declarations in its function bodies that
+    /// have no implementation, separately from its definitions.
+    /// 226: each module records the component comparisons of its derived
     /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
-    pub const CACHE_VERSION = 225;
+    pub const CACHE_VERSION = 226;
 };
 
 /// Configuration for the Roc cache system.

@@ -1676,7 +1676,7 @@ const LocalProcMethodIndex = struct {
     /// original registry order.
     by_anchor: []const AnchorEntry = &.{},
     /// Sorted, deduplicated binders of `.local_proc` entries whose
-    /// `target.module_idx` matches this module's `module_idx`.
+    /// `module` is this module.
     own_binders: []const BinderId = &.{},
 
     const empty: LocalProcMethodIndex = .{};
@@ -1698,16 +1698,16 @@ const LocalProcMethodIndex = struct {
     fn build(
         allocator: Allocator,
         method_registry: *const static_dispatch.MethodRegistry,
-        own_module_idx: u32,
+        own_module: names.CheckedModuleDigest,
     ) Allocator.Error!LocalProcMethodIndex {
         var anchor_count: usize = 0;
         var own_count: usize = 0;
         for (method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
             switch (target.kind) {
-                .local_proc => {
+                .local_proc => |local| {
                     anchor_count += 1;
-                    if (target.module_idx == own_module_idx) own_count += 1;
+                    if (local.module.eql(own_module)) own_count += 1;
                 },
                 .procedure, .structural, .callable_binding => {},
             }
@@ -1732,7 +1732,7 @@ const LocalProcMethodIndex = struct {
                         .expr = local.expr,
                     };
                     ai += 1;
-                    if (target.module_idx == own_module_idx) {
+                    if (local.module.eql(own_module)) {
                         own_binders_buf[oi] = local.binder;
                         oi += 1;
                     }
@@ -2879,7 +2879,6 @@ fn hashSpecEvidenceShallow(hasher: *std.hash.Wyhash, entry: SpecEvidence) void {
         .target => |target| {
             hasher.update(&target.view.key.bytes);
             const identity = [_]u32{
-                target.target.module_idx,
                 @backingInt(target.target.def_idx),
                 if (target.local_proc_context) |context| @backingInt(context) else 0,
                 @intFromBool(target.local_proc_context != null),
@@ -3392,6 +3391,20 @@ const EvidenceChain = struct {
         }
         if (ref.index >= chain.vector.len) return null;
         return chain.vector[ref.index];
+    }
+
+    /// What the frame `ref` names substitutes for the quantified variable at
+    /// that index of its scheme; null for a frame that carries no
+    /// substitution, a restored compile-time function's.
+    fn slotAt(self: *const EvidenceChain, ref: static_dispatch.EvidenceChainIndex) ?SubstSlot {
+        var chain: *const EvidenceChain = self;
+        var depth = ref.depth;
+        while (depth > 0) : (depth -= 1) {
+            chain = chain.parent orelse return null;
+        }
+        if (chain.schema == null) return null;
+        if (ref.index >= chain.subst.len) Common.invariant("an enclosing scope's variable was absent from its evidence frame's substitution");
+        return chain.subst[ref.index];
     }
 };
 
@@ -4834,8 +4847,7 @@ fn specStructuralEvidenceEql(left: SpecStructuralEvidence, right: SpecStructural
 }
 
 fn specMethodTargetEql(left: *const SpecEvidenceTarget, right: *const SpecEvidenceTarget) Allocator.Error!bool {
-    return left.target.module_idx == right.target.module_idx and
-        left.target.def_idx == right.target.def_idx and
+    return left.target.def_idx == right.target.def_idx and
         Ast.valueEql(left.target.kind, right.target.kind) and
         Ast.valueEql(
             try left.view.types.rootKey(left.target.callable_ty),
@@ -7564,7 +7576,7 @@ const Builder = struct {
         }
         for (self.module_views) |*view| {
             view.lowering_module = self.loweringModuleId(view.key);
-            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.module_identity.module_idx);
+            view.local_proc_methods = try LocalProcMethodIndex.build(self.allocator, view.method_registry, view.key);
             view.resolved_ref_index = try ModuleExprTable.build(self.allocator, view.resolved_refs, view.static_dispatch_plans, view.module_env, view.bodies);
         }
     }
@@ -25539,6 +25551,9 @@ const BodyContext = struct {
     binders: BinderMap,
     typed_binders: TypedBinders,
     local_proc_contexts: LocalProcContexts,
+    /// The declaration contexts of the local procedures this body reaches
+    /// outside the bodies declaring them (`outsideLocalProcContextId`).
+    outside_local_proc_contexts: LocalProcContexts,
     restored_local_proc_scope: ?RestoredLocalProcScope = null,
     /// The stored function this body restores. Its evidence frames after the
     /// head frame are the evidence chain of the template that declares the
@@ -26754,6 +26769,7 @@ const BodyContext = struct {
             .binders = binders,
             .typed_binders = TypedBinders.init(allocator),
             .local_proc_contexts = LocalProcContexts.init(allocator),
+            .outside_local_proc_contexts = LocalProcContexts.init(allocator),
             .graph = graph,
             .draft = draft,
             .evidence = rootEvidence(owner_template, &.{}),
@@ -26791,6 +26807,7 @@ const BodyContext = struct {
         self.releaseMemos();
         self.instantiation.deinit();
         self.local_proc_contexts.deinit();
+        self.outside_local_proc_contexts.deinit();
         self.typed_binders.deinit();
         self.binders.deinit();
         if (self.owned_relation_base) |relation_base| destroyRelationBase(self.allocator, relation_base);
@@ -30353,6 +30370,7 @@ const BodyContext = struct {
             .binders = self.binders.fork(),
             .typed_binders = self.typed_binders.fork(),
             .local_proc_contexts = self.local_proc_contexts.fork(),
+            .outside_local_proc_contexts = self.outside_local_proc_contexts.fork(),
             .restored_local_proc_scope = self.restored_local_proc_scope,
             .restored_const_fn = self.restored_const_fn,
             .restored_declaring_evidence = self.restored_declaring_evidence,
@@ -73044,17 +73062,8 @@ const BodyContext = struct {
         if (self.local_proc_contexts.get(address)) |context| return context;
 
         const restored = self.restored_local_proc_scope orelse
-            Common.invariant("local procedure use reached Monotype before its declaration context");
-        var context_anchor: ?CIR.Statement.Idx = null;
-        for (view.local_proc_methods.by_anchor) |local| {
-            if (local.binder != binder or local.expr != expr) continue;
-            if (context_anchor) |existing| {
-                if (existing != local.context_anchor) {
-                    Common.invariant("restored local procedure had conflicting checked declaration anchors");
-                }
-            } else context_anchor = local.context_anchor;
-        }
-
+            return try self.outsideLocalProcContextId(view, address);
+        const context_anchor = localProcAnchor(view, address);
         const declaration = DraftLocalProcDeclaration{
             .module = view.key.bytes,
             .binder = binder,
@@ -73089,6 +73098,154 @@ const BodyContext = struct {
         return context_id;
     }
 
+    /// The declaration context of a local procedure that this body reaches
+    /// outside the body declaring it: a method of a type declared in a
+    /// function nested in this body's template, whose value left that
+    /// function, or a local procedure such a method refers to. Methods never
+    /// capture values (design.md "Methods Never Capture"), so the context
+    /// holds no binder, and its evidence is this body's own at the scope
+    /// declaring the procedure.
+    fn outsideLocalProcContextId(
+        self: *BodyContext,
+        view: ModuleView,
+        address: DraftLocalProcAddress,
+    ) Allocator.Error!DraftLocalProcContextId {
+        if (self.outside_local_proc_contexts.get(address)) |context| return context;
+        const site = self.localProcSite(view, address.expr);
+        const owner = self.localProcSiteOwner(site);
+        const context_anchor = localProcAnchor(view, address);
+        const context: LocalProcContext = .{
+            .declaration = .{
+                .module = address.module,
+                .binder = address.binder,
+                .expr = address.expr,
+                .context_anchor = context_anchor,
+                .method = context_anchor != null,
+            },
+            .lexical_owner = self.draft.current_owner,
+            .owner_template = owner,
+            .base_key = self.current_fn_key,
+            .entries = &.{},
+            .evidence = try self.evidenceAtDeclaringScope(view, self.evidence, owner, declaringScopeOfSite(view, site, address.expr)),
+        };
+        const context_id: DraftLocalProcContextId = @fromBackingInt(@intCast(@as(u32, @intCast(self.draft.local_proc_contexts.items.len))));
+        try self.draft.local_proc_contexts.append(self.allocator, context);
+        try self.outside_local_proc_contexts.put(address, context_id);
+        return context_id;
+    }
+
+    /// The statement anchoring the type whose method the local procedure at
+    /// `address` is, or null for one that is no method.
+    fn localProcAnchor(view: ModuleView, address: DraftLocalProcAddress) ?CIR.Statement.Idx {
+        var anchor: ?CIR.Statement.Idx = null;
+        for (view.local_proc_methods.by_anchor) |local| {
+            if (local.binder != address.binder or local.expr != address.expr) continue;
+            if (anchor) |existing| {
+                if (existing != local.context_anchor) {
+                    Common.invariant("local procedure had conflicting checked declaration anchors");
+                }
+            } else anchor = local.context_anchor;
+        }
+        return anchor;
+    }
+
+    /// The checked nested site of local procedure `expr`.
+    fn localProcSite(self: *const BodyContext, view: ModuleView, expr: CIR.Expr.Idx) checked.NestedProcSite {
+        var site: ?checked.NestedProcSite = null;
+        for (view.nested_proc_sites.sites.items()) |candidate| {
+            if (candidate.checked_expr.get() != expr) continue;
+            switch (candidate.owner) {
+                .template => if (self.in_default_expr) continue,
+                .default_root => if (!self.in_default_expr) continue,
+            }
+            if (site != null) Common.invariant("local procedure matched multiple checked nested sites");
+            site = candidate;
+        }
+        return site orelse Common.invariant("local procedure had no checked nested site");
+    }
+
+    /// The template whose body holds nested site `site`.
+    fn localProcSiteOwner(self: *const BodyContext, site: checked.NestedProcSite) names.ProcTemplate {
+        return switch (site.owner) {
+            .template => |site_owner| site_owner,
+            .default_root => self.owner_template,
+        };
+    }
+
+    /// The dispatch scope that declares the local procedure `expr` at its
+    /// nested site `site`: the one around its own scheme's.
+    fn declaringScopeOfSite(view: ModuleView, site: checked.NestedProcSite, expr: CIR.Expr.Idx) LexicalDispatchScope {
+        const scope_id = switch (site.lexical_scope) {
+            .root => return .root,
+            .generalized => |scope_id| scope_id,
+        };
+        const raw_scope = @backingInt(scope_id);
+        if (raw_scope >= view.templates.dispatch_scopes.items().len) {
+            Common.invariant("local procedure nested site named an unknown evidence scope");
+        }
+        const scope = view.templates.dispatch_scopes.items()[raw_scope];
+        if (scope.checked_expr != expr) return .{ .generalized = scope_id };
+        return if (scope.parent.get()) |parent| .{ .generalized = parent } else .root;
+    }
+
+    /// `chain` at the scope `declaring` of template `owner`, a template of
+    /// `view`, which declares a local procedure a body reaches.
+    ///
+    /// The body can be outside a generalized local that encloses the
+    /// declaration: a type declared in a function body goes wherever the
+    /// variables its context names are in scope (design.md "Body-Local Type
+    /// Context"). `chain` then has no frame for that local. The local's
+    /// scheme quantifies its own variables, which nothing the procedure reads
+    /// names, and any variable of an enclosing function its type names, which
+    /// the procedure can read. So its frame here takes the enclosing
+    /// variables and their requirements from the frames around it, and gives
+    /// its own variables types of their own and evidence nothing reads.
+    fn evidenceAtDeclaringScope(
+        self: *BodyContext,
+        view: ModuleView,
+        chain: EvidenceChain,
+        owner: names.ProcTemplate,
+        declaring: LexicalDispatchScope,
+    ) Allocator.Error!EvidenceChain {
+        const scopes = view.templates.dispatch_scopes.items();
+        var unentered = std.ArrayList(checked.DispatchScopeId).empty;
+        defer unentered.deinit(self.allocator);
+        var wanted = declaring;
+        var reached = while (true) {
+            if (chain.atScope(.{ .owner = owner, .lexical = wanted })) |frame| break frame;
+            const scope_id = switch (wanted) {
+                .root => Common.invariant("local procedure use reached a body its declaring template does not enclose"),
+                .generalized => |scope_id| scope_id,
+            };
+            try unentered.append(self.allocator, scope_id);
+            wanted = if (scopes[@backingInt(scope_id)].parent.get()) |parent| .{ .generalized = parent } else .root;
+        };
+        const template = view.templates.get(owner.template);
+        const arena = self.builder.evidence_arena.allocator();
+        while (unentered.pop()) |scope_id| {
+            const scope = scopes[@backingInt(scope_id)];
+            var scheme_ctx = try BodyContext.init(self.allocator, self.builder, view, owner, self.graph, self.draft);
+            defer scheme_ctx.deinit();
+            const scheme_vars = view.templates.scopeSchemeVars(&scope);
+            const subst = try arena.alloc(SubstSlot, scheme_vars.len);
+            for (scheme_vars, subst) |scheme_var, *slot| {
+                const enclosing = if (view.templates.enclosingSchemeVar(&template, &scope, scheme_var)) |index| reached.slotAt(index) else null;
+                slot.* = enclosing orelse .{ .node = try scheme_ctx.instNode(scheme_var) };
+            }
+            const params = view.templates.evidence_params_pool.items()[scope.evidence_params.start..][0..scope.evidence_params.len];
+            const vector = try arena.alloc(SpecEvidence, params.len);
+            for (params, vector) |*param, *entry| {
+                const enclosing = view.templates.enclosingEvidenceParam(&template, &scope, param) orelse {
+                    entry.* = .unreachable_value;
+                    continue;
+                };
+                entry.* = reached.at(enclosing) orelse Common.invariant("an enclosing scope's requirement was absent from its lexical evidence chain");
+            }
+            reached = try enterEvidenceScope(self.builder, reached, scope_id, scope.checked_expr, .{ .subst = subst, .vector = vector });
+        }
+        return reached;
+    }
+
     const RestoredLocalProcDeclaration = struct {
         owner: names.ProcTemplate,
         evidence: EvidenceChain,
@@ -73107,46 +73264,15 @@ const BodyContext = struct {
         expr: CIR.Expr.Idx,
         declaring_local_edges: *StoredLocalEdges,
     ) Allocator.Error!RestoredLocalProcDeclaration {
-        var site: ?checked.NestedProcSite = null;
-        for (view.nested_proc_sites.sites.items()) |candidate| {
-            if (candidate.checked_expr.get() != expr) continue;
-            switch (candidate.owner) {
-                .template => if (self.in_default_expr) continue,
-                .default_root => if (!self.in_default_expr) continue,
-            }
-            if (site != null) Common.invariant("restored local procedure matched multiple checked nested sites");
-            site = candidate;
-        }
-        const nested_site = site orelse
-            Common.invariant("restored local procedure had no checked nested site");
-        const owner = switch (nested_site.owner) {
-            .template => |site_owner| site_owner,
-            .default_root => self.owner_template,
-        };
-        const wanted: LexicalDispatchScope = switch (nested_site.lexical_scope) {
-            .root => .root,
-            .generalized => |scope_id| blk: {
-                const raw_scope = @backingInt(scope_id);
-                if (raw_scope >= view.templates.dispatch_scopes.items().len) {
-                    Common.invariant("restored local procedure nested site named an unknown evidence scope");
-                }
-                const scope = view.templates.dispatch_scopes.items()[raw_scope];
-                break :blk if (scope.checked_expr == expr)
-                    (if (scope.parent.get()) |parent| .{ .generalized = parent } else .root)
-                else
-                    .{ .generalized = scope_id };
-            },
-        };
+        const site = self.localProcSite(view, expr);
+        const owner = self.localProcSiteOwner(site);
         const chain = if (names.procedureTemplateRefEql(owner, self.owner_template))
             self.evidence
         else
             try self.storedDeclaringEvidence(owner, declaring_local_edges);
         return .{
             .owner = owner,
-            .evidence = chain.atScope(.{
-                .owner = owner,
-                .lexical = wanted,
-            }) orelse Common.invariant("restored local procedure evidence omitted its checked lexical parent"),
+            .evidence = try self.evidenceAtDeclaringScope(view, chain, owner, declaringScopeOfSite(view, site, expr)),
         };
     }
 
@@ -75864,7 +75990,6 @@ test "frozen codec format index resolves equivalent TypeIds only for agreeing ro
     // tables. Keep the identities explicit instead of manufacturing dummy
     // table entries unrelated to the format-index behavior under test.
     const target: static_dispatch.MethodTarget = .{
-        .module_idx = 0,
         .def_idx = @fromBackingInt(@intCast(1)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(2)) },
@@ -76208,7 +76333,6 @@ test "specialization evidence equality includes exact target instantiation" {
     other_instantiation_view.types = checked_types.view();
 
     const method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .procedure = .{
             .proc = .{ .proc_base = @fromBackingInt(@intCast(7)) },
@@ -76257,7 +76381,6 @@ test "specialization evidence equality includes exact target instantiation" {
     try std.testing.expect(try specEvidenceEql(std.testing.allocator, .{ .target = &monomorphic }, .{ .target = &monomorphic_other_caller }));
 
     const local_method: static_dispatch.MethodTarget = .{
-        .module_idx = 5,
         .def_idx = @fromBackingInt(@intCast(6)),
         .kind = .{ .local_proc = .{
             .module = .{},
@@ -80661,8 +80784,10 @@ test "local proc method index filters own binders and preserves anchor order" {
     const allocator = std.testing.allocator;
     var registry: static_dispatch.MethodRegistry = .{};
     defer registry.entries.deinit(allocator);
+    const own_module: names.CheckedModuleDigest = .{ .bytes = @splat(7) };
+    const other_module: names.CheckedModuleDigest = .{ .bytes = @splat(9) };
 
-    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var empty_index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer empty_index.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_index.by_anchor.len);
     try std.testing.expectEqual(@as(usize, 0), empty_index.own_binders.len);
@@ -80680,32 +80805,29 @@ test "local proc method index filters own binders and preserves anchor order" {
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 0)),
-            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_1, .expr = @fromBackingInt(@as(u32, 101)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 9,
             .def_idx = @fromBackingInt(@as(u32, 1)),
-            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
+            .kind = .{ .local_proc = .{ .module = other_module, .binder = binder_other_mod, .expr = @fromBackingInt(@as(u32, 102)), .context_anchor = anchor_b } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
     _ = try registry.entries.append(allocator, .{
         .key = dummy_key,
         .target = .{
-            .module_idx = 7,
             .def_idx = @fromBackingInt(@as(u32, 2)),
-            .kind = .{ .local_proc = .{ .module = .{}, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
+            .kind = .{ .local_proc = .{ .module = own_module, .binder = binder_2, .expr = @fromBackingInt(@as(u32, 103)), .context_anchor = anchor_a } },
             .callable_ty = @fromBackingInt(@as(u32, 0)),
         },
     });
 
-    var index = try LocalProcMethodIndex.build(allocator, &registry, 7);
+    var index = try LocalProcMethodIndex.build(allocator, &registry, own_module);
     defer index.deinit(allocator);
 
     const hits_a = index.forAnchor(anchor_a);

@@ -260,8 +260,8 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
-    /// The checked module that declares the procedure, whose ids the other
-    /// fields are.
+    /// The checked module that declares the procedure, whose store the other
+    /// fields index.
     module: canonical.CheckedModuleDigest,
     binder: CIR.Pattern.Idx,
     expr: CIR.Expr.Idx,
@@ -294,7 +294,6 @@ pub const MethodTargetKind = union(enum(u8)) {
 
 /// Public `MethodTarget` declaration.
 pub const MethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -323,7 +322,6 @@ pub const MethodAliasId = enum(u32) { _ };
 /// to a procedure alias, so the alias lives in the storing table's
 /// `method_aliases` pool rather than inline in every target.
 pub const StoredMethodTarget = struct {
-    module_idx: u32,
     def_idx: CIR.Def.Idx,
     kind: MethodTargetKind,
     callable_ty: CheckedTypeId,
@@ -337,7 +335,6 @@ pub const StoredMethodTarget = struct {
             break :blk .some(id);
         } else .none;
         return .{
-            .module_idx = target.module_idx,
             .def_idx = target.def_idx,
             .kind = target.kind,
             .callable_ty = target.callable_ty,
@@ -348,7 +345,6 @@ pub const StoredMethodTarget = struct {
     /// The target, with its alias read from the storing table's pool.
     pub fn resolve(self: StoredMethodTarget, aliases: []const MethodAlias) MethodTarget {
         return .{
-            .module_idx = self.module_idx,
             .def_idx = self.def_idx,
             .kind = self.kind,
             .callable_ty = self.callable_ty,
@@ -668,7 +664,6 @@ pub const MethodRegistry = struct {
                 try entries.append(allocator, .{
                     .key = method_key,
                     .target = try StoredMethodTarget.store(allocator, &method_aliases, .{
-                        .module_idx = module_idx,
                         .def_idx = def_idx,
                         .kind = target_kind,
                         .callable_ty = callable_ty,
@@ -1457,10 +1452,17 @@ pub const EvidenceParamRecord = struct {
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
     /// For a captured codec requirement (`.scheme_requirement`) that the
-    /// owning scheme's body hands on from an edge at its own scope rather
-    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// owning scheme's body hands on from an edge rather than dispatching it
+    /// itself: that edge, the scope it is in, and the evidence parameter of
     /// the scheme the edge instantiates that this one fills there.
     forwarded: ForwardedRequirement = .{},
+
+    /// Whether this parameter and `other`, a parameter of a scheme nested in
+    /// this one's or enclosing it, state one requirement: the same method of
+    /// the same types.
+    pub fn statesRequirementOf(self: *const EvidenceParamRecord, other: *const EvidenceParamRecord) bool {
+        return self.method == other.method and self.dispatcher_ty == other.dispatcher_ty and self.callable_ty == other.callable_ty;
+    }
 };
 
 /// An edge inside a scheme's body that instantiates another scheme: a use of
@@ -1473,13 +1475,16 @@ pub const RequirementEdge = union(enum(u8)) {
 };
 
 /// Where a captured codec requirement of a scheme comes from when the
-/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
-/// the scheme's own scope whose evidence fills `callee_param` of the
-/// instantiated scheme with this requirement. A requirement the body
-/// dispatches itself has no edge.
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge
+/// whose evidence fills `callee_param` of the instantiated scheme with this
+/// requirement. A requirement the body dispatches itself has no edge.
 pub const ForwardedRequirement = struct {
     edge: RequirementEdge = .none,
     callee_param: u32 = 0,
+    /// The innermost generalized local whose body holds the edge, or `.none`
+    /// for an edge in the template's own body. It is the scheme's own scope,
+    /// or one its scope encloses.
+    scope: collections.OptionalId(DispatchScopeId) = .none,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1628,9 +1633,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 144);
-    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 140);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 60);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 136);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -3284,7 +3289,6 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
         };
         var evidence_nodes = [_]StoredEvidenceNode{.{
             .target = .{
-                .module_idx = 7,
                 .def_idx = @fromBackingInt(@intCast(8)),
                 .kind = .{ .local_proc = .{
                     .module = .{},
@@ -3371,11 +3375,10 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
 
 fn testMethodTarget(def_idx: CIR.Def.Idx) StoredMethodTarget {
     return .{
-        .module_idx = 0,
         .def_idx = def_idx,
         .kind = .{
             .local_proc = .{
-                .module = .{},
+                .module = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .binder = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .expr = undefined, // The lookup test only asserts def_idx; target kind is never read.
                 .context_anchor = undefined, // The lookup test only asserts def_idx; target kind is never read.

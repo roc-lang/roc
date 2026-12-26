@@ -400,7 +400,20 @@ const AliasScope = struct {
     /// and for the scope an edge handing a captured requirement on is read
     /// in: its dictionaries are the context's (`frameDictionary`).
     declaration: ?*Declaration = null,
+    /// The scope a literal chain frame is an instance of, which a frame of a
+    /// local that scope declares is entered inside (`declaringFrame`).
+    owner: FrameOwner = .alias,
     saved_env: types.Env,
+};
+
+/// What scheme an entered scope is an instance of.
+const FrameOwner = union(enum) {
+    /// A procedure template's own.
+    template: TemplateKey,
+    /// A generalized local's.
+    local: struct { module: ModuleIndex, scope: checked.DispatchScopeId },
+    /// A scheme alias's, or one no literal chain frame is entered inside.
+    alias,
 };
 
 /// The scheme alias scopes a body has entered (`Builder.alias_scopes`). An
@@ -417,8 +430,13 @@ const AliasScopes = struct {
 
     const Entered = struct {
         scope: AliasScope,
-        /// The innermost scope when this one was entered.
+        /// The scope this one is inside.
         enclosing: ?u32,
+        /// The innermost scope when this one was entered, which holds the
+        /// edge a literal chain frame instantiates. It is `enclosing` for
+        /// every scope but the frame of a generalized local, which is inside
+        /// the scope declaring the local wherever the edge stands.
+        holder: ?u32,
         /// The scopes on its chain, itself included.
         height: u32,
         /// The lowest position from which every entry up to this one was
@@ -438,8 +456,7 @@ const AliasScopes = struct {
 
     /// The scopes in reach.
     fn count(self: *const AliasScopes) usize {
-        const innermost = self.innermost orelse return 0;
-        return self.entries.items[innermost].height;
+        return self.heightOf(self.innermost);
     }
 
     /// The serial of the innermost scope, which names every scope in reach,
@@ -455,21 +472,32 @@ const AliasScopes = struct {
 
     /// Enter `scope` inside the innermost scope.
     fn enter(self: *AliasScopes, gpa: Allocator, scope: AliasScope) Allocator.Error!void {
+        return self.enterWithin(gpa, scope, self.innermost);
+    }
+
+    /// Enter `scope`, whose edge is in the innermost scope, inside the scope
+    /// at `enclosing`.
+    fn enterWithin(self: *AliasScopes, gpa: Allocator, scope: AliasScope, enclosing: ?u32) Allocator.Error!void {
         const position: u32 = @intCast(self.entries.items.len);
-        const run_floor = if (self.innermost) |innermost|
-            (if (innermost + 1 == position) self.entries.items[innermost].run_floor else position)
+        const run_floor = if (enclosing) |outer|
+            (if (outer + 1 == position) self.entries.items[outer].run_floor else position)
         else
             position;
-        try self.entries.append(gpa, .{ .scope = scope, .enclosing = self.innermost, .height = @intCast(self.count() + 1), .run_floor = run_floor, .serial = self.entered });
+        try self.entries.append(gpa, .{ .scope = scope, .enclosing = enclosing, .holder = self.innermost, .height = @intCast(self.heightOf(enclosing) + 1), .run_floor = run_floor, .serial = self.entered });
         self.entered += 1;
         self.innermost = position;
+    }
+
+    /// The scopes on the chain of the one at `position`.
+    fn heightOf(self: *const AliasScopes, position: ?u32) usize {
+        return self.entries.items[position orelse return 0].height;
     }
 
     /// Leave the innermost scope, the newest entered.
     fn leave(self: *AliasScopes) AliasScope {
         const left = self.entries.pop().?;
         std.debug.assert(self.innermost.? == self.entries.items.len);
-        self.innermost = left.enclosing;
+        self.innermost = left.holder;
         return left.scope;
     }
 
@@ -483,16 +511,17 @@ const AliasScopes = struct {
         return self.entries.items[position].scope;
     }
 
-    /// The position of the scope `position` was entered inside.
-    fn enclosingOf(self: *const AliasScopes, position: usize) ?usize {
-        const enclosing = self.entries.items[position].enclosing orelse return null;
-        return enclosing;
+    /// The position of the scope that was innermost where the scope at
+    /// `position` was entered.
+    fn holderOf(self: *const AliasScopes, position: usize) ?usize {
+        const holder = self.entries.items[position].holder orelse return null;
+        return holder;
     }
 
     /// The scopes that were in reach where the scope at `position` was
     /// entered.
     fn below(self: *const AliasScopes, position: usize) usize {
-        return self.entries.items[position].height - 1;
+        return self.heightOf(self.entries.items[position].holder);
     }
 
     /// The position of the scope `depth` scopes out from the one at
@@ -519,7 +548,7 @@ const AliasScopes = struct {
     /// entered, until `restoreView` with the result.
     fn viewBelow(self: *AliasScopes, position: usize) ?u32 {
         const saved = self.innermost;
-        self.innermost = self.entries.items[position].enclosing;
+        self.innermost = self.entries.items[position].holder;
         return saved;
     }
 
@@ -574,18 +603,20 @@ const DeferredLiterals = union(enum) {
     thunks: struct { owner: WorkerId, bound: []const TypeId },
 };
 
-/// The declaration context of a call instance of template worker `worker`
-/// while its dictionaries are built (design.md "Dictionaries"): the hidden
+/// The declaration context of a call instance of worker `worker` while its
+/// dictionaries are built (design.md "Dictionaries"): the hidden
 /// descriptors, dictionaries, and literal arguments the instance passes, as
 /// this body holds them. A dictionary such as a generated codec can call
 /// local procedures of the callee's body, which is not this body's; their
-/// function values are built from this context. A dictionary slot is built
+/// function values are built from this context. The callee is a procedure
+/// template or a generalized local procedure (`Scope.local`). A dictionary slot is built
 /// when the instance or a procedure first reads it; a procedure reading a
 /// slot still being built (the dictionary that captures the procedure)
 /// captures its reserved recipe there, which is filled once the slot is built.
-const Declaration = struct {
+pub const Declaration = struct {
     worker: WorkerId,
-    /// The callee's scheme types, in this body's variables.
+    /// The types of the callee's variables (`Worker.scheme_vars`), in this
+    /// body's variables.
     bound: []const TypeId,
     bound_ready: bool = true,
     /// The descriptors and literal arguments; a literal chain frame's are
@@ -597,15 +628,21 @@ const Declaration = struct {
     building: []bool,
     source: Source,
     outer: ?*Declaration,
+    /// Names this context among every one the body ever builds.
+    serial: u32,
     /// The evidence parameter of the slot being built, whose dictionary a
     /// local procedure reached while building it is part of.
     reading: ?u32 = null,
     /// The declaration contexts entered through the edges that hand the
     /// callee's captured requirements on, by parameter (`forwardedDeclaration`).
     forwards: std.ArrayListUnmanaged(Forward) = .empty,
-    /// Whose scope the dictionaries are: `worker`'s own, or the scope of
+    /// The contexts of generalized locals of the callee's body that nothing
+    /// reached from this context instantiates, by scope (`unenteredScope`).
+    unentered: UnenteredScopes = .empty,
+    /// Whose scope the dictionaries are: `worker`'s own, the scope of
     /// the first alias of the alias chain a use enters, which reaches
-    /// `worker` and has a slot for each of the alias's requirements.
+    /// `worker` and has a slot for each of the alias's requirements, or the
+    /// scope of a local scheme alias used in `worker`'s body.
     scope: Scope = .procedure,
 
     const Forward = struct { param: u32, declaration: *Declaration };
@@ -613,6 +650,29 @@ const Declaration = struct {
     const Scope = union(enum) {
         procedure,
         alias: AliasUse,
+        local_alias: LocalAliasScope,
+        local: LocalScope,
+    };
+
+    /// A generalized local procedure's own scope at one use of it: the
+    /// context's words, dictionaries and literal arguments are those its own
+    /// scheme adds to the scope `outer` that declares it.
+    const LocalScope = struct {
+        id: checked.DispatchScopeId,
+        scheme: lower.LocalScheme,
+        outer: LexicalScope,
+    };
+
+    /// The scope of a local scheme alias as one use of it, at function type
+    /// `ty`, instantiates it. The use stands in `holder`, where the local
+    /// procedures the alias's forwarded lookup `lookup` can reach are found.
+    const LocalAliasScope = struct {
+        scheme: lower.LocalScheme,
+        lookup: ExprId,
+        ty: TypeId,
+        context: Builder.ParamContext,
+        literals: []const Word,
+        holder: LexicalScope,
     };
 
     /// A use's entry into an alias chain, as `aliasChainInstance` takes it.
@@ -630,6 +690,16 @@ const Declaration = struct {
             evidence: []const static_dispatch.CheckedEvidence,
             context: Builder.ParamContext,
             owner: ?*const types.ModuleView,
+            site: ReadingScope,
+        },
+        /// The evidence of a use of a generalized local procedure, read in
+        /// `view`'s view when it is another module's, or none, where each
+        /// dictionary is resolved from the types `context` binds.
+        local_use: struct {
+            evidence: ?[]const static_dispatch.CheckedEvidence,
+            context: Builder.ParamContext,
+            view: ?*const types.ModuleView,
+            site: ReadingScope,
         },
         /// A literal chain frame's dictionaries, at its position in
         /// `alias_scopes`; `composed` is its `DeferredDictionaries.composed`,
@@ -647,9 +717,42 @@ const Declaration = struct {
     const Words = struct { descs: []const Word, literals: []const Word };
 };
 
+/// The scope evidence is read in, so that a dictionary first read inside
+/// another scope is built where its evidence names its scopes.
+const ReadingScope = struct {
+    module: ModuleIndex,
+    view: *const types.ModuleView,
+    env: types.Env,
+    foreign_scopes: ?usize,
+    /// The innermost scope in reach (`AliasScopes.innermost`).
+    innermost: ?u32,
+
+    /// This scope read in `view`, when there is one (`localProcInstanceValue`).
+    fn inView(self: ReadingScope, view: ?*const types.ModuleView) ReadingScope {
+        const site = view orelse return self;
+        var read = self;
+        read.module = site.index;
+        read.view = site;
+        return read;
+    }
+};
+
+/// A scope a local procedure is declared in: that of a worker of this
+/// worker's chain, whose words this body received, or a declaration context,
+/// whose words it composes.
+const LexicalScope = union(enum) { worker: WorkerId, declaration: *Declaration };
+
+const UnenteredScopes = collections.DenseMapUnmanaged(checked.DispatchScopeId, *Declaration);
+
+/// The scope declaring a generalized local of a template's body: another
+/// generalized local of it, or the template itself.
+const EnclosingLocal = collections.OptionalId(checked.DispatchScopeId);
+
 /// A generated codec constructor being composed: its family at the types
-/// `bound` of the family's variables.
-pub const CodecComposition = struct { family: u32, bound: []const TypeId, recipe: Tables.RecipeId, declaration: ?*Declaration };
+/// `bound` of the family's variables, and the declaration context each local
+/// procedure it captures is built from (`localMethodDeclaration`), in
+/// `Family.locals` order.
+pub const CodecComposition = struct { family: u32, bound: []const TypeId, declarations: []const ?*Declaration, recipe: Tables.RecipeId };
 
 /// The scope a local procedure's function value is built in: the worker
 /// declaring it, the procedure's worker there, and the declaring worker's
@@ -661,14 +764,13 @@ const LocalProcScope = struct {
     /// The declaring worker's table, through which the procedure reads its
     /// scope; null for a declaring worker without inputs.
     table: ?Word,
-    /// From a declaration context, its dictionaries and literal arguments,
-    /// which the procedure's types are read with; a reserved recipe stands
-    /// for each slot still being built. Empty otherwise.
-    dicts: []const Word,
-    literals: []const Word,
     /// The declaration context the words come from, when the declaring
     /// body is not one this body is lowered in.
     declaration: ?*Declaration,
+
+    fn lexical(self: LocalProcScope) LexicalScope {
+        return if (self.declaration) |declaration| .{ .declaration = declaration } else .{ .worker = self.declaring };
+    }
 };
 
 /// A `literal_argument` root of a module, whose thunk a body composes once.
@@ -812,6 +914,10 @@ pub const Builder = struct {
     /// The innermost declaration context of the call instances whose
     /// dictionaries are being built (`Declaration`).
     declaration: ?*Declaration = null,
+    /// The contexts of generalized locals this body is not nested in that
+    /// nothing it builds instantiates, by scope, for those a worker of this
+    /// worker's chain encloses (`unenteredScope`).
+    unentered_scopes: UnenteredScopes = .empty,
     /// The emission states the immortal restores being lowered replaced,
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
@@ -870,6 +976,8 @@ pub const Builder = struct {
     codec_compositions: std.ArrayList(CodecComposition) = .empty,
     /// The overrides of each derived comparison this body has read.
     comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, []const Tables.ScopedOverride) = .empty,
+    /// The declaration contexts this body has built (`Declaration.serial`).
+    declarations_built: u32 = 0,
     /// The dictionaries of evidence nodes being built, innermost first.
     open_dictionaries: ?*OpenDictionary = null,
     /// The dictionary of each evidence node this body has built, for nodes
@@ -1149,6 +1257,7 @@ pub const Builder = struct {
         self.recursive_slots.deinit(self.allocator);
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
+        self.unentered_scopes.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
         self.constant_slots.deinit(self.allocator);
@@ -2202,7 +2311,8 @@ pub const Builder = struct {
         /// The comparison's callable, whose operand holds every variable the
         /// contract's types name.
         callable: TypeId,
-        declaration: ?*Declaration,
+        /// The innermost declaration context (`Declaration.serial`).
+        declaration: ?u32,
         /// The innermost entered scope and the first a foreign reader sees.
         scope: ?u32,
         foreign_scopes: ?usize,
@@ -2238,7 +2348,7 @@ pub const Builder = struct {
             .module = self.module,
             .derivation = id,
             .callable = try self.convert(callable_ty),
-            .declaration = self.declaration,
+            .declaration = if (self.declaration) |declaration| declaration.serial else null,
             .scope = self.alias_scopes.innermostSerial(),
             .foreign_scopes = self.foreign_scopes,
         };
@@ -5517,13 +5627,18 @@ pub const Builder = struct {
         }
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.frameLiteral(self.alias_scopes.inReach(index.depth), index.index);
-        const depth = index.depth - aliases;
+        return try self.workerLiteral(index.depth - aliases, index.index);
+    }
+
+    /// Literal argument `index` of the worker's own scope `depth` scopes out
+    /// from its innermost.
+    fn workerLiteral(self: *Builder, depth: usize, index: u32) Allocator.Error!Word {
         const scopes = self.currentWorker().literal_scopes;
         if (depth >= scopes.len) invariant("an edge named a literal argument outside its worker's scopes");
         var offset: usize = 0;
         for (scopes[0..depth]) |scope| offset += scope.len;
-        if (index.index >= scopes[depth].len) invariant("an edge named a literal argument its scope does not have");
-        return try self.literalInputWord(offset + index.index);
+        if (index >= scopes[depth].len) invariant("an edge named a literal argument its scope does not have");
+        return try self.literalInputWord(offset + index);
     }
 
     /// Literal argument `index` of the frame at `position` of `alias_scopes`.
@@ -5564,7 +5679,7 @@ pub const Builder = struct {
             .root, .unbound => return null,
         };
         if (self.alias_scopes.below(position) <= (self.foreign_scopes orelse 0)) return null;
-        return .{ .position = self.alias_scopes.enclosingOf(position).?, .index = forwarded };
+        return .{ .position = self.alias_scopes.holderOf(position).?, .index = forwarded };
     }
 
     /// Literal argument `index` of `scope`, the frame at `position`, in the
@@ -6051,16 +6166,19 @@ pub const Builder = struct {
                         const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
                     },
+                    // A method of a type declared in a function body.
                     .local_proc => |local| {
-                        const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                        return try self.enterLocalScopeFrame(self.program.moduleByKey(local.module), scope_id, .{
-                            .edge = edge,
+                        const declaring = self.program.moduleByKey(local.module);
+                        const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge selects a local procedure without a scheme");
+                        return try self.enterLocalScopeFrame(declaring, scope_id, .{
                             .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
                             .evidence = switch (node.nested) {
                                 .resolved => table.nestedEvidence(node),
-                                .from_callable, .recursive => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
+                                .from_callable => &.{},
+                                .recursive => invariant("a recursive dispatch's literal arguments are those of the dispatch it repeats"),
                                 .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                             },
+                            .args = self.edgeArgs(edge),
                         });
                     },
                     .structural => invariant("a literal argument's edge instantiates no procedure"),
@@ -6131,7 +6249,7 @@ pub const Builder = struct {
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
-                            return try self.enterLocalScopeFrame(self.view, scope_id, self.localScopeUse(expr));
+                            return try self.enterLocalScopeFrame(self.view, scope_id, self.siteLocalUse(expr));
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
@@ -6167,7 +6285,7 @@ pub const Builder = struct {
                 // A generalized local function's construction: the scope
                 // the function owns.
                 for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
-                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(self.view, @fromBackingInt(@intCast(scope_index)), self.localScopeUse(expr));
+                    if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(self.view, @fromBackingInt(@intCast(scope_index)), self.siteLocalUse(expr));
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
             },
@@ -6201,6 +6319,7 @@ pub const Builder = struct {
             .literal_requirements = literal_requirements,
             .deferred = deferred,
             .deferred_dicts = dictionaries,
+            .owner = try self.frameOwner(callee),
             .saved_env = self.env,
         });
         return literal_requirements;
@@ -6278,52 +6397,140 @@ pub const Builder = struct {
         return alias_step.literal_requirements;
     }
 
-    /// How a use of a local procedure instantiates its scope.
-    const LocalScopeUse = struct {
-        edge: checked.LiteralEdge,
+    /// What an edge that instantiates a generalized local recorded for it,
+    /// read in the scope holding the edge.
+    const LocalFrameUse = struct {
         subst: []const checked.CheckedTypeId,
         evidence: []const static_dispatch.CheckedEvidence,
+        args: []const checked.LiteralArgSource,
     };
 
-    /// The use of a local procedure at the site `site`: a lookup of its name,
-    /// or its construction.
-    fn localScopeUse(self: *Builder, site: ExprId) LocalScopeUse {
+    /// The use or construction `site` makes of a generalized local.
+    fn siteLocalUse(self: *Builder, site: ExprId) LocalFrameUse {
         return .{
-            .edge = self.useEdge(site),
             .subst = self.siteSubstitution(site),
             .evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{},
+            .args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site)),
         };
     }
 
-    /// Enter the frame of the generalized local scope `scope_id` of the
-    /// module `declaring` as `use`, in this body's module, instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, declaring: *const types.ModuleView, scope_id: checked.DispatchScopeId, use: LocalScopeUse) Allocator.Error![]const checked.LiteralRequirement {
+    /// Enter the frame of the generalized local scope `scope_id` of module
+    /// `declaring` as `use` instantiates it, inside the frame of the scope
+    /// declaring the local.
+    fn enterLocalScopeFrame(self: *Builder, declaring: *const types.ModuleView, scope_id: checked.DispatchScopeId, use: LocalFrameUse) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localSchemeIn(declaring, scope_id);
-        // Another module's body holds none of this body's variables.
-        const lexical: types.Env = if (declaring.index == self.module) self.env else .{ .module = declaring.index, .vars = &.{}, .bound = &.{} };
         const context: ParamContext = .{
             .module = declaring.index,
             .params = scheme.params,
-            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, lexical),
+            .env = try types.LazySubstitution.init(arena, declaring.index, scheme.scheme_vars, use.subst, self.module, self.env, self.env),
         };
         const deferred_dicts = try self.deferredDictionaries(use.evidence, context, scheme.dictionaries.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(use.edge);
-        if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
-        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
+        if (use.args.len != scheme.literal_requirements.len) invariant("a local scope's use has no literal arguments for its literal_requirements");
+        const deferred: DeferredLiterals = .{ .edge = .{ .args = use.args, .module = self.module, .view = self.view, .env = self.env } };
+        const holder = self.alias_scopes.innermost;
         self.module = declaring.index;
         self.view = declaring;
         self.env = context.env;
-        try self.alias_scopes.enter(self.allocator, .{
+        const enclosing = try self.declaringFrame(scope_id);
+        self.alias_scopes.innermost = holder;
+        try self.alias_scopes.enterWithin(self.allocator, .{
             .params = scheme.dictionaries,
             .requirements = context,
             .dicts = &.{},
             .literal_requirements = scheme.literal_requirements,
             .deferred = deferred,
             .deferred_dicts = deferred_dicts,
+            .owner = .{ .local = .{ .module = declaring.index, .scope = scope_id } },
+            .saved_env = self.env,
+        }, enclosing);
+        return scheme.literal_requirements;
+    }
+
+    /// The position of the literal chain frame of the scope that declares
+    /// generalized local `scope_id` of this body's module, whose instance's
+    /// types are this body's. Each enclosing scope the chain has not entered
+    /// (one the local's type or value left, or one no literal of which was
+    /// followed) is entered here at those types, its dictionaries derived
+    /// from them.
+    fn declaringFrame(self: *Builder, scope_id: checked.DispatchScopeId) Allocator.Error!?u32 {
+        const templates = self.view.view.checked_procedure_templates;
+        const scopes = templates.dispatch_scopes.items();
+        // A local alias is used only within its own template.
+        const expr = scopes[@backingInt(scope_id)].checked_expr;
+        const owner: ?TemplateKey = switch (self.bodies().exprDataKind(expr)) {
+            .lambda, .closure => try self.localProcOwnerTemplate(self.localProcLambda(expr)),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => null,
+        };
+        var unentered: std.ArrayList(checked.DispatchScopeId) = .empty;
+        defer unentered.deinit(self.allocator);
+        var wanted = scopes[@backingInt(scope_id)].parent;
+        while (true) {
+            if (self.chainFrame(owner, wanted)) |position| {
+                self.alias_scopes.innermost = position;
+                break;
+            }
+            const parent = wanted.get() orelse {
+                if (owner) |key| {
+                    const params = templates.evidenceParams(&templates.templates.items()[@backingInt(key.template)]);
+                    try self.enterTypedFrame(.{ .template = key }, params);
+                }
+                break;
+            };
+            try unentered.append(self.allocator, parent);
+            wanted = scopes[@backingInt(parent)].parent;
+        }
+        while (unentered.pop()) |parent| try self.enterTypedFrame(.{ .local = .{ .module = self.module, .scope = parent } }, self.scopeParams(parent));
+        return self.alias_scopes.innermost;
+    }
+
+    /// Enter the frame of the scope `owner`, whose requirements are `params`,
+    /// at this body's types, with dictionaries derived from those types.
+    fn enterTypedFrame(self: *Builder, owner: FrameOwner, params: []const static_dispatch.EvidenceParamRecord) Allocator.Error!void {
+        const context: ParamContext = .{ .module = self.module, .params = params, .env = self.env };
+        try self.alias_scopes.enter(self.allocator, .{
+            .params = try self.runtimeParams(params),
+            .requirements = context,
+            .dicts = &.{},
+            .deferred_dicts = try self.deferredDictionaries(&.{}, context, params.len),
+            .owner = owner,
             .saved_env = self.env,
         });
-        return scheme.literal_requirements;
+    }
+
+    /// The position of the literal chain frame in reach that is an instance
+    /// of generalized local `wanted` of this body's module, or for none of
+    /// template `owner`, a null `owner` being the innermost entered
+    /// template's.
+    fn chainFrame(self: *const Builder, owner: ?TemplateKey, wanted: EnclosingLocal) ?u32 {
+        const first = self.foreign_scopes orelse 0;
+        var next = self.alias_scopes.innermost;
+        while (next) |position| {
+            const entered = self.alias_scopes.entries.items[position];
+            if (entered.height <= first) return null;
+            switch (entered.scope.owner) {
+                .template => |template| {
+                    if (wanted != .none) return null;
+                    const key = owner orelse return position;
+                    return if (template.module == key.module and template.template == key.template) position else null;
+                },
+                .local => |local| if (wanted.get()) |scope_id| {
+                    if (local.module == self.module and local.scope == scope_id) return position;
+                },
+                .alias => {},
+            }
+            next = entered.enclosing;
+        }
+        return null;
+    }
+
+    /// The scope worker `id`'s own scheme is.
+    fn frameOwner(self: *Builder, id: WorkerId) Allocator.Error!FrameOwner {
+        return switch (self.program.worker(id).key) {
+            .template => |key| .{ .template = .{ .module = key.module, .template = key.template } },
+            .lambda => |key| if (try self.program.localScope(key.module, key.expr)) |scope_id| .{ .local = .{ .module = key.module, .scope = scope_id } } else .alias,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .alias,
+        };
     }
 
     /// Enter the own scope of `owner` (a worker of a literal thunk's target
@@ -6344,6 +6551,7 @@ pub const Builder = struct {
             .literal_requirements = literal_requirements,
             .deferred = .{ .thunks = .{ .owner = owner, .bound = bound } },
             .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
+            .owner = try self.frameOwner(owner),
             .saved_env = self.env,
         });
     }
@@ -6632,10 +6840,27 @@ pub const Builder = struct {
         if (base.dev_diagnostics.isSet(.trace_boxy_work)) {
             std.debug.print("boxy-work: alias use module={d} alias={d} type={d}\n", .{ @backingInt(self.module), @backingInt(local.expr), @backingInt(use_ty) });
         }
+        const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
+        const alias = try self.localAliasDeclaration(.{ .worker = self.worker_id }, local, use_ty, self.siteSubstitution(expr_id), evidence, .{ .use = expr_id });
+        try self.enterLocalAliasScope(alias);
+        try self.push(.leave_alias_scope);
+        try self.push(.{ .forwarded_lookup = .{ .expr = local.expr, .ty = use_ty } });
+    }
+
+    /// The declaration context of the scope of scheme alias `local` as its
+    /// use at function type `use_ty` in the entered scope `holder`
+    /// instantiates it, with `subst` over its variables, `evidence` for its
+    /// requirements, and `edge` supplying its literal arguments. A captured
+    /// codec requirement the alias's lookup hands on has a codec that calls
+    /// local procedures of the procedure the lookup reaches, built from the
+    /// instance it reaches there (`forwardedDeclaration`).
+    fn localAliasDeclaration(self: *Builder, holder: LexicalScope, local: checked.LocalProcedureBinding, use_ty: TypeId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge) Allocator.Error!*Declaration {
+        const arena = self.program.arena.allocator();
         const scope_id = local.dispatch_scope orelse invariant("an alias without a generalized scheme is bound where it is declared");
         const scheme = try self.localScheme(scope_id);
         const outer_count = self.env.vars.len;
-        const vars = try std.mem.concat(self.program.arena.allocator(), checked.CheckedTypeId, &.{ scheme.scheme_vars, self.env.vars });
+        const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ scheme.scheme_vars, self.env.vars });
+        defer self.allocator.free(vars);
         const generic_bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(generic_bound);
         for (generic_bound[0..scheme.scheme_vars.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
@@ -6644,32 +6869,41 @@ pub const Builder = struct {
         const generic_fn = try self.program.converter().convert(self.module, alias_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
         const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, outer_count + scheme.scheme_vars.len);
         defer self.allocator.free(related);
-        const bound = try self.program.arena.allocator().alloc(TypeId, vars.len);
+        const own_types = try arena.alloc(TypeId, scheme.scheme_vars.len);
         // A variable the use's type does not relate takes the use's checked
         // instantiation of it, or, the checker having fixed none, seals as a
         // variable no use relates.
-        const subst = self.siteSubstitution(expr_id);
-        for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
+        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
             if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
-        @memcpy(bound[scheme.scheme_vars.len..], self.env.bound);
-        const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
-        const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
-        const context: ParamContext = .{ .module = self.module, .params = self.scopeParams(scope_id), .env = .{ .module = self.module, .vars = vars, .bound = bound } };
-        for (scheme.dictionaries, dicts) |param_index, *dict| {
-            if (param_index >= evidence.len) invariant("an alias use's evidence does not cover its dictionaries");
-            dict.* = try self.paramDictionary(evidence, param_index, context);
-        }
-        const literals = try self.program.arena.allocator().alloc(Word, scheme.literal_requirements.len);
-        const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(expr_id));
-        if (literal_args.len != literals.len) invariant("an alias use has no literal arguments for its scheme's literal_requirements");
-        for (literal_args, literals) |source, *word| word.* = try self.literalArg(source);
-        try self.alias_scopes.enter(self.allocator, .{ .params = scheme.dictionaries, .requirements = context, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
-        self.env = context.env;
-        try self.push(.leave_alias_scope);
-        try self.push(.{ .forwarded_lookup = .{ .expr = local.expr, .ty = use_ty } });
+        const literals = try arena.alloc(Word, scheme.literal_requirements.len);
+        try self.fillLiteralArgs(null, edge, literals);
+        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        return try self.scopeDeclaration(
+            .{ .local_alias = .{ .scheme = scheme, .lookup = local.expr, .ty = use_ty, .context = context, .literals = literals, .holder = holder } },
+            lexicalWorker(holder),
+            own_types,
+            scheme.dictionaries.len,
+            .{ .descs = &.{}, .literals = literals },
+            .{ .local_use = .{ .evidence = evidence, .context = context, .view = null, .site = self.readingScope() } },
+        );
+    }
+
+    /// Enter the scope of a local scheme alias, `alias`'s, in the scope that
+    /// holds its use. A dictionary still being built is its reserved recipe.
+    fn enterLocalAliasScope(self: *Builder, alias: *Declaration) Allocator.Error!void {
+        const scope = &alias.scope.local_alias;
+        try self.alias_scopes.enter(self.allocator, .{
+            .params = scope.scheme.dictionaries,
+            .requirements = scope.context,
+            .dicts = try self.declarationDictionaries(alias),
+            .literals = scope.literals,
+            .literal_requirements = scope.scheme.literal_requirements,
+            .saved_env = self.env,
+        });
+        self.env = scope.context.env;
     }
 
     /// The function value a use `expr_id` of a local procedure denotes. A
@@ -6797,32 +7031,20 @@ pub const Builder = struct {
         const declaring = self.program.worker(scope_worker).*;
         const per_call_worker = self.program.worker(scope.worker).*;
         const outer_count = declaring.scheme_vars.len;
-        // Built from a declaration context, the procedure's types are read in
-        // its callee's scope, whose dictionaries the evidence of its scheme
-        // can name, and its function value is a dictionary's method, an
-        // immortal composition.
+        // What the use recorded is read in the scope the use stands in, and
+        // what is derived from the procedure's types in the scope that
+        // declares it.
+        const use_site = self.readingScope();
+        const recorded_site = use_site.inView(site);
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
         const saved_scopes = self.alias_scopes.mark();
-        const in_reach = self.alias_scopes.count();
         defer {
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
             self.alias_scopes.leaveTo(saved_scopes);
         }
-        if (scope.declaration != null) {
-            self.env = .{ .module = self.module, .vars = declaring.scheme_vars, .bound = scope.bound };
-            try self.alias_scopes.enter(self.allocator, .{
-                .params = declaring.dictionary_params,
-                .requirements = .{ .module = self.module, .params = if (declaring.dict_scope_params.len == 0) &.{} else declaring.dict_scope_params[0], .env = self.env },
-                .dicts = scope.dicts,
-                .literals = scope.literals,
-                .literal_requirements = if (declaring.literal_scopes.len == 0) &.{} else declaring.literal_scopes[0],
-                .declaration = scope.declaration,
-                .saved_env = self.env,
-            });
-            self.foreign_scopes = in_reach;
-        }
+        if (scope.declaration) |declaration| try self.enterLexicalScope(.{ .declaration = declaration });
         const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ declaring.scheme_vars, scheme.scheme_vars });
         defer self.allocator.free(vars);
         const lambda_ty = self.bodies().exprType(lambda_expr);
@@ -6839,27 +7061,25 @@ pub const Builder = struct {
                 value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
             }
         }
-        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
+        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, recorded_site);
         defer self.allocator.free(own_types);
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
-        const own_descs = try self.descWordsIn(own_types, try self.siteOverrides(context, evidence, site));
-        const dicts = try self.localSchemeDictionaries(scheme, context, evidence, site);
-        // The procedure's own scheme's literal arguments. The declaring
-        // scope's reach it through that scope's table.
-        const declaring_module = self.module;
-        const declaring_view = self.view;
+        const own_descs = try self.descWordsIn(own_types, try self.siteOverrides(context, evidence, recorded_site));
+        // The literal arguments of the procedure's own scheme; the declaring
+        // scope's are in its table.
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
-            self.enterSiteView(site);
-            defer self.leaveSiteView(declaring_module, declaring_view);
+            const declared_site = self.readingScope();
+            defer self.setReadingScope(declared_site);
+            self.setReadingScope(recorded_site);
             try self.fillLiteralArgs(null, use_edge, literals);
-        } else {
-            const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
-            defer self.allocator.free(bound_all);
+        } else if (literals.len != 0) {
+            const bound_all = try std.mem.concat(arena, TypeId, &.{ scope.bound, own_types });
             for (literals, 0..) |*literal, index| {
                 literal.* = try self.composeLiteralThunk(try self.program.literalThunkWorker(callee, bound_all, @intCast(index)), bound_all);
             }
         }
+        const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = own_descs, .literals = literals }, evidence, if (evidence == null) self.readingScope() else use_site, site);
         const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
         const use_bound = try self.allocator.alloc(TypeId, vars.len);
@@ -6902,17 +7122,16 @@ pub const Builder = struct {
 
     /// The types of a generalized-local scope's own variables at a use, from
     /// what the use relates to them (`own_related`): where it relates
-    /// nothing, the use's checked substitution `subst` (read in `site`'s
-    /// view, when there is one), or the variable sealed. Caller frees.
-    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error![]TypeId {
+    /// nothing, the use's checked substitution `subst`, read in `site`, or
+    /// the variable sealed. Caller frees.
+    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ReadingScope) Allocator.Error![]TypeId {
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         errdefer self.allocator.free(own_types);
-        const declaring_module = self.module;
-        const declaring_view = self.view;
         for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
-                self.enterSiteView(site);
-                defer self.leaveSiteView(declaring_module, declaring_view);
+            own_ty.* = ty.get() orelse if (index < subst.len and site.view.types().payloadTag(subst[index]) != .err) blk: {
+                const declared_site = self.readingScope();
+                defer self.setReadingScope(declared_site);
+                self.setReadingScope(site);
                 break :blk try self.convert(subst[index]);
             } else try self.program.converter().sealedScheme(self.module, variable);
         }
@@ -6921,40 +7140,90 @@ pub const Builder = struct {
     }
 
     /// The overrides a generalized-local scope's use gives the types its
-    /// variables take (`evidenceOverrides`), from the use's `evidence` (read
-    /// in `site`'s view, when there is one), or none when checking recorded
-    /// none, whose dictionaries the types determine.
-    fn siteOverrides(self: *Builder, context: ParamContext, evidence: ?[]const static_dispatch.CheckedEvidence, site: ?*const types.ModuleView) Allocator.Error![]const Tables.ScopedOverride {
+    /// variables take (`evidenceOverrides`), from the use's `evidence`, read
+    /// in the scope `site`, or none when checking recorded none, whose
+    /// dictionaries the types determine.
+    fn siteOverrides(self: *Builder, context: ParamContext, evidence: ?[]const static_dispatch.CheckedEvidence, site: ReadingScope) Allocator.Error![]const Tables.ScopedOverride {
         const entries = evidence orelse return &.{};
-        const declaring_module = self.module;
-        const declaring_view = self.view;
-        self.enterSiteView(site);
-        defer self.leaveSiteView(declaring_module, declaring_view);
+        const saved = self.readingScope();
+        defer self.setReadingScope(saved);
+        self.setReadingScope(site);
         return try self.evidenceOverrides(entries, context.params);
     }
 
-    /// The dictionaries of a generalized-local scope at a use whose
-    /// requirements `context` reads at the use's types: from the use's
-    /// `evidence` (read in `site`'s view, when there is one), or, when
-    /// checking recorded none, resolved from those types.
-    fn localSchemeDictionaries(self: *Builder, scheme: lower.LocalScheme, context: ParamContext, evidence: ?[]const static_dispatch.CheckedEvidence, site: ?*const types.ModuleView) Allocator.Error![]Word {
-        const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
-        const declaring_module = self.module;
-        const declaring_view = self.view;
-        for (scheme.dictionaries, dicts) |param_index, *dict| {
-            if (evidence) |entries| {
-                if (param_index >= entries.len) invariant("a local procedure use's evidence does not cover its dictionaries");
-                self.enterSiteView(site);
-                defer self.leaveSiteView(declaring_module, declaring_view);
-                dict.* = try self.paramDictionary(entries, param_index, context);
-            } else {
-                dict.* = try self.derivedParamDictionary(param_index, context);
-            }
-        }
+    /// The dictionaries of the own scheme of a generalized local procedure
+    /// declared in `scope`, at a use whose requirements `context` reads at the
+    /// use's types: from the use's `evidence` (read in `view`, when there is
+    /// one), or, when checking recorded none, resolved from those types.
+    /// Either is read in the scope `site`. They are built in the use's
+    /// declaration context, since one can call local procedures of the
+    /// procedure's body. `own_types` and `words`
+    /// are the use's types of the scheme's variables, with their descriptors
+    /// and the scheme's literal arguments.
+    fn localSchemeDictionaries(self: *Builder, scope: LocalProcScope, scope_id: checked.DispatchScopeId, scheme: lower.LocalScheme, context: ParamContext, own_types: []const TypeId, words: Declaration.Words, evidence: ?[]const static_dispatch.CheckedEvidence, site: ReadingScope, view: ?*const types.ModuleView) Allocator.Error![]const Word {
+        if (scheme.dictionaries.len == 0) return &.{};
+        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = scope.lexical() }, scope.worker, scope.bound, own_types, words, .{ .local_use = .{ .evidence = evidence, .context = context, .view = view, .site = site } });
+        return try self.declarationDictionaries(declaration);
+    }
+
+    /// The declaration context of worker `worker`, the generalized local
+    /// procedure whose own scope is `local`, at one use of it: the declaring
+    /// scope's variables take `outer_bound`, and its own take `own_types`.
+    fn localDeclaration(self: *Builder, local: Declaration.LocalScope, worker: WorkerId, outer_bound: []const TypeId, own_types: []const TypeId, words: Declaration.Words, source: Declaration.Source) Allocator.Error!*Declaration {
+        const bound = try std.mem.concat(self.program.arena.allocator(), TypeId, &.{ outer_bound, own_types });
+        return try self.scopeDeclaration(.{ .local = local }, worker, bound, local.scheme.dictionaries.len, words, source);
+    }
+
+    /// A declaration context of `scope` inside this body's, whose `count`
+    /// dictionaries are not built yet.
+    fn scopeDeclaration(self: *Builder, scope: Declaration.Scope, worker: WorkerId, bound: []const TypeId, count: usize, words: Declaration.Words, source: Declaration.Source) Allocator.Error!*Declaration {
+        const arena = self.program.arena.allocator();
+        const dicts = try arena.alloc(?Word, count);
+        @memset(dicts, null);
+        const building = try arena.alloc(bool, count);
+        @memset(building, false);
+        const declaration = try arena.create(Declaration);
+        declaration.* = .{
+            .serial = self.nextDeclarationSerial(),
+            .worker = worker,
+            .bound = bound,
+            .words = words,
+            .dicts = dicts,
+            .building = building,
+            .source = source,
+            .outer = self.declaration,
+            .scope = scope,
+        };
+        return declaration;
+    }
+
+    fn nextDeclarationSerial(self: *Builder) u32 {
+        defer self.declarations_built += 1;
+        return self.declarations_built;
+    }
+
+    /// Every dictionary of `declaration`, by slot; one still being built is
+    /// its reserved recipe.
+    fn declarationDictionaries(self: *Builder, declaration: *Declaration) Allocator.Error![]const Word {
+        const dicts = try self.program.arena.allocator().alloc(Word, declaration.dicts.len);
+        for (dicts, 0..) |*dict, slot| dict.* = try self.declarationDictionary(declaration, slot);
         return dicts;
     }
 
-    /// The function value of the local procedure the dispatch edge `node_id`
+    /// The scope this body is reading evidence in.
+    fn readingScope(self: *const Builder) ReadingScope {
+        return .{ .module = self.module, .view = self.view, .env = self.env, .foreign_scopes = self.foreign_scopes, .innermost = self.alias_scopes.innermost };
+    }
+
+    fn setReadingScope(self: *Builder, scope: ReadingScope) void {
+        self.module = scope.module;
+        self.view = scope.view;
+        self.env = scope.env;
+        self.foreign_scopes = scope.foreign_scopes;
+        self.alias_scopes.innermost = scope.innermost;
+    }
+
+    /// The function value of the local procedure dispatch edge `node_id`
     /// selected, at the function type `fn_ty`. A method of a type declared
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
@@ -6977,8 +7246,19 @@ pub const Builder = struct {
         return try self.localProcWord(method.local, fn_ty, method.evidence, method.edge, method.subst, site);
     }
 
-    /// The local procedure the dispatch edge `node_id` selected, the module
-    /// declaring it, and the edge's evidence, literal arguments, and substitution of its scheme.
+    /// The declaration context the local procedure dispatch edge `node_id`
+    /// selected is built from here (`localProcDeclaration`).
+    pub fn localMethodDeclaration(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!?*Declaration {
+        const method = try self.localMethod(node_id);
+        const site = self.view;
+        self.enterSiteView(self.program.moduleByKey(method.module));
+        defer self.leaveSiteView(site.index, site);
+        return try self.localProcDeclaration(self.localProcLambda(method.local.expr));
+    }
+
+    /// The local procedure dispatch edge `node_id` selected, the module that
+    /// declares it, and the edge's evidence, literal arguments, and
+    /// substitution of its scheme.
     fn localMethod(self: *Builder, node_id: static_dispatch.EvidenceNodeId) Allocator.Error!struct { module: checked.ModuleId, local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId } {
         const table = self.view.view.static_dispatch_plans;
         const node = table.evidenceNode(node_id);
@@ -7015,40 +7295,465 @@ pub const Builder = struct {
     }
 
     /// The declaration context a function value of the local procedure
-    /// whose lambda is `lambda_expr` is built from: the innermost one being
-    /// built whose callee is the template owning the procedure's site. There
-    /// is none when this body is, or is nested in, that template's body: a
-    /// local procedure named in this body is then this body's own, even
-    /// while it builds the dictionaries of a call of its own procedure.
+    /// whose lambda is `lambda_expr` is built from: the one of the innermost
+    /// scope that declares it (`lexicalScope`). There is none when this
+    /// body is, or is nested in, that scope's body: a local procedure named
+    /// in this body is then this body's own, even while it builds the
+    /// dictionaries of a call of its own procedure.
     fn localProcDeclaration(self: *Builder, lambda_expr: ExprId) Allocator.Error!?*Declaration {
-        const innermost = self.declaration orelse return null;
+        const enclosing = try self.enclosingLocal(lambda_expr);
+        if (enclosing == .none and self.declaration == null) return null;
         const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse return null;
-        var chain = self.worker_id;
-        while (!self.isTemplateWorker(chain, owner)) {
-            switch (self.program.worker(chain).key) {
-                .lambda => |key| chain = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return try self.ownerDeclaration(innermost, owner),
-            }
-        }
-        return null;
+        return switch (try self.lexicalScope(.{ .reached = owner }, enclosing)) {
+            .worker => null,
+            .declaration => |declaration| declaration,
+        };
     }
 
-    /// The declaration context of an instance of template `owner` for the
-    /// local procedure a slot of `innermost` reaches. A caller building the
-    /// dictionaries of a call of `owner` has that instance's context. A
-    /// captured codec requirement of `owner`'s scheme can also be handed on
-    /// to a scheme whose body instantiates `owner`, and from there outward,
-    /// so its codec is built by a caller of that scheme: the instance is
-    /// then the one reached by entering, from the slot being built, each
-    /// edge that handed the requirement on (`forwardedDeclaration`).
-    fn ownerDeclaration(self: *Builder, innermost: *Declaration, owner: TemplateKey) Allocator.Error!*Declaration {
+    /// The generalized local whose body declares the local procedure whose
+    /// lambda is `lambda_expr`, or none where it stands in no generalized
+    /// local but its own scheme's.
+    fn enclosingLocal(self: *Builder, lambda_expr: ExprId) Allocator.Error!EnclosingLocal {
+        const site_index = (try self.program.nestedProcSite(self.module, lambda_expr)) orelse
+            invariant("a local procedure has no nested procedure site");
+        return try self.program.enclosingLocal(self.view, self.view.view.nested_proc_sites.sites.items()[site_index]);
+    }
+
+    /// Where `lexicalScope` looks for a scope.
+    const ScopeSearch = union(enum) {
+        /// Among the scopes of this template that this body is nested in or
+        /// a dictionary being built instantiates (`reachedScope`).
+        reached: TemplateKey,
+        /// Among this scope and those that enclose it (`enclosingScope`).
+        within: LexicalScope,
+    };
+
+    /// The scope of generalized local `wanted`, or for none the scope of the
+    /// template, as `search` finds it.
+    ///
+    /// A type declared in a function body can be used outside a generalized
+    /// local that encloses its declaration: its context names only the
+    /// enclosing functions whose variables it depends on (design.md
+    /// "Body-Local Type Context"), and a value or a requirement naming the
+    /// type goes wherever those are in scope. So `wanted` can be a local
+    /// that nothing found instantiates, when nothing read in it names a
+    /// variable of its own. Each such local gets a context (`unenteredScope`)
+    /// inside the innermost scope that is found.
+    fn lexicalScope(self: *Builder, search: ScopeSearch, wanted: EnclosingLocal) Allocator.Error!LexicalScope {
+        const scopes = self.view.view.checked_procedure_templates.dispatch_scopes.items();
+        var unentered: std.ArrayList(checked.DispatchScopeId) = .empty;
+        defer unentered.deinit(self.allocator);
+        var at = wanted;
+        var scope = while (true) {
+            const found = switch (search) {
+                .reached => |owner| try self.reachedScope(owner, at),
+                .within => |inner| try self.enclosingScope(inner, at),
+            };
+            if (found) |reached| break reached;
+            const scope_id = at.get() orelse invariant("a local procedure's function value is built outside its declaring body with no declaration context");
+            try unentered.append(self.allocator, scope_id);
+            at = scopes[@backingInt(scope_id)].parent;
+        };
+        while (unentered.pop()) |scope_id| {
+            const declaration = try self.unenteredScope(scope, scope_id);
+            scope = .{ .declaration = declaration };
+        }
+        return scope;
+    }
+
+    /// The scope of template `owner`'s generalized local `enclosing`, or its
+    /// own scope for none, where this body is nested in it or a dictionary
+    /// being built instantiates it. A caller building the dictionaries of a
+    /// call has the callee's context. A captured codec requirement of a
+    /// scheme can also be handed on to a scheme whose body instantiates the
+    /// scope, and from there outward, so its codec is built by a caller of
+    /// that scheme: the instance is then the one reached by entering, from
+    /// the slot being built, each edge that handed the requirement on
+    /// (`forwardedDeclaration`). A slot of a local procedure's use is built
+    /// inside the slot the use stands in, whose requirement is followed
+    /// when the use's own reaches no instance.
+    fn reachedScope(self: *Builder, owner: TemplateKey, enclosing: EnclosingLocal) Allocator.Error!?LexicalScope {
+        var chain = self.worker_id;
+        while (true) {
+            if (try self.isScopeOf(chain, owner, enclosing)) return .{ .worker = chain };
+            switch (self.program.worker(chain).key) {
+                .lambda => |key| chain = key.outer,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => break,
+            }
+        }
+        const innermost = self.declaration orelse return null;
         var next: ?*Declaration = innermost;
         while (next) |declaration| : (next = declaration.outer) {
-            if (declaration.scope == .procedure and self.isTemplateWorker(declaration.worker, owner)) return declaration;
+            if (try self.isDeclarationOf(declaration, owner, enclosing)) return .{ .declaration = declaration };
         }
-        var current = innermost;
-        while (current.scope != .procedure or !self.isTemplateWorker(current.worker, owner)) current = try self.forwardedDeclaration(current);
-        return current;
+        var slot = innermost;
+        while (true) {
+            var current = slot;
+            while (try self.forwardedDeclaration(current)) |forwarded| : (current = forwarded) {
+                if (try self.isDeclarationOf(forwarded, owner, enclosing)) return .{ .declaration = forwarded };
+            }
+            slot = switch (slot.source) {
+                .local_use => slot.outer orelse return null,
+                .call, .frame, .restored, .forwarded => return null,
+            };
+        }
+    }
+
+    /// Whether worker `id` is template `owner`'s, or for an `enclosing`
+    /// generalized local, that local's.
+    fn isScopeOf(self: *Builder, id: WorkerId, owner: TemplateKey, enclosing: EnclosingLocal) Allocator.Error!bool {
+        const scope_id = enclosing.get() orelse return self.isTemplateWorker(id, owner);
+        return switch (self.program.worker(id).key) {
+            .lambda => |key| key.module == owner.module and if (try self.program.localScope(key.module, key.expr)) |own| own == scope_id else false,
+            .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
+        };
+    }
+
+    /// Whether `declaration` is a context of the scope `isScopeOf` tests for.
+    fn isDeclarationOf(self: *Builder, declaration: *const Declaration, owner: TemplateKey, enclosing: EnclosingLocal) Allocator.Error!bool {
+        return switch (declaration.scope) {
+            .procedure, .local => try self.isScopeOf(declaration.worker, owner, enclosing),
+            .alias, .local_alias => false,
+        };
+    }
+
+    /// The scope of generalized local `scope_id`, declared in `outer`, where
+    /// nothing instantiates it. The local's scheme quantifies its own
+    /// variables, which are sealed here and whose dictionaries and literal
+    /// arguments nothing reads, and any variable of an enclosing function its
+    /// type names, which keeps the type, dictionaries and literal arguments
+    /// it has in `outer`.
+    fn unenteredScope(self: *Builder, outer: LexicalScope, scope_id: checked.DispatchScopeId) Allocator.Error!*Declaration {
+        const known = switch (outer) {
+            .worker => self.unentered_scopes.get(scope_id),
+            .declaration => |declaration| declaration.unentered.get(scope_id),
+        };
+        if (known) |declaration| return declaration;
+        const arena = self.program.arena.allocator();
+        const saved = self.readingScope();
+        defer self.setReadingScope(saved);
+        const templates = self.view.view.checked_procedure_templates;
+        const record = &templates.dispatch_scopes.items()[@backingInt(scope_id)];
+        const expr = record.checked_expr;
+        const lambda_expr = self.localProcLambda(expr);
+        const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse invariant("a generalized local is declared in no template");
+        const template = &templates.templates.items()[@backingInt(owner.template)];
+        const scheme = try self.localScheme(scope_id);
+        const outer_worker = lexicalWorker(outer);
+        const outer_bound = try self.lexicalBound(outer);
+        self.env = .{ .module = self.module, .vars = self.program.worker(outer_worker).scheme_vars, .bound = outer_bound };
+        const own_types = try self.unenteredTypes(self.bodies().exprType(lambda_expr), scheme);
+        const literals = try self.unenteredLiterals(outer, template, record, scheme);
+        const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(expr), try self.program.siteCaptures(self.module, expr));
+        const declaration = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, own_types, .{ .descs = try self.descWords(own_types), .literals = literals }, .forwarded);
+        for (scheme.dictionaries, declaration.dicts) |param, *dict| dict.* = try self.unenteredDictionary(outer, template, record, &scheme.params[param]);
+        switch (outer) {
+            .worker => try self.unentered_scopes.put(self.allocator, scope_id, declaration),
+            .declaration => |enclosing| try enclosing.unentered.put(arena, scope_id, declaration),
+        }
+        return declaration;
+    }
+
+    /// The types of the variables of `scheme`, of root type `checked_ty`, in
+    /// a scope nothing instantiates, declared in the entered one: an
+    /// enclosing function's keeps its type there, and the scheme's own seal.
+    fn unenteredTypes(self: *Builder, checked_ty: checked.CheckedTypeId, scheme: lower.LocalScheme) Allocator.Error![]TypeId {
+        const own_types = try self.program.arena.allocator().alloc(TypeId, scheme.scheme_vars.len);
+        for (own_types, scheme.scheme_vars) |*own_ty, variable| {
+            own_ty.* = self.env.lookup(self.module, variable) orelse try self.program.converter().sealedScheme(self.module, variable);
+        }
+        try self.resolveOwnKinds(checked_ty, scheme, own_types);
+        return own_types;
+    }
+
+    /// The literal arguments of `scheme` in the scope `record` of `template`,
+    /// declared in `outer`, that nothing instantiates: those of an enclosing
+    /// function are its own, and nothing reads the others.
+    fn unenteredLiterals(self: *Builder, outer: LexicalScope, template: *const checked.CheckedProcedureTemplate, record: *const checked.DispatchRefScope, scheme: lower.LocalScheme) Allocator.Error![]const Word {
+        const templates = self.view.view.checked_procedure_templates;
+        const literals = try self.program.arena.allocator().alloc(Word, scheme.literal_requirements.len);
+        for (scheme.literal_requirements, literals) |*requirement, *literal| {
+            literal.* = if (templates.enclosingLiteralRequirement(template, record, requirement)) |index|
+                try self.lexicalLiteral(outer, index)
+            else
+                try self.unreadLiteralArg();
+        }
+        return literals;
+    }
+
+    /// The dictionary of requirement `param` of the scope `record` of
+    /// `template`, declared in `outer`, that nothing instantiates: an
+    /// enclosing function's is its own, and nothing reads any other.
+    fn unenteredDictionary(self: *Builder, outer: LexicalScope, template: *const checked.CheckedProcedureTemplate, record: *const checked.DispatchRefScope, param: *const static_dispatch.EvidenceParamRecord) Allocator.Error!Word {
+        if (self.view.view.checked_procedure_templates.enclosingEvidenceParam(template, record, param)) |index| return try self.lexicalDictionary(outer, index);
+        return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{});
+    }
+
+    /// Enter the scope of local scheme alias `scope_id`, declared in the
+    /// entered scope `outer`, as `unenteredScope` instantiates a local
+    /// procedure's: an edge in it hands on a requirement of a function
+    /// around the alias, which no use of the alias instantiates.
+    fn enterUnenteredAlias(self: *Builder, outer: LexicalScope, scope_id: checked.DispatchScopeId) Allocator.Error!void {
+        const record = &self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
+        const template = self.lexicalTemplate(outer);
+        const scheme = try self.localScheme(scope_id);
+        const own_types = try self.unenteredTypes(self.bodies().exprType(record.checked_expr), scheme);
+        const literals = try self.unenteredLiterals(outer, template, record, scheme);
+        const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
+        for (scheme.dictionaries, dicts) |param, *dict| dict.* = try self.unenteredDictionary(outer, template, record, &scheme.params[param]);
+        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        try self.alias_scopes.enter(self.allocator, .{
+            .params = scheme.dictionaries,
+            .requirements = context,
+            .dicts = dicts,
+            .literals = literals,
+            .literal_requirements = scheme.literal_requirements,
+            .saved_env = self.env,
+        });
+        self.env = context.env;
+    }
+
+    /// The template whose body `scope` is, or is declared in.
+    fn lexicalTemplate(self: *Builder, scope: LexicalScope) *const checked.CheckedProcedureTemplate {
+        var at = scope;
+        const root = while (true) switch (at) {
+            .worker => |id| switch (self.program.worker(id).key) {
+                .lambda => |key| at = .{ .worker = key.outer },
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => break id,
+            },
+            .declaration => |declaration| switch (declaration.scope) {
+                .procedure => break declaration.worker,
+                .local => |local| at = local.outer,
+                .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+            },
+        };
+        const key = switch (self.program.worker(root).key) {
+            .template => |key| key,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a scope handing a requirement on is declared in no template"),
+        };
+        return &self.program.module(key.module).view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
+    }
+
+    /// The local scheme alias whose scope `scope` is, or null for a local
+    /// procedure's scope or a template's own.
+    fn localAliasScope(self: *Builder, scope: EnclosingLocal) ?checked.DispatchScopeId {
+        const scope_id = scope.get() orelse return null;
+        return switch (self.bodies().exprDataKind(self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].checked_expr)) {
+            .lambda, .closure => null,
+            .lookup_local, .lookup_external, .lookup_required => scope_id,
+            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a generalized local is neither a procedure nor an alias"),
+        };
+    }
+
+    /// The dictionary of evidence parameter `index`, whose depth counts from
+    /// `scope` outward.
+    fn lexicalDictionary(self: *Builder, scope: LexicalScope, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        var at = scope;
+        var depth = index.depth;
+        while (true) switch (at) {
+            .worker => |id| {
+                const own: static_dispatch.EvidenceChainIndex = .{ .depth = @intCast(self.currentWorker().dict_scopes.len - self.program.worker(id).dict_scopes.len + depth), .index = index.index };
+                return (try self.workerDictionaryIfAny(own)) orelse try self.sealedWorkerDictionary(own);
+            },
+            .declaration => |declaration| switch (declaration.scope) {
+                .procedure => {
+                    if (depth != 0) invariant("a requirement names a scope outside its template");
+                    const worker = self.program.worker(declaration.worker);
+                    if (std.mem.findScalar(u32, worker.dictionary_params, index.index)) |slot| return try self.declarationDictionary(declaration, slot);
+                    const param = worker.dict_scope_params[0][index.index];
+                    try self.materializeDeclarationTypes(declaration);
+                    return try self.paramDictionaryFromType(param, .{ .module = worker.module, .vars = worker.scheme_vars, .bound = declaration.bound });
+                },
+                .local => |local| {
+                    if (depth == 0) return try self.declarationDictionary(declaration, index.index);
+                    depth -= 1;
+                    at = local.outer;
+                },
+                .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+            },
+        };
+    }
+
+    /// The literal argument of literal requirement `index`, whose depth
+    /// counts from `scope` outward.
+    fn lexicalLiteral(self: *Builder, scope: LexicalScope, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        var at = scope;
+        var depth = index.depth;
+        while (true) switch (at) {
+            .worker => |id| return try self.workerLiteral(self.currentWorker().literal_scopes.len - self.program.worker(id).literal_scopes.len + depth, index.index),
+            .declaration => |declaration| {
+                if (depth == 0) return (try self.declarationWords(declaration)).literals[index.index];
+                depth -= 1;
+                at = switch (declaration.scope) {
+                    .procedure => invariant("a literal requirement names a scope outside its template"),
+                    .local => |local| local.outer,
+                    .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+                };
+            },
+        };
+    }
+
+    fn lexicalWorker(scope: LexicalScope) WorkerId {
+        return switch (scope) {
+            .worker => |id| id,
+            .declaration => |declaration| declaration.worker,
+        };
+    }
+
+    /// The types of the variables of `scope`, in this body's variables.
+    fn lexicalBound(self: *Builder, scope: LexicalScope) Allocator.Error![]const TypeId {
+        return switch (scope) {
+            .worker => |id| (try self.program.scopeEnv(id)).bound,
+            .declaration => |declaration| blk: {
+                try self.materializeDeclarationTypes(declaration);
+                break :blk declaration.bound;
+            },
+        };
+    }
+
+    /// The scope of generalized local `wanted`, or of the template for none,
+    /// among `scope` and the scopes that enclose it, if it is one of them.
+    fn enclosingScope(self: *Builder, scope: LexicalScope, wanted: EnclosingLocal) Allocator.Error!?LexicalScope {
+        var at = scope;
+        while (true) switch (at) {
+            .worker => |id| switch (self.program.worker(id).key) {
+                .lambda => |key| {
+                    if (wanted.get()) |scope_id| if (try self.program.localScope(key.module, key.expr)) |own| if (own == scope_id) return at;
+                    at = .{ .worker = key.outer };
+                },
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return if (wanted == .none) at else null,
+            },
+            .declaration => |declaration| switch (declaration.scope) {
+                .procedure => return if (wanted == .none) at else null,
+                .local => |local| {
+                    if (wanted.get()) |scope_id| if (local.id == scope_id) return at;
+                    at = local.outer;
+                },
+                .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+            },
+        };
+    }
+
+    /// The type table of `scope`, whose words are its own inputs after the
+    /// table of the scope declaring it, or null for a scope without inputs.
+    fn lexicalTable(self: *Builder, scope: LexicalScope) Allocator.Error!?Word {
+        const arena = self.program.arena.allocator();
+        var inner: std.ArrayList(*Declaration) = .empty;
+        defer inner.deinit(self.allocator);
+        var at = scope;
+        var table: ?Word = while (true) switch (at) {
+            .worker => |id| break try self.scopeTableWord(id),
+            .declaration => |declaration| {
+                try inner.append(self.allocator, declaration);
+                switch (declaration.scope) {
+                    .procedure => break null,
+                    .local => |local| at = local.outer,
+                    .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+                }
+            },
+        };
+        while (inner.pop()) |declaration| {
+            const dicts = try self.declarationDictionaries(declaration);
+            const words = try self.declarationWords(declaration);
+            const own = try std.mem.concat(arena, Word, &.{ words.descs, dicts, words.literals });
+            const inputs = switch (declaration.scope) {
+                .procedure => own,
+                .local => try self.lambdaInputs(declaration.worker, table, own),
+                .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+            };
+            table = if (inputs.len == 0) null else try self.tableWord(declaration.worker, inputs);
+        }
+        return table;
+    }
+
+    /// Enter `scope` and the scopes that enclose it, outermost first, as the
+    /// scopes this body's reads name, in their module and at their types. No
+    /// scope of this body's own is in reach inside them.
+    fn enterLexicalScope(self: *Builder, scope: LexicalScope) Allocator.Error!void {
+        const module = self.program.worker(lexicalWorker(scope)).module;
+        self.module = module;
+        self.view = self.program.module(module);
+        try self.view.bodies().demandIndex();
+        self.foreign_scopes = self.alias_scopes.count();
+        var inner: std.ArrayList(*Declaration) = .empty;
+        defer inner.deinit(self.allocator);
+        var at = scope;
+        while (true) switch (at) {
+            .worker => |id| {
+                try self.enterWorkerScopes(id);
+                break;
+            },
+            .declaration => |declaration| {
+                try inner.append(self.allocator, declaration);
+                switch (declaration.scope) {
+                    .procedure => break,
+                    .local => |local| at = local.outer,
+                    .alias, .local_alias => invariant("an alias's scope declares a local procedure"),
+                }
+            },
+        };
+        while (inner.pop()) |declaration| {
+            const bound = try self.lexicalBound(.{ .declaration = declaration });
+            const words = try self.declarationWords(declaration);
+            const worker = self.program.worker(declaration.worker).*;
+            self.env = .{ .module = module, .vars = worker.scheme_vars, .bound = bound };
+            try self.alias_scopes.enter(self.allocator, .{
+                .params = switch (declaration.scope) {
+                    .procedure => worker.dictionary_params,
+                    .local => |local| local.scheme.dictionaries,
+                    .alias, .local_alias => unreachable, // the walk outward admits no alias's scope
+                },
+                .requirements = .{ .module = module, .params = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0], .env = self.env },
+                .dicts = &.{},
+                .literals = words.literals,
+                .literal_requirements = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0],
+                .declaration = declaration,
+                .saved_env = self.env,
+            });
+        }
+    }
+
+    /// Enter the scopes of `id`, a worker of this worker's chain, outermost
+    /// first, their dictionaries and literal arguments the ones this body
+    /// received.
+    fn enterWorkerScopes(self: *Builder, id: WorkerId) Allocator.Error!void {
+        const arena = self.program.arena.allocator();
+        const own = self.currentWorker().*;
+        const target = self.program.worker(id).*;
+        self.env = (try self.program.scopeEnv(id)).*;
+        // A scope's inputs follow those of the scopes inside it, so the
+        // outermost scope's are the last.
+        var dict_end: usize = 0;
+        for (own.dict_scopes) |dicts| dict_end += dicts.len;
+        var literal_end: usize = 0;
+        for (own.literal_scopes) |literals| literal_end += literals.len;
+        var index = target.dict_scopes.len;
+        while (index > 0) {
+            index -= 1;
+            const dicts = try arena.alloc(Word, target.dict_scopes[index].len);
+            dict_end -= dicts.len;
+            for (dicts, dict_end..) |*dict, position| dict.* = try self.dictInputWord(position);
+            const literals = try arena.alloc(Word, target.literal_scopes[index].len);
+            literal_end -= literals.len;
+            for (literals, literal_end..) |*literal, position| literal.* = try self.literalInputWord(position);
+            try self.alias_scopes.enter(self.allocator, .{
+                .params = target.dict_scopes[index],
+                .requirements = .{ .module = target.module, .params = target.dict_scope_params[index], .env = self.env },
+                .dicts = dicts,
+                .literals = literals,
+                .literal_requirements = target.literal_scopes[index],
+                .saved_env = self.env,
+            });
+        }
+    }
+
+    /// The lambda of local procedure expression `expr`.
+    fn localProcLambda(self: *Builder, expr: ExprId) ExprId {
+        return switch (self.bodies().exprDataKind(expr)) {
+            .lambda => expr,
+            .closure => self.bodies().exprDataOf(expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+        };
     }
 
     /// The template owning the site of the local procedure whose lambda is
@@ -7074,21 +7779,23 @@ pub const Builder = struct {
     /// The declaration context of the instance the edge handing on the
     /// captured requirement `declaration` is building a slot for
     /// instantiates in its callee's body, the edge checking recorded
-    /// (`EvidenceParamRecord.forwarded`). The edge is read in the callee's
-    /// scope at the context's types, whose dictionaries are the context's,
-    /// so a dictionary the edge hands on from that scope is adapted to the
-    /// interface the instance's requirement names (design.md "Sealed Result
-    /// Rows"). The instance's own slot for the requirement is the slot being
-    /// built, which it reads as the reserved recipe.
-    fn forwardedDeclaration(self: *Builder, declaration: *Declaration) Allocator.Error!*Declaration {
+    /// (`EvidenceParamRecord.forwarded`), or null where the callee's body
+    /// hands the requirement on to nothing. The edge is read in the scope
+    /// holding it at the context's types, whose dictionaries are the
+    /// context's, so a dictionary the edge hands on from that scope is
+    /// adapted to the interface the instance's requirement names (design.md
+    /// "Sealed Result Rows"). The instance's own slot for the requirement is
+    /// the slot being built, which it reads as the reserved recipe.
+    fn forwardedDeclaration(self: *Builder, declaration: *Declaration) Allocator.Error!?*Declaration {
         const param = declaration.reading orelse invariant("a declaration context builds no slot for the local procedure reached from it");
         for (declaration.forwards.items) |forward| {
             if (forward.param == param) return forward.declaration;
         }
         try self.materializeDeclarationTypes(declaration);
         const arena = self.program.arena.allocator();
-        switch (declaration.scope) {
-            .procedure => {},
+        const params = switch (declaration.scope) {
+            .procedure => self.templateParamContext(declaration.worker, declaration.bound).params,
+            .local => |local| local.scheme.params,
             // The alias chain's first scope hands the requirement on through
             // each alias's forwarded lookup to the procedure it reaches.
             .alias => |alias| {
@@ -7105,118 +7812,167 @@ pub const Builder = struct {
                 });
                 return try self.recordForwardedDeclaration(declaration, param, .{ .callee = declaration.worker, .instance = instance, .param = try self.aliasChainParam(alias.first, param) });
             },
-        }
-        const context = self.templateParamContext(declaration.worker, declaration.bound);
-        if (param >= context.params.len) invariant("a declaration context's slot names a parameter its scheme does not have");
-        const worker = self.program.worker(declaration.worker).*;
-        const words = try self.declarationWords(declaration);
-        const saved_module = self.module;
-        const saved_view = self.view;
-        const saved_env = self.env;
-        const saved_foreign = self.foreign_scopes;
+            // The alias's scope hands the requirement on through its
+            // forwarded lookup.
+            .local_alias => |alias| {
+                const saved = self.readingScope();
+                const saved_scopes = self.alias_scopes.mark();
+                defer {
+                    self.alias_scopes.leaveTo(saved_scopes);
+                    self.setReadingScope(saved);
+                }
+                self.setReadingScope(declaration.source.local_use.site);
+                try self.enterLocalAliasScope(declaration);
+                return try self.forwardedUse(declaration, param, alias.holder, alias.lookup, alias.ty, self.aliasLookupParam(self.module, alias.lookup, param));
+            },
+        };
+        if (param >= params.len) invariant("a declaration context's slot names a parameter its scheme does not have");
+        const forwarded = params[param].forwarded;
+        if (forwarded.edge == .none) return null;
+        const saved = self.readingScope();
         const saved_scopes = self.alias_scopes.mark();
-        const in_reach = self.alias_scopes.count();
         defer {
-            self.module = saved_module;
-            self.view = saved_view;
-            self.env = saved_env;
-            self.foreign_scopes = saved_foreign;
             self.alias_scopes.leaveTo(saved_scopes);
+            self.setReadingScope(saved);
         }
         // The instance is composed in full, whatever frame reads it.
-        self.module = context.module;
-        self.view = self.program.module(context.module);
-        try self.view.bodies().demandIndex();
-        self.env = context.env;
-        try self.alias_scopes.enter(self.allocator, .{
-            .params = worker.dictionary_params,
-            .requirements = context,
-            .dicts = &.{},
-            .literals = words.literals,
-            .literal_requirements = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0],
-            .declaration = declaration,
-            .saved_env = self.env,
-        });
-        self.foreign_scopes = in_reach;
-        // The requirement is handed on edge by edge, through the local
-        // procedures of the body it is handed on in, each of whose scopes is
-        // entered at the edge into it, up to the procedure the last edge
-        // instantiates.
-        var params = context.params;
-        var at = param;
-        var outer_vars: []const checked.CheckedTypeId = worker.scheme_vars;
-        var outer_bound: []const TypeId = declaration.bound;
-        const reached: ForwardingTarget = while (true) {
-            if (at >= params.len) invariant("a forwarded requirement names a parameter its scope does not have");
-            const requirement = params[at];
-            if (requirement.source != .scheme_requirement) invariant("a local procedure of another body was reached from a requirement that is no captured codec requirement");
-            switch (requirement.forwarded.edge) {
-                .none => invariant("a captured codec requirement handed on to another scheme recorded no edge"),
-                .use => |expr| {
-                    const use: ExprId = @fromBackingInt(@backingInt(expr));
-                    const resolved = self.bodies().resolvedRef(use) orelse invariant("a forwarding edge's use resolves to nothing");
-                    const evidence = self.view.view.static_dispatch_plans.siteEvidence(use) orelse invariant("a forwarding edge's use has no evidence");
-                    // The use's function type, as its parent reads it; the
-                    // destinations this body's lowering records are another body's.
-                    const use_ty = if (self.bodies().rowCoercion(use)) |wide| try self.convert(wide) else try self.exprType(use);
-                    switch (self.resolvedRef(resolved).ref) {
-                        inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
-                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }), .param = requirement.forwarded.callee_param },
-                            // The requirement reaches the procedure the
-                            // alias chain forwards to through each alias's
-                            // forwarded lookup.
-                            .alias => |alias| break .{
-                                .callee = alias.target,
-                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
-                                .param = try self.aliasChainParam(self.callableEvalAliasStep(alias.module, alias.template), requirement.forwarded.callee_param),
-                            },
-                            .callable_eval => invariant("a forwarding edge's use names a computed callable, which has no scheme to hand a requirement on to"),
-                        },
-                        .local_proc => |local| {
-                            // A local alias's chain reaches a procedure, as a
-                            // top-level alias's does.
-                            if (local.is_alias) {
-                                const first = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
-                                const target = try self.aliasChainTarget(first);
-                                break .{
-                                    .callee = target,
-                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
-                                    .param = try self.aliasChainParam(first, requirement.forwarded.callee_param),
-                                };
-                            }
-                            const entered = try self.enterForwardingLocalScope(local, use, use_ty, evidence, outer_vars, outer_bound);
-                            params = entered.params;
-                            outer_vars = entered.vars;
-                            outer_bound = entered.bound;
-                            at = requirement.forwarded.callee_param;
-                        },
-                        .platform_required_proc, .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("a forwarding edge's use names no procedure"),
-                    }
-                },
-                .node => |node_id| {
-                    const table = self.view.view.static_dispatch_plans;
-                    const node = table.evidenceNode(node_id);
-                    const callee = try self.methodTargetWorker(node.target);
-                    switch (node.instantiation) {
-                        // The edge instantiated the scope of the alias the
-                        // method is bound to, whose chain reaches the target.
-                        .alias => break .{
-                            .callee = callee,
-                            .instance = try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
-                            .param = try self.aliasChainParam(self.aliasTargetFirstStep(node), requirement.forwarded.callee_param),
-                        },
-                        .monomorphic, .callable, .derived_from_callable => {},
-                    }
-                    const nested = switch (node.nested) {
-                        .resolved => table.nestedEvidence(node),
-                        .from_callable, .recursive, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
-                    };
-                    const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
-                    break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = requirement.forwarded.callee_param };
-                },
-            }
+        self.module = self.program.worker(declaration.worker).module;
+        self.view = self.program.module(self.module);
+        // The requirement names no variable of a local between the scheme that
+        // captured it and the edge.
+        const alias_scope = self.localAliasScope(forwarded.scope);
+        const holder = try self.lexicalScope(.{ .within = .{ .declaration = declaration } }, if (alias_scope) |scope_id|
+            self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].parent
+        else
+            forwarded.scope);
+        try self.enterLexicalScope(holder);
+        if (alias_scope) |scope_id| try self.enterUnenteredAlias(holder, scope_id);
+        const reached: ForwardingTarget = switch (forwarded.edge) {
+            .none => unreachable, // returned above
+            .use => |expr| {
+                const use: ExprId = @fromBackingInt(@backingInt(expr));
+                // The use's function type, as its parent reads it; the
+                // destinations this body's lowering records are another body's.
+                const use_ty = if (self.bodies().rowCoercion(use)) |wide| try self.convert(wide) else try self.exprType(use);
+                return try self.forwardedUse(declaration, param, holder, use, use_ty, forwarded.callee_param);
+            },
+            .node => |node_id| blk: {
+                const table = self.view.view.static_dispatch_plans;
+                const node = table.evidenceNode(node_id);
+                if (node.target.kind == .local_proc) {
+                    const method = try self.localMethod(node_id);
+                    return try self.forwardedLocalDeclaration(declaration, param, holder, method.local, .{
+                        .edge = .{ .node = node_id },
+                        .ty = (try self.instantiationCallable(node.instantiation)) orelse invariant("a dispatch edge handing a requirement on instantiates no scheme"),
+                        .subst = method.subst,
+                        .evidence = method.evidence orelse invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
+                        .param = forwarded.callee_param,
+                    });
+                }
+                const callee = try self.methodTargetWorker(node.target);
+                switch (node.instantiation) {
+                    // The edge instantiated the scope of the alias the
+                    // method is bound to, whose chain reaches the target.
+                    .alias => break :blk .{
+                        .callee = callee,
+                        .instance = try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
+                        .param = try self.aliasChainParam(self.aliasTargetFirstStep(node), forwarded.callee_param),
+                    },
+                    .monomorphic, .callable, .derived_from_callable => {},
+                }
+                const nested = switch (node.nested) {
+                    .resolved => table.nestedEvidence(node),
+                    .from_callable, .recursive, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
+                };
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                break :blk .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = forwarded.callee_param };
+            },
         };
         return try self.recordForwardedDeclaration(declaration, param, reached);
+    }
+
+    /// The declaration context of the procedure the lookup `lookup`, at
+    /// function type `use_ty` in the entered scope `holder`, instantiates
+    /// where it hands slot `param` of `declaration` on as parameter
+    /// `lookup_param` of the scheme it names, recorded as entered from that
+    /// slot. A lookup of a local alias hands the requirement on to the
+    /// alias's scope, whose own lookup, at the same type, hands it on in
+    /// turn. That scope stays entered for the caller to leave.
+    fn forwardedUse(self: *Builder, declaration: *Declaration, param: u32, holder: LexicalScope, lookup: ExprId, use_ty: TypeId, lookup_param: u32) Allocator.Error!*Declaration {
+        var use = lookup;
+        var callee_param = lookup_param;
+        while (true) {
+            const resolved = self.bodies().resolvedRef(use) orelse invariant("a forwarding edge's use resolves to nothing");
+            const evidence = self.view.view.static_dispatch_plans.siteEvidence(use) orelse invariant("a forwarding edge's use has no evidence");
+            const subst = self.siteSubstitution(use);
+            const reached: ForwardingTarget = switch (self.resolvedRef(resolved).ref) {
+                inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
+                    .worker => |id| .{ .callee = id, .instance = try self.callInstanceAt(id, subst, evidence, use_ty, .{ .use = use }), .param = callee_param },
+                    // The requirement reaches the procedure the alias
+                    // chain forwards to through each alias's forwarded
+                    // lookup.
+                    .alias => |alias| .{
+                        .callee = alias.target,
+                        .instance = try self.aliasUseInstance(alias, subst, evidence, use_ty, .{ .use = use }),
+                        .param = try self.aliasChainParam(self.callableEvalAliasStep(alias.module, alias.template), callee_param),
+                    },
+                    .callable_eval => invariant("a forwarding edge's use names a computed callable, which has no scheme to hand a requirement on to"),
+                },
+                .local_proc => |local| {
+                    if (!local.is_alias) return try self.forwardedLocalDeclaration(declaration, param, holder, local, .{ .edge = .{ .use = use }, .ty = use_ty, .subst = subst, .evidence = evidence, .param = callee_param });
+                    const alias = try self.localAliasDeclaration(holder, local, use_ty, subst, evidence, .{ .use = use });
+                    alias.outer = declaration;
+                    try self.enterLocalAliasScope(alias);
+                    use = local.expr;
+                    callee_param = self.aliasLookupParam(self.module, use, callee_param);
+                    continue;
+                },
+                .platform_required_proc, .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("a forwarding edge's use names no procedure"),
+            };
+            return try self.recordForwardedDeclaration(declaration, param, reached);
+        }
+    }
+
+    /// An edge that instantiates a generalized local procedure and hands a
+    /// requirement on to its parameter `param`: the function type it uses
+    /// the procedure at, the types it gives the variables of the procedure's
+    /// scheme, and its evidence for the scheme's requirements.
+    const ForwardingLocalUse = struct {
+        edge: checked.LiteralEdge,
+        ty: TypeId,
+        subst: []const checked.CheckedTypeId,
+        evidence: []const static_dispatch.CheckedEvidence,
+        param: u32,
+    };
+
+    /// The declaration context of generalized local procedure `local` at its
+    /// use `use` in the entered scope `holder`, recorded as entered from slot
+    /// `param` of `declaration`.
+    fn forwardedLocalDeclaration(self: *Builder, declaration: *Declaration, param: u32, holder: LexicalScope, local: checked.LocalProcedureBinding, use: ForwardingLocalUse) Allocator.Error!*Declaration {
+        const arena = self.program.arena.allocator();
+        const lambda_expr = self.localProcLambda(local.expr);
+        const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse
+            invariant("a local procedure that hands a captured requirement on has no scope of its own");
+        const scheme = try self.localScheme(scope_id);
+        const outer = try self.lexicalScope(.{ .within = holder }, self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)].parent);
+        const outer_worker = lexicalWorker(outer);
+        const outer_bound = try self.lexicalBound(outer);
+        const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ self.program.worker(outer_worker).scheme_vars, scheme.scheme_vars });
+        defer self.allocator.free(vars);
+        const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, outer_bound, use.ty);
+        defer self.allocator.free(relation.related);
+        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], use.subst, self.readingScope());
+        defer self.allocator.free(own_types);
+        const literals = try arena.alloc(Word, scheme.literal_requirements.len);
+        try self.fillLiteralArgs(null, use.edge, literals);
+        const worker = try self.declaredLambdaWorker(outer_worker, lambda_expr, self.bodies().exprType(local.expr), try self.program.siteCaptures(self.module, local.expr));
+        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const forwarded = try self.localDeclaration(.{ .id = scope_id, .scheme = scheme, .outer = outer }, worker, outer_bound, own_types, .{ .descs = try self.descWords(own_types), .literals = literals }, .{ .local_use = .{ .evidence = use.evidence, .context = context, .view = null, .site = self.readingScope() } });
+        forwarded.outer = declaration;
+        forwarded.reading = use.param;
+        try declaration.forwards.append(arena, .{ .param = param, .declaration = forwarded });
+        _ = try self.declarationDictionaries(forwarded);
+        return forwarded;
     }
 
     /// The declaration context of `reached`'s instance, entered from slot
@@ -7235,6 +7991,7 @@ pub const Builder = struct {
         @memset(building, false);
         const forwarded = try arena.create(Declaration);
         forwarded.* = .{
+            .serial = self.nextDeclarationSerial(),
             .worker = callee,
             .bound = instance.bound,
             .words = .{
@@ -7255,44 +8012,6 @@ pub const Builder = struct {
     /// instance there, and its parameter the requirement fills.
     const ForwardingTarget = struct { callee: WorkerId, instance: CallInstance, param: u32 };
 
-    /// Enter the scope of generalized local procedure `local` at its use
-    /// `use` (of function type `use_ty`, with `evidence` for the scope's
-    /// requirements) by a body whose variables `outer_vars` take
-    /// `outer_bound`: a frame holding the scope's dictionaries at its
-    /// requirements, read at the types the use gives the scope's variables.
-    /// Returns the scope's requirements, by parameter, and its variables
-    /// and their types after the body's.
-    fn enterForwardingLocalScope(self: *Builder, local: checked.LocalProcedureBinding, use: ExprId, use_ty: TypeId, evidence: []const static_dispatch.CheckedEvidence, outer_vars: []const checked.CheckedTypeId, outer_bound: []const TypeId) Allocator.Error!struct { params: []const static_dispatch.EvidenceParamRecord, vars: []const checked.CheckedTypeId, bound: []const TypeId } {
-        const arena = self.program.arena.allocator();
-        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
-            .lambda => local.expr,
-            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
-            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
-        };
-        const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse
-            invariant("a local procedure that hands a captured requirement on has no scope of its own");
-        const scheme = try self.localScheme(scope_id);
-        const vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ outer_vars, scheme.scheme_vars });
-        const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, outer_bound, use_ty);
-        defer self.allocator.free(relation.related);
-        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], self.siteSubstitution(use), null);
-        defer self.allocator.free(own_types);
-        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
-        const dicts = try self.localSchemeDictionaries(scheme, context, evidence, null);
-        const literals = try arena.alloc(Word, scheme.literal_requirements.len);
-        try self.fillLiteralArgs(null, .{ .use = use }, literals);
-        try self.alias_scopes.enter(self.allocator, .{
-            .params = scheme.dictionaries,
-            .requirements = context,
-            .dicts = dicts,
-            .literals = literals,
-            .literal_requirements = scheme.literal_requirements,
-            .saved_env = self.env,
-        });
-        self.env = context.env;
-        return .{ .params = context.params, .vars = vars, .bound = try std.mem.concat(arena, TypeId, &.{ outer_bound, own_types }) };
-    }
-
     /// The parameter of the procedure an alias chain reaches that the chain
     /// fills with parameter `param` of the scope of its first alias, `first`:
     /// each alias's forwarded lookup is an edge whose evidence fills the next
@@ -7303,35 +8022,26 @@ pub const Builder = struct {
         var at = param;
         while (true) {
             if (at >= alias_step.params.len) invariant("an alias chain hands on a parameter its alias's scope does not have");
-            const evidence = self.program.module(alias_step.module).view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse
-                invariant("an alias's forwarded lookup has no evidence");
-            var filled: ?u32 = null;
-            for (evidence, 0..) |entry, index| switch (entry.resolution) {
-                .constraint => |constraint| if (constraint.index.depth == 0 and constraint.index.index == at) {
-                    if (filled != null) invariant("an alias's forwarded lookup fills two parameters with one requirement");
-                    filled = @intCast(index);
-                },
-                .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
-            };
-            at = filled orelse invariant("an alias's forwarded lookup does not hand its captured requirement on");
+            at = self.aliasLookupParam(alias_step.module, alias_step.lookup, at);
             alias_step = (try self.nextAliasStep(alias_step)) orelse return at;
         }
     }
 
-    /// The procedure the alias chain whose first step is `first` reaches.
-    fn aliasChainTarget(self: *Builder, first: AliasStep) Allocator.Error!WorkerId {
-        var alias_step = first;
-        while (try self.nextAliasStep(alias_step)) |next| alias_step = next;
-        const view = self.program.module(alias_step.module);
-        const ref_id = view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
-            invariant("a forwarded procedure alias lookup has no resolved reference");
-        return switch (view.view.resolved_value_refs.ref(ref_id)) {
-            inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
-                .worker => |id| id,
-                .alias, .callable_eval => invariant("an alias chain's last lookup names no procedure template"),
+    /// The parameter of the scheme that alias lookup `lookup` of `module`
+    /// names which the lookup fills with parameter `param` of the alias's
+    /// own scope.
+    fn aliasLookupParam(self: *Builder, module: ModuleIndex, lookup: ExprId, param: u32) u32 {
+        const evidence = self.program.module(module).view.static_dispatch_plans.siteEvidence(lookup) orelse
+            invariant("an alias's forwarded lookup has no evidence");
+        var filled: ?u32 = null;
+        for (evidence, 0..) |entry, index| switch (entry.resolution) {
+            .constraint => |constraint| if (constraint.index.depth == 0 and constraint.index.index == param) {
+                if (filled != null) invariant("an alias's forwarded lookup fills two parameters with one requirement");
+                filled = @intCast(index);
             },
-            .platform_required_proc, .local_proc, .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("an alias chain's last lookup names no procedure template"),
+            .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
+        return filled orelse invariant("an alias's forwarded lookup does not hand its captured requirement on");
     }
 
     /// The alias the forwarded lookup of alias step `alias_step` names, or null
@@ -7397,14 +8107,19 @@ pub const Builder = struct {
         };
         const captures = try self.program.siteCaptures(self.module, local.expr);
         const context = declaration orelse {
+            const enclosing = try self.enclosingLocal(lambda_expr);
             var scope_worker = self.worker_id;
             const found = while (true) {
                 if (self.program.worker_ids.get(.{ .lambda = .{ .module = self.module, .expr = lambda_expr, .outer = scope_worker } })) |id| break id;
                 switch (self.program.worker(scope_worker).key) {
-                    .lambda => |key| scope_worker = key.outer,
                     // The chain's procedure declares it but never lowered
                     // its declaration here: the chain is a stored closure
                     // of that procedure, whose body ran at compile time.
+                    .lambda => |key| {
+                        if (enclosing.get()) |scope_id| if (try self.program.localScope(key.module, key.expr)) |own| if (own == scope_id)
+                            break try self.declaredLambdaWorker(scope_worker, lambda_expr, closure_expr.ty, captures);
+                        scope_worker = key.outer;
+                    },
                     .template => if (if (try self.localProcOwnerTemplate(lambda_expr)) |owner| self.isTemplateWorker(scope_worker, owner) else false)
                         break try self.declaredLambdaWorker(scope_worker, lambda_expr, closure_expr.ty, captures)
                     else
@@ -7418,34 +8133,17 @@ pub const Builder = struct {
                 .worker = found,
                 .bound = self.env.bound[0..declaring.scheme_vars.len],
                 .table = try self.scopeTableWord(scope_worker),
-                .dicts = &.{},
-                .literals = &.{},
                 .declaration = null,
             };
         };
         // A procedure built from a declaration context is a method of a type
-        // its callee's body declares, outside every generalized local other
-        // than its own scheme's. What it captures are the other local
+        // its callee's body declares. What it captures are the other local
         // procedures of that body it refers to (`localProcCaptureValue`).
-        switch (self.view.view.nested_proc_sites.sites.items()[(try self.program.nestedProcSite(self.module, lambda_expr)).?].lexical_scope) {
-            .root => {},
-            .generalized => |scope_id| if (try self.program.localScope(self.module, lambda_expr) != scope_id)
-                invariant("a local procedure built from a declaration context is declared in a generalized local"),
-        }
-        const worker = try self.declaredLambdaWorker(context.worker, lambda_expr, closure_expr.ty, captures);
-        const dicts = try self.program.arena.allocator().alloc(Word, context.dicts.len);
-        for (dicts, 0..) |*dict, slot| dict.* = try self.declarationDictionary(context, slot);
-        const words = try self.declarationWords(context);
-        // The declaring worker is a procedure template, whose table's inputs
-        // are its scope.
-        const table: ?Word = if (self.program.inputCount(context.worker) == 0) null else try self.tableWord(context.worker, try std.mem.concat(self.program.arena.allocator(), Word, &.{ words.descs, dicts, words.literals }));
         return .{
             .declaring = context.worker,
-            .worker = worker,
-            .bound = context.bound,
-            .table = table,
-            .dicts = dicts,
-            .literals = words.literals,
+            .worker = try self.declaredLambdaWorker(context.worker, lambda_expr, closure_expr.ty, captures),
+            .bound = try self.lexicalBound(.{ .declaration = context }),
+            .table = try self.lexicalTable(.{ .declaration = context }),
             .declaration = context,
         };
     }
@@ -7743,11 +8441,13 @@ pub const Builder = struct {
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
         const overrides = try self.evidenceOverrides(evidence, context.params);
         for (own_types, words[0..own_types.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
-        for (scheme.dictionaries, words[own_types.len..][0..scheme.dictionaries.len]) |param_index, *dict| {
-            if (param_index >= evidence.len) invariant("a local procedure call's evidence does not cover its dictionaries");
-            dict.* = try self.paramDictionary(evidence, param_index, context);
+        const literals = words[own_types.len + scheme.dictionaries.len ..];
+        try self.fillLiteralArgs(null, .{ .use = call.func }, literals);
+        if (scheme.dictionaries.len != 0) {
+            const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
+            const dicts = try self.localSchemeDictionaries(scope, scope_id, scheme, context, own_types, .{ .descs = words[0..own_types.len], .literals = literals }, evidence, self.readingScope(), null);
+            @memcpy(words[own_types.len..][0..scheme.dictionaries.len], dicts);
         }
-        try self.fillLiteralArgs(null, .{ .use = call.func }, words[own_types.len + scheme.dictionaries.len ..]);
         // The call passes the procedure's table: its inputs are the
         // declaring worker's table, then its own scheme's descriptors,
         // dictionaries and literal arguments.
@@ -8673,8 +9373,9 @@ pub const Builder = struct {
         const overrides: []const Tables.ScopedOverride = if (target.dictionary_params.len == 0) &.{} else blk: {
             const context = self.templateParamContext(callee, bound);
             const owner = evidence_owner orelse break :blk try self.evidenceOverrides(evidence, context.params);
-            const foreign = self.enterForeignEvidence(owner, context.env);
-            defer self.leaveForeignEvidence(foreign);
+            const saved = self.readingScope();
+            defer self.setReadingScope(saved);
+            self.enterForeignEvidence(owner, context.env);
             break :blk try self.evidenceOverrides(evidence, context.params);
         };
         for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWordIn(ty, overrides);
@@ -8696,12 +9397,13 @@ pub const Builder = struct {
             defer self.allocator.free(building);
             @memset(building, false);
             var declaration: Declaration = .{
+                .serial = self.nextDeclarationSerial(),
                 .worker = callee,
                 .bound = bound,
                 .words = .{ .descs = hidden[0..bound.len], .literals = literals },
                 .dicts = dicts,
                 .building = building,
-                .source = .{ .call = .{ .evidence = evidence, .context = self.templateParamContext(callee, bound), .owner = evidence_owner } },
+                .source = .{ .call = .{ .evidence = evidence, .context = self.templateParamContext(callee, bound), .owner = evidence_owner, .site = self.readingScope() } },
                 .outer = self.declaration,
             };
             for (hidden[bound.len..][0..count], 0..) |*dict, slot| {
@@ -8711,30 +9413,13 @@ pub const Builder = struct {
         return .{ .hidden = hidden, .bound = bound, .ret = try self.program.signatureAt(callee, target.ret, bound) };
     }
 
-    /// What `enterForeignEvidence` replaced.
-    const ForeignEvidence = struct {
-        module: ModuleIndex,
-        view: *const types.ModuleView,
-        env: types.Env,
-        foreign_scopes: ?usize,
-    };
-
-    /// Read evidence from `owner`'s table, at the bindings `env`, until
-    /// `leaveForeignEvidence`.
-    fn enterForeignEvidence(self: *Builder, owner: *const types.ModuleView, env: types.Env) ForeignEvidence {
-        const saved: ForeignEvidence = .{ .module = self.module, .view = self.view, .env = self.env, .foreign_scopes = self.foreign_scopes };
+    /// Read evidence from `owner`'s table, at the bindings `env`, until the
+    /// caller restores its reading scope.
+    fn enterForeignEvidence(self: *Builder, owner: *const types.ModuleView, env: types.Env) void {
         self.module = owner.index;
         self.view = owner;
         self.env = env;
         self.foreign_scopes = self.alias_scopes.count();
-        return saved;
-    }
-
-    fn leaveForeignEvidence(self: *Builder, saved: ForeignEvidence) void {
-        self.module = saved.module;
-        self.view = saved.view;
-        self.env = saved.env;
-        self.foreign_scopes = saved.foreign_scopes;
     }
 
     /// Dictionary slot `slot`, with a reserved recipe for a recursive read.
@@ -8754,6 +9439,8 @@ pub const Builder = struct {
         const param_index: u32 = switch (declaration.scope) {
             .procedure => self.program.worker(declaration.worker).dictionary_params[slot],
             .alias => @intCast(slot),
+            .local_alias => |alias| alias.scheme.dictionaries[slot],
+            .local => |local| local.scheme.dictionaries[slot],
         };
         const saved_reading = declaration.reading;
         declaration.reading = param_index;
@@ -8761,10 +9448,20 @@ pub const Builder = struct {
         const dictionary = switch (declaration.source) {
             .call => |call| blk: {
                 if (param_index >= call.evidence.len) invariant("a call's evidence does not cover its target's dictionaries");
-                const owner = call.owner orelse break :blk try self.paramDictionary(call.evidence, param_index, call.context);
-                const foreign = self.enterForeignEvidence(owner, call.context.env);
-                defer self.leaveForeignEvidence(foreign);
+                const saved = self.readingScope();
+                defer self.setReadingScope(saved);
+                self.setReadingScope(call.site);
+                if (call.owner) |owner| self.enterForeignEvidence(owner, call.context.env);
                 break :blk try self.paramDictionary(call.evidence, param_index, call.context);
+            },
+            .local_use => |use| blk: {
+                const saved = self.readingScope();
+                defer self.setReadingScope(saved);
+                self.setReadingScope(use.site);
+                const evidence = use.evidence orelse break :blk try self.derivedParamDictionary(param_index, use.context);
+                if (param_index >= evidence.len) invariant("a local procedure use's evidence does not cover its dictionaries");
+                self.enterSiteView(use.view);
+                break :blk try self.paramDictionary(evidence, param_index, use.context);
             },
             .frame => |frame| try self.frameDictionary(frame.position, param_index),
             .restored => invariant("a restored declaration context's dictionary is neither restored nor being composed"),
@@ -8791,7 +9488,7 @@ pub const Builder = struct {
         try self.materializeDeclarationTypes(declaration);
         const frame = switch (declaration.source) {
             .frame => |frame| frame,
-            .call, .restored, .forwarded => invariant("a call's declaration context has no descriptors or literal arguments"),
+            .call, .local_use, .restored, .forwarded => invariant("a call's declaration context has no descriptors or literal arguments"),
         };
         const arena = self.program.arena.allocator();
         const descs = try arena.alloc(Word, declaration.bound.len);
@@ -8809,7 +9506,7 @@ pub const Builder = struct {
         while (next) |declaration| : (next = declaration.outer) {
             switch (declaration.source) {
                 .frame => |frame| if (frame.composed == composed.ptr) return declaration,
-                .call, .restored, .forwarded => {},
+                .call, .local_use, .restored, .forwarded => {},
             }
         }
         return null;
@@ -9079,7 +9776,8 @@ pub const Builder = struct {
         instantiated: ?TypeId,
         /// The callable type the dictionary is of.
         callable: ?TypeId,
-        declaration: ?*Declaration,
+        /// The innermost declaration context (`Declaration.serial`).
+        declaration: ?u32,
         /// The innermost entered scope and the first a foreign reader sees.
         scope: ?u32,
         foreign_scopes: ?usize,
@@ -9136,7 +9834,7 @@ pub const Builder = struct {
             .subst = try self.program.store.intern(.{ .tuple = subst }),
             .instantiated = if (instantiatedCallable(node.instantiation)) |instantiated| try self.convert(instantiated) else null,
             .callable = callable,
-            .declaration = self.declaration,
+            .declaration = if (self.declaration) |declaration| declaration.serial else null,
             .scope = self.alias_scopes.innermostSerial(),
             .foreign_scopes = self.foreign_scopes,
         };
@@ -9321,15 +10019,7 @@ pub const Builder = struct {
     /// its instantiation `context` binds its requirement at.
     fn derivedParamDictionary(self: *Builder, index: u32, context: ParamContext) Allocator.Error!Word {
         if (index >= context.params.len) invariant("a dictionary parameter names a requirement its scheme does not have");
-        const param = context.params[index];
-        const converter = self.program.converter();
-        return try self.dictionaryFromType(.{
-            .module = context.module,
-            .method = param.method,
-            .structural = param.structural.get(),
-            .dispatcher = try converter.convert(context.module, param.dispatcher_ty, context.env),
-            .callable = try converter.convert(context.module, param.callable_ty, context.env),
-        });
+        return try self.paramDictionaryFromType(context.params[index], context.env);
     }
 
     /// A requirement, and the module whose structural and crashing methods
@@ -9568,14 +10258,9 @@ pub const Builder = struct {
     /// `edge` supplies its literal arguments (`.literal` where checking
     /// recorded none).
     pub fn aliasUseInstance(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        return try self.aliasStepUseInstance(self.callableEvalAliasStep(alias.module, alias.template), alias.target, subst, evidence, call_fn, edge);
-    }
-
-    /// `aliasUseInstance` for the alias chain whose first step is `first`,
-    /// reaching procedure `target`.
-    fn aliasStepUseInstance(self: *Builder, first: AliasStep, target: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
+        const first = self.callableEvalAliasStep(alias.module, alias.template);
         const bound = try self.aliasScopeBound(first, subst, call_fn);
-        const alias: Declaration.AliasUse = .{
+        const use: Declaration.AliasUse = .{
             .first = first,
             .evidence = evidence,
             .literals = try self.aliasLiteralArgs(first, edge),
@@ -9583,12 +10268,12 @@ pub const Builder = struct {
             .call_fn = call_fn,
         };
         return try self.aliasChainInstance(.{
-            .callee = target,
+            .callee = alias.target,
             .first = first,
             .bound = bound,
-            .dicts = try self.aliasUseDictionaries(target, bound, alias),
-            .literals = alias.literals,
-            .literal_source = alias.literal_source,
+            .dicts = try self.aliasUseDictionaries(alias.target, bound, use),
+            .literals = use.literals,
+            .literal_source = use.literal_source,
             .call_fn = call_fn,
         });
     }
@@ -9840,6 +10525,7 @@ pub const Builder = struct {
         defer self.allocator.free(building);
         @memset(building, false);
         var declaration: Declaration = .{
+            .serial = self.nextDeclarationSerial(),
             .worker = target,
             .bound = bound,
             .words = .{ .descs = &.{}, .literals = alias.literals },
@@ -9849,6 +10535,7 @@ pub const Builder = struct {
                 .evidence = alias.evidence,
                 .context = .{ .module = alias.first.module, .params = params, .env = .{ .module = alias.first.module, .vars = alias.first.vars, .bound = bound } },
                 .owner = null,
+                .site = self.readingScope(),
             } },
             .outer = self.declaration,
             .scope = .{ .alias = alias },
@@ -10094,16 +10781,20 @@ pub const Builder = struct {
     }
 
     /// Reserve the constructor before following its local-method capture edges.
-    /// Re-entry names that same node only in the same declaration instance.
-    pub fn beginCodecComposition(self: *Builder, family: u32, bound: []const TypeId, actual: TypeId) Allocator.Error!union(enum) { composing: u32, back_edge: Word } {
+    /// Re-entry names that same node only where the local procedures it
+    /// captures are built from the same declaration instances. A method whose
+    /// own requirement is the codec calling it re-enters from the context of
+    /// its use (`localSchemeDictionaries`), not from the one the composition
+    /// began in.
+    pub fn beginCodecComposition(self: *Builder, family: u32, bound: []const TypeId, declarations: []const ?*Declaration, actual: TypeId) Allocator.Error!union(enum) { composing: u32, back_edge: Word } {
         for (self.codec_compositions.items) |composition| {
-            if (composition.family != family or composition.declaration != self.declaration or !std.mem.eql(TypeId, composition.bound, bound)) continue;
+            if (composition.family != family or !std.mem.eql(TypeId, composition.bound, bound) or !std.mem.eql(?*Declaration, composition.declarations, declarations)) continue;
             const formal = try self.program.substitute(self.allocator, self.program.codec.families.items[family].constructor_fn, bound);
             return .{ .back_edge = try self.adaptDictionary(.{ .recipe = composition.recipe }, formal, actual) };
         }
         const index: u32 = @intCast(self.codec_compositions.items.len);
         const recipe = try self.recipes.reserve();
-        try self.codec_compositions.append(self.allocator, .{ .family = family, .bound = bound, .recipe = recipe, .declaration = self.declaration });
+        try self.codec_compositions.append(self.allocator, .{ .family = family, .bound = bound, .declarations = declarations, .recipe = recipe });
         return .{ .composing = index };
     }
 
@@ -10155,7 +10846,13 @@ pub const Builder = struct {
         if (self.foreign_scopes != null) return try self.scopeDictionary(index);
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) return try self.scopeDictionary(index);
-        const depth = index.depth - aliases;
+        return try self.workerDictionaryIfAny(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
+    }
+
+    /// `scopeDictionaryIfAny` for a parameter of the worker's own scopes,
+    /// whose depth counts from its innermost.
+    fn workerDictionaryIfAny(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!?Word {
+        const depth = index.depth;
         const scopes = self.currentWorker().dict_scopes;
         if (depth >= scopes.len) invariant("evidence named a generalized scope outside its worker's scopes");
         var offset: usize = 0;
@@ -10172,19 +10869,29 @@ pub const Builder = struct {
     fn sealedScopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
         const aliases = self.alias_scopes.count();
         if (index.depth < aliases) invariant("a scheme alias scope's requirement has no dictionary");
-        const depth = index.depth - aliases;
-        const worker = self.currentWorker().*;
-        if (depth >= worker.dict_scope_params.len) invariant("evidence named a generalized scope outside its worker's scopes");
-        const params = worker.dict_scope_params[depth];
+        return try self.sealedWorkerDictionary(.{ .depth = @intCast(index.depth - aliases), .index = index.index });
+    }
+
+    /// `sealedScopeDictionary` for a parameter of the worker's own scopes,
+    /// whose depth counts from its innermost.
+    fn sealedWorkerDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        const worker = self.currentWorker();
+        if (index.depth >= worker.dict_scope_params.len) invariant("evidence named a generalized scope outside its worker's scopes");
+        const params = worker.dict_scope_params[index.depth];
         if (index.index >= params.len) invariant("evidence named a parameter its scope does not have");
-        const param = params[index.index];
+        return try self.paramDictionaryFromType(params[index.index], self.env);
+    }
+
+    /// The dictionary of requirement `param`, resolved from the types `env`
+    /// binds its scheme's variables to.
+    fn paramDictionaryFromType(self: *Builder, param: static_dispatch.EvidenceParamRecord, env: types.Env) Allocator.Error!Word {
         const converter = self.program.converter();
         return try self.dictionaryFromType(.{
-            .module = self.module,
+            .module = env.module,
             .method = param.method,
             .structural = param.structural.get(),
-            .dispatcher = try converter.convert(self.module, param.dispatcher_ty, self.env),
-            .callable = try converter.convert(self.module, param.callable_ty, self.env),
+            .dispatcher = try converter.convert(env.module, param.dispatcher_ty, env),
+            .callable = try converter.convert(env.module, param.callable_ty, env),
         });
     }
 
@@ -10301,7 +11008,7 @@ pub const Builder = struct {
         if (deferred.foreign_scopes) |first| {
             if (index.depth >= below - first) invariant("a literal chain read evidence of a scope it never entered");
         } else if (index.depth >= below) return null;
-        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.enclosingOf(position).?, index.depth), .param = index.index };
+        return .{ .position = self.alias_scopes.ancestor(self.alias_scopes.holderOf(position).?, index.depth), .param = index.index };
     }
 
     /// Compose dictionary `slot` (parameter `param`) of the literal chain
@@ -10343,7 +11050,7 @@ pub const Builder = struct {
         if (declaration.bound_ready) return;
         const frame = switch (declaration.source) {
             .frame => |frame| frame,
-            .call, .restored, .forwarded => invariant("a non-frame declaration has unmaterialized types"),
+            .call, .local_use, .restored, .forwarded => invariant("a non-frame declaration has unmaterialized types"),
         };
         const deferred = self.alias_scopes.get(frame.position).deferred_dicts.?;
         declaration.bound = blk: {
@@ -10380,6 +11087,7 @@ pub const Builder = struct {
         defer self.allocator.free(building);
         @memset(building, false);
         var declaration: Declaration = .{
+            .serial = self.nextDeclarationSerial(),
             .worker = declaring,
             .bound = deferred.context.env.bound,
             .bound_ready = false,

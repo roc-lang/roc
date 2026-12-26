@@ -2630,15 +2630,6 @@ pub fn replaceExprWithLocalLookup(
     store.nodes.set(node_idx, node);
 }
 
-/// Keeps only the first `len` captures of a closure.
-pub fn shrinkClosureCaptures(store: *NodeStore, expr_idx: CIR.Expr.Idx, len: u32) void {
-    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(expr_idx))));
-    std.debug.assert(node.tag == .expr_closure);
-    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
-    std.debug.assert(len <= closure.captures_len);
-    closure.captures_len = len;
-}
-
 /// Replaces an imported-type associated lookup with its exact checked target.
 pub fn replaceExprWithResolvedAssociatedLookup(
     store: *NodeStore,
@@ -3400,6 +3391,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     if (node.tag != .malformed) return node;
     const source_node = node.getPayload().malformed.source_node.get() orelse return node;
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
+}
+
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
 }
 
 /// Updates the body of an e_lambda expression.
