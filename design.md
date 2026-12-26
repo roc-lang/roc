@@ -4722,6 +4722,29 @@ including forward placeholders. Completing a placeholder fills its body without
 changing that kind. Scope aliases retain the same statement identity and need
 no scan or rebinding when its body becomes available.
 
+The parser's declaration index identifies a type declaration. A forward
+reference records the placeholder it prepares under the declaration's AST
+statement, registration fills exactly that placeholder, and two declarations
+are the same type only when they share a type path. A spelling never identifies
+a declaration, because unrelated types may share one: `I`, `B.I`, and `T.B.I`
+are three types.
+
+Scopes bind plain type names only. A plain name means the innermost visible
+declaration of that name, including one canonicalization has not reached yet, so
+a binding from an enclosing scope yields to an unreached declaration of an inner
+associated block. A nested type binds its plain name in its owner's block. The
+direct nested types of the module's main type also bind theirs at the top level,
+except where the module declares a top-level type of that name. A qualified name
+resolves its first segment as a plain name and follows the type path from there;
+it is never looked up as text. Which references precede a declaration therefore
+never changes which declaration a name means.
+
+The top-level binding of a main type's nested name is made when canonicalization
+reaches the nested type or first resolves a reference to it, so before that the
+plain name denotes nothing at the top level. The nested type is still declared
+inside the main type's block: a declaration outside that block does not shadow
+it.
+
 Source binding mutability comes only from an explicit `var` construct. CIR
 represents a mutable binder as `Pattern.var_assign` and an immutable binder as
 `Pattern.assign`; scope insertion, reassignment validation, checking, checked
@@ -4858,7 +4881,6 @@ const TypeBindingInput = union(enum) {
 
 const TypeBindingDecision = union(enum) {
     inserted,
-    inserted_shadowing_parent: Scope.TypeBinding,
     replaced_current_external: Scope.ExternalTypeBinding,
     idempotent_current,
     rejected_current_conflict: Scope.TypeBinding,
@@ -4873,12 +4895,22 @@ does not inspect source regions from `ModuleEnv`, and does not update import
 display mappings. `Can` maps the returned decision to diagnostics and performs
 the import-mapping side effects that are specific to external imports.
 
-Parent-scope shadowing must be computed by the same type-binding API. The
-function receives the scope slice and target index directly; it does not use an
-untyped callback or a callback without context. The parent walk chooses the
-nearest parent binding and returns that binding to the caller. This preserves
-regions for both local statements and external imports without reconstructing
-them at each call site.
+That API decides only what a binding does to its own scope. What a type
+declaration shadows in the enclosing scopes is decided in one place in `Can`,
+`shadowedType`, for types declared in associated blocks and in functions alike.
+A scope binds a name only once canonicalization reaches the declaration or a
+reference to it, so the scopes alone cannot answer: `shadowedType` takes the
+nearest of the enclosing bindings and the enclosing whole-scope declarations,
+which makes the answer independent of which declaration is written first. The
+declaration reports it once, when it is registered, with the shadowed
+declaration's or import's own region.
+
+An alias whose annotation resolves to the very type its name shadows, with its
+own parameters passed on unchanged, reports nothing: both names mean the same
+type, so the outer one is not hidden. This compares the declarations the two
+resolve to, not their spelling. When both are reached through imports, only the
+drain knows those declarations (with `import Color`, `Color` and `Color.Color`
+may be one type), so the deferred import worklist carries the question.
 
 The current-scope collision matrix is:
 
@@ -6216,6 +6248,9 @@ worklist is the complete record of what canonicalization deferred:
   ordinary external-definition identity in the module the mapping names;
 - the `map2` a record builder dispatches through when the builder's type comes
   from an import;
+- whether an alias for an imported type shadows the imported type of its own
+  name or only repeats it (the entry names the alias's annotation and the
+  shadowed type, and the drain reports the shadowing when they differ);
 - literal type suffixes, whose imported targets use the same qualified-name
   resolution as type annotations and retain the defining module identity when
   an exposed alias leads into another module. The suffix table records the
@@ -6259,8 +6294,8 @@ accessing node into the method call or field access.
 Diagnostics that only the imported module can settle—type or value not exposed,
 nested type not found under an exposed type, a use of a rejected or unresolvable
 import—are produced when the reference is drained. Source-local import
-diagnostics (module not imported, duplicate import, unused import, shadowing)
-stay in canonicalization.
+diagnostics (module not imported, duplicate import, unused import, and all
+other shadowing) stay in canonicalization.
 
 ### Resolution
 
@@ -19543,7 +19578,15 @@ src/postcheck/monotype/lower.zig; boxy mirrors it). Each materialization lowers
 the declaring module's checked default expression under its own FRESH
 `TypeInstantiationContext`: a default is its own instantiation, so two
 omission sites in one body may demand different specializations and must
-never share the consuming body's memoized checked-type nodes. Boxy
+never share the consuming body's memoized checked-type nodes. That
+instantiation first relates the default's checked type to the site's field
+type (`lowerDefaultExprAtCell`), exactly as checking unified the two, so
+every type inside the default that mentions a parameter copy denotes the
+site's argument for it, even where a value only flows into the field, as a
+call's function-typed result does (`?? Fns.const("yes")` on a `ctx -> Str`
+field). For the same reason checking never grounds a parameter copy the
+default's type mentions as an unreachable literal parameter
+(`groundUnquantifiedLiteralParameters`): each omission fixes it. Boxy
 materialization is likewise BINDER-ISOLATED: every materialization gets
 fresh binder and lambda state for the declaring module's pattern-binder
 space, so even a same-module default materialized twice in one procedure
@@ -19555,10 +19598,13 @@ by content identity, and an unresolvable origin is an invariant violation,
 never a fallback. Boxy lowers a default as one worker of its declaring
 module whose scheme variables are the variables of the default
 expression's checked type (the fresh instantiation of the declaration's
-parameters): each construction relates that type to its field's type and
-passes the resulting types' descriptors, exactly as a call passes a
-template's, so a parametric default such as `Pair(x) := { items : List(x)
-?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`. There is no archived
+parameters, `DefaultScheme.scheme_vars`): each construction relates that
+type to its field's type and passes the resulting types' descriptors, then
+the literal arguments of its omission edge ("Literal Arguments"), exactly
+as a call passes a template's, so a parametric default such as `Pair(x) :=
+{ items : List(x) ?? [] }` builds `items` at `List(U8)` for a `Pair(U8)`,
+and `?? "Save"` on a `Sig(ctx)` field receives its conversion at the
+construction's `Sig`. There is no archived
 VALUE, no `field_default` compile-time root, and no cross-root ordering:
 the inlined expression evaluates as part of whatever body consumes it—a
 comptime root's own evaluation for top-level constants, a runtime body
@@ -22066,6 +22112,32 @@ is filed per strategy only because of its stored images, Stored Images).
   template's `literal_argument_demand` lists the
   roots its edges read, so compile-time evaluation orders them before any
   evaluation of the template.
+- A defaulted field's expression is a scheme of its own ("Defaulted
+  Fields"): it is checked once, at a fresh copy of its field's type, so its
+  type's variables (`DefaultScheme.scheme_vars`) are quantified by the
+  default exactly as a template's are by its function type, and a literal
+  in it whose type mentions one (`?? "Save"` on a `Sig(ctx)` field) is one
+  of the default's literal requirements. Each construction that omits the
+  field is an edge (`LiteralEdge.omission`, by the omission's index in
+  `record_omitted_defaults`) instantiating that scheme at the field's type
+  at the construction: the image of each variable is the type at its
+  position there (`defaultInstanceSubstitution`), and the image of a row
+  variable is the construction's row less the fields or tags the default's
+  type lists. The checked module records the substitution with the omission
+  (`omission_defaults`) so `.boxy` can enter the default's frame along a
+  literal chain. A construction inside a generic body forwards, as any
+  edge does. The checked module records the default's literal requirements
+  with its scheme (`default_schemes`), so a construction in another module
+  instantiates them as it does an imported template's. A template holding
+  a construction that omits the field reads the roots of the default's
+  edges as its own (`literal_argument_demand`), since every evaluation of
+  the template materializes the default, and each omission names the
+  checked module declaring its default (`omission_defaults`) so the
+  compile-time root graph walks the default's references there. Under
+  `.boxy` the default's worker takes its literal arguments after its
+  descriptors, and a construction passes its edge's; a derived parser
+  materializing the default for a missing field, which checking recorded
+  no edge for, derives them from the field's type.
 - A use of an exact procedure alias is an edge to the alias's entry wrapper,
   whose literal requirements are those its forwarded lookup, itself an edge,
   gives it. Boxy passes each alias's arguments down the chain as it does
@@ -27193,11 +27265,14 @@ that instantiates a scheme) exactly when all four of these hold:
 4. No scheme enclosing the site quantifies it. For a dispatch plan, the
    enclosing schemes are those of every template whose body references the
    plan and of every generalized-local scope between such a template and the
-   plan; a scheme quantifies the variable when the variable is an identity
+   plan, or the defaulted-field expression holding the plan, whose own type
+   is its scheme's root ("Defaulted Fields"); a scheme quantifies the
+   variable when the variable is an identity
    variable of the scheme's root or of a where-clause signature that root
    reaches (`EnclosingDispatchIdentity.quantifies`). For an edge, they are
    the scheme of the scope the edge is in, every scope enclosing that one,
-   and their template (`literalRequirementVariableIsBound`). A variable reached
+   and their template or defaulted-field expression
+   (`literalRequirementVariableIsBound`). A variable reached
    through substitution clones is compared by its identity origin
    (`CheckedTypeStore.identityOrigin`).
 
