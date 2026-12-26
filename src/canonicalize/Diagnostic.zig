@@ -238,6 +238,13 @@ pub const Diagnostic = union(enum) {
     var_across_function_boundary: struct {
         region: Region,
     },
+    /// A function reads a `var` declared outside it.
+    var_captured_by_function: struct {
+        ident: Ident.Idx,
+        /// The name the error suggests for a constant holding the var's value.
+        constant: Ident.Idx,
+        region: Region,
+    },
     /// The left side of a var update call (`x->f(args)`) names a binding
     /// that is not a `var`.
     var_update_call_target_immutable: struct {
@@ -609,6 +616,7 @@ pub const Diagnostic = union(enum) {
             .default_not_allowed_on_local_type_decl => |d| d.region,
             .record_default_reference_cycle => |d| d.region,
             .var_across_function_boundary => |d| d.region,
+            .var_captured_by_function => |d| d.region,
             .var_update_call_target_immutable => |d| d.region,
             .var_update_call_target_field => |d| d.region,
             .var_update_call_target_not_binding => |d| d.region,

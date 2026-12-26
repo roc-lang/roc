@@ -45,11 +45,12 @@ PullStream :: {}.{
 		var $pulled = 0.U64
 		while Bool.True {
 			PullTrace.check_hint!(case.hint, $pulled, Stream.len_if_known($rest))
+			stream = $rest
 			step = Star.measure!(
 				"step",
 				|| {
 					Star.count!("advance", 1)
-					Stream.next!($rest)
+					Stream.next!(stream)
 				},
 			)
 			if OraclePolicy.lss_violated(step.stats.allocs + step.stats.reallocs > 4 or step.stats.requested_bytes > 512) {

@@ -11203,7 +11203,7 @@ test "body analyses read state merges, divergence and inspect elision from the c
                 .match_ => {
                     const binders = try bodies.stateMergeBinders(expr);
                     try testing.expectEqual(@as(usize, 1), binders.len);
-                    try testing.expect(bodies.binder(binders[0]).reassignable);
+                    try testing.expectEqual(.var_assign, bodies.store().patternKind(binders[0]));
                     try testing.expect(!try bodies.exprDiverges(expr, .run));
                     saw_match = true;
                 },
@@ -11288,12 +11288,12 @@ test "checked binder mutability comes from the CIR var tag, not identifier spell
         if (ident != mutable_ident and ident != immutable_ident) continue;
 
         if (!bodies.index().reachesPattern(source_pattern)) return error.TestUnexpectedResult;
-        const binder = bodies.binder(source_pattern);
+        const kind = bodies.store().patternKind(source_pattern);
         if (ident == mutable_ident) {
-            try testing.expect(binder.reassignable);
+            try testing.expectEqual(.var_assign, kind);
             saw_mutable = true;
         } else {
-            try testing.expect(!binder.reassignable);
+            try testing.expectEqual(.assign, kind);
             saw_immutable = true;
         }
     }
@@ -39818,6 +39818,7 @@ fn scanLoweringVisibleNames(module_env: *const ModuleEnv, visitor: anytype) Allo
             .diag_redundant_expose_main_type,
             .diag_invalid_main_type_rename_in_exposing,
             .diag_var_across_function_boundary,
+            .diag_var_captured_by_function,
             .diag_var_update_call_target_immutable,
             .diag_var_update_call_target_field,
             .diag_var_update_call_target_not_binding,

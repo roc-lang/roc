@@ -61,7 +61,8 @@ copy_each = |keys| {
 	var $out = []
 	var $i = 0
 	while $i < keys.len() {
-		copy = table(ListHoProbe.ramp($out.len(), 0), |_, j| $out.get(j) ?? 0).release_excess_capacity()
+		out = $out
+		copy = table(ListHoProbe.ramp(out.len(), 0), |_, j| out.get(j) ?? 0).release_excess_capacity()
 		$out = copy.append((keys.get($i) ?? 0).to_u64())
 		$i = $i + 1
 	}

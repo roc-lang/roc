@@ -3220,6 +3220,29 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
+        .var_captured_by_function => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
+            const ident_name = try report.addOwnedString(self.getIdent(data.ident));
+            try report.headline.addReflowingText("This function can't use ");
+            try report.headline.addUnqualifiedSymbol(ident_name);
+            try report.headline.addReflowingText(", because it is a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" declared outside the function.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("Functions can't close over a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");
+            try report.document.addLineBreaks(2);
+            const example = try std.fmt.allocPrint(allocator, "{s} = {s}", .{ self.getIdent(data.constant), ident_name });
+            defer allocator.free(example);
+            try report.document.addCodeBlock(try report.addOwnedString(example));
+
+            break :blk report;
+        },
         .var_update_call_target_immutable => |data| blk: {
             const region_info = self.calcRegionInfo(data.region);
             const ident_name = self.getIdent(data.ident);

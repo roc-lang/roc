@@ -416,7 +416,6 @@ pub const StrPatternStep = struct {
 /// pattern that introduces a name or a matched value.
 pub const Binder = struct {
     pattern: PatternId,
-    reassignable: bool,
     /// A generalized lookup binding: each use lowers the lookup at the
     /// use's own instantiation.
     is_scheme_alias: bool,
@@ -1370,7 +1369,6 @@ pub const CheckedBodies = struct {
         const module_index = self.index();
         return .{
             .pattern = pattern_id,
-            .reassignable = self.store().patternKind(pattern_id) == .var_assign,
             .is_scheme_alias = module_index.isSchemeAlias(pattern_id),
             .destructured_alias = module_index.destructuredAliasDecl(pattern_id),
             .is_promoted = module_index.isPromotedPattern(pattern_id),

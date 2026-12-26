@@ -33,12 +33,13 @@ run! = |input| {
 	append_before = Host.alloc_count!()
 	var $again = 0
 	while $again < count {
+		again = $again
 		$appended = Dict.update(
 			$appended,
-			$again,
+			again,
 			|r| match r {
-				Ok(xs) => Ok(xs.append($again + 1))
-				Err(Missing) => Ok([$again])
+				Ok(xs) => Ok(xs.append(again + 1))
+				Err(Missing) => Ok([again])
 			},
 		)
 		$again = $again + 1
@@ -49,12 +50,13 @@ run! = |input| {
 	set_before = Host.alloc_count!()
 	var $setting = 0
 	while $setting < count {
+		setting = $setting
 		$set = Dict.update(
 			$set,
-			$setting,
+			setting,
 			|r| match r {
-				Ok(xs) => Ok(xs.set(0, $setting + 1) ?? xs)
-				Err(Missing) => Ok([$setting])
+				Ok(xs) => Ok(xs.set(0, setting + 1) ?? xs)
+				Err(Missing) => Ok([setting])
 			},
 		)
 		$setting = $setting + 1

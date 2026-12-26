@@ -448,6 +448,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "default_not_allowed_on_local_type_decl", .tag = .diag_default_not_allowed_on_local_type_decl, .payload = null, .names = &.{} },
     .{ .cir = "module_header_deprecated", .tag = .diag_module_header_deprecated, .payload = null, .names = &.{} },
     .{ .cir = "var_across_function_boundary", .tag = .diag_var_across_function_boundary, .payload = null, .names = &.{} },
+    .{ .cir = "var_captured_by_function", .tag = .diag_var_captured_by_function, .payload = "diag_two_idents", .names = &.{ "ident", "constant" } },
     .{ .cir = "var_update_call_target_immutable", .tag = .diag_var_update_call_target_immutable, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "var_update_call_target_field", .tag = .diag_var_update_call_target_field, .payload = null, .names = &.{} },
     .{ .cir = "var_update_call_target_not_binding", .tag = .diag_var_update_call_target_not_binding, .payload = null, .names = &.{} },
@@ -1055,6 +1056,7 @@ const DiagnosticNodeTag = enum {
     diag_pattern_not_canonicalized,
     diag_if_expr_without_else,
     diag_var_across_function_boundary,
+    diag_var_captured_by_function,
     diag_var_update_call_target_immutable,
     diag_var_update_call_target_field,
     diag_var_update_call_target_not_binding,
@@ -1630,7 +1632,7 @@ pub fn deinit(store: *NodeStore) void {
 /// when adding/removing variants from ModuleEnv unions. Update these when modifying the unions.
 ///
 /// Count of the diagnostic nodes in the ModuleEnv
-pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 101;
+pub const MODULEENV_DIAGNOSTIC_NODE_COUNT = 102;
 /// Count of the expression nodes in the ModuleEnv
 pub const MODULEENV_EXPR_NODE_COUNT = 59;
 /// Count of the statement nodes in the ModuleEnv
@@ -5735,35 +5737,25 @@ pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR
 /// `context.retiresCapture(binder)` names, keeping the others in order. Checking
 /// calls this when it retires every use of such a binder: the closure's body no
 /// longer reads the binder, so constructing the closure reads nothing for it.
-pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
-    for (store.closure_data.items()) |*entry| try store.removeRetiredCaptures(entry, context);
-}
-
-/// `removeRetiredClosureCaptures` for closure expression `closure_idx` alone,
-/// for a binder whose uses are retired in that closure and not everywhere.
-pub fn removeRetiredCapturesOfClosure(store: *NodeStore, closure_idx: CIR.Expr.Idx, context: anytype) Allocator.Error!void {
-    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
-    std.debug.assert(node.tag == .expr_closure);
-    try store.removeRetiredCaptures(&store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx], context);
-}
-
 /// A closure that changes gets a fresh capture span, so a span another closure
 /// shares is never rewritten.
-fn removeRetiredCaptures(store: *NodeStore, entry: *ClosureData, context: anytype) Allocator.Error!void {
-    const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
-    const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
-        if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
-    } else false;
-    if (!retires_any) return;
+pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
     try store.ensureScratch();
-    const scratch_start = store.scratchTop("captures");
-    for (store.sliceCaptures(span)) |capture_idx| {
-        if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
-        try store.addScratchCapture(capture_idx);
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
+        const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
+        } else false;
+        if (!retires_any) continue;
+        const scratch_start = store.scratchTop("captures");
+        for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
+            try store.addScratchCapture(capture_idx);
+        }
+        const kept = try store.capturesSpanFrom(scratch_start);
+        entry.captures_start = kept.span.start;
+        entry.captures_len = kept.span.len;
     }
-    const kept = try store.capturesSpanFrom(scratch_start);
-    entry.captures_start = kept.span.start;
-    entry.captures_len = kept.span.len;
 }
 
 /// Returns a slice of statements from the store.
@@ -5987,6 +5979,7 @@ pub fn addDiagnosticUnregistered(store: *NodeStore, reason: CIR.Diagnostic) Allo
         .default_not_allowed_on_local_type_decl,
         .record_default_reference_cycle,
         .var_across_function_boundary,
+        .var_captured_by_function,
         .var_update_call_target_immutable,
         .var_update_call_target_field,
         .var_update_call_target_not_binding,
@@ -6171,6 +6164,7 @@ pub fn getDiagnostic(store: *const NodeStore, diagnostic: CIR.Diagnostic.Idx) CI
         .diag_pattern_not_canonicalized,
         .diag_if_expr_without_else,
         .diag_var_across_function_boundary,
+        .diag_var_captured_by_function,
         .diag_var_update_call_target_immutable,
         .diag_var_update_call_target_field,
         .diag_var_update_call_target_not_binding,

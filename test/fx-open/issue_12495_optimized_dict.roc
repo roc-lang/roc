@@ -10,6 +10,7 @@ main! = |args| {
 	for arg in args {
 		$seen = $seen.insert(arg, {})
 	}
-	Stdout.line!(Str.join_with(args.map(|arg| if ($seen.contains(arg)) "T" else "F"), ""))
+	seen = $seen
+	Stdout.line!(Str.join_with(args.map(|arg| if (seen.contains(arg)) "T" else "F"), ""))
 	Ok({})
 }

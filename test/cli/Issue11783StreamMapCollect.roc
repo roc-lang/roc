@@ -14,7 +14,8 @@ main! = |_args| {
     var $k = 0.U64
     base = List.repeat(1.U64, 5_000_000)
     while $k < 10 {
-        xs = base.iter().stream().map(|x| x * 2 + $k).collect!()
+        k = $k
+        xs = base.iter().stream().map(|x| x * 2 + k).collect!()
         $acc = $acc + xs.len()
         $k = $k + 1
     }

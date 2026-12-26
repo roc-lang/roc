@@ -107,7 +107,35 @@ test "a derived method of a local type called by name lowers" {
     , null);
 }
 
-test "a closure capturing an uninitialized var lowers" {
+test "a closure over a var lowers, however the closure is used" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $x = "before"
+        \\    f = |s| Str.concat(s, $x)
+        \\    $x = "after"
+        \\    _ = f("called")
+        \\    _ = ["a", "b"].map(f)
+        \\    _ = ["a", "b"].map(|s| (|t| Str.concat(t, $x))(s))
+        \\    Ok({})
+        \\}
+    , "Closing Over A Var");
+}
+
+test "a closure over a constant that holds a var's value lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $x = "before"
+        \\    x = $x
+        \\    f = |s| Str.concat(s, x)
+        \\    $x = "after"
+        \\    _ = f($x)
+        \\    _ = ["a", "b"].map(f)
+        \\    Ok({})
+        \\}
+    , null);
+}
+
+test "a closure over an uninitialized var lowers" {
     try expectLowers(
         \\main! = |_args| {
         \\    var $x : Str
@@ -116,10 +144,10 @@ test "a closure capturing an uninitialized var lowers" {
         \\    _ = f()
         \\    Ok({})
         \\}
-    , "Reading Uninitialized Var");
+    , "Closing Over A Var");
 }
 
-test "a function assigned to the uninitialized var it refers to lowers" {
+test "a function that calls itself through the var it is assigned to lowers" {
     try expectLowers(
         \\main! = |_args| {
         \\    var $fact
@@ -127,7 +155,24 @@ test "a function assigned to the uninitialized var it refers to lowers" {
         \\    _ = $fact(5)
         \\    Ok({})
         \\}
-    , "Reading Uninitialized Var");
+    , "Closing Over A Var");
+}
+
+test "a method of a local type that reads a var lowers" {
+    try expectLowers(
+        \\main! = |_args| {
+        \\    var $x = 1.U64
+        \\    T := [A].{
+        \\        f : T -> U64
+        \\        f = |_| $x
+        \\    }
+        \\    a : T
+        \\    a = A
+        \\    $x = $x + 1
+        \\    _ = a.f()
+        \\    Ok({})
+        \\}
+    , "Closing Over A Var");
 }
 
 test "a function-typed var declared without a value lowers in a body with no other function value" {
@@ -141,7 +186,7 @@ test "a function-typed var declared without a value lowers in a body with no oth
     , null);
 }
 
-test "a closure reading a captured uninitialized var only in unreachable code lowers" {
+test "a closure that reads an outer var only in unreachable code lowers" {
     try expectLowers(
         \\main! = |_args| {
         \\    var $x : Str
@@ -157,7 +202,7 @@ test "a closure reading a captured uninitialized var only in unreachable code lo
         \\    _ = h(Bool.True)
         \\    Ok({})
         \\}
-    , "Reading Uninitialized Var");
+    , "Closing Over A Var");
 }
 
 test "local declarations with no implementation whose types are erroneous lower" {

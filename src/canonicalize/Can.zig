@@ -10009,37 +10009,59 @@ fn canonicalizeUnqualifiedIdentExpr(
     ident: Ident.Idx,
     region: Region,
 ) std.mem.Allocator.Error!CanonicalizedExpr {
-    switch (self.scopeLookup(.ident, ident)) {
-        .found => |innermost_pattern_idx| {
-            const found_pattern_idx = if (self.isDefiningBoundVar(innermost_pattern_idx)) blk: {
-                // A non-lambda associated member is not a valid target for its
-                // own body, so its name there means whatever the member
-                // shadows.
-                const binding = self.scopeBindings(.ident).innermostBinding(ident) orelse unreachable; // the scope lookup just found it
-                if (self.scopes.items[binding.scope].associated_type_name == null) {
-                    return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
-                        .ident = ident,
-                        .region = region,
-                    } });
-                }
-                const outer = self.scopeBindings(.ident).shadowedBinding(binding) orelse
-                    return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
-                break :blk outer.value;
-            } else innermost_pattern_idx;
+    const bindings = self.scopeBindings(.ident);
+    const innermost = bindings.innermostBinding(ident) orelse
+        return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    const binding = if (self.isDefiningBoundVar(innermost.value)) blk: {
+        // A non-lambda associated member is not a valid target for its own
+        // body, so its name there means whatever the member shadows.
+        if (self.scopes.items[innermost.scope].associated_type_name == null) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .self_referential_definition = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
+        break :blk bindings.shadowedBinding(innermost) orelse
+            return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region);
+    } else innermost;
 
-            try self.checkUsedUnderscoreVariable(ident, region);
+    try self.checkUsedUnderscoreVariable(ident, region);
 
-            if (self.current_local_def_index) |idx| {
-                const entry = self.scratch_block_local_defs.at(idx);
-                if (entry.fwd_ref_from) |fwd_from| {
-                    if (fwd_from.eql(ident)) entry.refs_back = true;
-                }
-            }
-
-            return try self.canonicalizedLocalLookup(found_pattern_idx, region);
-        },
-        .not_found => return try self.canonicalizeUnboundUnqualifiedIdentExpr(ident, region),
+    if (self.isVarPattern(binding.value) and self.crossesFunctionBoundary(binding.scope)) {
+        try self.used_patterns.put(binding.value, {});
+        return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_function = .{
+            .ident = ident,
+            .constant = try self.constantNameForVar(ident),
+            .region = region,
+        } });
     }
+
+    if (self.current_local_def_index) |idx| {
+        const entry = self.scratch_block_local_defs.at(idx);
+        if (entry.fwd_ref_from) |fwd_from| {
+            if (fwd_from.eql(ident)) entry.refs_back = true;
+        }
+    }
+
+    return try self.canonicalizedLocalLookup(binding.value, region);
+}
+
+/// The name an error suggests for a constant that holds the value of the `var`
+/// named `ident`: the name without its `$`, or with a `current_` prefix when
+/// that is not a name the constant could have.
+fn constantNameForVar(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(self.env.gpa);
+    try buf.appendSlice(self.env.gpa, "current_");
+    const prefix_len = buf.items.len;
+    try buf.appendSlice(self.env.gpa, std.mem.trimStart(u8, self.env.getIdent(ident), "$"));
+
+    const without_prefix = try self.env.insertIdent(Ident.for_text(buf.items[prefix_len..]));
+    const taken = without_prefix.eql(ident) or
+        Token.keywords.has(buf.items[prefix_len..]) or
+        self.scopeContains(.ident, without_prefix) != null or
+        self.active_decl_values.contains(without_prefix);
+    return if (taken) try self.env.insertIdent(Ident.for_text(buf.items)) else without_prefix;
 }
 
 /// The value name `ident` most likely misspells among the unqualified value
@@ -10840,10 +10862,6 @@ fn blockHasUninitializedVar(self: *Self, stmts: Statement.Span) bool {
 const DefiniteInitAnalyzer = struct {
     can: *Self,
     allocator: Allocator,
-    /// How many `closure` jobs are in progress. Within one, every component
-    /// answers that control continues, so unreachable code is visited too, and
-    /// no reassignment initializes a variable.
-    open_closures: u32 = 0,
 
     const VarState = struct {
         pattern: Pattern.Idx,
@@ -10874,11 +10892,6 @@ const DefiniteInitAnalyzer = struct {
         fn isTrackedUninitialized(self: *const @This(), pattern: Pattern.Idx) bool {
             const idx = self.indexOf(pattern) orelse return false;
             return !self.vars.items[idx].initialized;
-        }
-
-        /// The capture filter `NodeStore.removeRetiredCapturesOfClosure` takes.
-        pub fn retiresCapture(self: *const @This(), pattern: Pattern.Idx) bool {
-            return self.isTrackedUninitialized(pattern);
         }
 
         fn addUninitialized(self: *@This(), allocator: Allocator, pattern: Pattern.Idx) Allocator.Error!void {
@@ -10981,10 +10994,6 @@ const DefiniteInitAnalyzer = struct {
             index: usize = 0,
             stage: enum { next, cond, body, else_ } = .next,
         },
-        /// A closure that captures an uninitialized variable. Creating the
-        /// closure reads the variable, whichever lookups its body reaches, so
-        /// every lookup of it anywhere in the body is reported.
-        closure: struct { closure: Expr.Idx, entered: bool = false },
         match: struct {
             match: Expr.Match,
             normal: std.ArrayList(InitState) = .empty,
@@ -11017,7 +11026,7 @@ const DefiniteInitAnalyzer = struct {
                 .done => |continues| {
                     var finished = frames.pop().?;
                     self.releaseFrame(&finished);
-                    const answer = if (self.open_closures != 0) true else switch (finished.post) {
+                    const answer = switch (finished.post) {
                         .none => continues,
                         .force_false => false,
                         .reassign => |pattern| blk: {
@@ -11044,7 +11053,7 @@ const DefiniteInitAnalyzer = struct {
                 if (if_.branch_state) |box| self.destroyState(box);
                 self.deinitStates(&if_.normal);
             },
-            .expr, .stmt, .forward, .seq, .record, .block, .closure => {},
+            .expr, .stmt, .forward, .seq, .record, .block => {},
         }
         frame.job = .forward;
     }
@@ -11137,19 +11146,6 @@ const DefiniteInitAnalyzer = struct {
                 if (index == stmts.len) return exprStep(state, block.final_expr);
                 trimBreakStates(breaks, block.break_start, block.local_start);
                 state.trimTo(block.local_start);
-                return .{ .done = true };
-            },
-            .closure => |*closure| {
-                if (!closure.entered) {
-                    closure.entered = true;
-                    self.open_closures += 1;
-                    const lambda = self.can.env.store.exprView(closure.closure).e_closure.decode().lambda_idx;
-                    return exprStep(state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
-                }
-                self.open_closures -= 1;
-                // Every lookup in the body of a variable `state` has not
-                // initialized is a runtime error, so the body reads none.
-                try self.can.env.store.removeRetiredCapturesOfClosure(closure.closure, state);
                 return .{ .done = true };
             },
             .loop => |*loop| switch (loop.stage) {
@@ -11345,16 +11341,10 @@ const DefiniteInitAnalyzer = struct {
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
+            .e_closure,
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
-            .e_closure => closure_blk: {
-                const captures = self.can.env.store.exprView(expr_idx).e_closure.decode().captures;
-                for (self.can.env.store.sliceCaptures(captures)) |capture| {
-                    if (state.isTrackedUninitialized(self.can.env.store.getCapture(capture).pattern_idx)) break;
-                } else return .{ .done = true };
-                break :closure_blk .{ .closure = .{ .closure = expr_idx } };
-            },
             .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
@@ -15969,6 +15959,7 @@ fn runExprKernel(
             const capture_info: Expr.Capture.Span = blk: {
                 const scratch_start = self.env.store.scratch.?.captures.top();
                 for (captures_slice) |pattern_idx| {
+                    std.debug.assert(!self.isVarPattern(pattern_idx)); // reading a var across a function boundary is `var_captured_by_function`
                     const name = self.boundPatternIdent(pattern_idx) orelse
                         base.invariant("canonicalization invariant violated: a captured pattern binds no identifier", .{});
                     const capture = Expr.Capture{
@@ -22436,14 +22427,20 @@ fn scopeFindBinding(
     name: base.Ident.Idx,
 ) ?ScopeBindingLookup {
     const binding = self.scopeBindings(item_kind).innermostBinding(name) orelse return null;
-    const crosses_function_boundary = for (self.scopes.items[binding.scope + 1 ..]) |scope| {
-        if (scope.is_function_boundary) break true;
-    } else false;
     return .{
         .pattern_idx = binding.value,
-        .crosses_function_boundary = crosses_function_boundary,
+        .crosses_function_boundary = self.crossesFunctionBoundary(binding.scope),
         .scope_idx = binding.scope,
     };
+}
+
+/// Whether the current scope is inside a function that scope `scope_idx` is
+/// outside of.
+fn crossesFunctionBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.is_function_boundary) return true;
+    }
+    return false;
 }
 
 /// Check if an identifier is in scope.

@@ -230,10 +230,11 @@ CryptoOracle :: {}.{
 			$hasher = step.value
 			$states = $states.append(step.value)
 		}
-		done = Star.measure!("hasher finish", || (algo.finish)($hasher))
+		hasher = $hasher
+		done = Star.measure!("hasher finish", || (algo.finish)(hasher))
 		within!("finish", digest_budget, done.stats)
 		check_digest("threaded hasher", expected, (algo.to_bytes)(done.value))
-		again = (algo.finish)($hasher)
+		again = (algo.finish)(hasher)
 		if !(algo.is_eq)(again, done.value) {
 			crash "finishing a hasher twice changed its digest"
 		}
