@@ -17021,7 +17021,11 @@ const EvidencePass = struct {
         if (target.alias != null) return false;
         return switch (target.kind) {
             .procedure => switch (self.procedureEvidenceSchema(target)) {
-                .none, .from_callable => self.procedureEvidenceView(target).template.callable_determines_scheme,
+                // With no evidence to supply, the dispatcher's type selects the
+                // procedure and that is everything a use needs, whatever else
+                // the procedure's scheme quantifies.
+                .none => true,
+                .from_callable => self.procedureEvidenceView(target).template.callable_determines_scheme,
                 .from_target, .requires_record => false,
             },
             .local_proc, .structural, .callable_binding => false,

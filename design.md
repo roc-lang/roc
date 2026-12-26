@@ -8131,7 +8131,9 @@ to a definition whose boundary has not run, whether the reference is written
 as a name or selected by a static dispatch: which definition refers, which it
 refers to, and where (`Check.in_flight_references`). A group nested in another
 group's traversal can refer back to it, so the finished group's references
-pass to the enclosing group, whose boundary generalizes both. For each
+pass to the enclosing group, whose boundary generalizes both. Until then the
+finished group's schemes hold their requirements on the enclosing group's
+variables, even a scheme that quantifies nothing of its own. For each
 requirement that some definition holds, the boundary follows the references
 from its holders back to their users and gives each user one answer:
 
@@ -11938,7 +11940,8 @@ evidence, and no later stage selects its method again.
   forwarding, storage in compile-time values, and importing.
 - **Sealing.** Most components need nothing their types do not say: the
   method registry gives a type's method, and the method's requirements derive
-  from the request. `sealDerivations` drops every comparison call, and every
+  from the request. A method with no requirements has none to derive, whatever
+  other variables its scheme quantifies. `sealDerivations` drops every comparison call, and every
   contract left with none, whose evidence its type determines, in one pass
   over the graph of contracts and evidence nodes once every edge is final. An
   evidence node records the same fact (`EvidenceNode.determined_by_type`). A

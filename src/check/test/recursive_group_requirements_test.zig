@@ -141,6 +141,19 @@ test "methods that call each other on a value can each encode a record of a type
     try test_env.assertNoErrors();
 }
 
+test "a method that quantifies nothing before its group does keeps the record it encodes" {
+    var test_env = try TestEnv.init("Test",
+        \\Turn := [Turn].{
+        \\    left = |Turn.Turn, n, x| if n == 0 "end" else Turn.Turn.right(n - 1, x)
+        \\    right = |Turn.Turn, n, x| if n == 0 Json.to_str({ right: x }) else Turn.Turn.left(n - 1, x)
+        \\}
+        \\main = (Turn.Turn.right(1.U64, "s"), Turn.Turn.right(0.U64, 3.U8), Turn.Turn.left(1.U64, 4.U16))
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
 test "a local type's method calls back into the function that declares the type" {
     var test_env = try TestEnv.init("Test",
         \\show = |n, v| {

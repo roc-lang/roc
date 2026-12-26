@@ -27971,7 +27971,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
             try self.bindBindingSchemeVar(expr_var, predeclared_scheme_var);
         }
     }
-    try self.retireNonGeneralizedTypeSchemes(member_roots);
+    try self.retireNonGeneralizedTypeSchemes(member_roots, env);
     try self.retireStructurallyPublishedTypeSchemeRequirements(member_roots, env);
     try self.activateSchemeDeferredCodecConstraints(member_roots, env);
     try self.shareInFlightRequirements(defs, env);
@@ -37070,7 +37070,7 @@ const ExprCheckFrame = struct {
             env,
         );
         try checker.publishBindingScheme(self.expr_var_raw);
-        try checker.retireNonGeneralizedTypeSchemes(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }});
+        try checker.retireNonGeneralizedTypeSchemes(&.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }}, env);
         try checker.retireStructurallyPublishedTypeSchemeRequirements(
             &.{.{ .owner = self.expr_var_raw, .interface = self.expr_var }},
             env,
@@ -40109,7 +40109,7 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
                 try self.deduplicateGeneralizedDispatchRequirements(decl_pattern_var, decl_pattern_var, env);
                 try self.publishBindingScheme(decl_pattern_var);
                 try self.bindTypeSchemeVar(decl_pattern_var, decl_expr_var);
-                try self.retireNonGeneralizedTypeSchemes(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }});
+                try self.retireNonGeneralizedTypeSchemes(&.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }}, env);
                 try self.retireStructurallyPublishedTypeSchemeRequirements(
                     &.{.{ .owner = decl_pattern_var, .interface = decl_pattern_var }},
                     env,
@@ -53977,11 +53977,19 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
 /// use's copy would. A generated codec relation over an enclosing scope's
 /// variable depends on this: it is attached to no receiver descriptor, so the
 /// enclosing scheme can only learn of it from this explicit transfer.
-fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot) Allocator.Error!void {
+///
+/// A definition has no enclosing root to transfer to. When it shares every
+/// variable of a requirement with a definition still open around it, the
+/// boundary of that definition is the first to quantify them, and answers for
+/// this one's requirements from its scheme (`shareInFlightRequirements`).
+fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         const scheme = &self.type_schemes.items[scheme_idx];
         if (self.isBindingSchemeVar(scheme.root_var)) continue;
+        if (self.scheme_owner_defs.get(root.owner)) |def_idx| {
+            if (self.defRhsGeneralizes(def_idx) and try self.schemeRequirementsEscapeRank(scheme, env.rank())) continue;
+        }
         // Recording a candidate never adds or removes a scheme, so the index
         // and the requirements list stay valid across the loop.
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
@@ -53999,6 +54007,18 @@ fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot) All
     }
 }
 
+/// Whether a requirement of `scheme` reaches a refinable variable of a scope
+/// around `rank`.
+fn schemeRequirementsEscapeRank(self: *Self, scheme: *const TypeScheme, rank: Rank) Allocator.Error!bool {
+    var relation_vars = self.reach_sets.acquire();
+    defer self.reach_sets.release(&relation_vars);
+    for (scheme.dispatch_requirements.items) |requirement| {
+        try self.collectReachableVars(requirement.receiver_var, &relation_vars);
+        try self.collectReachableVars(requirement.constraint.fn_var, &relation_vars);
+    }
+    return self.refinableVarsEscapeRank(&relation_vars, rank);
+}
+
 /// Activate definition-side retirement only for schemes that survived the
 /// value-restriction classification. Capture records the fact while unresolved
 /// children are still flex; generalization turns those children rigid.
@@ -54009,7 +54029,12 @@ fn activateSchemeDeferredCodecConstraints(
 ) Allocator.Error!void {
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
+        const is_def = self.scheme_owner_defs.contains(root.owner);
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
+            // A definition still open around this one owns every variable of
+            // the relation, and activates it once it quantifies them
+            // (`retireFinishedMemberRequirements`).
+            if (is_def and !try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) continue;
             try self.activateSchemeDeferredCodecConstraint(requirement, env);
         }
     }
