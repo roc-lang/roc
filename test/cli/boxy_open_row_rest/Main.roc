@@ -29,6 +29,8 @@ restore_items = |f, r| { ..f(r), items: r.items.append("restored") }
 
 both = |{ a, ..x }, { b, ..y }| ({ ..x, a: a + 1 }, { ..y, b: b + 1 })
 
+# Nothing calls this: declaring it is enough to give the nominal an argument that
+# names a field the nominal's declaration names too.
 retag = |Main.Bag.{ tag, ..rest }| Main.Bag.{ ..rest, tag: tag.concat("!") }
 
 same : { ..a } -> { ..a }
@@ -96,7 +98,7 @@ expect {
     restored.items == ["kept", "restored"] and restored.count == 7 and without_items(r).count == 7
 }
 
-# So does the argument of a nominal, whose declaration names the field too.
+# Each rest holds the field its own pattern takes out of the record.
 expect {
     (p, q) = both({ a: 1.U64, b: 2.U64 }, { a: 3.U64, b: 4.U64 })
     p == { a: 2, b: 2 } and q == { a: 3, b: 5 }
