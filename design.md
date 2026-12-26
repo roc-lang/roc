@@ -2173,20 +2173,25 @@ checker recovery. The recovery rules:
   (`hoist_roots.Body.valueless_binding`, output as a `hoisted_validation`
   root): the root evaluates the right-hand side for its effects up to where
   it crashes and archives nothing, so its result is unit-valued like any
-  validation root's, and no erroneous type is lowered. The binding's own
-  constant root has no concrete type and is never requested; nothing reads
-  it. Its `dbg` and other effects therefore run exactly once, at compile
-  time, in every lowering mode, and a crash with a message is reported as a
-  compile-time crash. The constant root's entry wrapper holds none of the
-  right-hand side's instantiation edges (Literal Arguments): the
-  valueless-binding root's wrapper holds them at that root's closed
-  instance, so a polymorphic constant the right-hand side reads is a root
-  there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. A value whose annotation is erroneous is unannotated
-  here, because the annotation declares no type: its right-hand side is the
-  runtime error and every use is erroneous at the use, so it binds nothing
-  the same way, and no instance of it is ever evaluated at the annotation's
-  erroneous type. Any other annotated value keeps its annotated type, is
+  validation root's, and no erroneous type is lowered. The binding's own root
+  is marked where it is published (`CompileTimeRootCompletion.valueless`) and
+  is never requested; nothing reads it. The right-hand side's `dbg` and other
+  effects therefore run exactly once, at compile time, in every lowering mode,
+  and a crash with a message is reported as a compile-time crash. Both roots'
+  entry wrappers hold the one right-hand side, and only the valueless-binding
+  root's runs, with no dictionary parameters, so the right-hand side's method
+  evidence never names a parameter of the binding's scheme: in
+  `handlers = { on_click: send, on_key: nope }` with `send = |x| x.dispatch()`
+  and `nope` undeclared, the requirement of the read of `send` resolves as one
+  no use fixes. The binding's own entry wrapper also holds none of the right-hand
+  side's instantiation edges (Literal Arguments): the valueless-binding root's
+  wrapper holds them at that root's closed instance, so a polymorphic constant
+  the right-hand side reads is a root there, never forwarded to the binding
+  wrapper's scheme, which no caller instantiates. A value whose annotation is
+  erroneous is unannotated here, because the annotation declares no type: its
+  right-hand side is the runtime error and every use is erroneous at the use,
+  so it binds nothing the same way, and no instance of it is ever evaluated at
+  the annotation's erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -18030,8 +18035,9 @@ Sharing is safe because the type store keeps a frozen class's meaning fixed
 while uses relate to it (Shared Ground Types, below). A type error in one use
 poisons that use's own occurrences and never the instance other uses share.
 Builds with runtime safety check
-the mechanism against what it replaces: every replay first relates a fresh
-copy of the method's scheme to the edge's callable in a discarded probe and requires
+the mechanism against what it replaces: every replay first instantiates the
+method's scheme with the `Instantiator`, as selecting the target afresh does,
+relates that instance to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
 at every depth (including row extensions) and comparing each record or tag
 union row as its fields or tags sorted by name, however many extensions store
@@ -20309,8 +20315,8 @@ Other solved-graph mutations:
   its rank never changes, and every write aimed at one of its variables
   detaches that variable first; none of this changes a type any use observes,
   and it ends when module checking does.
-  `freezeTypeGraph` and the runtime-safety check `copySchemeForReplayCheck`
-  write descriptors only of the fresh classes they themselves create.
+  `freezeTypeGraph` writes descriptors only of the fresh classes it itself
+  creates.
 - `resumeStaticDispatchDrain` settling a use (`finishUseSettling`)—rule: a
   use's relations settle as one unit (Pending Dispatch Requirements In Type
   Schemes, above). It changes only the order in which queued relations are
@@ -32165,8 +32171,17 @@ second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
 requires the field-read binding's only operand read to be that direct call,
-and the read to stand for no reread (Field Takes From Dying Aggregates).
-Dismantle analysis records `(call statement, argument position) -> (root,
+the read to stand for no reread (Field Takes From Dying Aggregates), and the
+binding to have exactly one definition, because a binding that another path
+defines can reach the call holding a value that is not the field's.
+While solving a container, a receipt ends the field's observations at the
+edges that restore it, so a read before the call can be the field's last. That
+holds only if the receipt's own read takes the field. When it does not, for
+example because another read between it and the call observes the field, the
+receipt's read retains, the call has nothing to return to the container, and
+the container is solved again without that receipt. A round only declines more
+receipts, representatives or views, so this terminates. Dismantle analysis
+records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
 aggregate resource is still present as a residual shell, a restituting edge
