@@ -414,39 +414,23 @@ fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Er
     } else if (token_tag == .LowerIdent or token_tag == .DotLowerIdent or token_tag == .NoSpaceDotLowerIdent) {
         try report.document.addLineBreaks(2);
         try report.document.addReflowingText("Names that start with lowercase letters are value names or record field names, depending on the surrounding syntax.");
-    } else if (token_tag == .KwApp or
-        token_tag == .KwAs or
+    } else if (token_tag == .KwAs or
         token_tag == .KwCrash or
         token_tag == .KwDbg or
         token_tag == .KwElse or
         token_tag == .KwExpect or
         token_tag == .KwExpectBang or
-        token_tag == .KwExposes or
         token_tag == .KwExposing or
         token_tag == .KwFor or
         token_tag == .KwForBang or
-        token_tag == .KwGenerates or
-        token_tag == .KwHas or
-        token_tag == .KwHosted or
         token_tag == .KwIf or
-        token_tag == .KwImplements or
         token_tag == .KwImport or
-        token_tag == .KwImports or
         token_tag == .KwIn or
-        token_tag == .KwInterface or
         token_tag == .KwMatch or
-        token_tag == .KwModule or
-        token_tag == .KwPackage or
-        token_tag == .KwPackages or
-        token_tag == .KwPlatform or
-        token_tag == .KwProvides or
-        token_tag == .KwRequires or
         token_tag == .KwReturn or
-        token_tag == .KwTargets or
         token_tag == .KwVar or
         token_tag == .KwWhere or
         token_tag == .KwWhile or
-        token_tag == .KwWith or
         token_tag == .KwBreak)
     {
         try report.document.addLineBreaks(2);

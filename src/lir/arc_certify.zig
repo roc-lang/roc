@@ -1086,6 +1086,10 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
+    /// the value gives the container it was read from, through any chain of
+    /// supply reads, one more unit of the slots it reaches.
+    payload_supply: bool = false,
     /// A tag union view whose residual shell names its one slot. It copies
     /// only its container's inline representation, and of that only the
     /// discriminant is readable: no payload is read through it.
@@ -2903,6 +2907,50 @@ const Certifier = struct {
             claimed = true;
         }
         return claimed;
+    }
+
+    /// Credits the incref of a supply read's result to the container the
+    /// supply chain was read from (`LIR.TakeKind.supply`). The incref is a
+    /// real unit of exactly the slots the read reaches, so the container
+    /// holds one more unit of those slots: an undismantled container gains a
+    /// further unit with every other slot claimed, and a dismantling one gets
+    /// those slots back into the unit its claims describe. A whole-move site
+    /// raises the fields its container keeps this way, so the receiver takes
+    /// the container's original unit and the container keeps a unit missing
+    /// exactly the fields it gives up, which is the state an incref of the
+    /// whole container followed by a residual release of those fields
+    /// reaches.
+    fn supplyContainerUnit(self: *Certifier, state: *State, value: ValueId, count: u32) CertifyError!void {
+        const origin = self.values.items[value].origin;
+        if (count != 1) return self.fail("supply incref of local {d} raised {d} units", .{ @backingInt(origin), count });
+        var range: SlotRange = .{ .first = 0, .count = self.layouts.ownershipSlotCount(self.store.getLocal(origin).layout_idx) };
+        var container = value;
+        while (self.values.items[container].payload_supply) {
+            const info = self.values.items[container];
+            if (info.payload_projection.kind != .field) return self.fail("supply read local {d} is not a field read", .{@backingInt(info.origin)});
+            const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[info.payload_source].origin) orelse
+                return self.fail("supply read local {d} reads a container with no ownership shape", .{@backingInt(info.origin)});
+            range.first += fields.slotBase(info.payload_projection.first);
+            container = info.payload_source;
+        }
+        const container_origin = self.values.items[container].origin;
+        const required = try self.requiredClaims(container) orelse
+            return self.fail("supply incref of local {d} reached local {d}, which has no fields to claim", .{ @backingInt(origin), @backingInt(container_origin) });
+        const supplied = try self.claimsInRange(required, range);
+        if (supplied.isEmpty()) return self.fail("supply incref of local {d} reached no refcounted slot", .{@backingInt(origin)});
+        if (state.conditionalConditionOf(container) != null) {
+            return self.fail("supply incref of local {d} reached conditional local {d}", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+        const existing = state.claimsOf(container);
+        if (existing.isEmpty()) {
+            try state.addBalance(container, 1);
+            try state.setClaims(container, try required.withoutAll(self.state_arena.allocator(), supplied));
+            return;
+        }
+        if (state.repeatClaimsOf(container) != null or !existing.containsAll(supplied)) {
+            return self.fail("supply incref of local {d} refilled slots local {d}'s dismantling unit still holds", .{ @backingInt(origin), @backingInt(container_origin) });
+        }
+        try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
     }
 
     /// Settles a claim set that spent one whole unit of `container` while it
@@ -6101,8 +6149,12 @@ const Certifier = struct {
     /// value they reach, and every value still holding a unit or claims (so
     /// an uncarried one is still found).
     fn mergeFrameRecord(self: *Certifier, frame: *const State, region: u32, record_state: *const State) Allocator.Error!State {
-        // Frames are stored forked, so a copy shares their tree.
+        // Frames are stored forked, so a copy shares their tree. The copy
+        // takes one record's facts about its values, which other records of
+        // the same walk may not share, so it is no fork of the frame and
+        // what it proves live must not be cached under the frame's id.
         var merged = frame.*;
+        merged.mayEndLives();
         self.value_reach_seen.clearRetainingCapacity();
         self.value_reach_stack.clearRetainingCapacity();
         var bound = record_state.local_value.iterator();
@@ -6532,14 +6584,19 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
-                            !assign.borrowed and
+                            switch (assign.param_unit) {
+                                .moved => true,
+                                .retained => self.values.items[value].payload_taken,
+                                .borrowed => false,
+                            } and
                             try self.tryClaim(&state, value))
                         {
-                            // A take crossing into its explicit join cell
+                            // A field moving into its explicit join cell
                             // settles here, so later residual releases cannot
-                            // claim the transferred field first. A write ARC
-                            // stamped borrowed takes nothing: the parameter
-                            // borrows through its container.
+                            // claim the transferred field first, and so does
+                            // a retained one that a take already moved out of
+                            // its container. Any other field a retained or
+                            // borrowed write reads stays in its container.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
@@ -6566,7 +6623,11 @@ const Certifier = struct {
                     }
                     try self.checkDynamicRcHelper(rc.value, rc.rc);
                     const value = try self.requireLive(&state, rc.value);
-                    try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    if (value != no_value and self.values.items[value].payload_supply) {
+                        try self.supplyContainerUnit(&state, value, rc.count);
+                    } else {
+                        try state.addBalance(value, std.math.cast(i32, rc.count) orelse return error.OutOfMemory);
+                    }
                     cursor = rc.next;
                 },
                 .decref => |rc| {
@@ -7028,7 +7089,7 @@ const Certifier = struct {
             }
         }
         if (!self.isRc(target)) return;
-        if (source_value != no_value and take_kind == .none) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
+        if (source_value != no_value and take_kind != .take) try self.requireFieldUntaken(state, source_value, source, target, projection, shell);
         const value = if (source_value == no_value)
             try self.bindBorrowedFromImplicitLive(state, target)
         else
@@ -7037,6 +7098,7 @@ const Certifier = struct {
         info.payload_source = source_value;
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
+        info.payload_supply = take_kind == .supply;
     }
 
     /// A default edge proves a variant when the explicit arms name every
@@ -7748,6 +7810,22 @@ const Certifier = struct {
                 receipts_buffer[0..receipt_len],
             );
             const refinement = try arc_solve.findOutcomeRefinement(self.allocator, self.store, self.layouts, target, next, callee_sig.outcomes, .skipped);
+            if (refinement) |switch_stmt| {
+                // A unit only some outcomes of the default arm hand back is
+                // lost on the paths that do.
+                const branches = self.store.getCFSwitchBranches(self.store.getCFStmtImmediate(switch_stmt).switch_stmt.branches);
+                var conflict = arc_sig.defaultOutcomeConflict(outcomes, branches);
+                while (conflict != 0) : (conflict &= conflict - 1) {
+                    const position: usize = @ctz(conflict);
+                    if (!receipts[position].unitless) {
+                        return self.fail("outcomes reaching one switch arm disagree on returning argument position {d}", .{position});
+                    }
+                }
+            } else for (receipts, 0..) |receipt, position| {
+                if ((restitutable_mask & arc_sig.paramBit(position).?) != 0 and !receipt.unitless) {
+                    return self.fail("no switch refines the outcome that returns argument position {d}", .{position});
+                }
+            }
             const info = &self.values.items[target_value];
             info.call_outcomes = callee_sig.outcomes;
             info.call_restitution = receipts;
@@ -10197,6 +10275,62 @@ test "certify rejects dismantling a payload view in a join after its only unit w
     try testing.expect(std.mem.find(u8, f.diag.message(), "use of dead refcounted local") != null);
 }
 
+/// A payload view of `tag_value` enters a join with a retain after the write,
+/// and the join's body releases both the parameter and the whole tag.
+fn buildPayloadViewEnteringJoin(f: *CertifyTest, param_unit: LIR.JoinParamUnit) Allocator.Error!void {
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+    const tag_value = try f.local(tag_layout);
+    const view = try f.local(f.pair_str);
+    const state = try f.local(f.pair_str);
+    const result = try f.local(.i64);
+
+    const join_id = f.freshJoinPointId();
+    const ret = try f.ret(result);
+    const assign_result = try f.assignI64(result, ret);
+    const release_tag = try f.decrefStmt(tag_value, tag_layout, assign_result);
+    const release_state = try f.decrefStmt(state, f.pair_str, release_tag);
+    const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const retain = try f.increfStmt(state, f.pair_str, jump);
+    const initialize = try f.store.addCFStmt(.{ .set_local = .{
+        .target = state,
+        .value = view,
+        .mode = .initialize_join_param,
+        .param_unit = param_unit,
+        .next = retain,
+    } }, .test_fixture);
+    const join_stmt = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.store.addLocalSpan(&.{state}),
+        .body = release_state,
+        .remainder = initialize,
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag_value, 1, 1),
+        .next = join_stmt,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag_value}, body, .i64);
+}
+
+test "certify keeps a tag whole when a view of its payload enters a join retained" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .retained);
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try f.certify();
+}
+
+test "certify rejects releasing a tag whole after its payload moved into a join" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try buildPayloadViewEnteringJoin(&f, .moved);
+    try testing.expectError(error.Certification, f.certify());
+    try testing.expect(std.mem.find(u8, f.diag.message(), "whole release of partially dismantled") != null);
+}
+
 test "certify a field borrow after dismantling one of a projected record's two units" {
     try checkProjectedRecordBorrow(false);
 }
@@ -11426,6 +11560,93 @@ test "certify rejects a dismantled record moved whole without a retained surplus
     try testing.expect(std.mem.find(u8, f.diag.message(), "partially dismantled") != null);
 }
 
+fn supplyFieldStmt(f: *CertifyTest, target: LIR.LocalId, source: LIR.LocalId, field_idx: u32, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+    return try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = target,
+        .op = .field(source, field_idx),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{
+            .take_kind = .supply,
+        }),
+        .next = next,
+    } }, .test_fixture);
+}
+
+const KeptFieldShape = enum {
+    /// The container raises its kept field, moves its original unit into
+    /// the holder, reads the kept field again, and releases its residual.
+    sound,
+    /// The container also releases the field it gave up.
+    releases_given_up,
+    /// The kept field is supplied twice.
+    supplied_twice,
+    /// The kept field is retained through an ordinary read.
+    unstamped,
+};
+
+/// `holder = { pair }` while `pair.0` is read afterwards: a whole-move site
+/// that keeps field 0 and gives field 1 up (design.md "Field Takes From
+/// Dying Aggregates").
+fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedError, TestUnexpectedError, TestUnexpectedResult })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const kept = try f.local(.str);
+    const again = try f.local(.str);
+    const residual = try f.local(.str);
+    const given_up = try f.local(.str);
+    const holder = try f.local(holder_layout);
+
+    var body = try f.ret(holder);
+    if (shape == .releases_given_up) {
+        body = try f.decrefStmt(given_up, .str, body);
+        body = try takeFieldStmt(&f, given_up, pair, 1, body);
+    }
+    body = try f.decrefStmt(residual, .str, body);
+    body = try takeFieldStmt(&f, residual, pair, 0, body);
+    body = try fieldReadStmt(&f, again, pair, 0, body);
+    body = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = holder,
+        .fields = try f.store.addLocalSpan(&.{pair}),
+        .next = body,
+    } }, .test_fixture);
+    body = try f.increfStmt(kept, .str, body);
+    body = if (shape == .unstamped) try fieldReadStmt(&f, kept, pair, 0, body) else try supplyFieldStmt(&f, kept, pair, 0, body);
+    if (shape == .supplied_twice) {
+        const kept_again = try f.local(.str);
+        body = try f.increfStmt(kept_again, .str, body);
+        body = try supplyFieldStmt(&f, kept_again, pair, 0, body);
+    }
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    switch (shape) {
+        .sound => try f.certify(),
+        .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
+        .supplied_twice => {
+            try testing.expectError(error.Certification, f.certify());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
+        },
+    }
+}
+
+test "certify a whole-move site that raises only the field its container keeps" {
+    try keptFieldSite(.sound);
+}
+
+test "certify rejects a whole-move site whose container also releases the field it gave up" {
+    try keptFieldSite(.releases_given_up);
+}
+
+test "certify rejects a field supplied twice to one dismantling unit" {
+    try keptFieldSite(.supplied_twice);
+}
+
+test "certify rejects a kept field raised through an ordinary read" {
+    try keptFieldSite(.unstamped);
+}
+
 test "certify complete projections spend exactly the retained units" {
     for ([_]bool{ false, true }) |tagged| {
         for (0..3) |retains| {
@@ -12266,6 +12487,75 @@ test "certify rejects an outcome-specialized return without an exact discriminan
         f.diag.message(),
         "outcome-specialized return lacked an exact current result discriminant witness",
     ) != null);
+}
+
+test "certify rejects an arm whose outcomes disagree on returning an argument" {
+    // The callee returns its string on outcomes 0 and 2 and consumes it on
+    // outcome 1. The caller names only outcome 0, so its default arm would
+    // lose the string whenever outcome 2 reaches it.
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        .str,
+        try f.layouts.ensureZstLayout(),
+    });
+
+    const text = try f.local(.str);
+    const select = try f.local(.i64);
+    const returned = try f.local(result_layout);
+    var arms: [3]LIR.CFStmtId = undefined;
+    for (&arms, [_]?LIR.LocalId{ null, text, null }, 0..) |*arm, payload, discriminant| {
+        arm.* = try f.store.addCFStmt(.{ .assign_tag = .{
+            .target = returned,
+            .variant_index = @intCast(discriminant),
+            .discriminant = @intCast(discriminant),
+            .payload = payload,
+            .next = try f.ret(returned),
+        } }, .test_fixture);
+    }
+    const callee_body = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = select,
+        .branches = try f.store.addCFSwitchBranches(&.{ .{ .value = 0, .body = arms[0] }, .{ .value = 1, .body = arms[1] } }),
+        .default_branch = arms[2],
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ text, select }, callee_body, result_layout);
+
+    const argument = try f.local(.str);
+    const caller_select = try f.local(.i64);
+    const result = try f.local(result_layout);
+    const discriminant = try f.local(.u8);
+    const output = try f.local(.i64);
+    const restored = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const restored_arm = try f.decrefStmt(argument, .str, restored);
+    const default_arm = try f.decrefStmt(result, result_layout, try f.assignI64(output, try f.ret(output)));
+    const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = discriminant,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 0, .body = restored_arm }}),
+        .default_branch = default_arm,
+    } }, .test_fixture);
+    const read_discriminant = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = discriminant,
+        .op = .discriminant(result),
+        .next = refine,
+    } }, .test_fixture);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.store.addLocalSpan(&.{ argument, caller_select }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ argument, caller_select }, call, .i64);
+
+    const sigs = [_]arc_sig.RcSig{ .{ .outcomes = .{ .start = 0, .len = 3 } }, .{} };
+    const text_bit = arc_sig.paramBit(0).?;
+    const outcomes = [_]arc_sig.Outcome{
+        .{ .discriminant = 0, .restituted_params = text_bit },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = text_bit },
+    };
+    try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs, .outcomes = &outcomes }));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "disagree on returning argument position 0") != null);
 }
 
 // Outcome reachability is checked per procedure: a discriminant returned by an

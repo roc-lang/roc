@@ -149,15 +149,10 @@ pub const Token = struct {
         KwExposing,
         KwFor,
         KwForBang,
-        KwGenerates,
-        KwHas,
         KwHosted,
         KwIf,
-        KwImplements,
         KwImport,
-        KwImports,
         KwIn,
-        KwInterface,
         KwMatch,
         KwModule,
         KwPackage,
@@ -170,7 +165,6 @@ pub const Token = struct {
         KwVar,
         KwWhere,
         KwWhile,
-        KwWith,
         KwBreak,
 
         MalformedUnknownToken,
@@ -258,15 +252,10 @@ pub const Token = struct {
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -279,7 +268,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => false,
 
@@ -420,15 +408,10 @@ pub const Token = struct {
                 .KwExposing,
                 .KwFor,
                 .KwForBang,
-                .KwGenerates,
-                .KwHas,
                 .KwHosted,
                 .KwIf,
-                .KwImplements,
                 .KwImport,
-                .KwImports,
                 .KwIn,
-                .KwInterface,
                 .KwMatch,
                 .KwModule,
                 .KwPackage,
@@ -441,7 +424,6 @@ pub const Token = struct {
                 .KwVar,
                 .KwWhere,
                 .KwWhile,
-                .KwWith,
                 .KwBreak,
                 => .keyword,
 
@@ -577,50 +559,57 @@ pub const Token = struct {
         }
     }
 
+    /// Words reserved everywhere in a file. The tokenizer turns each into its
+    /// keyword token, so none of them can be used as a name.
     pub const keywords = std.StaticStringMap(Tag).initComptime(.{
         .{ "and", .OpAnd },
-        .{ "app", .KwApp },
         .{ "as", .KwAs },
+        .{ "break", .KwBreak },
         .{ "crash", .KwCrash },
         .{ "dbg", .KwDbg },
         .{ "else", .KwElse },
         .{ "expect", .KwExpect },
         .{ "expect!", .KwExpectBang },
-        .{ "exposes", .KwExposes },
         .{ "exposing", .KwExposing },
         .{ "for", .KwFor },
         .{ "for!", .KwForBang },
-        .{ "generates", .KwGenerates },
-        .{ "has", .KwHas },
-        .{ "hosted", .KwHosted },
         .{ "if", .KwIf },
-        .{ "implements", .KwImplements },
         .{ "import", .KwImport },
-        .{ "imports", .KwImports },
         .{ "in", .KwIn },
-        .{ "interface", .KwInterface },
         .{ "match", .KwMatch },
-        .{ "module", .KwModule },
         .{ "or", .OpOr },
+        .{ "return", .KwReturn },
+        .{ "var", .KwVar },
+        .{ "where", .KwWhere },
+        .{ "while", .KwWhile },
+    });
+
+    /// Words that are keywords only in a module header. The tokenizer emits
+    /// each of them as a `LowerIdent`, so they are ordinary names everywhere
+    /// else in the file. When the header parser accepts one of them as a
+    /// keyword, it retags that token with the keyword tag here, so the token
+    /// buffer records exactly which occurrences are header keywords.
+    pub const header_keywords = std.StaticStringMap(Tag).initComptime(.{
+        .{ "app", .KwApp },
+        .{ "exposes", .KwExposes },
+        .{ "hosted", .KwHosted },
+        .{ "module", .KwModule },
         .{ "package", .KwPackage },
         .{ "packages", .KwPackages },
         .{ "platform", .KwPlatform },
         .{ "provides", .KwProvides },
         .{ "requires", .KwRequires },
-        .{ "return", .KwReturn },
         .{ "targets", .KwTargets },
-        .{ "var", .KwVar },
-        .{ "where", .KwWhere },
-        .{ "while", .KwWhile },
-        .{ "with", .KwWith },
-        .{ "break", .KwBreak },
     });
 
     /// The source spelling of a keyword token, or null for any other token.
-    /// Read from `keywords`, so the recognizer and every writer of keyword
-    /// text share one table.
+    /// Read from `keywords` and `header_keywords`, so the recognizers and every
+    /// writer of keyword text share those tables.
     pub fn keywordText(tag: Tag) ?[]const u8 {
         for (keywords.keys(), keywords.values()) |text, keyword_tag| {
+            if (keyword_tag == tag) return text;
+        }
+        for (header_keywords.keys(), header_keywords.values()) |text, keyword_tag| {
             if (keyword_tag == tag) return text;
         }
         return null;
@@ -628,11 +617,11 @@ pub const Token = struct {
 
     comptime {
         @setEvalBranchQuota(100_000);
-        // A keyword token tag without a spelling in `keywords` could be
-        // neither recognized nor written back out.
+        // A keyword token tag without a spelling in `keywords` or
+        // `header_keywords` could be neither recognized nor written back out.
         for (std.meta.fieldNames(Tag)) |name| {
             if (std.mem.startsWith(u8, name, "Kw") and keywordText(@field(Tag, name)) == null) {
-                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords");
+                @compileError("keyword token " ++ name ++ " has no spelling in Token.keywords or Token.header_keywords");
             }
         }
     }
@@ -2665,15 +2654,10 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwExposing,
             .KwFor,
             .KwForBang,
-            .KwGenerates,
-            .KwHas,
             .KwHosted,
             .KwIf,
-            .KwImplements,
             .KwImport,
-            .KwImports,
             .KwIn,
-            .KwInterface,
             .KwModule,
             .KwPackage,
             .KwPackages,
@@ -2686,7 +2670,6 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .KwMatch,
             .KwWhere,
             .KwWhile,
-            .KwWith,
             .KwBreak,
             => try buf2.appendSlice(Token.keywordText(token.tag).?),
 
@@ -2721,6 +2704,10 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
 test "keyword text is the inverse of keyword recognition" {
     for (Token.keywords.keys(), Token.keywords.values()) |text, tag| {
         try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
+    }
+    for (Token.header_keywords.keys(), Token.header_keywords.values()) |text, tag| {
+        try std.testing.expectEqualStrings(text, Token.keywordText(tag).?);
+        try std.testing.expectEqual(@as(?Token.Tag, null), Token.keywords.get(text));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.LowerIdent));
     try std.testing.expectEqual(@as(?[]const u8, null), Token.keywordText(.OpPlus));
