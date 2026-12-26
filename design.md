@@ -38689,9 +38689,9 @@ and the alignment its image offsets had), resolves imports
 threads, writes the provide windows, program
 headers, build id (a hash of the host's and the images' content digests),
 symbol table, debug information (Debug Information Of Linked Units) and
-section headers, and gives the file its name. A fixup writes into the referring site, never into the referent, and
-every region an image owns is disjoint from every other image's, so the
-workers never write the same bytes. The workers write into a shared mapping
+section headers, and gives the file its name. A fixup writes into the
+referring site, never into the referent, and every region an image owns is
+disjoint from every other image's, so the workers never write the same bytes. The workers write into a shared mapping
 of the file, except on Windows and on a Linux filesystem that cannot
 allocate the file's blocks ahead of time: there they write into a buffer
 holding the bytes written so far, and the finished buffer goes to the file
@@ -38894,10 +38894,11 @@ address field and the atom holding its procedure's code
 (`cli/debug_link.zig`) keeps the pieces of the atoms it places, packs them,
 and fills each address as it copies the piece. It then gives the compile unit
 the range from the first kept procedure to the last, and the compile unit and
-the line program their new lengths. An image with no kept procedure contributes no debug information, so
-every unit, subprogram and sequence in the output describes code that is
-there, and none is at address 0. The three native fast dev links share this
-code and differ only in where they place an atom.
+the line program their new lengths. An image with no kept procedure
+contributes no debug information, so every unit, subprogram and sequence in
+the output describes code that is there, and none is at address 0. The three
+native fast dev links share this code and differ only in where they place an
+atom.
 
 ## Watch Mode For Check And Test
 
