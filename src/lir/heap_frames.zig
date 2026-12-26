@@ -18,9 +18,9 @@
 //! Those segments are for deep values only. The procedure's own body stays
 //! ordinary native recursion, as its **native form**, with one more parameter:
 //! how many bytes of native frames may still wait. Each call into the cycle
-//! passes that less the caller's own frame, and a native form given less than
-//! its own calls the procedure's **deep form**, which owns a frame stack and
-//! runs the segments on it. The procedure other code calls keeps its id and
+//! passes that less the caller's own frame. When too few would be left, it
+//! calls the callee's **deep form** instead, which owns a frame stack and runs
+//! the segments on it. The procedure other code calls keeps its id and
 //! signature and starts a native form with a fixed number of bytes.
 //!
 //! The pass runs after ARC and moves values as bytes: a record's slot holds
@@ -305,6 +305,9 @@ const Cycle = struct {
     resumes: []ProcId,
     frames: LocalId,
     unit: LocalId,
+    /// The bytes of the largest frame among the members, as `nativeBytes`
+    /// counts them.
+    largest_native_bytes: u64 = 0,
 
     fn rewrite(arena: Allocator, store: *LirStore, layouts: *layout_mod.Store, members: []const ProcId) Allocator.Error!void {
         var self: Cycle = .{
@@ -380,12 +383,11 @@ const Cycle = struct {
         for (self.bodies) |*body| {
             for (0..body.heads.len + 1) |segment| try self.buildSegment(body, @intCast(segment));
         }
-        var largest: u64 = 0;
         for (self.bodies) |*body| {
             body.native_bytes = self.nativeBytes(body);
-            largest = @max(largest, body.native_bytes);
+            self.largest_native_bytes = @max(self.largest_native_bytes, body.native_bytes);
         }
-        if (largest > native_walk_bytes) {
+        if (self.largest_native_bytes > native_walk_bytes) {
             for (self.bodies) |*body| try self.buildDeep(body, body.source);
             return;
         }
@@ -1181,47 +1183,103 @@ const Cycle = struct {
     }
 
     /// Give a member's native form the member's own statements, calling the
-    /// native forms of the cycle. A call that waits leaves less room.
+    /// native forms of the cycle.
+    ///
+    /// Every native activation has room for the cycle's largest frame. A call
+    /// that waits leaves its callee what its own frame does not take, and a
+    /// callee without that much room must run as its deep form. The caller
+    /// picks the form, so an activation that calls nothing checks nothing. A
+    /// callee with a dynamic result picks for itself at its entry, since the
+    /// two calls would each need the storage the result goes to.
     fn buildNative(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
+        const spec = store.getProcSpec(body.source);
         const room = try store.addLocal(.{ .layout_idx = .u64 });
-        const less = try store.addLocal(.{ .layout_idx = .u64 });
-        const own = try store.addLocal(.{ .layout_idx = .u64 });
+        const source_joins = store.getJoinPointSpan(spec.join_points);
+        var joins = try std.ArrayList(LIR.JoinPoint).initCapacity(self.arena, source_joins.len + body.heads.len);
+        var next_join: u32 = 0;
+        for (0..source_joins.len) |index| {
+            const join = GuardedList.at(source_joins, index);
+            next_join = @max(next_join, @backingInt(join.id) + 1);
+            joins.appendAssumeCapacity(join);
+        }
         for (body.nodes[1..]) |node| {
             const stmt = store.getCFStmt(node.stmt);
             if (stmt != .assign_call) continue;
-            const callee = self.body_of.get(stmt.assign_call.proc) orelse continue;
+            const callee = &self.bodies[self.body_of.get(stmt.assign_call.proc) orelse continue];
             const origin = store.stmtOrigin(node.stmt);
-            const waits = store.stmtRowOrDefault(stmt.assign_call.extra).frame_call == .ordinary;
-            var call = stmt;
-            call.assign_call.proc = self.bodies[callee].forms.?.native;
-            call.assign_call.args = try self.argsAnd(stmt.assign_call.args, if (waits) less else room);
-            if (waits) {
-                var chain: Chain = .{ .cycle = self, .origin = origin };
-                try chain.literal(own, body.native_bytes);
-                // The entry check found at least this much room.
-                try chain.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
-                call = store.getCFStmt(try chain.finish(try store.addCFStmt(call, origin)));
+            var native = stmt;
+            native.assign_call.proc = callee.forms.?.native;
+            if (store.stmtRowOrDefault(stmt.assign_call.extra).frame_call != .ordinary) {
+                native.assign_call.args = try self.argsAnd(stmt.assign_call.args, room);
+                try store.replaceCFStmt(node.stmt, native, origin);
+                continue;
             }
-            try store.replaceCFStmt(node.stmt, call, origin);
+            const own = try store.addLocal(.{ .layout_idx = .u64 });
+            const less = try store.addLocal(.{ .layout_idx = .u64 });
+            native.assign_call.args = try self.argsAnd(stmt.assign_call.args, less);
+            var chain: Chain = .{ .cycle = self, .origin = origin };
+            try chain.literal(own, body.native_bytes);
+            try chain.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
+            if (callee.result != null) {
+                try store.replaceCFStmt(node.stmt, store.getCFStmt(try chain.finish(try store.addCFStmt(native, origin))), origin);
+                continue;
+            }
+            const joined: LIR.JoinPoint = .{
+                .id = @fromBackingInt(next_join),
+                .params = try store.addLocalSpan(&.{stmt.assign_call.target}),
+                .body = stmt.assign_call.next,
+            };
+            next_join += 1;
+            try joins.append(self.arena, joined);
+            var deep = stmt;
+            deep.assign_call.proc = callee.forms.?.deep;
+            const picked = try self.pickForm(&chain, less, try self.joinResult(deep, joined, origin), try self.joinResult(native, joined, origin));
+            try store.replaceCFStmt(node.stmt, .{ .join = .{
+                .id = joined.id,
+                .params = joined.params,
+                .body = joined.body,
+                .remainder = picked,
+            } }, origin);
         }
 
-        const spec = store.getProcSpec(body.source);
-        const origin = scaffoldOrigin(store, body.source);
+        var first = spec.arcBody().?;
+        if (body.result != null) {
+            const origin = scaffoldOrigin(store, body.source);
+            var chain: Chain = .{ .cycle = self, .origin = origin };
+            first = try self.pickForm(&chain, room, try self.callSame(body, body.forms.?.deep, spec.args, origin), first);
+        }
+        try self.setBody(body.forms.?.native, try self.localsOf(try self.argsAnd(spec.args, room)), first, joins.items, body.region_locals);
+    }
+
+    /// After `chain`, continue at `deep` if `room` is less than the cycle's
+    /// largest frame takes, and at `native` otherwise.
+    fn pickForm(self: *Cycle, chain: *Chain, room: LocalId, deep: CFStmtId, native: CFStmtId) Allocator.Error!CFStmtId {
+        const store = self.store;
+        const needed = try store.addLocal(.{ .layout_idx = .u64 });
         const too_little = try store.addLocal(.{ .layout_idx = .bool });
-        var entry: Chain = .{ .cycle = self, .origin = origin };
-        try entry.literal(own, body.native_bytes);
-        try entry.lowLevel(too_little, .num_is_lt, &.{ room, own }, 0);
-        const first = try entry.finish(try store.addCFStmt(.{ .switch_stmt = .{
+        try chain.literal(needed, self.largest_native_bytes);
+        try chain.lowLevel(too_little, .num_is_lt, &.{ room, needed }, 0);
+        return chain.finish(try store.addCFStmt(.{ .switch_stmt = .{
             .cond = too_little,
-            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = try self.callSame(body, body.forms.?.deep, spec.args, origin) }}),
-            .default_branch = spec.arcBody().?,
-        } }, origin));
-        const args = try self.localsOf(try self.argsAnd(spec.args, room));
-        const joins = store.getJoinPointSpan(spec.join_points);
-        const own_joins = try self.arena.alloc(LIR.JoinPoint, joins.len);
-        for (own_joins, 0..) |*join, index| join.* = GuardedList.at(joins, index);
-        try self.setBody(body.forms.?.native, args, first, own_joins, body.region_locals);
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = deep }}),
+            .default_branch = native,
+        } }, chain.origin));
+    }
+
+    /// `call`, whose result then goes to `joined`'s parameter.
+    fn joinResult(self: *Cycle, call: CFStmt, joined: LIR.JoinPoint, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
+        const store = self.store;
+        const result = try store.addLocal(.{ .layout_idx = store.localLayout(call.assign_call.target) });
+        var own = call;
+        own.assign_call.target = result;
+        own.assign_call.next = try store.addCFStmt(.{ .set_local = .{
+            .target = call.assign_call.target,
+            .value = result,
+            .mode = .initialize_join_param,
+            .next = try store.addCFStmt(.{ .jump = .{ .target = joined.id } }, origin),
+        } }, origin);
+        return store.addCFStmt(own, origin);
     }
 
     /// Make the procedure other code calls start its native form.
@@ -2284,34 +2342,28 @@ test "a walk starts in native frames and continues on a frame stack once no more
     const start = f.store.getCFStmt(f.store.getProcSpecImmediate(proc).body.get().?).assign_literal;
     try testing.expectEqual(@as(i64, native_walk_bytes), start.value.i64_literal.value);
     const native = (try f.callsOf(arena.allocator(), proc))[0].proc;
-    // Given less room than its frame takes, the native form calls the deep
-    // form with the arguments it got. Otherwise it calls itself with that much
-    // less room. Two `U64` locals wait at each level.
-    const own = f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).assign_literal;
-    try testing.expectEqual(@as(i64, frame_overhead_bytes + 16), own.value.i64_literal.value);
-    const compare = f.store.getCFStmt(own.next).assign_low_level;
-    try testing.expectEqual(LIR.LowLevel.num_is_lt, compare.op);
-    const compared = f.store.getLocalSpan(compare.args);
-    try testing.expectEqual(own.target, GuardedList.at(compared, 1));
-    const room = GuardedList.at(compared, 0);
-    const entry = f.store.getCFStmt(compare.next).switch_stmt;
+    // Two `U64` locals wait at each level. If the callee would have too little
+    // room, the native form calls the deep form with the member's arguments,
+    // and otherwise the native form with what room is left.
     const native_args = f.store.getLocalSpan(f.store.getProcSpecImmediate(native).args);
     try testing.expectEqual(@as(usize, 2), native_args.len);
-    try testing.expectEqual(room, GuardedList.at(native_args, 1));
-    try testing.expectEqual(compare.target, entry.cond);
-    const too_deep = GuardedList.at(f.store.getCFSwitchBranches(entry.branches), 0);
-    try testing.expectEqual(@as(u64, 1), too_deep.value);
-    const deep_call = f.store.getCFStmt(too_deep.body).assign_call;
+    const calls = try f.callsOf(arena.allocator(), native);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    const native_call, const deep_call = if (calls[0].proc == native) .{ calls[0], calls[1] } else .{ calls[1], calls[0] };
+    try testing.expectEqual(native, native_call.proc);
     const deep_args = f.store.getLocalSpan(deep_call.args);
     try testing.expectEqual(@as(usize, 1), deep_args.len);
     try testing.expectEqual(param, GuardedList.at(deep_args, 0));
-    var waiting: usize = 0;
-    for (try f.callsOf(arena.allocator(), native)) |reached| {
-        if (reached.proc != native) continue;
-        waiting += 1;
-        try testing.expect(GuardedList.at(f.store.getLocalSpan(reached.args), 1) != room);
-    }
-    try testing.expectEqual(@as(usize, 1), waiting);
+    const waiting = f.store.getCFStmt(f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).switch_stmt.default_branch).join;
+    try testing.expectEqual(nested, GuardedList.at(f.store.getLocalSpan(waiting.params), 0));
+    const own = f.store.getCFStmt(waiting.remainder).assign_literal;
+    try testing.expectEqual(@as(i64, frame_overhead_bytes + 16), own.value.i64_literal.value);
+    const left = f.store.getCFStmt(own.next).assign_low_level;
+    try testing.expectEqual(LIR.LowLevel.num_int_sub_proven_cannot_overflow, left.op);
+    try testing.expectEqual(GuardedList.at(native_args, 1), GuardedList.at(f.store.getLocalSpan(left.args), 0));
+    try testing.expectEqual(left.target, GuardedList.at(f.store.getLocalSpan(native_call.args), 1));
+    // A value that calls nothing returns without looking at its room.
+    try expectAssignedBeforeRead(&f, arena.allocator(), native);
     // The deep form enters the cycle's tail group.
     const deep_calls = try f.callsOf(arena.allocator(), deep_call.proc);
     try testing.expectEqual(@as(usize, 1), deep_calls.len);

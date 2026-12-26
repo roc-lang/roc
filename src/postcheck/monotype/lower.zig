@@ -29743,7 +29743,7 @@ const BodyContext = struct {
             .ty = entries.ty,
             .elem_ty = switch (shapeContent(types, entries.ty)) {
                 .list => |elem_ty| elem_ty,
-                else => Common.invariant("Dict entries reached inspection as something other than a list"),
+                .primitive, .named, .record, .tuple, .tag_union, .box, .func, .erased, .zst, .hole => Common.invariant("Dict entries reached inspection as something other than a list"),
             },
         };
     }

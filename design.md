@@ -33594,20 +33594,24 @@ custom method.
 *native form*, with one more parameter: how many bytes of native frames may
 still wait. A call into the cycle that waits for its result passes that less the
 bytes of the caller's own frame, and a call that replaces its frame
-(Frame-Replacing Calls) passes the same number. A native form given less than
-its own frame takes calls the member's *deep form* instead, which has the
-member's signature, owns a frame stack, and runs the member's segments on it.
-The procedure the rest of the program calls keeps its id and signature and
-starts a native form with `native_walk_bytes`. If some member's frame takes more
-than that, there are no native forms, and that procedure is the deep form
-itself. A frame counts as its locals plus a fixed overhead. A backend's own
-frame differs somewhat: it can share bytes between locals and add temporaries. A
-dynamic local counts as its address, so the bytes its value takes on the native
-stack come on top, at most once per activation. A value that fits costs one
-comparison and one subtraction per activation more than native recursion, and
-never touches a frame stack. The budget is a share of a stack rather than all of
-it because the deep form's callees, such as a program's own `is_eq` for one
-field, run on the native stack above the waiting frames.
+(Frame-Replacing Calls) passes the same number. Every native activation has room
+for the largest frame in the cycle. When a callee would not, the caller calls
+its *deep form* instead, which has the member's signature, owns a frame stack,
+and runs the member's segments on it. The caller makes this check because a
+value with nothing nested in it, which most of the nodes of a bushy value are,
+then costs nothing more. A member with a dynamic result makes it at its own
+entry instead, since the storage its result goes to belongs to one call. The
+procedure the rest of the program calls keeps its id and signature and starts a
+native form with `native_walk_bytes`. If some member's frame takes more than
+that, there are no native forms, and that procedure is the deep form itself. A
+frame counts as its locals plus a fixed overhead. A backend's own frame differs
+somewhat: it can share bytes between locals and add temporaries. A dynamic local
+counts as its address, so the bytes its value takes on the native stack come on
+top, at most once per activation. A value that fits costs one comparison and one
+subtraction per waiting call more than native recursion, and never touches a
+frame stack. The budget is a share of a stack rather than all of it because the
+deep form's callees, such as a program's own `is_eq` for one field, run on the
+native stack above the waiting frames.
 
 **The rewrite.** A deep form's segments are the member's body cut at its calls
 into the cycle. Each segment is a procedure that runs from one cut to the next.
