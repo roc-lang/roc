@@ -32063,7 +32063,15 @@ const BodyContext = struct {
                     break :built variable_node;
                 },
                 .empty_record => break :built try self.graph.newNode(.empty_record),
-                .empty_tag_union => break :built try self.graph.newNode(.empty_tag_union),
+                // A quantified tag tail closes its row only once no use lifts
+                // the union it ends, so it stays a variable that closes by
+                // default. A finished node would let a captured relation
+                // share the union's cell with every equal union (design.md
+                // "Uncommitted Tag Tails").
+                .empty_tag_union => break :built try self.graph.newNode(if (try self.checkedTypeVariesByUse(task.checked_ty))
+                    .{ .unresolved = InstVariable.checkedVariable(null, .empty_tag_union) }
+                else
+                    .empty_tag_union),
                 .nominal => |nominal| {
                     if (nominal.representation == .builtin and checked.builtinRuntimeEncoding(nominal.representation.builtin) == .primitive) {
                         break :built try self.graph.newNode(.{ .primitive = checked.builtinRuntimeEncoding(nominal.representation.builtin).primitive });

@@ -7948,8 +7948,12 @@ uses lift unions into. Within one specialization each occurrence of a type
 that reaches such a tail is its own cell, since the specialization's request
 can lift two equal unions into two nominal types, and a resolved dispatch
 whose callable reaches one is `direct_parametric` (Synthesized Types, Decided
-Variables). It is no identity variable of a
-scheme, so a worker takes no descriptor for the tail under `.boxy`; each tag
+Variables). The tail itself instantiates to a variable that closes to the
+empty tag union by default, not to a finished empty tag union: a captured
+interface relation keeps an undecided type's cells apart, but copies a
+finished type as one shared cell, which two requirements could then lift into
+two nominal types. The tail is no identity variable of a
+scheme, so a worker takes no descriptor for it under `.boxy`; each tag
 union of its signature with a tag whose row ends in one is a row node instead
 (Methods On Open Rows), described by one hidden descriptor of the whole value
 as each use has it, so printing it renders the nominal type a use lifted it
