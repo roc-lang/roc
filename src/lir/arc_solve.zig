@@ -1858,19 +1858,81 @@ const OutcomeBitAccum = struct {
     unit: EntryUnit,
 };
 
-/// Whether RC statements may lie between a call and the switch that refines
-/// its outcome. Insertion and field dismantling read the program before ARC
-/// places any; certification reads it after, where RC bookkeeping may sit
-/// anywhere on the way and changes nothing about which switch refines.
+/// Whether ARC's own statements may lie between a call and the switch that
+/// refines its outcome. Insertion and field dismantling read the program
+/// before ARC places any; certification reads it after. There, RC statements
+/// may sit anywhere on the way, and the release of a partly taken container
+/// the call read last sits before the result's discriminant is read. Neither
+/// changes which switch refines.
 pub const RefinementRcStatements = enum { absent, skipped };
+
+/// Whether `start` reaches `stop` through nothing but the statements that
+/// release what a partly taken container still holds: field reads and RC
+/// statements.
+fn onlyReleasesUntil(store: *const LirStore, start: LIR.CFStmtId, stop: LIR.CFStmtId) bool {
+    var cursor = start;
+    while (cursor != stop) {
+        switch (store.getCFStmt(cursor)) {
+            .assign_ref => |assign| switch (assign.op.kind) {
+                .field => cursor = assign.next,
+                .local, .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return false,
+            },
+            inline .incref, .decref, .decref_if_initialized, .free => |rc| cursor = rc.next,
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .set_local,
+            .store_struct,
+            .store_tag,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => return false,
+        }
+    }
+    return true;
+}
+
+/// Where control continues after the release of a partly taken tag union
+/// whose discriminant read continues at `dispatch`: ARC switches on that
+/// discriminant, and every arm only releases before reaching the switch's
+/// continuation. Null when `dispatch` is anything else.
+fn afterUnionRelease(store: *const LirStore, discriminant: LIR.LocalId, dispatch: LIR.CFStmtId) ?LIR.CFStmtId {
+    const stmt = store.getCFStmtImmediate(dispatch);
+    if (stmt.* != .switch_stmt or stmt.switch_stmt.cond != discriminant) return null;
+    const continuation = stmt.switch_stmt.continuation orelse return null;
+    const branches = store.getCFSwitchBranches(stmt.switch_stmt.branches);
+    for (0..GuardedList.borrowLen(branches)) |index| {
+        if (!onlyReleasesUntil(store, GuardedList.at(branches, index).body, continuation)) return null;
+    }
+    return if (onlyReleasesUntil(store, stmt.switch_stmt.default_branch, continuation)) continuation else null;
+}
 
 /// The switch that refines a direct call's outcome, when the result-control
 /// relation is explicit in LIR: starting at `next`, the call result `target`
 /// passes through pure same-value aliases and join declarations (a join
 /// executes only its remainder), then exactly one discriminant read of the
-/// result feeds that switch. Any other statement on the way leaves the call
-/// unrefined. Insertion, field dismantling, and certification all key
-/// restitution on this one statement.
+/// result feeds that switch. Any other statement on the way, except ARC's own
+/// where `rc_statements` skips them, leaves the call unrefined. Insertion,
+/// field dismantling, and certification all key restitution on this one
+/// statement.
 pub fn findOutcomeRefinement(
     allocator: Allocator,
     store: *const LirStore,
@@ -1902,11 +1964,25 @@ pub fn findOutcomeRefinement(
                 },
                 .discriminant => {
                     if (discriminant != null) return null;
-                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) return null;
-                    discriminant = assign.target;
-                    cursor = assign.next;
+                    if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) == null) {
+                        cursor = switch (rc_statements) {
+                            .absent => return null,
+                            .skipped => afterUnionRelease(store, assign.target, assign.next) orelse return null,
+                        };
+                    } else {
+                        discriminant = assign.target;
+                        cursor = assign.next;
+                    }
                 },
-                .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
+                .field => switch (rc_statements) {
+                    .absent => return null,
+                    .skipped => {
+                        if (discriminant != null) return null;
+                        if (std.mem.findScalar(LIR.LocalId, aliases.items, assign.op.source) != null) return null;
+                        cursor = assign.next;
+                    },
+                },
+                .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => return null,
             },
             .dyn => |dyn_stmt| switch (store.stmtRow(dyn_stmt.data)) {
                 // A result known by its descriptor reads its discriminant

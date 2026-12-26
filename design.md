@@ -32432,8 +32432,15 @@ itself. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
 its switch. These statements cannot rebind the scalar discriminant relation,
 so certification preserves its explicit provenance across them while still
-validating their balance effects against the exact restitution receipt. Every
-other intervening statement kills the refinement provenance.
+validating their balance effects against the exact restitution receipt. When
+the call is the last to read a container some of whose fields were already
+taken (Field Takes From Dying Aggregates), the release of what the container
+still holds also lands between the call and the discriminant read. That
+release reads each field still held and releases it, and for a tag union first
+dispatches on the union's own discriminant, with every arm continuing at the
+dispatch's continuation. It touches neither the call's result nor its
+discriminant, so certification follows it to the refining switch. Every other
+intervening statement kills the refinement provenance.
 
 When the proof holds, call transfer removes the argument unit exactly as for
 an ordinary owned call and targets the outcome-specialized variant. The

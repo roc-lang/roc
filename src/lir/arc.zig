@@ -25004,6 +25004,52 @@ test "ARC descriptor-backed outcome requires a tracked result at its call site" 
     }
 }
 
+test "ARC outcome refinement is found past the release of a partly taken container, and past nothing else" {
+    // The statements between a call and its result's discriminant read.
+    const Between = enum { nothing, field_release, union_release, union_release_that_returns, field_of_result, effect };
+    for (std.enums.values(Between)) |between| {
+        for ([_]arc_solve.RefinementRcStatements{ .absent, .skipped }) |rc_statements| {
+            var f = try ArcTest.init(testing.allocator);
+            defer f.deinit();
+            const zst = try f.layouts.ensureZstLayout();
+            const result = try f.local(try f.layouts.putTagUnion(&.{ zst, f.list_i64 }));
+            const held = try f.local(f.pair_str);
+            const held_union = try f.local(try f.layouts.putTagUnion(&.{ zst, f.pair_str }));
+            const field = try f.local(.str);
+            const discriminant = try f.local(.u32);
+            const held_discriminant = try f.local(.u32);
+            const ret = try f.ret(result);
+            const refine = try f.switchStmt(discriminant, ret, ret, null);
+            const read = try f.assignDiscriminant(discriminant, result, refine);
+            const str_decref: LIR.RcHelper = .{ .op = .decref, .layout_idx = .str };
+            const release = try f.store.addCFStmt(.{ .decref = .{
+                .value = field,
+                .rc = try f.store.addRcHelperRef(.{ .concrete = str_decref }),
+                .next = read,
+            } }, .test_fixture);
+            const start = switch (between) {
+                .nothing => read,
+                .field_release => try f.assignRefField(field, held, 1, release),
+                .union_release, .union_release_that_returns => try f.assignDiscriminant(held_discriminant, held_union, try f.switchStmt(
+                    held_discriminant,
+                    try f.assignRefField(field, held, 1, release),
+                    if (between == .union_release) read else ret,
+                    read,
+                )),
+                .field_of_result => try f.assignRefField(field, result, 1, release),
+                .effect => try f.expectStmt(discriminant, read),
+            };
+            const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &f.store, &f.layouts, result, start, .{ .start = 0, .len = 2 }, rc_statements);
+            const found = switch (between) {
+                .nothing => true,
+                .field_release, .union_release => rc_statements == .skipped,
+                .union_release_that_returns, .field_of_result, .effect => false,
+            };
+            try testing.expectEqual(if (found) @as(?LIR.CFStmtId, refine) else null, actual);
+        }
+    }
+}
+
 test "ARC descriptor-backed outcome spends an erased call's closure and argument record" {
     // The success path's erased call spends the closure and the input; a
     // success that also returns the spent input consumes it twice, which
