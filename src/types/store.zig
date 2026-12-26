@@ -5095,7 +5095,8 @@ pub const Store = struct {
         try self.setSlot(family, Self.varToSlotIdx(child.storage_var), .{ .redirect = parent.storage_var });
         const orphaned = if (std.meta.eql(destination_desc_idx, a.desc_idx)) b.desc_idx else a.desc_idx;
         if (!std.meta.eql(orphaned, destination_desc_idx)) {
-            self.noteRejection(self.descs.getWord(orphaned), self.descs.getWord(destination_desc_idx));
+            const merged_word = self.descs.getWord(destination_desc_idx);
+            if (merged_word.bits.static_dispatch_rejected) self.noteRejection(self.descs.getWord(orphaned), merged_word);
             if (self.class_observers.of(orphaned).tracked_by != 0) try self.class_observers.noteMerged(self.gpa, orphaned, destination_desc_idx);
         }
     }
@@ -5325,8 +5326,8 @@ pub const Store = struct {
 
         // A type variable that joins another is still one.
         var joined_watch = false;
-        if ((self.class_observers.isWatched(a_data.desc_idx) or self.class_observers.isWatched(b_data.desc_idx)) and
-            a_word.kind == .flex and b_word.kind == .flex and merged_row.word.kind == .flex and
+        if (a_word.kind == .flex and b_word.kind == .flex and merged_row.word.kind == .flex and
+            (self.class_observers.isWatched(a_data.desc_idx) or self.class_observers.isWatched(b_data.desc_idx)) and
             !openUncommittedTail(a_word) and !openUncommittedTail(b_word) and !openUncommittedTail(merged_row.word))
         {
             for ([_]DescStore.Idx{ a_data.desc_idx, b_data.desc_idx }) |joining| {
