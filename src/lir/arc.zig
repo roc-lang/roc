@@ -24284,9 +24284,16 @@ test "RC mutual tail call releases an argument its callee holds a demand hole fo
     try testing.expectEqual(arc_sig.Mode.borrowed, sig.paramMode(0));
     try f.expectRc(param, 0, 0, 0);
     try f.expectRc(record, 0, 1, 0);
-    const call = f.walkToDirectCall(f.store.getProcSpecImmediate(build).body.get().?);
+    var cursor = f.store.getProcSpecImmediate(build).body.get().?;
+    const call = while (true) {
+        switch (f.store.getCFStmtImmediate(cursor).*) {
+            .assign_call => |call| break call,
+            inline .assign_list, .assign_struct, .assign_literal, .assign_low_level, .incref, .decref => |stmt| cursor = stmt.next,
+            else => return error.TestUnexpectedResult,
+        }
+    };
     try testing.expectEqual(ignore, call.proc);
-    try testing.expectEqual(LIR.FrameCall.forward, call.frame_call);
+    try testing.expectEqual(LIR.FrameCall.forward, f.store.stmtRowOrDefault(call.extra).frame_call);
 }
 
 test "ARC ownership iteration skips absent resources and preserves release order" {
