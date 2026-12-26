@@ -244,6 +244,24 @@ test "issue 13702: a helper over any item type reading only tick does not retain
     );
 }
 
+test "issue 13702: a helper over any record also takes one that holds nothing refcounted" {
+    try expectInPlace(
+        \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+        \\
+        \\advance = |s| (s.tick |> pad |> pad |> pad |> pad |> pad) + 0
+        \\
+        \\main! = |args| {
+        \\    n = args.len()
+        \\    s = { bytes: List.repeat(n.to_u8_wrap(), 98304), tick: n }
+        \\    bytes = s.bytes.set(1, 3)?
+        \\    tick = advance(s)
+        \\    total = advance({ extra: n, tick })
+        \\    echo!("${bytes.get(1)?.to_str()}/${total.to_str()}")
+        \\    Ok({})
+        \\}
+    );
+}
+
 test "issue 13702: a step over any record with the fields does not retain the list" {
     try expectInPlace(
         \\pad = |x| x + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
