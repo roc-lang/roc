@@ -987,6 +987,52 @@ test "record construction initializes gaps and omitted fields without touching s
     }
 }
 
+test "records and tags hold the exact bytes of a component of any size" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const byte = desc_mod.scalarDesc(.u8);
+    const wide = desc_mod.scalarDesc(.u64);
+    var bytes: [41]*const TypeDesc = @splat(byte);
+    var source: Slot = .{};
+    for (&source.bytes, 0..) |*at, index| at.* = @truncate(index + 1);
+    const word: Slot = .{ .bytes = @splat(0xc3) };
+    const small: Name = .{ .id = desc_mod.labelId("Small"), .len = 5, .bytes = "Small" };
+    const sized: Name = .{ .id = desc_mod.labelId("Sized"), .len = 5, .bytes = "Sized" };
+    for (0..bytes.len + 1) |size| {
+        const component = env.descs.tuple(bytes[0..size]);
+        try testing.expectEqual(size, component.size);
+
+        for ([_]*const TypeDesc{ env.descs.tuple(&.{ component, wide }), env.descs.args(&.{ component, wide }) }) |record| {
+            var actual: Slot = .{ .bytes = @splat(0xa5) };
+            var expected: Slot = .{ .bytes = @splat(0xa5) };
+            @memset(expected.bytes[0..record.size], 0);
+            @memcpy(expected.bytes[fieldOffset(record, 0)..][0..size], source.bytes[0..size]);
+            @memcpy(expected.bytes[fieldOffset(record, 1)..][0..8], word.bytes[0..8]);
+            compiled.buildRecord(record, actual.ptr(), &.{ &source.bytes, &word.bytes }, ops);
+            try testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+        }
+
+        // Beside a payload of one word, so a small component leaves payload
+        // bytes unused.
+        const choice = env.descs.tagUnion(&.{
+            .{ .name = &sized, .payloads = &.{component} },
+            .{ .name = &small, .payloads = &.{wide} },
+        });
+        for (0..2) |index| {
+            const payload: *const Slot = if (index == 0) &source else &word;
+            const payload_size = if (index == 0) size else 8;
+            var actual: Slot = .{ .bytes = @splat(0xa5) };
+            var expected: Slot = .{ .bytes = @splat(0xa5) };
+            @memset(expected.bytes[0..choice.size], 0);
+            @memcpy(expected.bytes[0..payload_size], payload.bytes[0..payload_size]);
+            expected.bytes[choice.discriminant_offset] = @intCast(index);
+            compiled.buildTag(choice, @intCast(index), actual.ptr(), &.{&payload.bytes}, ops);
+            try testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+        }
+    }
+}
+
 test "a field take releases its recursion box and leaves the moved value owned" {
     var env = Env.init();
     defer env.deinit();
