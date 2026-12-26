@@ -15542,6 +15542,7 @@ const Lowerer = struct {
                     const field_span = types.captureFieldSpan(fields);
                     const frame = try self.fieldsFrame(field_span.len);
                     for (frame.kind.fields.tys, 0..) |*field_ty, index| field_ty.* = GuardedList.at(field_span, index).storage_ty;
+                    for (frame.kind.fields.items) |*item| item.is_capture = true;
                     return .{ .push = frame };
                 },
                 .tuple => |items| {

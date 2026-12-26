@@ -28,6 +28,10 @@ pub const Field = struct {
     /// excluded from every semantic field operation (access, equality, refcount,
     /// inspect, glue) and does not contribute its alignment to the struct.
     is_padding: bool = false,
+    /// True for a slot of a function value's capture record. The store boxes
+    /// such a slot when its value repeats a large part of itself
+    /// (`Store.boxesCaptureSlot`).
+    is_capture: bool = false,
 };
 
 /// Span into a graph's contiguous field storage plus the explicit policy the

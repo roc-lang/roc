@@ -1181,6 +1181,7 @@ pub const Store = struct {
                     for (fields) |field| {
                         try sink.writeU32(field.index);
                         try sink.writeByte(@intFromBool(field.is_padding));
+                        try sink.writeByte(@intFromBool(field.is_capture));
                         try sink.child(resolveNominalRef(graph, field.child));
                     }
                 },
@@ -1240,6 +1241,51 @@ pub const Store = struct {
             .canonical => ref,
             .local => |node_id| mapping[@backingInt(node_id)],
         };
+    }
+
+    /// The layout of `field`'s slot, given the layout its value or its
+    /// recursion box has.
+    fn fieldSlotLayout(self: *Self, scratch: Allocator, field: graph_mod.Field, child: Idx) Allocator.Error!Idx {
+        if (!field.is_capture or !try self.boxesCaptureSlot(scratch, child)) return child;
+        return try self.insertBox(child);
+    }
+
+    /// The size, on a target with 8-byte pointers, above which a part of a
+    /// captured value is large. Every target uses that size, so a value has
+    /// the same boxes on the compiler's host as in the program it builds.
+    const large_captured_part_size = 128;
+
+    /// Whether a capture slot holding a value of layout `value` is boxed:
+    /// the value stores two copies of one large part inline, its parts being
+    /// the structs and tag unions it stores inside itself.
+    ///
+    /// A function value stores its captures inline, so functions that each
+    /// capture the previous one twice would double in size at every step.
+    /// Doing that takes a value with two copies of one large part, so boxing
+    /// such a value keeps a function's size proportional to the functions
+    /// it is built from. A chain in which each function captures the previous
+    /// one once, such as an iterator's adapters, repeats no large part and
+    /// stays inline at any depth.
+    fn boxesCaptureSlot(self: *const Self, scratch: Allocator, value: Idx) Allocator.Error!bool {
+        // Two copies of a large part and nothing else.
+        if (self.sizeAt(self.getLayout(value), .u64) <= 2 * large_captured_part_size) return false;
+        var large_parts = std.AutoHashMap(Idx, void).init(scratch);
+        defer large_parts.deinit();
+        var stack: std.ArrayList(Idx) = .empty;
+        defer stack.deinit(scratch);
+        try stack.append(scratch, value);
+        while (stack.pop()) |part| {
+            const part_layout = self.getLayout(part);
+            switch (part_layout.tag) {
+                .struct_, .tag_union, .closure => {},
+                .scalar, .box, .box_of_zst, .list, .list_of_zst, .erased_callable, .ptr, .zst, .hole, .dynamic => continue,
+            }
+            if (self.sizeAt(part_layout, .u64) <= large_captured_part_size) continue;
+            if ((try large_parts.getOrPut(part)).found_existing) return true;
+            var children = digest_mod.Digests.Children.init(self, part);
+            while (children.next()) |child| try stack.append(scratch, child);
+        }
+        return false;
     }
 
     /// Whether a slot edge between two nodes of one size cycle is boxed. A
@@ -1397,6 +1443,7 @@ pub const Store = struct {
                             .index = field.index,
                             .child = translateGraphRef(mapping, field.child),
                             .is_padding = field.is_padding,
+                            .is_capture = field.is_capture,
                         });
                     }
                     var translated = try destination.appendFields(scratch, fields.items);
@@ -2067,7 +2114,7 @@ pub const Store = struct {
                             defer allocator.free(fields);
                             for (graph_fields, children, fields) |field, field_layout, *out| out.* = .{
                                 .index = field.index,
-                                .layout = field_layout,
+                                .layout = try self_finalizer.store.fieldSlotLayout(allocator, field, field_layout),
                                 .is_padding = field.is_padding,
                             };
                             break :blk_struct if (span.order == .declared)
@@ -2332,7 +2379,7 @@ pub const Store = struct {
                                     self_resolver.valueIdx(field.child);
                                 fields.appendAssumeCapacity(.{
                                     .index = field.index,
-                                    .layout = field_layout,
+                                    .layout = try self_resolver.store.fieldSlotLayout(self_resolver.allocator, field, field_layout),
                                     .is_padding = field.is_padding,
                                 });
                             }
