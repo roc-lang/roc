@@ -13538,15 +13538,13 @@ const Cloner = struct {
     /// The source function `expr_id` is known to be. A function this pass
     /// made is not one: those have no bound until the pass ends.
     fn knownSourceFn(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!?Ast.FnId {
-        const fn_id = switch (self.pass.program.getExpr(expr_id).data) {
-            .fn_ref => |fn_ref| fn_ref.fn_id,
-            else => blk: {
-                const value = try self.peekKnownValue(expr_id) orelse return null;
-                break :blk switch (structuralValue(value)) {
-                    .callable => |callable| callable.fn_id,
-                    .expr, .runtime_anchor, .static_data_candidate, .tag, .record, .tuple, .nominal => return null,
-                };
-            },
+        const expr = self.pass.program.getExpr(expr_id).data;
+        const fn_id = if (expr == .fn_ref) expr.fn_ref.fn_id else known: {
+            const value = try self.peekKnownValue(expr_id) orelse return null;
+            break :known switch (structuralValue(value)) {
+                .callable => |callable| callable.fn_id,
+                .expr, .runtime_anchor, .static_data_candidate, .tag, .record, .tuple, .nominal => return null,
+            };
         };
         return if (@backingInt(fn_id) < self.pass.plans.len) fn_id else null;
     }
