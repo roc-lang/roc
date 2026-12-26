@@ -527,6 +527,19 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     };
 }
 
+/// How far a count may be from exactly linear. A requirement list moves each
+/// time its length reaches a power of two, and a pass then reads it from its
+/// start again. All of those readings together are as long as the list, give or
+/// take where between two functions each move falls, which varies only for a
+/// list that gains several requirements from each function. One reading for
+/// every thousand pairs of functions would already exceed this.
+fn rereadOffset(shape: Shape) usize {
+    return switch (shape) {
+        .two_literal_functions, .called_two_literal_functions => 4,
+        .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => 0,
+    };
+}
+
 // What a boundary has to look at is what its definition added or changed,
 // however much of the module is still open, so each further match or function
 // adds the same work.
@@ -539,7 +552,9 @@ test "issue 14123: matches on outer method results take linear work" {
         inline for (@typeInfo(Work).@"struct".field_names) |pass| {
             const works = [_]usize{ @field(small, pass), @field(middle, pass), @field(large, pass) };
             // Each count can only grow with the program.
-            if (works[2] - works[1] != 2 * (works[1] - works[0])) {
+            const grew = works[2] - works[1];
+            const expected = 2 * (works[1] - works[0]);
+            if (@max(grew, expected) - @min(grew, expected) > rereadOffset(shape)) {
                 linear = false;
                 std.debug.print("{t}, {s}: 32: {d}; 64: {d}; 128: {d}\n", .{ shape, pass, works[0], works[1], works[2] });
             }
