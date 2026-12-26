@@ -1171,8 +1171,13 @@ test "range prove reaches a fixpoint when a merge's bound drops out and reappear
     const len_b: NodeId = 1;
     try pass.nodes.append(testing.allocator, .{ .root = len_a, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
     try pass.nodes.append(testing.allocator, .{ .root = len_b, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
-    try pass.putLenRoot(len_a, list_a);
-    try pass.putLenRoot(len_b, list_b);
+    for ([_]LocalId{ list_a, list_b }, [_]NodeId{ len_a, len_b }) |list, len| {
+        const list_root: NodeId = @intCast(pass.nodes.items.len);
+        try pass.nodes.append(testing.allocator, .{ .root = list_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 0 });
+        try pass.global_env.put(list, .{ .node = list_root });
+        try pass.len_terms.put(list_root, len);
+        try pass.putLenRoot(len, list);
+    }
     const head: CFStmtId = @fromBackingInt(7);
 
     var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
@@ -1268,6 +1273,128 @@ test "range prove persisted merge facts only weaken and admit endpoints once" {
             try testing.expect(fact.c >= Pass.dropped_slack);
         }
     }
+}
+
+test "range prove saves a fact under a local's name only while the local holds the value" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+    // A seeded fact read the index and the list's length ahead of their
+    // definitions, which then bound both to other values.
+    const index: LocalId = @fromBackingInt(1);
+    const list: LocalId = @fromBackingInt(2);
+    const early_index: NodeId = 0;
+    const early_len: NodeId = 1;
+    const index_root: NodeId = 2;
+    const len_root: NodeId = 3;
+    const list_root: NodeId = 4;
+    const max_len = std.math.maxInt(i64);
+    for (0..5) |root| {
+        try pass.nodes.append(testing.allocator, .{ .root = @intCast(root), .off_lo = 0, .off_hi = 0, .lo = 0, .hi = max_len });
+    }
+    for ([_]NodeId{ early_index, index_root }) |root| try pass.putValueRoot(root, index);
+    for ([_]NodeId{ early_len, len_root }) |root| try pass.putLenRoot(root, list);
+    try pass.global_env.put(index, .{ .node = index_root });
+    try pass.global_env.put(list, .{ .node = list_root });
+    try pass.len_terms.put(list_root, len_root);
+
+    const facts = [_]Fact{
+        // Under the shared name this would say the index is below itself.
+        .{ .a = early_index, .b = index_root, .c = -1, .origin = .meet },
+        .{ .a = index_root, .b = early_len, .c = -1, .origin = .meet },
+        .{ .a = index_root, .b = len_root, .c = 0, .origin = .meet },
+    };
+    var saved: LoopFacts = .{};
+    defer saved.deinit(testing.allocator);
+    try saved.ensureCapacity(testing.allocator, loop_fact_cap);
+    try pass.stabilizeFacts(&saved, &facts, @fromBackingInt(7));
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expect(std.meta.eql(saved.items[0], StableFact{ .a = .{ .value_of = index }, .b = .{ .len_of = list }, .c = 0 }));
+
+    for ([_]NodeId{ early_index, early_len }) |root| {
+        try testing.expect(pass.stableBase(root) == null);
+        try testing.expect(pass.lenStable(.{ .root = root, .c = 0 }) == null);
+    }
+    for ([_]NodeId{ index_root, len_root }) |root| {
+        try testing.expect(pass.stableBase(root) != null);
+        try testing.expect(pass.lenStable(.{ .root = root, .c = 0 }) != null);
+    }
+}
+
+test "range prove certification re-derives a merge fact from what its locals hold on the edge" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+    // A cursor two statements assign, and a list one does.
+    const cursor: LocalId = @fromBackingInt(1);
+    const list: LocalId = @fromBackingInt(2);
+    try pass.bumpAssign(cursor);
+    try pass.bumpAssign(cursor);
+    try pass.bumpAssign(list);
+    const max_len = std.math.maxInt(i64);
+    const cursor_root: NodeId = 0;
+    const list_root: NodeId = 1;
+    const len_root: NodeId = 2;
+    const stepped: NodeId = 3;
+    try pass.nodes.append(testing.allocator, .{ .root = cursor_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(u64) });
+    try pass.nodes.append(testing.allocator, .{ .root = list_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 0 });
+    try pass.nodes.append(testing.allocator, .{ .root = len_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = max_len });
+    try pass.nodes.append(testing.allocator, .{ .root = cursor_root, .off_lo = 1, .off_hi = 1, .lo = 0, .hi = 0 });
+    try pass.global_env.put(list, .{ .node = list_root });
+    try pass.len_terms.put(list_root, len_root);
+    // The loop's test put the cursor below the list's length.
+    const facts = [_]Fact{.{ .a = cursor_root, .b = len_root, .c = -1, .origin = .meet }};
+    var closure = try RangeProveCertify.PathClosure.init(testing.allocator, &facts, pass.nodes.items);
+    defer closure.deinit();
+    const in_bounds = StableFact{ .a = .{ .value_of = cursor }, .b = .{ .len_of = list }, .c = -1 };
+    const at_most_length = StableFact{ .a = .{ .value_of = cursor }, .b = .{ .len_of = list }, .c = 0 };
+
+    // While the cursor holds the tested value, the edge proves it in bounds.
+    try pass.path_env.put(cursor, .{ .node = cursor_root });
+    try testing.expect(try pass.edgeImpliesFact(&closure, in_bounds));
+
+    // Stepped by one, it is at most the length and no longer in bounds.
+    try pass.path_env.put(cursor, .{ .node = stepped });
+    try testing.expect(!try pass.edgeImpliesFact(&closure, in_bounds));
+    try testing.expect(try pass.edgeImpliesFact(&closure, at_most_length));
+}
+
+test "range prove certification composes facts and counts only the assumptions a claim names" {
+    const testing = std.testing;
+    const nodes = [_]Node{
+        .{ .root = 0, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 100 },
+        .{ .root = 1, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 100 },
+        .{ .root = 2, .off_lo = 0, .off_hi = 0, .lo = 5, .hi = 9 },
+    };
+    const x = RangeProveCertify.PathValue{ .root = 0, .off_lo = 0, .off_hi = 0 };
+    const y = RangeProveCertify.PathValue{ .root = 1, .off_lo = 0, .off_hi = 0 };
+    const z = RangeProveCertify.PathValue{ .root = 2, .off_lo = 0, .off_hi = 0 };
+    const facts = [_]Fact{
+        .{ .a = 0, .b = 1, .c = -1, .origin = .meet },
+        .{ .a = 1, .b = 2, .c = -2, .origin = .meet, .assumed = 1 },
+    };
+    var closure = try RangeProveCertify.PathClosure.init(testing.allocator, &facts, &nodes);
+    defer closure.deinit();
+    try testing.expect(try closure.implies(x, y, -1, 0));
+    try testing.expect(!try closure.implies(x, y, -2, 0));
+    // x <= z - 3 rests on the assumption behind the second fact.
+    try testing.expect(try closure.implies(x, z, -3, 1));
+    try testing.expect(!try closure.implies(x, z, -4, 1));
+    try testing.expect(!try closure.implies(x, z, -3, 0));
+    // z is at most 9, so x is at most 6; and z is at least 5.
+    try testing.expect(try closure.implies(x, .constant(6), 0, 1));
+    try testing.expect(!try closure.implies(x, .constant(5), 0, 1));
+    try testing.expect(try closure.implies(.constant(5), z, 0, 0));
+    try testing.expect(!try closure.implies(.constant(6), z, 0, 0));
+
+    // Facts that put a value below itself describe a path nothing takes.
+    const cycle = [_]Fact{
+        .{ .a = 0, .b = 1, .c = -1, .origin = .meet },
+        .{ .a = 1, .b = 0, .c = 0, .origin = .meet },
+    };
+    var unreachable_path = try RangeProveCertify.PathClosure.init(testing.allocator, &cycle, &nodes);
+    defer unreachable_path.deinit();
+    try testing.expect(try unreachable_path.implies(x, z, -50, 0));
 }
 
 test "range prove boundSumRoots deduplicates gathered facts across refreshes, truncations, and stamp wraparound" {
@@ -3990,7 +4117,7 @@ const Pass = struct {
             // operation gets a fresh root just as an unbound read does, and
             // facts about it must persist the same way.
             if (trackedIntMax(self.localLayout(local)) != null and self.rootOf(binding.node) == binding.node) {
-                if (self.getValueRoot(binding.node) == null) {
+                if (self.valueNameOf(binding.node) == null) {
                     try self.putValueRoot(binding.node, self.stableLocalOf(local));
                 }
             }
@@ -5745,11 +5872,7 @@ const Pass = struct {
                     // its other edges may carry narrower values.
                     if (meet.field == null) {
                         if (head_join) |join_id| {
-                            if (self.seeded_param_roots.get(join_id, @backingInt(meet.local))) |seed_node| {
-                                const seeded = self.nodes.items[seed_node];
-                                const arriving = self.nodes.items[nid];
-                                if (seeded.root == arriving.root and seeded.off_lo == arriving.off_lo and seeded.off_hi == arriving.off_hi) continue;
-                            }
+                            if (self.arrivesAsSeeded(join_id, meet.local, nid)) continue;
                         }
                     }
                     const node = self.nodes.items[nid];
@@ -5863,6 +5986,152 @@ const Pass = struct {
             }
         }
         state.captures += 1;
+        try self.certifyMergeEdge(head, state);
+    }
+
+    /// Whether `local` arrives at join `join_id` holding `node`, the very
+    /// value the join's body was seeded with.
+    fn arrivesAsSeeded(self: *const Pass, join_id: JoinPointId, local: LocalId, node: NodeId) bool {
+        const seed_node = self.seeded_param_roots.get(join_id, @backingInt(local)) orelse return false;
+        const seeded = self.nodes.items[seed_node];
+        const arriving = self.nodes.items[node];
+        return seeded.root == arriving.root and seeded.off_lo == arriving.off_lo and seeded.off_hi == arriving.off_hi;
+    }
+
+    /// Debug-only: re-derive, on the edge just captured into merge `head`,
+    /// every round-stable item the merge's meet still holds. Later regions
+    /// and rounds are seeded with these items and take them as given, so a
+    /// rewrite may rest on one that nothing else checks.
+    ///
+    /// Each item is read back as a claim about what its locals hold where
+    /// this edge arrives: the binding decides, offset and all, and the names
+    /// the prover gave to roots while stabilizing are not consulted. The
+    /// claim must then follow from the edge's own path facts, through a
+    /// closure the prover's queries have no part in. A back edge's path
+    /// facts include the ones its loop was seeded with, so an item every
+    /// entry edge and every back edge re-derives holds on every pass, by
+    /// induction. An item that assumes something may use only the facts
+    /// resting on what it names.
+    fn certifyMergeEdge(self: *Pass, head: CFStmtId, state: *const MergeState) ResourceError!void {
+        if (builtin.mode != .debug) return;
+        var closure = try RangeProveCertify.PathClosure.init(self.allocator, self.facts.items, self.nodes.items);
+        defer closure.deinit();
+
+        for (state.stable.items[0..state.stable.len]) |fact| {
+            if (!try self.edgeImpliesFact(&closure, fact)) {
+                invariant("range_prove certification failed: an edge into merge s{d} does not prove the fact {any} saved for it", .{ @backingInt(head), fact });
+            }
+        }
+
+        const head_join = self.body_joins.get(head);
+        const loop_join: ?JoinPointId = if (head_join) |join_id| (if (self.isLoopJoin(join_id)) join_id else null) else null;
+        if (loop_join) |join_id| {
+            if (self.edgeEntersLoop(head)) {
+                for (state.entry_stable.items[0..state.entry_stable.len]) |fact| {
+                    if (!try self.edgeImpliesFact(&closure, fact)) {
+                        invariant("range_prove certification failed: an edge entering loop s{d} does not prove the fact {any} saved for it", .{ @backingInt(head), fact });
+                    }
+                    for ([_]StableTerm{ fact.a, fact.b }) |term| switch (term) {
+                        .value_of, .len_of => |local| if (!self.isSingleAssign(local) and self.joinAssigns(join_id, local)) {
+                            invariant("range_prove certification failed: loop s{d} reassigns a local of its entry fact {any}", .{ @backingInt(head), fact });
+                        },
+                        .constant => {},
+                    };
+                }
+            }
+        }
+
+        // The last edge of a complete merge outside any loop header leaves
+        // the bounds of the locals it met as they were: such a merge seeds
+        // its region from the values alone and persists nothing.
+        if (loop_join == null and !self.incomplete_heads.contains(head) and state.captures == self.mergeExpected(head)) return;
+        for (state.env.items) |*meet| {
+            // Only a local's own bounds reach a later round; a struct's
+            // fields meet within this one.
+            if (meet.field != null or meet.unchanged) continue;
+            const binding = self.lookup(meet.local) orelse {
+                if (meet.bounds.len != 0 or meet.lower.len != 0 or self.pooledBoundsLen(meet.len_bounds) != 0) {
+                    invariant("range_prove certification failed: merge s{d} bounds local {d}, which an edge leaves unbound", .{ @backingInt(head), @backingInt(meet.local) });
+                }
+                continue;
+            };
+            // A parameter that arrives as the value its loop was seeded with
+            // keeps the bounds the loop's other edges prove for it.
+            if (head_join) |join_id| {
+                if (self.arrivesAsSeeded(join_id, meet.local, binding.node)) continue;
+            }
+            const value = self.pathValueOf(binding.node);
+            for (meet.bounds.slice()) |bound| {
+                const base = self.stableBase(bound.root) orelse continue;
+                const held = if (self.pathValueOfBase(base.base)) |against|
+                    try closure.implies(value, against, base.c + bound.c, bound.assumed)
+                else
+                    false;
+                if (!held) self.failMergeBound(head, meet.local, "upper", base.base, base.c + bound.c);
+            }
+            for (meet.lower.slice()) |bound| {
+                const lower = self.lenStable(bound) orelse continue;
+                const held = if (self.pathValueOfBase(lower.base)) |below|
+                    try closure.implies(below, value, lower.c, bound.assumed)
+                else
+                    false;
+                if (!held) self.failMergeBound(head, meet.local, "lower", lower.base, lower.c);
+            }
+            for (self.pooledBoundsSlice(meet.len_bounds)) |bound| {
+                const lower = self.lenStable(bound) orelse continue;
+                const held = if (self.pathLengthOf(meet.local)) |length|
+                    (if (self.pathValueOfBase(lower.base)) |below| try closure.implies(below, length, lower.c, bound.assumed) else false)
+                else
+                    false;
+                if (!held) self.failMergeBound(head, meet.local, "length", lower.base, lower.c);
+            }
+        }
+    }
+
+    fn failMergeBound(_: *const Pass, head: CFStmtId, local: LocalId, kind: []const u8, base: StableBase, c: i128) noreturn {
+        invariant(
+            "range_prove certification failed: an edge into merge s{d} does not prove the {s} bound of local {d} against {any} with slack {d}",
+            .{ @backingInt(head), kind, @backingInt(local), base, c },
+        );
+    }
+
+    /// Whether the current path proves stable fact `fact` of the values its
+    /// locals hold here, `closure` being over the path's facts.
+    fn edgeImpliesFact(self: *const Pass, closure: *RangeProveCertify.PathClosure, fact: StableFact) ResourceError!bool {
+        const a = self.pathValueOfTerm(fact.a) orelse return false;
+        const b = self.pathValueOfTerm(fact.b) orelse return false;
+        return closure.implies(a, b, fact.c, fact.assumed);
+    }
+
+    fn pathValueOf(self: *const Pass, node_id: NodeId) RangeProveCertify.PathValue {
+        const node = self.nodes.items[node_id];
+        return .{ .root = node.root, .off_lo = node.off_lo, .off_hi = node.off_hi };
+    }
+
+    /// The length of the list `local` holds on the current path.
+    fn pathLengthOf(self: *const Pass, local: LocalId) ?RangeProveCertify.PathValue {
+        const binding = self.lookup(local) orelse return null;
+        return self.pathValueOf(self.len_terms.get(self.rootOf(binding.node)) orelse return null);
+    }
+
+    /// What a round-stable term denotes on the current path, or null when
+    /// nothing on it says.
+    fn pathValueOfTerm(self: *const Pass, term: StableTerm) ?RangeProveCertify.PathValue {
+        return switch (term) {
+            .value_of => |local| self.pathValueOf((self.lookup(local) orelse return null).node),
+            .len_of => |local| self.pathLengthOf(local),
+            .constant => |index| .constant(self.stable_consts.items[index]),
+        };
+    }
+
+    /// `pathValueOfTerm` for the base of a persisted bound, whose constant
+    /// base stands for zero.
+    fn pathValueOfBase(self: *const Pass, base: StableBase) ?RangeProveCertify.PathValue {
+        return switch (base) {
+            .value_of => |local| self.pathValueOfTerm(.{ .value_of = local }),
+            .len_of => |local| self.pathValueOfTerm(.{ .len_of = local }),
+            .constant => .constant(0),
+        };
     }
 
     /// Fold one captured edge's value of a scalar local into the meet's
@@ -6179,13 +6448,30 @@ const Pass = struct {
         }
     }
 
+    /// The single-assignment list whose length `root` is, in round-stable
+    /// form, or null. A seeded fact can read a local ahead of its definition,
+    /// which then binds it to another value: the first root keeps the name
+    /// but no longer is what the local denotes, so a name counts only while
+    /// the local still holds the root.
+    fn lenNameOf(self: *const Pass, root: NodeId) ?LocalId {
+        const local = self.getLenRoot(root) orelse return null;
+        return if (self.measures(local, root)) local else null;
+    }
+
+    /// The single-assignment integer local whose value `root` is, in
+    /// round-stable form, or null; see `lenNameOf`.
+    fn valueNameOf(self: *const Pass, root: NodeId) ?LocalId {
+        const local = self.getValueRoot(root) orelse return null;
+        return if (self.holdsExactly(local, root)) local else null;
+    }
+
     /// Round-stable form of a bound root: a list-length term of a stable
     /// local, or a constant.
     fn stableBase(self: *const Pass, root: NodeId) ?StableBound {
-        if (self.getLenRoot(root)) |list_local| {
+        if (self.lenNameOf(root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = 0 };
         }
-        if (self.getValueRoot(root)) |scalar_local| {
+        if (self.valueNameOf(root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = 0 };
         }
         const node = self.nodes.items[root];
@@ -6198,10 +6484,10 @@ const Pass = struct {
     /// `stable_value(base) <= len + c`, where a constant base denotes zero
     /// (its value folded into `c`).
     fn lenStable(self: *const Pass, bound: MeetBound) ?struct { base: StableBase, c: i128 } {
-        if (self.getLenRoot(bound.root)) |list_local| {
+        if (self.lenNameOf(bound.root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = bound.c };
         }
-        if (self.getValueRoot(bound.root)) |scalar_local| {
+        if (self.valueNameOf(bound.root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = bound.c };
         }
         const node = self.nodes.items[bound.root];
@@ -6313,21 +6599,21 @@ const Pass = struct {
     }
 
     /// Round-stable form of a fact endpoint root, or null: a
-    /// single-assignment local's value or length, a constant, or a
-    /// reassignable local currently bound to the root. When `loop_join` is
-    /// set (for facts entering a loop), a reassignable local qualifies only
-    /// when no path around the loop assigns it, so its value at entry is its
-    /// value throughout the loop.
+    /// single-assignment local's value or length, a constant, or the value or
+    /// length of a reassignable local. A reassignable local stands for a root
+    /// only while it holds exactly the root's value: a loop cursor stepped by
+    /// one holds the root plus one, and a bound on the root does not bound it.
+    /// When `loop_join` is set (for facts entering a loop), a reassignable
+    /// local qualifies only when no path around the loop assigns it, so its
+    /// value at entry is its value throughout the loop.
     fn stabilizeTermFor(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
-        if (self.getLenRoot(root)) |list_local| return .{ .len_of = list_local };
-        if (self.getValueRoot(root)) |scalar_local| return .{ .value_of = scalar_local };
+        if (self.lenNameOf(root)) |list_local| return .{ .len_of = list_local };
+        if (self.valueNameOf(root)) |scalar_local| return .{ .value_of = scalar_local };
         const node = self.nodes.items[root];
         if (node.lo == node.hi) return .{ .constant = try self.internStableConst(node.lo) };
         if (self.getPathValueRoot(root)) |local| {
             if (loop_join == null or !self.joinAssigns(loop_join.?, local)) {
-                if (self.lookup(local)) |binding| {
-                    if (self.rootOf(binding.node) == root) return .{ .value_of = local };
-                }
+                if (self.holdsExactly(local, root)) return .{ .value_of = local };
             }
         }
         if (self.getPathLenRoot(root)) |local| {
@@ -7572,8 +7858,9 @@ const Pass = struct {
     /// computation over the statement graph checks that the switch or
     /// statement each branch or definition fact comes from dominates the
     /// rewritten statement, and a transitive closure over the snapshot facts
-    /// re-derives the claim. A failure is a compiler bug in the pass, never a
-    /// property of the compiled program.
+    /// re-derives the claim. A fact met over a merge's edges names no such
+    /// statement; `certifyMergeEdge` re-derives those on each edge. A failure
+    /// is a compiler bug in the pass, never a property of the compiled program.
     fn certifyRound(self: *Pass, body: CFStmtId) ResourceError!void {
         if (builtin.mode != .debug) return;
         if (self.proof_records.items.len == 0) return;
@@ -10622,6 +10909,188 @@ const Pass = struct {
 /// own walk: dominance is answered by deleted-node reachability over a freshly
 /// built successor graph, and implication by a dense all-pairs closure.
 const RangeProveCertify = struct {
+    /// A value on some path, `root + off_lo <= value <= root + off_hi`, or a
+    /// number when it has no root.
+    const PathValue = struct {
+        root: ?NodeId,
+        off_lo: i128,
+        off_hi: i128,
+
+        fn constant(number: i128) PathValue {
+            return .{ .root = null, .off_lo = number, .off_hi = number };
+        }
+    };
+
+    /// What one path's facts imply, by single-source shortest offsets over
+    /// them. The offsets from the last source and to the last target are
+    /// kept, since a merge asks about one local many times over.
+    const PathClosure = struct {
+        const Direction = enum { from_source, to_target };
+        const Offset = struct { c: i128, queued: bool, visits: usize };
+        const Offsets = struct {
+            root: ?NodeId = null,
+            assumed: u64 = 0,
+            /// The facts contradict each other, so no execution takes the
+            /// path and every claim about it holds.
+            contradictory: bool = false,
+            by_root: collections.DenseMap(NodeId, Offset),
+        };
+        const Chain = collections.DenseMap(NodeId, u32);
+
+        allocator: Allocator,
+        facts: []const Fact,
+        nodes: []const Node,
+        /// The last fact leaving (`a`) and entering (`b`) each root, and per
+        /// fact the one before it on each chain.
+        leaving: Chain,
+        entering: Chain,
+        links: []FactLink,
+        from_source: Offsets,
+        to_target: Offsets,
+        worklist: std.ArrayList(NodeId),
+
+        fn init(allocator: Allocator, facts: []const Fact, nodes: []const Node) ResourceError!PathClosure {
+            var closure = PathClosure{
+                .allocator = allocator,
+                .facts = facts,
+                .nodes = nodes,
+                .leaving = Chain.init(allocator),
+                .entering = Chain.init(allocator),
+                .links = &.{},
+                .from_source = .{ .by_root = collections.DenseMap(NodeId, Offset).init(allocator) },
+                .to_target = .{ .by_root = collections.DenseMap(NodeId, Offset).init(allocator) },
+                .worklist = .empty,
+            };
+            errdefer closure.deinit();
+            closure.links = try allocator.alloc(FactLink, facts.len);
+            for (facts, closure.links, 0..) |fact, *link, i| {
+                link.* = .{
+                    .fwd_prev = .of(closure.leaving.get(fact.a)),
+                    .bwd_prev = .of(closure.entering.get(fact.b)),
+                };
+                try closure.leaving.put(fact.a, @intCast(i));
+                try closure.entering.put(fact.b, @intCast(i));
+            }
+            return closure;
+        }
+
+        fn deinit(self: *PathClosure) void {
+            self.leaving.deinit();
+            self.entering.deinit();
+            self.allocator.free(self.links);
+            self.from_source.by_root.deinit();
+            self.to_target.by_root.deinit();
+            self.worklist.deinit(self.allocator);
+        }
+
+        /// Whether `a <= b + c` follows from the facts that rest on no
+        /// assumption outside `assumed`.
+        fn implies(self: *PathClosure, a: PathValue, b: PathValue, c: i128, assumed: u64) ResourceError!bool {
+            // The roots' claim: `root_a <= root_b + m`.
+            const m = c + b.off_lo - a.off_hi;
+            if (a.root != null and b.root != null) {
+                if (a.root.? == b.root.? and m >= 0) return true;
+                // Most claims restate one fact.
+                var next: OptionalU32 = .of(self.leaving.get(a.root.?));
+                while (next.get()) |index| {
+                    const fact = self.facts[index];
+                    if (fact.b == b.root.? and fact.c <= m and fact.assumed & ~assumed == 0) return true;
+                    next = self.links[index].fwd_prev;
+                }
+            }
+            // The highest `a` can be, against the lowest `b` can be.
+            var highest: i128 = 0;
+            if (a.root) |root| {
+                const offsets = try self.offsetsOf(.from_source, root, assumed);
+                if (offsets.contradictory) return true;
+                if (b.root) |target| {
+                    if (offsets.by_root.get(target)) |offset| {
+                        if (offset.c <= m) return true;
+                    }
+                }
+                highest = self.nodes[root].hi;
+                var it = offsets.by_root.constIterator();
+                while (it.next()) |entry| {
+                    highest = @min(highest, self.nodes[entry.key_ptr.*].hi +| entry.value_ptr.c);
+                }
+            }
+            var lowest: i128 = 0;
+            if (b.root) |root| {
+                const offsets = try self.offsetsOf(.to_target, root, assumed);
+                if (offsets.contradictory) return true;
+                lowest = self.nodes[root].lo;
+                var it = offsets.by_root.constIterator();
+                while (it.next()) |entry| {
+                    lowest = @max(lowest, self.nodes[entry.key_ptr.*].lo -| entry.value_ptr.c);
+                }
+            }
+            return highest <= lowest +| m;
+        }
+
+        /// The least `c` for each root the facts relate to `root`:
+        /// `root <= other + c` from a source, `other <= root + c` to a
+        /// target.
+        fn offsetsOf(self: *PathClosure, direction: Direction, root: NodeId, assumed: u64) ResourceError!*const Offsets {
+            const offsets = switch (direction) {
+                .from_source => &self.from_source,
+                .to_target => &self.to_target,
+            };
+            if (offsets.root == root and offsets.assumed == assumed) return offsets;
+            offsets.root = root;
+            offsets.assumed = assumed;
+            offsets.contradictory = false;
+            offsets.by_root.clearRetainingCapacity();
+            self.worklist.clearRetainingCapacity();
+            try offsets.by_root.put(root, .{ .c = 0, .queued = true, .visits = 0 });
+            try self.worklist.append(self.allocator, root);
+            var at: usize = 0;
+            while (at < self.worklist.items.len) : (at += 1) {
+                const current = self.worklist.items[at];
+                const held = offsets.by_root.getPtr(current).?;
+                held.queued = false;
+                held.visits += 1;
+                // A shortest offset uses each fact once at most, so a root
+                // improved more often than that lies past a cycle of facts
+                // that puts a value below itself.
+                if (held.visits > self.facts.len + 1) {
+                    offsets.contradictory = true;
+                    return offsets;
+                }
+                const c = held.c;
+                const chain = switch (direction) {
+                    .from_source => &self.leaving,
+                    .to_target => &self.entering,
+                };
+                var next: OptionalU32 = .of(chain.get(current));
+                while (next.get()) |index| {
+                    const fact = self.facts[index];
+                    const link = self.links[index];
+                    next = switch (direction) {
+                        .from_source => link.fwd_prev,
+                        .to_target => link.bwd_prev,
+                    };
+                    if (fact.assumed & ~assumed != 0) continue;
+                    const other = switch (direction) {
+                        .from_source => fact.b,
+                        .to_target => fact.a,
+                    };
+                    const through = c +| fact.c;
+                    const entry = try offsets.by_root.getOrPut(other);
+                    if (entry.found_existing) {
+                        if (entry.value_ptr.c <= through) continue;
+                        entry.value_ptr.c = through;
+                        if (entry.value_ptr.queued) continue;
+                        entry.value_ptr.queued = true;
+                    } else {
+                        entry.value_ptr.* = .{ .c = through, .queued = true, .visits = 0 };
+                    }
+                    try self.worklist.append(self.allocator, other);
+                }
+            }
+            return offsets;
+        }
+    };
+
     const Graph = struct {
         allocator: Allocator,
         root: CFStmtId,
