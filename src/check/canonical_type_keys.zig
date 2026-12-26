@@ -156,7 +156,7 @@ pub fn identityVarsFromVarIgnoringConstraints(
 ) Allocator.Error![]types.Var {
     var builder = Inspector.init(allocator, store, env);
     defer builder.deinit();
-    builder.walk_identity_constraints = false;
+    builder.skipIdentityConstraints(true);
     try builder.writeVar(var_);
     return try allocator.dupe(types.Var, builder.identity_variables.items);
 }
@@ -411,16 +411,16 @@ pub const TypeWriter = struct {
 
     /// Enumerate ordinary structure without following identity constraints.
     pub fn identityVarsFromVarIgnoringConstraints(self: *TypeWriter, var_: Var) Allocator.Error![]Var {
-        self.inspector.walk_identity_constraints = false;
-        defer self.inspector.walk_identity_constraints = true;
+        self.inspector.skipIdentityConstraints(true);
+        defer self.inspector.skipIdentityConstraints(false);
         return self.identityVarsFromVar(var_);
     }
 
     /// Traverse ordinary structure without following identity constraints,
     /// only to surface a row that repeats a label (see `takeDuplicateRow`).
     pub fn visitIgnoringConstraints(self: *TypeWriter, var_: Var) Allocator.Error!void {
-        self.inspector.walk_identity_constraints = false;
-        defer self.inspector.walk_identity_constraints = true;
+        self.inspector.skipIdentityConstraints(true);
+        defer self.inspector.skipIdentityConstraints(false);
         self.inspector.resetDigest();
         try self.inspector.writeVar(var_);
     }
@@ -444,8 +444,8 @@ pub const TypeWriter = struct {
     /// Like `appendIdentityVarsFromVar`, enumerating ordinary structure only:
     /// the method requirements attached to an identity are not followed.
     pub fn appendIdentityVarsFromVarIgnoringConstraints(self: *TypeWriter, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
-        self.inspector.walk_identity_constraints = false;
-        defer self.inspector.walk_identity_constraints = true;
+        self.inspector.skipIdentityConstraints(true);
+        defer self.inspector.skipIdentityConstraints(false);
         try self.appendIdentityVarsFromVar(var_, out);
     }
 
@@ -1137,6 +1137,13 @@ const Inspector = struct {
         self.visited.deinit();
         self.frames.deinit(self.allocator);
         self.identity_variables.deinit(self.allocator);
+    }
+
+    /// Whether the walk stops at an identity, whose requirements it then does
+    /// not read.
+    fn skipIdentityConstraints(self: *Inspector, skips: bool) void {
+        self.walk_identity_constraints = !skips;
+        self.adapter.omit_identity_constraints = skips;
     }
 
     /// Start a fresh traversal: the store may have changed since the last.

@@ -154,7 +154,13 @@ const Node = struct {
     /// The node of the class this one's joined.
     joined: collections.OptionalId(NodeIdx) = .none,
     /// The choices that reach the class, and the lambda parameters that do.
+    /// A choice on one of the class's own constraints reaches the class through
+    /// its method's receiver, which tells nothing of what else reaches the
+    /// class, so those are in a list of their own, `own_reached_by`. One in
+    /// `reached_by` whose receiver came to be this class goes there when a
+    /// question meets it.
     reached_by: Chain = .{},
+    own_reached_by: Chain = .{},
     params: Chain = .{},
     /// At least one more than the index of every lambda in `params`.
     params_end: u32 = 0,
@@ -531,7 +537,8 @@ fn noteChanged(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocator.Er
 }
 
 fn reachCount(self: *PendingChoices, idx: NodeIdx) u32 {
-    return self.nodeAt(idx).reached_by.count + self.nodeAt(idx).params.count;
+    const node = self.nodeAt(idx);
+    return node.reached_by.count + node.own_reached_by.count + node.params.count;
 }
 
 /// The class `from` joined `into`: a choice that reached either reaches both.
@@ -582,7 +589,7 @@ fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassI
     gone.joined = .some(kept_idx);
     kept.class = into;
     try self.setNodeOfClass(gpa, into, .some(kept_idx));
-    for ([_]Chain{ gone.reached_by, gone.params }) |chain| {
+    for ([_]Chain{ gone.reached_by, gone.own_reached_by, gone.params }) |chain| {
         var next = chain.first;
         while (next.get()) |index| {
             self.work();
@@ -647,7 +654,7 @@ fn takeContent(self: *PendingChoices, gpa: Allocator, store: *Store, idx: NodeId
 /// Tell `part`, a part of the class of `idx`, of every choice that reaches the
 /// class.
 fn tellPart(self: *PendingChoices, gpa: Allocator, idx: NodeIdx, part: Var, directly: bool) Allocator.Error!void {
-    for ([_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).params }) |chain| {
+    for ([_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).own_reached_by, self.nodeAt(idx).params }) |chain| {
         var next = chain.first;
         while (next.get()) |index| {
             self.work();
@@ -661,8 +668,9 @@ fn tellPart(self: *PendingChoices, gpa: Allocator, idx: NodeIdx, part: Var, dire
 /// The class of `idx` no longer has parts it had, so what the choices that
 /// reach it reach is recorded anew.
 fn reissueReaching(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocator.Error!void {
-    const chains = [_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).params };
+    const chains = [_]Chain{ self.nodeAt(idx).reached_by, self.nodeAt(idx).own_reached_by, self.nodeAt(idx).params };
     self.nodeAt(idx).reached_by = .{};
+    self.nodeAt(idx).own_reached_by = .{};
     self.nodeAt(idx).params = .{};
     self.nodeAt(idx).params_end = 0;
     for (chains) |chain| {
@@ -725,12 +733,12 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
                 node.params.count += 1;
                 node.params_end = @max(node.params_end, lambda + 1);
             },
-            .constraint, .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {
-                if (node.reached_by.last.get()) |last| {
-                    self.reaches.items[last].next = .some(index);
-                } else node.reached_by.first = .some(index);
-                node.reached_by.last = .some(index);
-                node.reached_by.count += 1;
+            .constraint => |constraint| {
+                self.appendReach(if (self.liveNode(constraint.receiver) == idx) &node.own_reached_by else &node.reached_by, index);
+                self.forgetAnswers();
+            },
+            .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {
+                self.appendReach(&node.reached_by, index);
                 self.forgetAnswers();
             },
         }
@@ -743,6 +751,29 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
         self.work();
         try self.steps.append(gpa, .{ .var_ = part, .choice = choice, .directly = directly and position >= arguments });
     }
+}
+
+/// Put the reach at `index` at the end of `chain`.
+fn appendReach(self: *PendingChoices, chain: *Chain, index: u32) void {
+    self.reaches.items[index].next = .none;
+    if (chain.last.get()) |last| {
+        self.reaches.items[last].next = .some(index);
+    } else chain.first = .some(index);
+    chain.last = .some(index);
+    chain.count += 1;
+}
+
+/// Whether the class of `idx` has a choice on a constraint of its own whose
+/// signature reaches it.
+fn reachesItself(self: *PendingChoices, idx: NodeIdx) bool {
+    const own = &self.nodeAt(idx).own_reached_by;
+    while (own.first.get()) |index| {
+        self.work();
+        const reach = self.reaches.items[index];
+        if (!self.choiceAt(reach.choice).retired) return true;
+        self.unlinkReach(own, idx, .none, reach);
+    }
+    return false;
 }
 
 inline fn waitingAt(self: *PendingChoices, idx: WaitingIdx) *Waiting {
@@ -908,6 +939,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
             try self.frames.append(gpa, .{ .node = idx, .next = node.reached_by.first });
             try self.visited.append(gpa, idx);
             if (node.deferred_reach == self.question) break :search true;
+            if (self.decidedAsReceiver(store, idx) and self.reachesItself(idx)) break :search true;
         }
         if (self.frames.items.len == 0) break :search false;
         const frame = &self.frames.items[self.frames.items.len - 1];
@@ -933,13 +965,14 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
             self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
             continue;
         }
-        frame.previous = .some(index);
         switch (choice.source) {
             .constraint => |constraint| {
                 const receiver = self.liveNode(constraint.receiver);
-                const node = self.nodeAt(receiver);
-                if (node.receiver and self.scope.includes(self.rankOf(store, receiver))) break :search true;
-                if (node.asked_receiver == self.question) break :search true;
+                if (self.decidedAsReceiver(store, receiver)) break :search true;
+                if (receiver == frame.node) {
+                    self.moveToOwn(frame, index);
+                    continue;
+                }
                 // A choice that is not this scope's own to answer for is
                 // decided by whatever decides its receiver.
                 entering = receiver;
@@ -962,6 +995,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
             .copied_receiver, .parked => if (self.scope == .any) break :search true,
             .lambda_param => unreachable, // lambda parameters are in `Node.params`
         }
+        frame.previous = .some(index);
     };
     if (decided) {
         for (self.frames.items) |frame| self.nodeAt(frame.node).answers[kind] = .{ .round = round, .decided = true };
@@ -971,15 +1005,34 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
     return decided;
 }
 
-/// Take `reach`, which follows `previous`, out of `chain`, a list of the class
+/// Whether the question asks about the choices on the constraints of the class
 /// of `idx`.
+fn decidedAsReceiver(self: *PendingChoices, store: *const Store, idx: NodeIdx) bool {
+    const node = self.nodeAt(idx);
+    return (node.receiver and self.scope.includes(self.rankOf(store, idx))) or node.asked_receiver == self.question;
+}
+
+/// Move the reach at `index`, which `frame` met last, from the class's
+/// `reached_by` to its `own_reached_by`.
+fn moveToOwn(self: *PendingChoices, frame: *Frame, index: u32) void {
+    const node = self.nodeAt(frame.node);
+    unchain(self.reaches.items, &node.reached_by, frame.previous, self.reaches.items[index]);
+    self.appendReach(&node.own_reached_by, index);
+}
+
+/// Take `reach`, which follows `previous`, out of `chain`, a list of the class
+/// of `idx`, which it no longer reaches.
 fn unlinkReach(self: *PendingChoices, chain: *Chain, idx: NodeIdx, previous: OptionalU32, reach: Reach) void {
+    unchain(self.reaches.items, chain, previous, reach);
+    _ = self.members.remove(.{ .node = idx, .choice = reach.choice });
+}
+
+fn unchain(reaches: []Reach, chain: *Chain, previous: OptionalU32, reach: Reach) void {
     if (previous.get()) |before| {
-        self.reaches.items[before].next = reach.next;
+        reaches[before].next = reach.next;
     } else chain.first = reach.next;
     if (reach.next == .none) chain.last = previous;
     chain.count -= 1;
-    _ = self.members.remove(.{ .node = idx, .choice = reach.choice });
 }
 
 /// Prepare to ask what can pin a variable that a definition quantifies:
@@ -1080,14 +1133,19 @@ pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allo
             self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
             continue;
         }
-        frame.previous = .some(index);
         switch (choice.source) {
-            .constraint => |constraint| if (reach.directly) {
-                entering = self.liveNode(constraint.receiver);
+            .constraint => |constraint| {
+                const receiver = self.liveNode(constraint.receiver);
+                if (receiver == frame.node) {
+                    self.moveToOwn(frame, index);
+                    continue;
+                }
+                if (reach.directly) entering = receiver;
             },
             .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
             .lambda_param => unreachable, // lambda parameters are in `Node.params`
         }
+        frame.previous = .some(index);
     };
     if (pinned) {
         for (self.frames.items) |frame| self.nodeAt(frame.node).pinned[kind] = .{ .round = self.pin_question, .decided = true };

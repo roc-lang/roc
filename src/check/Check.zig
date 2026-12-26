@@ -676,7 +676,7 @@ pending_predeclared_scheme_uses: std.ArrayListUnmanaged(PendingPredeclaredScheme
 type_schemes: std.ArrayListUnmanaged(TypeScheme) = .empty,
 /// Local schemes leave the solver's active scope before module publication.
 /// Preserve their codec contracts for checked local-procedure bodies.
-retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(RetiredBindingSchemeRequirement) = .empty,
+retired_binding_scheme_codec_requirements: std.ArrayListUnmanaged(PublishedBindingSchemeRequirement) = .empty,
 /// Active scheme lookup by stable source vars. Union-find representatives are
 /// deliberately not identities: unification may replace one at any time. Each
 /// binding explicitly registers its expression, pattern, and definition vars
@@ -23252,10 +23252,12 @@ const ReachLimit = union(enum) {
     /// At the requirements on a variable that a scope enclosing the boundary
     /// at this rank owns.
     boundary: Rank,
+    /// At the requirements on every variable.
+    requirements,
 };
 
-/// `collectReachableVars` within `limit`. Returns whether a `boundary` limit
-/// left requirements out.
+/// `collectReachableVars` within `limit`. Returns whether a `boundary` or
+/// `requirements` limit left requirements out.
 fn collectReachableVarsWithin(
     self: *Self,
     root: Var,
@@ -23275,7 +23277,7 @@ fn collectReachableVarsWithin(
                 try self.scheme_relation_reachability.put(visit, {});
                 if (resolved.isRootedAt(excluded)) continue;
             },
-            .everything, .boundary => if (out.contains(resolved.var_)) continue,
+            .everything, .boundary, .requirements => if (out.contains(resolved.var_)) continue,
         }
         try out.insert(resolved.var_);
         if (builtin.is_test) self.test_reachable_visits += 1;
@@ -23295,7 +23297,11 @@ fn collectReachableVarsWithin(
                 const constraints_range = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
                 switch (limit) {
                     .everything, .excluding => {},
-                    .boundary => |rank| if (@backingInt(resolved.desc.rank) < @backingInt(rank)) {
+                    .boundary => |rank| if (resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(rank)) {
+                        if (constraints_range.len() != 0) left_out = true;
+                        continue;
+                    },
+                    .requirements => {
                         if (constraints_range.len() != 0) left_out = true;
                         continue;
                     },
@@ -23341,10 +23347,10 @@ fn collectReachableVarsWithin(
 /// asked backward from the variable in question (design.md "Ambiguity Judgment
 /// Asks What Reaches A Receiver").
 const InterfaceReach = struct {
-    /// Every variable reached without a requirement on such a receiver.
+    /// Every variable reached without a requirement the walk stopped at.
     direct: collections.EpochBitSet(Var, .unlisted),
-    /// Whether the types reach such a receiver.
-    enclosing: bool = false,
+    /// Whether the walk stopped at a requirement.
+    left_out: bool = false,
     interfaces: std.ArrayListUnmanaged(Var) = .empty,
     /// The question that asks the index about `interfaces`
     /// (`PendingChoices.askInterfaces`), or zero before the first.
@@ -23370,23 +23376,29 @@ fn releaseInterfaceReach(self: *Self, reach: *InterfaceReach) void {
 
 /// Collect into `reach` what the interfaces of `roots` reach.
 fn collectInterfaceReach(self: *Self, roots: []const BoundaryRoot, reach: *InterfaceReach, boundary_rank: Rank) Allocator.Error!void {
+    clearInterfaceReach(reach);
+    for (roots) |root| try self.addInterfaceReach(root.interface, .{ .boundary = boundary_rank }, reach);
+}
+
+fn clearInterfaceReach(reach: *InterfaceReach) void {
     reach.direct.clearRetainingCapacity();
-    reach.enclosing = false;
+    reach.left_out = false;
     reach.question = 0;
     reach.interfaces.clearRetainingCapacity();
-    for (roots) |root| {
-        try reach.interfaces.append(self.gpa, root.interface);
-        if (try self.collectReachableVarsWithin(root.interface, .{ .boundary = boundary_rank }, &reach.direct)) reach.enclosing = true;
-    }
+}
+
+fn addInterfaceReach(self: *Self, interface: Var, limit: ReachLimit, reach: *InterfaceReach) Allocator.Error!void {
+    try reach.interfaces.append(self.gpa, interface);
+    if (try self.collectReachableVarsWithin(interface, limit, &reach.direct)) reach.left_out = true;
 }
 
 /// Whether the types `reach` was collected for reach `var_`. A type that can
-/// hold no variable counts as reached only where a requirement on an
-/// enclosing receiver is not what reaches it.
+/// hold no variable counts as reached only where a requirement the walk stopped
+/// at is not what reaches it.
 fn interfaceReaches(self: *Self, reach: *InterfaceReach, var_: Var) Allocator.Error!bool {
     const root = self.types.resolveVar(var_).var_;
     if (reach.direct.contains(root)) return true;
-    if (!reach.enclosing) return false;
+    if (!reach.left_out) return false;
     if (!self.pending_choices.answers(self.types, reach.question)) reach.question = try self.pending_choices.askInterfaces(self, reach.interfaces.items);
     const reached = try self.pending_choices.pins(self, root, .interface);
     if (builtin.mode == .debug and self.pending_choices.holds(self.types, root)) {
@@ -44509,6 +44521,7 @@ fn judgePostponedExhaustivenessAtModuleEnd(self: *Self, env: *Env) Allocator.Err
         std.debug.assert(verdict != .waiting);
     }
     self.module_end_exhaustiveness.clearRetainingCapacity();
+    try self.problems.dropWithdrawnStaticExhaustiveness();
 }
 
 fn judgePostponedSite(self: *Self, postponed: PostponedExhaustiveness, copies: *SchemeUseCopies, judgment: ExhaustivenessJudgment, env: *Env) Allocator.Error!ExhaustivenessVerdict {
@@ -52592,8 +52605,8 @@ fn relateSameMethodRequirementsAtBoundary(self: *Self, roots: []const BoundaryRo
             // the next pass finds the copies of the joined one.
             const first_copy = copies.first(resolved.var_);
             if (flex.constraints.len() <= 1 and first_copy == .none) continue;
-            if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
             if ((try visited.getOrPut(resolved.var_)).found_existing) continue;
+            if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
 
             // Relating appends merged constraint ranges to the store, so the
             // receiver's list is iterated from a private copy.
@@ -53423,7 +53436,7 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
     var reach = self.acquireInterfaceReach();
     defer self.releaseInterfaceReach(&reach);
     try self.collectInterfaceReach(roots, &reach, boundary_rank);
-    if (reach.enclosing) for (retiring.items) |scheme_idx| {
+    if (reach.left_out) for (retiring.items) |scheme_idx| {
         // Every variable the schemes below ask about, before relating a
         // requirement changes a type.
         const scheme = &self.type_schemes.items[scheme_idx];
@@ -53467,7 +53480,7 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             for (scheme.dispatch_requirements.items) |requirement| {
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
                 if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
-                    try self.publishBindingSchemeCodecRequirement(scheme, requirement, .retired);
+                    try self.publishBindingSchemeCodecRequirement(scheme, requirement, &self.retired_binding_scheme_codec_requirements);
             }
             schemes.remove(self, scheme_idx);
             continue;
@@ -53534,28 +53547,29 @@ fn debugAssertSchemesOutsideBoundaryKeep(self: *Self, roots: []const BoundaryRoo
     }
 }
 
-/// Whether `requirement`'s callable reaches a quantified variable that the
-/// scheme rooted at `scheme_root` does not reach through its type and the
-/// constraints on it.
+/// Whether `requirement`'s callable mentions a quantified variable that the
+/// type of the scheme rooted at `scheme_root` does not reach through its parts
+/// and the requirements on them. A callable that mentions one is quantified
+/// itself, and the scheme's type reaches it only through a requirement, which
+/// then reaches all that it mentions.
 fn requirementReachesUnrootedSchemeVar(self: *Self, scheme_root: Var, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
-    var rooted = self.reach_marks.acquire();
-    defer self.reach_marks.release(&rooted);
-    try self.collectReachableVars(scheme_root, &rooted);
-    var reached = self.reach_sets.acquire();
-    defer self.reach_sets.release(&reached);
-    try self.collectReachableVars(requirement.constraint.fn_var, &reached);
-    var iter = reached.iterator();
-    while (iter.next()) |entry| {
-        if (rooted.contains(entry.key_ptr.*)) continue;
-        if (self.types.resolveVar(entry.key_ptr.*).desc.rank == .generalized) return true;
-    }
-    return false;
+    const callable = self.types.resolveVar(requirement.constraint.fn_var);
+    if (callable.desc.rank != .generalized) return false;
+    var rooted = self.acquireInterfaceReach();
+    defer self.releaseInterfaceReach(&rooted);
+    try self.addInterfaceReach(scheme_root, .requirements, &rooted);
+    return !try self.interfaceReaches(&rooted, callable.var_);
 }
 
-/// A relation published on a binding's scheme when the binding left scope.
-const RetiredBindingSchemeRequirement = struct {
+/// A relation published on a binding's scheme, when the binding left scope or
+/// at the end of the module.
+const PublishedBindingSchemeRequirement = struct {
     published: ModuleEnv.BindingSchemeCodecRequirement,
     generated_codec: bool,
+
+    fn nodeLessThan(_: void, a: PublishedBindingSchemeRequirement, b: PublishedBindingSchemeRequirement) bool {
+        return a.published.node_idx < b.published.node_idx;
+    }
 };
 
 /// Whether a use of the binding whose scheme publishes the relation of
@@ -53587,35 +53601,24 @@ fn publishBindingSchemeCodecRequirement(
     self: *Self,
     scheme: *const TypeScheme,
     requirement: SchemeDispatchRequirement,
-    destination: enum { active, retired },
+    published: *std.ArrayListUnmanaged(PublishedBindingSchemeRequirement),
 ) Allocator.Error!void {
     const range = try self.types.appendStaticDispatchConstraints(&.{requirement.constraint});
     const constraint_index: u32 = @backingInt(range.start);
     for (scheme.indexed_vars.items) |indexed_var| {
         const raw_var: usize = @backingInt(indexed_var);
         if (!self.isBindingSchemeVar(indexed_var)) continue;
-        if (destination == .retired) {
-            try self.retired_binding_scheme_codec_requirements.append(self.gpa, .{
-                .published = .{
-                    .node_idx = @intCast(raw_var),
-                    .scheme_root = @backingInt(scheme.root_var),
-                    .receiver_var = @backingInt(requirement.receiver_var),
-                    .constraint_index = constraint_index,
-                    .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
-                    .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
-                },
-                .generated_codec = requirement.deferred_generated_codec,
-            });
-            continue;
-        }
-        try self.cir.recordBindingSchemeCodecRequirement(
-            @fromBackingInt(@intCast(raw_var)),
-            scheme.root_var,
-            requirement.receiver_var,
-            constraint_index,
-            requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance,
-            self.synthetic_binding_schemes.contains(indexed_var),
-        );
+        try published.append(self.gpa, .{
+            .published = .{
+                .node_idx = @intCast(raw_var),
+                .scheme_root = @backingInt(scheme.root_var),
+                .receiver_var = @backingInt(requirement.receiver_var),
+                .constraint_index = constraint_index,
+                .requires_instantiation = @intFromBool(requirement.pristine_codec_is_scheme_only and !requirement.validates_final_instance),
+                .is_synthetic = @intFromBool(self.synthetic_binding_schemes.contains(indexed_var)),
+            },
+            .generated_codec = requirement.deferred_generated_codec,
+        });
     }
 }
 
@@ -53628,19 +53631,13 @@ fn publishBindingSchemeCodecRequirement(
 fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!void {
     try self.retireResolvedTypeSchemeRequirements();
 
-    self.cir.binding_scheme_codec_requirements.clearRetainingCapacity();
+    var published: std.ArrayListUnmanaged(PublishedBindingSchemeRequirement) = .empty;
+    defer published.deinit(self.gpa);
     for (self.retired_binding_scheme_codec_requirements.items) |retired| {
         const requirement = retired.published;
         const fn_var = self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var;
         if (!retired.generated_codec and !try self.publishedRequirementNeedsEvidence(@fromBackingInt(@intCast(requirement.receiver_var)), fn_var)) continue;
-        try self.cir.recordBindingSchemeCodecRequirement(
-            @fromBackingInt(@intCast(requirement.node_idx)),
-            @fromBackingInt(@intCast(requirement.scheme_root)),
-            @fromBackingInt(@intCast(requirement.receiver_var)),
-            requirement.constraint_index,
-            requirement.requires_instantiation != 0,
-            requirement.is_synthetic != 0,
-        );
+        try published.append(self.gpa, retired);
     }
 
     for (self.type_schemes.items) |scheme| {
@@ -53649,7 +53646,7 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
             if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
 
             if (requirement.deferred_generated_codec) {
-                try self.publishBindingSchemeCodecRequirement(&scheme, requirement, .active);
+                try self.publishBindingSchemeCodecRequirement(&scheme, requirement, &published);
                 continue;
             }
 
@@ -53693,6 +53690,22 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
     if (builtin.mode == .debug) {
         std.debug.assert(self.type_scheme_by_var.count() == 0);
         std.debug.assert(self.scheme_requirement_candidate_chains_by_owner.count() == 0);
+    }
+
+    // The table is sorted by node, and takes entries in that order without
+    // moving any.
+    std.sort.block(PublishedBindingSchemeRequirement, published.items, {}, PublishedBindingSchemeRequirement.nodeLessThan);
+    self.cir.binding_scheme_codec_requirements.clearRetainingCapacity();
+    for (published.items) |entry| {
+        const requirement = entry.published;
+        try self.cir.recordBindingSchemeCodecRequirement(
+            @fromBackingInt(@intCast(requirement.node_idx)),
+            @fromBackingInt(@intCast(requirement.scheme_root)),
+            @fromBackingInt(@intCast(requirement.receiver_var)),
+            requirement.constraint_index,
+            requirement.requires_instantiation != 0,
+            requirement.is_synthetic != 0,
+        );
     }
 }
 
@@ -54512,6 +54525,8 @@ fn relateUndischargedInterpolationParts(
 ) std.mem.Allocator.Error!bool {
     const rank = env.rank();
     var related_any = false;
+    var visited: std.AutoHashMapUnmanaged(Var, void) = .empty;
+    defer visited.deinit(self.gpa);
     var pool_index: usize = 0;
     // Relating a part can add vars to this rank's pool; they are fresh
     // structure, never an interpolation's constrained target, so the scan
@@ -54524,8 +54539,12 @@ fn relateUndischargedInterpolationParts(
             .rigid, .alias, .structure, .field_presence, .err => continue,
         };
         if (flex.constraints.isEmpty()) continue;
+        // Many pool vars can share one receiver, whose requirements are read
+        // once.
+        if ((try visited.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        if (related_roots.contains(resolved.var_)) continue;
         if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
-        if ((try related_roots.getOrPut(self.gpa, resolved.var_)).found_existing) continue;
+        try related_roots.put(self.gpa, resolved.var_, {});
         related_any = true;
         var constraints = self.types.iterStaticDispatchConstraints(flex.constraints);
         while (constraints.next()) |constraint| {

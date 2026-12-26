@@ -44,6 +44,9 @@ pub const Store = struct {
         source: ExhaustivenessSiteSource,
         site: ?CheckedExhaustivenessSiteId = null,
         reported: bool = false,
+        /// The site's settled type covers every value, so nothing is pending
+        /// (`dropWithdrawnStaticExhaustiveness`).
+        withdrawn: bool = false,
         region: base.Region,
         problem: Problem,
 
@@ -62,6 +65,10 @@ pub const Store = struct {
     gpa: Allocator,
     problems: std.ArrayListAligned(Problem, ALIGNMENT) = .empty,
     pending_static_exhaustiveness: std.ArrayList(PendingStaticExhaustiveness) = .empty,
+    /// Where each site's diagnostic is in that list while the module is being
+    /// checked, and whether one there is withdrawn.
+    pending_by_source: std.AutoHashMapUnmanaged(ExhaustivenessSiteSource, u32) = .empty,
+    holds_withdrawn: bool = false,
 
     /// Backing storage for formatted pattern strings
     extra_strings_backing: ByteList,
@@ -80,6 +87,7 @@ pub const Store = struct {
     /// list that grows again afterwards, as compile-time evaluation's reports
     /// make it, regrows from its length.
     pub fn releaseUnusedCapacity(self: *Self) Allocator.Error!void {
+        self.pending_by_source.clearAndFree(self.gpa);
         try self.problems.shrinkAndFreePrecise(self.gpa, self.problems.items.len);
         try self.pending_static_exhaustiveness.shrinkAndFreePrecise(self.gpa, self.pending_static_exhaustiveness.items.len);
         var strings = self.extra_strings_backing.moveToUnmanaged();
@@ -123,6 +131,7 @@ pub const Store = struct {
         self.extra_strings_backing.deinit();
         self.missing_patterns_backing.deinit();
         self.pending_static_exhaustiveness.deinit(self.gpa);
+        self.pending_by_source.deinit(self.gpa);
         self.problems.deinit(self.gpa);
     }
 
@@ -214,6 +223,10 @@ pub const Store = struct {
         region: base.Region,
         pending_problem: Problem,
     ) std.mem.Allocator.Error!void {
+        const position = try self.pending_by_source.getOrPutValue(self.gpa, source, @intCast(self.pending_static_exhaustiveness.items.len));
+        if (position.value_ptr.* != self.pending_static_exhaustiveness.items.len) {
+            base.invariant("an exhaustiveness site recorded a second pending diagnostic", .{});
+        }
         try self.pending_static_exhaustiveness.append(self.gpa, .{
             .kind = kind,
             .mode = mode,
@@ -230,12 +243,8 @@ pub const Store = struct {
         self: *Self,
         source: ExhaustivenessSiteSource,
     ) void {
-        for (self.pending_static_exhaustiveness.items) |*pending| {
-            if (!exhaustivenessSourcesEqual(pending.source, source)) continue;
-            pending.mode = .empirical;
-            return;
-        }
-        base.invariant("checked artifact invariant violated: empirical exhaustiveness source had no pending diagnostic", .{});
+        const position = self.pending_by_source.get(source) orelse base.invariant("checked artifact invariant violated: empirical exhaustiveness source had no pending diagnostic", .{});
+        self.pending_static_exhaustiveness.items[position].mode = .empirical;
     }
 
     /// Decide the pending diagnostic a site recorded before its scrutinee's
@@ -247,16 +256,30 @@ pub const Store = struct {
         source: ExhaustivenessSiteSource,
         settled: ?Problem,
     ) void {
-        for (self.pending_static_exhaustiveness.items, 0..) |*pending, index| {
-            if (!exhaustivenessSourcesEqual(pending.source, source)) continue;
-            if (settled) |problem| {
-                pending.problem = problem;
-            } else {
-                _ = self.pending_static_exhaustiveness.orderedRemove(index);
-            }
-            return;
+        const position = self.pending_by_source.get(source) orelse base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
+        const pending = &self.pending_static_exhaustiveness.items[position];
+        if (settled) |problem| {
+            pending.problem = problem;
+        } else {
+            pending.withdrawn = true;
+            self.holds_withdrawn = true;
+            _ = self.pending_by_source.remove(source);
         }
-        base.invariant("checked artifact invariant violated: a postponed exhaustiveness site had no pending diagnostic", .{});
+    }
+
+    /// Drop every diagnostic that was withdrawn, once no site is left to
+    /// settle. The others keep their order.
+    pub fn dropWithdrawnStaticExhaustiveness(self: *Self) std.mem.Allocator.Error!void {
+        if (!self.holds_withdrawn) return;
+        self.holds_withdrawn = false;
+        var write: usize = 0;
+        for (self.pending_static_exhaustiveness.items) |pending| {
+            if (pending.withdrawn) continue;
+            self.pending_static_exhaustiveness.items[write] = pending;
+            try self.pending_by_source.put(self.gpa, pending.source, @intCast(write));
+            write += 1;
+        }
+        self.pending_static_exhaustiveness.shrinkRetainingCapacity(write);
     }
 
     /// Drop the diagnostics evaluation decides at `site`, keeping a match that
@@ -429,16 +452,3 @@ pub const Store = struct {
         self.problems.shrinkRetainingCapacity(new_len);
     }
 };
-
-fn exhaustivenessSourcesEqual(a: Store.ExhaustivenessSiteSource, b: Store.ExhaustivenessSiteSource) bool {
-    return switch (a) {
-        .match_expr => |left| switch (b) {
-            .match_expr => |right| left == right,
-            .destructure_pattern => false,
-        },
-        .destructure_pattern => |left| switch (b) {
-            .destructure_pattern => |right| left == right,
-            .match_expr => false,
-        },
-    };
-}
