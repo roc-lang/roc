@@ -4454,14 +4454,15 @@ const OperandPlaces = struct {
     }
 
     /// Whether some use of the merged borrow that `built` defines is the last
-    /// read of its operand's place. An operand that is itself an undemanded
-    /// aggregate holds no unit of its own, so the question passes to the
-    /// operand of that aggregate.
+    /// read of its operand's place. An operand without a place never hands a
+    /// unit over. An operand that is itself an undemanded aggregate holds no
+    /// unit of its own, so the question passes to the operand of that
+    /// aggregate.
     fn outlivesOperand(self: *OperandPlaces, built: LenderBorrow) SolveError!bool {
         const solver = self.solver;
         var def = built;
         while (true) {
-            const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true);
+            const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true) orelse return false;
             if (try self.readAfterEveryUse(root)) return false;
             if (!self.merged_borrows.isSet(root) or solver.join_param.isSet(root) or solver.demand[root]) return true;
             // An immortal value is built from no operand.
@@ -4497,14 +4498,16 @@ const OperandPlaces = struct {
     }
 
     /// Finds the place of `operand`: returns its root and leaves the parts
-    /// that lead from there in `path`. A borrow other than a part read (an
-    /// item of a list, or a borrowed call result) cannot move out of its
-    /// lender, so its place is the whole lender.
-    fn resolve(self: *OperandPlaces, operand: u32) SolveError!u32 {
+    /// that lead from there in `path`. A borrowed call result cannot move out
+    /// of its lender, so its place is the whole lender. A component of its
+    /// lender's allocation, or a part of one, has no place: nobody can take a
+    /// unit of it from the lender.
+    fn resolve(self: *OperandPlaces, operand: u32) SolveError!?u32 {
         const solver = self.solver;
         self.path.clearRetainingCapacity();
         var cursor = operand;
         while (!self.merged_borrows.isSet(cursor) and !solver.demand[cursor]) {
+            if (solver.component_borrow.isSet(cursor)) return null;
             const lender = switch (solver.defs[cursor]) {
                 .borrow_capable => |source| source,
                 .borrow_many, .immortal, .none, .multi, .fresh => break,

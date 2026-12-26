@@ -30934,9 +30934,11 @@ rules, when:
   than the procedure's own retain does. Reads of the container's other parts
   leave the place alone, so an encoder that wraps each field of a record in
   turn hands each one over, and one that wraps the whole record once per
-  field lends it until the last. An item of a list, or any other borrow
-  that cannot move out of its lender, has the whole lender as its place. A
-  join parameter has one operand per written value and is demanded when any
+  field lends it until the last. A borrowed call result cannot move out of
+  its lender, so it has the whole lender as its place. An item of a list, the
+  payload of a box, and any part of one have no place, because no unit of
+  theirs is ever free: a merged borrow of one stays borrowed here. A join
+  parameter has one operand per written value and is demanded when any
   of them passes this test: the procedure takes the unit on those paths, and
   every other path pays one retain whether the parameter owns or borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
