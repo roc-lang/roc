@@ -728,6 +728,24 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emitModRmDisp(src.enc(), base, disp);
         }
 
+        /// LOCK ADD QWORD [base + disp], src: an atomic read-modify-write add.
+        pub fn lockAddMemReg(self: *Self, base: GeneralReg, disp: i32, src: GeneralReg) Allocator.Error!void {
+            try self.buf.append(self.allocator, 0xF0); // LOCK
+            try self.emitRex(.w64, src, base);
+            try self.buf.append(self.allocator, 0x01); // ADD r/m64, r64
+            try self.emitModRmDisp(src.enc(), base, disp);
+        }
+
+        /// LOCK XADD QWORD [base + disp], reg: atomically adds `reg` to the
+        /// memory operand and leaves the memory operand's previous value in
+        /// `reg`. A locked instruction is a full barrier.
+        pub fn lockXaddMemReg(self: *Self, base: GeneralReg, disp: i32, reg: GeneralReg) Allocator.Error!void {
+            try self.buf.append(self.allocator, 0xF0); // LOCK
+            try self.emitRex(.w64, reg, base);
+            try self.buf.appendSlice(self.allocator, &.{ 0x0F, 0xC1 }); // XADD r/m64, r64
+            try self.emitModRmDisp(reg.enc(), base, disp);
+        }
+
         /// MOVZX r32, BYTE [base + disp] (zero-extend byte to 64 bits)
         /// 32-bit result auto-zero-extends to 64 bits on x86_64; no REX.W needed.
         pub fn movzxBRegMem(self: *Self, dst: GeneralReg, base: GeneralReg, disp: i32) Allocator.Error!void {
@@ -2106,6 +2124,39 @@ test "movMemReg 32-bit width" {
     try emit.movMemReg(.w32, .RBP, -16, .RAX);
     // opcode (89) + ModRM (45) + disp8 (-16)
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x89, 0x45, 0xF0 }, emit.buf.items);
+}
+
+test "lockAddMemReg encodes LOCK ADD r/m64, r64" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // lock add [rax-8], rcx
+    try emit.lockAddMemReg(.RAX, -8, .RCX);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x01, 0x48, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock add [r12-8], r9 needs REX.R, REX.B, and a SIB byte
+    try emit.lockAddMemReg(.R12, -8, .R9);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x4D, 0x01, 0x4C, 0x24, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock add [rax+0x100], rcx takes a 32-bit displacement
+    try emit.lockAddMemReg(.RAX, 0x100, .RCX);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x01, 0x88, 0x00, 0x01, 0x00, 0x00 }, emit.buf.items);
+}
+
+test "lockXaddMemReg encodes LOCK XADD r/m64, r64" {
+    var emit = LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+
+    // lock xadd [rdx-8], rsi
+    try emit.lockXaddMemReg(.RDX, -8, .RSI);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x48, 0x0F, 0xC1, 0x72, 0xF8 }, emit.buf.items);
+
+    emit.buf.clearRetainingCapacity();
+    // lock xadd [r13+0], r10: R13 as a base takes an explicit displacement, not RIP-relative
+    try emit.lockXaddMemReg(.R13, 0, .R10);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x4D, 0x0F, 0xC1, 0x55, 0x00 }, emit.buf.items);
 }
 
 test "movMemReg 8-bit width" {

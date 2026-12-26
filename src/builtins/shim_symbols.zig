@@ -158,6 +158,11 @@ pub const llvm_private_runtime_set = c_memory_set ++ c_math_set ++ [_][:0]const 
     // x64 MinGW.
     "__chkstk",
     "___chkstk_ms",
+    // Code optimized for size shifts a 128-bit integer by a runtime amount
+    // through these.
+    "__ashlti3",
+    "__lshrti3",
+    "__ashrti3",
 };
 
 /// Export the six fixed host callbacks using canonical names. Callback types

@@ -618,6 +618,17 @@ fn debugBuildsWithSha(target: ResolvedTarget) bool {
     return target.result.cpu.arch == .x86_64 and target.result.os.tag != .macos;
 }
 
+/// Roc's zstd, built without the decoders for formats older than zstd 0.8. A
+/// package never uses those formats, and their decoders ignore the window limit
+/// `unbundle` sets.
+fn zstdDependency(b: *std.Build, target: ResolvedTarget, optimize: OptimizeMode) *Dependency {
+    return b.dependency("zstd", .{
+        .target = target,
+        .optimize = optimize,
+        .@"legacy-support" = @as(usize, 0),
+    });
+}
+
 /// The target for everything that is compiled to run on this machine during
 /// the build: tools, generators and their tests. It is this machine's OS and
 /// ABI at the CPU the default target gets, baseline x86-64 with the Debug
@@ -2351,6 +2362,7 @@ pub fn build(b: *std.Build) void {
     const run_check_match_extension_codegen_step = b.step("run-check-match-extension-codegen", "Check the pinned instruction counts for the match-extension loop");
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
+    const run_check_dev_range_loop_cost_step = b.step("run-check-dev-range-loop-cost", "Check that a for loop over a range stays within its per-iteration instruction budget in dev builds");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
     const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
@@ -2693,14 +2705,8 @@ pub fn build(b: *std.Build) void {
     })) catch @panic("OOM");
 
     // We use zstd for `roc bundle` and `roc unbundle` and downloading .tar.zst bundles.
-    const zstd = b.dependency("zstd", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const host_zstd = b.dependency("zstd", .{
-        .target = hostToolTarget(b, optimize),
-        .optimize = optimize,
-    });
+    const zstd = zstdDependency(b, target, optimize);
+    const host_zstd = zstdDependency(b, hostToolTarget(b, optimize), optimize);
 
     const roc_modules = modules.RocModules.create(b, build_options, compiler_identity_file, zstd);
     const compiler_version_module = compiler_version_options.createModule();
@@ -3203,6 +3209,11 @@ pub fn build(b: *std.Build) void {
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
 
+    const run_dev_range_loop_cost_check = b.addSystemCommand(&.{ "bash", "ci/check_dev_range_loop_cost.sh" });
+    run_dev_range_loop_cost_check.addFileArg(fixture_roc);
+    run_dev_range_loop_cost_check.setCwd(test_fixtures.cachedRoot(&.{}));
+    run_check_dev_range_loop_cost_step.dependOn(&run_dev_range_loop_cost_check.step);
+
     const run_record_consumer_copies_check = b.addSystemCommand(&.{ "bash", "ci/check_record_consumer_copies.sh" });
     run_record_consumer_copies_check.addFileArg(fixture_roc);
     run_record_consumer_copies_check.setCwd(test_fixtures.cachedRoot(&.{}));
@@ -3419,10 +3430,7 @@ pub fn build(b: *std.Build) void {
         // `.debug` too, so only `user_input_options` tells the two apart.
         const release_optimize: OptimizeMode = if (b.user_input_options.contains("optimize")) optimize else .fast;
         // Create a release-specific zstd dependency with release settings
-        const release_zstd = b.dependency("zstd", .{
-            .target = release_target,
-            .optimize = release_optimize,
-        });
+        const release_zstd = zstdDependency(b, release_target, release_optimize);
         const release_exe_result = addMainExe(
             b,
             roc_modules,
@@ -3473,7 +3481,10 @@ pub fn build(b: *std.Build) void {
             .name = "parallel_cli_runner",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/cli/test/parallel_cli_runner.zig"),
-                .target = target,
+                // The compiler's cache directories are named by an identity
+                // that includes its build target, and the cases that inspect
+                // them compute the same identity from the runner's own.
+                .target = roc_exe_target,
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "base", .module = roc_modules.base },
@@ -4041,6 +4052,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         configureBackend(echo_native_exe, target);
+        echo_native_exe.root_module.linkLibrary(zstd.artifact("zstd"));
         echo_native_exe.root_module.addImport("build_options", roc_modules.build_options);
         echo_native_exe.root_module.addImport("compile", roc_modules.compile);
         echo_native_exe.root_module.addImport("check", roc_modules.check);
@@ -4889,6 +4901,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    lsp_integration_runner_exe.root_module.linkLibrary(zstd.artifact("zstd"));
     add_tracy(b, roc_modules.build_options, lsp_integration_runner_exe, target, false, flag_enable_tracy);
     lsp_integration_runner_exe.step.dependOn(&write_compiled_builtins.step);
     build_test_lsp_integration_runner_step.dependOn(&lsp_integration_runner_exe.step);
@@ -5850,6 +5863,39 @@ pub fn build(b: *std.Build) void {
             replay.has_side_effects = true;
             run_test_fuzz_corpus_step.dependOn(&replay.step);
         }
+    }
+
+    // Checks every snapshot program and a set of generated ones with ground type
+    // sharing on and off (design.md "Shared Ground Types"). Only full CI runs
+    // and people run it: no other step depends on it.
+    const ground_sharing_differential_exe = b.addExecutable(.{
+        .name = "ground-sharing-differential",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzzing/ground_sharing_differential.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(ground_sharing_differential_exe, target);
+    roc_modules.addAll(ground_sharing_differential_exe);
+    ground_sharing_differential_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    ground_sharing_differential_exe.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    ground_sharing_differential_exe.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
+    ground_sharing_differential_exe.step.dependOn(&write_compiled_builtins.step);
+    const run_test_ground_sharing_differential_step = b.step("run-test-ground-sharing-differential", "Check every snapshot and generated program with ground type sharing on and off and require the same reports and types");
+    if (no_bin) {
+        run_test_ground_sharing_differential_step.dependOn(&ground_sharing_differential_exe.step);
+    } else {
+        const run_ground_sharing_differential = b.addRunArtifact(ground_sharing_differential_exe);
+        run_ground_sharing_differential.setCwd(b.path("."));
+        run_ground_sharing_differential.addArg("--scratch-dir");
+        _ = run_ground_sharing_differential.addOutputDirectoryArg("ground-sharing-differential");
+        run_ground_sharing_differential.addArgs(run_args);
+        run_ground_sharing_differential.addPassthruArgs();
+        // The snapshots it reads are not inputs the Run step hashes.
+        run_ground_sharing_differential.has_side_effects = true;
+        run_test_ground_sharing_differential_step.dependOn(&run_ground_sharing_differential.step);
     }
 
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});

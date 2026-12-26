@@ -76,6 +76,10 @@ pub const ProcedureTemplateLookup = struct {
 pub const PromotedProcedureTemplateEntry = struct {
     pattern: CIR.Pattern.Idx,
     template: canonical.ProcedureTemplateRef,
+    /// The procedure's source name, `<enclosing>.<binder>` (design.md
+    /// "Procedure Source Names"), which checking records once it has found
+    /// the procedure declaring it.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 fn templateEntryOrder(e: ProcedureTemplateLookupEntry, key: CIR.Def.Idx) std.math.Order {
@@ -203,7 +207,23 @@ pub const ProcedureMethodTarget = struct {
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
     runtime_target: ProcedureRuntimeTarget = .procedure,
+    /// The Builtin iterator producer this procedure is, which a `.boxy` `for`
+    /// loop runs as a counter or index loop instead of calling it.
+    iterator_producer: ?IteratorProducer = null,
 };
+
+/// A Builtin procedure that produces or adapts an `Iter` and whose steps a
+/// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
+pub const IteratorProducer = can.BuiltinLowLevel.IteratorProducer;
+
+/// The iterator producer a Builtin definition is, if any.
+fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProducer {
+    const env = module.moduleEnvConst();
+    if (!can.BuiltinLowLevel.isBuiltinModule(env)) return null;
+    const pattern = env.store.getPattern(env.store.getDef(def_idx).pattern);
+    if (pattern != .assign) return null;
+    return can.BuiltinLowLevel.iteratorProducerAnnotation(env, pattern.assign.ident);
+}
 
 fn procedureRuntimeTargetForDef(
     module: TypedCIR.Module,
@@ -581,6 +601,7 @@ pub const MethodRegistry = struct {
                                 .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
                                 .template = template,
                                 .runtime_target = procedureRuntimeTargetForDef(module, def_idx),
+                                .iterator_producer = iteratorProducerForDef(module, def_idx),
                             } };
                         },
                     }
@@ -1569,9 +1590,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 132);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
@@ -2834,7 +2855,11 @@ fn sourceCallableHasEqualityShape(
     const func = resolved.desc.content.unwrapFunc() orelse return false;
     const args = store.sliceVars(func.args);
     if (args.len != 2) return false;
-    if (store.resolveVar(args[0]).var_ != store.resolveVar(args[1]).var_) return false;
+    // The operands have one type, which their classes need not show: equal
+    // types can be separate classes (design.md "Class Comparisons").
+    const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
+    const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
+    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }

@@ -3,9 +3,11 @@
 # binding of the destructured value, or reads a sibling name bound by the same
 # destructure), a destructured function over a literal is as polymorphic as a
 # plainly defined one, a destructured value is readable, a tuple destructure
-# works the same way, and any of them may be referenced ahead of its
-# declaration like a plainly named top-level value.
+# works the same way, and any of them, including a string pattern's captures,
+# may be referenced ahead of its declaration like a plainly named top-level
+# value.
 first = greet("Ada")
+swapped = "${file} in ${dir}"
 
 { greet, punctuation } = { greet: |name| Str.concat("Hello, ", name), punctuation: "!" }
 (double, base) = (|n| n * 2, 21)
@@ -15,6 +17,7 @@ first = greet("Ada")
 }
 { wave, greeting } = { wave: |name| Str.concat(greeting, name), greeting: "o/ " }
 { same } = { same: |x| x }
+{ path: "${dir}/${file}.txt" } = { path: "docs/notes.txt" }
 
 main! = |_args| {
 	echo!("${first}${punctuation}\n")
@@ -23,5 +26,6 @@ main! = |_args| {
 	echo!("${shout("hey")}\n")
 	echo!("${wave("Linus")}\n")
 	echo!("${same("same")} ${same(3).to_str()}\n")
+	echo!("${swapped}\n")
 	Ok({})
 }
