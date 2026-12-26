@@ -3444,21 +3444,28 @@ fn valuePathHoldsUnit(analysis: *const Analysis, solution: *const arc_solve.Solu
 /// and aliases) of one. A complete projection holds every refcounted byte
 /// its source owns, so consuming it consumes the source's whole unit.
 ///
-/// A payload in a recursion box's slot (`BoxedPayload`) ends the chain unless
+/// A payload in a recursion box's slot (`BoxedPayloads`) ends the chain unless
 /// `chain` passes through such slots.
 fn carriesReadValue(analysis: *const Analysis, solution: *const arc_solve.Solution, local: LIR.LocalId, root: u32, chain: ValueChain) bool {
     var cursor = @backingInt(solution.unitLocalOf(local));
     var steps: usize = 0;
+    var crossed_box = false;
     while (cursor != root) {
         const source = projectionLender(analysis, cursor) orelse switch (chain) {
             .unboxed => return false,
-            .through_boxes => (analysis.boxed_payloads.get(cursor) orelse return false).source,
+            .through_boxes, .past_a_box => boxed: {
+                crossed_box = true;
+                break :boxed analysis.boxed_payloads.get(cursor) orelse return false;
+            },
         };
         cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
         steps += 1;
         if (steps > analysis.projection_source.len) dismantleInvariant("ARC dismantle projection chain contained a cycle");
     }
-    return true;
+    return switch (chain) {
+        .unboxed, .through_boxes => true,
+        .past_a_box => crossed_box,
+    };
 }
 
 /// Which ownership-complete projections a value chain follows
@@ -3470,19 +3477,18 @@ const ValueChain = enum {
     /// Also borrowed payloads in slots that can be recursion boxes. Their
     /// consumption moves the unit once each such read is a take.
     through_boxes,
+    /// As `through_boxes`, for a chain that passes at least one such payload.
+    past_a_box,
 };
 
-/// A borrowed read of a dynamic tag union's only payload from a slot that
+/// Each borrowed read of a dynamic tag union's only payload from a slot that
 /// can be a recursion box (`LIR.RefExtra.payload_boxable`). The payload holds
 /// every refcounted byte of the union, but only a take at the read releases
 /// the box, so the read starts an ownership place of its own: it holds the
 /// union's unit from the read on where something consumes that unit
-/// through it, and is an ordinary borrow everywhere else.
-const BoxedPayload = struct {
-    source: u32,
-};
-
-const BoxedPayloads = std.AutoArrayHashMapUnmanaged(u32, BoxedPayload);
+/// through it, and is an ordinary borrow everywhere else. Maps the payload
+/// local to the union local it is read from.
+const BoxedPayloads = std.AutoHashMapUnmanaged(u32, u32);
 
 fn readsPayloadInBox(store: *const LirStore, solution: *const arc_solve.Solution, stmt: LIR.CFStmtId) bool {
     const assign = store.getCFStmtImmediate(stmt).assign_ref;
@@ -3496,7 +3502,7 @@ fn holdBoxedPayload(gpa: Allocator, analysis: *const Analysis, solution: *const 
     var cursor = payload;
     while (true) {
         if ((try held.getOrPut(gpa, cursor)).found_existing) return;
-        var source = analysis.boxed_payloads.get(cursor).?.source;
+        var source = analysis.boxed_payloads.get(cursor).?;
         while (true) {
             cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
             if (analysis.boxed_payloads.contains(cursor)) break;
@@ -4327,11 +4333,12 @@ fn forestHasOperandSite(
     forest: []const u32,
     forest_mark: []const bool,
     root: u32,
+    chain: ValueChain,
 ) bool {
     for (forest) |borrower| {
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
-            if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, .through_boxes) != null) return true;
+            if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, chain) != null) return true;
         }
     }
     return false;
@@ -4357,7 +4364,7 @@ const ProjectionEdge = struct {
     target: LIR.LocalId,
     stmt: LIR.CFStmtId,
     is_projection: bool,
-    /// The read is a `BoxedPayload`.
+    /// The read's target is one of `BoxedPayloads`.
     in_box: bool,
 };
 
@@ -5003,7 +5010,7 @@ pub fn compute(
     var boxed_payloads: BoxedPayloads = .empty;
     defer boxed_payloads.deinit(gpa);
     for (projection_edges.items) |edge| {
-        if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), .{ .source = @backingInt(edge.source) });
+        if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), @backingInt(edge.source));
     }
     var projection_changed = true;
     while (projection_changed) {
@@ -6013,7 +6020,7 @@ pub fn compute(
                     }
                     if (!no_hold[@backingInt(read.target)] and !demanded and (read.view or read.boxable) and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
-                        demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
+                        demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target), .through_boxes);
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     } else if (!no_hold[@backingInt(read.target)] and !demanded and boxed_payloads.count() != 0 and solution.isBorrowed(read.target) and
                         layouts.getLayout(store.getLocal(read.target).layout_idx).tag == .dynamic)
@@ -6021,11 +6028,7 @@ pub fn compute(
                         // A boxed payload can hold the field's unit only where
                         // the field's binding does.
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
-                        for (forest.items) |borrower| {
-                            const payload = boxed_payloads.get(borrower) orelse continue;
-                            if (!carriesReadValue(&analysis, solution, @fromBackingInt(payload.source), @backingInt(read.target), .through_boxes)) continue;
-                            if (forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, borrower)) demanded = true;
-                        }
+                        demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target), .past_a_box);
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
                     // A tag-union view that dismantles through a payload view
@@ -6918,10 +6921,10 @@ pub fn compute(
                 for (scc_place_reads) |read_index| {
                     const stmt: LIR.CFStmtId = @fromBackingInt(all_place_reads.items[read_index].stmt);
                     const payload = @backingInt(store.getCFStmtImmediate(stmt).assign_ref.target);
-                    if (!boxed_payloads.contains(payload) or no_hold[payload] or shared_stmts.isSet(@backingInt(stmt))) continue;
+                    if (!boxed_payloads.contains(payload) or held_payloads.contains(payload) or no_hold[payload] or shared_stmts.isSet(@backingInt(stmt))) continue;
                     const owner: LIR.LirProcSpecId = @fromBackingInt(stmt_proc[@backingInt(stmt)].get() orelse continue);
                     try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, payload);
-                    const consumed = forestHasOperandSite(store, solution, owner, &analysis, operand_benefits, rc_local, forest.items, forest_mark, payload) or
+                    const consumed = forestHasOperandSite(store, solution, owner, &analysis, operand_benefits, rc_local, forest.items, forest_mark, payload, .through_boxes) or
                         (solution.sigOf(owner).ret_mode == .borrowed and forestReturns(store, solution, &analysis, forest.items, forest_mark, payload));
                     for (forest.items) |borrower| forest_mark[borrower] = false;
                     if (consumed) try holdBoxedPayload(gpa, &analysis, solution, &held_payloads, payload);
