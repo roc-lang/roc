@@ -335,6 +335,12 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     prove_ranges: bool = false,
+    /// Give the common case of a loop a cycle of its own when a
+    /// `bool_likely` branch's uncommon arm continues the loop
+    /// (`expected_loop_split`). The second version of each such loop is code
+    /// spent on the produced program's speed, so only `--opt=speed` enables
+    /// it.
+    split_expected_loops: bool = false,
     /// Optional deterministic task counts for solved-LIR body-shard lowering.
     solved_lir_parallel_metrics_out: ?*SolvedLirParallelMetrics = null,
     /// Per-run staged specialization counters; SpecConstr owns resetting them.
@@ -1579,6 +1585,7 @@ pub const LirPolicy = struct {
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
+    split_expected_loops: bool,
 
     pub fn fromTarget(target: TargetConfig) LirPolicy {
         var policy: LirPolicy = undefined;
@@ -2391,6 +2398,9 @@ fn finishLoweredOutput(
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) segment.add(.range);
+    // After the range prover, so a loop it proved its checks away in is
+    // split with those checks already gone from both versions.
+    if (target.split_expected_loops) segment.add(.expected_loop_split);
     if (target.reuse_boxes) segment.add(.box_reuse);
     try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
     PassDump.program(&lowered.lir_result, "after_proc_passes");

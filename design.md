@@ -28225,6 +28225,52 @@ result slot never escapes into a non-inlined call; every other builtin's
 shim has the builtin's own signature. Every call site of a builtin states the
 same signature, which is the wrapper's C ABI.
 
+#### Expected loop splitting
+
+A `bool_likely` branch on a loop's cycle whose uncommon arm continues the
+loop makes everything that arm does part of the cycle: a loop that appends
+without a capacity check while a reservation has room and grows the list
+otherwise is, to every later pass and to LLVM, a loop that may reallocate
+its list on any pass. The `expected_loop_split` pass, which runs after the
+range prover when `TargetConfig.split_expected_loops` is set (`--opt=speed`
+only, since it spends a second version of the loop on the produced
+program's speed), gives the common case a cycle of its own:
+
+```text
+join loop(params) { body }            join rest() {
+in remainder                  =>          join copy(params) { body' } in jump copy
+                                      } in join loop(params) { body'' }
+                                      in remainder
+```
+
+`copy` is the loop as written (`BodyClone.cloneLoop`, with the statements
+the loop runs after it exits shared by both versions through
+`BodyClone.shareLoopExits`). In `loop`, each uncommon arm that leads back to
+the loop is replaced by a clone of that arm, and of the joins inside the
+body it continues into, whose jumps back to the loop go to `rest`. The
+uncommon arm is thereby a way out of `loop`, and `loop`'s cycle holds only
+what the common case runs. Both versions are the same statements over the
+same parameter locals, and a local defined only inside the body is written
+on every pass before it is read, so a pass computes the same values
+whichever version it runs in; once a pass takes an uncommon arm, the rest of
+the loop runs in `copy`, which is never split again.
+
+A loop qualifies when it encloses no other loop, its join declares nothing
+but parameters, its common case jumps back to it, and so does at least one
+uncommon arm. Which arm is uncommon is read from
+`branch_expectation.Expectations`, the definition the `branch_expectation`
+pass marks cold defaults from: a Bool switch whose condition is a
+`bool_likely` result reached through pure aliases from a single definition.
+The split asks nothing else of the loop and guesses nothing about how often
+the arm runs: the expectation is the builtin author's statement.
+
+`List.from_iter` is written against this: its room test
+`bool_likely($appended < cap)` selects the unchecked append, and the
+reserving append in the other arm keeps the loop collecting when a source
+yields more than the length it reported. The loop the items within the
+estimate run in has no call and no reallocation on its cycle, and the first
+item past the estimate leaves it for the loop as written.
+
 ### Statement Storage
 
 Every LIR statement occupies one fixed-size slot in the store's statement

@@ -362,6 +362,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/match_lowering_test.zig"));
     std.testing.refAllDecls(@import("test/specialization_epoch_test.zig"));
     std.testing.refAllDecls(@import("test/range_prove_test.zig"));
+    std.testing.refAllDecls(@import("test/expected_loop_split_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13035_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13118_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13841_test.zig"));

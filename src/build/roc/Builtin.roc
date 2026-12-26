@@ -4227,7 +4227,9 @@ Builtin :: [].{
 			# item whichever append ran: for a source that keeps to its estimate
 			# the room test is then a comparison between two plain counters.
 			# The count wraps instead of checking for overflow because a list
-			# cannot hold 2^64 items.
+			# cannot hold 2^64 items. The room test expects room, so an
+			# optimized build runs the items that fit in a loop of their own
+			# that the first item past the estimate leaves.
 			cap = match iterator.len_if_known {
 				Ok(n) => n
 				Err(Unknown) => 0
@@ -4246,10 +4248,10 @@ Builtin :: [].{
 						$rest = rest
 					}
 					One({ item, rest }) => {
-						$list = if $appended < cap {
-							list_append_unsafe($list, item)
+						if bool_likely($appended < cap) {
+							$list = list_append_unsafe($list, item)
 						} else {
-							List.append($list, item)
+							$list = List.append($list, item)
 						}
 						$appended = $appended.plus_wrap(1)
 						$rest = rest

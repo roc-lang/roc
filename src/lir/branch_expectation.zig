@@ -29,53 +29,79 @@ const Definition = ?CFStmtId;
 /// Bound on alias hops from a switch condition back to its definition.
 const max_alias_hops: usize = 64;
 
+/// What a body's statements say about where each `bool_likely` result is
+/// read: every local's single definition.
+pub const Expectations = struct {
+    definitions: collections.DenseMap(LocalId, Definition),
+
+    /// Reads the definitions of every local in the statements reachable
+    /// from `body`, appending each switch among them to `switches` when the
+    /// caller asks for them.
+    pub fn collect(store: *const LirStore, body: CFStmtId, scratch_allocator: Allocator, switches: ?*std.ArrayList(CFStmtId)) Allocator.Error!Expectations {
+        var definitions = collections.DenseMap(LocalId, Definition).init(scratch_allocator);
+        errdefer definitions.deinit();
+        var work: std.ArrayList(CFStmtId) = .empty;
+        defer work.deinit(scratch_allocator);
+        var visited = collections.DenseMap(CFStmtId, void).init(scratch_allocator);
+        defer visited.deinit();
+
+        try work.append(scratch_allocator, body);
+        while (work.pop()) |stmt_id| {
+            if ((try visited.getOrPut(stmt_id)).found_existing) continue;
+            try BodyClone.appendSuccessors(store, &work, stmt_id, scratch_allocator);
+            switch (store.getCFStmtImmediate(stmt_id).*) {
+                inline .init_uninitialized,
+                .assign_ref,
+                .assign_literal,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_low_level,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                => |s| try define(&definitions, s.target, stmt_id),
+                .dyn => |s| if (s.target) |target| try define(&definitions, target, stmt_id),
+                inline .store_struct, .store_tag => |s| try define(&definitions, s.dest, stmt_id),
+                // A written local names different values at different points.
+                .set_local => |s| try definitions.put(s.target, null),
+                .join => |s| {
+                    const params = store.getLocalSpan(s.params);
+                    for (0..GuardedList.borrowLen(params)) |i| try definitions.put(GuardedList.at(params, i), null);
+                },
+                .switch_stmt => if (switches) |list| try list.append(scratch_allocator, stmt_id),
+                .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
+            }
+        }
+        return .{ .definitions = definitions };
+    }
+
+    pub fn deinit(self: *Expectations) void {
+        self.definitions.deinit();
+    }
+
+    /// Whether `sw` is a Bool switch, with the one branch for `1` and a
+    /// default for `0`, whose condition carries an expectation: its default
+    /// arm is the uncommon one.
+    pub fn expectsBranch(self: *const Expectations, store: *const LirStore, sw: @FieldType(LIR.CFStmt, "switch_stmt")) bool {
+        const branches = store.getCFSwitchBranches(sw.branches);
+        if (GuardedList.borrowLen(branches) != 1 or GuardedList.at(branches, 0).value != 1) return false;
+        return carriesExpectation(store, &self.definitions, sw.cond);
+    }
+};
+
 /// Marks the cold defaults of one procedure's expectation-carrying switches.
 pub fn runProc(store: *LirStore, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator) Allocator.Error!void {
     const body = BodyClone.rewritableProcBody(store, proc_id) orelse return;
-    var definitions = collections.DenseMap(LocalId, Definition).init(scratch_allocator);
-    defer definitions.deinit();
     var switches: std.ArrayList(CFStmtId) = .empty;
     defer switches.deinit(scratch_allocator);
-    var work: std.ArrayList(CFStmtId) = .empty;
-    defer work.deinit(scratch_allocator);
-    var visited = collections.DenseMap(CFStmtId, void).init(scratch_allocator);
-    defer visited.deinit();
-
-    try work.append(scratch_allocator, body);
-    while (work.pop()) |stmt_id| {
-        if ((try visited.getOrPut(stmt_id)).found_existing) continue;
-        try BodyClone.appendSuccessors(store, &work, stmt_id, scratch_allocator);
-        switch (store.getCFStmtImmediate(stmt_id).*) {
-            inline .init_uninitialized,
-            .assign_ref,
-            .assign_literal,
-            .assign_call,
-            .assign_call_erased,
-            .assign_packed_erased_fn,
-            .assign_low_level,
-            .assign_list,
-            .assign_struct,
-            .assign_tag,
-            => |s| try define(&definitions, s.target, stmt_id),
-            .dyn => |s| if (s.target) |target| try define(&definitions, target, stmt_id),
-            inline .store_struct, .store_tag => |s| try define(&definitions, s.dest, stmt_id),
-            // A written local names different values at different points.
-            .set_local => |s| try definitions.put(s.target, null),
-            .join => |s| {
-                const params = store.getLocalSpan(s.params);
-                for (0..GuardedList.borrowLen(params)) |i| try definitions.put(GuardedList.at(params, i), null);
-            },
-            .switch_stmt => try switches.append(scratch_allocator, stmt_id),
-            .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
-        }
-    }
+    var expectations = try Expectations.collect(store, body, scratch_allocator, &switches);
+    defer expectations.deinit();
 
     for (switches.items) |stmt_id| {
         const sw = store.getCFStmtImmediate(stmt_id).switch_stmt;
         if (sw.default_is_cold) continue;
-        const branches = store.getCFSwitchBranches(sw.branches);
-        if (GuardedList.borrowLen(branches) != 1 or GuardedList.at(branches, 0).value != 1) continue;
-        if (!carriesExpectation(store, &definitions, sw.cond)) continue;
+        if (!expectations.expectsBranch(store, sw)) continue;
         store.getCFStmtPtr(stmt_id).switch_stmt.default_is_cold = true;
     }
 }

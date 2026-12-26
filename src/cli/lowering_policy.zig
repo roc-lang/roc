@@ -119,6 +119,17 @@ pub fn optimizeLirForOpt(opt: OptLevel) bool {
     };
 }
 
+/// Whether a loop that continues from the uncommon arm of a `bool_likely`
+/// branch is split at `opt` (`TargetConfig.split_expected_loops`). The split
+/// spends a second version of the loop on the common case's speed, which
+/// `--opt=size` does not buy.
+pub fn splitExpectedLoopsForOpt(opt: OptLevel) bool {
+    return switch (opt) {
+        .speed => true,
+        .size, .dev, .interpreter => false,
+    };
+}
+
 /// Whether checks proven safe by value-range analysis are elided at `opt`
 /// (`TargetConfig.prove_ranges`).
 pub fn proveRangesForOpt(opt: OptLevel) bool {
@@ -210,6 +221,7 @@ pub fn checkedRuntimeLoweringConfig(
             .sink_pure = optimizeLirForOpt(opt),
             .reads_branch_expectations = readsBranchExpectationsForOpt(opt),
             .prove_ranges = proveRangesForOpt(opt),
+            .split_expected_loops = splitExpectedLoopsForOpt(opt),
             .reuse_boxes = optimizeLirForOpt(opt),
             .thread_confined_rc = optimizeLirForOpt(opt),
             .prove_uniqueness = optimizeLirForOpt(opt),

@@ -21421,6 +21421,7 @@ fn lirPassParallelCounters(parallel: lir.CheckedPipeline.LirPassParallelMetrics)
             .scalarize => "Join scalarization",
             .loop_append => "Loop append promotion",
             .range => "Range proving",
+            .expected_loop_split => "Expected loop splitting",
             .box_reuse => "Box reuse",
         };
         rows[5 + 2 * index] = .{ .name = name ++ " tasks", .count = parallel.committed_by_phase[index] };
@@ -21570,6 +21571,7 @@ test "post-check diagnostics preserve labeled LIR pass counts" {
         "Join scalarization",
         "Loop append promotion",
         "Range proving",
+        "Expected loop splitting",
         "Box reuse",
     };
     try std.testing.expectEqual(@typeInfo(lir.CheckedPipeline.LirPassPhase).@"enum".field_names.len, phase_names.len);

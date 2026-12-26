@@ -287,6 +287,10 @@ pub const OriginKind = union(enum(u8)) {
     /// `range_prove`: per-arm joins and per-site jumps that split a join over
     /// a proven boolean parameter, at the origin of the join or jump split.
     range_prove,
+    /// `expected_loop_split`: the second version of a loop split over a
+    /// branch expectation, its entry, and the uncommon arms that continue in
+    /// it, at the origin of the loop or branch they were made from.
+    expected_loop_split,
 
     /// True for statements ARC inserted (`arc_incref`, `arc_decref`,
     /// `arc_dismantle`). Their origin carries the location of the statement
@@ -297,7 +301,7 @@ pub const OriginKind = union(enum(u8)) {
     pub fn isArcInserted(self: OriginKind) bool {
         return switch (self) {
             .arc_incref, .arc_decref, .arc_dismantle => true,
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => false,
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .expected_loop_split => false,
         };
     }
 
@@ -321,7 +325,7 @@ pub const OriginKind = union(enum(u8)) {
         return switch (self) {
             .arc_incref, .arc_decref => |rc| .{ .tag = std.meta.activeTag(self), .reason = @backingInt(rc.reason), .subject_local = @backingInt(rc.subject_local) },
             .arc_dismantle => |glue| .{ .tag = .arc_dismantle, .subject_local = @backingInt(glue.subject_local) },
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .expected_loop_split => .{ .tag = std.meta.activeTag(self) },
         };
     }
 };
@@ -342,7 +346,7 @@ pub const StoredOriginKind = extern struct {
             .arc_incref => .{ .arc_incref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_decref => .{ .arc_decref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_dismantle => .{ .arc_dismantle = .{ .subject_local = @fromBackingInt(self.subject_local) } },
-            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
+            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove, .expected_loop_split => |tag| tag,
         };
     }
 };

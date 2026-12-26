@@ -18,6 +18,7 @@ const ScalarizeJoins = @import("scalarize_joins.zig");
 const LoopAppendPromote = @import("loop_append_promote.zig");
 const OwnedQueryGate = @import("owned_query_gate.zig");
 const RangeProve = @import("range_prove.zig");
+const ExpectedLoopSplit = @import("expected_loop_split.zig");
 const BoxReuse = @import("box_reuse.zig");
 const TagCaseFusion = @import("tag_case_fusion.zig");
 const BranchExpectation = @import("branch_expectation.zig");
@@ -38,6 +39,7 @@ pub const Phase = enum {
     scalarize,
     loop_append,
     range,
+    expected_loop_split,
     box_reuse,
 };
 
@@ -52,7 +54,7 @@ pub const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 /// one of them, whichever phase allocated it.
 pub fn fusible(phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
+        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .expected_loop_split, .box_reuse => true,
         .loop_append => false,
     };
 }
@@ -60,7 +62,7 @@ pub fn fusible(phase: Phase) bool {
 /// Whether a phase allocates fresh join identities.
 fn allocatesJoins(phase: Phase) bool {
     return switch (phase) {
-        .trmc, .tag_fusion, .range => true,
+        .trmc, .tag_fusion, .range, .expected_loop_split => true,
         .branch_expectation, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
@@ -174,7 +176,7 @@ fn phaseBody(store: *const LirStore, phase: Phase, proc: LIR.LirProcSpecId) ?LIR
     return switch (phase) {
         .tag_fusion => TagCaseFusion.rewritableProcBody(store, proc),
         .scalarize => ScalarizeJoins.rewritableProcBody(store, proc),
-        .branch_expectation, .trmc, .prune_join_params, .loop_append, .range, .box_reuse => BodyClone.rewritableProcBody(store, proc),
+        .branch_expectation, .trmc, .prune_join_params, .loop_append, .range, .expected_loop_split, .box_reuse => BodyClone.rewritableProcBody(store, proc),
     };
 }
 
@@ -263,7 +265,7 @@ const TaskContext = struct {
 
     fn runPhase(self: *TaskContext, shard: *LirStore, phase: Phase, next_join: *u32, scratch_allocator: Allocator, lane: *TaskExecutor.LaneState) Allocator.Error!void {
         const analysis = switch (phase) {
-            .tag_fusion, .loop_append, .range, .box_reuse => try laneScratch(BodyClone.AnalysisScratch, lane),
+            .tag_fusion, .loop_append, .range, .expected_loop_split, .box_reuse => try laneScratch(BodyClone.AnalysisScratch, lane),
             .branch_expectation, .trmc, .prune_join_params, .scalarize => null,
         };
         switch (phase) {
@@ -285,6 +287,13 @@ const TaskContext = struct {
                 defer joins.deinit();
                 joins.next_join_point = next_join.*;
                 self.range_work = try RangeProve.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(RangeProve.LaneScratch, lane), analysis.?, &joins);
+                next_join.* = joins.next_join_point;
+            },
+            .expected_loop_split => {
+                var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
+                defer joins.deinit();
+                joins.next_join_point = next_join.*;
+                try ExpectedLoopSplit.runProc(shard, self.proc, scratch_allocator, analysis.?, &joins);
                 next_join.* = joins.next_join_point;
             },
             .box_reuse => try BoxReuse.runProcWithScratch(shard, self.layouts, self.proc, scratch_allocator, analysis.?),
@@ -379,7 +388,7 @@ pub fn runSegmentTimed(
     for (phases) |phase| switch (phase) {
         .trmc => try Trmc.prepareLayouts(store, layouts),
         .box_reuse => try BoxReuse.prepareLayouts(store, layouts),
-        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range => {},
+        .branch_expectation, .tag_fusion, .prune_join_params, .scalarize, .loop_append, .range, .expected_loop_split => {},
     };
     var contexts = std.ArrayList(TaskContext).empty;
     defer {
@@ -570,6 +579,7 @@ fn shapesAdmit(shapes: LIR.ProcShapes, phase: Phase) bool {
         .tag_fusion => shapes.join_param and shapes.switch_stmt,
         .scalarize => shapes.join_aggregate_param or shapes.struct_build or shapes.tag_build,
         .range => shapes.checked_arithmetic or shapes.checked_division or shapes.switch_stmt or shapes.unsigned_compare or shapes.simd_concat_shift,
+        .expected_loop_split => shapes.loop and shapes.switch_stmt,
         .box_reuse => shapes.box_box,
     };
 }
