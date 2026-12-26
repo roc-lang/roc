@@ -2392,6 +2392,9 @@ pub fn build(b: *std.Build) void {
     const run_test_cli_platforms_boxy_step = b.step("run-test-cli-platforms-boxy", "Run the CLI platform tests with --specialize=no");
     const build_test_serialization_sizes_step = b.step("build-test-serialization-sizes", "Build serialization size checks");
     const run_test_serialization_sizes_step = b.step("run-test-serialization-sizes", "Verify Serialized types have platform-independent sizes");
+    const build_test_audit_allocator_step = b.step("build-test-audit-allocator", "Build the probe for the default platform runtime's auditing allocator");
+    const run_test_audit_allocator_step = b.step("run-test-audit-allocator", "Check that the macOS default platform runtime built with the auditing allocator faults on heap misuse");
+    const run_test_heap_safety_differential_step = b.step("run-test-heap-safety-differential", "Run the heap-safety corpus under every --opt mode and require identical output");
     const build_test_builtin_bake_reproducible_step = b.step("build-test-builtin-bake-reproducible", "Build the builtin compiler the bake reproducibility check runs");
     const run_test_builtin_bake_reproducible_step = b.step("run-test-builtin-bake-reproducible", "Bake the builtins in three separate processes and compare every output byte");
     const build_test_wasm_static_lib_runner_step = b.step("build-test-wasm-static-lib-runner", "Build WASM static library test runner");
@@ -2471,6 +2474,13 @@ pub fn build(b: *std.Build) void {
     const test_progress_interval_ms = b.option(u64, "test-progress-interval-ms", "Print non-TTY parallel test progress every N milliseconds; 0 disables it") orelse 0;
     const eval_no_fork = b.option(bool, "eval-no-fork", "Run eval tests in-process instead of through fork isolation") orelse false;
     const eval_time_worker = b.option(bool, "eval-time-worker", "Print eval worker startup timing instrumentation") orelse false;
+    const audit_allocator = b.option(bool, "audit-allocator", "Build the macOS default platform runtime with the guard-page auditing allocator, so heap misuse in a compiled Roc program faults (default: off)") orelse false;
+    // The allocator exists only in the macOS runtime. A compiler for another
+    // host would audit nothing in the programs it runs, so the flag is refused.
+    if (audit_allocator and !target.result.os.tag.isDarwin()) {
+        std.log.err("-Daudit-allocator needs a macOS target: only the macOS default platform runtime has the auditing allocator", .{});
+        std.process.exit(1);
+    }
     const glue_release_tag = b.option([]const u8, "glue-release-tag", "Nightly release tag used in generated glue release metadata");
     const compiler_version_override = b.option([]const u8, "compiler-version", "Report this string as the compiler version instead of <build mode>-<git short sha>; nightly builds pass their release tag");
     if (compiler_version_override) |override| {
@@ -2585,6 +2595,7 @@ pub fn build(b: *std.Build) void {
         b.fmt("trace-refcount={}", .{trace_refcount}),
         b.fmt("debug-gpa={}", .{debug_gpa}),
         b.fmt("debug-gpa-traces={}", .{debug_gpa_traces}),
+        b.fmt("audit-allocator={}", .{audit_allocator}),
     }) orelse return;
     const compiler_identity_file = compiler_identity.path;
     const compiler_identity_step = compiler_identity.step;
@@ -3122,7 +3133,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const roc_exe_target = hostOnlyDebugExeTarget(b, target, optimize, host_only_flag, dependency_source);
-    const main_exe_result = addMainExe(b, roc_modules, roc_exe_target, optimize, strip, omit_frame_pointer, dependency_source, flag_enable_tracy, zstd, compiled_builtins_module, write_compiled_builtins, llvm_codegen_module, flag_enable_tracy, test_filters, true, host_only_flag, valgrind_support) orelse return;
+    const main_exe_result = addMainExe(b, roc_modules, roc_exe_target, optimize, strip, omit_frame_pointer, dependency_source, flag_enable_tracy, zstd, compiled_builtins_module, write_compiled_builtins, llvm_codegen_module, flag_enable_tracy, test_filters, true, host_only_flag, valgrind_support, audit_allocator) orelse return;
     const roc_exe = main_exe_result.exe;
     if (incremental_flag and host_only_flag) roc_exe.incremental = true;
     if (compiler_identity_step) |s| roc_exe.step.dependOn(s);
@@ -3160,7 +3171,7 @@ pub fn build(b: *std.Build) void {
         break :blk null;
     } else blk: {
         const roc_debug_target = hostOnlyDebugExeTarget(b, target, optimize, true, dependency_source);
-        const result = addMainExe(b, roc_modules, roc_debug_target, optimize, strip, omit_frame_pointer, dependency_source, flag_enable_tracy, zstd, compiled_builtins_module, write_compiled_builtins, llvm_codegen_module, flag_enable_tracy, test_filters, false, true, valgrind_support) orelse return;
+        const result = addMainExe(b, roc_modules, roc_debug_target, optimize, strip, omit_frame_pointer, dependency_source, flag_enable_tracy, zstd, compiled_builtins_module, write_compiled_builtins, llvm_codegen_module, flag_enable_tracy, test_filters, false, true, valgrind_support, audit_allocator) orelse return;
         const exe = result.exe;
         if (incremental_flag) exe.incremental = true;
         if (compiler_identity_step) |s| exe.step.dependOn(s);
@@ -3449,6 +3460,7 @@ pub fn build(b: *std.Build) void {
             false,
             false,
             valgrind_support,
+            audit_allocator,
         );
         if (release_exe_result) |result| {
             const exe = result.exe;
@@ -4699,6 +4711,7 @@ pub fn build(b: *std.Build) void {
             realloc_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
             const realloc_runtime_options = b.addOptions();
             realloc_runtime_options.addOption(bool, "include_process_entrypoint", false);
+            realloc_runtime_options.addOption(bool, "audit_allocator", false);
             realloc_runtime_obj.root_module.addOptions("default_platform_options", realloc_runtime_options);
             realloc_runtime_obj.root_module.stack_check = false;
             realloc_runtime_obj.root_module.link_libc = false;
@@ -4712,6 +4725,45 @@ pub fn build(b: *std.Build) void {
             .compile = realloc_test,
         });
     }
+
+    // The runtime object `roc` embeds for macOS programs, built for this host
+    // by the same function and with the auditing allocator on, linked into a
+    // probe that calls its `roc_alloc`, `roc_realloc` and `roc_dealloc`. Only
+    // the macOS runtime has that allocator. The probe has its own `main`, so it
+    // links the object without the process entrypoint.
+    if (target.result.os.tag.isDarwin()) {
+        const audited_runtime_obj = addDefaultPlatformRuntimeObject(b, roc_modules, .{
+            .name = "roc_default_c_runtime_audited",
+            .root_source_file = b.path("src/default_platform/c_runtime.zig"),
+            .target = target,
+            .include_process_entrypoint = false,
+            .audit_allocator = true,
+        });
+
+        const audit_allocator_probe = b.addExecutable(.{
+            .name = "audit-allocator-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/heap-safety/audit_allocator_probe.zig"),
+                .target = target,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+        });
+        audit_allocator_probe.root_module.addObject(audited_runtime_obj);
+        configureBackend(audit_allocator_probe, target);
+        const run_audit_allocator_probe = b.addRunArtifact(audit_allocator_probe);
+        run_audit_allocator_probe.expectExitCode(0);
+        build_test_audit_allocator_step.dependOn(&audit_allocator_probe.step);
+        run_test_audit_allocator_step.dependOn(&run_audit_allocator_probe.step);
+    } else {
+        run_test_audit_allocator_step.dependOn(&b.addFail("The auditing allocator is part of the macOS default platform runtime, so its probe needs a macOS host").step);
+    }
+
+    // The corpus programs use the built-in default platform, so the runner
+    // needs no test host.
+    const run_heap_safety_differential = b.addSystemCommand(&.{ "bash", "ci/run_heap_safety_differential.sh" });
+    run_heap_safety_differential.addFileArg(fixture_roc);
+    run_test_heap_safety_differential_step.dependOn(&run_heap_safety_differential.step);
 
     if (main_exe_result.machine_code_shim_archive_check) |machine_code_shim_archive_check| {
         run_check_machine_code_shim_archive_step.dependOn(machine_code_shim_archive_check);
@@ -5454,6 +5506,7 @@ pub fn build(b: *std.Build) void {
     build_ci_step.dependOn(build_test_dylib_step);
     build_ci_step.dependOn(build_test_archive_step);
     build_ci_step.dependOn(build_coverage_tools_step);
+    build_ci_step.dependOn(build_test_audit_allocator_step);
 
     const fuzz = b.option(bool, "fuzz", "Build fuzz targets including AFL++ and tooling") orelse false;
     const is_windows = target.result.os.tag == .windows;
@@ -6376,6 +6429,59 @@ fn linkAflFuzzExe(
 /// configuration would make the machine code of every program `roc` builds
 /// depend on how `roc` itself was built.
 const program_object_strip = true;
+
+const DefaultPlatformRuntimeObject = struct {
+    name: []const u8,
+    /// `linux_runtime.zig`, `bsd_runtime.zig` or `c_runtime.zig`.
+    root_source_file: std.Build.LazyPath,
+    target: ResolvedTarget,
+    /// Whether the object carries the process entrypoint, as the one a
+    /// standalone program links does.
+    include_process_entrypoint: bool,
+    /// Whether `c_runtime.zig` uses the auditing allocator (macOS only).
+    audit_allocator: bool,
+};
+
+/// One default platform runtime object. Every such object `roc` embeds and the
+/// one the auditing allocator's probe links come from here, so what the probe
+/// checks is compiled the way the embedded objects are.
+fn addDefaultPlatformRuntimeObject(
+    b: *std.Build,
+    roc_modules: modules.RocModules,
+    object: DefaultPlatformRuntimeObject,
+) *Step.Compile {
+    const obj = b.addObject(.{
+        .name = object.name,
+        .root_module = b.createModule(.{
+            .root_source_file = object.root_source_file,
+            .target = object.target,
+            .optimize = .fast,
+            .strip = program_object_strip,
+            .omit_frame_pointer = false,
+            .pic = true,
+            .single_threaded = true,
+        }),
+    });
+    obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
+    obj.root_module.addImport("roc_args", roc_modules.roc_args);
+    obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
+    obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
+    obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+    obj.root_module.addImport("static_pie", b.createModule(.{
+        .root_source_file = b.path("src/builtins/static_pie.zig"),
+    }));
+    const options = b.addOptions();
+    options.addOption(bool, "include_process_entrypoint", object.include_process_entrypoint);
+    options.addOption(bool, "audit_allocator", object.audit_allocator);
+    obj.root_module.addOptions("default_platform_options", options);
+    obj.root_module.stack_check = false;
+    obj.root_module.link_libc = false;
+    obj.bundle_compiler_rt = false;
+    obj.link_function_sections = true;
+    obj.link_data_sections = true;
+    configureBackend(obj, object.target);
+    return obj;
+}
 const program_object_omit_frame_pointer: ?bool = null;
 
 /// Every native object Roc links into programs carries asynchronous unwind
@@ -7121,6 +7227,7 @@ fn addMainExe(
     add_machine_code_shim_test: bool,
     host_only: bool,
     valgrind_support: ?bool,
+    audit_allocator: bool,
 ) ?MainExeResult {
     const exe = b.addExecutable(.{
         .name = "roc",
@@ -7643,35 +7750,13 @@ fn addMainExe(
             else
                 b.path("src/default_platform/c_runtime.zig");
 
-            const default_platform_runtime_obj = b.addObject(.{
+            const default_platform_runtime_obj = addDefaultPlatformRuntimeObject(b, roc_modules, .{
                 .name = b.fmt("roc_default_runtime_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
+                .root_source_file = default_platform_root_source,
+                .target = cross_resolved_target,
+                .include_process_entrypoint = false,
+                .audit_allocator = audit_allocator,
             });
-            default_platform_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_runtime_options = b.addOptions();
-            default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
-            default_platform_runtime_obj.root_module.addOptions("default_platform_options", default_platform_runtime_options);
-            default_platform_runtime_obj.root_module.stack_check = false;
-            default_platform_runtime_obj.root_module.link_libc = false;
-            default_platform_runtime_obj.bundle_compiler_rt = false;
-            default_platform_runtime_obj.link_function_sections = true;
-            default_platform_runtime_obj.link_data_sections = true;
-            configureBackend(default_platform_runtime_obj, cross_resolved_target);
 
             const copy_default_platform_runtime = embedded_assets;
             const default_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_default_runtime.obj" else "roc_default_runtime.o";
@@ -7740,35 +7825,13 @@ fn addMainExe(
                 }
             }
 
-            const default_platform_executable_obj = b.addObject(.{
+            const default_platform_executable_obj = addDefaultPlatformRuntimeObject(b, roc_modules, .{
                 .name = b.fmt("roc_default_platform_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
+                .root_source_file = default_platform_root_source,
+                .target = cross_resolved_target,
+                .include_process_entrypoint = true,
+                .audit_allocator = audit_allocator,
             });
-            default_platform_executable_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_executable_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_executable_options = b.addOptions();
-            default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);
-            default_platform_executable_obj.root_module.addOptions("default_platform_options", default_platform_executable_options);
-            default_platform_executable_obj.root_module.stack_check = false;
-            default_platform_executable_obj.root_module.link_libc = false;
-            default_platform_executable_obj.bundle_compiler_rt = false;
-            default_platform_executable_obj.link_function_sections = true;
-            default_platform_executable_obj.link_data_sections = true;
-            configureBackend(default_platform_executable_obj, cross_resolved_target);
 
             const copy_default_platform_executable = embedded_assets;
             embedded_digests.addArg(b.fmt("default_platform_{s}", .{cross_target.name}));
