@@ -209,14 +209,11 @@ const Pass = struct {
 
         if (self.params.count() == 0) return false;
         // A local's metadata names are read wherever the local is, so a
-        // descriptor no operand reads still keeps its definition.
+        // descriptor no operand reads still keeps its definition. Every local
+        // is an argument or has a definition, where `DefCollector` observes
+        // its metadata.
         for (0..args.len) |index| try tryForEachMetadataLocal(store, GuardedList.at(args, index), self, Pass.observe);
         if (proc.dyn_result.get()) |result| try tryForEachMetadataLocal(store, result, self, Pass.observe);
-        for (self.stmts.items) |stmt_id| {
-            const stmt = store.getCFStmt(stmt_id);
-            try BodyClone.tryForEachStmtDef(store, stmt, self, Pass.observeMetadata);
-            try BodyClone.tryForEachStmtRead(store, stmt, self, Pass.observeMetadata);
-        }
         for (self.stmts.items) |stmt_id| {
             var defs: DefCollector = .{ .pass = self, .stmt = stmt_id };
             try BodyClone.tryForEachStmtDef(store, store.getCFStmt(stmt_id), &defs, DefCollector.note);
@@ -353,15 +350,13 @@ const Pass = struct {
         try self.observed.put(local, {});
     }
 
-    fn observeMetadata(self: *Pass, local: LocalId) Allocator.Error!void {
-        try tryForEachMetadataLocal(self.store, local, self, Pass.observe);
-    }
-
     fn pinDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
         try self.pinned.put(local, {});
     }
 };
 
+/// Records each local's defining statement in `Pass.defs`, and observes the
+/// locals its metadata names.
 const DefCollector = struct {
     pass: *Pass,
     stmt: CFStmtId,
@@ -373,6 +368,7 @@ const DefCollector = struct {
         } else {
             const stmt = self.pass.store.getCFStmt(self.stmt);
             entry.value_ptr.* = if (pureNext(stmt) != null and !self.pass.readCanFail(stmt)) .some(self.stmt) else .none;
+            try tryForEachMetadataLocal(self.pass.store, local, self.pass, Pass.observe);
         }
     }
 };
