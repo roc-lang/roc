@@ -4454,11 +4454,7 @@ const OperandPlaces = struct {
         while (next < self.holders.count()) : (next += 1) {
             const holder = self.holders.keys()[next];
             const defs = self.merged_defs.row(holder);
-            if (solver.join_param.isSet(holder)) {
-                // A statement that binds the parameter without a write gives
-                // it a fresh value or its own read.
-                if (defs.len < solver.join_def_offsets[holder + 1] - solver.join_def_offsets[holder]) return true;
-            }
+            if (solver.join_param.isSet(holder) and self.boundToAUnit(holder, defs.len)) return true;
             for (defs) |index| {
                 const source = solver.domain.indexOf(solver.merged_defs.items[index].flow.source) orelse continue;
                 if (solver.defs[source] == .immortal) continue;
@@ -4476,6 +4472,23 @@ const OperandPlaces = struct {
             }
         }
         return !retains;
+    }
+
+    /// Whether some statement binds the join parameter `param` directly to a
+    /// value that may have a unit of its own, such as a call result. `written`
+    /// of its definitions are the ones in `merged_defs`. A constant has no
+    /// unit, and keeping the value it has gives the parameter no new one.
+    fn boundToAUnit(self: *const OperandPlaces, param: u32, written: usize) bool {
+        const solver = self.solver;
+        var others: usize = 0;
+        for (solver.join_defs.items[solver.join_def_offsets[param]..solver.join_def_offsets[param + 1]]) |def| {
+            switch (def.kind) {
+                .immortal => {},
+                .borrow_capable => |source| others += @intFromBool(source != param),
+                .none, .multi, .fresh, .borrow_many => others += 1,
+            }
+        }
+        return others > written;
     }
 
     /// Collects the statements that read `local`, defined in `proc`, or an

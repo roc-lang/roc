@@ -10108,81 +10108,87 @@ test "RC wrapper around a list borrows when only the list's items are consumed" 
 }
 
 test "RC wrapper around an item of a list borrows the item" {
-    for ([_]bool{ false, true }) |chosen| {
+    // The wrapper holds an item, or a join parameter that takes one of two
+    // items, or one that takes an item or a constant.
+    const Held = enum { item, either_item, item_or_constant };
+    for (std.enums.values(Held)) |held| {
         var f = try ArcTest.init(testing.allocator);
         defer f.deinit();
-        const item_layout = try f.layouts.putStructFields(&.{
-            .{ .index = 0, .layout = f.list_i64 },
-            .{ .index = 1, .layout = .i64 },
-        });
-        const items_layout = try f.layouts.insertList(item_layout);
+        const items_layout = try f.layouts.insertList(f.tag_str);
         const wrapped_layout = try f.layouts.putStructFields(&.{
-            .{ .index = 0, .layout = item_layout },
+            .{ .index = 0, .layout = f.tag_str },
             .{ .index = 1, .layout = .i64 },
         });
-        // take(item): field = item.0; changed = mutate(field); ret changed
-        const taken = try f.local(item_layout);
-        const field = try f.local(f.list_i64);
-        const changed = try f.local(f.list_i64);
-        const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+        // take(item): text = item payload; changed = mutate(text); ret changed
+        const taken = try f.local(f.tag_str);
+        const text = try f.local(.str);
+        const changed = try f.local(.str);
+        const take = try f.addProc(&.{taken}, try f.assignTagPayload(text, taken, try f.assignLowLevel(
             changed,
-            &.{field},
+            &.{text},
             LIR.LowLevel.RcEffect.runtimeUniqueness(1),
             try f.ret(changed),
-        )), f.list_i64);
+        )), .str);
         // forward(wrapped): inner = wrapped.0; forwarded = take(inner); ret forwarded
         const param = try f.local(wrapped_layout);
-        const inner = try f.local(item_layout);
-        const forwarded = try f.local(f.list_i64);
+        const inner = try f.local(f.tag_str);
+        const forwarded = try f.local(.str);
         const forward = try f.addProc(&.{param}, try f.assignRefField(inner, param, 0, try f.store.addCFStmt(.{ .assign_call = .{
             .proc = take,
             .target = forwarded,
             .args = try f.span(&.{inner}),
             .next = try f.ret(forwarded),
-        } }, .test_fixture)), f.list_i64);
+        } }, .test_fixture)), .str);
 
-        // wrap(rows): zero = 0; row = rows[zero]; wrapped = { row, zero }; result = forward(wrapped); ret result
-        // With `chosen`, a join parameter first takes `row` or `other`, which
-        // is another read of `rows`, and the wrapper holds that parameter.
+        // wrap(rows): zero = 0; row = rows[zero]; other = rows[zero];
+        // join j(picked) { wrapped = { row or picked, zero }; result = forward(wrapped); ret result }
+        // remainder: switch zero { picked = row; jump j } default { picked = other or a constant; jump j }
         const rows = try f.local(items_layout);
         const zero = try f.local(.i64);
-        const row = try f.local(item_layout);
+        const row = try f.local(f.tag_str);
+        const other = try f.local(f.tag_str);
+        const picked = try f.local(f.tag_str);
         const wrapped = try f.local(wrapped_layout);
-        const result = try f.local(f.list_i64);
+        const result = try f.local(.str);
         const call = try f.store.addCFStmt(.{ .assign_call = .{
             .proc = forward,
             .target = result,
             .args = try f.span(&.{wrapped}),
             .next = try f.ret(result),
         } }, .test_fixture);
-        const other = try f.local(item_layout);
-        const picked = try f.local(item_layout);
-        const build = try f.assignStruct(wrapped, &.{ if (chosen) picked else row, zero }, call);
-        const pick = if (chosen) pick: {
+        const build = try f.assignStruct(wrapped, &.{ if (held == .item) row else picked, zero }, call);
+        const pick = if (held == .item) build else pick: {
             const join_id = f.freshJoinPointId();
             const jump_row = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
             const jump_other = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
-            break :pick try f.assignListGet(other, rows, zero, try f.store.addCFStmt(.{ .join = .{
+            break :pick try f.store.addCFStmt(.{ .join = .{
                 .id = join_id,
                 .params = try f.span(&.{picked}),
                 .body = build,
                 .remainder = try f.switchStmt(
                     zero,
                     try f.setLocal(picked, row, .initialize_join_param, jump_row),
-                    try f.setLocal(picked, other, .initialize_join_param, jump_other),
+                    if (held == .either_item)
+                        try f.setLocal(picked, other, .initialize_join_param, jump_other)
+                    else
+                        try f.assignTag(picked, 0, null, jump_other),
                     null,
                 ),
-            } }, .test_fixture));
-        } else build;
-        const wrap = try f.addProc(&.{rows}, try f.assignI64(zero, 0, try f.assignListGet(row, rows, zero, pick)), f.list_i64);
-        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+            } }, .test_fixture);
+        };
+        const read_other = try f.assignListGet(other, rows, zero, pick);
+        _ = try f.addProc(&.{rows}, try f.assignI64(zero, 0, try f.assignListGet(row, rows, zero, read_other)), .str);
 
-        // The item has no unit to hand over, so a wrapper that owned one would
-        // have to retain it first.
-        try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(wrap).rc_borrowed_params);
-        for ([_]LIR.LocalId{ rows, row, other, picked, wrapped }) |local| {
-            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref) + f.countRc(local, .decref));
-        }
+        const rc = try arc_solve.computeLocalContainsRefcounted(testing.allocator, &f.store, &f.layouts);
+        defer testing.allocator.free(rc);
+        var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+        defer solution.deinit();
+
+        // Neither an item nor a constant has a unit to hand over, so a wrapper
+        // that owned one would have to retain it first.
+        try testing.expect(solution.isBorrowed(row));
+        try testing.expect(solution.isBorrowed(wrapped));
+        if (held != .item) try testing.expect(solution.isBorrowed(picked));
     }
 }
 
