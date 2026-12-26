@@ -18766,10 +18766,11 @@ fn renderReplResults(
             if (result.failure_detail) |detail| {
                 try stderr.writeAll(detail);
                 if (detail.len != 0 and detail[detail.len - 1] != '\n') try stderr.writeByte('\n');
-            } else {
+            } else if (result.inline_expect) {
                 // An `expect` statement the input ran, whose condition was
                 // false. The expect that holds the input itself ends in
-                // `Bool.True`.
+                // `Bool.True`, and when it did not compile, the errors that
+                // were reported already say why.
                 const source = if (result.source_env) |env| env.getSourceAll() else repl.source;
                 try stderr.print("This expect failed:\n\n{s}\n", .{source[result.region.start.offset..result.region.end.offset]});
             }
