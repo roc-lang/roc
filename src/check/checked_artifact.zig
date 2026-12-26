@@ -9631,6 +9631,47 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
     return null;
 }
 
+/// One type per identity origin, sorted by origin.
+const TypesByOrigin = struct {
+    rows: []const Row = &.{},
+
+    const Row = struct {
+        origin: CheckedTypeId,
+        position: u32,
+        ty: CheckedTypeId,
+
+        fn lessThan(_: void, left: Row, right: Row) bool {
+            if (left.origin != right.origin) return @backingInt(left.origin) < @backingInt(right.origin);
+            return left.position < right.position;
+        }
+
+        fn order(origin: CheckedTypeId, row: Row) std.math.Order {
+            return std.math.order(@backingInt(origin), @backingInt(row.origin));
+        }
+    };
+
+    /// `types_of[i]` for the origin of `variables[i]`. The first of several
+    /// variables with one origin decides its type.
+    fn init(allocator: Allocator, store: *const CheckedTypeStore, variables: []const CheckedTypeId, types_of: []const CheckedTypeId) Allocator.Error!TypesByOrigin {
+        const rows = try allocator.alloc(Row, variables.len);
+        for (rows, variables, types_of, 0..) |*row, variable, ty, position| {
+            row.* = .{ .origin = store.identityOrigin(variable), .position = @intCast(position), .ty = ty };
+        }
+        std.sort.pdq(Row, rows, {}, Row.lessThan);
+        return .{ .rows = rows };
+    }
+
+    fn deinit(self: TypesByOrigin, allocator: Allocator) void {
+        allocator.free(self.rows);
+    }
+
+    fn get(self: TypesByOrigin, origin: CheckedTypeId) ?CheckedTypeId {
+        const first = std.sort.lowerBound(Row, self.rows, origin, Row.order);
+        if (first == self.rows.len or self.rows[first].origin != origin) return null;
+        return self.rows[first].ty;
+    }
+};
+
 /// One substitution applied across any number of clones into one store:
 /// each formal stands for its actual. It keeps each cloned source root's
 /// image, so a root reached again reuses it.
@@ -9646,7 +9687,7 @@ pub const CheckedTypeSubstitution = struct {
     actuals: []const CheckedTypeId,
     /// The actual of each formal's identity origin, filled by the first
     /// `boundActual`.
-    actual_by_origin: std.AutoArrayHashMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty,
+    actual_by_origin: ?TypesByOrigin = null,
     /// The schemes whose variables stand for themselves wherever no formal
     /// stands for them.
     enclosing: ?Enclosing = null,
@@ -9674,7 +9715,7 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
-        self.actual_by_origin.deinit(allocator);
+        if (self.actual_by_origin) |actuals| actuals.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
@@ -9687,16 +9728,14 @@ pub const CheckedTypeSubstitution = struct {
     /// `source`, if any. `store` is the one store the substitution clones
     /// into.
     fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
-        if (self.actual_by_origin.count() == 0 and self.formals.len != 0) {
-            try self.actual_by_origin.ensureTotalCapacity(self.images.allocator, self.formals.len);
-            for (self.formals, self.actuals) |formal, actual| {
-                std.debug.assert(store.rootIdentity(formal) != .free);
-                const entry = self.actual_by_origin.getOrPutAssumeCapacity(store.identityOrigin(formal));
-                if (!entry.found_existing) entry.value_ptr.* = actual;
-            }
-        }
+        const actual_by_origin = self.actual_by_origin orelse built: {
+            if (std.debug.runtime_safety) for (self.formals) |formal| std.debug.assert(store.rootIdentity(formal) != .free);
+            const built = try TypesByOrigin.init(self.images.allocator, store, self.formals, self.actuals);
+            self.actual_by_origin = built;
+            break :built built;
+        };
         const origin = store.identityOrigin(source);
-        if (self.actual_by_origin.get(origin)) |actual| return actual;
+        if (actual_by_origin.get(origin)) |actual| return actual;
         const enclosing = self.enclosing orelse return null;
         return try enclosing.variables.boundBy(store, enclosing.key, origin);
     }
@@ -15321,31 +15360,73 @@ const EvidencePass = struct {
         vars: artifact_serialize.Span,
         params: artifact_serialize.Span,
     };
-    /// Each dispatcher root's params within one schema, in param order.
-    /// Composite scheme requirements are matched by their exact relation
-    /// instead, so they are not indexed.
+    /// Each dispatcher root's params within one schema, by the method they
+    /// require and by the callables they relate it through. Composite scheme
+    /// requirements are matched by their exact relation instead, so they are
+    /// not indexed.
     const DispatcherParams = struct {
-        /// Sorted by dispatcher root, then by param index.
-        rows: []const Row = &.{},
+        /// Sorted by dispatcher root, then by method, then by param index.
+        methods: []const MethodRow = &.{},
+        /// Sorted by dispatcher root, then by callable root, then by param
+        /// index, a param's own callable before its contracts'.
+        callables: []const CallableRow = &.{},
 
-        const Row = struct {
+        const MethodRow = struct {
             root: Var,
+            method: canonical.MethodNameId,
             param: u32,
 
-            fn lessThan(_: void, left: Row, right: Row) bool {
-                if (left.root != right.root) return @backingInt(left.root) < @backingInt(right.root);
+            fn key(self: MethodRow) u64 {
+                return (@as(u64, @backingInt(self.root)) << 32) | @backingInt(self.method);
+            }
+
+            fn lessThan(_: void, left: MethodRow, right: MethodRow) bool {
+                if (left.key() != right.key()) return left.key() < right.key();
                 return left.param < right.param;
             }
 
-            fn orderRoot(root: Var, row: Row) std.math.Order {
-                return std.math.order(@backingInt(root), @backingInt(row.root));
+            fn order(wanted: u64, row: MethodRow) std.math.Order {
+                return std.math.order(wanted, row.key());
             }
         };
 
-        /// The rows of `root`'s params, in param order.
-        fn forRoot(self: DispatcherParams, root: Var) []const Row {
-            const start, const end = std.sort.equalRange(Row, self.rows, root, Row.orderRoot);
-            return self.rows[start..end];
+        const CallableRow = struct {
+            root: Var,
+            callable_root: Var,
+            param: u32,
+            /// The index of the contract (`EvidenceParam.callable_contracts`)
+            /// whose callable this is, or null for the param's own.
+            contract: ?u32,
+
+            fn key(self: CallableRow) u64 {
+                return (@as(u64, @backingInt(self.root)) << 32) | @backingInt(self.callable_root);
+            }
+
+            fn lessThan(_: void, left: CallableRow, right: CallableRow) bool {
+                if (left.key() != right.key()) return left.key() < right.key();
+                if (left.param != right.param) return left.param < right.param;
+                const left_contract = left.contract orelse return right.contract != null;
+                return left_contract < right.contract orelse return false;
+            }
+
+            fn order(wanted: u64, row: CallableRow) std.math.Order {
+                return std.math.order(wanted, row.key());
+            }
+        };
+
+        /// The rows of `root`'s params that require `method`, in param order.
+        fn requiring(self: DispatcherParams, root: Var, method: canonical.MethodNameId) []const MethodRow {
+            const wanted: MethodRow = .{ .root = root, .method = method, .param = 0 };
+            const start, const end = std.sort.equalRange(MethodRow, self.methods, wanted.key(), MethodRow.order);
+            return self.methods[start..end];
+        }
+
+        /// The rows of `root`'s params related through the callable
+        /// `callable_root`, in param order.
+        fn through(self: DispatcherParams, root: Var, callable_root: Var) []const CallableRow {
+            const wanted: CallableRow = .{ .root = root, .callable_root = callable_root, .param = 0, .contract = null };
+            const start, const end = std.sort.equalRange(CallableRow, self.callables, wanted.key(), CallableRow.order);
+            return self.callables[start..end];
         }
     };
     /// One level of an evidence chain: a schema's params and their index.
@@ -17106,7 +17187,7 @@ const EvidencePass = struct {
                 try self.debugAssertClosedScheme(root, holds_uncommitted_tag_tail);
                 const schema = SchemeSchema{
                     .params = &.{},
-                    .by_dispatcher = .{ .rows = &.{} },
+                    .by_dispatcher = .{},
                     .path_nodes = &.{},
                     .identity_vars = &.{},
                     .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
@@ -17154,24 +17235,43 @@ const EvidencePass = struct {
         const identity_vars = try self.identity_writer.identityVarsFromScheme(root, relation_roots.items, enclosing);
         errdefer self.allocator.free(identity_vars);
         const holds_uncommitted_tag_tail = self.identity_writer.lastSchemeHeldUncommittedTagTail();
-        var dispatcher_row_count: usize = 0;
+        const idents = self.module.identStoreConst();
+        var method_count: usize = 0;
+        var callable_count: usize = 0;
         for (params.items) |param| {
-            if (param.source != .scheme_requirement) dispatcher_row_count += 1;
+            if (param.source == .scheme_requirement) continue;
+            method_count += 1;
+            callable_count += 1 + param.callable_contracts.len;
         }
-        const dispatcher_rows = try arena.alloc(DispatcherParams.Row, dispatcher_row_count);
-        var dispatcher_row_len: usize = 0;
+        var methods = try std.ArrayListUnmanaged(DispatcherParams.MethodRow).initCapacity(arena, method_count);
+        var callables = try std.ArrayListUnmanaged(DispatcherParams.CallableRow).initCapacity(arena, callable_count);
         for (params.items, 0..) |param, index| {
             if (param.source == .scheme_requirement) continue;
-            dispatcher_rows[dispatcher_row_len] = .{
-                .root = self.types.resolveVar(param.dispatcher_var).var_,
-                .param = std.math.cast(u32, index) orelse return error.OutOfMemory,
-            };
-            dispatcher_row_len += 1;
+            const param_index = std.math.cast(u32, index) orelse return error.OutOfMemory;
+            const dispatcher = self.types.resolveVar(param.dispatcher_var).var_;
+            methods.appendAssumeCapacity(.{
+                .root = dispatcher,
+                .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
+                .param = param_index,
+            });
+            callables.appendAssumeCapacity(.{
+                .root = dispatcher,
+                .callable_root = self.types.resolveVar(param.constraint.fn_var).var_,
+                .param = param_index,
+                .contract = null,
+            });
+            for (param.callable_contracts, 0..) |contract, contract_index| callables.appendAssumeCapacity(.{
+                .root = dispatcher,
+                .callable_root = self.types.resolveVar(contract.fn_var).var_,
+                .param = param_index,
+                .contract = @intCast(contract_index),
+            });
         }
-        std.sort.pdq(DispatcherParams.Row, dispatcher_rows, {}, DispatcherParams.Row.lessThan);
+        std.sort.pdq(DispatcherParams.MethodRow, methods.items, {}, DispatcherParams.MethodRow.lessThan);
+        std.sort.pdq(DispatcherParams.CallableRow, callables.items, {}, DispatcherParams.CallableRow.lessThan);
         const schema = SchemeSchema{
             .params = try arena.dupe(EvidenceParam, params.items),
-            .by_dispatcher = .{ .rows = dispatcher_rows },
+            .by_dispatcher = .{ .methods = methods.items, .callables = callables.items },
             .path_nodes = try arena.dupe(static_dispatch.EvidencePathNode, self.enum_scratch.paramPathNodes()),
             .identity_vars = identity_vars,
             .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
@@ -17484,44 +17584,39 @@ const EvidencePass = struct {
         callable_relation: CallableRelation,
         callable_contract: ?u32 = null,
     } {
-        const idents = self.module.identStoreConst();
-        const constraint_fn_root = if (constraint_fn_var) |fn_var|
-            self.types.resolveVar(fn_var).var_
-        else
-            null;
         const params = level.params;
         // Composite requirements are matched by their exact scheme relation
         // before structural dispatch, so the index omits them. A shared
         // receiver/method is insufficient.
-        var same_method_fallback: ?u32 = null;
-        for (level.by_dispatcher.forRoot(dispatcher_root)) |candidate| {
-            const k = candidate.param;
-            const param = params[k];
-            if (try self.names.internMethodIdent(idents, param.constraint.fn_name) != method) continue;
-            // A row variable holds one requirement per record or tag union
-            // ending in it; the relation's own value names which.
-            if (param.constraint.openRowValue()) |stated| {
-                if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value)) continue;
-            }
-            if (same_method_fallback == null) same_method_fallback = @intCast(k);
-            if (constraint_fn_root) |fn_root| {
-                if (!self.types.callableHasRoot(param.constraint.fn_var, fn_root)) {
-                    for (param.callable_contracts, 0..) |contract, contract_index| {
-                        if (self.types.callableHasRoot(contract.fn_var, fn_root)) return .{
-                            .index = @intCast(k),
-                            .callable_relation = .independent_per_use,
-                            .callable_contract = @intCast(contract_index),
-                        };
-                    }
-                    continue;
-                }
-            }
-            return .{ .index = @intCast(k), .callable_relation = .exact };
+        const same_method = level.by_dispatcher.requiring(dispatcher_root, method);
+        const fn_var = constraint_fn_var orelse {
+            if (same_method.len == 0) return null;
+            return .{ .index = same_method[0].param, .callable_relation = .exact };
+        };
+        for (level.by_dispatcher.through(dispatcher_root, self.types.resolveVar(fn_var).var_)) |candidate| {
+            const constraint = params[candidate.param].constraint;
+            if (try self.names.internMethodIdent(self.module.identStoreConst(), constraint.fn_name) != method) continue;
+            if (!self.statesValue(constraint, called_value)) continue;
+            return .{
+                .index = candidate.param,
+                .callable_relation = if (candidate.contract == null) .exact else .independent_per_use,
+                .callable_contract = candidate.contract,
+            };
         }
-        return if (same_method_fallback) |index|
-            .{ .index = index, .callable_relation = self.fallbackCallableRelation(params[index], constraint_fn_var) }
-        else
-            null;
+        for (same_method) |candidate| {
+            const param = params[candidate.param];
+            if (!self.statesValue(param.constraint, called_value)) continue;
+            return .{ .index = candidate.param, .callable_relation = self.fallbackCallableRelation(param, fn_var) };
+        }
+        return null;
+    }
+
+    /// Whether `constraint` is about `called_value`. A row variable holds one
+    /// requirement per record or tag union ending in it, and the relation's
+    /// own value names which; any other requirement is about its holder.
+    fn statesValue(self: *const EvidencePass, constraint: types.StaticDispatchConstraint, called_value: Var) bool {
+        const stated = constraint.openRowValue() orelse return true;
+        return self.types.sameVariable(stated, called_value);
     }
 
     /// A same-name candidate names an independent callable. When that callable
@@ -17531,8 +17626,7 @@ const EvidencePass = struct {
     /// nested-evidence vector: every non-marker leaf of the copy is the
     /// signature's own variable (`Instantiator.share_leaves`). Otherwise the
     /// plan synthesizes nested evidence from its own callable.
-    fn fallbackCallableRelation(self: *EvidencePass, candidate: EvidenceParam, constraint_fn_var: ?Var) CallableRelation {
-        const fn_var = constraint_fn_var orelse return .independent_per_use;
+    fn fallbackCallableRelation(self: *EvidencePass, candidate: EvidenceParam, fn_var: Var) CallableRelation {
         const fn_root = self.types.resolveVar(fn_var).var_;
         const record_idx = self.where_method_use_by_fn_var.get(@backingInt(fn_var)) orelse
             self.where_method_use_by_fn_root.get(fn_root) orelse
@@ -23791,7 +23885,7 @@ const EnclosingIdentityIndex = struct {
     allocator: Allocator,
     names: *const canonical.CanonicalNameStore,
     store: *const CheckedTypeStore,
-    /// Identity origins per scheme root; each span indexes `pool`.
+    /// Identity origins per scheme root, sorted; each span indexes `pool`.
     spans_by_root: collections.DenseMap(CheckedTypeId, artifact_serialize.Span),
     pool: std.ArrayList(CheckedTypeId),
     orderer: CheckedIdentityOrderer,
@@ -23825,10 +23919,15 @@ const EnclosingIdentityIndex = struct {
         origin: CheckedTypeId,
     ) Allocator.Error!bool {
         const span = try self.identityOriginsOf(scheme_root);
-        for (self.pool.items[span.start .. span.start + span.len]) |quantified| {
-            if (quantified == origin) return true;
-        }
-        return false;
+        return std.sort.binarySearch(CheckedTypeId, self.pool.items[span.start..][0..span.len], origin, orderIds) != null;
+    }
+
+    fn orderIds(wanted: CheckedTypeId, id: CheckedTypeId) std.math.Order {
+        return std.math.order(@backingInt(wanted), @backingInt(id));
+    }
+
+    fn idLessThan(_: void, left: CheckedTypeId, right: CheckedTypeId) bool {
+        return @backingInt(left) < @backingInt(right);
     }
 
     fn identityOriginsOf(
@@ -23841,6 +23940,7 @@ const EnclosingIdentityIndex = struct {
             const roots = try self.orderer.identityRoots(scheme_root);
             try self.pool.ensureUnusedCapacity(self.allocator, roots.len);
             for (roots) |root| self.pool.appendAssumeCapacity(self.store.identityOrigin(root));
+            std.sort.pdq(CheckedTypeId, self.pool.items[start..], {}, idLessThan);
         }
         const span: artifact_serialize.Span = .{
             .start = start,
@@ -24576,10 +24676,9 @@ const SchemeScopeKey = struct { template: ?u32, scope: ?u32, default: ?u32 = nul
 const SchemeVariables = struct {
     allocator: Allocator,
     templates: *const CheckedProcedureTemplateTable,
-    by_scheme: std.AutoHashMapUnmanaged(Scheme, ByOrigin) = .empty,
+    by_scheme: std.AutoHashMapUnmanaged(Scheme, TypesByOrigin) = .empty,
 
     const Scheme = union(enum) { template: u32, scope: u32, default: u32 };
-    const ByOrigin = std.AutoArrayHashMapUnmanaged(CheckedTypeId, CheckedTypeId);
 
     fn deinit(self: *SchemeVariables) void {
         var indexes = self.by_scheme.valueIterator();
@@ -24613,20 +24712,13 @@ const SchemeVariables = struct {
 
     fn find(self: *SchemeVariables, store: *const CheckedTypeStore, scheme: Scheme, vars: []const CheckedTypeId, origin: CheckedTypeId) Allocator.Error!?CheckedTypeId {
         if (vars.len == 0) return null;
-        const entry = try self.by_scheme.getOrPut(self.allocator, scheme);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = .empty;
-            errdefer {
-                entry.value_ptr.deinit(self.allocator);
-                self.by_scheme.removeByPtr(entry.key_ptr);
-            }
-            try entry.value_ptr.ensureTotalCapacity(self.allocator, vars.len);
-            for (vars) |variable| {
-                const slot = entry.value_ptr.getOrPutAssumeCapacity(store.identityOrigin(variable));
-                if (!slot.found_existing) slot.value_ptr.* = variable;
-            }
-        }
-        return entry.value_ptr.get(origin);
+        const known = self.by_scheme.get(scheme) orelse built: {
+            const built = try TypesByOrigin.init(self.allocator, store, vars, vars);
+            errdefer built.deinit(self.allocator);
+            try self.by_scheme.put(self.allocator, scheme, built);
+            break :built built;
+        };
+        return known.get(origin);
     }
 };
 

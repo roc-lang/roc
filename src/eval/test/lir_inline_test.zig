@@ -10295,7 +10295,7 @@ const PublishedRecordSizes = struct {
 
 /// The sizes of what `count` functions with `body`, nested in one that owns
 /// `str`, publish for dispatch evidence.
-fn publishedRecordSizes(body: []const u8, count: usize, called: bool) anyerror!PublishedRecordSizes {
+fn publishedRecordSizes(body: []const u8, count: usize, called: bool) TestError!PublishedRecordSizes {
     const allocator = std.testing.allocator;
     var source = std.Io.Writer.Allocating.init(allocator);
     defer source.deinit();

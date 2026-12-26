@@ -1934,6 +1934,8 @@ boundary_relations: RelationReach,
 /// literal's constraint signatures, intersected with
 /// `boundary_reach` to detect interface leaks.
 boundary_leak_vars: collections.EpochBitSet(Var, .insertion),
+/// The callables of that literal's requirements and of its receiver copies'.
+boundary_leak_callables: collections.EpochBitSet(Var, .insertion),
 // Literal-defaulting scratch (front-loaded; cleared per round/use). Reused across
 // the per-def/finalize defaulting passes—see runLiteralDefaultingRounds. Safe as
 // shared fields despite that function's cascade reentrancy: every buffer is cleared
@@ -2577,6 +2579,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .boundary_reach = .scratch,
     .boundary_relations = .scratch,
     .boundary_leak_vars = .scratch,
+    .boundary_leak_callables = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
     .literal_candidate_scanned_roots = .scratch,
@@ -5589,6 +5592,7 @@ fn initAssumePrepared(
         .boundary_relations = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
         .boundary_reach = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
+        .boundary_leak_callables = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
         .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .literal_defaulting_waiting = collections.DenseMap(Var, void).init(gpa),
@@ -52465,18 +52469,6 @@ fn queueReceiverCopies(self: *Self, receiver: Var) std.mem.Allocator.Error!void 
     try self.literal_defaulting_receiver_worklist.append(self.gpa, receiver);
 }
 
-/// Whether `fn_var` is the callable of a pending use copy whose receiver is
-/// `receiver`.
-fn isReceiverCopyCallable(self: *Self, receiver: Var, fn_var: Var) bool {
-    var copies = self.receiverCopies(receiver);
-    while (copies.next()) |constraints| {
-        for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-            if (self.types.callableHasRoot(constraint.fn_var, fn_var)) return true;
-        }
-    }
-    return false;
-}
-
 /// Boundary defaulting—the Haskell Report §4.3.4 / GHC `-Wtype-defaults`
 /// analogue. At a def's generalization boundary, default every still-open literal
 /// var NOT reachable from the def's type (constraint-signature edges included),
@@ -52528,16 +52520,22 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
 
     const constraints = resolved.desc.content.flex.constraints;
     try self.collectConstraintSignatureReachable(constraints, &self.boundary_leak_vars);
+    const callables = &self.boundary_leak_callables;
+    callables.clearRetainingCapacity();
+    for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
+        try callables.insert(self.types.resolveVar(constraint.fn_var).var_);
+    }
     var copies = self.receiverCopies(resolved.var_);
     while (copies.next()) |copied| {
         for (self.types.sliceStaticDispatchConstraints(copied)) |constraint| {
+            try callables.insert(self.types.resolveVar(constraint.fn_var).var_);
             if (constraint.origin == .from_literal) continue;
             try self.collectReachableVars(constraint.fn_var, &self.boundary_leak_vars);
         }
     }
 
     var leak_iter = self.boundary_leak_vars.keyIterator();
-    leak: while (leak_iter.next()) |leak_var| {
+    while (leak_iter.next()) |leak_var| {
         // The default decides the literal's own type and discharges each of
         // its own requirements. Only another type those requirements name
         // can be part of the definition's interface.
@@ -52545,10 +52543,7 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
         // A default narrows the definition's type only by determining a
         // variable in it: a type that is already settled stays as it is.
         if (self.types.resolveVar(leak_var.*).desc.content != .flex) continue;
-        for (self.types.sliceStaticDispatchConstraints(constraints)) |constraint| {
-            if (self.types.callableHasRoot(constraint.fn_var, leak_var.*)) continue :leak;
-        }
-        if (self.isReceiverCopyCallable(resolved.var_, leak_var.*)) continue;
+        if (callables.contains(leak_var.*)) continue;
         if (try self.boundaryReaches(leak_var.*)) return true;
     }
     return false;
