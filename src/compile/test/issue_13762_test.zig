@@ -90,6 +90,17 @@ test "issue 13762: a binder nested in a duplicate field of a top-level destructu
     try std.testing.expectEqual(ReportCounts{ .duplicate_field = 1, .name_not_in_scope = 1 }, counts);
 }
 
+test "issue 13762: a string pattern's capture in a duplicate field of a top-level destructure is not in scope" {
+    const counts = try checkModuleReports(
+        \\module [x]
+        \\
+        \\x = b
+        \\{ a, a: "p${b}" } = { a: "pq" }
+        \\
+    );
+    try std.testing.expectEqual(ReportCounts{ .duplicate_field = 1, .name_not_in_scope = 1 }, counts);
+}
+
 test "issue 13762: the first of two fields with one label keeps its binder" {
     const counts = try checkModuleReports(
         \\module [x]
