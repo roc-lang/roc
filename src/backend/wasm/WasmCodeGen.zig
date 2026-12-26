@@ -410,9 +410,9 @@ backing_aliases: collections.DenseMap(ProcLocalId, void),
 /// storage: those views' runtime accesses are outside the static local plan.
 pinned_backing: collections.DenseMap(ProcLocalId, void),
 backing_frame_bytes: u32 = 0,
-/// The descriptor locals of the proc's dynamic locals, which the plan leaves
-/// out (`planProcLocals`).
-dyn_descriptors: collections.DenseMap(ProcLocalId, void),
+/// The metadata of the proc's dynamic locals, which the plan leaves out
+/// (`planProcLocals`).
+dyn_metadata: lir.DynMetadata = .empty,
 /// The fragment whose body is being emitted, or null in the root function.
 active_fragment: ?u32 = null,
 /// The control-flow depth the active fragment was entered at. A branch to a
@@ -544,7 +544,6 @@ pub fn init(
         .backing_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_aliases = collections.DenseMap(ProcLocalId, void).init(allocator),
         .pinned_backing = collections.DenseMap(ProcLocalId, void).init(allocator),
-        .dyn_descriptors = collections.DenseMap(ProcLocalId, void).init(allocator),
     };
 }
 
@@ -674,7 +673,7 @@ pub fn deinit(self: *Self) void {
     self.backing_offsets.deinit();
     self.backing_aliases.deinit();
     self.pinned_backing.deinit();
-    self.dyn_descriptors.deinit();
+    self.dyn_metadata.deinit(self.allocator);
 }
 
 fn beginFunction(self: *Self, local_idx: LocalFunctionIndex) Allocator.Error!void {
@@ -3638,14 +3637,14 @@ fn procLocalBinding(self: *Self, value: ProcLocalId) Allocator.Error!Storage.Loc
     return info;
 }
 
-/// Dynamic locals and their descriptors keep the runtime's storage contract,
+/// Dynamic locals and their metadata keep the runtime's storage contract,
 /// outside static local-slot reuse. Collect closed bases exposed through a
 /// dynamic view in the same graph walk, so their backing bytes stay stable too.
 const WasmPlanExtra = struct {
     owner: *Self,
 
     pub fn tracks(extra: WasmPlanExtra, local: ProcLocalId) bool {
-        return extra.owner.localDyn(local) == null and !extra.owner.dyn_descriptors.contains(local);
+        return extra.owner.localDyn(local) == null and !extra.owner.dyn_metadata.contains(local);
     }
 
     pub fn statement(extra: WasmPlanExtra, _: *lir.StackPlan, _: u32, stmt: LIR.CFStmt) Allocator.Error!void {
@@ -3692,19 +3691,9 @@ const WasmPlanExtra = struct {
 /// declared locals. The plan's slots are per wasm value type, so a shared
 /// local always has the type every local of it needs.
 fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allocator.Error!void {
-    self.dyn_descriptors.clearRetainingCapacity();
+    self.dyn_metadata.clearRetainingCapacity();
     const locals = self.store.getLocalSpan(frame_locals);
-    for (0..locals.len) |i| {
-        const local = GuardedList.at(locals, i);
-        const dyn = self.localDyn(local) orelse continue;
-        try self.dyn_descriptors.put(dyn.desc, {});
-        // A field read of an open row's record reads its field's position or
-        // its rest's descriptor (`LIR.ProductShape.positions`).
-        const product = self.store.getLocal(local).product;
-        if (product == .none) continue;
-        const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-        for (0..positions.len) |position_index| try self.dyn_descriptors.put(GuardedList.at(positions, position_index), {});
-    }
+    for (0..locals.len) |i| try self.dyn_metadata.note(self.allocator, self.store, GuardedList.at(locals, i));
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();
     defer indexes.keepPlan(&plan);

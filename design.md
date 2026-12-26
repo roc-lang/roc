@@ -3919,7 +3919,12 @@ before it live. Procedure arguments, which the prologue writes, and locals in
 deferred string-match captures, which the backend materializes outside the
 statements that access them, keep their activation lifetime. So does a
 dynamic local's slot, which holds an address the backend sets outside the
-statements that access the local.
+statements that access the local, and so does a dynamic local's metadata:
+its descriptor, and an open row's field positions and rest descriptor. Every
+access of the dynamic local reads its metadata, which the statement does not
+name as an operand. `lir.DynMetadata` is the one inventory of those reads,
+and every backend that reuses storage by LIR liveness keeps the storage of
+each local it lists for the whole procedure, sharing it with no other value.
 
 The operands of a `str_from_parts` concatenation are copied into one array per
 procedure, sized for the procedure's largest concatenation, which the value
@@ -9589,12 +9594,22 @@ A non-exhaustive destructure in an unguarded runtime position is itself a strict
 compile-time demand when its right-hand side is top-level-equivalent. This demand
 does not depend on whether the pattern contains a binder or whether any binder is
 later referenced. The checker records the complete checked source pattern and
-right-hand side as a deferred validation candidate, together with the prospective
-maximal expression root that can own its evaluation. The candidate retains a
-dedicated validation candidate until request eligibility establishes that the
-published expression owner or a live-binder extraction will run. This prevents a
-non-concrete or otherwise rejected prospective owner from losing the validation,
-while a kept owner prevents the right-hand side from evaluating twice.
+right-hand side as a deferred validation candidate, which selects a validation
+root of its own. Only request eligibility establishes which roots run, so
+checked publication decides whether that root is needed: it is dropped exactly
+when a requested root evaluates the destructure already, either by extracting a
+binder of the same pattern or because the root's expression holds the
+destructure. A validation therefore survives when every root around it is
+rejected or not concrete, and its right-hand side is evaluated once when one of
+them runs.
+
+Publication reads which roots hold a destructure from what checking recorded;
+it walks no expression to find out. Checking numbers the validations in the
+order it records them, each once its right-hand side is checked, so the
+validations inside one expression are contiguous, and each selected root
+carries that range (`SelectedHoistedRoot.validations`). An expression that
+holds a lambda is not a root of a runtime body, so a root evaluates every
+validation in its range without waiting on a call.
 
 A validation-only root does not survive pruning when its right-hand side
 needs evidence an enclosing function supplies: its type reaches a quantified
@@ -9635,11 +9650,13 @@ Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
 
 One site can be evaluated by more than one root. Every pattern root of a
-top-level destructure matches the shared right-hand side against the complete
-pattern, so a site the first of them replaces is evaluated by each: checked
-publication names all of them in the site's `compile_time_replaced_by_roots`
-policy, the first being the root that replaces the site's source occurrence,
-and any of them may decide it. Every instance root of a polymorphic constant
+destructure matches the shared right-hand side against the complete pattern,
+so a site the first of them replaces is evaluated by each. Roots also nest: a
+root whose expression holds another root's destructure evaluates its sites
+again. Checked publication names every root whose claimed tree holds the site in
+the site's `compile_time_replaced_by_roots` policy (`SiteEvaluators`), the
+first being the root that replaces the site's source occurrence, and any of
+them may decide it. Every instance root of a polymorphic constant
 runs the constant's body. (A function's sites are checked as runtime code, so
 checking reports a missing case there statically, and a root reaching it
 crashes.) The first failure reports the site's diagnostic; it stays pending,
@@ -18022,8 +18039,9 @@ Sharing is safe because the type store keeps a frozen class's meaning fixed
 while uses relate to it (Shared Ground Types, below). A type error in one use
 poisons that use's own occurrences and never the instance other uses share.
 Builds with runtime safety check
-the mechanism against what it replaces: every replay first relates a fresh
-copy of the method's scheme to the edge's callable in a discarded probe and requires
+the mechanism against what it replaces: every replay first instantiates the
+method's scheme with the `Instantiator`, as selecting the target afresh does,
+relates that instance to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
 at every depth (including row extensions) and comparing each record or tag
 union row as its fields or tags sorted by name, however many extensions store
@@ -20301,8 +20319,8 @@ Other solved-graph mutations:
   its rank never changes, and every write aimed at one of its variables
   detaches that variable first; none of this changes a type any use observes,
   and it ends when module checking does.
-  `freezeTypeGraph` and the runtime-safety check `copySchemeForReplayCheck`
-  write descriptors only of the fresh classes they themselves create.
+  `freezeTypeGraph` writes descriptors only of the fresh classes it itself
+  creates.
 - `resumeStaticDispatchDrain` settling a use (`finishUseSettling`)—rule: a
   use's relations settle as one unit (Pending Dispatch Requirements In Type
   Schemes, above). It changes only the order in which queued relations are
@@ -21427,8 +21445,11 @@ body: a store per local would be a stack access in the entry block, which
 LLVM's WebAssembly register stackifier handles quadratically in that block's
 uses of the frame register, and an address held from the prologue to a distant
 use is what LLVM's register allocator handles quadratically in a large body.
-The dev backend adjusts the stack pointer after its fixed frame and keeps the
-region base in a frame slot; the wasm backend bumps the shadow stack; the
+The dev backend lowers the stack pointer after its fixed frame and places the
+locals downward from it, also one run per descriptor: a descriptor's size is a
+multiple of its alignment, so it aligns a run's first address once and reaches
+each further local by subtracting the size, storing every address in its
+local's frame slot. The wasm backend bumps the shadow stack; the
 interpreter allocates a buffer per activation.
 
 Boxy lowering gives a call fresh result storage, separate from its arguments
@@ -21457,6 +21478,24 @@ padding. Record updates already visit fields in memory order and clear gaps
 during that traversal. Neither operation clears bytes it then fills from a
 field value, and both preserve initialized padding without additional layout
 metadata.
+
+The Boxy runtime builds the common shapes without a call. An operand whose
+component descriptor is not a recursion box is moved by a byte copy. When that
+holds for every operand, each is at most 32 bytes, at most 16
+bytes are left to clear, and a tag has at most one payload, construction is
+loads and stores in the entry point itself. A record in structural order that
+is given all its fields has unwritten bytes only after its last one, since its
+fields are sorted by descending alignment; a record in declared order takes
+this path only when its fields leave no unwritten bytes. Every other record
+and tag takes the general path, and both paths write the same bytes. Only a
+component's own descriptor says whether its slot is a recursion box: a record
+off every size cycle can share its committed layout with a payload on one.
+
+The native dev backend assembles a struct, a tag union, or a call result
+returned by pointer in the target local's own frame slot. The stack plan can
+give the target the slot of an operand whose last use is that statement, so
+the backend compares the byte ranges of the slots and assembles in a fresh
+slot when any operand occupies part of the target's.
 
 The LIR statements a generic body uses on dynamic values all name the
 descriptor explicitly as an operand:
@@ -27298,9 +27337,51 @@ plain source `for` loop binds nothing from it and simply continues with `rest`.
 
 `.boxy` lowering emits the same loop from the checked plan: it dispatches the
 plan's `iter` call once and its `next` call each round, as the plan resolves
-them, and matches the step's tag. It recognizes no iterator producer and no
-`next` implementation. The call producing the loop's iterator receives the
+them, and matches the step's tag. The call producing the loop's iterator receives the
 loop's step slot when it is a direct call ("Loop Step Slots").
+
+A `.boxy` loop whose iterator is built in the loop itself, from a source and
+adapters over it, runs as a counter or index loop that builds and calls no
+step function (`body.zig` `iteratorChain`, `forChainStart`). The chain is
+read from the checker's `IteratorProducer` stamps alone: the checker stamps a
+procedure target whose definition is one of a fixed set of Builtin
+definitions (`BuiltinLowLevel.zig` `iterator_producer_names`, matched
+only in the Builtin module, as compiler intrinsics are). The plan's `iter`
+dispatch stamped `list_iter`, `list_iter_rev` or `str_iter_utf8` makes the
+iterable the source; one stamped `range_iter` makes it a range source when
+the iterable is a call stamped `range_exclusive_to` or `range_inclusive_to`,
+which `lower..<upper` and `lower..=upper` over a builtin integer type are;
+and one stamped `iter_identity` makes the iterable expression the chain. In
+that chain, each dispatch call of a value result whose target is stamped
+`map`, `keep_if`, `drop_if`, `with_index`, `take_first` or `drop_first` is an
+adapter over its receiver, `iter_identity` passes its receiver through, and a
+`list_iter`, `list_iter_rev`, `str_iter_utf8` or `range_iter` call is the
+source, as for the `iter` dispatch. A chain whose source is anything else (an
+iterator value from elsewhere, a range value from elsewhere, or a producer
+this lowering does not run itself, such as `custom`, `concat` or `step_by`),
+or one with an operand that diverges, or a loop whose iterable or iterator
+type is erroneous, takes the protocol loop above. No
+producer is recognized by a name or a type shape.
+
+The loop evaluates the chain's operands in chain order before it starts,
+exactly when the producer calls would evaluate them, and carries the chain's
+state in one tuple: a list source's index (a reversed one's remaining
+count), a string source's byte index, a range source's next value (and, for
+an inclusive range, whether it has yielded its upper bound, so a range up to
+its type's largest value ends instead of wrapping), a `with_index` counter, a
+`take_first` remaining count and a `drop_first` pending count;
+join-parameter scalarization gives each its own local. Each iteration is the
+composition of the producers' steps: every `take_first` at its count ends the
+loop before the source steps, the source yields its item (`list_get_unsafe`
+or `str_get_utf8_byte_unsafe` by index, or the range's value while it is
+below its upper bound, or at most it when inclusive, stepping by one as
+`range_iter_standard` does), and the adapters run innermost first: `map`
+calls its transform, `keep_if` and `drop_if` call their predicate and
+continue the loop with the state the inner producers advanced to when they
+skip, `with_index` pairs the item with a counter that advances only when its
+item is yielded, `take_first` counts the item down, and `drop_first` skips
+while its count is pending. The observable behavior, including the order of
+the chain's function calls and which items they see, is the protocol's.
 
 No `for` node exists after Monotype IR.
 
@@ -34592,6 +34673,8 @@ Which loops get a slot:
   function value, and a call whose type table reads the caller's own table
   inputs get none; the loop's step closure is then a heap allocation, as is
   every inner iterator of an adapter chain.
+- A loop that runs its iterator chain itself ("Iterator `for`") steps no
+  closure and needs none.
 
 Every Builtin producer and adapter builds its result as a record literal of
 the nominal, its step closure a lambda that is the value of a block
