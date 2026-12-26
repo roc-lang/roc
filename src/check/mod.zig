@@ -118,6 +118,8 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/marker_choices_memo_test.zig"));
     std.testing.refAllDecls(@import("test/scheme_use_evidence_test.zig"));
     std.testing.refAllDecls(@import("test/dispatch_evidence_test.zig"));
+    std.testing.refAllDecls(@import("test/codec_derivation_chain_test.zig"));
+    std.testing.refAllDecls(@import("test/rejected_body_annotation_test.zig"));
     std.testing.refAllDecls(@import("dispatch_evidence.zig"));
     std.testing.refAllDecls(@import("test/range_test.zig"));
     std.testing.refAllDecls(@import("test/recursive_alias_test.zig"));
@@ -292,6 +294,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_14080_test.zig"));
     std.testing.refAllDecls(@import("test/nested_type_names_test.zig"));
     std.testing.refAllDecls(@import("test/nested_type_shadowing_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14330_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14176_test.zig"));
 
     // Cross-module monomorphization tests
