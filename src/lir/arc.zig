@@ -7809,10 +7809,7 @@ const Inserter = struct {
             const used_after_call = field_receipt != null or root_receipt != null or
                 (local != target and try self.groupUsedInPath(next, local));
             const restored_resource: RestoredResource = if (field_receipt) |receipt|
-                if (owned.contains(receipt.place.root))
-                    .{ .field = receipt.place }
-                else
-                    .{ .unit = owner }
+                .{ .field = receipt.place }
             else if (root_receipt) |root|
                 .{ .unit = root }
             else
@@ -7859,9 +7856,6 @@ const Inserter = struct {
                 if (try self.applyOperandTake(owned, stmt_id, position)) {
                     // The operand carries its container's stored field unit.
                     if (call_slots != null) try self.releaseUnreadSlots(local, null, position);
-                    if (outcome_admissible and position < arc_sig.tracked_param_count) {
-                        if (receipts[position]) |receipt| try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, receipt);
-                    }
                     if (callee_sig.paramMode(position) == .borrowed) {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
@@ -7978,7 +7972,6 @@ const Inserter = struct {
                     // the restoring edges release it. The callee gets the
                     // argument's own unit when the argument dies here, and a
                     // retained one otherwise.
-                    try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, resource);
                     const moves = owned.contains(owner) and
                         !(local != target and try self.groupUsedInPath(next, local)) and
                         !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
@@ -7992,19 +7985,10 @@ const Inserter = struct {
             }
             const used_after_call = field_receipt != null or root_receipt != null or
                 (local != target and try self.groupUsedInPath(next, local));
-            const restitution: ?OutcomeRestitution = if (receipt) |resource| .{
-                .refinement = outcome_refinement.?,
-                .sig = outcome_sig,
-                .position = position,
-                .resource = resource,
-            } else null;
             const can_transfer = owned.contains(owner) and
-                (!used_after_call or restitution != null) and
+                (!used_after_call or receipt != null) and
                 !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
-            if (restitution) |claim| {
-                if (!can_transfer) arcInvariant("ARC restoring outcome receipt lost its transferable unit");
-                try self.registerOutcomeRestoration(claim.refinement, claim.sig, claim.position, claim.resource);
-            }
+            if (receipt != null and !can_transfer) arcInvariant("ARC restoring outcome receipt lost its transferable unit");
 
             if (can_transfer) {
                 // A dying argument moving into an owned position that is
@@ -8024,7 +8008,7 @@ const Inserter = struct {
                 try self.moveArgument(owned, local, call_slots != null, position);
             } else {
                 const kept: ?PreRetain = if (call_stmt) |stmt_id|
-                    if (tail_call == null and restitution == null and field_receipt == null and root_receipt == null)
+                    if (tail_call == null and receipt == null and field_receipt == null and root_receipt == null)
                         try self.wholeMoveRetain(owned, stmt_id, position, span, local, call_slots)
                     else
                         null
@@ -8037,6 +8021,15 @@ const Inserter = struct {
                 }
             }
         }
+
+        if (outcome_admissible) for (receipts, 0..) |receipt, position| {
+            var resource = receipt orelse continue;
+            // A container that lends its remaining fields to this call can
+            // move into it as well. No place then remains for a taken field's
+            // unit, so the operand that carried it holds it alone.
+            if (resource == .field and !owned.contains(resource.field.root)) resource = .{ .unit = receipt_units[position].? };
+            try self.registerOutcomeRestoration(outcome_refinement.?, outcome_sig, position, resource);
+        };
 
         if (tail_call != null and demanded.ret_mode != self.current_sig.ret_mode) {
             arcInvariant("ARC recursive tail edge could not match the caller return ownership mode");
@@ -12971,50 +12964,6 @@ test "RC a borrowed list item raises each field its owning callee reads" {
 
 test "RC a record read out of a borrowed list item raises each field its owning callee reads" {
     try expectBorrowedTripleRaisesReadFields(.field_of_list_item);
-}
-
-test "RC a payload taken from a union keeps the field read after a call that owns its other fields" {
-    var f = try ArcTest.init(testing.allocator);
-    defer f.deinit();
-    const triple_layout = try tripleListLayout(&f);
-    const owns = try addOwningTripleReader(&f, triple_layout);
-
-    // caller() = match make() { Triple(t) => { r = owns(t); u = t.1; append(u, 5) }, _ => [] }.
-    // The payload is the union's one unit. The callee consumes the first two
-    // lists, and the second is read afterwards, so the caller raises only
-    // that one for itself, before the call receives the payload's own units.
-    const union_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), triple_layout });
-    const made = try f.local(union_layout);
-    const discriminant = try f.local(.u32);
-    const triple = try f.local(triple_layout);
-    const result = try f.local(f.pair_list);
-    const kept = try f.local(f.list_i64);
-    const elem = try f.local(.i64);
-    const appended = try f.local(f.list_i64);
-    const empty = try f.local(f.list_i64);
-    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.ret(appended));
-    const read_kept = try f.assignRefField(kept, triple, 1, try f.assignI64(elem, 5, append));
-    const call = try f.store.addCFStmt(.{ .assign_call = .{
-        .target = result,
-        .proc = owns,
-        .args = try f.span(&.{triple}),
-        .next = read_kept,
-    } }, .test_fixture);
-    const take_payload = try f.store.addCFStmt(.{ .assign_ref = .{
-        .target = triple,
-        .op = .tagPayloadStruct(made, 1, 1),
-        .next = call,
-    } }, .test_fixture);
-    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
-        .cond = discriminant,
-        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = take_payload }}),
-        .default_branch = try f.assignList(empty, &.{}, try f.ret(empty)),
-    } }, .test_fixture);
-    _ = try f.addProc(&.{}, try f.assignCall(made, &.{}, try f.assignDiscriminant(discriminant, made, choose)), f.list_i64);
-    try f.run();
-
-    try testing.expectEqual(@as(usize, 0), f.countRc(triple, .incref));
-    try testing.expectEqual(@as(usize, 1), f.countIncrefs());
 }
 
 test "RC a parameter raises each field its owning callee reads" {
@@ -21899,6 +21848,60 @@ test "RC outcome restitution follows results returned through a terminal join an
     const variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
     try testing.expectEqual(@as(u64, 1), try f.uniqueArgsInProc(variant, changed));
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+}
+
+test "RC outcome restitution hands a taken field back to its read when the record moves into the same call" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+    });
+
+    // callee(list, choose, pair) = if choose { consume(pair.1); Ok(append(list, choose)) } else { Err }.
+    // It hands `list` back with Err, never reads the pair's first list, and
+    // has a use for the only unit of its second.
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const pair_param = try f.local(f.pair_list);
+    const second = try f.local(f.list_i64);
+    const consumed = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+    const success_tag = try f.assignTag(result, 1, changed, try f.ret(result));
+    const mutate = try f.assignLowLevel(changed, &.{ param, choose }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), success_tag);
+    const consume = try f.assignCall(consumed, &.{second}, mutate);
+    const success = try f.assignRefField(second, pair_param, 1, consume);
+    const failure = try f.assignTag(result, 0, null, try f.ret(result));
+    const callee = try f.addProc(&.{ param, choose, pair_param }, try f.switchStmt(choose, success, failure, null), outcome_layout);
+
+    // caller() = { pair = (a, b); match callee(pair.0, 1, pair) { Ok(_) => 1, Err => 0 } }.
+    // The read takes the pair's first list, and the pair moves into the call
+    // without it, so the list the callee hands back has no pair to return to.
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const first = try f.local(f.list_i64);
+    const caller_choose = try f.local(.i64);
+    const call_result = try f.local(outcome_layout);
+    const discriminant = try f.local(.u8);
+    const value = try f.local(.i64);
+    const on_success = try f.assignI64(value, 1, try f.ret(value));
+    const on_failure = try f.assignI64(value, 0, try f.ret(value));
+    const refine = try f.switchStmt(discriminant, on_success, on_failure, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = callee,
+        .args = try f.span(&.{ first, caller_choose, pair }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    const read_first = try f.assignRefField(first, pair, 0, try f.assignI64(caller_choose, 1, call));
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, read_first);
+    _ = try f.addProc(&.{}, try f.assignList(left, &.{}, try f.assignList(right, &.{}, make_pair)), .i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+    try testing.expectEqual(@as(usize, 0), f.countIncrefs());
 }
 
 test "RC specialization: borrowed final argument does not clone for release-only moves" {

@@ -14188,6 +14188,57 @@ test "certify moves only the read slots into an owned position with a read-slot 
     }
 }
 
+test "certify moves a taken payload's own slot into a call after raising that slot for a later read" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+
+    // helper(param) owns only slot 1.
+    const param = try f.local(f.pair_str);
+    const y = try f.local(.str);
+    const read_count = try f.local(.i64);
+    const release_read = try f.decrefStmt(y, .str, try f.assignI64(read_count, try f.ret(read_count)));
+    const helper = try f.addProc(&.{param}, try takeFieldStmt(&f, y, param, 1, release_read), .i64);
+
+    // caller(tag) takes the payload, releases slot 0, raises slot 1, moves
+    // slot 1 into the helper, and then takes and releases the raised unit.
+    const tag = try f.local(tag_pair);
+    const payload = try f.local(f.pair_str);
+    const unread = try f.local(.str);
+    const raised = try f.local(.str);
+    const kept = try f.local(.str);
+    const count = try f.local(.i64);
+    const after = try takeFieldStmt(&f, kept, payload, 1, try f.decrefStmt(kept, .str, try f.ret(count)));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{payload}),
+        .next = after,
+    } }, .test_fixture);
+    const raise = try supplyFieldStmt(&f, raised, payload, 1, try f.increfStmt(raised, .str, call));
+    const release_unread = try takeFieldStmt(&f, unread, payload, 0, try f.decrefStmt(unread, .str, raise));
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = payload,
+        .op = .tagPayloadStruct(tag, 1, 1),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, .{ .take_kind = .take }),
+        .next = release_unread,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag}, body, .i64);
+
+    const sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = 0b10 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    try certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
 test "certify flags a caller that forgets the slots its owning callee never reads" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
