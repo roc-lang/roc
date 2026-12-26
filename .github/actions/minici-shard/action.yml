@@ -9,7 +9,7 @@ inputs:
     description: 'The MiniCI shard to run'
     required: true
   valgrind:
-    description: 'Whether to install Valgrind and gdb (for run-check-str-eq-same-allocation and run-check-record-consumer-copies)'
+    description: 'Whether to install Valgrind and gdb (for run-check-str-eq-same-allocation, run-check-dev-range-loop-cost and run-check-record-consumer-copies)'
     required: false
     default: 'false'
 runs:

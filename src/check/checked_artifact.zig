@@ -16325,14 +16325,19 @@ const EvidencePass = struct {
     /// expression, which the root of every name the destructure binds shares,
     /// so that body's evidence resolves against no one name's params: a
     /// requirement the root's instantiation fixes resolves as an unpinned one
-    /// does at that read.
+    /// does at that read. A valueless binding's own root likewise shares its
+    /// body with the valueless-binding root, the only one of the two that
+    /// runs, which takes no params.
     fn templateChainLevel(
         self: *EvidencePass,
         template: CheckedProcedureTemplate,
         template_defs: *const collections.DenseMap(u32, Var),
     ) Allocator.Error!ChainLevel {
         switch (template.body) {
-            .entry_wrapper => |wrapper_id| if (self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root).source_pattern != .none) return .empty,
+            .entry_wrapper => |wrapper_id| {
+                const root = self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root);
+                if (root.source_pattern != .none or root.completion == .valueless) return .empty;
+            },
             .checked_body, .intrinsic_wrapper, .unimplemented => {},
         }
         const scheme_var = self.templateEvidenceSchemeVar(template, template_defs) orelse return .empty;
@@ -24716,31 +24721,25 @@ fn publishLiteralArgumentRoots(
     const PolymorphicConstant = struct { template: u32, requirement: u32, root: ComptimeRootId, ty: CheckedTypeId, owner_expr: CIR.Expr.Idx };
     var polymorphic_constants = std.ArrayListUnmanaged(PolymorphicConstant).empty;
     defer polymorphic_constants.deinit(allocator);
-    // An unannotated top-level value that always crashes binds nothing: its
-    // valueless-binding root is the one evaluation of its right-hand side,
-    // so the value has no instance to evaluate.
-    var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-    defer valueless_bindings.deinit(allocator);
-    for (roots.roots.items()) |root| {
-        const body = root.hoisted_body orelse continue;
-        if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
-    }
-    // The entry wrappers of valueless bindings' constant roots, in template
-    // order. Such a root is never requested, so its wrapper's body is never
-    // lowered: the right-hand side's one evaluation is its valueless-binding
-    // root, whose wrapper holds the right-hand side's edges at that root's
-    // closed instance. The constant's wrapper quantifies the right-hand
-    // side's variables, so holding the same edges would forward their
-    // literal arguments to a scheme no caller instantiates.
+    // The entry wrappers of valueless bindings' own roots
+    // (`CompileTimeRootCompletion.valueless`), in template order. Such a root
+    // is never requested, so its wrapper's body is never lowered and the
+    // binding has no instance to evaluate: the right-hand side's one
+    // evaluation is its valueless-binding root, whose wrapper holds the
+    // right-hand side's edges at that root's closed instance. The binding's
+    // wrapper quantifies the right-hand side's variables, so holding the same
+    // edges would forward their literal arguments to a scheme no caller
+    // instantiates.
     var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
     defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
+        if (root.completion == .valueless) {
+            const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's own root has no entry wrapper", .{});
+            if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+            continue;
+        }
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
-                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
-                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
-                continue;
-            },
+            .constant => {},
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -28441,6 +28440,12 @@ pub const CompileTimeRootCompletion = enum(u8) {
     /// The root's checked expression is in value form: the checked-value
     /// writer stores it from the expression, and nothing runs.
     write_value,
+    /// Nothing completes the root. It is the own root of a top-level binding
+    /// that always crashes, which binds nothing: the binding's
+    /// valueless-binding root (`hoist_roots.Body.valueless_binding`) is the
+    /// one evaluation of its right-hand side, and this root is never
+    /// requested.
+    valueless,
 };
 
 /// Whether a selected compile-time root may become a root request.
@@ -29152,6 +29157,20 @@ pub const CompileTimeRootTable = struct {
             });
         }
 
+        // The bindings of the selected roots: a selected data constant that
+        // only reads one is no root unless needed, as checking decided
+        // when it withheld the read from `read_by_root`.
+        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer selected_bindings.deinit(allocator);
+        // The top-level bindings that bind nothing
+        // (`CompileTimeRootCompletion.valueless`).
+        var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer valueless_bindings.deinit(allocator);
+        for (selected_hoisted_roots) |selected| {
+            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
+            if (selected.body == .valueless_binding) try valueless_bindings.put(allocator, selected.body.valueless_binding, {});
+        }
+
         for (value_binding_defs) |def_idx| {
             const def = module.def(def_idx);
             if (def.expr.data == .e_derived_method) {
@@ -29163,6 +29182,7 @@ pub const CompileTimeRootTable = struct {
             // const template already records that the value is missing.
             if (def.expr.data == .e_anno_only) continue;
 
+            const valueless = valueless_bindings.contains(def.pattern.idx);
             const source_ty = module.defType(def_idx);
             if (sourceTypeIsFunction(module, source_ty)) {
                 if (def.expr.data == .e_runtime_error) continue;
@@ -29174,10 +29194,11 @@ pub const CompileTimeRootTable = struct {
                     .expr = reachedRootExpr(module_index, def.expr.idx),
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
+                    .completion = if (valueless) .valueless else .evaluate,
                 });
             } else {
                 const expr = reachedRootExpr(module_index, def.expr.idx);
-                const shape = try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
+                const shape: ValueFormShape = if (valueless) .other else try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
                 if (shape == .reads_constants) try constant_readers.append(allocator, @intCast(roots.items.len));
                 try appendCompileTimeRoot(&roots, allocator, .{
                     .module_idx = module.moduleIndex(),
@@ -29187,7 +29208,7 @@ pub const CompileTimeRootTable = struct {
                     .expr = expr,
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
-                    .completion = if (shape == .value_form) .write_value else .evaluate,
+                    .completion = if (valueless) .valueless else if (shape == .value_form) .write_value else .evaluate,
                 });
             }
         }
@@ -29198,14 +29219,6 @@ pub const CompileTimeRootTable = struct {
         defer scope.deinit(allocator);
         try scope.addLocalRoots(allocator, roots.items, 0);
         var eligibility_published: usize = 0;
-        // The bindings of the selected roots: a selected data constant that
-        // only reads one is no root unless needed, as checking decided
-        // when it withheld the read from `read_by_root`.
-        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-        defer selected_bindings.deinit(allocator);
-        for (selected_hoisted_roots) |selected| {
-            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
-        }
 
         var validations = std.ArrayList(u32).empty;
         defer validations.deinit(allocator);
@@ -29308,25 +29321,11 @@ pub const CompileTimeRootTable = struct {
 
         try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
         if (validations.items.len != 0) {
-            // Only a published owner getting a request evaluates the match.
-            // Pattern extractions cannot forward: even a callable extraction
-            // has to run the pattern. Other selected expression owners are data.
-            var owners = collections.DenseMapUnmanaged(CIR.Node.Idx, void).empty;
-            defer owners.deinit(allocator);
-            for (roots.items) |owner| {
-                if (owner.request_eligibility != .eligible) continue;
-                const body = owner.hoisted_body orelse continue;
-                switch (body) {
-                    .expr => try owners.put(allocator, ModuleEnv.nodeIdxFrom(owner.rootExpr()), {}),
-                    .pattern_extraction => |extraction| try owners.put(allocator, ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern), {}),
-                    .pattern_error, .valueless_binding, .pattern_validation => {},
-                }
-            }
-            for (validations.items) |index| {
+            const evaluated = try validationsEvaluatedByRoots(allocator, roots.items, selected_hoisted_roots, validations.items);
+            defer allocator.free(evaluated);
+            for (validations.items, evaluated) |index, evaluated_by_root| {
+                if (evaluated_by_root) continue;
                 const selected = selected_hoisted_roots[index];
-                const validation = selected.body.pattern_validation;
-                if (owners.contains(ModuleEnv.nodeIdxFrom(validation.scrutinee_pattern))) continue;
-                if (selected.validation_owner_expr.get()) |expr| if (owners.contains(ModuleEnv.nodeIdxFrom(expr))) continue;
                 const body = try selectedHoistedRootBody(allocator, module, checked_types, module_index, selected);
                 try appendCompileTimeRoot(&roots, allocator, .{
                     .module_idx = module.moduleIndex(),
@@ -29352,6 +29351,7 @@ pub const CompileTimeRootTable = struct {
                 switch (published.completion) {
                     .evaluate => evaluated += 1,
                     .write_value => written += 1,
+                    .valueless => {},
                 }
             }
             std.debug.print("hoist-roots: {s} selected={d} evaluated={d} written={d} inline={d}\n", .{
@@ -29611,6 +29611,12 @@ fn publishCompileTimeRootRequestEligibility(
     defer callable.deinit();
     for (roots) |*root| {
         base.dev_diagnostics.countTestWork(.checked_root_eligibility_queries, 1);
+        // A valueless binding's right-hand side is evaluated by its
+        // valueless-binding root alone.
+        if (root.completion == .valueless) {
+            root.request_eligibility = .ineligible;
+            continue;
+        }
         // A sealed literal argument root is evaluated at a type whose
         // variables no use fixes: always requested, although its type is not
         // concrete.
@@ -32128,13 +32134,14 @@ fn publishCheckedExhaustivenessSites(
     var root_owners = try CheckedTreeOwners.init(allocator, node_count, any_pattern_site);
     defer root_owners.deinit(allocator);
     const root_count = compile_time_roots.roots.items().len;
-    const next_destructure_root = try allocator.alloc(collections.OptionalU32, root_count);
-    defer allocator.free(next_destructure_root);
-    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners, next_destructure_root);
+    var evaluators = try SiteEvaluators.init(allocator, root_count);
+    defer evaluators.deinit(allocator);
+    root_owners.shared = &evaluators;
+    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners);
     const root_pairing = try rootRequestPairing(allocator, compile_time_roots, root_requests);
     defer allocator.free(root_pairing);
     // Per claimant root, by root id, the span of `replacing_roots` naming it
-    // and the other pattern roots of its destructure, once a site needs it.
+    // and the other roots that evaluate its sites, once a site needs it.
     const replacing_spans = try allocator.alloc(?artifact_serialize.Span, root_count);
     defer allocator.free(replacing_spans);
     @memset(replacing_spans, null);
@@ -32191,7 +32198,7 @@ fn publishCheckedExhaustivenessSites(
             .{ .compile_time_replaced_by_roots = replacing_spans[@backingInt(root.id)] orelse span: {
                 const start: u32 = @intCast(replacing_roots.items.len);
                 var member: ?u32 = @backingInt(root.id);
-                while (member) |member_index| : (member = next_destructure_root[member_index].get()) {
+                while (member) |member_index| : (member = evaluators.next[member_index].get()) {
                     std.debug.assert(@backingInt(compile_time_roots.roots.items()[member_index].id) == member_index);
                     try replacing_roots.append(allocator, compile_time_roots.roots.items()[member_index].id);
                 }
@@ -32241,6 +32248,120 @@ fn publishCheckedExhaustivenessSites(
     return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites, owned_roots);
 }
 
+/// Which other claimants' trees hold each claimant's nodes. Compile-time
+/// roots' trees nest or are the same tree, and a nested root precedes the
+/// roots that hold it, so the claimants after one form a chain: the roots
+/// sharing its tree, then each root around them.
+const SiteEvaluators = struct {
+    /// Per claimant, the next claimant whose tree holds its nodes.
+    next: []collections.OptionalU32,
+    /// Per claimant, a later claimant on its chain, or itself when it is
+    /// last. Lookups shorten the paths they follow.
+    later: []u32,
+
+    fn init(allocator: Allocator, claimant_count: usize) Allocator.Error!SiteEvaluators {
+        const next = try allocator.alloc(collections.OptionalU32, claimant_count);
+        errdefer allocator.free(next);
+        @memset(next, .none);
+        const later = try allocator.alloc(u32, claimant_count);
+        for (later, 0..) |*slot, index| slot.* = @intCast(index);
+        return .{ .next = next, .later = later };
+    }
+
+    fn deinit(self: *SiteEvaluators, allocator: Allocator) void {
+        allocator.free(self.next);
+        allocator.free(self.later);
+    }
+
+    fn last(self: *SiteEvaluators, claimant: u32) u32 {
+        var current = claimant;
+        while (self.later[current] != current) {
+            self.later[current] = self.later[self.later[current]];
+            current = self.later[current];
+        }
+        return current;
+    }
+
+    /// Record that `claimant`, the latest claimant, also holds nodes `owner`
+    /// was first to claim.
+    fn share(self: *SiteEvaluators, owner: u32, claimant: u32) void {
+        const end = self.last(owner);
+        if (end == claimant) return;
+        std.debug.assert(end < claimant and self.next[claimant] == .none);
+        self.next[end] = .some(claimant);
+        self.later[end] = claimant;
+    }
+};
+
+test "site evaluators chain the roots sharing a tree and the roots around them" {
+    var evaluators = try SiteEvaluators.init(std.testing.allocator, 6);
+    defer evaluators.deinit(std.testing.allocator);
+    // 0 and 1 share a tree, 2 is a separate one, 4 holds all three, and 5
+    // holds 4. 3 is unrelated.
+    evaluators.share(0, 1);
+    evaluators.share(0, 1);
+    evaluators.share(0, 4);
+    evaluators.share(2, 4);
+    evaluators.share(4, 5);
+    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .some(1), .some(4), .some(4), .none, .some(5), .none }, evaluators.next);
+}
+
+/// Whether each selected validation root, by its position in `validations`,
+/// matches a destructure another root evaluates: an eligible hoisted root, or
+/// a validation root enclosing it. An enclosing validation root that is
+/// itself evaluated by another root lies within that root, which then
+/// evaluates both.
+fn validationsEvaluatedByRoots(
+    allocator: Allocator,
+    roots: []const CompileTimeRoot,
+    selected_hoisted_roots: []const hoist_roots.SelectedHoistedRoot,
+    validations: []const u32,
+) Allocator.Error![]bool {
+    var position_count: usize = 0;
+    for (validations) |index| position_count = @max(position_count, @as(usize, selected_hoisted_roots[index].validations.end) + 1);
+    // How many more roots evaluate each position than the one before it.
+    const changes = try allocator.alloc(i32, position_count);
+    defer allocator.free(changes);
+    @memset(changes, 0);
+    // The destructures an extraction root matches against its own pattern.
+    var extracted = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+    defer extracted.deinit(allocator);
+    for (roots) |root| {
+        if (root.request_eligibility != .eligible) continue;
+        const selected = switch (root.source) {
+            .hoisted => |hoisted| selected_hoisted_roots[hoisted.index],
+            .def, .expr, .statement, .required_binding, .literal, .literal_argument => continue,
+        };
+        switch (selected.body) {
+            .expr => {},
+            .pattern_extraction => |extraction| try extracted.put(allocator, extraction.scrutinee_pattern, {}),
+            .pattern_error, .valueless_binding => continue,
+            .pattern_validation => checkedArtifactInvariant("a validation root was published before the roots that may evaluate it", .{}),
+        }
+        countEvaluatedValidations(changes, selected.validations);
+    }
+    for (validations) |index| countEvaluatedValidations(changes, selected_hoisted_roots[index].validations);
+    var evaluators: i32 = 0;
+    for (changes) |*change| {
+        evaluators += change.*;
+        change.* = evaluators;
+    }
+
+    const evaluated = try allocator.alloc(bool, validations.len);
+    for (validations, evaluated) |index, *is_evaluated| {
+        const selected = selected_hoisted_roots[index];
+        is_evaluated.* = changes[selected.validations.end] != 0 or
+            extracted.contains(selected.body.pattern_validation.scrutinee_pattern);
+    }
+    return evaluated;
+}
+
+fn countEvaluatedValidations(changes: []i32, range: hoist_roots.ValidationRange) void {
+    // Every validation past the last selected one was pruned.
+    if (range.start < changes.len) changes[range.start] += 1;
+    if (range.end < changes.len) changes[range.end] -= 1;
+}
+
 /// For every node of the checked trees claimed so far, the first claimant
 /// whose tree holds it. Each claim walks only the nodes no earlier claim
 /// walked as far, so claiming every tree of a module visits each node at most
@@ -32257,6 +32378,9 @@ const CheckedTreeOwners = struct {
     /// Whether claims walk patterns. Only a destructure's site is a pattern,
     /// so a module with none never asks for a pattern's owner.
     patterns: bool,
+    /// Where to record the later claimants whose trees hold a node, if the
+    /// caller asks for them.
+    shared: ?*SiteEvaluators = null,
     pending: std.ArrayList(Node) = .empty,
 
     const Node = union(enum) {
@@ -32287,13 +32411,18 @@ const CheckedTreeOwners = struct {
     /// Give `claimant` node `raw` alone, unless it has an owner. The node is
     /// not walked: a later claim whose tree holds it still walks below it.
     fn claimNode(self: *CheckedTreeOwners, raw: u32, claimant: u32) void {
-        if (self.node_owners[raw] == .none) self.node_owners[raw] = .some(claimant);
+        const node_owner = self.node_owners[raw].get() orelse {
+            self.node_owners[raw] = .some(claimant);
+            return;
+        };
+        if (node_owner != claimant) if (self.shared) |shared| shared.share(node_owner, claimant);
     }
 
     /// Whether `raw` is new to a claim that walks `function_bodies` as
     /// given; marks it walked that far and gives it to `claimant` unless it
     /// has an owner.
     fn enter(self: *CheckedTreeOwners, raw: u32, claimant: u32, function_bodies: FunctionBodySearch) bool {
+        self.claimNode(raw, claimant);
         if (self.walked.isSet(raw)) return false;
         switch (function_bodies) {
             .enter => self.walked.set(raw),
@@ -32302,7 +32431,6 @@ const CheckedTreeOwners = struct {
                 self.walked_outside_functions.set(raw);
             },
         }
-        if (self.node_owners[raw] == .none) self.node_owners[raw] = .some(claimant);
         return true;
     }
 
@@ -32527,19 +32655,9 @@ fn claimReplacingRootTrees(
     compile_time_roots: *const CompileTimeRootTable,
     root_requests: *const RootRequestTable,
     owners: *CheckedTreeOwners,
-    /// Out, per root index: the next requested pattern root, in table order,
-    /// of the same top-level destructure, or none. A destructure's first
-    /// such root claims its trees; it and the roots this links after it all
-    /// evaluate every site those trees hold.
-    next_destructure_root: []collections.OptionalU32,
 ) Allocator.Error!void {
     var requested_roots = try requestedCompileTimeRoots(allocator, compile_time_roots, root_requests);
     defer requested_roots.deinit(allocator);
-    @memset(next_destructure_root, .none);
-    // Per destructure, by its right-hand side, its last pattern root so far.
-    const LastDestructureRoot = struct { claimant: u32, scrutinee_pattern: CIR.Pattern.Idx };
-    var last_destructure_root = std.AutoHashMapUnmanaged(CIR.Expr.Idx, LastDestructureRoot).empty;
-    defer last_destructure_root.deinit(allocator);
     for (compile_time_roots.roots.items(), 0..) |root, index| {
         const claimant: u32 = @intCast(index);
         const function_bodies: FunctionBodySearch = switch (compileTimeRootSourceReplacement(root.kind)) {
@@ -32559,15 +32677,6 @@ fn claimReplacingRootTrees(
                     .pattern_validation => |validation| .{ validation.base_expr, validation.scrutinee_pattern },
                     .expr, .pattern_error, .valueless_binding => unreachable, // the enclosing prong matches only pattern_extraction and pattern_validation
                 };
-                // Every pattern root of one destructure carries its
-                // right-hand side and complete pattern, so each runs the
-                // same sites; the first claims them.
-                const last = try last_destructure_root.getOrPut(allocator, base_expr);
-                if (last.found_existing) {
-                    std.debug.assert(last.value_ptr.scrutinee_pattern == exact_pattern);
-                    next_destructure_root[last.value_ptr.claimant] = .some(claimant);
-                }
-                last.value_ptr.* = .{ .claimant = claimant, .scrutinee_pattern = exact_pattern };
                 // Pattern roots evaluate both their match of the base
                 // expression against the pattern and the base expression
                 // itself. The pattern node alone stands for the former;
@@ -43032,8 +43141,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x62, 0x36, 0xF1, 0x5C, 0x84, 0x1E, 0xCA, 0xBB, 0xC7, 0xDF, 0x04, 0x4F, 0x73, 0xD7, 0x2B, 0x55,
-        0x76, 0xE1, 0xC0, 0xEB, 0x4D, 0x83, 0x47, 0x19, 0x99, 0xC8, 0x8F, 0xBA, 0x69, 0x1D, 0xE7, 0xE2,
+        0xDF, 0x6E, 0x6E, 0x7F, 0x3D, 0x6D, 0xD2, 0x38, 0x72, 0xF4, 0xF3, 0x50, 0x4A, 0xB6, 0x2D, 0x58,
+        0x09, 0xD9, 0xC3, 0xAA, 0xBC, 0xEF, 0xE5, 0x09, 0xED, 0xAA, 0xF8, 0x7B, 0xA9, 0x3C, 0xDD, 0xA5,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

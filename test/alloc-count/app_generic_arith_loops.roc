@@ -10,7 +10,9 @@ import pf.Host
 # rather than converting them on every step. The range's iterator and its
 # step function are two allocations, and each step builds its successor
 # iterator in the allocation of the step it replaces where that allocation
-# is handed on, and in one fresh allocation where it is not.
+# is handed on, and in one fresh allocation where it is not. The range is
+# bound to a local first: a loop over a range built in the loop itself steps
+# no iterator.
 count_down = |remaining, acc, step| if remaining == 0 acc else count_down(remaining - 1, acc + step, step)
 
 count_to_zero = |remaining| if remaining == 0 0 else count_to_zero(remaining - 1)
@@ -18,7 +20,8 @@ count_to_zero = |remaining| if remaining == 0 0 else count_to_zero(remaining - 1
 sum_range : U64 -> U64
 sum_range = |n| {
 	var $total = 0
-	for j in 0..<n {
+	numbers = 0..<n
+	for j in numbers {
 		$total = $total + j
 	}
 	$total

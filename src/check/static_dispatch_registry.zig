@@ -207,7 +207,23 @@ pub const ProcedureMethodTarget = struct {
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
     runtime_target: ProcedureRuntimeTarget = .procedure,
+    /// The Builtin iterator producer this procedure is, which a `.boxy` `for`
+    /// loop runs as a counter or index loop instead of calling it.
+    iterator_producer: ?IteratorProducer = null,
 };
+
+/// A Builtin procedure that produces or adapts an `Iter` and whose steps a
+/// `.boxy` `for` loop reproduces itself (design.md "Iterator `for`").
+pub const IteratorProducer = can.BuiltinLowLevel.IteratorProducer;
+
+/// The iterator producer a Builtin definition is, if any.
+fn iteratorProducerForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProducer {
+    const env = module.moduleEnvConst();
+    if (!can.BuiltinLowLevel.isBuiltinModule(env)) return null;
+    const pattern = env.store.getPattern(env.store.getDef(def_idx).pattern);
+    if (pattern != .assign) return null;
+    return can.BuiltinLowLevel.iteratorProducerAnnotation(env, pattern.assign.ident);
+}
 
 fn procedureRuntimeTargetForDef(
     module: TypedCIR.Module,
@@ -585,6 +601,7 @@ pub const MethodRegistry = struct {
                                 .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
                                 .template = template,
                                 .runtime_target = procedureRuntimeTargetForDef(module, def_idx),
+                                .iterator_producer = iteratorProducerForDef(module, def_idx),
                             } };
                         },
                     }
@@ -1573,9 +1590,9 @@ pub const StaticDispatchCallPlan = struct {
 
 comptime {
     std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
-    std.debug.assert(@sizeOf(StoredEvidenceNode) == 136);
+    std.debug.assert(@sizeOf(StoredEvidenceNode) == 140);
     std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
-    std.debug.assert(@sizeOf(MethodRegistryEntry) == 128);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 132);
 }
 
 /// Public `StaticDispatchPlanId` declaration.
