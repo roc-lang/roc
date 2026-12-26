@@ -35,7 +35,8 @@ const WordTail = struct {
 
     fn read(self: WordTail, comptime offset: u5, comptime count: u8) u64 {
         comptime std.debug.assert(offset % 8 + count <= 8);
-        return @as(@Int(.unsigned, 8 * count), @truncate(self.words[offset / 8] >> (8 * (offset % 8))));
+        const shift = 8 * @as(u6, offset % 8);
+        return @as(@Int(.unsigned, 8 * count), @truncate(self.words[offset / 8] >> shift));
     }
 };
 
