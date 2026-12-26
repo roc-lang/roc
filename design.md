@@ -37638,8 +37638,9 @@ attaches to each function it compiles from a procedure
 location. LLVM writes the record together with the function's final code range,
 and drops it when it drops the function. A record therefore keeps no function
 alive and hides none from the inliner. A frame outside every recorded range
-is not a Roc function's and is not printed: builtins, reference-counting
-helpers and the runtime itself have no records. A procedure compiled to a body
+is not a source function's and is not printed: builtins, reference-counting
+helpers, the runtime itself, and procedures the compiler made with neither a
+name nor a location in the source have no records. A procedure compiled to a body
 and an adapter that unpacks its arguments has a record for each, which say
 which they are, so the two frames of one call print once.
 

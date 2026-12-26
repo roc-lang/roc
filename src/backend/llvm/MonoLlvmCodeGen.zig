@@ -1336,18 +1336,22 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Attach the record (`proc_record`) that names `func`, one of
-    /// `proc_id`'s functions, in the Linux default platform's backtraces.
+    /// `proc_id`'s functions, in the Linux default platform's backtraces. A
+    /// procedure the compiler made, with neither a name nor a location in the
+    /// source, gets none: its frame would tell the reader nothing.
     fn attachProcRecord(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index, proc_id: LirProcSpecId, role: proc_record.Role) Error!void {
         if (!self.enable_default_platform_runtime or self.target.os.tag != .linux) return;
         const builder = self.builder orelse return error.CompilationFailed;
         const loc = self.store.procLoc(proc_id);
-        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-        const name = self.store.procDebugName(proc_id) orelse
-            self.store.getProcSpec(proc_id).identity.writeSymbolName(&symbol_name);
         const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
             ""
         else
             self.store.sourceFileName(file_index)) else "";
+        const source_name = self.store.procDebugName(proc_id);
+        if (source_name == null and file.len == 0) return;
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = source_name orelse
+            self.store.getProcSpec(proc_id).identity.writeSymbolName(&symbol_name);
 
         const fields: proc_record.Fields = .{
             .proc = @backingInt(proc_id),
