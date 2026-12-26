@@ -2385,7 +2385,8 @@ test "a walk starts in native frames and continues on a frame stack once no more
     const nested = try f.local(.u64);
     const proc = try f.declare(&.{param}, .derived);
     f.define(proc, try f.unlessZero(param, try f.call(nested, proc, &.{param}, .ordinary, try f.ret(param))));
-    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(&.{ param, nested });
+    const frame_locals = try f.store.addLocalSpan(&.{ param, nested });
+    f.store.getProcSpecPtr(proc).frame_locals = frame_locals;
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
@@ -2434,7 +2435,8 @@ test "a procedure whose locals are too large for one level to wait natively star
     locals[0] = param;
     locals[1] = nested;
     for (locals[2..]) |*local| local.* = try f.local(.u64);
-    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(locals);
+    const frame_locals = try f.store.addLocalSpan(locals);
+    f.store.getProcSpecPtr(proc).frame_locals = frame_locals;
     const before = f.store.procSpecCount();
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
@@ -2457,7 +2459,8 @@ test "a procedure with a dynamic frame region starts on a frame stack" {
     const proc = try f.declare(&.{ desc, param }, .derived);
     const recurse = try f.unlessZero(param, try f.call(nested, proc, &.{ desc, param }, .ordinary, try f.ret(param)));
     f.define(proc, try f.stmt(.{ .dyn = .{ .target = null, .data = try f.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = recurse } }));
-    f.store.getProcSpecPtr(proc).frame_locals = try f.store.addLocalSpan(&.{ desc, param, nested, value });
+    const frame_locals = try f.store.addLocalSpan(&.{ desc, param, nested, value });
+    f.store.getProcSpecPtr(proc).frame_locals = frame_locals;
     const before = f.store.procSpecCount();
 
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
