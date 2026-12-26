@@ -821,6 +821,7 @@ const CustomCase = enum {
     install_run_roundtrip,
     install_hash_mismatch,
     issue_13451_bump_hash_mismatch_cache,
+    issue_14419_headerless_check_unwritable_cache,
     url_bundle_expanded_limit,
     install_glue_roundtrip,
     glue_debug,
@@ -1150,6 +1151,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .install_run_roundtrip,
         .install_hash_mismatch,
         .issue_13451_bump_hash_mismatch_cache,
+        .issue_14419_headerless_check_unwritable_cache,
         .url_bundle_expanded_limit,
         .install_glue_roundtrip,
         .glue_debug,
@@ -6976,6 +6978,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "URL and platform bundles enforce expanded-size limits during extraction", .body = .{ .custom = .url_bundle_expanded_limit } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a hash mismatch and leaves no entry", .body = .{ .custom = .install_hash_mismatch } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13451: roc bump rejects an old bundle with a hash mismatch and leaves no package cache entry", .body = .{ .custom = .issue_13451_bump_hash_mismatch_cache } },
+    // https://github.com/roc-lang/roc/issues/14419: checking produces no output, so it needs no writable cache folder.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14419: roc check on a headerless app succeeds when the cache folder cannot be created", .body = .{ .custom = .issue_14419_headerless_check_unwritable_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install/glue roundtrip for a glue spec plugin", .body = .{ .custom = .install_glue_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "1 test passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
@@ -8667,6 +8671,7 @@ fn runCustomCase(
         .install_run_roundtrip => customInstallRunRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
         .issue_13451_bump_hash_mismatch_cache => customIssue13451BumpHashMismatchCache(io, allocator, &env, &timer, timeout_ms),
+        .issue_14419_headerless_check_unwritable_cache => customIssue14419HeaderlessCheckUnwritableCache(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
         .install_glue_roundtrip => customInstallGlueRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .glue_debug => customGlueDebug(io, allocator, &env, &timer, timeout_ms),
@@ -22164,6 +22169,37 @@ fn customIssue13451BumpHashMismatchCache(io: std.Io, allocator: Allocator, env: 
     if (std.Io.Dir.cwd().access(io, cache_entry, .{})) |_| {
         return customFailure(allocator, timer, "bump of a hash-mismatched bundle left a package cache entry at {s}", .{cache_entry});
     } else |_| {}
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14419: `roc check` writes
+/// no output, so a headerless app checks cleanly, with and without
+/// `--no-cache`, when the cache folder cannot be created. The cache folder is
+/// a path below a regular file, which no user can create.
+fn customIssue14419HeaderlessCheckUnwritableCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+
+    const regular_file = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "not_a_directory" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate file path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = regular_file, .data = "" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ regular_file, err });
+    const cache_root = std.fs.path.join(allocator, &.{ regular_file, "cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    for ([_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" }) |key| {
+        isolated.env_map.put(key, cache_root) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set {s}: {}", .{ key, err });
+    }
+
+    for ([_][]const []const u8{ &.{ "check", "--no-cache" }, &.{"check"} }) |args| {
+        if (runRocAndCheck(io, allocator, &isolated, timer, timeout_ms, .{
+            .args = args,
+            .roc_file = "test/cli/issue_14419_headerless_app.roc",
+            .exit = .success,
+            .contains = &.{.{ .stream = .stdout, .text = "No errors found" }},
+        })) |failure| return failure;
+    }
     return null;
 }
 
