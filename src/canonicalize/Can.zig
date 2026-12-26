@@ -11809,10 +11809,13 @@ fn resolveVarUpdateTarget(self: *Self, target: AST.Expr.Idx) std.mem.Allocator.E
             }
             return switch (try self.checkVarWrite(ident_idx, binding, region)) {
                 .allowed => .{ .write = binding.pattern_idx },
-                .rejected => |rejection| .{ .rejected_write = .{
-                    .pattern_idx = binding.pattern_idx,
-                    .rejection = rejection,
-                } },
+                .rejected => |rejection| {
+                    try self.used_patterns.put(binding.pattern_idx, {});
+                    return .{ .rejected_write = .{
+                        .pattern_idx = binding.pattern_idx,
+                        .rejection = rejection,
+                    } };
+                },
             };
         },
         .field_access => return .{ .not_var = Diagnostic{ .var_update_call_target_field = .{ .region = region } } },
@@ -11893,9 +11896,10 @@ const VarUpdateRejection = union(enum) {
 };
 
 /// The children a rejected var update call canonicalizes only for their
-/// lookups and diagnostics: its arguments, its `?` handler, and, unless it is
-/// canonicalized on its own, its target. Their results and free variables are
-/// dropped.
+/// lookups and diagnostics: its arguments, its `?` handler, and its target,
+/// unless that is canonicalized on its own or is a `var` the call may not
+/// write, whose rejection is the only thing to report about it. Their results
+/// and free variables are dropped.
 const VarUpdateDiscardedChildren = struct {
     count: u32,
     free_vars_start: u32,
@@ -11945,19 +11949,20 @@ fn scheduleVarUpdateRejected(
     rejection: VarUpdateRejection,
     sink: ?VarUpdateStatementSink,
     as_child: bool,
+    with_target: bool,
 ) std.mem.Allocator.Error!void {
     const finish: ExprFinishVarUpdateRejectedWork = .{
         .rejection = rejection,
         .sink = sink,
         .region = syntax.region,
-        .discarded = self.varUpdateDiscardedChildren(syntax, true),
+        .discarded = self.varUpdateDiscardedChildren(syntax, with_target),
     };
     if (as_child) {
         try stacks.pushChild(.finish_var_update_rejected, frame_allocator, finish);
     } else {
         try stacks.push(.finish_var_update_rejected, frame_allocator, finish);
     }
-    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, true);
+    try self.scheduleVarUpdateDiscardedChildren(stacks, frame_allocator, syntax, with_target);
 }
 
 /// Schedules a var update call used as an expression:
@@ -11998,8 +12003,8 @@ fn scheduleResolvedVarUpdateCallExpr(
         },
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = switch (rejected.rejection) {
             .across_function_boundary, .in_expect => |diagnostic| diagnostic,
-        } }, null, as_child),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child),
+        } }, null, as_child, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, null, as_child, true),
         .unbound => |ident| try self.scheduleVarUpdateUnboundTarget(stacks, frame_allocator, syntax, ident, as_child),
     }
 }
@@ -12051,8 +12056,8 @@ fn scheduleVarUpdateStatement(
         .rejected_write => |rejected| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .write_statement = .{
             .pattern_idx = rejected.pattern_idx,
             .rejection = rejected.rejection,
-        } }, sink, false),
-        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false),
+        } }, sink, false, false),
+        .not_var => |diagnostic| try self.scheduleVarUpdateRejected(stacks, frame_allocator, syntax, .{ .malformed = diagnostic }, sink, false, true),
         .unbound => |ident| {
             switch (sink) {
                 .block => |b| try stacks.push(.finish_block_expr_stmt, frame_allocator, .{

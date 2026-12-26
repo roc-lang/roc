@@ -37,3 +37,382 @@ reads_and_writes = || {
 	(add_one, $count)
 }
 ~~~
+# EXPECTED
+NIL
+# PROBLEMS
+~~~clojure
+(reports
+	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 6 26) (end 6 32))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "$total")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "var_captured_by_function.md") (start 6 26) (end 6 32) (annotation error) (line-text "\titems.map(|item| item / $total)"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "total = $total")
+			(annotation-end)))
+	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 21 9) (end 21 15))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "$items")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "var_captured_by_function.md") (start 21 9) (end 21 15) (annotation error) (line-text "\t|item| $items.append(item)"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "current_items = $items")
+			(annotation-end)))
+	(report
+		(severity runtime_error)
+		(title "Var Reassignment Error")
+		(region (start 27 3) (end 27 9))
+		(headline
+			(reflow "Cannot reassign a ")
+			(annotated keyword "var")
+			(reflow " from outside the function where it was declared."))
+		(document
+			(source-region (file "var_captured_by_function.md") (start 27 3) (end 27 9) (annotation error) (line-text "\t\t$count = $count + 1"))
+			(line-break)
+			(reflow "Variables declared with ")
+			(annotated keyword "var")
+			(reflow " can only be reassigned within the same function scope.")))
+	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 28 3) (end 28 9))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "$count")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "var_captured_by_function.md") (start 28 3) (end 28 9) (annotation error) (line-text "\t\t$count"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "count = $count")
+			(annotation-end))))
+~~~
+# TOKENS
+~~~zig
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
+KwVar,LowerIdent,OpAssign,Int,
+KwFor,LowerIdent,KwIn,LowerIdent,OpenCurly,
+LowerIdent,OpAssign,LowerIdent,OpPlus,LowerIdent,
+CloseCurly,
+LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,LowerIdent,OpSlash,LowerIdent,CloseRound,
+CloseCurly,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
+KwVar,LowerIdent,OpAssign,Int,
+KwFor,LowerIdent,KwIn,LowerIdent,OpenCurly,
+LowerIdent,OpAssign,LowerIdent,OpPlus,LowerIdent,
+CloseCurly,
+LowerIdent,OpAssign,LowerIdent,
+LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,LowerIdent,OpSlash,LowerIdent,CloseRound,
+CloseCurly,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
+KwVar,LowerIdent,OpAssign,LowerIdent,
+LowerIdent,OpAssign,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,Int,CloseRound,
+OpBar,LowerIdent,OpBar,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,
+CloseCurly,
+LowerIdent,OpAssign,OpBar,OpBar,OpenCurly,
+KwVar,LowerIdent,OpAssign,Int,
+LowerIdent,OpAssign,OpBar,OpBar,OpenCurly,
+LowerIdent,OpAssign,LowerIdent,OpPlus,Int,
+LowerIdent,
+CloseCurly,
+OpenRound,LowerIdent,Comma,LowerIdent,CloseRound,
+CloseCurly,
+EndOfFile,
+~~~
+# PARSE
+~~~clojure
+(file
+	(type-mod)
+	(statements
+		(s-decl
+			(p-ident (raw "reads_outer"))
+			(e-lambda
+				(args
+					(p-ident (raw "items")))
+				(e-block
+					(statements
+						(s-var (name "$total")
+							(e-int (raw "0")))
+						(s-for
+							(p-ident (raw "item"))
+							(e-ident (raw "items"))
+							(e-block
+								(statements
+									(s-decl
+										(p-ident (raw "$total"))
+										(e-binop (op "+")
+											(e-ident (raw "$total"))
+											(e-ident (raw "item")))))))
+						(e-method-call (method ".map")
+							(receiver
+								(e-ident (raw "items")))
+							(args
+								(e-lambda
+									(args
+										(p-ident (raw "item")))
+									(e-binop (op "/")
+										(e-ident (raw "item"))
+										(e-ident (raw "$total"))))))))))
+		(s-decl
+			(p-ident (raw "reads_constant"))
+			(e-lambda
+				(args
+					(p-ident (raw "items")))
+				(e-block
+					(statements
+						(s-var (name "$total")
+							(e-int (raw "0")))
+						(s-for
+							(p-ident (raw "item"))
+							(e-ident (raw "items"))
+							(e-block
+								(statements
+									(s-decl
+										(p-ident (raw "$total"))
+										(e-binop (op "+")
+											(e-ident (raw "$total"))
+											(e-ident (raw "item")))))))
+						(s-decl
+							(p-ident (raw "total"))
+							(e-ident (raw "$total")))
+						(e-method-call (method ".map")
+							(receiver
+								(e-ident (raw "items")))
+							(args
+								(e-lambda
+									(args
+										(p-ident (raw "item")))
+									(e-binop (op "/")
+										(e-ident (raw "item"))
+										(e-ident (raw "total"))))))))))
+		(s-decl
+			(p-ident (raw "name_is_taken"))
+			(e-lambda
+				(args
+					(p-ident (raw "items")))
+				(e-block
+					(statements
+						(s-var (name "$items")
+							(e-ident (raw "items")))
+						(s-decl
+							(p-ident (raw "$items"))
+							(e-method-call (method ".append")
+								(receiver
+									(e-ident (raw "$items")))
+								(args
+									(e-int (raw "1")))))
+						(e-lambda
+							(args
+								(p-ident (raw "item")))
+							(e-method-call (method ".append")
+								(receiver
+									(e-ident (raw "$items")))
+								(args
+									(e-ident (raw "item")))))))))
+		(s-decl
+			(p-ident (raw "reads_and_writes"))
+			(e-lambda
+				(args)
+				(e-block
+					(statements
+						(s-var (name "$count")
+							(e-int (raw "0")))
+						(s-decl
+							(p-ident (raw "add_one"))
+							(e-lambda
+								(args)
+								(e-block
+									(statements
+										(s-decl
+											(p-ident (raw "$count"))
+											(e-binop (op "+")
+												(e-ident (raw "$count"))
+												(e-int (raw "1"))))
+										(e-ident (raw "$count"))))))
+						(e-tuple
+							(e-ident (raw "add_one"))
+							(e-ident (raw "$count")))))))))
+~~~
+# FORMATTED
+~~~roc
+NO CHANGE
+~~~
+# CANONICALIZE
+~~~clojure
+(can-ir
+	(d-let
+		(p-assign (ident "reads_outer"))
+		(e-lambda
+			(args
+				(p-assign (ident "items")))
+			(e-block
+				(s-var
+					(p-var-assign (ident "$total"))
+					(e-num (value "0")))
+				(s-for
+					(p-assign (ident "item"))
+					(e-lookup-local
+						(p-assign (ident "items")))
+					(e-block
+						(s-reassign
+							(p-var-assign (ident "$total"))
+							(e-dispatch-call (method "plus") (constraint-fn-var 316)
+								(receiver
+									(e-lookup-local
+										(p-var-assign (ident "$total"))))
+								(args
+									(e-lookup-local
+										(p-assign (ident "item"))))))
+						(e-empty_record)))
+				(e-dispatch-call (method "map") (constraint-fn-var 319)
+					(receiver
+						(e-lookup-local
+							(p-assign (ident "items"))))
+					(args
+						(e-lambda
+							(args
+								(p-assign (ident "item")))
+							(e-runtime-error (tag "erroneous_value_expr")
+								(e-lookup-local
+									(p-assign (ident "item")))
+								(e-runtime-error (tag "var_captured_by_function")))))))))
+	(d-let
+		(p-assign (ident "reads_constant"))
+		(e-lambda
+			(args
+				(p-assign (ident "items")))
+			(e-block
+				(s-var
+					(p-var-assign (ident "$total"))
+					(e-num (value "0")))
+				(s-for
+					(p-assign (ident "item"))
+					(e-lookup-local
+						(p-assign (ident "items")))
+					(e-block
+						(s-reassign
+							(p-var-assign (ident "$total"))
+							(e-dispatch-call (method "plus") (constraint-fn-var 337)
+								(receiver
+									(e-lookup-local
+										(p-var-assign (ident "$total"))))
+								(args
+									(e-lookup-local
+										(p-assign (ident "item"))))))
+						(e-empty_record)))
+				(s-let
+					(p-assign (ident "total"))
+					(e-lookup-local
+						(p-var-assign (ident "$total"))))
+				(e-dispatch-call (method "map") (constraint-fn-var 340)
+					(receiver
+						(e-lookup-local
+							(p-assign (ident "items"))))
+					(args
+						(e-closure
+							(captures
+								(capture (ident "total")))
+							(e-lambda
+								(args
+									(p-assign (ident "item")))
+								(e-dispatch-call (method "div_by") (constraint-fn-var 339)
+									(receiver
+										(e-lookup-local
+											(p-assign (ident "item"))))
+									(args
+										(e-lookup-local
+											(p-assign (ident "total"))))))))))))
+	(d-let
+		(p-assign (ident "name_is_taken"))
+		(e-lambda
+			(args
+				(p-assign (ident "items")))
+			(e-block
+				(s-var
+					(p-var-assign (ident "$items"))
+					(e-lookup-local
+						(p-assign (ident "items"))))
+				(s-reassign
+					(p-var-assign (ident "$items"))
+					(e-dispatch-call (method "append") (constraint-fn-var 349)
+						(receiver
+							(e-lookup-local
+								(p-var-assign (ident "$items"))))
+						(args
+							(e-num (value "1")))))
+				(e-lambda
+					(args
+						(p-assign (ident "item")))
+					(e-runtime-error (tag "erroneous_value_expr"))))))
+	(d-let
+		(p-assign (ident "reads_and_writes"))
+		(e-lambda
+			(args)
+			(e-block
+				(s-var
+					(p-var-assign (ident "$count"))
+					(e-num (value "0")))
+				(s-let
+					(p-assign (ident "add_one"))
+					(e-lambda
+						(args)
+						(e-block
+							(s-runtime-error (tag "var_across_function_boundary"))
+							(e-runtime-error (tag "var_captured_by_function")))))
+				(e-tuple
+					(elems
+						(e-lookup-local
+							(p-assign (ident "add_one")))
+						(e-lookup-local
+							(p-var-assign (ident "$count")))))))))
+~~~
+# TYPES
+~~~clojure
+(inferred-types
+	(defs
+		(patt (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (_arg -> _ret) -> b, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
+		(patt (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (item -> item) -> b, item.div_by : item, item -> item, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
+		(patt (type "a -> (_arg -> _ret) where [a.append : a, b -> a, b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]"))
+		(patt (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]")))
+	(expressions
+		(expr (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (_arg -> _ret) -> b, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
+		(expr (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (item -> item) -> b, item.div_by : item, item -> item, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
+		(expr (type "a -> (_arg -> _ret) where [a.append : a, b -> a, b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]"))
+		(expr (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]"))))
+~~~

@@ -11203,7 +11203,7 @@ test "body analyses read state merges, divergence and inspect elision from the c
                 .match_ => {
                     const binders = try bodies.stateMergeBinders(expr);
                     try testing.expectEqual(@as(usize, 1), binders.len);
-                    try testing.expectEqual(.var_assign, bodies.store().patternKind(binders[0]));
+                    try testing.expectEqual(.var_assign, module.moduleEnvConst().store.patternKind(binders[0]));
                     try testing.expect(!try bodies.exprDiverges(expr, .run));
                     saw_match = true;
                 },
@@ -11288,7 +11288,7 @@ test "checked binder mutability comes from the CIR var tag, not identifier spell
         if (ident != mutable_ident and ident != immutable_ident) continue;
 
         if (!bodies.index().reachesPattern(source_pattern)) return error.TestUnexpectedResult;
-        const kind = bodies.store().patternKind(source_pattern);
+        const kind = module.moduleEnvConst().store.patternKind(source_pattern);
         if (ident == mutable_ident) {
             try testing.expectEqual(.var_assign, kind);
             saw_mutable = true;

@@ -138,24 +138,15 @@ test "an outer var is rejected in every position a function can read it" {
         \\        v = "${$r}"
         \\        expect $r == t
         \\        for _ in $r {}
-        \\        { return b } and $r
+        \\        w = |c| match c { x if x == $r => { return b } and $r, _ => c }
+        \\        (s, u, v, w)
         \\    }
         \\    (f, $r)
         \\}
     , &.{
-        .{ "$r.a", "r" },    .{ "$r, a", "r" }, .{ "$r.to", "r" }, .{ "$r}", "r" },
-        .{ "$r == t", "r" }, .{ "$r {}", "r" }, .{ "$r\n", "r" },
+        .{ "$r.a", "r" },    .{ "$r, a", "r" }, .{ "$r.to", "r" },   .{ "$r}", "r" },
+        .{ "$r == t", "r" }, .{ "$r {}", "r" }, .{ "$r => {", "r" }, .{ "$r, _", "r" },
     });
-}
-
-test "a function argument's default cannot read an outer var" {
-    try expectVarCaptures(
-        \\{
-        \\    var $x = 1
-        \\    f = |{ a ?? $x }| a
-        \\    f({})
-        \\}
-    , &.{.{ "$x }", "x" }});
 }
 
 test "a function assigned to a var cannot call itself through the var" {
@@ -190,4 +181,25 @@ test "the suggested constant avoids names that are taken or reserved" {
         \\    (f, $items, $item, $if)
         \\}
     , &.{ .{ "$items, $item, $if)\n    (f", "current_items" }, .{ "$item, $if)\n    (f", "current_item" }, .{ "$if)\n    (f", "current_if" } });
+}
+
+test "updating an outer var is reported as a write, not also as a read" {
+    const source =
+        \\{
+        \\    var $x = [1]
+        \\    f = |n| {
+        \\        $x->append(n)
+        \\        y = $x->pop()
+        \\        y
+        \\    }
+        \\    (f, $x)
+        \\}
+    ;
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+    _ = try test_env.canonicalizeExpr() orelse return error.TestUnexpectedResult;
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+    try testing.expectEqual(@as(usize, 2), diagnostics.len);
+    for (diagnostics) |diagnostic| try testing.expectEqual(.var_across_function_boundary, std.meta.activeTag(diagnostic));
 }

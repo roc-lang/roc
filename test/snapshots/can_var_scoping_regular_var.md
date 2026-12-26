@@ -105,6 +105,28 @@ UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 			(annotated keyword "var")
 			(reflow " can only be reassigned within the same function scope.")))
 	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 14 3) (end 14 9))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "count_")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "can_var_scoping_regular_var.md") (start 14 3) (end 14 9) (annotation error) (line-text "\t\tcount_"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "current_count_ = count_")
+			(annotation-end)))
+	(report
 		(severity warning)
 		(title "Unused Variable")
 		(region (start 2 17) (end 2 22))
@@ -210,7 +232,7 @@ NO CHANGE
 					(e-num (value "0")))
 				(s-reassign
 					(p-var-assign (ident "count_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 249)
+					(e-dispatch-call (method "plus") (constraint-fn-var 248)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "count_"))))
@@ -218,7 +240,7 @@ NO CHANGE
 							(e-num (value "1")))))
 				(s-reassign
 					(p-var-assign (ident "total_"))
-					(e-dispatch-call (method "plus") (constraint-fn-var 250)
+					(e-dispatch-call (method "plus") (constraint-fn-var 249)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "total_"))))
@@ -226,17 +248,13 @@ NO CHANGE
 							(e-num (value "10")))))
 				(s-let
 					(p-assign (ident "nestedFunc"))
-					(e-closure
-						(captures
-							(capture (ident "count_")))
-						(e-lambda
-							(args
-								(p-underscore))
-							(e-block
-								(s-runtime-error (tag "var_across_function_boundary"))
-								(s-runtime-error (tag "var_across_function_boundary"))
-								(e-lookup-local
-									(p-var-assign (ident "count_")))))))
+					(e-lambda
+						(args
+							(p-underscore))
+						(e-block
+							(s-runtime-error (tag "var_across_function_boundary"))
+							(s-runtime-error (tag "var_across_function_boundary"))
+							(e-runtime-error (tag "var_captured_by_function")))))
 				(s-let
 					(p-assign (ident "result"))
 					(e-call (constraint-fn-var 253)

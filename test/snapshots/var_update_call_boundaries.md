@@ -30,6 +30,28 @@ VAR REASSIGNED IN EXPECT - var_update_call_boundaries.md:6:3:6:8
 (reports
 	(report
 		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 4 15) (end 4 20))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "$list")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "var_update_call_boundaries.md") (start 4 15) (end 4 20) (annotation error) (line-text "\tadd = |item| $list->append(item)"))
+			(line-break)
+			(reflow "Functions can't close over a ")
+			(annotated keyword "var")
+			(reflow ", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "list = $list")
+			(annotation-end)))
+	(report
+		(severity runtime_error)
 		(title "Var Reassignment Error")
 		(region (start 4 15) (end 4 20))
 		(headline
@@ -191,7 +213,7 @@ NO CHANGE
 									(e-typed-int (value "1") (type "U64")))))
 						(s-reassign (form "var-update-statement")
 							(p-var-assign (ident "$inner"))
-							(e-dispatch-call (method "append") (constraint-fn-var 258)
+							(e-dispatch-call (method "append") (constraint-fn-var 259)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$inner"))))
