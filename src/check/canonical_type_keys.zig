@@ -366,6 +366,8 @@ pub const TypeWriter = struct {
         }
         const key = (try self.state_digester.info(var_)).key;
         if (builtin.mode == .debug and self.state_digester.adapter.duplicate_row == null) {
+            const counted = self.mode_digester.engine.work;
+            defer self.mode_digester.engine.work = counted;
             const fresh = try self.freshDispatchStateKey(var_);
             std.debug.assert(self.mode_digester.adapter.duplicate_row == null and std.meta.eql(key, fresh));
         }
@@ -2467,6 +2469,8 @@ test "key encodings decode back into their tag sequence" {
 
     var digester = Digester.init(allocator, &store, &env);
     defer digester.deinit();
+    // Keep the classes of both.
+    digester.retain = true;
     _ = try digester.info(root);
     _ = try digester.info(crossed);
 
@@ -2484,6 +2488,7 @@ test "key encodings decode back into their tag sequence" {
         const found = for (reader.tags.items) |seen| {
             if (seen == expected) break true;
         } else false;
+        errdefer std.debug.print("no encoding has a {t} tag\n", .{expected});
         try std.testing.expect(found);
     }
 }

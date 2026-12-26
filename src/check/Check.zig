@@ -23731,15 +23731,28 @@ fn collectReachableVars(self: *Self, var_: Var, out: anytype) std.mem.Allocator.
     return self.collectReachableVarsExcluding(var_, null, out);
 }
 
+/// How much of each requirement list `collectChangedReachableVars` has read,
+/// by where the list starts. A variable's list grows in place as it gains
+/// requirements one use at a time (`Unifier.unifyStaticDispatchConstraints`).
+const RequirementsRead = std.AutoHashMapUnmanaged(StaticDispatchConstraint.SafeList.Idx, u32);
+
 /// Bring `out`, which holds everything reachable from some roots, up to date
 /// after writes changed the class of its member `changed`: add whatever the
-/// class now reaches.
-fn collectChangedReachableVars(self: *Self, changed: Var, out: anytype) std.mem.Allocator.Error!void {
+/// class now reaches. `read` lasts as long as `out` does.
+fn collectChangedReachableVars(self: *Self, changed: Var, read: *RequirementsRead, out: anytype) std.mem.Allocator.Error!void {
     const pending = &self.reachable_pending;
     pending.clearRetainingCapacity();
     const resolved = self.types.resolveVar(changed);
     try out.insert(resolved.var_);
-    try self.appendReachableParts(resolved.desc.content, pending);
+    if (contentConstraintRange(resolved.desc.content)) |requirements| {
+        if (requirements.len() == 0) return;
+        const known = try read.getOrPutValue(self.gpa, requirements.start, 0);
+        const listed = self.types.sliceStaticDispatchConstraints(requirements);
+        for (listed[@min(known.value_ptr.*, listed.len)..]) |requirement| try pending.append(self.gpa, requirement.fn_var);
+        known.value_ptr.* = @intCast(listed.len);
+    } else {
+        try self.appendReachableParts(resolved.desc.content, pending);
+    }
     return self.collectPendingReachableVars(null, out);
 }
 
@@ -65367,6 +65380,7 @@ const OpenRowBoundary = struct {
         /// The classes made since the escapes were read that
         /// `adjustChangedEscape` visited.
         escapes_seen: ReachMarks,
+        requirements_read: RequirementsRead = .empty,
         /// The first variable made since the escapes were read.
         first_new: Var,
         log_position: usize,
@@ -65378,6 +65392,7 @@ const OpenRowBoundary = struct {
         if (self.reading) |*reading| {
             check.reach_marks.release(&reading.reached);
             check.reach_marks.release(&reading.escapes_seen);
+            reading.requirements_read.deinit(check.gpa);
             check.types.endClassLog();
         }
         check.open_row_holders_looked_at = self.outer_looked_at;
@@ -65468,6 +65483,7 @@ fn rereadOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
     const reading = &boundary.reading.?;
     reading.reached.clearRetainingCapacity();
     reading.escapes_seen.clearRetainingCapacity();
+    reading.requirements_read.clearRetainingCapacity();
     for (boundary.roots) |root| try self.collectReachableVars(root.interface, &reading.reached);
     try self.generalizer.adjustEscapes(&env.var_pool);
     reading.first_new = @fromBackingInt(@intCast(self.types.len()));
@@ -65486,7 +65502,7 @@ fn updateOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
         if (reading.reached.contains(changed)) {
             // An error no longer reaches the parts its class had.
             if (self.types.resolveVarWord(changed).word.kind == .err) return self.rereadOpenRowBoundary(boundary, env);
-            try self.collectChangedReachableVars(changed, &reading.reached);
+            try self.collectChangedReachableVars(changed, &reading.requirements_read, &reading.reached);
         }
         try self.generalizer.adjustChangedEscape(changed, rank, reading.first_new, &reading.escapes_seen);
     }

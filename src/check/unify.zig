@@ -5303,8 +5303,6 @@ const Unifier = struct {
         }
 
         // A receiver gaining requirements one use at a time keeps every one
-        // it had, so its list grows in place.
-        // A receiver gaining requirements one use at a time keeps every one
         // it had: its list is reused as it is, or grows in place, rather
         // than being copied whole for each use.
         const kept_a = self.scratch.only_in_a_static_dispatch_constraints.sliceRange(partitioned.only_in_a);
