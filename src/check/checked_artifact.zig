@@ -20376,6 +20376,21 @@ pub const TemplateTagTail = enum(u8) {
     /// definition owns), so no scheme walk says; publication walks its
     /// signature for closed row nodes.
     no_scheme,
+    /// The template is a `literal_argument` root's entry wrapper, whose type
+    /// is the finished type of one instance (design.md "Literal Arguments").
+    /// No use lifts a union in it, even one ending in a tail an enclosing
+    /// scheme quantifies, so the wrapper has no closed row nodes and every
+    /// thunk calls it with no hidden inputs.
+    instance,
+
+    /// Whether publication walks the template's signature for closed row
+    /// nodes ending in an uncommitted tag tail.
+    pub fn mayHoldRowNode(self: TemplateTagTail) bool {
+        return switch (self) {
+            .held, .no_scheme => true,
+            .none, .instance => false,
+        };
+    }
 };
 
 /// Public `CheckedProcedureTemplate` declaration.
@@ -20861,6 +20876,7 @@ pub const CheckedProcedureTemplateTable = struct {
                     .expect => .entry,
                     .constant, .hoisted_constant, .hoisted_validation, .callable_binding, .numeral_conversion, .quote_conversion, .interpolation_conversion, .repl_expr, .literal_argument => .comptime_only,
                 },
+                .uncommitted_tag_tail = if (root.kind == .literal_argument) .instance else .no_scheme,
             });
         }
     }
@@ -30083,7 +30099,7 @@ fn publishClosedRowNodes(allocator: Allocator, checked_types: *const CheckedType
         const seals_record_tail = for (sealed_slots) |slot| {
             if (recordTailCandidate(checked_types.payload(scheme_vars[slot]))) break true;
         } else false;
-        if (template.uncommitted_tag_tail != .none or seals_record_tail) {
+        if (template.uncommitted_tag_tail.mayHoldRowNode() or seals_record_tail) {
             try walk.append(template.checked_fn_root, templates.templateEvidenceParams(template), scheme_vars, sealed_slots, &nodes);
         }
         template.closed_row_nodes = .{ .start = start, .len = @intCast(nodes.items.len - start) };
@@ -36716,7 +36732,9 @@ pub const CheckedModuleArtifact = struct {
     /// (`SealedVarFacts.identity_variables`, `CheckedTypeRoot.identity`).
     /// Version 120 stores whether a synthesized type that reaches no variable
     /// reaches a quantified tag tail (`CheckedRootIdentity.tag_tail`), and
-    /// evidence nodes that tell apart equal types ending in one.
+    /// evidence nodes that tell apart equal types ending in one, and gives a
+    /// literal argument root's entry wrapper no closed row nodes
+    /// (`TemplateTagTail.instance`).
     const serialized_layout_version: u32 = 120;
 
     /// Comptime fingerprint of `Serialized`'s layout. It is appended to the baked

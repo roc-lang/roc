@@ -2442,7 +2442,9 @@ pub const Program = struct {
         defer walk.deinit();
         var found: std.ArrayList(checked.CheckedTypeId) = .empty;
         defer found.deinit(self.allocator);
-        try walk.append(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
+        // A finished instance's type has no row nodes, whatever unions it
+        // holds.
+        if (template.uncommitted_tag_tail != .instance) try walk.append(template.checked_fn_root, evidence_params, checked_scheme_vars, sealed_slots, &found);
         std.debug.assert(std.mem.eql(checked.CheckedTypeId, found.items, published));
     }
 

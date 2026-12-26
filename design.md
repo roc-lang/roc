@@ -7963,8 +7963,12 @@ the result (`CheckedProcedureTemplate.uncommitted_tag_tail`,
 `DispatchRefScope.holds_uncommitted_tag_tail`). A template with no scheme of
 its own (an entry wrapper of an expression, statement, hoisted or literal
 root) records that instead (`TemplateTagTail.no_scheme`), since no scheme
-walk speaks for its signature. A template that holds one, that has no
-scheme of its own, or that seals an uncommitted record tail (Sealed Result
+walk speaks for its signature. A `literal_argument` root's entry wrapper
+records that its type is a finished instance (`TemplateTagTail.instance`):
+the literal converts once, at the plain union, and no use of the root lifts
+that union, so the wrapper has no row nodes and a literal argument's thunk
+passes it no hidden inputs (Literal Arguments). A template that holds one, that
+has no scheme of its own, or that seals an uncommitted record tail (Sealed Result
 Rows), has its signature walked once more at publication for its closed row
 nodes, in the order Boxy gives them scheme positions
 (`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
