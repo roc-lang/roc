@@ -1816,7 +1816,7 @@ test "a repeated part's key reference is one distance however many variables it 
 
     const Pairs = struct {
         /// The encoding of a function from two tuples of `a` and `b`.
-        fn encoding(types_store: *TypeStore, module: *const ModuleEnv, a: []const Var, b: []const Var) !struct { key: canonical.CanonicalTypeKey, len: usize } {
+        fn encoding(types_store: *TypeStore, module: *const ModuleEnv, a: []const Var, b: []const Var) Allocator.Error!struct { key: canonical.CanonicalTypeKey, len: usize } {
             const first = try types_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types_store.appendVars(a) } } });
             const second = try types_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types_store.appendVars(b) } } });
             const function = try types_store.freshFromContent(.{ .structure = .{ .fn_pure = .{
@@ -1868,7 +1868,7 @@ test "dispatch state keys kept while changes are logged are those of a fresh wal
     defer store.endClassLog();
 
     const Expect = struct {
-        fn fresh(w: *TypeWriter, types_store: *const TypeStore, module: *const ModuleEnv, vars: []const Var) !void {
+        fn fresh(w: *TypeWriter, types_store: *const TypeStore, module: *const ModuleEnv, vars: []const Var) error{ OutOfMemory, TestExpectedEqual }!void {
             for (vars) |var_| {
                 try std.testing.expectEqual(try dispatchStateKey(std.testing.allocator, types_store, module, var_), try w.dispatchStateKey(var_));
             }

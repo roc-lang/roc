@@ -1364,8 +1364,7 @@ test "removing a key from an unlisted epoch bitset leaves the others" {
     var set = EpochBitSet(Key, .unlisted).init(std.testing.allocator);
     defer set.deinit();
     for ([_]u32{ 0, 31, 32, 63, 64 }) |i| try set.insert(@fromBackingInt(i));
-    set.remove(@fromBackingInt(32));
-    set.remove(@fromBackingInt(0));
+    for ([_]u32{ 32, 0 }) |i| set.remove(@fromBackingInt(i));
     try std.testing.expectEqual(@as(usize, 3), set.count());
     for ([_]u32{ 0, 31, 32, 63, 64 }, [_]bool{ false, true, false, true, true }) |i, present| {
         try std.testing.expectEqual(present, set.contains(@fromBackingInt(i)));

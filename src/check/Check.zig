@@ -65875,8 +65875,8 @@ fn keepPoolMembers(self: *Self, candidates: *collections.DenseMap(Var, void), en
         try members.put(root, {});
         if (members.count() == candidates.count()) break;
     }
-    std.mem.swap(collections.DenseMap(Var, void), candidates, &members);
-    members.deinit();
+    candidates.deinit();
+    candidates.* = members;
 }
 
 /// Reading the boundary afresh finds the same rows to decide.

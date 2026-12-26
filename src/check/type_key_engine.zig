@@ -805,7 +805,7 @@ pub fn Engine(comptime Adapter: type) type {
                 if (desc.kind == .identity and former.kind == .identity) {
                     if (desc.constraint_count != 0 or former.constraint_count != 0) return false;
                     // A variable is an atom, whichever node now stands for it.
-                    if (std.mem.eql(u8, self.descBytes(desc), self.descBytes(former))) {
+                    if (sliceEql(u8, self.descBytes(desc), self.descBytes(former))) {
                         self.setClass(now, class);
                         return true;
                     }

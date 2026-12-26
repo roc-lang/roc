@@ -924,7 +924,10 @@ const Unifier = struct {
         // pairs are seldom read. Unordered keys match both orderings, since
         // unify(A,B) is symmetric with unify(B,A).
         if (!scratch.visitedIndexNames(sought.low) or !scratch.visitedIndexNames(sought.high)) return false;
-        return std.mem.indexOfScalar(u64, @ptrCast(keys.items), @bitCast(sought)) != null;
+        for (keys.items) |key| {
+            if (key == sought) return true;
+        }
+        return false;
     }
 
     /// In-flight pairs up to this many are scanned; more are looked up in
