@@ -9925,19 +9925,29 @@ test "iterdiff: tier-one map collect matches hand-written loop shape" {
         try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, loop, field_name));
     }
 
-    // Same fused loop skeleton: one loop join, the same set of back/exit edges,
-    // and one direct source-list index per element on each side.
-    inline for (.{ "join_count", "jump_count", "list_get_unsafe_count" }) |field_name| {
-        const iter_total = try reachableProcShapeFieldTotal(allocator, iter, field_name);
-        const loop_total = try reachableProcShapeFieldTotal(allocator, loop, field_name);
-        try std.testing.expectEqual(loop_total, iter_total);
-    }
+    // Same fused loop skeleton: one loop join and one direct source-list
+    // index per element on each side. The collector's test for room in its
+    // reservation adds the join its two arms meet in and their two jumps to
+    // it.
+    try std.testing.expectEqual(
+        try reachableProcShapeFieldTotal(allocator, loop, "list_get_unsafe_count"),
+        try reachableProcShapeFieldTotal(allocator, iter, "list_get_unsafe_count"),
+    );
+    try std.testing.expectEqual(
+        try reachableProcShapeFieldTotal(allocator, loop, "join_count") + 1,
+        try reachableProcShapeFieldTotal(allocator, iter, "join_count"),
+    );
+    try std.testing.expectEqual(
+        try reachableProcShapeFieldTotal(allocator, loop, "jump_count") + 2,
+        try reachableProcShapeFieldTotal(allocator, iter, "jump_count"),
+    );
 
     // Consumer allocation strategy differs by design (see header): collect
-    // pre-sizes, the manual loop grows.
+    // pre-sizes and reserves again only for an item past its estimate, the
+    // manual loop grows.
     try std.testing.expect(try reachableProcShapeFieldTotal(allocator, iter, "list_with_capacity_count") >= 1);
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, loop, "list_with_capacity_count"));
-    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, iter, "list_reserve_for_append_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, iter, "list_reserve_for_append_count"));
     try std.testing.expect(try reachableProcShapeFieldTotal(allocator, loop, "list_reserve_for_append_count") >= 1);
 
     // The adapter and list loop both carry their state as scalar values, so no
