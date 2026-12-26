@@ -16,6 +16,7 @@ const diff = @import("snapshot/diff.zig");
 
 // Import problem types from the problem/ submodule
 const problem_mod = @import("problem.zig");
+const var_uses = @import("var_uses.zig");
 
 const Region = base.Region;
 
@@ -50,6 +51,7 @@ const CopiedRequirement = problem_mod.CopiedRequirement;
 const DispatcherNotNominal = problem_mod.DispatcherNotNominal;
 const DispatcherDoesNotImplMethod = problem_mod.DispatcherDoesNotImplMethod;
 const TypeDoesNotSupportEquality = problem_mod.TypeDoesNotSupportEquality;
+const DeriveBlocker = problem_mod.DeriveBlocker;
 const TypeDoesNotSupportMap = problem_mod.TypeDoesNotSupportMap;
 const UndeterminedCodecType = problem_mod.UndeterminedCodecType;
 const UndeterminedType = problem_mod.UndeterminedType;
@@ -184,6 +186,8 @@ pub const ReportBuilder = struct {
     /// explains that conflict at the context's region instead of comparing the
     /// operands, whose difference it would not show.
     method_conflict: ?MethodConflict = null,
+    /// The row variable whose kind refused the type mismatch being reported.
+    row_kind_refusal: ?problem_mod.RowKindRefusal = null,
     /// When the current mismatch refused a use's record a field its function
     /// built it without, the report explains that refusal, so the generic
     /// missing-field hint is left out.
@@ -256,6 +260,7 @@ pub const ReportBuilder = struct {
         self.typo_suggestions.clearRetainingCapacity();
         self.record_pattern_hint = null;
         self.method_conflict = null;
+        self.row_kind_refusal = null;
         self.record_gained_field = false;
         self.mismatch_leaf = null;
         self.effectful_body = null;
@@ -685,6 +690,8 @@ pub const ReportBuilder = struct {
             try report.document.addCodeBlock(expected_type_str);
         }
 
+        if (self.row_kind_refusal) |refusal| try self.appendRowKindRefusal(&report, refusal);
+
         // Print static hints
         for (hints, 0..) |hint, i| {
             if (i == 0) try report.document.addLineBreak();
@@ -1022,6 +1029,7 @@ pub const ReportBuilder = struct {
                     if (mismatch.leaf) |leaf| return self.buildInterpolationTieReport(tie, leaf);
                 }
                 self.method_conflict = mismatch.method_conflict;
+                self.row_kind_refusal = mismatch.row_kind_refusal;
                 self.record_gained_field = if (mismatch.record_tail_refusal) |refusal| refusal == .added_field else false;
                 if (mismatch.leaf) |leaf| self.mismatch_leaf = .{ .root = mismatch.types, .leaf = leaf };
                 self.effectful_body = mismatch.effectful_body;
@@ -1189,6 +1197,8 @@ pub const ReportBuilder = struct {
             .optional_access_of_required_field => |data| return self.buildOptionalAccessOfRequiredFieldReport(data),
             .derived_parser_error_row => |data| return self.buildDerivedParserErrorRowReport(data),
             .derived_codec_open_record => |data| return self.buildDerivedCodecOpenRecordReport(data),
+            .row_kind_type_argument => |data| return self.buildRowKindTypeArgumentReport(data),
+            .row_kind_conflict => |data| return self.buildRowKindConflictReport(data),
             .unset_of_required_field => |data| return self.buildUnsetOfRequiredFieldReport(data),
             .unset_of_defaulted_field => |data| return self.buildUnsetOfDefaultedFieldReport(data),
             .effectful_default_value => |data| return self.buildEffectfulDefaultValueReport(data),
@@ -1786,30 +1796,60 @@ pub const ReportBuilder = struct {
         );
     }
 
-    /// Build a report for bool binop type error (and/or)
+    /// Build a report for an operand of `and` or `or` that is not a `Bool`,
+    /// or an arithmetic operand that can't be a number although the other
+    /// operand is a number literal.
     fn buildBinopReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.BinopContext, side: enum { lhs, rhs }) Allocator.Error!Report {
-        const op_str = if (ctx.operator == .@"or") "or" else "and";
         const side_str = if (side == .lhs) "left" else "right";
-        return try self.makeBadTypeReport(
-            .{ .direct = actual_region },
-            &.{D.bytes("I'm having trouble with this bool operation.")},
-            &.{
-                D.bytes("Both sides of"),
-                D.bytes(op_str).withAnnotation(.inline_code),
-                D.bytes("must be"),
-                D.bytes("Bool").withAnnotation(.inline_code),
-                D.bytes("values, but the"),
-                D.bytes(side_str),
-                D.bytes("side is:"),
-            },
-            types.actual_snapshot,
-            &.{
+        const op_str: []const u8 = switch (ctx.operator) {
+            .@"and" => "and",
+            .@"or" => "or",
+            .plus => "+",
+            .minus => "-",
+            .times => "*",
+            .div => "/",
+            .rem => "%",
+            .div_trunc => "//",
+        };
+        switch (ctx.operator) {
+            .@"and", .@"or" => return try self.makeBadTypeReport(
+                .{ .direct = actual_region },
+                &.{D.bytes("I'm having trouble with this bool operation.")},
                 &.{
-                    D.bytes("Note:").withAnnotation(.underline),
-                    D.bytes("Roc does not have \"truthiness\". You must convert values to bools yourself."),
+                    D.bytes("Both sides of"),
+                    D.bytes(op_str).withAnnotation(.inline_code),
+                    D.bytes("must be"),
+                    D.bytes("Bool").withAnnotation(.inline_code),
+                    D.bytes("values, but the"),
+                    D.bytes(side_str),
+                    D.bytes("side is:"),
                 },
-            },
-        );
+                types.actual_snapshot,
+                &.{
+                    &.{
+                        D.bytes("Note:").withAnnotation(.underline),
+                        D.bytes("Roc does not have \"truthiness\". You must convert values to bools yourself."),
+                    },
+                },
+            ),
+            .plus, .minus, .times, .div, .rem, .div_trunc => return try self.makeBadTypeReport(
+                .{ .direct = actual_region },
+                &.{
+                    D.bytes("I'm having trouble with this"),
+                    D.bytes(op_str).withAnnotation(.binary_operator),
+                    D.bytes("operation."),
+                },
+                &.{
+                    D.bytes("The other side of"),
+                    D.bytes(op_str).withAnnotation(.binary_operator),
+                    D.bytes("is a number, so the"),
+                    D.bytes(side_str),
+                    D.bytes("side must be a number too, but it is:"),
+                },
+                types.actual_snapshot,
+                &.{},
+            ),
+        }
     }
 
     /// Build a report for invalid try operator expression
@@ -2224,6 +2264,14 @@ pub const ReportBuilder = struct {
         const actual_arg_type = types.actual_snapshot;
         const expected_arg_type = types.expected_snapshot;
 
+        var var_hint: [9]Doc = undefined;
+        var var_hints: [1][]const Doc = undefined;
+        const hints: []const []const Doc = if (self.sharedVarCallee(ctx.callee_var)) |var_ident| blk: {
+            var_hint = varNotGeneralizedHint(var_ident);
+            var_hints[0] = &var_hint;
+            break :blk &var_hints;
+        } else &.{};
+
         if (ctx.fn_name) |fn_name_ident| {
             return try self.makeMismatchReport(
                 .{ .focused = .{
@@ -2245,7 +2293,7 @@ pub const ReportBuilder = struct {
                     D.bytes("argument to be:"),
                 },
                 expected_arg_type,
-                &.{},
+                hints,
             );
         } else {
             return try self.makeMismatchReport(
@@ -2263,9 +2311,33 @@ pub const ReportBuilder = struct {
                     D.bytes("argument to be:"),
                 },
                 expected_arg_type,
-                &.{},
+                hints,
             );
         }
+    }
+
+    /// The name of the mutable variable a call's callee reads, when the
+    /// program reads it more than once: its uses share its one type, so
+    /// another use may be what gave this call's parameter the type it has.
+    fn sharedVarCallee(self: *Self, callee_var: ?CIR.Pattern.Idx) ?Ident.Idx {
+        const binder = callee_var orelse return null;
+        if (!var_uses.hasSeveralReads(&self.can_ir.store, binder)) return null;
+        return self.can_ir.store.patternView(binder).var_assign.get(.ident);
+    }
+
+    /// Why every use of the mutable variable `ident` shares one type.
+    fn varNotGeneralizedHint(ident: Ident.Idx) [9]Doc {
+        return .{
+            D.bytes("Hint:").withAnnotation(.emphasized),
+            D.ident(ident).withAnnotation(.inline_code),
+            D.bytes("is a mutable variable, and a mutable variable is never generalized, even when it holds a function, so every use of"),
+            D.ident(ident).withAnnotation(.inline_code),
+            D.bytes("shares one type. If it doesn't need to be reassigned, defining it without"),
+            D.bytes("var").withAnnotation(.inline_code),
+            D.bytes("(and without the"),
+            D.bytes("$").withAnnotation(.inline_code),
+            D.bytes("in its name) gives each use its own type."),
+        };
     }
 
     /// Build a report for two operands of one call whose types conflict with
@@ -2407,7 +2479,7 @@ pub const ReportBuilder = struct {
 
             const expected_type = try report.addOwnedString(try self.getFormattedString(types.expected_snapshot));
 
-            try report.document.addText("But the nominal type needs it to one of:");
+            try report.document.addText("But the nominal type needs it to be one of:");
             try report.document.addLineBreaks(2);
             try report.document.addCodeBlock(expected_type);
 
@@ -2862,7 +2934,7 @@ pub const ReportBuilder = struct {
         const types_store = &self.module_env.types;
         const failed_fn = types_store.resolveVar(data.fn_var).var_;
         for (self.module_env.for_loop_dispatch_plans.items()) |plan| {
-            if (types_store.resolveVar(@fromBackingInt(@intCast(plan.iter_fn_var))).var_ != failed_fn) continue;
+            if (!types_store.callableHasRoot(@fromBackingInt(@intCast(plan.iter_fn_var)), failed_fn)) continue;
             const nominal = types_store.resolveVar(data.dispatcher_var).desc.content.unwrapNominalType() orelse return false;
             return nominal.ident.ident_idx.eql(self.module_env.idents.builtin_stream);
         }
@@ -3092,10 +3164,29 @@ pub const ReportBuilder = struct {
             }, self, &report, &report.headline);
         }
 
-        const snapshot_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
-
         try self.addConstraintFailureHighlight(&report, data.owner_region, data.fn_region);
 
+        if (data.derive_blocker) |blocker| {
+            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker);
+            switch (blocker.kind) {
+                .missing_method => {
+                    const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
+                    try report.document.addLineBreaks(2);
+                    try D.renderSlice(&.{
+                        D.bytes("Hint:").withAnnotation(.emphasized),
+                        D.bytes("For this to work,"),
+                        D.bytes(blocker_str).withAnnotation(.inline_code),
+                        D.bytes("would need to have a method named"),
+                        D.ident(data.method_name).withAnnotation(.inline_code),
+                        D.bytes("associated with it in its type's declaration."),
+                    }, self, &report);
+                },
+                .function => {},
+            }
+            return report;
+        }
+
+        const snapshot_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
         try D.renderSlice(&.{
             D.bytes("The value's type, which does not have a method named "),
             D.ident(data.method_name).withAnnotation(.inline_code).withNoPrecedingSpace(),
@@ -3180,6 +3271,49 @@ pub const ReportBuilder = struct {
         }
 
         return report;
+    }
+
+    /// Explain that the type `outer_snapshot` derives `method_name` from the
+    /// types it contains, and show the contained type that keeps the
+    /// derivation from being built. Ends after the code block showing it.
+    fn addDeriveBlockerExplanation(
+        self: *Self,
+        report: *Report,
+        outer_snapshot: SnapshotContentIdx,
+        method_name: Ident.Idx,
+        blocker: DeriveBlocker,
+    ) Allocator.Error!void {
+        const outer_is_nominal = switch (self.snapshots.?.getContentUnwrapAlias(outer_snapshot)) {
+            .structure => |flat| flat == .nominal_type,
+            .flex, .rigid, .alias, .recursive, .err => false,
+        };
+        const outer_str = try report.addOwnedString(try self.getFormattedString(outer_snapshot));
+        const subject = if (outer_is_nominal)
+            D.bytes(outer_str).withAnnotation(.inline_code)
+        else
+            D.bytes("This type");
+        const method_and_combination = [_]D{
+            subject,
+            D.bytes("gets its"),
+            D.ident(method_name).withAnnotation(.inline_code),
+            D.bytes("method by combining the"),
+            D.ident(method_name).withAnnotation(.inline_code),
+            D.bytes("methods of the types it contains, but it contains"),
+        };
+        switch (blocker.kind) {
+            .missing_method => try D.renderSlice(&(method_and_combination ++ [_]D{
+                D.bytes("this type, which does not have a method named "),
+                D.ident(method_name).withAnnotation(.inline_code).withNoPrecedingSpace(),
+                D.bytes(":").withNoPrecedingSpace(),
+            }), self, report),
+            .function => try D.renderSlice(&(method_and_combination ++ [_]D{
+                D.bytes("this function type, and functions can't be"),
+                D.bytes(if (method_name.eql(self.can_ir.idents.is_eq)) "compared for equality:" else "hashed:"),
+            }), self, report),
+        }
+        const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
+        try report.document.addLineBreaks(2);
+        try report.document.addCodeBlock(blocker_str);
     }
 
     /// Build a report for a static dispatch whose receiver's type is a type
@@ -3846,6 +3980,10 @@ pub const ReportBuilder = struct {
             }
         }
 
+        if (data.derive_blocker) |blocker| {
+            try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, self.can_ir.idents.is_eq, blocker);
+        }
+
         return report;
     }
 
@@ -3998,12 +4136,54 @@ pub const ReportBuilder = struct {
         return report;
     }
 
+    /// A string literal and a number literal were passed to two calls to one
+    /// mutable variable, which has one type, so the literals must share it.
+    fn buildSharedLiteralThroughVar(
+        self: *Self,
+        data: UndeterminedType,
+        through_var: UndeterminedType.ThroughVar,
+    ) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        const this_literal: []const u8, const other_literal: []const u8 = switch (data.subject) {
+            .string_literal_shared_with_number => .{ "string literal", "number literal" },
+            .number_literal_shared_with_string => .{ "number literal", "string literal" },
+            .number_literal, .string_literal, .value => unreachable, // buildUndeterminedType delegates only shared-literal subjects here
+        };
+        try D.renderSliceInto(&.{
+            D.bytes("This"),
+            D.bytes(this_literal),
+            D.bytes("and a"),
+            D.bytes(other_literal),
+            D.bytes("are both passed to"),
+            D.ident(through_var.ident).withAnnotation(.inline_code),
+            D.bytes(", so they must have the same type, and nothing in this program determines a type that can be both.").withNoPrecedingSpace(),
+        }, self, &report, &report.headline);
+
+        try self.addSourceHighlightRegion(&report, data.region);
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes("The"),
+            D.bytes(other_literal),
+            D.bytes("is passed to"),
+            D.ident(through_var.ident).withAnnotation(.inline_code),
+            D.bytes("here:"),
+        }, self, &report);
+        try report.document.addLineBreaks(2);
+        try self.addSourceHighlightRegion(&report, through_var.other_literal_region);
+        try report.document.addLineBreak();
+
+        try D.renderSlice(&varNotGeneralizedHint(through_var.ident), self, &report);
+        return report;
+    }
+
     /// A string literal and a number literal must have the same type, and
     /// nothing in the program says which type that is.
     fn buildUndeterminedSharedLiteralType(
         self: *Self,
         data: UndeterminedType,
     ) Allocator.Error!Report {
+        if (data.through_var) |through_var| return self.buildSharedLiteralThroughVar(data, through_var);
         var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         const headline: []const u8 = switch (data.subject) {
@@ -4469,6 +4649,91 @@ pub const ReportBuilder = struct {
 
         try report.document.addReflowingText("Use the format's error type in each parser operation, translating custom domain errors explicitly.");
 
+        return report;
+    }
+
+    /// What a row variable of `kind` stands for.
+    fn rowKindRest(kind: problem_mod.RowKind) []const u8 {
+        return switch (kind) {
+            .record => "the rest of a record's fields",
+            .tag_union => "the rest of a tag union's tags",
+        };
+    }
+
+    fn rowKindTypeName(kind: problem_mod.RowKind) []const u8 {
+        return switch (kind) {
+            .record => "record",
+            .tag_union => "tag union",
+        };
+    }
+
+    /// Explain that a row variable can only be a row of its kind, after a
+    /// mismatch it refused. When the relation already settled the variable to a type of its kind,
+    /// the types shown say everything, and nothing is added.
+    fn appendRowKindRefusal(self: *Self, report: *Report, refusal: problem_mod.RowKindRefusal) Allocator.Error!void {
+        switch (self.snapshots.?.getContent(refusal.variable)) {
+            .flex, .rigid => {},
+            .alias, .structure, .recursive, .err => return,
+        }
+        const variable = try report.addOwnedString(try self.getFormattedString(refusal.variable));
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{
+            D.bytes(variable).withAnnotation(.inline_code),
+            D.bytes("stands for"),
+            D.bytes(rowKindRest(refusal.kind)),
+            D.bytes(", so it can only be a").withNoPrecedingSpace(),
+            D.bytes(rowKindTypeName(refusal.kind)),
+            D.bytes("type."),
+        }, self, report);
+    }
+
+    fn buildRowKindTypeArgumentReport(self: *Self, data: problem_mod.RowKindTypeArgument) Allocator.Error!Report {
+        const type_name = if (self.import_mapping.get(data.type_name)) |display_ident| display_ident else data.type_name;
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        try D.renderSliceInto(&.{D.bytes("This type argument can't be used here.")}, self, &report, &report.headline);
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        const argument = try report.addOwnedString(try self.getFormattedString(data.argument));
+        const type_name_text = try report.addOwnedString(self.module_env.getIdent(type_name));
+        try D.renderSlice(&.{
+            D.bytes(type_name_text).withAnnotation(.inline_code),
+            D.bytes("uses this argument as"),
+            D.bytes(rowKindRest(data.kind)),
+            D.bytes(", so it has to be a").withNoPrecedingSpace(),
+            D.bytes(rowKindTypeName(data.kind)),
+            D.bytes("type."),
+            D.bytes(argument).withAnnotation(.inline_code),
+            D.bytes("is not a"),
+            D.bytes(rowKindTypeName(data.kind)),
+            D.bytes("type."),
+        }, self, &report);
+        return report;
+    }
+
+    fn buildRowKindConflictReport(self: *Self, data: problem_mod.RowKindConflict) Allocator.Error!Report {
+        const other_kind: problem_mod.RowKind = switch (data.kind) {
+            .record => .tag_union,
+            .tag_union => .record,
+        };
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
+        errdefer report.deinit();
+        const variable = try report.addOwnedString(try self.getFormattedString(data.variable));
+        try D.renderSliceInto(&.{
+            D.bytes(variable).withAnnotation(.inline_code),
+            D.bytes("can't be the rest of both a tag union and a record."),
+        }, self, &report, &report.headline);
+        try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
+        try report.document.addLineBreak();
+        try D.renderSlice(&.{
+            D.bytes("It is already used as"),
+            D.bytes(rowKindRest(other_kind)),
+            D.bytes(", so it can't also be").withNoPrecedingSpace(),
+            D.bytes(switch (data.kind) {
+                .record => "the rest of this record's fields.",
+                .tag_union => "the rest of this tag union's tags.",
+            }),
+        }, self, &report);
         return report;
     }
 
@@ -6924,11 +7189,25 @@ pub const ReportBuilder = struct {
             return report;
         }
 
-        try D.renderSlice(&.{
-            D.bytes("The"),
-            D.bytes("crash").withAnnotation(.keyword),
-            D.bytes("happened with this message:"),
-        }, self, &report);
+        if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // crashed, so show the crash after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
+        } else {
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("crash").withAnnotation(.keyword),
+                D.bytes("happened with this message:"),
+            }, self, &report);
+        }
         try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(owned_message);
 
@@ -6937,13 +7216,19 @@ pub const ReportBuilder = struct {
 
     /// Build a report for compile-time expect failure
     fn buildComptimeExpectFailedReport(self: *Self, data: ComptimeExpectFailed) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Expect Failed", "This expect failed during compile-time evaluation.", .runtime_error, .source);
+        // The headline names what the first snippet shows.
+        const headline = if (data.origin != null or data.failure_region != null)
+            "This definition failed an expect during compile-time evaluation."
+        else
+            "This expect failed during compile-time evaluation.";
+        var report = try Report.init(self.gpa, "Compile Time Expect Failed", headline, .runtime_error, .source);
         errdefer report.deinit();
         const owned_message = try report.addOwnedString(
             self.problems.getExtraString(data.message),
         );
 
-        // Add source region highlighting - shows the expect expression with syntax highlighting
+        // The expect itself, or the definition whose evaluation failed it when
+        // the expect is outside that definition's source.
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreaks(2);
         if (data.origin) |origin| {
@@ -6960,6 +7245,18 @@ pub const ReportBuilder = struct {
                 origin_docs[1],
                 D.bytes("with this message:"),
             }, self, &report);
+        } else if (data.failure_region) |failure_region| {
+            // The definition called a function of this module whose body
+            // failed the expect, so show the expect after the definition.
+            try D.renderSlice(&.{
+                D.bytes("The"),
+                D.bytes("expect").withAnnotation(.keyword),
+                D.bytes("failed here:"),
+            }, self, &report);
+            try report.document.addLineBreak();
+            try self.addSourceRegionOf(&report.document, failure_region, .error_highlight);
+            try report.document.addLineBreak();
+            try D.renderSlice(&.{D.bytes("with this message:")}, self, &report);
         } else {
             try D.renderSlice(&.{
                 D.bytes("The"),
