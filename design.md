@@ -3919,7 +3919,12 @@ before it live. Procedure arguments, which the prologue writes, and locals in
 deferred string-match captures, which the backend materializes outside the
 statements that access them, keep their activation lifetime. So does a
 dynamic local's slot, which holds an address the backend sets outside the
-statements that access the local.
+statements that access the local, and so does a dynamic local's metadata:
+its descriptor, and an open row's field positions and rest descriptor. Every
+access of the dynamic local reads its metadata, which the statement does not
+name as an operand. `lir.DynMetadata` is the one inventory of those reads,
+and every backend that reuses storage by LIR liveness keeps the storage of
+each local it lists for the whole procedure, sharing it with no other value.
 
 The operands of a `str_from_parts` concatenation are copied into one array per
 procedure, sized for the procedure's largest concatenation, which the value
