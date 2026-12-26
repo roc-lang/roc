@@ -2478,6 +2478,10 @@ fn rereadCandidate(
     };
 }
 
+/// A direct call that returns the unit `projection` takes out of a field, on
+/// the outcomes that restitute the argument. The solve ends the field's
+/// observations at the restoring edges of every receipt, so a solve commits
+/// only when each receipt's projection is the take its edges undo.
 const FieldRestitution = struct {
     call_arg: CallArg,
     projection: LIR.CFStmtId,
@@ -5391,6 +5395,11 @@ pub fn compute(
     defer deferred_takes.deinit(gpa);
     var declined_takes = std.AutoHashMapUnmanaged(u32, void).empty;
     defer declined_takes.deinit(gpa);
+    // The reads of the container being solved whose call's receipt was
+    // declined because the read is no take (see `FieldRestitution`), keyed by
+    // the read's statement.
+    var declined_receipts = collections.DenseMap(LIR.CFStmtId, void).init(gpa);
+    defer declined_receipts.deinit();
     var held_views = std.AutoHashMapUnmanaged(u32, void).empty;
     defer held_views.deinit(gpa);
     // Per read of the container being solved: the earlier read of the same
@@ -5991,6 +6000,7 @@ pub fn compute(
                     try view_demand.append(gpa, demanded);
                 }
                 declined_takes.clearRetainingCapacity();
+                declined_receipts.clearRetainingCapacity();
                 declined_reps.clearRetainingCapacity();
                 reread_sites.clearRetainingCapacity();
                 const order: RereadOrder = .{ .store = store, .reads = candidate.reads.items };
@@ -6143,7 +6153,12 @@ pub fn compute(
                         // result is refined by the explicit alias/discriminant/switch
                         // continuation. This is a total syntactic/metadata boundary:
                         // unsupported continuations simply keep the ordinary schedule.
+                        // The binding must also have exactly one definition: a
+                        // binding defined elsewhere too can reach the call holding
+                        // another value, which must not refill this field.
                         if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        if (solution.multiple_definitions.isSet(@backingInt(read.target)) or solution.isJoinParam(read.target)) continue;
+                        if (declined_receipts.contains(read.stmt)) continue;
                         // A representative's rereads read its binding, so a
                         // checked call must hand a unit it restores back to
                         // that binding, not to this container's field.
@@ -6579,6 +6594,15 @@ pub fn compute(
                         try declined_takes.put(gpa, @backingInt(read.target), {});
                         declined_any = true;
                     }
+                    // A receipt's read that is no take leaves the field in the
+                    // container, so its call returns nothing to it, and the
+                    // observations past the call must be visible again.
+                    for (field_restitutions.items) |receipt| {
+                        const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                        if (kind.consuming and (solved_mask & receipt.field_mask) == receipt.field_mask) continue;
+                        try declined_receipts.put(receipt.projection, {});
+                        declined_any = true;
+                    }
                     // A representative that is no take leaves the field in the
                     // container, where its rereads must read it.
                     for (reread_rep.items) |reread| {
@@ -6748,8 +6772,8 @@ pub fn compute(
                     }
                 }
                 for (field_restitutions.items) |receipt| {
-                    if ((receipt.field_mask & taken_mask) == 0) continue;
-                    if (!(read_kinds.get(receipt.projection) orelse continue).consuming) continue;
+                    const kind = read_kinds.get(receipt.projection) orelse dismantleInvariant("ARC dismantle lost a receipt's projection");
+                    if (!kind.consuming or (taken_mask & receipt.field_mask) != receipt.field_mask) dismantleInvariant("ARC dismantle committed a receipt whose read is no take");
                     const slot = try result.field_restitution_args.getOrPut(gpa, receipt.call_arg);
                     if (slot.found_existing) {
                         if (slot.value_ptr.place.root != local or

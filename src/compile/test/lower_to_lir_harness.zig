@@ -202,6 +202,10 @@ pub const LirLoweringOptions = struct {
     /// enable: ARC mode specialization, scoped GVN, pure sinking, tag
     /// reachability, thread-confined counts and immortal string literals.
     optimized_lir: bool = false,
+    /// Use the LIR settings particular to `--opt=dev`: ownership signatures
+    /// independent of caller demand, stable site code keys and a zero `Dict`
+    /// seed, without uniqueness proofs, box reuse or branch expectations.
+    dev_lir: bool = false,
     /// Include backend symbol identities, which the compact LIR printer omits.
     dump_proc_identities: bool = false,
     prove_ranges: bool = false,
@@ -1285,8 +1289,13 @@ fn loweringTarget(opts: LirLoweringOptions) lir.CheckedPipeline.TargetConfig {
         .inline_mode = opts.inline_mode,
         .spec_constr_clone_inlining = opts.spec_constr_clone_inlining,
         .spec_constr_call_pattern_copies = opts.spec_constr_call_pattern_copies,
-        .prove_uniqueness = true,
+        .prove_uniqueness = !opts.dev_lir,
         .specialize_arc_modes = opts.optimized_lir,
+        .owned_proc_signatures = opts.dev_lir,
+        .site_code_keys = opts.dev_lir,
+        .zero_dict_seed = opts.dev_lir,
+        .reuse_boxes = !opts.dev_lir,
+        .reads_branch_expectations = !opts.dev_lir,
         .scoped_gvn = opts.optimized_lir,
         .sink_pure = opts.optimized_lir,
         .tag_reachability = opts.optimized_lir,
