@@ -274,6 +274,7 @@ DOES NOT EXIST - fuzz_crash_023.md:191:2:191:14
 TYPE MISMATCH - fuzz_crash_023.md:70:5:70:8
 TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
 TYPE MISMATCH - fuzz_crash_023.md:101:3:101:8
+TYPE MISMATCH - fuzz_crash_023.md:101:11:101:16
 TYPE MISMATCH - fuzz_crash_023.md:84:2:84:2
 TOO FEW ARGS - fuzz_crash_023.md:155:2:157:3
 TYPE MISMATCH - fuzz_crash_023.md:167:3:167:3
@@ -1125,6 +1126,32 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "fuzz_crash_023.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
+			(line-break)
+			(reflow "Other code expects this to have the type:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
+	(report
+		(severity runtime_error)
+		(title "Type Mismatch")
+		(region (start 101 11) (end 101 16))
+		(headline
+			(reflow "This string literal is being used where a non-string type is needed."))
+		(document
+			(source-region (file "fuzz_crash_023.md") (start 101 11) (end 101 16) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)
@@ -2415,132 +2442,22 @@ expect {
 			(ty-apply (name "Maybe") (local)
 				(ty-rigid-var-lookup (ty-rigid-var (name "a"))))))
 	(s-expect
-		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_0"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect # Comment after expect keyword
-	blah == 1")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1245)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_0")))))))))))
+		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-expect
 		(e-block
-			(s-var
-				(p-var-assign (ident "#expect_slot_1"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_2"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(s-var
-				(p-var-assign (ident "#expect_slot_3"))
-				(e-nominal-external
-					(builtin)
-					(e-tag (name "Err")
-						(args
-							(e-empty_record)))))
-			(e-if
-				(if-branches
-					(if-branch
-						(e-block
-							(s-let
-								(p-assign (ident "foo"))
-								(e-num (value "1")))
-							(s-let
-								(p-assign (ident "blah"))
-								(e-num (value "1")))
-							(e-block
-								(s-let
-									(p-assign (ident "#expect_value_2"))
-									(e-method-eq (negated "false")
-										(lhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_0"))
-													(e-lookup-local
-														(p-assign (ident "blah"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_1"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_0")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_0")))))
-										(rhs
-											(e-block
-												(s-let
-													(p-assign (ident "#expect_value_1"))
-													(e-lookup-local
-														(p-assign (ident "foo"))))
-												(s-reassign
-													(p-var-assign (ident "#expect_slot_2"))
-													(e-nominal-external
-														(builtin)
-														(e-tag (name "Ok")
-															(args
-																(e-lookup-local
-																	(p-assign (ident "#expect_value_1")))))))
-												(e-lookup-local
-													(p-assign (ident "#expect_value_1")))))))
-								(s-reassign
-									(p-var-assign (ident "#expect_slot_3"))
-									(e-nominal-external
-										(builtin)
-										(e-tag (name "Ok")
-											(args
-												(e-lookup-local
-													(p-assign (ident "#expect_value_2")))))))
-								(e-lookup-local
-									(p-assign (ident "#expect_value_2")))))
-						(e-nominal-external
-							(builtin)
-							(e-tag (name "True")))))
-				(if-else
-					(e-expect-err (snippet "expect {
-	foo = 1 # This should work too
-	blah = 1
-	blah == foo
-}")
-						(e-list
-							(elems
-								(e-call (constraint-fn-var 1265)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_1"))))
-								(e-call (constraint-fn-var 1268)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_2"))))
-								(e-call (constraint-fn-var 1272)
-									(e-lookup-associated-resolved (source "Str.inspect") (builtin))
-									(e-lookup-local
-										(p-var-assign (ident "#expect_slot_3"))))))))))))
+			(s-let
+				(p-assign (ident "foo"))
+				(e-num (value "1")))
+			(s-let
+				(p-assign (ident "blah"))
+				(e-num (value "1")))
+			(e-method-eq (negated "false")
+				(lhs
+					(e-lookup-local
+						(p-assign (ident "blah"))))
+				(rhs
+					(e-lookup-local
+						(p-assign (ident "foo"))))))))
 ~~~
 # TYPES
 ~~~clojure

@@ -61,6 +61,13 @@ jobs:
       - name: Replay the fuzz corpus
         run: zig build run-test-fuzz-corpus
 
+      # Checks every snapshot program and a fixed set of generated ones with
+      # ground type sharing on and off, and requires the same reports and types
+      # (design.md "Shared Ground Types").
+      - name: Check programs with ground type sharing on and off
+        if: ${{ inputs.full-run }}
+        run: zig build run-test-ground-sharing-differential
+
   # Links every fuzz executable with system AFL++ and the GNU target.
   # PR CI links only the cheap targets (ci_manager.yml `fuzz-link-check`).
   # The other targets compile the whole compiler, so link them one at a time

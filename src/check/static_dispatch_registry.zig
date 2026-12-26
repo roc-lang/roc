@@ -76,6 +76,10 @@ pub const ProcedureTemplateLookup = struct {
 pub const PromotedProcedureTemplateEntry = struct {
     pattern: CIR.Pattern.Idx,
     template: canonical.ProcedureTemplateRef,
+    /// The procedure's source name, `<enclosing>.<binder>` (design.md
+    /// "Procedure Source Names"), which checking records once it has found
+    /// the procedure declaring it.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 fn templateEntryOrder(e: ProcedureTemplateLookupEntry, key: CIR.Def.Idx) std.math.Order {
@@ -2844,7 +2848,11 @@ fn sourceCallableHasEqualityShape(
     const func = resolved.desc.content.unwrapFunc() orelse return false;
     const args = store.sliceVars(func.args);
     if (args.len != 2) return false;
-    if (store.resolveVar(args[0]).var_ != store.resolveVar(args[1]).var_) return false;
+    // The operands have one type, which their classes need not show: equal
+    // types can be separate classes (design.md "Class Comparisons").
+    const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
+    const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
+    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }

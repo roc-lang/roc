@@ -99,6 +99,18 @@ pub const Var = enum(u32) {
     }
 };
 
+/// Whether `a` and `b` are the same occurrence of a type: one variable, not
+/// only two in one class (design.md "Class Comparisons").
+pub fn sameOccurrence(a: Var, b: Var) bool {
+    return a == b;
+}
+
+/// Whether `a` was created after `b`. A store numbers its variables in the
+/// order it creates them.
+pub fn createdAfter(a: Var, b: Var) bool {
+    return @backingInt(a) > @backingInt(b);
+}
+
 /// A mapping from polymorphic type variables to concrete type variables
 pub const VarMap = std.hash_map.HashMap(Var, Var, std.hash_map.AutoContext(Var), 80);
 
@@ -206,9 +218,9 @@ pub const DescriptorFlags = packed struct(u16) {
     /// preserve it), and so does a frozen replay copy, which stands for a
     /// fresh instance (design.md "Concrete dispatch replay").
     pub fn copied(self: DescriptorFlags) DescriptorFlags {
-        // A rigid an annotation wrote as both a record's and a tag union's
-        // `..` is rejected, the tag row blamed (`validateSettledValueRows`),
-        // so its copies are record rows.
+        // A rigid that is both a record's and a tag union's `..` is reported
+        // (`Check.requireAnnotatedRowExtKind`, `validateSettledValueRows`),
+        // and its copies are record rows.
         return .{
             .nominal_backing_structure = self.nominal_backing_structure,
             .host_fixed_row = self.host_fixed_row,

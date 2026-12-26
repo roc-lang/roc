@@ -83,6 +83,14 @@ pub const record_field_release_test = TestSpec{
     .description = "Regression test: a record's field is released right after its last read, not at the record's last read",
 };
 
+/// A returned record that stores a value both directly and inside a nested
+/// record keeps the nested record's other fields.
+pub const result_shares_nested_part_test = TestSpec{
+    .roc_file = "test/fx/result_shares_nested_part.roc",
+    .io_spec = "1>{ name: \"Sam+1+2+3\", rival: \"Sam+1+2\", tag: (\"Sam+1+2+3\", \"level 3\") }|1>{ a: { x: 1, y: 2 }, b: 100, c: { p: { x: 1, y: 2 }, q: 7 } }|1>{ a: { x: 0, y: 0 }, b: 0, c: { p: { x: 1, y: 2 }, q: 7 } }",
+    .description = "Regression test: a returned record stores a value directly and inside a nested record",
+};
+
 /// A tail call that passes a constant list for an argument keeps the count of
 /// the list the caller passed.
 pub const constant_loop_argument_test = TestSpec{
@@ -178,6 +186,11 @@ pub const io_spec_tests = [_]TestSpec{
         .roc_file = "test/fx/boxy_boxable_field_take.roc",
         .io_spec = "0<seed|1>unique: seed tag 2|1>shared: seed kept tag 1 seed kept tag 2|1>items only: 2|1>tag only: seed taken tag|1>nested: seed inner/1 1|1>payload: 3 0|1>plain: seed plain 2",
         .description = "Generic functions move fields and tag payloads out of slots that are recursion boxes, releasing the boxes",
+    },
+    .{
+        .roc_file = "test/fx/pattern_in_parentheses.roc",
+        .io_spec = "1>parameter: 6|1>branch: 1 14|1>loop: 6|1>top level: 9",
+        .description = "A single pattern in parentheses is just that pattern",
     },
     .{
         .roc_file = "test/fx/var_reassign_in_nested_block_expr.roc",
