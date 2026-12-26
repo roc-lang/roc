@@ -41037,7 +41037,7 @@ const BodyContext = struct {
             const view = &self.builder.moduleViews()[candidate.view];
             const root = view.compile_time_roots.root(candidate.root);
             const argument = root.literal_argument orelse Common.invariant("a literal argument root index entry named a root that converts no literal");
-            const root_ty = try self.closedCheckedMonoOf(view, argument.ty);
+            const root_ty = try self.literalArgumentRootMono(view, argument);
             if (root_ty != ty and !try self.typeStore().typeEql(self.nameStore(), root_ty, ty)) continue;
             return switch (root.payload) {
                 .const_node => |stored| failedRootMessage(view, stored),
@@ -52916,10 +52916,12 @@ const BodyContext = struct {
     /// A sealed root's type still names the variables no use fixes
     /// (design.md "Literal Arguments"); each takes the one type Monotype
     /// gives an unresolved checked variable, as it does in the root's own
-    /// request and in every reading body's relation freeze. Any other root's
-    /// type is closed.
+    /// request and in every reading body's relation freeze. An uncommitted
+    /// tag tail in a root's type, as in that of a constant a tag pattern
+    /// takes apart, is likewise the empty tag union: the root is evaluated at
+    /// its own type, which no use lifts. Any other root's type is closed.
     fn literalArgumentRootMono(self: *BodyContext, view: ModuleView, argument: checked.LiteralArgumentRoot) Allocator.Error!Type.TypeId {
-        if (argument.sealed) return try self.lowerTypeFromView(view, argument.ty);
+        if (argument.sealed or !try view.types.rootIsClosed(argument.ty)) return try self.lowerTypeFromView(view, argument.ty);
         return try self.closedCheckedMonoOf(view, argument.ty);
     }
 
