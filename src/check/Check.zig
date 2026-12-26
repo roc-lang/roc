@@ -58534,13 +58534,19 @@ fn dispatchCollectRow(
     while (true) {
         const resolved = self.types.resolveVar(tail_var);
         if (dispatchVarInList(seen.items, resolved.var_)) return .{ .kind = .open, .var_ = resolved.var_ };
-        if (seen.items.len != 0 and self.types.classLogOpen()) try self.size_memo_row_parts.insert(resolved.var_);
         try seen.append(self.gpa, resolved.var_);
         switch (resolved.desc.content) {
             .structure => |flat| switch (flat) {
-                .empty_record => if (is_record) return .{ .kind = .closed, .var_ = resolved.var_ },
-                .empty_tag_union => if (!is_record) return .{ .kind = .closed, .var_ = resolved.var_ },
+                .empty_record => if (is_record) {
+                    try self.noteMeasuredRowPart(resolved.var_);
+                    return .{ .kind = .closed, .var_ = resolved.var_ };
+                },
+                .empty_tag_union => if (!is_record) {
+                    try self.noteMeasuredRowPart(resolved.var_);
+                    return .{ .kind = .closed, .var_ = resolved.var_ };
+                },
                 .record => |record| if (is_record) {
+                    if (seen.items.len > 1) try self.noteMeasuredRowPart(resolved.var_);
                     const slice = self.types.getRecordFieldsSlice(record.fields);
                     for (slice.items(.name), slice.items(.presence)) |name, presence| {
                         try entries.append(self.gpa, .{ .name = name, .presence = presence });
@@ -58549,6 +58555,7 @@ fn dispatchCollectRow(
                     continue;
                 },
                 .tag_union => |tag_union| if (!is_record) {
+                    if (seen.items.len > 1) try self.noteMeasuredRowPart(resolved.var_);
                     const slice = self.types.getTagsSlice(tag_union.tags);
                     for (slice.items(.name), slice.items(.args)) |name, arg_range| {
                         try entries.append(self.gpa, .{ .name = name, .args = arg_range });
@@ -58633,6 +58640,12 @@ fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResu
     return .{ .acyclic = measures.items[0] };
 }
 
+/// Note a class a row's measure takes in without counting it as a part: a
+/// further row, or the empty row that closes it.
+fn noteMeasuredRowPart(self: *Self, part: Var) Allocator.Error!void {
+    if (self.types.classLogOpen()) try self.size_memo_row_parts.insert(part);
+}
+
 /// Bring the measures `dispatchReceiverSize` keeps up to date with the types.
 /// While the type store logs changes, a measured class that changed is
 /// measured again from its parts: when its measure is the same, so is every
@@ -58645,8 +58658,12 @@ fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
         .current => break true,
         .stale => break false,
         .changed => |changed| {
-            if (self.size_memo_row_parts.contains(changed) and !self.types.endsRow(changed)) break false;
+            const closes_row = self.types.endsRow(changed);
+            const row_part = self.size_memo_row_parts.contains(changed);
+            if (row_part and !closes_row) break false;
             const former = self.scratch_size_memo.fetchRemove(changed) orelse continue;
+            // A row counts its open tail and not the empty row that closes it.
+            if (closes_row and !row_part) break false;
             switch (try self.dispatchReceiverSize(changed)) {
                 .cyclic => break false,
                 .acyclic => |measure| if (!std.meta.eql(measure, former.value.done)) break false,

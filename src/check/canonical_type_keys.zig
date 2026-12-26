@@ -815,13 +815,16 @@ const SourceAdapter = struct {
         while (tail) |tail_var| {
             const resolved = self.store.resolveVar(tail_var);
             if (try self.ext_seen.getOrPush(resolved.var_) != null) break;
-            if (self.parts_read) |*parts| try parts.insert(resolved.var_);
             if (std.meta.activeTag(resolved.desc.content) != .structure) break;
             const flat = resolved.desc.content.structure;
             switch (kind) {
                 .record => switch (flat) {
-                    .empty_record => return null,
+                    .empty_record => {
+                        try self.noteRowPart(resolved.var_);
+                        return null;
+                    },
                     .record => |record| {
+                        try self.noteRowPart(resolved.var_);
                         try self.appendRecordFields(record.fields);
                         tail = record.ext;
                     },
@@ -832,9 +835,11 @@ const SourceAdapter = struct {
                         // The row ends here, so no walk visits its tail as a
                         // node of its own.
                         if (resolved.desc.flags.uncommitted_tag_tail) self.saw_uncommitted_tag_tail = true;
+                        try self.noteRowPart(resolved.var_);
                         return null;
                     },
                     .tag_union => |tag_union| {
+                        try self.noteRowPart(resolved.var_);
                         try self.appendTags(tag_union.tags);
                         tail = tag_union.ext;
                     },
@@ -843,6 +848,12 @@ const SourceAdapter = struct {
             }
         }
         return tail;
+    }
+
+    /// Note a part a row's description takes in without listing it as a child.
+    /// A tail that is neither a further row nor empty is a child.
+    fn noteRowPart(self: *SourceAdapter, part: Var) Allocator.Error!void {
+        if (self.parts_read) |*parts| try parts.insert(part);
     }
 
     fn appendRecordFields(self: *SourceAdapter, range: types.RecordField.SafeMultiList.Range) Allocator.Error!void {
