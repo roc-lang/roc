@@ -618,6 +618,17 @@ fn debugBuildsWithSha(target: ResolvedTarget) bool {
     return target.result.cpu.arch == .x86_64 and target.result.os.tag != .macos;
 }
 
+/// Roc's zstd, built without the decoders for formats older than zstd 0.8. A
+/// package never uses those formats, and their decoders ignore the window limit
+/// `unbundle` sets.
+fn zstdDependency(b: *std.Build, target: ResolvedTarget, optimize: OptimizeMode) *Dependency {
+    return b.dependency("zstd", .{
+        .target = target,
+        .optimize = optimize,
+        .@"legacy-support" = @as(usize, 0),
+    });
+}
+
 /// The target for everything that is compiled to run on this machine during
 /// the build: tools, generators and their tests. It is this machine's OS and
 /// ABI at the CPU the default target gets, baseline x86-64 with the Debug
@@ -2693,14 +2704,8 @@ pub fn build(b: *std.Build) void {
     })) catch @panic("OOM");
 
     // We use zstd for `roc bundle` and `roc unbundle` and downloading .tar.zst bundles.
-    const zstd = b.dependency("zstd", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const host_zstd = b.dependency("zstd", .{
-        .target = hostToolTarget(b, optimize),
-        .optimize = optimize,
-    });
+    const zstd = zstdDependency(b, target, optimize);
+    const host_zstd = zstdDependency(b, hostToolTarget(b, optimize), optimize);
 
     const roc_modules = modules.RocModules.create(b, build_options, compiler_identity_file, zstd);
     const compiler_version_module = compiler_version_options.createModule();
@@ -3419,10 +3424,7 @@ pub fn build(b: *std.Build) void {
         // `.debug` too, so only `user_input_options` tells the two apart.
         const release_optimize: OptimizeMode = if (b.user_input_options.contains("optimize")) optimize else .fast;
         // Create a release-specific zstd dependency with release settings
-        const release_zstd = b.dependency("zstd", .{
-            .target = release_target,
-            .optimize = release_optimize,
-        });
+        const release_zstd = zstdDependency(b, release_target, release_optimize);
         const release_exe_result = addMainExe(
             b,
             roc_modules,
@@ -4041,6 +4043,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         configureBackend(echo_native_exe, target);
+        echo_native_exe.root_module.linkLibrary(zstd.artifact("zstd"));
         echo_native_exe.root_module.addImport("build_options", roc_modules.build_options);
         echo_native_exe.root_module.addImport("compile", roc_modules.compile);
         echo_native_exe.root_module.addImport("check", roc_modules.check);
@@ -4889,6 +4892,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    lsp_integration_runner_exe.root_module.linkLibrary(zstd.artifact("zstd"));
     add_tracy(b, roc_modules.build_options, lsp_integration_runner_exe, target, false, flag_enable_tracy);
     lsp_integration_runner_exe.step.dependOn(&write_compiled_builtins.step);
     build_test_lsp_integration_runner_step.dependOn(&lsp_integration_runner_exe.step);
@@ -5850,6 +5854,39 @@ pub fn build(b: *std.Build) void {
             replay.has_side_effects = true;
             run_test_fuzz_corpus_step.dependOn(&replay.step);
         }
+    }
+
+    // Checks every snapshot program and a set of generated ones with ground type
+    // sharing on and off (design.md "Shared Ground Types"). Only full CI runs
+    // and people run it: no other step depends on it.
+    const ground_sharing_differential_exe = b.addExecutable(.{
+        .name = "ground-sharing-differential",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzzing/ground_sharing_differential.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(ground_sharing_differential_exe, target);
+    roc_modules.addAll(ground_sharing_differential_exe);
+    ground_sharing_differential_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    ground_sharing_differential_exe.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    ground_sharing_differential_exe.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
+    ground_sharing_differential_exe.step.dependOn(&write_compiled_builtins.step);
+    const run_test_ground_sharing_differential_step = b.step("run-test-ground-sharing-differential", "Check every snapshot and generated program with ground type sharing on and off and require the same reports and types");
+    if (no_bin) {
+        run_test_ground_sharing_differential_step.dependOn(&ground_sharing_differential_exe.step);
+    } else {
+        const run_ground_sharing_differential = b.addRunArtifact(ground_sharing_differential_exe);
+        run_ground_sharing_differential.setCwd(b.path("."));
+        run_ground_sharing_differential.addArg("--scratch-dir");
+        _ = run_ground_sharing_differential.addOutputDirectoryArg("ground-sharing-differential");
+        run_ground_sharing_differential.addArgs(run_args);
+        run_ground_sharing_differential.addPassthruArgs();
+        // The snapshots it reads are not inputs the Run step hashes.
+        run_ground_sharing_differential.has_side_effects = true;
+        run_test_ground_sharing_differential_step.dependOn(&run_ground_sharing_differential.step);
     }
 
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});
