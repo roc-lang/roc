@@ -869,6 +869,9 @@ pub const Builder = struct {
     comparison_overrides: std.AutoHashMapUnmanaged(ComparisonKey, []const Tables.ScopedOverride) = .empty,
     /// The dictionaries of evidence nodes being built, innermost first.
     open_dictionaries: ?*OpenDictionary = null,
+    /// The dictionary of each evidence node this body has built, for nodes
+    /// their type does not determine.
+    node_dictionaries: std.AutoHashMapUnmanaged(NodeDictionaryKey, Word) = .empty,
     /// Active immutable callable constructions, reserved before capture edges.
     static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
@@ -1160,6 +1163,7 @@ pub const Builder = struct {
         self.entry_locals.deinit(self.allocator);
         self.codec_compositions.deinit(self.allocator);
         self.comparison_overrides.deinit(self.allocator);
+        self.node_dictionaries.deinit(self.allocator);
         self.static_callables.deinit(self.allocator);
         self.join_points.deinit(self.allocator);
         self.join_infos.deinit(self.allocator);
@@ -9057,13 +9061,38 @@ pub const Builder = struct {
         outer: ?*OpenDictionary,
     };
 
+    /// An evidence node's dictionary as the scope a body reads it in names it
+    /// (`nodeDictionary`).
+    const NodeDictionaryKey = struct {
+        module: ModuleIndex,
+        node: static_dispatch.EvidenceNodeId,
+        /// The tuple of the types the environment's variables take, which the
+        /// node's own types name.
+        bound: TypeId,
+        /// The tuple of the types the node's substitution gives.
+        subst: TypeId,
+        /// The callable type the node's method was instantiated at.
+        instantiated: ?TypeId,
+        /// The callable type the dictionary is of.
+        callable: ?TypeId,
+        declaration: ?*Declaration,
+        /// The innermost entered scope and the first a foreign reader sees.
+        scope: ?u32,
+        foreign_scopes: ?usize,
+    };
+
     /// The dictionary of the method evidence node `node_id` selects, adapted
-    /// to `interface` (`dictionaryOfAt`). A method whose evidence leads back
+    /// to `interface` (`dictionaryOfAt`). Recursive dispatches make evidence
+    /// a graph whose paths can far outnumber its nodes, so a body builds each
+    /// node's dictionary once. A node its type determines has no recursive
+    /// evidence, only callables to derive it from
+    /// (`EvidencePass.sealDerivations`). A method whose evidence leads back
     /// to itself holds its own dictionary: at the node a recursive dispatch
     /// repeats, or, where the method is an exact procedure alias, at a node
     /// that selects the alias again at the same types.
     fn nodeDictionary(self: *Builder, node_id: static_dispatch.EvidenceNodeId, interface: ?TypeId) Allocator.Error!Word {
         const node = self.view.view.static_dispatch_plans.evidenceNode(node_id);
+        if (node.determined_by_type) return try self.selectedDictionary(node_id, interface);
         const callable = switch (node.target.kind) {
             .local_proc => try self.instantiationCallable(node.instantiation),
             .procedure, .callable_binding, .structural => interface orelse try self.instantiationCallable(node.instantiation),
@@ -9077,6 +9106,8 @@ pub const Builder = struct {
             };
             return try self.adaptDictionary(.{ .recipe = recipe }, open.callable orelse callable orelse return .{ .recipe = recipe }, callable orelse open.callable.?);
         }
+        const key = try self.nodeDictionaryKey(node_id, node, callable);
+        if (self.node_dictionaries.get(key)) |built| return built;
         var open: OpenDictionary = .{ .module = self.module, .node = node_id, .env = self.env, .callable = callable, .outer = self.open_dictionaries };
         self.open_dictionaries = &open;
         defer self.open_dictionaries = open.outer;
@@ -9085,7 +9116,26 @@ pub const Builder = struct {
             .recipe => |recipe| self.recipes.setSame(reserved, recipe),
             .static => invariant("a method's dictionary has no callable recipe"),
         };
+        try self.node_dictionaries.put(self.allocator, key, dictionary);
         return dictionary;
+    }
+
+    fn nodeDictionaryKey(self: *Builder, node_id: static_dispatch.EvidenceNodeId, node: static_dispatch.EvidenceNode, callable: ?TypeId) Allocator.Error!NodeDictionaryKey {
+        const written = self.view.view.static_dispatch_plans.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        const subst = try self.allocator.alloc(TypeId, written.len);
+        defer self.allocator.free(subst);
+        for (written, subst) |ty, *converted| converted.* = try self.convert(ty);
+        return .{
+            .module = self.module,
+            .node = node_id,
+            .bound = try self.program.store.intern(.{ .tuple = self.env.bound }),
+            .subst = try self.program.store.intern(.{ .tuple = subst }),
+            .instantiated = if (instantiatedCallable(node.instantiation)) |instantiated| try self.convert(instantiated) else null,
+            .callable = callable,
+            .declaration = self.declaration,
+            .scope = self.alias_scopes.innermostSerial(),
+            .foreign_scopes = self.foreign_scopes,
+        };
     }
 
     /// Whether node `node_id` of this body's module selects the method whose

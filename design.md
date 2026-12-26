@@ -11849,10 +11849,16 @@ names it and filled when its own evidence is resolved
 (`EvidencePass.repeatedNode`).
 
 What the repeated dispatch needs can be more than its type says: a derived
-codec's plan, or a method a local procedure implements. Boxy therefore reads a
-recursive node as the node it repeats
-(`StaticDispatchPlanTable.evidenceSource`), and a method's dictionary that is
-needed while it is being built captures itself (`Body.nodeDictionary`).
+codec's plan, or a method a local procedure implements. Where it is not
+(`EvidenceNode.determined_by_type`), sealing makes the recursive node
+`.from_callable`, and Boxy takes its method's dictionaries from their types,
+which gives a method one dictionary however many calls lead to it
+(`Program.dictionaryGraph`). Boxy reads any other recursive node as the node it
+repeats (`StaticDispatchPlanTable.evidenceSource`), and a method's dictionary
+that is needed while it is being built captures itself (`Body.nodeDictionary`).
+Methods that call one another reach a node along a number of paths that grows
+with the factorial of their number, so a body builds each node's dictionary
+once.
 Monotype specializes by type and ends the recursion there: it derives the
 evidence of a recursive node from its callable, which checking proved
 possible before closing the dispatch.

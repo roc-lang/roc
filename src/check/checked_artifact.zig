@@ -16865,7 +16865,8 @@ const EvidencePass = struct {
     /// Finish the derivation contracts and evidence nodes now that every edge
     /// between them is final. Record which contracts reach an enclosing
     /// evidence parameter (`GeneratedCodecDerivation.forwarded`) and which
-    /// nodes their type determines (`EvidenceNode.determined_by_type`), then
+    /// nodes their type determines (`EvidenceNode.determined_by_type`), whose
+    /// recursive dispatches then derive from their callables, and
     /// drop from the plan table each comparison, and each comparison call,
     /// that no site selected or that its type determines.
     fn sealDerivations(self: *EvidencePass) Allocator.Error!void {
@@ -16954,7 +16955,11 @@ const EvidencePass = struct {
         }
 
         for (derivations, 0..) |*derivation, raw| derivation.forwarded = forwards.isSet(raw);
-        for (self.evidence_nodes.items, 0..) |*node, node_index| node.determined_by_type = !undetermined.isSet(node_base + node_index);
+        for (self.evidence_nodes.items, 0..) |*node, node_index| {
+            node.determined_by_type = !undetermined.isSet(node_base + node_index);
+            // The edge's callable says everything the node it repeats does.
+            if (node.determined_by_type and node.nested == .recursive) node.nested = .from_callable;
+        }
         if (derivations.len == self.first_comparison) return;
 
         // A comparison's calls only move toward the front, so both tables

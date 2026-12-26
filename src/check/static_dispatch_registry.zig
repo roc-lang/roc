@@ -1276,9 +1276,11 @@ pub const EvidenceNested = union(enum(u8)) {
     from_callable,
     /// Checking closed a recursive dispatch: this edge restates the
     /// obligation of the node named here, whose evidence reaches this edge,
-    /// so its evidence is that node's. Checking also proved the target's
-    /// evidence params derive from this edge's callable as `from_callable`'s
-    /// do, for a consumer that selects methods by type.
+    /// so its evidence is that node's, which holds more than its type
+    /// determines: sealing makes any other recursive edge `from_callable`.
+    /// Checking also proved the target's evidence params derive from this
+    /// edge's callable as `from_callable`'s do, for a consumer that selects
+    /// methods by type.
     recursive: EvidenceNodeId,
     /// The edge instantiated the scheme of the exact procedure alias the
     /// target was reached through (`EvidenceTargetInstantiation.alias`), and
