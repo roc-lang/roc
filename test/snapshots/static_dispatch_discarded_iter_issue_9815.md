@@ -115,9 +115,9 @@ run = || {
 									(e-tag (name "NoMore")))))))
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 266)
+					(e-call (constraint-fn-var 256)
 						(e-runtime-error (tag "erroneous_value_expr"))
-						(e-call (constraint-fn-var 265)
+						(e-call (constraint-fn-var 255)
 							(e-lookup-external
 								(builtin))
 							(e-typed-int (value "0") (type "U64"))
