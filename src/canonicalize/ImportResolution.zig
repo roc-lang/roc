@@ -221,6 +221,15 @@ fn entryImport(entry: DeferredImportRef) CIR.Import.Idx {
     );
 }
 
+/// Whether two environments are the same module, by content identity where the
+/// module has one.
+fn sameModule(a: *const ModuleEnv, b: *const ModuleEnv) bool {
+    if (a == b) return true;
+    const a_hash = a.contentIdentityHash() orelse return false;
+    const b_hash = b.contentIdentityHash() orelse return false;
+    return base.ModuleIdentity.eql(a_hash, b_hash);
+}
+
 const Resolver = struct {
     env: *ModuleEnv,
     inputs: Inputs,
@@ -518,6 +527,10 @@ const Resolver = struct {
         try self.path_buf.appendSlice(self.env.gpa, self.env.getIdent(entry.path()));
         const path_text = self.path_buf.items;
 
+        if (entry.kind == .shadowed_type) {
+            return self.resolveShadowedType(entry, available, prefix, path_text);
+        }
+
         if (entry.has(DeferredImportRef.Flags.names_import_main_type)) {
             const node_idx = (try self.importMainTypeNode(available)) orelse
                 return self.failEntry(entry, entry.not_found_failure);
@@ -546,7 +559,7 @@ const Resolver = struct {
             => try self.resolveTypeEntry(entry, available, prefix, path_text),
             .exposed_item => try self.checkExposedItem(entry, available, prefix, path_text),
             .hosted_entry => try self.resolveHostedEntry(entry, available, prefix, path_text),
-            .import_statement => unreachable, // handled above
+            .import_statement, .shadowed_type => unreachable, // handled above
         }
     }
 
@@ -773,6 +786,7 @@ const Resolver = struct {
             .hosted_entry,
             .file_import,
             .header_exposure,
+            .shadowed_type,
             => unreachable, // handled by the caller
         }
     }
@@ -817,6 +831,7 @@ const Resolver = struct {
             .hosted_entry,
             .file_import,
             .header_exposure,
+            .shadowed_type,
             => unreachable, // only nominal kinds reach here
         }
     }
@@ -927,6 +942,58 @@ const Resolver = struct {
             .file_import_not_utf8 => .{ .file_import_not_utf8 = .{ .path = path, .region = region } },
         };
         self.env.settleDeferredExprAsRuntimeError(expr_idx, try self.env.addDiagnostic(diagnostic));
+    }
+
+    /// Report an alias that shadows an imported type, unless the alias names
+    /// that very type. A reference that resolved to nothing already has its own
+    /// report, and which type it meant is unknown, so nothing is added to it.
+    fn resolveShadowedType(
+        self: *Resolver,
+        entry: DeferredImportRef,
+        available: ResolvedImport.Available,
+        prefix: Prefix,
+        path_text: []const u8,
+    ) std.mem.Allocator.Error!void {
+        const shadowed: DeclRef = if (entry.has(DeferredImportRef.Flags.names_import_main_type))
+            .{ .module = self.view(available.module_env), .node_idx = (try self.importMainTypeNode(available)) orelse return }
+        else
+            (try self.resolveTypePath(self.view(available.module_env), prefix, path_text, max_alias_depth)) orelse return;
+
+        const base_type = switch (self.env.store.getTypeAnno(@fromBackingInt(@intCast(entry.node_idx)))) {
+            .lookup => |lookup| lookup.base,
+            .apply => |apply| apply.base,
+            .malformed => return,
+            .rigid_var,
+            .rigid_var_lookup,
+            .underscore,
+            .tag_union,
+            .tag,
+            .tuple,
+            .record,
+            .@"fn",
+            .parens,
+            => unreachable, // canonicalization records a type reference here
+        };
+        const same = switch (base_type) {
+            .external => |external| external.target_node_idx == shadowed.node_idx and
+                sameModule(self.outcomeFor(external.module_idx).?.available.module_env, shadowed.module.env),
+            .external_identity => |external| external.target_node_idx == shadowed.node_idx and
+                if (shadowed.module.env.contentIdentityHash()) |hash|
+                    base.ModuleIdentity.eql(hash, self.env.moduleIdentityHash(external.module_identity))
+                else
+                    false,
+            .builtin, .local, .pending => unreachable, // the annotation's own entry settled it as an import's type
+        };
+        if (same) return;
+
+        try self.env.pushDiagnostic(.{ .type_shadowed_warning = .{
+            .name = entry.itemName(),
+            .region = self.regionOf(entry),
+            .original_region = .{
+                .start = .{ .offset = entry.shadowed_region_start },
+                .end = .{ .offset = entry.shadowed_region_end },
+            },
+        } });
     }
 
     /// Settle a platform `hosted` entry against the module its mapping names.
@@ -1042,6 +1109,8 @@ const Resolver = struct {
             // The import statement owns the diagnostic for a name that denotes
             // no module, so its exposed items do not restate it.
             .exposed_item, .import_statement, .header_exposure => {},
+            // The alias's own reference or the import reports what is missing.
+            .shadowed_type => {},
             .expr_value,
             .expr_nominal,
             .pattern_nominal,
@@ -1145,7 +1214,7 @@ const Resolver = struct {
             // A method registration has no node of its own: the receiver type
             // reference it waits on carries the diagnostic. An import
             // statement's own diagnostic is pushed directly.
-            .import_statement, .exposed_item, .hosted_entry, .file_import, .header_exposure => {},
+            .import_statement, .exposed_item, .hosted_entry, .file_import, .header_exposure, .shadowed_type => {},
         }
     }
 

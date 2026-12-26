@@ -2618,15 +2618,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .immediate_i64 = 0 };
                     }
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list is not a seamless slice and holds no
+                    // allocation, so its storage can be reused.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 1 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-
-                    // roc_builtins_list_map_can_reuse(bytes, len, cap, roc_ops) -> u8
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_map_can_reuse));
-
-                    return try self.boolRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .reusable) };
                 },
                 .list_item_size_at_most => {
                     // list_item_size_at_most(list, bound) -> U8: whether this
@@ -5251,23 +5247,181 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return loc;
         }
 
-        fn callHasherWriteU64(
+        /// Inline `builtins.hash.hasher_write_u64(seed, domain, value, width)`.
+        ///
+        /// `hasherFeed` frames the value as `[domain, width as u64 LE, the
+        /// value's low `width` bytes LE]`, 10 to 17 bytes, and hashes the
+        /// frame with `Wyhash.hash`, which for a frame under 32 bytes is one
+        /// `WyhashStateless.final`. Reading that frame the way `final` does
+        /// for its length gives its first word as `(domain | width << 8) <<
+        /// 32` and the rest as shifts of the value:
+        ///
+        ///   width 1: b = v0 << 8
+        ///   width 2: b = v0 << 16 | v1
+        ///   width 4: b = v0..v2 << 16 | v3
+        ///   width 8: b = v0..v2 << 40 | v3..v6, plus mix1(v7, primes[4])
+        ///
+        /// where vN is byte N of the value. Each is `(v << l) >> r` pieces, so
+        /// bytes above `width` never reach the hash. Consumes both registers.
+        fn emitHasherWriteU64(
             self: *Self,
             seed_reg: GeneralReg,
             value_reg: GeneralReg,
             domain: u8,
             width: u8,
         ) Allocator.Error!ValueLocation {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addRegArgWide64(seed_reg);
-            try builder.addImmArg(@intCast(domain));
-            try builder.addRegArgWide64(value_reg);
-            try builder.addImmArg(@intCast(width));
-            try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_write_u64));
-            self.codegen.freeGeneral(seed_reg);
-            if (value_reg != seed_reg) self.codegen.freeGeneral(value_reg);
-            return try self.scalarRetReg();
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const value = try self.movedOffMulRegisters(value_reg);
+            const b, const t = try self.allocTempGenerals(2);
+            var c: ?GeneralReg = null;
+            switch (width) {
+                1 => try self.emitShiftPair(b, value.reg, 56, 48),
+                2 => {
+                    try self.emitShiftPair(b, value.reg, 56, 40);
+                    try self.emitShiftPair(t, value.reg, 48, 56);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                },
+                4 => {
+                    try self.emitShiftPair(b, value.reg, 40, 24);
+                    try self.emitShiftPair(t, value.reg, 32, 56);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                },
+                8 => {
+                    try self.emitShiftPair(b, value.reg, 40, 0);
+                    try self.emitShiftPair(t, value.reg, 8, 32);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                    c = try self.allocTempGeneral();
+                    try self.emitShiftImm(.shr, widths.wide64_width, c.?, value.reg, 56);
+                },
+                else => base.invariant("LIR/codegen invariant violated: hasher_write_u64 width {d}", .{width}),
+            }
+            self.codegen.freeGeneral(t);
+            self.freeMoved(value, value_reg, seed.reg);
+            const second: ?[2]HasherWord = if (c) |c_reg| .{ .{ .reg = c_reg }, .{ .imm = builtins.hash.primes[4] } } else null;
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(domain, width), .{ .reg = b }, second, 9 + @as(u64, width));
+            self.codegen.freeGeneral(b);
+            if (c) |c_reg| self.codegen.freeGeneral(c_reg);
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
+        }
+
+        /// Inline `builtins.hash.hasher_finish(seed)`: the 9-byte frame
+        /// `[0xff, 0 as u64 LE]` reads as the words `0xff << 32` and `0`.
+        /// Consumes `seed_reg`.
+        fn emitHasherFinish(self: *Self, seed_reg: GeneralReg) Allocator.Error!ValueLocation {
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(@backingInt(builtins.hash.HasherDomain.finish), 0), .{ .imm = 0 }, null, 9);
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
+        }
+
+        /// The first word `WyhashStateless.final` reads from a Hasher frame
+        /// whose payload is `len` bytes: the domain byte and the length's low
+        /// byte, in the upper half.
+        fn hasherFrameHead(domain: u8, len: u8) u64 {
+            return (@as(u64, domain) | @as(u64, len) << 8) << 32;
+        }
+
+        const HasherWord = union(enum) { reg: GeneralReg, imm: u64 };
+
+        /// Emit `WyhashStateless.final` for a frame shorter than 32 bytes,
+        /// given the words it reads: `mum(mix0(a, b, seed) ^ mix1(c, d, seed)
+        /// ^ frame_len, primes[4])`, the `mix1` term only when `second` holds
+        /// `{ c, d }`. No input register may be RAX or RDX on x86_64, which
+        /// must be reserved (`reserveMulRegisters`). Returns a fresh register.
+        fn emitHasherFinal(self: *Self, seed: GeneralReg, a: u64, b: HasherWord, second: ?[2]HasherWord, frame_len: u64) Allocator.Error!GeneralReg {
+            const primes = builtins.hash.primes;
+            const x, const y, const k = try self.allocTempGenerals(3);
+            defer self.freeGenerals(.{ k, y });
+            try self.emitSeedXorWord(x, seed, .{ .imm = a }, primes[0], k);
+            try self.emitSeedXorWord(y, seed, b, primes[1], k);
+            try self.emitWyMum(x, x, y, k);
+            if (second) |words| {
+                const z = try self.allocTempGeneral();
+                defer self.codegen.freeGeneral(z);
+                try self.emitSeedXorWord(y, seed, words[0], primes[2], k);
+                try self.emitSeedXorWord(z, seed, words[1], primes[3], k);
+                try self.emitWyMum(y, y, z, k);
+                try self.codegen.emitXor(widths.wide64_width, x, x, y);
+            }
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(frame_len));
+            try self.codegen.emitXor(widths.wide64_width, x, x, k);
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(primes[4]));
+            try self.emitWyMum(x, x, k, y);
+            return x;
+        }
+
+        /// dst = word ^ seed ^ constant, using `scratch`, which differs from
+        /// every other register; `dst` differs from `seed` and the word.
+        fn emitSeedXorWord(self: *Self, dst: GeneralReg, seed: GeneralReg, word: HasherWord, constant: u64, scratch: GeneralReg) Allocator.Error!void {
+            switch (word) {
+                .imm => |imm| {
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(imm ^ constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
+                },
+                .reg => |reg| {
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
+                    try self.codegen.emitXor(widths.wide64_width, dst, dst, reg);
+                },
+            }
+        }
+
+        /// dst = (src << left) >> right, logical shifts; a zero `right` is
+        /// skipped.
+        fn emitShiftPair(self: *Self, dst: GeneralReg, src: GeneralReg, left: u8, right: u8) Allocator.Error!void {
+            try self.emitShiftImm(.shl, widths.wide64_width, dst, src, left);
+            if (right != 0) try self.emitShiftImm(.shr, widths.wide64_width, dst, dst, right);
+        }
+
+        /// dst = high ^ low of the 128-bit product a * b, wyhash's `mum`.
+        /// `scratch` differs from `a`, `b` and `dst`; `dst` may be `a`. On
+        /// x86_64 this clobbers RDX:RAX, so no operand may live there.
+        fn emitWyMum(self: *Self, dst: GeneralReg, a: GeneralReg, b: GeneralReg, scratch: GeneralReg) Allocator.Error!void {
+            const emit = &self.codegen.emit;
+            switch (isa) {
+                .aarch64 => {
+                    try emit.mulRegRegReg(.w64, scratch, a, b);
+                    try emit.umulhRegRegReg(dst, a, b);
+                    try self.codegen.emitXor(.w64, dst, dst, scratch);
+                },
+                .x86_64 => {
+                    std.debug.assert(a != .RAX and a != .RDX and b != .RAX and b != .RDX);
+                    try emit.movRegReg(.w64, .RAX, a);
+                    try emit.mulReg(.w64, b);
+                    try emit.xorRegReg(.w64, .RAX, .RDX);
+                    try emit.movRegReg(.w64, dst, .RAX);
+                },
+            }
+        }
+
+        /// Keep RAX and RDX out of temporary allocation on x86_64 until
+        /// `releaseMulRegisters`, so the widening MUL can write them.
+        fn reserveMulRegisters(self: *Self) void {
+            if (isa == .x86_64) {
+                self.codegen.markRegisterInUse(.RAX);
+                self.codegen.markRegisterInUse(.RDX);
+            }
+        }
+
+        fn releaseMulRegisters(self: *Self) void {
+            if (isa == .x86_64) self.freeGenerals(.{ .RAX, .RDX });
+        }
+
+        /// Free a consumed operand: the copy `movedOffMulRegisters` made of
+        /// it, or else its own register unless that is `keep`, a register
+        /// still to be read. An operand that was copied sat in RAX or RDX,
+        /// which `releaseMulRegisters` frees.
+        fn freeMoved(self: *Self, moved: MovedReg, original: GeneralReg, keep: ?GeneralReg) void {
+            if (moved.owned) {
+                self.codegen.freeGeneral(moved.reg);
+            } else if (keep != original) {
+                self.codegen.freeGeneral(original);
+            }
         }
 
         fn callHasherWriteBits(self: *Self, seed_reg: GeneralReg, bits_reg: GeneralReg, comptime is_f32: bool) Allocator.Error!ValueLocation {
@@ -5284,16 +5438,41 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return try self.scalarRetReg();
         }
 
-        fn callHasherWriteU128(self: *Self, seed_reg: GeneralReg, parts: I128Parts, domain: u8) Allocator.Error!ValueLocation {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addRegArgWide64(seed_reg);
-            try builder.addImmArg(@intCast(domain));
-            try builder.addRegArgWide64(parts.low);
-            try builder.addRegArgWide64(parts.high);
-            try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_write_u128));
-            self.freeGenerals(.{ seed_reg, parts.low, parts.high });
-            return try self.scalarRetReg();
+        /// Inline `builtins.hash.hasher_write_u128(seed, domain, low, high)`.
+        /// The 25-byte frame `[domain, 16 as u64 LE, low LE, high LE]` reads,
+        /// as `WyhashStateless.final` takes it, as the words
+        ///
+        ///   a = (domain | 16 << 8) << 32
+        ///   b = l0..l2 << 40 | l3..l6
+        ///   c = l7 << 32 | h0..h2 << 40 | h3..h6
+        ///   d = h7
+        ///
+        /// where lN and hN are the bytes of `low` and `high`. Consumes every
+        /// register it is given.
+        fn emitHasherWriteU128(self: *Self, seed_reg: GeneralReg, parts: I128Parts, domain: u8) Allocator.Error!ValueLocation {
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const low = try self.movedOffMulRegisters(parts.low);
+            const high = try self.movedOffMulRegisters(parts.high);
+            const b, const c, const d, const t = try self.allocTempGenerals(4);
+            try self.emitShiftPair(b, low.reg, 40, 0);
+            try self.emitShiftPair(t, low.reg, 8, 32);
+            try self.codegen.emitOr(widths.wide64_width, b, b, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, c, low.reg, 56);
+            try self.emitShiftImm(.shl, widths.wide64_width, c, c, 32);
+            try self.emitShiftPair(t, high.reg, 40, 0);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
+            try self.emitShiftPair(t, high.reg, 8, 32);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, d, high.reg, 56);
+            self.codegen.freeGeneral(t);
+            self.freeMoved(high, parts.high, seed.reg);
+            self.freeMoved(low, parts.low, seed.reg);
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(domain, 16), .{ .reg = b }, .{ .{ .reg = c }, .{ .reg = d } }, 25);
+            self.freeGenerals(.{ d, c, b });
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
         }
 
         fn simdKindForLayout(self: *Self, layout_idx: layout.Idx) ?builtins.simd.Kind {
@@ -7758,12 +7937,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .hasher_finish => {
                     expectArgCount(ll.op, args, 1);
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addRegArgWide64(seed_reg);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_finish));
-                    self.codegen.freeGeneral(seed_reg);
-                    return try self.scalarRetReg();
+                    return try self.emitHasherFinish(seed_reg);
                 },
                 .hasher_write_bool,
                 .hasher_write_u8,
@@ -7779,7 +7953,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const value_reg = try self.ensureInGeneralReg(value_loc);
-                    return try self.callHasherWriteU64(seed_reg, value_reg, @backingInt(lir.hasherDomain(ll.op)), lir.hasherU64Width(ll.op));
+                    return try self.emitHasherWriteU64(seed_reg, value_reg, @backingInt(lir.hasherDomain(ll.op)), lir.hasherU64Width(ll.op));
                 },
                 .hasher_write_f32 => {
                     expectArgCount(ll.op, args, 2);
@@ -7803,7 +7977,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const parts = try self.getI128Parts(value_loc, if (ll.op == .hasher_write_u128) .unsigned else .signed);
-                    return try self.callHasherWriteU128(seed_reg, parts, @backingInt(lir.hasherDomain(ll.op)));
+                    return try self.emitHasherWriteU128(seed_reg, parts, @backingInt(lir.hasherDomain(ll.op)));
                 },
                 .hasher_write_bytes => {
                     expectArgCount(ll.op, args, 2);
@@ -10957,10 +11131,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         const MovedReg = struct { reg: GeneralReg, owned: bool };
 
-        /// `reg`, or a copy of it in a fresh register when it is RAX or RDX,
-        /// which MUL overwrites.
+        /// `reg`, or, on x86_64, a copy of it in a fresh register when it is
+        /// RAX or RDX, which MUL overwrites.
         fn movedOffMulRegisters(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
-            if (reg != .RAX and reg != .RDX) return .{ .reg = reg, .owned = false };
+            if (isa != .x86_64 or (reg != .RAX and reg != .RDX)) return .{ .reg = reg, .owned = false };
             const moved = try self.allocTempGeneral();
             try self.codegen.emit.movRegReg(widths.wide64_width, moved, reg);
             return .{ .reg = moved, .owned = true };
@@ -16809,16 +16983,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.emitZstListKeeping(list_off, len_reg);
         }
 
-        /// Inline `listOwnedUnique` (`.owned`) or `listSlackUnique`
-        /// (`.slack`) on the RocList at `list_off`. Both answer 0 for a
-        /// seamless slice or a null data pointer. Otherwise the list is
-        /// unique when its capacity is zero (`RocList.refcount` reports 1) or
-        /// when the count word just before the data, read with acquire
-        /// ordering as `utils.loadRefcountForUniqueness` does, equals 1, so a
-        /// static-data count of 0 is never unique. A unique list answers 1
-        /// (`.owned`) or capacity minus length (`.slack`); any other answers
-        /// 0. Returns the result register.
-        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack }) Allocator.Error!GeneralReg {
+        /// Inline `listOwnedUnique` (`.owned`), `listSlackUnique` (`.slack`)
+        /// or `listMapCanReuse` (`.reusable`) on the RocList at `list_off`.
+        /// All three answer 0 for a seamless slice. A null data pointer
+        /// answers 0, except for `.reusable`, where `RocList.refcount`
+        /// reports such a list as unique. Otherwise the list is unique when
+        /// its capacity is zero (`RocList.refcount` reports 1) or when the
+        /// count word just before the data, read with acquire ordering as
+        /// `utils.loadRefcountForUniqueness` does, equals 1, so a static-data
+        /// count of 0 is never unique. A unique list answers 1 (`.owned`,
+        /// `.reusable`) or capacity minus length (`.slack`); any other
+        /// answers 0. Returns the result register.
+        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack, reusable }) Allocator.Error!GeneralReg {
             const result_reg = try self.allocTempGeneral();
             const cap_reg, const temp_reg = try self.allocTempGenerals(2);
             defer self.freeGenerals(.{ temp_reg, cap_reg });
@@ -16849,9 +17025,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpImm(widths.word_width, temp_reg, 1);
             const shared_patch = try self.emitCondJump(condCode(.not_equal));
 
-            try self.codegen.patchJump(zero_cap_patch, self.codegen.currentOffset());
+            const unique = self.codegen.currentOffset();
+            try self.codegen.patchJump(zero_cap_patch, unique);
+            if (measure == .reusable) try self.codegen.patchJump(null_patch, unique);
             switch (measure) {
-                .owned => try self.emitLoadImm(widths.word_width, result_reg, 1),
+                .owned, .reusable => try self.emitLoadImm(widths.word_width, result_reg, 1),
                 .slack => {
                     try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_len_offset);
                     try self.codegen.emitSub(widths.word_width, result_reg, cap_reg, temp_reg);
@@ -16860,7 +17038,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const done = self.codegen.currentOffset();
             try self.codegen.patchJump(slice_patch, done);
-            try self.codegen.patchJump(null_patch, done);
+            if (measure != .reusable) try self.codegen.patchJump(null_patch, done);
             try self.codegen.patchJump(shared_patch, done);
             return result_reg;
         }
@@ -29602,4 +29780,227 @@ test "dev list_append_unsafe in a loop until the capacity is used" {
     } }, .test_fixture);
     const root_proc = try addNoArgProc(&store, join, .u64);
     try ListOpRoot.expectProcResult(&store, layouts, root_proc, exit.expected);
+}
+
+/// Seeds the inline Hasher tests start from: zero, all ones, the wyhash
+/// constants' neighbourhood, and a few arbitrary words.
+const inline_hasher_test_seeds = [_]u64{ 0, 1, std.math.maxInt(u64), 0xa0761d6478bd642f, 0x8000_0000_0000_0000, 0x0123_4567_89ab_cdef };
+
+/// Values for the inline Hasher tests: every byte position holds a distinct
+/// nonzero byte in some value, and each width's sign and range edges appear.
+const inline_hasher_test_values = [_]u64{
+    0,                     1,                     0x7f,                  0x80,
+    0xff,                  0x7fff,                0x8000,                0xffff,
+    0x7fff_ffff,           0x8000_0000,           0xffff_ffff,           0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000, std.math.maxInt(u64),  0x0102_0304_0506_0708, 0xf1e2_d3c4_b5a6_9788,
+    0xdead_beef_cafe_f00d, 0x0000_00ff_0000_0000,
+};
+
+const inline_hasher_scalar_ops = [_]struct { op: lir.LowLevel, layout_idx: layout.Idx }{
+    .{ .op = .hasher_write_bool, .layout_idx = .bool },
+    .{ .op = .hasher_write_u8, .layout_idx = .u8 },
+    .{ .op = .hasher_write_i8, .layout_idx = .i8 },
+    .{ .op = .hasher_write_u16, .layout_idx = .u16 },
+    .{ .op = .hasher_write_i16, .layout_idx = .i16 },
+    .{ .op = .hasher_write_u32, .layout_idx = .u32 },
+    .{ .op = .hasher_write_i32, .layout_idx = .i32 },
+    .{ .op = .hasher_write_u64, .layout_idx = .u64 },
+    .{ .op = .hasher_write_i64, .layout_idx = .i64 },
+};
+
+/// The value a literal of `layout_idx` holds when built from `bits`.
+fn inlineHasherTestValue(layout_idx: layout.Idx, bits: u64) u64 {
+    if (layout_idx == .bool) return bits & 1;
+    if (layout_idx == .u8 or layout_idx == .i8) return bits & 0xff;
+    if (layout_idx == .u16 or layout_idx == .i16) return bits & 0xffff;
+    if (layout_idx == .u32 or layout_idx == .i32) return bits & 0xffff_ffff;
+    return bits;
+}
+
+/// A literal of the integer `layout_idx` holding `value`, sign-extended for
+/// signed layouts the way the frontend writes them.
+fn inlineHasherTestLiteral(r: *ListOpRoot, layout_idx: layout.Idx, value: u64) Allocator.Error!LocalId {
+    const signed: i64 = if (layout_idx == .i8)
+        @as(i8, @bitCast(@as(u8, @truncate(value))))
+    else if (layout_idx == .i16)
+        @as(i16, @bitCast(@as(u16, @truncate(value))))
+    else if (layout_idx == .i32)
+        @as(i32, @bitCast(@as(u32, @truncate(value))))
+    else
+        @bitCast(value);
+    return r.int(layout_idx, signed);
+}
+
+test "dev inline hasher scalar writes match the builtin for every width" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for (inline_hasher_scalar_ops) |entry| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+
+        const domain = @backingInt(lir.hasherDomain(entry.op));
+        const width = lir.hasherU64Width(entry.op);
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values) |bits| {
+                const value = inlineHasherTestValue(entry.layout_idx, bits);
+                const value_local = try inlineHasherTestLiteral(&r, entry.layout_idx, value);
+                const hashed = try r.low(.u64, entry.op, &.{ seed_local, value_local });
+                try r.check(hashed, builtins.hash.hasher_write_u64(seed, domain, value, width));
+            }
+        }
+        try r.expectRun();
+    }
+}
+
+test "dev inline hasher 128-bit writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    for ([_]lir.LowLevel{ .hasher_write_u128, .hasher_write_i128 }) |op| {
+        const value_layout: layout.Idx = if (op == .hasher_write_u128) .u128 else .i128;
+        const domain = @backingInt(lir.hasherDomain(op));
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values, 0..) |low, i| {
+                const high = inline_hasher_test_values[(i * 7 + 3) % inline_hasher_test_values.len];
+                const value = @as(u128, high) << 64 | low;
+                const lit = try r.literal(value_layout, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = value_layout }) });
+                const hashed = try r.low(.u64, op, &.{ seed_local, lit });
+                try r.check(hashed, builtins.hash.hasher_write_u128(seed, domain, low, high));
+            }
+        }
+    }
+    try r.expectRun();
+}
+
+test "dev inline hasher finish and chained writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const hash = builtins.hash;
+    const u64_domain = @backingInt(hash.HasherDomain.u64);
+    for (inline_hasher_test_seeds) |seed| {
+        const seed_local = try r.int(.u64, @bitCast(seed));
+        try r.check(try r.low(.u64, .hasher_finish, &.{seed_local}), hash.hasher_finish(seed));
+
+        // The state is also the value written.
+        const self_written = try r.low(.u64, .hasher_write_u64, &.{ seed_local, seed_local });
+        try r.check(self_written, hash.hasher_write_u64(seed, u64_domain, seed, 8));
+
+        // Each result feeds the next write, as a record's hash does.
+        var state = seed_local;
+        var expected = seed;
+        for (inline_hasher_test_values[0..6], 0..) |bits, i| {
+            const entry = inline_hasher_scalar_ops[(i * 5) % inline_hasher_scalar_ops.len];
+            const value = inlineHasherTestValue(entry.layout_idx, bits);
+            state = try r.low(.u64, entry.op, &.{ state, try inlineHasherTestLiteral(&r, entry.layout_idx, value) });
+            expected = hash.hasher_write_u64(expected, @backingInt(lir.hasherDomain(entry.op)), value, lir.hasherU64Width(entry.op));
+        }
+        try r.check(try r.low(.u64, .hasher_finish, &.{state}), hash.hasher_finish(expected));
+    }
+    try r.expectRun();
+}
+
+test "dev inline list_map_can_reuse on unique, shared, sliced, empty and static lists" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+
+    var unique = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 4)});
+    unique = try r.low(list_layout, .list_append_unsafe, &.{ unique, try r.int(.i64, 11) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.incref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 0);
+    try r.decref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.decref(unique, list_layout);
+
+    // A seamless slice of a unique allocation cannot be reused.
+    const exact = try r.list(list_layout, &.{ try r.int(.i64, 1), try r.int(.i64, 2), try r.int(.i64, 3) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{exact}), 1);
+    const range_layout = try r.layouts.putCaptureStruct(&.{ .u64, .u64 });
+    const range = try r.record(range_layout, &.{ try r.int(.u64, 2), try r.int(.u64, 1) });
+    const slice = try r.low(list_layout, .list_sublist, &.{ exact, range });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{slice}), 0);
+    try r.decref(slice, list_layout);
+
+    // Lists with no allocation: `RocList.refcount` reports them unique.
+    const empty_literal = try r.list(list_layout, &.{});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{empty_literal}), 1);
+    const zero_capacity = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 0)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{zero_capacity}), 1);
+    try r.decref(zero_capacity, list_layout);
+    const unit_list = try r.layouts.insertLayout(layout.Layout.list(.zst));
+    const units = try r.literal(unit_list, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView("", 0, 0),
+        .len = 3,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{units}), 1);
+
+    // Static data's count is never 1.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "static bytes";
+    const static_bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{static_bytes}), 0);
+
+    try r.expectRun();
+}
+
+test "dev inline hasher and list_map_can_reuse low-levels call no builtin and compile for every target" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const seed = try r.int(.u64, 0x1234);
+    var state = try r.low(.u64, .hasher_write_u32, &.{ seed, try r.int(.u32, 7) });
+    state = try r.low(.u64, .hasher_write_i64, &.{ state, try r.int(.i64, -7) });
+    const wide = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = 1 << 70, .layout_idx = .u128 }) });
+    state = try r.low(.u64, .hasher_write_u128, &.{ state, wide });
+    try r.check(try r.low(.u64, .hasher_finish, &.{state}), 0);
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+    const l = try r.list(list_layout, &.{try r.int(.i64, 1)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{l}), 0);
+    try r.decref(l, list_layout);
+    // F64 writes still normalize through their builtin, so the check below
+    // can see calls.
+    const float_state = try r.low(.u64, .hasher_write_f64, &.{ seed, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
+    try r.check(float_state, 0);
+
+    try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u128)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_finish)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_map_can_reuse)));
+    try r.expectCompilesForAllTargets();
 }
