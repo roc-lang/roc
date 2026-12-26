@@ -180,6 +180,19 @@ const ClassWatch = struct {
     tails_quantified: u64 = 0,
     /// Whether the watches belong to an earlier generation.
     stale: bool = false,
+    /// A write to a descriptor below this index may be watched or logged, so
+    /// a write anywhere else is done after one comparison: 0 while the
+    /// watches are stale, every index while a class log is open
+    /// (`Store.class_log`), and the bitset's length otherwise.
+    limit: u32 = 0,
+    /// How many class logs are open.
+    logs_open: u32 = 0,
+
+    fn updateLimit(self: *ClassWatch) void {
+        self.limit = if (self.logs_open != 0)
+            std.math.maxInt(u32)
+        else if (self.stale) 0 else @intCast(self.watched.bit_length);
+    }
 
     fn deinit(self: *ClassWatch, gpa: Allocator) void {
         self.watched.deinit(gpa);
@@ -206,6 +219,7 @@ const ClassWatch = struct {
     fn advance(self: *ClassWatch) void {
         self.generation += 1;
         self.stale = true;
+        self.updateLimit();
     }
 
     fn watch(self: *ClassWatch, gpa: Allocator, desc: DescStore.Idx) Allocator.Error!void {
@@ -213,9 +227,13 @@ const ClassWatch = struct {
             for (self.watched_list.items) |idx| self.watched.unset(idx);
             self.watched_list.clearRetainingCapacity();
             self.stale = false;
+            self.updateLimit();
         }
         const index = @backingInt(desc);
-        if (index >= self.watched.bit_length) try self.watched.resize(gpa, @max(index + 1, self.watched.bit_length * 2), false);
+        if (index >= self.watched.bit_length) {
+            try self.watched.resize(gpa, @max(index + 1, self.watched.bit_length * 2), false);
+            self.updateLimit();
+        }
         if (!self.watched.isSet(index)) {
             try self.watched_list.append(gpa, index);
             self.watched.set(index);
@@ -551,6 +569,17 @@ pub const Store = struct {
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
     class_watch: ClassWatch = .{},
+    /// While a class log is open (`beginClassLog`), the checked
+    /// representative of every class a write changed, as it was before the
+    /// write: a merge logs both sides'. A write of a flag alone is not
+    /// logged, and neither is one of a rank alone, except the unifier's and a
+    /// pinned class's (`noteLoweredRank`). A discarded probe takes back what
+    /// it logged.
+    class_log: std.ArrayListUnmanaged(Var) = .empty,
+    /// How often an occurrence left its class while a class log was open.
+    /// Which other occurrences the class kept is not recorded, so a reader
+    /// that sees this change reads the types afresh.
+    class_log_detachments: u64 = 0,
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -1578,6 +1607,8 @@ pub const Store = struct {
         self.frozen_anchors = .init(self.gpa);
         self.class_watch.deinit(self.gpa);
         self.class_watch = .{};
+        self.class_log.deinit(self.gpa);
+        self.class_log = .empty;
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
@@ -1711,6 +1742,7 @@ pub const Store = struct {
         static_dispatch_relation_merges_len: usize,
         pattern_only_tag_copies_len: usize,
         frozen_anchors_count: usize,
+        class_log_len: usize,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1766,6 +1798,7 @@ pub const Store = struct {
             .static_dispatch_relation_merges_len = self.static_dispatch_relation_merges.items.len,
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
             .frozen_anchors_count = self.frozen_anchors.count(),
+            .class_log_len = self.class_log.items.len,
         };
     }
 
@@ -1837,6 +1870,7 @@ pub const Store = struct {
         self.static_dispatch_constraints.shrinkRetainingCapacity(mark.static_dispatch_constraints_len);
         self.static_dispatch_relation_merges.shrinkRetainingCapacity(mark.static_dispatch_relation_merges_len);
         self.pattern_only_tag_copies.shrinkRetainingCapacity(mark.pattern_only_tag_copies_len);
+        self.class_log.shrinkRetainingCapacity(mark.class_log_len);
 
         // The merges are undone, so nothing they orphaned is dead.
         self.pending_free_descs.clearRetainingCapacity();
@@ -2059,7 +2093,7 @@ pub const Store = struct {
         }
         switch (self.slots.get(idx)) {
             .root => |desc_idx| {
-                self.class_watch.noteWrite(desc_idx);
+                try self.noteClassWrite(desc_idx);
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
@@ -2068,14 +2102,52 @@ pub const Store = struct {
             },
             // A semantic rewrite of a non-root occurrence can detach just
             // that occurrence. Its old class need not otherwise be written.
-            .redirect => self.class_watch.invalidateAll(),
+            .redirect => {
+                self.class_watch.invalidateAll();
+                if (self.class_watch.logs_open != 0) self.class_log_detachments += 1;
+            },
         }
         switch (val) {
-            .root => |desc_idx| self.class_watch.noteWrite(desc_idx),
+            .root => |desc_idx| try self.noteClassWrite(desc_idx),
             .redirect => {},
         }
         self.slots.set(idx, val);
         self.slot_generation += 1;
+    }
+
+    /// Note a write that changes the class of descriptor `idx`, for whoever
+    /// watches the class or reads the class log.
+    inline fn noteClassWrite(self: *Self, idx: DescStore.Idx) Allocator.Error!void {
+        if (@backingInt(idx) >= self.class_watch.limit) return;
+        if (self.class_watch.logs_open != 0) try self.logClass(idx);
+        self.class_watch.noteWrite(idx);
+    }
+
+    /// Note that a class's rank was lowered without a change to its content.
+    pub fn noteLoweredRank(self: *Self, idx: DescStore.Idx) Allocator.Error!void {
+        if (self.class_watch.logs_open != 0) try self.logClass(idx);
+    }
+
+    fn logClass(self: *Self, idx: DescStore.Idx) Allocator.Error!void {
+        @branchHint(.cold);
+        try self.class_log.append(self.gpa, self.getRootMeta(idx).checked_var);
+    }
+
+    /// Log every class a write changes from here until the matching
+    /// `endClassLog`. Returns the position in `class_log` it starts at. Logs
+    /// nest: an inner reader's classes are changes to an outer one too.
+    pub fn beginClassLog(self: *Self) usize {
+        self.assertNoProbeOpen();
+        self.class_watch.logs_open += 1;
+        self.class_watch.updateLimit();
+        return self.class_log.items.len;
+    }
+
+    pub fn endClassLog(self: *Self) void {
+        self.assertNoProbeOpen();
+        self.class_watch.logs_open -= 1;
+        self.class_watch.updateLimit();
+        if (self.class_watch.logs_open == 0) self.class_log.clearRetainingCapacity();
     }
 
     /// In-place descriptor write. See setSlot.
@@ -2110,7 +2182,7 @@ pub const Store = struct {
         std.debug.assert(!self.descs.getWord(idx).unlistedTagsTail() or row.word.kind != .empty_tag_union or row.word.unlistedTagsTail());
         try self.journalDescWrite(family, idx);
         const old_word = self.descs.getWord(idx);
-        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) self.class_watch.noteWrite(idx);
+        if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) try self.noteClassWrite(idx);
         if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
@@ -3208,6 +3280,7 @@ pub const Store = struct {
         std.debug.assert(@backingInt(target_var) < self.len());
         const resolved = try self.resolveWriteTarget(family, target_var);
         self.noteContentRewrite(resolved.desc.content);
+        if (self.class_watch.logs_open != 0) try self.logClass(resolved.desc_idx);
         var desc = resolved.desc;
         desc.content = content;
         desc.flags = desc.flags.forKind(types.ContentKind.of(content));
@@ -4461,6 +4534,7 @@ pub const Store = struct {
 
     /// `setDescRank` written by the unifier (see `WriteFamily`).
     pub inline fn unifierSetDescRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        try self.noteLoweredRank(desc_idx);
         return self.setDescRankWith(.unifier, desc_idx, rank);
     }
 
@@ -5078,6 +5152,7 @@ pub const Store = struct {
         }
 
         if (a_data.storage_var == b_data.storage_var) {
+            if (self.class_watch.logs_open != 0) try self.logClass(a_data.desc_idx);
             try self.setDescRow(family, a_data.desc_idx, merged_row);
             return;
         }

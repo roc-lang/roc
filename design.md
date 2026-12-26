@@ -14666,7 +14666,11 @@ payload slots, following aliases and row extensions with the same nominal
 opacity and substitution capability as ordinary tag unification. Selected
 slots are copied together with one substitution map, preserving repeated-variable
 equalities. Omitted variants remain authoritative in the enclosing full
-relation, and no declaration-template cell is exposed to mutation. Missing
+relation, and no declaration-template cell is exposed to mutation. A cell an
+enclosing construction projected is that construction's own copy already, so a
+constructor nested in it takes its slots, and a nominal's arguments, as they
+are: copying them again would copy every level beneath the cell once per level
+of nesting. Missing
 tags, arity disagreement, or erroneous context establish no slot copy. The
 selected copy and projected relations share one probe; rejection leaves
 diagnostic ownership with the full enclosing relation. This is expected-shape

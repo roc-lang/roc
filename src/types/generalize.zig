@@ -180,6 +180,9 @@ pub const Generalizer = struct {
     rank_frames: std.ArrayList(RankFrame),
     /// Settled child ranks, consumed by the frame that requested them.
     pending_ranks: std.ArrayList(Rank),
+    /// Classes of an enclosing scope whose parts `adjustChangedEscape` has
+    /// still to visit.
+    escaped: std.ArrayListUnmanaged(DescStoreIdx) = .empty,
     /// When a walk starts in an enclosing scope, an all-generalized set of
     /// children contributes no live rank. It cannot quantify the container.
     empty_child_rank: Rank = .generalized,
@@ -243,6 +246,7 @@ pub const Generalizer = struct {
         self.owned_tails.deinit(self.gpa);
         self.rank_frames.deinit(self.gpa);
         self.pending_ranks.deinit(self.gpa);
+        self.escaped.deinit(self.gpa);
     }
 
     /// Performs generalization for all variables at the given rank.
@@ -297,6 +301,69 @@ pub const Generalizer = struct {
     pub fn adjustEscapes(self: *Self, var_pool: *VarPool) std.mem.Allocator.Error!void {
         try self.adjustMarked(var_pool, var_pool.current_rank, .enclosing);
         self.clearMarks();
+    }
+
+    /// Bring the ranks `adjustEscapes` settled up to date after writes
+    /// changed the class of `changed`: if it belongs to an enclosing scope,
+    /// everything it now reaches does too. Every class older than `first_new`
+    /// already holds a rank no lower than the parts it had, so the walk goes
+    /// only into parts whose rank it lowers and into classes made since then,
+    /// each of those once (`seen`).
+    pub fn adjustChangedEscape(self: *Self, changed: Var, boundary: Rank, first_new: Var, seen: anytype) std.mem.Allocator.Error!void {
+        const start = self.store.resolveVarWord(changed);
+        if (start.word.rank == .generalized or @backingInt(start.word.rank) >= @backingInt(boundary)) return;
+        std.debug.assert(self.escaped.items.len == 0);
+        errdefer self.escaped.clearRetainingCapacity();
+        try self.escaped.append(self.gpa, start.desc_idx);
+        while (self.escaped.pop()) |desc_idx| {
+            const word = self.store.wordAt(desc_idx);
+            const rank = word.rank;
+            switch (word.kind) {
+                .flex, .rigid, .err, .field_presence, .empty_record, .empty_tag_union => {},
+                .alias => try self.escapeAll(self.store.sliceAliasAllArgs(self.store.aliasAt(desc_idx)), rank, first_new, seen),
+                .tuple => try self.escapeAll(self.store.sliceVars(self.store.tupleAt(desc_idx).elems), rank, first_new, seen),
+                .nominal_type => try self.escapeAll(self.store.sliceNominalArgs(self.store.nominalAt(desc_idx)), rank, first_new, seen),
+                .fn_pure, .fn_effectful, .fn_unbound => {
+                    const func = self.store.funcAt(desc_idx);
+                    try self.escape(func.ret, rank, first_new, seen);
+                    try self.escapeAll(self.store.sliceVars(func.args), rank, first_new, seen);
+                    try self.escapeAll(self.store.sliceVars(func.effect_deps), rank, first_new, seen);
+                },
+                .record => {
+                    const record = self.store.recordAt(desc_idx);
+                    for (self.store.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try self.escape(presence.typeVar(), rank, first_new, seen);
+                        if (presence.presenceVar()) |presence_var| try self.escape(presence_var, rank, first_new, seen);
+                    }
+                    try self.escape(record.ext, rank, first_new, seen);
+                },
+                .tag_union => {
+                    const tag_union = self.store.tagUnionAt(desc_idx);
+                    for (self.store.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        try self.escapeAll(self.store.sliceVars(args), rank, first_new, seen);
+                    }
+                    try self.escape(tag_union.ext, rank, first_new, seen);
+                },
+            }
+        }
+    }
+
+    fn escapeAll(self: *Self, vars: []const Var, rank: Rank, first_new: Var, seen: anytype) std.mem.Allocator.Error!void {
+        for (vars) |var_| try self.escape(var_, rank, first_new, seen);
+    }
+
+    /// Give a part of a class at `rank` a rank no higher, and queue the part
+    /// when its own parts may need the same.
+    fn escape(self: *Self, var_: Var, rank: Rank, first_new: Var, seen: anytype) std.mem.Allocator.Error!void {
+        const part = self.store.resolveVarWord(var_);
+        if (part.word.rank == .generalized or part.word.flags().frozen) return;
+        if (@backingInt(part.word.rank) > @backingInt(rank)) {
+            try self.store.setDescRank(part.desc_idx, rank);
+        } else {
+            if (@backingInt(part.var_) < @backingInt(first_new)) return;
+            if (try seen.testAndInsert(part.var_)) return;
+        }
+        try self.escaped.append(self.gpa, part.desc_idx);
     }
 
     fn clearMarks(self: *Self) void {

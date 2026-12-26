@@ -1743,6 +1743,9 @@ instantiated_interpolation_owners: std.ArrayListUnmanaged(InstantiatedInterpolat
 /// requirement is held. A definition's boundary, and the module's end, decide
 /// against the plain type those that no use can answer.
 open_row_holders: std.ArrayListUnmanaged(Var) = .empty,
+/// How many leading `open_row_holders` an enclosing boundary that is deciding
+/// rows has already looked at (`OpenRowBoundary`).
+open_row_holders_looked_at: usize = 0,
 /// While a missing method on an annotated row variable is reported, the
 /// record or tag union it was called on (`annotatedOpenRowOf`).
 reporting_annotated_row_value: ?Var = null,
@@ -2446,6 +2449,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .open_numeral_literals = .settled,
     .instantiated_interpolation_owners = .keyed,
     .open_row_holders = .settled,
+    .open_row_holders_looked_at = .lexical,
     .reporting_annotated_row_value = .lexical,
     .deciding_plain_rank = .lexical,
     .plain_decisions_waiting = .settled,
@@ -23464,6 +23468,18 @@ fn collectReachableVars(self: *Self, var_: Var, out: anytype) std.mem.Allocator.
     return self.collectReachableVarsExcluding(var_, null, out);
 }
 
+/// Bring `out`, which holds everything reachable from some roots, up to date
+/// after writes changed the class of its member `changed`: add whatever the
+/// class now reaches.
+fn collectChangedReachableVars(self: *Self, changed: Var, out: anytype) std.mem.Allocator.Error!void {
+    const pending = &self.reachable_pending;
+    pending.clearRetainingCapacity();
+    const resolved = self.types.resolveVar(changed);
+    try out.insert(resolved.var_);
+    try self.appendReachableParts(resolved.desc.content, pending);
+    return self.collectPendingReachableVars(null, out);
+}
+
 fn collectReachableVarsExcluding(
     self: *Self,
     root: Var,
@@ -23473,6 +23489,11 @@ fn collectReachableVarsExcluding(
     const pending = &self.reachable_pending;
     pending.clearRetainingCapacity();
     try pending.append(self.gpa, root);
+    return self.collectPendingReachableVars(excluded_root, out);
+}
+
+fn collectPendingReachableVars(self: *Self, excluded_root: ?Var, out: anytype) std.mem.Allocator.Error!void {
+    const pending = &self.reachable_pending;
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (excluded_root) |excluded| {
@@ -23485,46 +23506,51 @@ fn collectReachableVarsExcluding(
 
         // Visit children in order: push them, then reverse the run.
         const start = pending.items.len;
-        switch (resolved.desc.content) {
-            .err, .field_presence => {},
-            // A constrained type variable's `where` constraints relate it to other
-            // type variables through the constraint method's signature. For example
-            // `c.is_eq : c, d -> f` makes `d` and `f` reachable from `c`; following
-            // `f.not : f -> e` then reaches `e`. When `c` is parameter-pinnable, every
-            // variable reachable through its constraint signatures is pinnable too,
-            // because instantiating the parameter instantiates the whole constraint
-            // chain. (This is the spec's "recurse fully into arg structure".)
-            .flex, .rigid => {
-                const constraints_range = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
-                for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
-                    try pending.append(self.gpa, constraint.fn_var);
-                }
-            },
-            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
-            .structure => |flat| switch (flat) {
-                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try pending.append(self.gpa, func.ret);
-                },
-                .record => |record| {
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| {
-                        try pending.append(self.gpa, presence.typeVar());
-                        if (presence.presenceVar()) |presence_var| try pending.append(self.gpa, presence_var);
-                    }
-                    try pending.append(self.gpa, record.ext);
-                },
-                .tag_union => |tag_union| {
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |tag_args| try pending.appendSlice(self.gpa, self.types.sliceVars(tag_args));
-                    try pending.append(self.gpa, tag_union.ext);
-                },
-                .empty_record, .empty_tag_union => {},
-            },
-        }
+        try self.appendReachableParts(resolved.desc.content, pending);
         std.mem.reverse(Var, pending.items[start..]);
+    }
+}
+
+/// The variables a class holding `content` directly reaches.
+inline fn appendReachableParts(self: *Self, content: Content, pending: *std.ArrayList(Var)) std.mem.Allocator.Error!void {
+    switch (content) {
+        .err, .field_presence => {},
+        // A constrained type variable's `where` constraints relate it to other
+        // type variables through the constraint method's signature. For example
+        // `c.is_eq : c, d -> f` makes `d` and `f` reachable from `c`; following
+        // `f.not : f -> e` then reaches `e`. When `c` is parameter-pinnable, every
+        // variable reachable through its constraint signatures is pinnable too,
+        // because instantiating the parameter instantiates the whole constraint
+        // chain. (This is the spec's "recurse fully into arg structure".)
+        .flex, .rigid => {
+            const constraints_range = contentConstraintRange(content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
+            for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
+                try pending.append(self.gpa, constraint.fn_var);
+            }
+        },
+        .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+        .structure => |flat| switch (flat) {
+            .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+            .nominal_type => |nominal| try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+            .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                try pending.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try pending.append(self.gpa, func.ret);
+            },
+            .record => |record| {
+                const fields = self.types.getRecordFieldsSlice(record.fields);
+                for (fields.items(.presence)) |presence| {
+                    try pending.append(self.gpa, presence.typeVar());
+                    if (presence.presenceVar()) |presence_var| try pending.append(self.gpa, presence_var);
+                }
+                try pending.append(self.gpa, record.ext);
+            },
+            .tag_union => |tag_union| {
+                const tags = self.types.getTagsSlice(tag_union.tags);
+                for (tags.items(.args)) |tag_args| try pending.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                try pending.append(self.gpa, tag_union.ext);
+            },
+            .empty_record, .empty_tag_union => {},
+        },
     }
 }
 
@@ -28220,6 +28246,7 @@ fn pinVarAtRank(self: *Self, obligation_var: Var, boundary_rank: Rank, env: *Env
         @backingInt(resolved.desc.rank) > @backingInt(boundary_rank))
     {
         try self.types.setDescRank(resolved.desc_idx, boundary_rank);
+        try self.types.noteLoweredRank(resolved.desc_idx);
         try env.var_pool.addVarToRank(resolved.var_, boundary_rank);
     }
 }
@@ -35459,14 +35486,14 @@ fn projectExpectedTagPayload(
     // Without a record field to borrow, every refusal below is read before
     // the copy writes anything, and the copy itself cannot fail.
     const field = aggregate_type.record_field orelse {
-        return self.copyExpectedTagPayload(aggregate_type.var_, name, arity, env);
+        return self.expectedTagPayload(aggregate_type.var_, name, arity, env, if (aggregate_type.projected_cell) .projected_cell else .borrowed);
     };
     // Borrowing a nominal record's field opens its backing before the field
     // can be refused, so a refusal discards that opening with the probe.
     var probe = self.beginProbe(.expected_tag_payload, env);
     const copied_args = copied: {
         const source = try self.borrowExpectedRecordField(aggregate_type.var_, field, env) orelse break :copied null;
-        break :copied try self.copyExpectedTagPayload(source, name, arity, env);
+        break :copied try self.expectedTagPayload(source, name, arity, env, .borrowed);
     };
     if (copied_args == null) {
         try self.probeNo(&probe);
@@ -35476,20 +35503,33 @@ fn projectExpectedTagPayload(
     return copied_args;
 }
 
+/// Who owns an expected type whose tag payload a construction projects.
+const ExpectedTagSource = enum {
+    /// The type's owner: the construction relates only to a copy.
+    borrowed,
+    /// The enclosing construction, which copied it already. Copying it again
+    /// would give an isomorphic fresh copy of every level beneath it, once
+    /// per level of nesting, so its slots are related as they are.
+    projected_cell,
+};
+
 /// The payload slots of tag `name` in the expected type `source`, copied
-/// together, or null when `source` holds an error or no such tag of `arity`.
-/// Every refusal is read before anything is written.
-fn copyExpectedTagPayload(
+/// together unless `source` is a copy already, or null when `source` holds an
+/// error or no such tag of `arity`. Every refusal is read before anything is
+/// written.
+fn expectedTagPayload(
     self: *Self,
     source: Var,
     name: Ident.Idx,
     arity: usize,
     env: *Env,
+    owner: ExpectedTagSource,
 ) Allocator.Error!?Var.SafeList.Range {
     const contains_error = try self.varReachesError(source);
     if (contains_error) return null;
     const payload = self.borrowExpectedTagPayload(source, name) orelse return null;
     if (payload.args.len() != arity) return null;
+    if (owner == .projected_cell and payload.nominal == null) return payload.args;
 
     const fresh_start = self.types.len();
     self.var_map.clearRetainingCapacity();
@@ -35512,11 +35552,14 @@ fn copyExpectedTagPayload(
             break :blk heap_substitutions;
         };
         var substitution_count: usize = 0;
-        // Copy all actuals before seeding template roots: actual arguments
+        // Read all actuals before seeding template roots: actual arguments
         // belong to the caller's scope, not the declaration's rigid namespace.
         for (0..actuals.len()) |index| {
             const actual = self.types.getVarAt(actuals, @intCast(index));
-            try self.scratch_vars.append(try copier.instantiateVar(actual));
+            try self.scratch_vars.append(switch (owner) {
+                .borrowed => try copier.instantiateVar(actual),
+                .projected_cell => actual,
+            });
         }
         for (0..decl.formals.len()) |index| {
             const formal = self.types.resolveVar(self.types.getVarAt(decl.formals, @intCast(index)));
@@ -54007,15 +54050,16 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
 /// final queue once, and only rank-undecided candidates remain on return.
 ///
 /// Deciding a comparison states the comparisons of its components, which an
-/// open row or a plain record inside the compared value holds in turn, so the
-/// boundary repeats while one may be waiting. Each repetition follows a
-/// codec, an open row or a requirement that was settled for good.
+/// open row or a plain record inside the compared value holds in turn, so
+/// those are decided until none is waiting. A capture follows them all.
 fn quiesceSchemeRequirementsAtBoundary(
     self: *Self,
     roots: []const BoundaryRoot,
     env: *Env,
     boundary_codecs: *std.ArrayList(FinalCodecDispatchConstraint),
 ) std.mem.Allocator.Error!void {
+    var open_rows: OpenRowBoundary = .{ .roots = roots, .outer_looked_at = self.open_row_holders_looked_at };
+    defer open_rows.close(self);
     while (true) {
         if (boundary_codecs.items.len != 0) {
             const previous = self.constraining_boundary_codecs;
@@ -54030,13 +54074,14 @@ fn quiesceSchemeRequirementsAtBoundary(
             try self.checkStaticDispatchConstraints(env, false);
             try self.checkAllConstraints(env);
         }
-        try self.decidePlainMethodsAtBoundary(env);
-        const decided_rows = try self.decideUnreachedOpenRowsAtBoundary(roots, env);
-        const checked_requirements = try self.checkGroundedSchemeRequirementsAtBoundary(env);
+        while (true) {
+            try self.decidePlainMethodsAtBoundary(env);
+            if (try self.decideUnreachedOpenRowsAtBoundary(&open_rows, env)) continue;
+            if (!try self.checkGroundedSchemeRequirementsAtBoundary(env)) break;
+            if (!self.plain_decisions_waiting and !self.openRowsUnlookedAt()) break;
+        }
         try self.captureSchemeDispatchRequirements(roots, env, boundary_codecs);
-        if (boundary_codecs.items.len != 0) continue;
-        if (!decided_rows and !checked_requirements) break;
-        if (!self.plain_decisions_waiting and self.open_row_holders.items.len == 0) break;
+        if (boundary_codecs.items.len == 0) break;
     }
     self.assertSchemeRequirementBoundaryDecided(roots, env);
 }
@@ -64731,20 +64776,61 @@ fn checkRelationsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allo
     if (scope == .module) try self.finalizeGeneratedCodecConstraintsToQuiescence(env, .instantiated);
 }
 
-/// A row no binding reaches is still supplied by the enclosing scope if it
-/// escaped through a capture. Only the current pool's adjusted, owned rows
-/// can be bounded here (design.md "Methods On Open Rows"). Returns whether it
-/// decided any.
-fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!bool {
-    if (self.open_row_holders.items.len == 0 or !env.var_pool.generalizesInnermostScope()) return false;
+/// The rows one generalization boundary decides (design.md "Methods On Open
+/// Rows"). A row can be supplied by a use when one of the boundary's bindings
+/// reaches it, or by the enclosing scope when it escaped through a capture.
+/// Both are read off the types once, when the boundary first has a row to
+/// decide. Checking a decision changes few classes, so from then on both are
+/// brought up to date from the classes the type store logs as changed, and
+/// only rows held since the last look are looked at. Deciding nested rows one
+/// inside the other therefore costs what each step changes.
+const OpenRowBoundary = struct {
+    roots: []const BoundaryRoot,
+    /// `open_row_holders_looked_at` as the enclosing boundary left it.
+    outer_looked_at: usize,
+    reading: ?Reading = null,
+
+    const Reading = struct {
+        /// What the boundary's bindings reach.
+        reached: ReachMarks,
+        /// The classes made since the escapes were read that
+        /// `adjustChangedEscape` visited.
+        escapes_seen: ReachMarks,
+        /// The first variable made since the escapes were read.
+        first_new: Var,
+        log_position: usize,
+        detachments: u64,
+    };
+    const ReachMarks = collections.EpochBitSetPool(Var, .unlisted).Set;
+
+    fn close(self: *OpenRowBoundary, check: *Self) void {
+        if (self.reading) |*reading| {
+            check.reach_marks.release(&reading.reached);
+            check.reach_marks.release(&reading.escapes_seen);
+            check.types.endClassLog();
+        }
+        check.open_row_holders_looked_at = self.outer_looked_at;
+    }
+};
+
+/// Whether a row holds a requirement no boundary has looked at yet.
+fn openRowsUnlookedAt(self: *const Self) bool {
+    return self.open_row_holders.items.len != self.open_row_holders_looked_at;
+}
+
+/// Decide the rows held since this boundary last looked that nothing can
+/// supply, and check what the decisions state. Returns whether it decided
+/// any.
+fn decideUnreachedOpenRowsAtBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!bool {
+    if (!self.openRowsUnlookedAt() or !env.var_pool.generalizesInnermostScope()) return false;
     std.debug.assert(self.probe_depth == 0 and !self.commit_probe_active);
     const rank = env.rank();
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
-    var candidates = collections.DenseMap(Var, void).init(self.gpa);
-    defer candidates.deinit();
-    var write: usize = 0;
-    for (self.open_row_holders.items) |holder| {
+
+    // Forget the rows that hold nothing any more.
+    const start = self.open_row_holders_looked_at;
+    var write = start;
+    var owned = false;
+    for (self.open_row_holders.items[start..]) |holder| {
         const resolved = self.types.resolveVarWord(holder);
         if (resolved.word.kind != .flex or resolved.word.rank == .generalized) continue;
         const flex = self.types.flexAt(resolved.desc_idx);
@@ -64753,29 +64839,145 @@ fn decideUnreachedOpenRowsAtBoundary(self: *Self, roots: []const BoundaryRoot, e
         } else continue;
         self.open_row_holders.items[write] = resolved.var_;
         write += 1;
-        if (resolved.word.rank != rank) continue;
-        if (reached.count() == 0) {
-            for (roots) |root| try self.collectReachableVars(root.interface, &reached);
-        }
-        if (!reached.contains(resolved.var_)) try candidates.put(resolved.var_, {});
+        if (resolved.word.rank == rank) owned = true;
     }
     self.open_row_holders.shrinkRetainingCapacity(write);
-    if (candidates.count() == 0) return false;
+    if (!owned) return false;
 
-    // Numeric ranks alone do not identify a pool. Another definition can
-    // be suspended at the same rank; decide only members of this boundary.
-    try self.generalizer.adjustEscapes(&env.var_pool);
+    var candidates = collections.DenseMap(Var, void).init(self.gpa);
+    defer candidates.deinit();
+    const first_look = boundary.reading == null;
+    if (first_look) {
+        try self.readOpenRowBoundary(boundary, env);
+    } else {
+        try self.updateOpenRowBoundary(boundary, env);
+    }
+    const reached = &boundary.reading.?.reached;
+    for (self.open_row_holders.items[start..]) |holder| {
+        const row = self.types.resolveVarWord(holder);
+        if (row.word.rank == rank and !reached.contains(row.var_)) try candidates.put(row.var_, {});
+    }
+    if (first_look) {
+        // Numeric ranks alone do not identify a pool. Another definition can
+        // be suspended at the same rank; decide only members of this boundary.
+        // A row held after this look was held while checking this boundary's
+        // decisions, so it is one of them.
+        try self.keepPoolMembers(&candidates, env);
+    }
+    self.debugAssertOpenRowCandidates(boundary, &candidates, start, env);
+    self.open_row_holders_looked_at = write;
+
     var decided = false;
-    for (env.var_pool.getVarsForRank(rank)) |pool_var| {
-        const row = self.types.resolveVarWord(pool_var);
-        if (row.word.rank != rank or !candidates.remove(row.var_)) continue;
-        if (try self.decideOpenRowAsPlain(row.var_, env)) decided = true;
+    var rows = candidates.constKeyIterator();
+    while (rows.next()) |row| {
+        if (try self.decideOpenRowAsPlain(row, env)) decided = true;
     }
     if (decided) {
         try self.checkStaticDispatchConstraints(env, false);
         try self.checkAllConstraints(env);
     }
     return decided;
+}
+
+/// Read what this boundary's bindings reach and what escaped to an enclosing
+/// scope, and log every class changed from here on.
+fn readOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
+    const log_position = self.types.beginClassLog();
+    boundary.reading = .{
+        .reached = self.reach_marks.acquire(),
+        .escapes_seen = self.reach_marks.acquire(),
+        .first_new = undefined, // `rereadOpenRowBoundary` sets it
+        .log_position = log_position,
+        .detachments = undefined, // `rereadOpenRowBoundary` sets it
+    };
+    try self.rereadOpenRowBoundary(boundary, env);
+}
+
+fn rereadOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
+    const reading = &boundary.reading.?;
+    reading.reached.clearRetainingCapacity();
+    reading.escapes_seen.clearRetainingCapacity();
+    for (boundary.roots) |root| try self.collectReachableVars(root.interface, &reading.reached);
+    try self.generalizer.adjustEscapes(&env.var_pool);
+    reading.first_new = @fromBackingInt(@intCast(self.types.len()));
+    reading.log_position = self.types.class_log.items.len;
+    reading.detachments = self.types.class_log_detachments;
+}
+
+/// Bring the boundary's reading up to date with every class changed since.
+fn updateOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) Allocator.Error!void {
+    const reading = &boundary.reading.?;
+    if (reading.detachments != self.types.class_log_detachments) return self.rereadOpenRowBoundary(boundary, env);
+    const rank = env.rank();
+    for (self.types.class_log.items[reading.log_position..]) |changed| {
+        if (reading.reached.contains(changed)) {
+            // An error no longer reaches the parts its class had.
+            if (self.types.resolveVarWord(changed).word.kind == .err) return self.rereadOpenRowBoundary(boundary, env);
+            try self.collectChangedReachableVars(changed, &reading.reached);
+        }
+        try self.generalizer.adjustChangedEscape(changed, rank, reading.first_new, &reading.escapes_seen);
+    }
+    reading.log_position = self.types.class_log.items.len;
+}
+
+/// Keep the candidates that `env`'s innermost pool holds, in its order.
+fn keepPoolMembers(self: *Self, candidates: *collections.DenseMap(Var, void), env: *Env) Allocator.Error!void {
+    if (candidates.count() == 0) return;
+    var members = collections.DenseMap(Var, void).init(self.gpa);
+    errdefer members.deinit();
+    for (env.var_pool.getVarsForRank(env.rank())) |pool_var| {
+        const root = self.types.resolveVarWord(pool_var).var_;
+        if (!candidates.contains(root)) continue;
+        try members.put(root, {});
+        if (members.count() == candidates.count()) break;
+    }
+    std.mem.swap(collections.DenseMap(Var, void), candidates, &members);
+    members.deinit();
+}
+
+/// Reading the boundary afresh finds the same rows to decide.
+fn debugAssertOpenRowCandidates(
+    self: *Self,
+    boundary: *const OpenRowBoundary,
+    candidates: *const collections.DenseMap(Var, void),
+    start: usize,
+    env: *Env,
+) void {
+    if (builtin.mode != .debug) return;
+    self.assertOpenRowCandidates(boundary, candidates, start, env) catch {}; // a check that cannot allocate checks nothing
+}
+
+fn assertOpenRowCandidates(
+    self: *Self,
+    boundary: *const OpenRowBoundary,
+    candidates: *const collections.DenseMap(Var, void),
+    start: usize,
+    env: *Env,
+) Allocator.Error!void {
+    const rank = env.rank();
+    var reached = self.reach_marks.acquire();
+    defer self.reach_marks.release(&reached);
+    for (boundary.roots) |root| try self.collectReachableVars(root.interface, &reached);
+    const pool = env.var_pool.getVarsForRank(rank);
+    const owned = try self.gpa.alloc(bool, pool.len);
+    defer self.gpa.free(owned);
+    for (pool, owned) |pool_var, *is_owned| is_owned.* = self.types.resolveVarWord(pool_var).word.rank == rank;
+    try self.generalizer.adjustEscapes(&env.var_pool);
+    for (pool, owned) |pool_var, is_owned| {
+        const class = self.types.resolveVarWord(pool_var);
+        std.debug.assert(is_owned == (class.word.rank == rank));
+        std.debug.assert(!reached.contains(class.var_) or boundary.reading.?.reached.contains(class.var_));
+    }
+    var expected = collections.DenseMap(Var, void).init(self.gpa);
+    defer expected.deinit();
+    for (self.open_row_holders.items[start..]) |holder| {
+        const row = self.types.resolveVarWord(holder);
+        if (row.word.rank == rank and !reached.contains(row.var_)) try expected.put(row.var_, {});
+    }
+    try self.keepPoolMembers(&expected, env);
+    std.debug.assert(expected.count() == candidates.count());
+    var rows = expected.constKeyIterator();
+    while (rows.next()) |row| std.debug.assert(candidates.contains(row));
 }
 
 /// Decide the requirements the flex row `row` holds against the plain record
