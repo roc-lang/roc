@@ -2618,15 +2618,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .immediate_i64 = 0 };
                     }
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list is not a seamless slice and holds no
+                    // allocation, so its storage can be reused.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 1 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-
-                    // roc_builtins_list_map_can_reuse(bytes, len, cap, roc_ops) -> u8
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_map_can_reuse));
-
-                    return try self.boolRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .reusable) };
                 },
                 .list_item_size_at_most => {
                     // list_item_size_at_most(list, bound) -> U8: whether this
@@ -5251,23 +5247,181 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return loc;
         }
 
-        fn callHasherWriteU64(
+        /// Inline `builtins.hash.hasher_write_u64(seed, domain, value, width)`.
+        ///
+        /// `hasherFeed` frames the value as `[domain, width as u64 LE, the
+        /// value's low `width` bytes LE]`, 10 to 17 bytes, and hashes the
+        /// frame with `Wyhash.hash`, which for a frame under 32 bytes is one
+        /// `WyhashStateless.final`. Reading that frame the way `final` does
+        /// for its length gives its first word as `(domain | width << 8) <<
+        /// 32` and the rest as shifts of the value:
+        ///
+        ///   width 1: b = v0 << 8
+        ///   width 2: b = v0 << 16 | v1
+        ///   width 4: b = v0..v2 << 16 | v3
+        ///   width 8: b = v0..v2 << 40 | v3..v6, plus mix1(v7, primes[4])
+        ///
+        /// where vN is byte N of the value. Each is `(v << l) >> r` pieces, so
+        /// bytes above `width` never reach the hash. Consumes both registers.
+        fn emitHasherWriteU64(
             self: *Self,
             seed_reg: GeneralReg,
             value_reg: GeneralReg,
             domain: u8,
             width: u8,
         ) Allocator.Error!ValueLocation {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addRegArgWide64(seed_reg);
-            try builder.addImmArg(@intCast(domain));
-            try builder.addRegArgWide64(value_reg);
-            try builder.addImmArg(@intCast(width));
-            try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_write_u64));
-            self.codegen.freeGeneral(seed_reg);
-            if (value_reg != seed_reg) self.codegen.freeGeneral(value_reg);
-            return try self.scalarRetReg();
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const value = try self.movedOffMulRegisters(value_reg);
+            const b, const t = try self.allocTempGenerals(2);
+            var c: ?GeneralReg = null;
+            switch (width) {
+                1 => try self.emitShiftPair(b, value.reg, 56, 48),
+                2 => {
+                    try self.emitShiftPair(b, value.reg, 56, 40);
+                    try self.emitShiftPair(t, value.reg, 48, 56);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                },
+                4 => {
+                    try self.emitShiftPair(b, value.reg, 40, 24);
+                    try self.emitShiftPair(t, value.reg, 32, 56);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                },
+                8 => {
+                    try self.emitShiftPair(b, value.reg, 40, 0);
+                    try self.emitShiftPair(t, value.reg, 8, 32);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
+                    c = try self.allocTempGeneral();
+                    try self.emitShiftImm(.shr, widths.wide64_width, c.?, value.reg, 56);
+                },
+                else => base.invariant("LIR/codegen invariant violated: hasher_write_u64 width {d}", .{width}),
+            }
+            self.codegen.freeGeneral(t);
+            self.freeMoved(value, value_reg, seed.reg);
+            const second: ?[2]HasherWord = if (c) |c_reg| .{ .{ .reg = c_reg }, .{ .imm = builtins.hash.primes[4] } } else null;
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(domain, width), .{ .reg = b }, second, 9 + @as(u64, width));
+            self.codegen.freeGeneral(b);
+            if (c) |c_reg| self.codegen.freeGeneral(c_reg);
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
+        }
+
+        /// Inline `builtins.hash.hasher_finish(seed)`: the 9-byte frame
+        /// `[0xff, 0 as u64 LE]` reads as the words `0xff << 32` and `0`.
+        /// Consumes `seed_reg`.
+        fn emitHasherFinish(self: *Self, seed_reg: GeneralReg) Allocator.Error!ValueLocation {
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(@backingInt(builtins.hash.HasherDomain.finish), 0), .{ .imm = 0 }, null, 9);
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
+        }
+
+        /// The first word `WyhashStateless.final` reads from a Hasher frame
+        /// whose payload is `len` bytes: the domain byte and the length's low
+        /// byte, in the upper half.
+        fn hasherFrameHead(domain: u8, len: u8) u64 {
+            return (@as(u64, domain) | @as(u64, len) << 8) << 32;
+        }
+
+        const HasherWord = union(enum) { reg: GeneralReg, imm: u64 };
+
+        /// Emit `WyhashStateless.final` for a frame shorter than 32 bytes,
+        /// given the words it reads: `mum(mix0(a, b, seed) ^ mix1(c, d, seed)
+        /// ^ frame_len, primes[4])`, the `mix1` term only when `second` holds
+        /// `{ c, d }`. No input register may be RAX or RDX on x86_64, which
+        /// must be reserved (`reserveMulRegisters`). Returns a fresh register.
+        fn emitHasherFinal(self: *Self, seed: GeneralReg, a: u64, b: HasherWord, second: ?[2]HasherWord, frame_len: u64) Allocator.Error!GeneralReg {
+            const primes = builtins.hash.primes;
+            const x, const y, const k = try self.allocTempGenerals(3);
+            defer self.freeGenerals(.{ k, y });
+            try self.emitSeedXorWord(x, seed, .{ .imm = a }, primes[0], k);
+            try self.emitSeedXorWord(y, seed, b, primes[1], k);
+            try self.emitWyMum(x, x, y, k);
+            if (second) |words| {
+                const z = try self.allocTempGeneral();
+                defer self.codegen.freeGeneral(z);
+                try self.emitSeedXorWord(y, seed, words[0], primes[2], k);
+                try self.emitSeedXorWord(z, seed, words[1], primes[3], k);
+                try self.emitWyMum(y, y, z, k);
+                try self.codegen.emitXor(widths.wide64_width, x, x, y);
+            }
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(frame_len));
+            try self.codegen.emitXor(widths.wide64_width, x, x, k);
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(primes[4]));
+            try self.emitWyMum(x, x, k, y);
+            return x;
+        }
+
+        /// dst = word ^ seed ^ constant, using `scratch`, which differs from
+        /// every other register; `dst` differs from `seed` and the word.
+        fn emitSeedXorWord(self: *Self, dst: GeneralReg, seed: GeneralReg, word: HasherWord, constant: u64, scratch: GeneralReg) Allocator.Error!void {
+            switch (word) {
+                .imm => |imm| {
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(imm ^ constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
+                },
+                .reg => |reg| {
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
+                    try self.codegen.emitXor(widths.wide64_width, dst, dst, reg);
+                },
+            }
+        }
+
+        /// dst = (src << left) >> right, logical shifts; a zero `right` is
+        /// skipped.
+        fn emitShiftPair(self: *Self, dst: GeneralReg, src: GeneralReg, left: u8, right: u8) Allocator.Error!void {
+            try self.emitShiftImm(.shl, widths.wide64_width, dst, src, left);
+            if (right != 0) try self.emitShiftImm(.shr, widths.wide64_width, dst, dst, right);
+        }
+
+        /// dst = high ^ low of the 128-bit product a * b, wyhash's `mum`.
+        /// `scratch` differs from `a`, `b` and `dst`; `dst` may be `a`. On
+        /// x86_64 this clobbers RDX:RAX, so no operand may live there.
+        fn emitWyMum(self: *Self, dst: GeneralReg, a: GeneralReg, b: GeneralReg, scratch: GeneralReg) Allocator.Error!void {
+            const emit = &self.codegen.emit;
+            switch (isa) {
+                .aarch64 => {
+                    try emit.mulRegRegReg(.w64, scratch, a, b);
+                    try emit.umulhRegRegReg(dst, a, b);
+                    try self.codegen.emitXor(.w64, dst, dst, scratch);
+                },
+                .x86_64 => {
+                    std.debug.assert(a != .RAX and a != .RDX and b != .RAX and b != .RDX);
+                    try emit.movRegReg(.w64, .RAX, a);
+                    try emit.mulReg(.w64, b);
+                    try emit.xorRegReg(.w64, .RAX, .RDX);
+                    try emit.movRegReg(.w64, dst, .RAX);
+                },
+            }
+        }
+
+        /// Keep RAX and RDX out of temporary allocation on x86_64 until
+        /// `releaseMulRegisters`, so the widening MUL can write them.
+        fn reserveMulRegisters(self: *Self) void {
+            if (isa == .x86_64) {
+                self.codegen.markRegisterInUse(.RAX);
+                self.codegen.markRegisterInUse(.RDX);
+            }
+        }
+
+        fn releaseMulRegisters(self: *Self) void {
+            if (isa == .x86_64) self.freeGenerals(.{ .RAX, .RDX });
+        }
+
+        /// Free a consumed operand: the copy `movedOffMulRegisters` made of
+        /// it, or else its own register unless that is `keep`, a register
+        /// still to be read. An operand that was copied sat in RAX or RDX,
+        /// which `releaseMulRegisters` frees.
+        fn freeMoved(self: *Self, moved: MovedReg, original: GeneralReg, keep: ?GeneralReg) void {
+            if (moved.owned) {
+                self.codegen.freeGeneral(moved.reg);
+            } else if (keep != original) {
+                self.codegen.freeGeneral(original);
+            }
         }
 
         fn callHasherWriteBits(self: *Self, seed_reg: GeneralReg, bits_reg: GeneralReg, comptime is_f32: bool) Allocator.Error!ValueLocation {
@@ -5284,16 +5438,41 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return try self.scalarRetReg();
         }
 
-        fn callHasherWriteU128(self: *Self, seed_reg: GeneralReg, parts: I128Parts, domain: u8) Allocator.Error!ValueLocation {
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addRegArgWide64(seed_reg);
-            try builder.addImmArg(@intCast(domain));
-            try builder.addRegArgWide64(parts.low);
-            try builder.addRegArgWide64(parts.high);
-            try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_write_u128));
-            self.freeGenerals(.{ seed_reg, parts.low, parts.high });
-            return try self.scalarRetReg();
+        /// Inline `builtins.hash.hasher_write_u128(seed, domain, low, high)`.
+        /// The 25-byte frame `[domain, 16 as u64 LE, low LE, high LE]` reads,
+        /// as `WyhashStateless.final` takes it, as the words
+        ///
+        ///   a = (domain | 16 << 8) << 32
+        ///   b = l0..l2 << 40 | l3..l6
+        ///   c = l7 << 32 | h0..h2 << 40 | h3..h6
+        ///   d = h7
+        ///
+        /// where lN and hN are the bytes of `low` and `high`. Consumes every
+        /// register it is given.
+        fn emitHasherWriteU128(self: *Self, seed_reg: GeneralReg, parts: I128Parts, domain: u8) Allocator.Error!ValueLocation {
+            self.reserveMulRegisters();
+            const seed = try self.movedOffMulRegisters(seed_reg);
+            const low = try self.movedOffMulRegisters(parts.low);
+            const high = try self.movedOffMulRegisters(parts.high);
+            const b, const c, const d, const t = try self.allocTempGenerals(4);
+            try self.emitShiftPair(b, low.reg, 40, 0);
+            try self.emitShiftPair(t, low.reg, 8, 32);
+            try self.codegen.emitOr(widths.wide64_width, b, b, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, c, low.reg, 56);
+            try self.emitShiftImm(.shl, widths.wide64_width, c, c, 32);
+            try self.emitShiftPair(t, high.reg, 40, 0);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
+            try self.emitShiftPair(t, high.reg, 8, 32);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, d, high.reg, 56);
+            self.codegen.freeGeneral(t);
+            self.freeMoved(high, parts.high, seed.reg);
+            self.freeMoved(low, parts.low, seed.reg);
+            const result = try self.emitHasherFinal(seed.reg, hasherFrameHead(domain, 16), .{ .reg = b }, .{ .{ .reg = c }, .{ .reg = d } }, 25);
+            self.freeGenerals(.{ d, c, b });
+            self.freeMoved(seed, seed_reg, null);
+            self.releaseMulRegisters();
+            return .{ .general_reg = result };
         }
 
         fn simdKindForLayout(self: *Self, layout_idx: layout.Idx) ?builtins.simd.Kind {
@@ -7758,12 +7937,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .hasher_finish => {
                     expectArgCount(ll.op, args, 1);
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addRegArgWide64(seed_reg);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.hasherOp(.hasher_finish));
-                    self.codegen.freeGeneral(seed_reg);
-                    return try self.scalarRetReg();
+                    return try self.emitHasherFinish(seed_reg);
                 },
                 .hasher_write_bool,
                 .hasher_write_u8,
@@ -7779,7 +7953,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const value_reg = try self.ensureInGeneralReg(value_loc);
-                    return try self.callHasherWriteU64(seed_reg, value_reg, @backingInt(lir.hasherDomain(ll.op)), lir.hasherU64Width(ll.op));
+                    return try self.emitHasherWriteU64(seed_reg, value_reg, @backingInt(lir.hasherDomain(ll.op)), lir.hasherU64Width(ll.op));
                 },
                 .hasher_write_f32 => {
                     expectArgCount(ll.op, args, 2);
@@ -7803,7 +7977,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const seed_reg = try self.hasherStateReg(GuardedList.at(args, 0));
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 1));
                     const parts = try self.getI128Parts(value_loc, if (ll.op == .hasher_write_u128) .unsigned else .signed);
-                    return try self.callHasherWriteU128(seed_reg, parts, @backingInt(lir.hasherDomain(ll.op)));
+                    return try self.emitHasherWriteU128(seed_reg, parts, @backingInt(lir.hasherDomain(ll.op)));
                 },
                 .hasher_write_bytes => {
                     expectArgCount(ll.op, args, 2);
@@ -10957,10 +11131,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         const MovedReg = struct { reg: GeneralReg, owned: bool };
 
-        /// `reg`, or a copy of it in a fresh register when it is RAX or RDX,
-        /// which MUL overwrites.
+        /// `reg`, or, on x86_64, a copy of it in a fresh register when it is
+        /// RAX or RDX, which MUL overwrites.
         fn movedOffMulRegisters(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
-            if (reg != .RAX and reg != .RDX) return .{ .reg = reg, .owned = false };
+            if (isa != .x86_64 or (reg != .RAX and reg != .RDX)) return .{ .reg = reg, .owned = false };
             const moved = try self.allocTempGeneral();
             try self.codegen.emit.movRegReg(widths.wide64_width, moved, reg);
             return .{ .reg = moved, .owned = true };
@@ -12938,10 +13112,342 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             value_loc: ValueLocation,
             count: u32,
         ) Allocator.Error!void {
-            try self.emitExplicitRcHelperCallForValue(.{
-                .key = helper.concrete,
-                .atomicity = atomicity,
-            }, value_loc, count);
+            const variant = RcHelperVariant{ .key = helper.concrete, .atomicity = atomicity };
+            if (self.inlineRcShape(variant)) |shape| {
+                try self.emitInlineRcStmt(variant, shape, value_loc, count);
+            } else {
+                try self.emitExplicitRcHelperCallForValue(variant, value_loc, count);
+            }
+        }
+
+        /// The single-allocation layouts whose `incref`/`decref` statements
+        /// update the count inline instead of calling the layout's RC helper.
+        const InlineRcShape = union(enum) {
+            str,
+            list: struct { elements_refcounted: bool },
+            box,
+        };
+
+        /// Whether the builtins this code calls at runtime were compiled with
+        /// runtime checks. Debug builds poison freed counts, crash on
+        /// use-after-free and underflow, and record every count update in the
+        /// shadow refcount tracker; ReleaseSafe builds trap on a corrupt count
+        /// and on misaligned pointers. An inline count update would skip all of
+        /// that, so such builds always take the helper call.
+        ///
+        /// In-process code calls the compiler's own copy of the builtins. The
+        /// builtins objects and machine-code shim that shim runs and object
+        /// files link are built by `addMainExe` in build.zig with the same
+        /// optimize mode as the compiler that embeds them, so the compiler's
+        /// own mode answers for every generation mode.
+        const runtime_builtins_have_checks = builtin.mode == .debug or builtin.mode == .safe;
+
+        /// The inline shape for an explicit `incref`/`decref` statement, or
+        /// null when the statement must call the layout's RC helper.
+        ///
+        /// Only plans whose helper performs one count update on one allocation
+        /// qualify: Str, List and Box. Struct, tag-union and closure plans walk
+        /// several children, queued drops run a teardown queue, an erased
+        /// callable's count word may be a frame or slot word
+        /// (`REFCOUNT_FRAME`) and its release runs its `on_drop`, and `free`
+        /// deallocates without consulting the count, so those keep the call.
+        fn inlineRcShape(self: *const Self, helper: RcHelperVariant) ?InlineRcShape {
+            if (runtime_builtins_have_checks) return null;
+            return switch (self.layout_store.rcHelperPlan(helper.key)) {
+                .str_incref, .str_decref => .str,
+                .list_incref, .list_decref => |list_plan| .{ .list = .{ .elements_refcounted = list_plan.child != null } },
+                .box_incref, .box_decref => .box,
+                .noop,
+                .str_free,
+                .list_free,
+                .list_decref_queued,
+                .list_free_queued,
+                .box_free,
+                .box_decref_queued,
+                .box_free_queued,
+                .erased_callable_incref,
+                .erased_callable_decref,
+                .erased_callable_free,
+                .struct_,
+                .tag_union,
+                .closure,
+                => null,
+            };
+        }
+
+        /// Emit an `incref`/`decref` statement for a Str, List or Box with the
+        /// common case inline and the layout's RC helper as the slow path.
+        ///
+        /// The inline code mirrors what the helper's builtins do:
+        /// `RocStr` and `RocList` allocation-pointer recovery,
+        /// `RocList.increfWithAtomicity`, `increfRcPtr` and
+        /// `release_ptr_to_refcount` in builtins/utils.zig. It handles exactly
+        /// the states in which the helper would do nothing, change the count by
+        /// `count` (incref), or release a reference that is not the last one
+        /// (decref). Every other state branches to the unchanged helper call:
+        ///
+        /// - Small strings and null allocation pointers (empty lists and
+        ///   strings) are no-ops, as in the helper.
+        /// - A count of `REFCOUNT_STATIC_DATA` (0) marks whole-program-lifetime
+        ///   data, which the builtins never update (`rcConstant`).
+        /// - A count of 1 on decref means the allocation dies: the helper
+        ///   releases its elements or payload and frees it.
+        /// - Tagged allocation pointers, null boxes, and lists with refcounted
+        ///   elements that have no capacity and are not slices take the helper,
+        ///   whose builtins treat them specially.
+        ///
+        /// Atomic statements update the count with a locked or exclusive
+        /// read-modify-write: monotonic for an incref and acquire-release for a
+        /// decrement, as the builtins' `@atomicRmw` calls are. Only
+        /// single-thread statements use a plain load and store.
+        fn emitInlineRcStmt(
+            self: *Self,
+            helper: RcHelperVariant,
+            shape: InlineRcShape,
+            value_loc: ValueLocation,
+            count: u32,
+        ) Allocator.Error!void {
+            const op = helper.key.op;
+            std.debug.assert(op == .incref or op == .decref);
+
+            const layout_val = self.layout_store.getLayout(helper.key.layout_idx);
+            const value_size = self.layout_store.layoutSizeAlign(layout_val).size;
+            const base_offset = try self.ensureValueOnStackForRc(value_loc, value_size);
+
+            // Both paths leave persistent vector locals in the same place, and
+            // the helper call on the slow path sees them spilled.
+            try self.spillAllVectorLocals();
+
+            var done_patches = InlineRcPatches{};
+            var slow_patches = InlineRcPatches{};
+
+            // `rc_addr` starts as the allocation's data pointer and becomes the
+            // address of its count, which sits in the word before the data.
+            const rc_addr = try self.allocTempGeneral();
+            switch (shape) {
+                .str => {
+                    // A negative length marks a small string, which owns no
+                    // allocation.
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + str_len_offset);
+                    done_patches.add(try self.emitJumpIfNegative(rc_addr));
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + str_bytes_offset);
+                    try self.emitLoadSeamlessSliceAllocation(rc_addr, base_offset + str_capacity_offset);
+                    done_patches.add(try self.emitJumpIfZero(rc_addr));
+                },
+                .list => |list| {
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + list_bytes_offset);
+                    try self.emitLoadSeamlessSliceAllocation(rc_addr, base_offset + list_capacity_offset);
+                    done_patches.add(try self.emitJumpIfZero(rc_addr));
+                    if (list.elements_refcounted) {
+                        // A non-slice with no capacity counts as unique in
+                        // `RocList.refcount` whatever its count says, and
+                        // `RocList.releaseAllocation` holds no reference for it.
+                        const cap = try self.allocTempGeneral();
+                        try self.emitLoad(widths.word_width, cap, frame_ptr, base_offset + list_capacity_offset);
+                        slow_patches.add(try self.emitJumpIfZero(cap));
+                        self.codegen.freeGeneral(cap);
+                    }
+                },
+                .box => {
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset);
+                    slow_patches.add(try self.emitJumpIfZero(rc_addr));
+                },
+            }
+            // The builtins mask these tag bits off; allocation pointers never
+            // carry them, so a tagged pointer is left to the helper.
+            slow_patches.add(try self.emitJumpIfAnyBitsSet(rc_addr, @intCast(builtins.utils.targetDataPtrTagMask(target_ptr_size))));
+            try self.emitSubImm(widths.word_width, rc_addr, rc_addr, -builtins.utils.targetRefcountOffset(target_ptr_size));
+
+            const rc = try self.allocTempGeneral();
+            const uniqueness_load = op == .incref and helper.atomicity == .atomic and switch (shape) {
+                .list => |list| list.elements_refcounted,
+                .str, .box => false,
+            };
+            if (uniqueness_load) {
+                // `RocList.refcount` reads the count with acquire ordering
+                // (`loadRefcountForUniqueness`) before it may write the
+                // allocation's element count.
+                switch (isa) {
+                    .aarch64 => try self.codegen.emit.ldarRegMem(.w64, rc, rc_addr),
+                    .x86_64 => try self.emitLoad(widths.word_width, rc, rc_addr, 0),
+                }
+            } else {
+                // `loadRefcount`: an aligned word load is the monotonic atomic
+                // load the builtins use.
+                try self.emitLoad(widths.word_width, rc, rc_addr, 0);
+            }
+            try self.emitCmpImm(widths.word_width, rc, builtins.utils.REFCOUNT_STATIC_DATA);
+            done_patches.add(try self.emitCondJump(condCode(.equal)));
+
+            switch (op) {
+                .incref => {
+                    switch (shape) {
+                        .list => |list| if (list.elements_refcounted) {
+                            // `RocList.increfWithAtomicity`: a unique non-slice
+                            // list records its element count in the word before
+                            // its count before it becomes shared, so teardown
+                            // through a later seamless slice can read it.
+                            var skip_patches = InlineRcPatches{};
+                            try self.emitCmpImm(widths.word_width, rc, 1);
+                            skip_patches.add(try self.emitCondJump(condCode(.not_equal)));
+                            const word = try self.allocTempGeneral();
+                            try self.emitLoad(widths.word_width, word, frame_ptr, base_offset + list_capacity_offset);
+                            skip_patches.add(try self.emitJumpIfAnyBitsSet(word, seamless_slice_tag));
+                            try self.emitLoad(widths.word_width, word, frame_ptr, base_offset + list_len_offset);
+                            try self.emitStore(widths.word_width, rc_addr, -@as(i32, @intCast(target_ptr_size)), word);
+                            self.codegen.freeGeneral(word);
+                            try skip_patches.patchAll(self, self.codegen.currentOffset());
+                        },
+                        .str, .box => {},
+                    }
+                    switch (helper.atomicity) {
+                        .single_thread => {
+                            const amount = try self.allocTempGeneral();
+                            try self.emitLoadImm(widths.word_width, amount, count);
+                            try self.codegen.emitAdd(widths.word_width, rc, rc, amount);
+                            self.codegen.freeGeneral(amount);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                        },
+                        .atomic => {
+                            try self.emitLoadImm(widths.word_width, rc, count);
+                            try self.emitAtomicAddMem(rc_addr, rc);
+                        },
+                    }
+                },
+                .decref => {
+                    try self.emitCmpImm(widths.word_width, rc, 1);
+                    slow_patches.add(try self.emitCondJump(condCode(.equal)));
+                    switch (helper.atomicity) {
+                        .single_thread => {
+                            try self.emitSubImm(widths.word_width, rc, rc, 1);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                        },
+                        .atomic => {
+                            // `rc` now holds the count from before the decrement.
+                            try self.emitAtomicDecrementMem(rc_addr, rc);
+                            try self.emitCmpImm(widths.word_width, rc, 1);
+                            done_patches.add(try self.emitCondJump(condCode(.not_equal)));
+                            // Every other owner released its reference between
+                            // the load above and the decrement, so the count is
+                            // now 0 and no other thread can reach this
+                            // allocation. Put back the last reference and let
+                            // the helper release it.
+                            try self.emitLoadImm(widths.word_width, rc, 1);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                            slow_patches.add(try self.emitJump());
+                        },
+                    }
+                },
+                .free, .host_drop, .decref_queued => unreachable, // inlineRcShape admits only incref and decref plans
+            }
+            self.freeGenerals(.{ rc, rc_addr });
+            done_patches.add(try self.emitJump());
+
+            try slow_patches.patchAll(self, self.codegen.currentOffset());
+            try self.emitRcHelperCallAtStackOffset(helper, base_offset, count);
+
+            try done_patches.patchAll(self, self.codegen.currentOffset());
+        }
+
+        /// Forward branches of one inline RC statement that share a target.
+        const InlineRcPatches = struct {
+            items: [8]usize = undefined,
+            len: usize = 0,
+
+            fn add(self: *InlineRcPatches, patch: usize) void {
+                self.items[self.len] = patch;
+                self.len += 1;
+            }
+
+            fn patchAll(self: *const InlineRcPatches, codegen: *Self, target_offset: usize) Allocator.Error!void {
+                for (self.items[0..self.len]) |patch| try codegen.codegen.patchJump(patch, target_offset);
+            }
+        };
+
+        /// Replace `ptr` with the allocation pointer stored in the
+        /// `capacity_or_alloc_ptr` word at `[frame + cap_offset]` when that word
+        /// has the seamless-slice tag, as `RocStr.getAllocationPtr` and
+        /// `RocList.getAllocationDataPtr` do.
+        fn emitLoadSeamlessSliceAllocation(self: *Self, ptr: GeneralReg, cap_offset: i32) Allocator.Error!void {
+            const cap, const tag = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ tag, cap });
+            try self.emitLoad(widths.word_width, cap, frame_ptr, cap_offset);
+            try self.emitLoadImm(widths.word_width, tag, seamless_slice_tag);
+            try self.codegen.emitAnd(widths.word_width, tag, tag, cap);
+            try self.emitCmpImm(widths.word_width, tag, 0);
+            const not_slice_patch = try self.emitCondJump(condCode(.equal));
+            try self.emitLoadImm(widths.word_width, ptr, seamless_slice_alloc_ptr_mask);
+            try self.codegen.emitAnd(widths.word_width, ptr, ptr, cap);
+            try self.codegen.patchJump(not_slice_patch, self.codegen.currentOffset());
+        }
+
+        fn emitJumpIfZero(self: *Self, reg: GeneralReg) Allocator.Error!usize {
+            try self.emitCmpImm(widths.word_width, reg, 0);
+            return self.emitCondJump(condCode(.equal));
+        }
+
+        fn emitJumpIfNegative(self: *Self, reg: GeneralReg) Allocator.Error!usize {
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, reg, 0);
+                    return self.emitCondJump(.mi);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.testRegReg(widths.word_width, reg, reg);
+                    return self.emitCondJump(.sign);
+                },
+            }
+        }
+
+        fn emitJumpIfAnyBitsSet(self: *Self, reg: GeneralReg, mask: i64) Allocator.Error!usize {
+            const bits = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(bits);
+            try self.emitLoadImm(widths.word_width, bits, mask);
+            try self.codegen.emitAnd(widths.word_width, bits, bits, reg);
+            try self.emitCmpImm(widths.word_width, bits, 0);
+            return self.emitCondJump(condCode(.not_equal));
+        }
+
+        /// Atomically add `amount` to the word at `[addr]` with monotonic
+        /// ordering, like `@atomicRmw(.Add, .monotonic)`.
+        fn emitAtomicAddMem(self: *Self, addr: GeneralReg, amount: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => {
+                    const value, const status = try self.allocTempGenerals(2);
+                    defer self.freeGenerals(.{ status, value });
+                    const retry = try self.loopHead();
+                    try self.codegen.emit.ldxr(value, addr);
+                    try self.codegen.emit.addRegRegReg(widths.word_width, value, value, amount);
+                    try self.codegen.emit.stxr(status, value, addr);
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, status, 0);
+                    try self.codegen.patchJump(try self.emitCondJump(.ne), retry);
+                },
+                .x86_64 => try self.codegen.emit.lockAddMemReg(addr, 0, amount),
+            }
+        }
+
+        /// Atomically subtract one from the word at `[addr]` with
+        /// acquire-release ordering, leaving the word's previous value in
+        /// `prev`, like `@atomicRmw(.Sub, 1, .acq_rel)`.
+        fn emitAtomicDecrementMem(self: *Self, addr: GeneralReg, prev: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => {
+                    const value, const status = try self.allocTempGenerals(2);
+                    defer self.freeGenerals(.{ status, value });
+                    const retry = try self.loopHead();
+                    try self.codegen.emit.ldaxr(prev, addr);
+                    try self.codegen.emit.subRegRegImm12(widths.word_width, value, prev, 1);
+                    try self.codegen.emit.stlxr(status, value, addr);
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, status, 0);
+                    try self.codegen.patchJump(try self.emitCondJump(.ne), retry);
+                },
+                .x86_64 => {
+                    // A locked instruction is a full barrier, which covers
+                    // acquire-release.
+                    try self.emitLoadImm(widths.word_width, prev, -1);
+                    try self.codegen.emit.lockXaddMemReg(addr, 0, prev);
+                },
+            }
         }
 
         fn emitRawRcHelperCallFromPtrReg(
@@ -16477,16 +16983,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.emitZstListKeeping(list_off, len_reg);
         }
 
-        /// Inline `listOwnedUnique` (`.owned`) or `listSlackUnique`
-        /// (`.slack`) on the RocList at `list_off`. Both answer 0 for a
-        /// seamless slice or a null data pointer. Otherwise the list is
-        /// unique when its capacity is zero (`RocList.refcount` reports 1) or
-        /// when the count word just before the data, read with acquire
-        /// ordering as `utils.loadRefcountForUniqueness` does, equals 1, so a
-        /// static-data count of 0 is never unique. A unique list answers 1
-        /// (`.owned`) or capacity minus length (`.slack`); any other answers
-        /// 0. Returns the result register.
-        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack }) Allocator.Error!GeneralReg {
+        /// Inline `listOwnedUnique` (`.owned`), `listSlackUnique` (`.slack`)
+        /// or `listMapCanReuse` (`.reusable`) on the RocList at `list_off`.
+        /// All three answer 0 for a seamless slice. A null data pointer
+        /// answers 0, except for `.reusable`, where `RocList.refcount`
+        /// reports such a list as unique. Otherwise the list is unique when
+        /// its capacity is zero (`RocList.refcount` reports 1) or when the
+        /// count word just before the data, read with acquire ordering as
+        /// `utils.loadRefcountForUniqueness` does, equals 1, so a static-data
+        /// count of 0 is never unique. A unique list answers 1 (`.owned`,
+        /// `.reusable`) or capacity minus length (`.slack`); any other
+        /// answers 0. Returns the result register.
+        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack, reusable }) Allocator.Error!GeneralReg {
             const result_reg = try self.allocTempGeneral();
             const cap_reg, const temp_reg = try self.allocTempGenerals(2);
             defer self.freeGenerals(.{ temp_reg, cap_reg });
@@ -16517,9 +17025,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitCmpImm(widths.word_width, temp_reg, 1);
             const shared_patch = try self.emitCondJump(condCode(.not_equal));
 
-            try self.codegen.patchJump(zero_cap_patch, self.codegen.currentOffset());
+            const unique = self.codegen.currentOffset();
+            try self.codegen.patchJump(zero_cap_patch, unique);
+            if (measure == .reusable) try self.codegen.patchJump(null_patch, unique);
             switch (measure) {
-                .owned => try self.emitLoadImm(widths.word_width, result_reg, 1),
+                .owned, .reusable => try self.emitLoadImm(widths.word_width, result_reg, 1),
                 .slack => {
                     try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_len_offset);
                     try self.codegen.emitSub(widths.word_width, result_reg, cap_reg, temp_reg);
@@ -16528,7 +17038,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const done = self.codegen.currentOffset();
             try self.codegen.patchJump(slice_patch, done);
-            try self.codegen.patchJump(null_patch, done);
+            if (measure != .reusable) try self.codegen.patchJump(null_patch, done);
             try self.codegen.patchJump(shared_patch, done);
             return result_reg;
         }
@@ -25554,6 +26064,9 @@ const TestLayoutState = struct {
 const TestRocOps = struct {
     allocator: Allocator,
     roc_ops: RocOps,
+    /// Allocations handed out by `roc_alloc` and not yet returned through
+    /// `roc_dealloc`.
+    live_allocations: isize = 0,
 
     fn init(allocator: Allocator) TestRocOps {
         return .{
@@ -25589,6 +26102,7 @@ const TestRocOps = struct {
             @panic("TestRocOps alloc failed");
         const size_ptr: *usize = @ptrFromInt(@intFromPtr(alloc_base) + meta - @sizeOf(usize));
         size_ptr.* = total;
+        self.live_allocations += 1;
         return @ptrFromInt(@intFromPtr(alloc_base) + meta);
     }
 
@@ -25600,6 +26114,7 @@ const TestRocOps = struct {
         const alloc_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - meta);
         const align_enum = std.mem.Alignment.fromByteUnits(alignment);
         self.allocator.rawFree(alloc_base[0..total], align_enum, @returnAddress());
+        self.live_allocations -= 1;
     }
 
     fn rocRealloc(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
@@ -28271,6 +28786,407 @@ test "dev keeps a straight-line chain of integer additions in registers" {
     try std.testing.expectEqual(short_count, long_count);
 }
 
+// Inline incref/decref statements.
+//
+// The inline path is enabled only when the builtins that run alongside the
+// generated code carry no runtime checks; for in-process code those are the
+// compiler's own builtins, so these tests exercise it in ReleaseFast and
+// ReleaseSmall test builds and exercise the helper-call fallback otherwise.
+
+const TestRocStr = builtins.str.RocStr;
+
+const inline_rc_enabled_in_process = !(builtin.mode == .debug or builtin.mode == .safe);
+
+const InlineRcTestValue = enum { str, list_i64, list_str, box_u64, box_str };
+
+const InlineRcTestStep = struct {
+    op: RcOp,
+    count: u32 = 1,
+};
+
+fn inlineRcTestLayout(layout_store: *layout.Store, value: InlineRcTestValue) Allocator.Error!layout.Idx {
+    return switch (value) {
+        .str => .str,
+        .list_i64 => try layout_store.insertList(.i64),
+        .list_str => try layout_store.insertList(.str),
+        .box_u64 => try layout_store.insertBox(.u64),
+        .box_str => try layout_store.insertBox(.str),
+    };
+}
+
+/// Build `proc(value) -> U64` that runs `steps` as explicit RC statements on
+/// `value` and returns 0.
+fn addInlineRcStepsProc(
+    store: *LirStore,
+    value_layout: layout.Idx,
+    steps: []const InlineRcTestStep,
+    atomicity: RcAtomicity,
+) Allocator.Error!lir.LIR.LirProcSpecId {
+    const value = try addLocal(store, value_layout);
+    const result = try addLocal(store, .u64);
+    var stmt = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = stmt,
+    } }, .test_fixture);
+    var i = steps.len;
+    while (i > 0) {
+        i -= 1;
+        const step = steps[i];
+        const rc = try store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = step.op, .layout_idx = value_layout }));
+        stmt = switch (step.op) {
+            .incref => try store.addCFStmt(.{ .incref = .{
+                .value = value,
+                .rc = rc,
+                .count = step.count,
+                .atomicity = atomicity,
+                .next = stmt,
+            } }, .test_fixture),
+            .decref => try store.addCFStmt(.{ .decref = .{
+                .value = value,
+                .rc = rc,
+                .atomicity = atomicity,
+                .next = stmt,
+            } }, .test_fixture),
+            .free, .host_drop, .decref_queued => unreachable, // the tests run only incref and decref steps
+        };
+    }
+    return try addProc(store, &.{value}, stmt, .u64);
+}
+
+/// Compile `steps` for a value of kind `value`, then run them in process on
+/// the bytes at `value_bytes` (passed by value through the entrypoint
+/// wrapper's argument buffer). The caller has entered `in_process_host`.
+fn runInlineRcSteps(
+    value: InlineRcTestValue,
+    steps: []const InlineRcTestStep,
+    atomicity: RcAtomicity,
+    value_bytes: *anyopaque,
+) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual })!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const value_layout = try inlineRcTestLayout(&test_state.layout_store, value);
+    const proc = try addInlineRcStepsProc(&store, value_layout, steps, atomicity);
+
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+    defer codegen.deinit();
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    const exported = try codegen.generateEntrypointWrapper("inline_rc_test", proc, &.{value_layout}, .u64);
+    try codegen.finishImage();
+
+    var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(codegen.getGeneratedCode(), exported.offset, codegen.getUnwindFunctions());
+    defer executable.deinit();
+
+    var out: u64 = 1;
+    const func: *const fn (*anyopaque, *anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+    func(@ptrCast(&out), value_bytes);
+    try std.testing.expectEqual(@as(u64, 0), out);
+}
+
+fn inlineRcTestCount(data: [*]const u8) isize {
+    return @as(*const isize, @ptrFromInt(@intFromPtr(data) - @sizeOf(usize))).*;
+}
+
+const inline_rc_atomicities = [_]RcAtomicity{ .atomic, .single_thread };
+
+const inline_rc_long_text = "a string that is far too long to be stored inline";
+
+test "inline rc: enabled exactly when the in-process builtins carry no runtime checks" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const list_i64 = try test_state.layout_store.insertList(.i64);
+    const list_str = try test_state.layout_store.insertList(.str);
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const box_str = try test_state.layout_store.insertBox(.str);
+    const record = try test_state.layout_store.putCaptureStruct(&.{ .str, .u64 });
+
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer codegen.deinit();
+    try std.testing.expect(codegen.generation_mode == .native_execution);
+
+    for (inline_rc_atomicities) |atomicity| {
+        for ([_]layout.Idx{ .str, list_i64, list_str, box_u64, box_str }) |layout_idx| {
+            for ([_]RcOp{ .incref, .decref }) |op| {
+                const shape = codegen.inlineRcShape(.{ .key = .{ .op = op, .layout_idx = layout_idx }, .atomicity = atomicity });
+                try std.testing.expectEqual(inline_rc_enabled_in_process, shape != null);
+            }
+            const free_shape = codegen.inlineRcShape(.{ .key = .{ .op = .free, .layout_idx = layout_idx }, .atomicity = atomicity });
+            try std.testing.expect(free_shape == null);
+        }
+        for ([_]RcOp{ .incref, .decref }) |op| {
+            const shape = codegen.inlineRcShape(.{ .key = .{ .op = op, .layout_idx = record }, .atomicity = atomicity });
+            try std.testing.expect(shape == null);
+        }
+    }
+
+    // The builtins objects and shim that shim runs and object files link are
+    // built with the compiler's own optimize mode.
+    for ([_]GenerationMode{ .shim_execution, .object_file }) |mode| {
+        codegen.generation_mode = mode;
+        const shape = codegen.inlineRcShape(.{ .key = .{ .op = .incref, .layout_idx = .str }, .atomicity = .atomic });
+        try std.testing.expectEqual(inline_rc_enabled_in_process, shape != null);
+    }
+}
+
+fn codeHasAtomicCountUpdate(code: []const u8) bool {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var i: usize = 0;
+        while (i + 4 <= code.len) : (i += 4) {
+            const word = std.mem.readInt(u32, code[i..][0..4], .little);
+            if ((word & 0xFFFF7C00) == 0xC85F7C00) return true; // LDXR or LDAXR Xt, [Xn]
+        }
+        return false;
+    }
+    var i: usize = 0;
+    while (i + 3 <= code.len) : (i += 1) {
+        if (code[i] != 0xF0 or code[i + 1] & 0xF8 != 0x48) continue; // LOCK REX.W
+        if (code[i + 2] == 0x01) return true; // ADD r/m64, r64
+        if (i + 4 <= code.len and code[i + 2] == 0x0F and code[i + 3] == 0xC1) return true; // XADD
+    }
+    return false;
+}
+
+test "inline rc: atomic statements emit a locked or exclusive count update only on the inline path" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    for ([_]RcOp{ .incref, .decref }) |op| {
+        for (inline_rc_atomicities) |atomicity| {
+            var store = LirStore.init(allocator);
+            defer store.deinit();
+            var test_state = try TestLayoutState.init(allocator);
+            defer test_state.deinit();
+            _ = try addInlineRcStepsProc(&store, .str, &.{.{ .op = op }}, atomicity);
+
+            var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+            defer codegen.deinit();
+            try codegen.compileAllProcSpecs(store.getProcSpecs());
+            try codegen.finishImage();
+
+            // The RC helpers call the builtins, which live outside the
+            // generated code, so only an inline atomic statement puts one of
+            // these instructions in it.
+            const expect_atomic = inline_rc_enabled_in_process and atomicity == .atomic;
+            try std.testing.expectEqual(expect_atomic, codeHasAtomicCountUpdate(codegen.getGeneratedCode()));
+        }
+    }
+}
+
+test "inline rc: heap Str incref by more than one and decref keep the count exact" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var str = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        try std.testing.expect(!str.isSmallStr());
+        const data = str.bytes.?;
+
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 5 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 4), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+
+        // Three more decrefs leave the last reference; the fourth frees it.
+        try runInlineRcSteps(.str, &.{ .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(data));
+        try runInlineRcSteps(.str, &.{.{ .op = .decref }}, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: small Str and empty Str statements touch nothing" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var small = TestRocStr.fromSlice("tiny", ops);
+        try std.testing.expect(small.isSmallStr());
+        const before = small;
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&small));
+        try std.testing.expect(std.meta.eql(before, small));
+
+        var empty = TestRocStr{ .bytes = null, .capacity_or_alloc_ptr = 0, .length = 0 };
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&empty));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: static-data counts are never updated" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        // One word of count (REFCOUNT_STATIC_DATA) followed by 32 data bytes.
+        var static_words: [5]u64 align(@alignOf(usize)) = .{ 0, 0x6867666564636261, 0x706f6e6d6c6b6a69, 0x7877767574737271, 0x3433323130 };
+        const data: [*]u8 = @ptrCast(&static_words[1]);
+
+        var str = TestRocStr{ .bytes = data, .capacity_or_alloc_ptr = 32 << 1, .length = 30 };
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 7 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+
+        var list = RocList{ .bytes = data, .length = 4, .capacity_or_alloc_ptr = RocList.encodeCapacity(4) };
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+
+        var box: [*]u8 = data;
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .incref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: seamless Str slices count against their allocation" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        const owner = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        const data = owner.bytes.?;
+        var slice = TestRocStr{
+            .bytes = data + 3,
+            .capacity_or_alloc_ptr = @intFromPtr(data) | 1,
+            .length = 5,
+        };
+        try std.testing.expect(slice.isSeamlessSlice());
+
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+
+        // The last of these reaches zero through the slice and frees the
+        // owner's allocation.
+        try runInlineRcSteps(.str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: List, empty List and seamless List slice counts" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var list = RocList.fromSlice(i64, &.{ 10, 20, 30, 40 }, false, ops);
+        const data = list.bytes.?;
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 3), inlineRcTestCount(data));
+
+        var slice = RocList{
+            .bytes = data + @sizeOf(i64),
+            .length = 2,
+            .capacity_or_alloc_ptr = RocList.encodeSliceAllocationPtr(data),
+        };
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 4 }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 6), inlineRcTestCount(data));
+
+        var empty = RocList.empty();
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&empty));
+
+        // Five decrefs through the slice leave one reference; the list's own
+        // decref then frees the allocation.
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+        try runInlineRcSteps(.list_i64, &.{.{ .op = .decref }}, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: List of Str records its length when shared and releases each element exactly once" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        // Each element is held by the list and by this test.
+        const first = TestRocStr.fromSlice(inline_rc_long_text ++ " (first)", ops);
+        const second = TestRocStr.fromSlice(inline_rc_long_text ++ " (second)", ops);
+        first.incref(1, ops);
+        second.incref(1, ops);
+        var list = RocList.fromSlice(TestRocStr, &.{ first, second }, true, ops);
+        const data = list.bytes.?;
+        const element_count_word: *usize = @ptrFromInt(@intFromPtr(data) - 2 * @sizeOf(usize));
+        element_count_word.* = 0xDEAD;
+
+        try runInlineRcSteps(.list_str, &.{.{ .op = .incref }}, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(usize, 2), element_count_word.*);
+
+        // A shared list's incref and decref leave the recorded length and the
+        // elements alone.
+        element_count_word.* = 0xDEAD;
+        try runInlineRcSteps(.list_str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(usize, 0xDEAD), element_count_word.*);
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(first.bytes.?));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(second.bytes.?));
+        element_count_word.* = 2;
+
+        try runInlineRcSteps(.list_str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(first.bytes.?));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(second.bytes.?));
+        try std.testing.expectEqual(@as(isize, 2), test_ops.live_allocations);
+
+        first.decref(ops);
+        second.decref(ops);
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: Box counts and Box of Str payload released exactly once" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var box: [*]u8 = builtins.utils.allocateWithRefcount(@sizeOf(u64), @alignOf(u64), false, ops);
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(box));
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+
+        // The payload is held by the box and by this test.
+        const payload = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        payload.incref(1, ops);
+        var str_box: [*]u8 = builtins.utils.allocateWithRefcount(@sizeOf(TestRocStr), @alignOf(TestRocStr), true, ops);
+        @as(*TestRocStr, @ptrCast(@alignCast(str_box))).* = payload;
+        try runInlineRcSteps(.box_str, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str_box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(str_box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(payload.bytes.?));
+        try runInlineRcSteps(.box_str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str_box));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(payload.bytes.?));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+
+        payload.decref(ops);
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
 /// Straight-line root procedure for the list low-level tests. Each helper adds
 /// one statement, `finish` links them in order, and `check` folds a U64 local
 /// into the value the root returns while folding its expected value the same
@@ -28864,4 +29780,227 @@ test "dev list_append_unsafe in a loop until the capacity is used" {
     } }, .test_fixture);
     const root_proc = try addNoArgProc(&store, join, .u64);
     try ListOpRoot.expectProcResult(&store, layouts, root_proc, exit.expected);
+}
+
+/// Seeds the inline Hasher tests start from: zero, all ones, the wyhash
+/// constants' neighbourhood, and a few arbitrary words.
+const inline_hasher_test_seeds = [_]u64{ 0, 1, std.math.maxInt(u64), 0xa0761d6478bd642f, 0x8000_0000_0000_0000, 0x0123_4567_89ab_cdef };
+
+/// Values for the inline Hasher tests: every byte position holds a distinct
+/// nonzero byte in some value, and each width's sign and range edges appear.
+const inline_hasher_test_values = [_]u64{
+    0,                     1,                     0x7f,                  0x80,
+    0xff,                  0x7fff,                0x8000,                0xffff,
+    0x7fff_ffff,           0x8000_0000,           0xffff_ffff,           0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000, std.math.maxInt(u64),  0x0102_0304_0506_0708, 0xf1e2_d3c4_b5a6_9788,
+    0xdead_beef_cafe_f00d, 0x0000_00ff_0000_0000,
+};
+
+const inline_hasher_scalar_ops = [_]struct { op: lir.LowLevel, layout_idx: layout.Idx }{
+    .{ .op = .hasher_write_bool, .layout_idx = .bool },
+    .{ .op = .hasher_write_u8, .layout_idx = .u8 },
+    .{ .op = .hasher_write_i8, .layout_idx = .i8 },
+    .{ .op = .hasher_write_u16, .layout_idx = .u16 },
+    .{ .op = .hasher_write_i16, .layout_idx = .i16 },
+    .{ .op = .hasher_write_u32, .layout_idx = .u32 },
+    .{ .op = .hasher_write_i32, .layout_idx = .i32 },
+    .{ .op = .hasher_write_u64, .layout_idx = .u64 },
+    .{ .op = .hasher_write_i64, .layout_idx = .i64 },
+};
+
+/// The value a literal of `layout_idx` holds when built from `bits`.
+fn inlineHasherTestValue(layout_idx: layout.Idx, bits: u64) u64 {
+    if (layout_idx == .bool) return bits & 1;
+    if (layout_idx == .u8 or layout_idx == .i8) return bits & 0xff;
+    if (layout_idx == .u16 or layout_idx == .i16) return bits & 0xffff;
+    if (layout_idx == .u32 or layout_idx == .i32) return bits & 0xffff_ffff;
+    return bits;
+}
+
+/// A literal of the integer `layout_idx` holding `value`, sign-extended for
+/// signed layouts the way the frontend writes them.
+fn inlineHasherTestLiteral(r: *ListOpRoot, layout_idx: layout.Idx, value: u64) Allocator.Error!LocalId {
+    const signed: i64 = if (layout_idx == .i8)
+        @as(i8, @bitCast(@as(u8, @truncate(value))))
+    else if (layout_idx == .i16)
+        @as(i16, @bitCast(@as(u16, @truncate(value))))
+    else if (layout_idx == .i32)
+        @as(i32, @bitCast(@as(u32, @truncate(value))))
+    else
+        @bitCast(value);
+    return r.int(layout_idx, signed);
+}
+
+test "dev inline hasher scalar writes match the builtin for every width" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for (inline_hasher_scalar_ops) |entry| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+
+        const domain = @backingInt(lir.hasherDomain(entry.op));
+        const width = lir.hasherU64Width(entry.op);
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values) |bits| {
+                const value = inlineHasherTestValue(entry.layout_idx, bits);
+                const value_local = try inlineHasherTestLiteral(&r, entry.layout_idx, value);
+                const hashed = try r.low(.u64, entry.op, &.{ seed_local, value_local });
+                try r.check(hashed, builtins.hash.hasher_write_u64(seed, domain, value, width));
+            }
+        }
+        try r.expectRun();
+    }
+}
+
+test "dev inline hasher 128-bit writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    for ([_]lir.LowLevel{ .hasher_write_u128, .hasher_write_i128 }) |op| {
+        const value_layout: layout.Idx = if (op == .hasher_write_u128) .u128 else .i128;
+        const domain = @backingInt(lir.hasherDomain(op));
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values, 0..) |low, i| {
+                const high = inline_hasher_test_values[(i * 7 + 3) % inline_hasher_test_values.len];
+                const value = @as(u128, high) << 64 | low;
+                const lit = try r.literal(value_layout, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = value_layout }) });
+                const hashed = try r.low(.u64, op, &.{ seed_local, lit });
+                try r.check(hashed, builtins.hash.hasher_write_u128(seed, domain, low, high));
+            }
+        }
+    }
+    try r.expectRun();
+}
+
+test "dev inline hasher finish and chained writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const hash = builtins.hash;
+    const u64_domain = @backingInt(hash.HasherDomain.u64);
+    for (inline_hasher_test_seeds) |seed| {
+        const seed_local = try r.int(.u64, @bitCast(seed));
+        try r.check(try r.low(.u64, .hasher_finish, &.{seed_local}), hash.hasher_finish(seed));
+
+        // The state is also the value written.
+        const self_written = try r.low(.u64, .hasher_write_u64, &.{ seed_local, seed_local });
+        try r.check(self_written, hash.hasher_write_u64(seed, u64_domain, seed, 8));
+
+        // Each result feeds the next write, as a record's hash does.
+        var state = seed_local;
+        var expected = seed;
+        for (inline_hasher_test_values[0..6], 0..) |bits, i| {
+            const entry = inline_hasher_scalar_ops[(i * 5) % inline_hasher_scalar_ops.len];
+            const value = inlineHasherTestValue(entry.layout_idx, bits);
+            state = try r.low(.u64, entry.op, &.{ state, try inlineHasherTestLiteral(&r, entry.layout_idx, value) });
+            expected = hash.hasher_write_u64(expected, @backingInt(lir.hasherDomain(entry.op)), value, lir.hasherU64Width(entry.op));
+        }
+        try r.check(try r.low(.u64, .hasher_finish, &.{state}), hash.hasher_finish(expected));
+    }
+    try r.expectRun();
+}
+
+test "dev inline list_map_can_reuse on unique, shared, sliced, empty and static lists" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+
+    var unique = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 4)});
+    unique = try r.low(list_layout, .list_append_unsafe, &.{ unique, try r.int(.i64, 11) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.incref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 0);
+    try r.decref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.decref(unique, list_layout);
+
+    // A seamless slice of a unique allocation cannot be reused.
+    const exact = try r.list(list_layout, &.{ try r.int(.i64, 1), try r.int(.i64, 2), try r.int(.i64, 3) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{exact}), 1);
+    const range_layout = try r.layouts.putCaptureStruct(&.{ .u64, .u64 });
+    const range = try r.record(range_layout, &.{ try r.int(.u64, 2), try r.int(.u64, 1) });
+    const slice = try r.low(list_layout, .list_sublist, &.{ exact, range });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{slice}), 0);
+    try r.decref(slice, list_layout);
+
+    // Lists with no allocation: `RocList.refcount` reports them unique.
+    const empty_literal = try r.list(list_layout, &.{});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{empty_literal}), 1);
+    const zero_capacity = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 0)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{zero_capacity}), 1);
+    try r.decref(zero_capacity, list_layout);
+    const unit_list = try r.layouts.insertLayout(layout.Layout.list(.zst));
+    const units = try r.literal(unit_list, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView("", 0, 0),
+        .len = 3,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{units}), 1);
+
+    // Static data's count is never 1.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "static bytes";
+    const static_bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{static_bytes}), 0);
+
+    try r.expectRun();
+}
+
+test "dev inline hasher and list_map_can_reuse low-levels call no builtin and compile for every target" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const seed = try r.int(.u64, 0x1234);
+    var state = try r.low(.u64, .hasher_write_u32, &.{ seed, try r.int(.u32, 7) });
+    state = try r.low(.u64, .hasher_write_i64, &.{ state, try r.int(.i64, -7) });
+    const wide = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = 1 << 70, .layout_idx = .u128 }) });
+    state = try r.low(.u64, .hasher_write_u128, &.{ state, wide });
+    try r.check(try r.low(.u64, .hasher_finish, &.{state}), 0);
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+    const l = try r.list(list_layout, &.{try r.int(.i64, 1)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{l}), 0);
+    try r.decref(l, list_layout);
+    // F64 writes still normalize through their builtin, so the check below
+    // can see calls.
+    const float_state = try r.low(.u64, .hasher_write_f64, &.{ seed, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
+    try r.check(float_state, 0);
+
+    try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u128)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_finish)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_map_can_reuse)));
+    try r.expectCompilesForAllTargets();
 }
