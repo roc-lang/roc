@@ -278,6 +278,10 @@ pub const Context = union(enum) {
             rem,
             div_trunc,
         };
+
+        /// The operators that evaluate their right operand only when the left
+        /// one does not decide the result.
+        pub const ShortCircuit = enum { @"and", @"or" };
     };
 
     /// Context for record access type errors

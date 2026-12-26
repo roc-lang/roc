@@ -40845,7 +40845,11 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             // Order"). A rejected relation ends the fold; an erroneous
             // operand never relates.
             const checked_arg_idx = call_arg_expr_idxs[state.arg_index];
-            if (state.shape_result.isEstablished() and !state.arg_relation_failed and
+            if (call.called_via == .unary_op and
+                try self.rejectFunctionOperand(.not, &.{checked_arg_idx}, env, expr_region))
+            {
+                state.arg_relation_failed = true;
+            } else if (state.shape_result.isEstablished() and !state.arg_relation_failed and
                 !try self.callLikeOperandsContainErroneousValue(call_arg_expr_idxs[0 .. state.arg_index + 1]))
             {
                 const arg_result = try self.unifyOwnedRelation(
@@ -41916,10 +41920,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .after_first_cond => {
                 const first_branch = self.cir.store.getIfBranch(branches[0]);
                 if (shortCircuitOperator(if_.origin)) |operator| {
-                    try self.checkShortCircuitOperand(if_expr_idx, first_branch.cond, frame.expr_region, .{ .binop_lhs = .{
-                        .operator = operator,
-                        .binop_expr = if_expr_idx,
-                    } }, env);
+                    try self.checkShortCircuitOperand(if_expr_idx, operator, .lhs, first_branch.cond, frame.expr_region, env);
                     state.phase = .schedule_first_body;
                     continue;
                 }
@@ -41944,10 +41945,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
                 const first_branch = self.cir.store.getIfBranch(first_branch_idx);
                 if (shortCircuitOperator(if_.origin)) |operator| {
                     if (operator == .@"and") {
-                        try self.checkShortCircuitOperand(if_expr_idx, first_branch.body, frame.expr_region, .{ .binop_rhs = .{
-                            .operator = operator,
-                            .binop_expr = if_expr_idx,
-                        } }, env);
+                        try self.checkShortCircuitOperand(if_expr_idx, operator, .rhs, first_branch.body, frame.expr_region, env);
                     }
                     state.phase = .schedule_final_else;
                     continue;
@@ -42064,10 +42062,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
             .after_final_else => {
                 if (shortCircuitOperator(if_.origin)) |operator| {
                     if (operator == .@"or") {
-                        try self.checkShortCircuitOperand(if_expr_idx, if_.final_else, frame.expr_region, .{ .binop_rhs = .{
-                            .operator = operator,
-                            .binop_expr = if_expr_idx,
-                        } }, env);
+                        try self.checkShortCircuitOperand(if_expr_idx, operator, .rhs, if_.final_else, frame.expr_region, env);
                     }
                     // The operator's value is a `Bool` whatever its operands
                     // are; whoever consumes it owns that relation.
@@ -42229,6 +42224,22 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                 }
             }
 
+            // `?` and `??` unwrap their left operand, which is a `Try`.
+            const try_operator: ?problem.FunctionOperand.Operator = if (match.is_try_suffix)
+                .try_question
+            else if (match.skip_exhaustiveness)
+                .try_default
+            else
+                null;
+            const try_of_function = if (try_operator) |operator|
+                try self.rejectFunctionOperand(operator, &.{match.cond}, env, expr_region)
+            else
+                false;
+            if (try_of_function) {
+                state.has_invalid_try = true;
+                state.had_type_error = true;
+            }
+
             // For matches desugared from `?` operator, verify the condition
             // unifies with Try type FIRST. If it doesn't, report the specific
             // error and skip pattern checking to avoid confusing errors.
@@ -42247,12 +42258,14 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                 const try_var = try self.instantiateVar(copied_try_var, env, .use_root_instantiated, .none);
 
                 // Unify the condition with Try type
-                const try_result = try self.unifyInContext(try_var, cond_var, env, .{ .try_operator_expr = .{
-                    .expr = match.cond,
-                } });
-                if (!try_result.isEstablished()) {
-                    state.has_invalid_try = true;
-                    state.had_type_error = true;
+                if (!try_of_function) {
+                    const try_result = try self.unifyInContext(try_var, cond_var, env, .{ .try_operator_expr = .{
+                        .expr = match.cond,
+                    } });
+                    if (!try_result.isEstablished()) {
+                        state.has_invalid_try = true;
+                        state.had_type_error = true;
+                    }
                 }
             }
             if (!match.is_try_suffix and !match.skip_exhaustiveness) {
@@ -42269,7 +42282,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
             // patterns to a class of their own instead. After the first
             // disagreement, later patterns are not related, exactly as when
             // the scrutinee itself carries the relation.
-            state.ptrn_target_var = if (self.types.resolveVar(cond_var).desc.content == .err)
+            state.ptrn_target_var = if (try_of_function or self.types.resolveVar(cond_var).desc.content == .err)
                 try self.fresh(env, expr_region)
             else
                 cond_var;
@@ -42649,7 +42662,7 @@ fn checkBoolOperand(
 
 /// The operator a short-circuiting `if` canonicalizes, or null for an `if`
 /// written in source.
-fn shortCircuitOperator(origin: CIR.Expr.IfOrigin) ?problem.Context.BinopContext.Binop {
+fn shortCircuitOperator(origin: CIR.Expr.IfOrigin) ?problem.Context.BinopContext.ShortCircuit {
     return switch (origin) {
         .source => null,
         .short_circuit_and => .@"and",
@@ -42666,11 +42679,30 @@ fn shortCircuitOperator(origin: CIR.Expr.IfOrigin) ?problem.Context.BinopContext
 fn checkShortCircuitOperand(
     self: *Self,
     operator_expr: CIR.Expr.Idx,
+    operator: problem.Context.BinopContext.ShortCircuit,
+    side: enum { lhs, rhs },
     operand: CIR.Expr.Idx,
     bool_region: Region,
-    ctx: problem.Context,
     env: *Env,
 ) std.mem.Allocator.Error!void {
+    if (try self.rejectFunctionOperand(.{ .binop = switch (operator) {
+        .@"and" => .@"and",
+        .@"or" => .@"or",
+    } }, &.{operand}, env, bool_region)) {
+        return try self.markErroneousValueExpr(operator_expr);
+    }
+
+    const operand_ctx: problem.Context.BinopContext = .{
+        .operator = switch (operator) {
+            .@"and" => .@"and",
+            .@"or" => .@"or",
+        },
+        .binop_expr = operator_expr,
+    };
+    const ctx: problem.Context = switch (side) {
+        .lhs => .{ .binop_lhs = operand_ctx },
+        .rhs => .{ .binop_rhs = operand_ctx },
+    };
     const bool_var = try self.freshBool(env, bool_region);
     const result = try self.unifyOwnedRelation(bool_var, ModuleEnv.varFrom(operand), env, ctx, .construction);
     if (result.isProblem()) try self.markErroneousValueExpr(operator_expr);
@@ -44915,6 +44947,10 @@ fn traceHostedErrorOrigin(self: *Self, condition: CIR.Expr.Idx, called: bool, me
 /// Finish a unary minus once its operand is checked.
 /// Desugars `-a` to `a.negate() : a -> a`,
 fn finishUnaryMinusExpr(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var, expr_region: Region, env: *Env, unary: CIR.Expr.UnaryMinus) Allocator.Error!void {
+    if (try self.rejectFunctionOperand(.negate, &.{unary.expr}, env, expr_region)) {
+        return try self.retireRejectedOperator(expr_idx, expr_var);
+    }
+
     if (try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, &.{unary.expr})) return;
 
     // Get the not method + ret var
@@ -44945,11 +44981,7 @@ fn finishBinopExpr(
     const lhs_var = @as(Var, ModuleEnv.varFrom(binop.lhs));
     const rhs_var = @as(Var, ModuleEnv.varFrom(binop.rhs));
 
-    if ((binop.op == .eq or binop.op == .ne) and
-        try self.rejectFunctionEquality(expr_idx, expr_var, binop, env, expr_region))
-    {
-        return;
-    }
+    if (try self.rejectBinopWithFunctionOperand(expr_idx, expr_var, binop, env, expr_region)) return;
 
     if (binop.op != .@"and" and binop.op != .@"or" and
         try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, &.{ binop.lhs, binop.rhs }))
@@ -45197,7 +45229,7 @@ fn finishBinopExpr(
             _ = try self.unify(expr_var, eq_ret_var, env);
         },
         .@"and", .@"or" => {
-            const binop_ctx: problem.Context.BinopContext.Binop = switch (binop.op) {
+            const operator: problem.Context.BinopContext.ShortCircuit = switch (binop.op) {
                 .@"and" => .@"and",
                 .@"or" => .@"or",
                 .add,
@@ -45216,14 +45248,8 @@ fn finishBinopExpr(
                 .range_inclusive,
                 => unreachable, // the enclosing prong matches only .and and .or
             };
-            try self.checkShortCircuitOperand(expr_idx, binop.lhs, expr_region, .{ .binop_lhs = .{
-                .operator = binop_ctx,
-                .binop_expr = expr_idx,
-            } }, env);
-            try self.checkShortCircuitOperand(expr_idx, binop.rhs, expr_region, .{ .binop_rhs = .{
-                .operator = binop_ctx,
-                .binop_expr = expr_idx,
-            } }, env);
+            try self.checkShortCircuitOperand(expr_idx, operator, .lhs, binop.lhs, expr_region, env);
+            try self.checkShortCircuitOperand(expr_idx, operator, .rhs, binop.rhs, expr_region, env);
 
             _ = try self.unify(expr_var, try self.freshBool(env, expr_region), env);
         },
@@ -45232,12 +45258,105 @@ fn finishBinopExpr(
     return;
 }
 
-/// Function Equality Rejection (design.md): reject the `==` or `!=` at
-/// `expr_idx` here when either operand is known to be a function. No function
-/// type has an `is_eq`, so the operator's requirement fails whatever the other
-/// operand is: it is reported and the operator retired exactly as the drain
-/// does for a queued requirement, and the operands are never related to each
-/// other. Returns whether it was rejected.
+/// An operator's operand known to be a function.
+const FunctionOperand = struct {
+    expr: CIR.Expr.Idx,
+    /// The function's type, as much of it as is known.
+    type_var: Var,
+    /// What the rejection of the operator rests on. An operand written as a
+    /// function is one whatever else is wrong with it, so its rejection reads
+    /// no value. One known to be a function only by its type is not one when
+    /// its value turns out to be erroneous.
+    owner: problem.RelationOwner,
+};
+
+/// The operand among `operands` that is known to be a function, if one is
+/// (design.md "Function operand rejection"): its type is a function type, or it
+/// is written as a function. One whose type is known is preferred, so that a
+/// report can show it.
+fn functionOperandOf(self: *Self, operands: []const CIR.Expr.Idx, env: *Env, region: Region) Allocator.Error!?FunctionOperand {
+    // A probe reports nothing; there the operator takes its ordinary path.
+    if (self.probe_depth != 0) return null;
+
+    const written: ?CIR.Expr.Idx = for (operands) |operand| {
+        if (self.functionDefinitionOf(operand) != null) break operand;
+    } else null;
+    for (operands) |operand| {
+        const operand_var: Var = ModuleEnv.varFrom(operand);
+        if (!self.varIsFunctionType(operand_var)) continue;
+        if (self.functionDefinitionOf(operand) == null and try self.operandIsErroneousValue(operand)) continue;
+        return .{
+            .expr = operand,
+            .type_var = operand_var,
+            .owner = if (written != null) .none else .of(.value, operand, 0),
+        };
+    }
+    const operand = written orelse return null;
+    const lambda = self.functionDefinitionOf(operand).?;
+    const arity = self.cir.store.exprView(lambda).e_lambda.get(.args).span.len;
+    return .{ .expr = operand, .type_var = try self.freshFunctionOfArity(arity, env, region), .owner = .none };
+}
+
+/// Function Operand Rejection (design.md): report `operator` here when any of
+/// `operands` is known to be a function. No operator accepts a function as one
+/// of these operands, whatever the others are, so they are never related to
+/// each other or to the operator. The caller retires the operator. Returns
+/// whether it was rejected.
+fn rejectFunctionOperand(
+    self: *Self,
+    operator: problem.FunctionOperand.Operator,
+    operands: []const CIR.Expr.Idx,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    const function = try self.functionOperandOf(operands, env, region) orelse return false;
+    const previous = try self.enterRelation(function.owner);
+    _ = try self.problems.appendProblem(.{ .function_operand = .{
+        .operator = operator,
+        .operand_region = self.cir.store.getExprRegion(function.expr),
+        .operand_snapshot = try self.snapshotVarForError(function.type_var),
+    } });
+    try self.leaveRelation(previous);
+    return true;
+}
+
+/// Reject the binary operator at `expr_idx` when either operand is known to be
+/// a function (`rejectFunctionOperand`), and retire it.
+fn rejectBinopWithFunctionOperand(
+    self: *Self,
+    expr_idx: CIR.Expr.Idx,
+    expr_var: Var,
+    binop: CIR.Expr.Binop,
+    env: *Env,
+    region: Region,
+) Allocator.Error!bool {
+    switch (binop.op) {
+        .eq, .ne => return try self.rejectFunctionEquality(expr_idx, expr_var, binop, env, region),
+        // Each operand is related to `Bool` on its own (`checkShortCircuitOperand`).
+        .@"and", .@"or" => return false,
+        .add, .sub, .mul, .div, .rem, .div_trunc, .range_exclusive, .range_inclusive, .lt, .gt, .le, .ge => {},
+    }
+    if (!try self.rejectFunctionOperand(.{ .binop = binop.op }, &.{ binop.lhs, binop.rhs }, env, region)) return false;
+    try self.retireRejectedOperator(expr_idx, expr_var);
+    return true;
+}
+
+/// Retire an arithmetic, ordering, or range operator that was rejected for a
+/// function operand: its operands are evaluated and then it crashes, and its
+/// value is erroneous.
+fn retireRejectedOperator(self: *Self, expr_idx: CIR.Expr.Idx, expr_var: Var) Allocator.Error!void {
+    const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
+        .region = self.cir.store.getExprRegion(expr_idx),
+    } });
+    try self.replaceRejectedOperationWithRuntimeError(expr_idx, diagnostic_idx);
+    try self.retireCallLikeExpr(expr_idx, expr_var);
+}
+
+/// Reject the `==` or `!=` at `expr_idx` when either operand is known to be a
+/// function (design.md "Function operand rejection"). No function type has an
+/// `is_eq`, so the operator's requirement is reported and the operator retired
+/// exactly as the drain does for a queued requirement. Returns whether it was
+/// rejected.
 fn rejectFunctionEquality(
     self: *Self,
     expr_idx: CIR.Expr.Idx,
@@ -45246,36 +45365,20 @@ fn rejectFunctionEquality(
     env: *Env,
     region: Region,
 ) Allocator.Error!bool {
-    // A probe reports nothing; there the operator queues its requirement.
-    if (self.probe_depth != 0) return false;
-
-    const lambda = self.functionDefinitionOf(binop.lhs) orelse self.functionDefinitionOf(binop.rhs);
-    const typed_operand: ?CIR.Expr.Idx = for ([_]CIR.Expr.Idx{ binop.lhs, binop.rhs }) |operand| {
-        if (!self.varIsFunctionType(ModuleEnv.varFrom(operand))) continue;
-        if (lambda != null or !try self.operandIsErroneousValue(operand)) break operand;
-    } else null;
-    if (lambda == null and typed_operand == null) return false;
-
-    // An operand written as a function is one whatever else is wrong with it,
-    // so its rejection reads no value. An operand known to be a function only
-    // by its type is not one when its value turns out to be erroneous.
-    const previous = try self.enterRelation(if (lambda != null) .none else .of(.value, typed_operand.?, 0));
-    const function_var: Var = if (typed_operand) |operand|
-        ModuleEnv.varFrom(operand)
-    else
-        try self.freshFunctionOfArity(self.cir.store.exprView(lambda.?).e_lambda.get(.args).span.len, env, region);
+    const function = try self.functionOperandOf(&.{ binop.lhs, binop.rhs }, env, region) orelse return false;
+    const previous = try self.enterRelation(function.owner);
     const ret_var = try self.freshBool(env, region);
     const constraint: StaticDispatchConstraint = .{
         .fn_name = self.cir.idents.is_eq,
         .fn_var = try self.freshFromContent(.{ .structure = .{ .fn_unbound = Func{
-            .args = try self.types.appendVars(&.{ function_var, function_var }),
+            .args = try self.types.appendVars(&.{ function.type_var, function.type_var }),
             .ret = ret_var,
         } } }, env, region),
         .origin = .{ .desugared_binop = .{ .negated = binop.op == .ne } },
         .provenance = constraintProvenance(expr_idx),
     };
     _ = try self.unify(expr_var, ret_var, env);
-    try self.reportEqualityError(function_var, constraint, env, expr_idx, null);
+    try self.reportEqualityError(function.type_var, constraint, env, expr_idx, null);
     try self.leaveRelation(previous);
     return true;
 }

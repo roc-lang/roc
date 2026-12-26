@@ -2,9 +2,9 @@
 //!
 //! A local recursive function that uses itself as a binary operator's operand
 //! opposite an inline lambda, and then refers to itself again, must finish
-//! checking and report the program's own type errors. When that operator is `==`
-//! or `!=`, one of them is that functions cannot be compared (design.md "Function
-//! equality rejection").
+//! checking and report the program's own type errors. One of them is that the
+//! operator does not work on functions, which every operator reports for a
+//! function operand (design.md "Function operand rejection").
 
 const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
@@ -218,6 +218,136 @@ test "issue 14083: a recursive function compares values that are not functions" 
         \\main = |_| {
         \\    count = |n| if n == 0.U8 n else count(n - 1)
         \\    count(3) != 1
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+/// Check that `operation`, written in the body of `main` after `definitions`,
+/// reports that `symbol` does not work on functions, and nothing else.
+fn expectOnlyFunctionOperandError(comptime symbol: []const u8, comptime definitions: []const u8, comptime operation: []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test", "main = |_| {\n" ++ definitions ++ "    _ = " ++ operation ++ "\n    {}\n}");
+    defer test_env.deinit();
+    errdefer std.debug.print("operation: {s}\n", .{operation});
+    try test_env.assertTypeErrorTitles(&.{"Operator Used On Function"});
+    try test_env.assertTypeErrorsContain(&.{"The `" ++ symbol ++ "` operator doesn't work on functions"});
+}
+
+test "issue 14083: every binary operator rejects a function on either side" {
+    inline for (.{
+        .{ "+", "5.U8" },
+        .{ "-", "5.U8" },
+        .{ "*", "5.U8" },
+        .{ "/", "5.U8" },
+        .{ "//", "5.U8" },
+        .{ "%", "5.U8" },
+        .{ "<", "5.U8" },
+        .{ ">", "5.U8" },
+        .{ "<=", "5.U8" },
+        .{ ">=", "5.U8" },
+        .{ "..<", "5.U8" },
+        .{ "..=", "5.U8" },
+        .{ "and", "Bool.True" },
+        .{ "or", "Bool.True" },
+    }) |case| {
+        const op, const other = case;
+        const named = "    f = |a| a\n";
+        // A named function, and an inline one.
+        try expectOnlyFunctionOperandError(op, named, "f " ++ op ++ " " ++ other);
+        try expectOnlyFunctionOperandError(op, named, other ++ " " ++ op ++ " f");
+        try expectOnlyFunctionOperandError(op, "", "(|a| a) " ++ op ++ " " ++ other);
+        try expectOnlyFunctionOperandError(op, "", other ++ " " ++ op ++ " (|a| a)");
+        // An inline function that captures a local value.
+        try expectOnlyFunctionOperandError(op, "    n = 1.U8\n", "(|| n) " ++ op ++ " " ++ other);
+        // A function only by its type.
+        try expectOnlyFunctionOperandError(op, "    pick = |n| |_| n\n", "pick(1.U8) " ++ op ++ " " ++ other);
+        try expectOnlyFunctionOperandError(op, "    pick = |n| |_| n\n", other ++ " " ++ op ++ " pick(1.U8)");
+        // The other operand's type is not known.
+        try expectOnlyFunctionOperandError(op, named, "|g| g " ++ op ++ " f");
+        try expectOnlyFunctionOperandError(op, named, "|g| f " ++ op ++ " g");
+        // A recursive function whose body is still being checked.
+        inline for (.{ "o " ++ op ++ " " ++ other, other ++ " " ++ op ++ " o" }) |operation| {
+            try expectOnlyFunctionOperandError(op, "    o = |n| {\n        _ = " ++ operation ++ "\n        o(n)\n    }\n", "o");
+        }
+    }
+}
+
+test "issue 14083: an operator between two functions is rejected once" {
+    inline for (.{ "+", "-", "*", "/", "//", "%", "<", ">", "<=", ">=", "..<", "..=" }) |op| {
+        try expectOnlyFunctionOperandError(op, "    f = |a| a\n    g = || {}\n", "f " ++ op ++ " f");
+        try expectOnlyFunctionOperandError(op, "    f = |a| a\n    g = || {}\n", "f " ++ op ++ " g");
+        try expectOnlyFunctionOperandError(op, "", "(|| {}) " ++ op ++ " (|| {})");
+    }
+}
+
+test "issue 14083: and and or judge each operand on its own" {
+    inline for (.{ "and", "or" }) |op| {
+        var test_env = try TestEnv.init("Test", "main = |_| {\n    f = |a| a\n    f " ++ op ++ " f\n}");
+        defer test_env.deinit();
+        try test_env.assertTypeErrorTitles(&.{ "Operator Used On Function", "Operator Used On Function" });
+    }
+}
+
+test "issue 14083: every unary operator rejects a function" {
+    inline for (.{ "-", "!" }) |op| {
+        try expectOnlyFunctionOperandError(op, "    f = |a| a\n", op ++ "f");
+        try expectOnlyFunctionOperandError(op, "", op ++ "(|a| a)");
+        try expectOnlyFunctionOperandError(op, "    pick = |n| |_| n\n", op ++ "(pick(1.U8))");
+        try expectOnlyFunctionOperandError(op, "    o = |n| {\n        _ = " ++ op ++ "o\n        o(n)\n    }\n", "o");
+    }
+}
+
+test "issue 14083: ? and ?? reject a function before them" {
+    inline for (.{ .{ "?", "?" }, .{ "?", " ? |e| e" }, .{ "?", " ? Wrapped" }, .{ "??", " ?? 5.U8" }, .{ "??", " ?? (|a| a)" } }) |case| {
+        const op, const suffix = case;
+        inline for (.{ .{ "    f = |a| a\n", "f" }, .{ "", "(|a| a)" }, .{ "    pick = |n| |_| n\n", "pick(1.U8)" } }) |operand| {
+            var test_env = try TestEnv.init("Test", "main = |_| {\n" ++ operand[0] ++ "    x = " ++ operand[1] ++ suffix ++ "\n    Ok(x)\n}");
+            defer test_env.deinit();
+            errdefer std.debug.print("operation: {s}{s}\n", .{ operand[1], suffix });
+            try test_env.assertTypeErrorTitles(&.{"Operator Used On Function"});
+            try test_env.assertTypeErrorsContain(&.{"The `" ++ op ++ "` operator doesn't work on functions"});
+        }
+    }
+}
+
+test "issue 14083: ? takes a function as its handler, and ?? as its default" {
+    var test_env = try TestEnv.init("Test",
+        \\handler = |e| Wrapped(e)
+        \\
+        \\first : Try(U8, Str) -> Try(U8, [Wrapped(Str)])
+        \\first = |r| {
+        \\    n = r ? handler
+        \\    m = r ? |e| Wrapped(e)
+        \\    Ok(n + m)
+        \\}
+        \\
+        \\pick : Try((U8 -> U8), Str) -> (U8 -> U8)
+        \\pick = |r| r ?? |n| n + 1
+        \\
+        \\main = |_| (first(Ok(1)), pick(Err("none"))(2))
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "issue 14083: operators work on what functions return and on types that hold functions" {
+    var test_env = try TestEnv.init("Test",
+        \\Chain := { run : U8 -> U8 }.{
+        \\    plus : Chain, Chain -> Chain
+        \\    plus = |a, b| Chain.{ run: |n| (b.run)((a.run)(n)) }
+        \\
+        \\    negate : Chain -> Chain
+        \\    negate = |a| a
+        \\}
+        \\
+        \\f = |n| n + 1.U8
+        \\
+        \\is_small = |n| n < 10.U8
+        \\
+        \\main = |_| {
+        \\    c = Chain.{ run: f }
+        \\    (f(1) + f(2), f(1) < f(2), f(1) == f(2), is_small(1) and !is_small(2), -c + c)
         \\}
     );
     defer test_env.deinit();

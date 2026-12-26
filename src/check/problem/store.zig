@@ -300,6 +300,7 @@ pub const Store = struct {
                     .type_mismatch,
                     .type_apply_mismatch_arities,
                     .static_dispatch,
+                    .function_operand,
                     .cannot_access_opaque_nominal,
                     .nominal_type_resolution_failed,
                     .alias_names_no_nominal_type,

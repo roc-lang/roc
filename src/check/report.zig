@@ -51,6 +51,7 @@ const CopiedRequirement = problem_mod.CopiedRequirement;
 const DispatcherNotNominal = problem_mod.DispatcherNotNominal;
 const DispatcherDoesNotImplMethod = problem_mod.DispatcherDoesNotImplMethod;
 const TypeDoesNotSupportEquality = problem_mod.TypeDoesNotSupportEquality;
+const FunctionOperand = problem_mod.FunctionOperand;
 const DeriveBlocker = problem_mod.DeriveBlocker;
 const TypeDoesNotSupportMap = problem_mod.TypeDoesNotSupportMap;
 const UndeterminedCodecType = problem_mod.UndeterminedCodecType;
@@ -1080,6 +1081,7 @@ pub const ReportBuilder = struct {
                     .local_value_method => |data| return self.buildStaticDispatchLocalValueMethod(data),
                 }
             },
+            .function_operand => |data| return self.buildFunctionOperandReport(data),
             .recursive_alias => |data| {
                 return self.buildRecursiveAliasReport(data);
             },
@@ -3920,6 +3922,31 @@ pub const ReportBuilder = struct {
             D.bytes(hint),
         }, self, &report);
 
+        return report;
+    }
+
+    /// Build a report for an operator used on a function
+    fn buildFunctionOperandReport(self: *Self, data: FunctionOperand) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Operator Used On Function", "", .runtime_error, .source);
+        errdefer report.deinit();
+        try D.renderSliceInto(&.{
+            D.bytes("The"),
+            D.bytes(data.operator.symbol()).withAnnotation(.inline_code),
+            D.bytes("operator doesn't work on functions, but this is a function:"),
+        }, self, &report, &report.headline);
+
+        try self.addSourceHighlightRegion(&report, data.operand_region);
+        try report.document.addLineBreak();
+
+        try D.renderSlice(&.{D.bytes("Its type is:")}, self, &report);
+        try report.document.addLineBreaks(2);
+        try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(data.operand_snapshot)));
+        try report.document.addLineBreaks(2);
+
+        try D.renderSlice(&.{
+            D.bytes("Hint:").withAnnotation(.emphasized),
+            D.bytes("To use the value a function returns, call the function."),
+        }, self, &report);
         return report;
     }
 

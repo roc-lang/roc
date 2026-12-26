@@ -10859,18 +10859,24 @@ annotation, and any operator checked inside a probe. The accepted (contract)
 side is pinned in `closed_operator_test.zig`, the rejected side in
 `custom_num_type_test.zig` and `test/cli/OperatorMethodMismatch.roc`.
 
-Function equality rejection is the same mechanism for `==` and `!=` on a
-function. No function type has any method, so when either operand is known to be
-a function, the operator's `is_eq` requirement fails whatever the other operand
-is. The operator is rejected where it is checked, before its operands are
-related (`rejectFunctionEquality`), and is reported and retired exactly as the
-drain reports and retires a failed equality requirement. An operand is known to
-be a function when its type is one, or when it is written as one: it is a
-lambda, or it names a lambda's definition and its type is not known to be
-something else. The second case covers a definition whose body is still being
-checked (a recursive reference, or a reference to another member of the same
-recursive group), whose type becomes a function type only once that body is
-checked.
+Function operand rejection is the same mechanism for an operator used on a
+function. No operator accepts a function: an arithmetic, ordering, equality, or
+range operator and prefix `-` are methods of their operand's type, and no
+function type has any method; `and`, `or`, and prefix `!` take only `Bool`; and
+the operand before `?` or `??` is a `Try`. So when an operand is known to be a
+function the operator fails whatever its other operand is, and it is rejected
+where it is checked, before its operands are related (`rejectFunctionOperand`).
+The right operand of `?` and of `??` is the one exception, because it is not a
+value the operator works on: a `?` handler is itself a function, applied to the
+error, and `??` returns its right operand as it is, so a `Try` that holds a
+function takes a function there.
+
+An operand is known to be a function when its type is one, or when it is written
+as one: it is a lambda, or it names a lambda's definition and its type is not
+known to be something else. The second case covers a definition whose body is
+still being checked (a recursive reference, or a reference to another member of
+the same recursive group), whose type becomes a function type only once that body
+is checked.
 
 Rejecting the operator there makes the report independent of what checking finds
 afterwards. An operand written as a function is one whatever else is wrong with
@@ -10878,11 +10884,15 @@ it, so the rejection belongs to no relation and is never withdrawn; a rejection
 that rests on an operand's type alone belongs to that operand's value
 (`problem.RelationOwner`). `o = || if o == (|| {}) o else o` reports that
 functions cannot be compared, and separately that the type of `o` is infinite.
-The operands are not related, because a comparison of functions relates nothing
+The operands are not related, because an operator on a function relates nothing
 the program can use, so `f == (|| {})` never also reports that `f` has a
-different type than `|| {}`. An operand that a later use makes a function keeps
-the ordinary path, as does an operator checked inside a probe, which reports
-nothing. Pinned in `src/check/test/issue_14083_test.zig`.
+different type than `|| {}`. `==` and `!=` are reported and retired exactly as
+the drain reports and retires a failed equality requirement; every other operator
+reports `problem.FunctionOperand`, which names the operator. `and` and `or`
+judge each operand on its own, as they relate each to `Bool` on its own. An
+operand that a later use makes a function keeps the ordinary path, as does an
+operator checked inside a probe, which reports nothing. Pinned in
+`src/check/test/issue_14083_test.zig`.
 
 A where alias (`a.Sortable : where [...]`) is a source-level abbreviation for a
 set of method constraints, not a type. Its declaration solves to its receiver: a

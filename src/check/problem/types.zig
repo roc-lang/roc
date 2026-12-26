@@ -91,6 +91,7 @@ pub const Problem = union(enum) {
     type_mismatch: TypeMismatch,
     type_apply_mismatch_arities: TypeApplyArityMismatch,
     static_dispatch: StaticDispatch,
+    function_operand: FunctionOperand,
     cannot_access_opaque_nominal: CannotAccessOpaqueNominal,
     nominal_type_resolution_failed: NominalTypeResolutionFailed,
     alias_names_no_nominal_type: AliasNamesNoNominalType,
@@ -1389,6 +1390,54 @@ pub const DeriveBlocker = struct {
         missing_method,
         /// A function type, which can never be compared or hashed.
         function,
+    };
+};
+
+/// An operator used on a function (design.md "Function operand rejection").
+/// `==` and `!=` report `TypeDoesNotSupportEquality` instead.
+pub const FunctionOperand = struct {
+    operator: Operator,
+    operand_region: base.Region,
+    operand_snapshot: SnapshotContentIdx,
+
+    pub const Operator = union(enum) {
+        binop: CIR.Expr.Binop.Op,
+        /// Prefix `-`.
+        negate,
+        /// Prefix `!`.
+        not,
+        /// The operand before `?`.
+        try_question,
+        /// The operand before `??`.
+        try_default,
+
+        /// The operator as it is written in source.
+        pub fn symbol(self: Operator) []const u8 {
+            return switch (self) {
+                .binop => |op| switch (op) {
+                    .add => "+",
+                    .sub => "-",
+                    .mul => "*",
+                    .div => "/",
+                    .rem => "%",
+                    .div_trunc => "//",
+                    .lt => "<",
+                    .gt => ">",
+                    .le => "<=",
+                    .ge => ">=",
+                    .eq => "==",
+                    .ne => "!=",
+                    .@"and" => "and",
+                    .@"or" => "or",
+                    .range_exclusive => "..<",
+                    .range_inclusive => "..=",
+                },
+                .negate => "-",
+                .not => "!",
+                .try_question => "?",
+                .try_default => "??",
+            };
+        }
     };
 };
 
