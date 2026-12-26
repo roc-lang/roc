@@ -10440,6 +10440,7 @@ test "ARC shared predicates have one definition across the ARC stage" {
         .{ .name = "findOutcomeRefinement", .owner = "arc_solve.zig" },
         .{ .name = "outcomeMaskForValue", .owner = "arc_sig.zig" },
         .{ .name = "defaultOutcomeMask", .owner = "arc_sig.zig" },
+        .{ .name = "defaultOutcomeConflict", .owner = "arc_sig.zig" },
     };
     inline for (predicates) |predicate| {
         const decl = "fn " ++ predicate.name ++ "(";
