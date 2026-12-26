@@ -12366,7 +12366,7 @@ const Cloner = struct {
 
     fn crossingIndex(self: *const Cloner) *const InlineCrossing.Index {
         return self.pass.crossing_index orelse
-            Common.invariant("a clone that admits only productive inlines ran without a crossing index");
+            Common.invariant("a clone that inlines calls ran without a crossing index");
     }
 
     fn crossingSession(self: *const Cloner) *InlineCrossing.Session {
@@ -13510,7 +13510,7 @@ const Cloner = struct {
     /// program shares between places. A function the program refers to once is
     /// not shared, and neither is the copy of a function made to pass it one.
     fn copiesSharedCode(self: *const Cloner, callee: Ast.FnId, arg_fns: []const ?Ast.FnId) bool {
-        const index = self.pass.crossing_index orelse return true;
+        const index = self.crossingIndex();
         if (@backingInt(callee) < self.pass.plans.len and index.referenceCount(callee) == 1) return false;
         for (arg_fns) |maybe_fn| {
             const arg_fn = maybe_fn orelse continue;
