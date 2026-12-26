@@ -881,6 +881,7 @@ test "dollar-prefixed record field names are rejected with a single diagnostic" 
         .{ .source = "app [main!] { $pf: platform \"./platform/main.roc\" }", .parse = header },
         .{ .source = "package [Foo] { $dep: \"../dep/main.roc\" }", .parse = header },
         .{ .source = "package [Foo] { _$dep: \"../dep/main.roc\" }", .parse = header },
+        .{ .source = "platform \"pf\" requires {} exposes [] packages { $dep: \"../dep/main.roc\" } provides {} targets: {}", .parse = header },
     }) |case| {
         var env = try CommonEnv.init(gpa, case.source);
         defer env.deinit(gpa);
