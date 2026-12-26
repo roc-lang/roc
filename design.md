@@ -8296,7 +8296,12 @@ Pinned by `platform_required_value_test.zig` and the CLI test building
 
 A top-level constant generalizes over every type variable of its type that
 carries no requirement, whether or not it is annotated. Open tag rows and
-open record rows count as such variables. A variable that carries a
+open record rows count as such variables. An uncommitted tag tail in its
+type generalizes with them (Uncommitted Tag Tails), so each use copies the
+tag union ending in it and may lift its copy into a nominal type: with
+`show = |c| match c { Red => Str.inspect(c), Blue => Str.inspect(c) }`,
+`pair = (show, 1.U64)` holds a function a use calls with the plain `Red` and
+another calls with a nominal type over `[Red, Blue]`. A variable that carries a
 requirement does not generalize: the constant keeps it weak, exactly as a
 weak value keeps every variable, so number literals keep one shared type. A
 local value binding is weak, including one the compiler hoists into a
@@ -8405,7 +8410,26 @@ instantiating that scheme; an edge at a closed type is a `literal_argument`
 root of the edge's module holding the instance, and an edge at an open type
 inside a generic function forwards the instance as a literal requirement of
 that function's scheme, up the call chain to the call site where the type is
-closed. A dispatch to a method bound to a polymorphic callable binding
+closed.
+
+A constant whose type has no quantified variable but holds a tag union ending
+in an uncommitted tag tail is polymorphic in the same way: the instance at the
+plain tag union cannot print what the instance at a nominal type does. The
+type an edge instantiates a requirement at gives the scheme's variables the
+edge's substitution and each tag union the scheme copies the whole type at
+its position in the use's type or, for one only a requirement of the scheme
+reaches, in the type of the method answering it (`edgeTagUnions`). These tag
+unions are the ones Boxy gives row nodes (Methods On Open Rows). An
+instantiated type that reaches a tag union a scheme around the edge copies is
+open, and is forwarded; two types of one key naming different such tag unions
+are different requirements (`SchemeTagUnions.appendOpenMarks`), since type
+keys ignore the tail. Any other tag union there is the plain one, so its type
+is closed. Checking records no substitution for a tail, because it is no
+identity variable; publication relates the types only for an edge whose
+callee has a requirement type that is not closed and copies a tag union, so
+a program without such a constant relates none.
+
+A dispatch to a method bound to a polymorphic callable binding
 (`wrap = mk(empty)`) instantiates the binding's scheme where checking
 resolves the dispatch (`Check.instantiateDispatchTargetMethodVar`), which
 records that instantiation as the dispatch's scheme use; the evidence node

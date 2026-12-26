@@ -123,7 +123,10 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// Version 73 settles for each synthesized type whether it reaches an
 /// uncommitted tag tail, and tells a type that reaches one from the closed
 /// type of its key in stored dispatch evidence.
-const checked_envelope_version: u32 = 73;
+/// Version 74 publishes a top-level constant whose type holds an uncommitted
+/// tag tail as a polymorphic constant, with an instance for each type its
+/// uses lift the tail's tag union into.
+const checked_envelope_version: u32 = 74;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import

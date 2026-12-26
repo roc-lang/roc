@@ -6436,8 +6436,12 @@ pub const Builder = struct {
     /// declaration's variables are those of its pattern's type that this
     /// body's scope does not bind; each takes the type the use's type gives
     /// it through the binder's type, and one the binder's type does not
-    /// mention seals as a variable no use relates. The declaration's lookup
-    /// resolves its own requirements at those types.
+    /// mention seals as a variable no use relates. Each tag union of the
+    /// pattern's type that ends in an uncommitted tail, which the use copies
+    /// with those variables (design.md "Uncommitted Tag Tails"), likewise
+    /// takes the whole type the use's type gives it, and one the binder's
+    /// type does not mention is the plain tag union. The declaration's
+    /// lookup resolves its own requirements at those types.
     fn lowerDestructuredAliasUse(self: *Builder, expr_id: ExprId, binder: BinderId, stmt_id: StatementId) Allocator.Error!void {
         const decl = switch (self.bodies().statementData(stmt_id)) {
             .decl => |decl| decl,
@@ -6451,22 +6455,53 @@ pub const Builder = struct {
         for (mentioned) |variable| {
             if (std.mem.findScalar(checked.CheckedTypeId, self.env.vars, variable) == null) try own.append(self.allocator, variable);
         }
+        const variable_count = own.items.len;
+        {
+            var walk: checked.ClosedRowNodeWalk = .{ .allocator = self.allocator, .types = self.view.types().* };
+            defer walk.deinit();
+            var unions: std.ArrayList(checked.CheckedTypeId) = .empty;
+            defer unions.deinit(self.allocator);
+            try walk.append(self.bodies().patternType(decl.pattern), &.{}, &.{}, &.{}, &unions);
+            for (unions.items) |tag_union| {
+                if (std.mem.findScalar(checked.CheckedTypeId, self.env.vars, tag_union) == null) try own.append(self.allocator, tag_union);
+            }
+        }
         const outer_count = self.env.vars.len;
         const vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ own.items, self.env.vars });
         const generic_bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(generic_bound);
         for (generic_bound[0..own.items.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
         for (generic_bound[own.items.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
-        const generic_binder = try converter.convert(self.module, self.bodies().patternType(binder), .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_binder, try self.exprType(expr_id) }}, outer_count + own.items.len);
-        defer self.allocator.free(related);
-        const bound = try arena.alloc(TypeId, vars.len);
-        for (bound[0..own.items.len], related[outer_count..], own.items) |*slot, ty, variable| {
-            slot.* = ty.get() orelse try converter.sealedScheme(self.module, variable);
+        const generic: types.Env = .{ .module = self.module, .vars = vars, .bound = generic_bound };
+        const generic_binder = try converter.convert(self.module, self.bodies().patternType(binder), generic);
+        const row_nodes = try self.allocator.alloc(lower.RowNode, own.items.len - variable_count);
+        defer self.allocator.free(row_nodes);
+        for (row_nodes, own.items[variable_count..], outer_count + variable_count..) |*node, tag_union, position| {
+            node.* = .{ .index = @intCast(position), .ty = try converter.convert(self.module, tag_union, generic) };
         }
-        @memcpy(bound[own.items.len..], self.env.bound);
+        const captured = try self.allocator.alloc(lower.Related, row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ generic_binder, try self.exprType(expr_id) }}, outer_count + own.items.len, null, row_nodes, captured);
+        defer self.allocator.free(related);
+        // A tag union the use gives no type is left out of the scope, so it
+        // converts as its own structure.
+        var use_vars: std.ArrayList(checked.CheckedTypeId) = .empty;
+        var use_bound: std.ArrayList(TypeId) = .empty;
+        try use_vars.ensureTotalCapacity(arena, vars.len);
+        try use_bound.ensureTotalCapacity(arena, vars.len);
+        for (own.items[0..variable_count], related[outer_count..][0..variable_count]) |variable, ty| {
+            use_vars.appendAssumeCapacity(variable);
+            use_bound.appendAssumeCapacity(ty.get() orelse try converter.sealedScheme(self.module, variable));
+        }
+        for (own.items[variable_count..], captured) |tag_union, whole| {
+            use_bound.appendAssumeCapacity(whole.get() orelse continue);
+            use_vars.appendAssumeCapacity(tag_union);
+        }
+        use_vars.appendSliceAssumeCapacity(self.env.vars);
+        use_bound.appendSliceAssumeCapacity(self.env.bound);
         try self.push(.{ .restore_env = self.env });
-        self.env = .{ .module = self.module, .vars = vars, .bound = bound };
+        self.env = .{ .module = self.module, .vars = use_vars.items, .bound = use_bound.items };
         // A use nested in an outer destructured use's declaration is
         // instantiated at the outer use, whose edge composes both.
         const outer_use = self.destructured_use;
