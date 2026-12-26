@@ -396,6 +396,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
     comptime std.debug.assert(str_small_bit == std.math.minInt(@TypeOf(str_small_bit)));
 
     const roc_list_size: u32 = RocList.word_count * target_ptr_size;
+    // Widest element `list_append_unsafe` copies inline: `copyChunked` copies
+    // up to this many bytes with straight-line loads and stores.
+    const inline_list_append_max_elem_size: u32 = 32;
     const list_bytes_offset: i32 = @intCast(RocList.targetFieldOffset(.bytes, target_ptr_size));
     const list_len_offset: i32 = @intCast(RocList.targetFieldOffset(.length, target_ptr_size));
     const list_capacity_offset: i32 = @intCast(RocList.targetFieldOffset(.capacity_or_alloc_ptr, target_ptr_size));
@@ -2374,21 +2377,54 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // one only bumps the length.
                     if (is_zst) return self.emitZstListOneLonger(list_offset);
 
-                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size_align.size);
+                    const elem_size: u32 = elem_size_align.size;
+                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size);
 
                     // Allocate result slot (RocList)
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
 
-                    // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
-                    try builder.addLeaArg(frame_ptr, elem_offset);
-                    try builder.addImmArg(@as(i64, @intCast(elem_size_align.size)));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
+                    // Elements wider than `inline_list_append_max_elem_size`
+                    // would need a word-at-a-time copy loop, which loses to
+                    // the builtin's `memmove`; those keep the builtin call.
+                    if (elem_size > inline_list_append_max_elem_size) {
+                        // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addLeaArg(frame_ptr, result_offset);
+                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
+                        try builder.addLeaArg(frame_ptr, elem_offset);
+                        try builder.addImmArg(@as(i64, @intCast(elem_size)));
+                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
 
-                    // Return as .list_stack so recursive calls properly detect this as a list argument
+                        // Return as .list_stack so recursive calls properly detect this as a list argument
+                        return listStackAt(result_offset);
+                    }
+
+                    // Inline `listAppendUnsafe`: ARC proved the list uniquely
+                    // owns an allocation with a spare slot, so the element's
+                    // bytes go to `bytes + len * elem_size` and the result is
+                    // the same data pointer and capacity word (copied through
+                    // unchanged, slice tag included) with the length plus one.
+                    const word_reg, const len_reg, const addr_reg = try self.allocTempGenerals(3);
+                    defer self.freeGenerals(.{ addr_reg, len_reg, word_reg });
+
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_capacity_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_capacity_offset, word_reg);
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_bytes_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_bytes_offset, word_reg);
+                    try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_offset + list_len_offset);
+
+                    if (std.math.isPowerOfTwo(elem_size)) {
+                        try self.emitShiftImm(.shl, widths.word_width, addr_reg, len_reg, std.math.log2_int(u32, elem_size));
+                    } else {
+                        try self.emitLoadImm(widths.word_width, addr_reg, elem_size);
+                        try self.codegen.emitMul(widths.word_width, addr_reg, addr_reg, len_reg);
+                    }
+                    try self.codegen.emitAdd(widths.word_width, addr_reg, addr_reg, word_reg);
+                    try self.copyChunked(word_reg, frame_ptr, elem_offset, addr_reg, 0, elem_size);
+
+                    try self.emitAddImm(widths.word_width, len_reg, len_reg, 1);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_len_offset, len_reg);
                     return listStackAt(result_offset);
                 },
                 .num_from_le_bytes_unchecked => {
@@ -2843,29 +2879,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     expectArgCount(ll.op, args, 1);
                     if ((ll.unique_args & 1) != 0) return .{ .immediate_i64 = 1 };
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_owned_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .owned) };
                 },
                 .list_slack_unique => {
                     // list_slack_unique(list) -> U64
                     expectArgCount(ll.op, args, 1);
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_slack_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .slack) };
                 },
                 .list_append_le_bytes, .list_append_le_bytes_unsafe => {
                     // list_append_le_bytes(list, value, count) -> List
@@ -16387,6 +16413,62 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return self.emitZstListKeeping(list_off, len_reg);
         }
 
+        /// Inline `listOwnedUnique` (`.owned`) or `listSlackUnique`
+        /// (`.slack`) on the RocList at `list_off`. Both answer 0 for a
+        /// seamless slice or a null data pointer. Otherwise the list is
+        /// unique when its capacity is zero (`RocList.refcount` reports 1) or
+        /// when the count word just before the data, read with acquire
+        /// ordering as `utils.loadRefcountForUniqueness` does, equals 1, so a
+        /// static-data count of 0 is never unique. A unique list answers 1
+        /// (`.owned`) or capacity minus length (`.slack`); any other answers
+        /// 0. Returns the result register.
+        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack }) Allocator.Error!GeneralReg {
+            const result_reg = try self.allocTempGeneral();
+            const cap_reg, const temp_reg = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ temp_reg, cap_reg });
+
+            try self.emitLoadImm(widths.word_width, result_reg, 0);
+            try self.emitLoad(widths.word_width, cap_reg, frame_ptr, list_off + list_capacity_offset);
+            try self.emitLoadImm(widths.word_width, temp_reg, seamless_slice_tag);
+            try self.codegen.emitAnd(widths.word_width, temp_reg, temp_reg, cap_reg);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const slice_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_bytes_offset);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const null_patch = try self.emitCondJump(condCode(.equal));
+
+            try self.emitShiftImm(.shr, widths.word_width, cap_reg, cap_reg, RocList.capacity_shift);
+            try self.emitCmpImm(widths.word_width, cap_reg, 0);
+            const zero_cap_patch = try self.emitCondJump(condCode(.equal));
+
+            // The count word sits one word below the data pointer in `temp_reg`.
+            switch (isa) {
+                .x86_64 => try self.emitLoad(widths.word_width, temp_reg, temp_reg, -@as(i32, target_ptr_size)),
+                .aarch64 => {
+                    try self.emitSubImm(widths.word_width, temp_reg, temp_reg, target_ptr_size);
+                    try self.codegen.emit.ldarRegMem(widths.word_width, temp_reg, temp_reg);
+                },
+            }
+            try self.emitCmpImm(widths.word_width, temp_reg, 1);
+            const shared_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.codegen.patchJump(zero_cap_patch, self.codegen.currentOffset());
+            switch (measure) {
+                .owned => try self.emitLoadImm(widths.word_width, result_reg, 1),
+                .slack => {
+                    try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_len_offset);
+                    try self.codegen.emitSub(widths.word_width, result_reg, cap_reg, temp_reg);
+                },
+            }
+
+            const done = self.codegen.currentOffset();
+            try self.codegen.patchJump(slice_patch, done);
+            try self.codegen.patchJump(null_patch, done);
+            try self.codegen.patchJump(shared_patch, done);
+            return result_reg;
+        }
+
         /// Allocate `n` temporary general registers, in order.
         fn allocTempGenerals(self: *Self, comptime n: usize) Allocator.Error![n]GeneralReg {
             var regs: [n]GeneralReg = undefined;
@@ -28073,4 +28155,599 @@ test "dev keeps a straight-line chain of integer additions in registers" {
     const short_count = try deadTempChainAArch64LoadStoreCount(8);
     const long_count = try deadTempChainAArch64LoadStoreCount(16);
     try std.testing.expectEqual(short_count, long_count);
+}
+
+/// Straight-line root procedure for the list low-level tests. Each helper adds
+/// one statement, `finish` links them in order, and `check` folds a U64 local
+/// into the value the root returns while folding its expected value the same
+/// way, so one native run checks every observation.
+const ListOpRoot = struct {
+    store: *LirStore,
+    layouts: *layout.Store,
+    steps: std.ArrayList(Step) = .empty,
+    acc: ?LocalId = null,
+    expected: u64 = 0,
+    proc: ?lir.LIR.LirProcSpecId = null,
+
+    const fold_factor: u64 = 1_000_003;
+
+    const RunError = Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual };
+
+    const Step = union(enum) {
+        literal: struct { target: LocalId, value: LIR.LiteralValue },
+        low: struct { target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64 },
+        rc: struct { value: LocalId, layout_idx: layout.Idx, op: enum { incref, decref } },
+        field: struct { target: LocalId, source: LocalId, idx: u32 },
+        list: struct { target: LocalId, elems: LocalSpan },
+        record: struct { target: LocalId, fields: LocalSpan },
+    };
+
+    fn init(store: *LirStore, layouts: *layout.Store) ListOpRoot {
+        return .{ .store = store, .layouts = layouts };
+    }
+
+    fn deinit(self: *ListOpRoot) void {
+        self.steps.deinit(std.testing.allocator);
+    }
+
+    fn push(self: *ListOpRoot, step: Step) Allocator.Error!void {
+        try self.steps.append(std.testing.allocator, step);
+    }
+
+    fn literal(self: *ListOpRoot, layout_idx: layout.Idx, value: LIR.LiteralValue) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .literal = .{ .target = target, .value = value } });
+        return target;
+    }
+
+    fn int(self: *ListOpRoot, layout_idx: layout.Idx, value: i64) Allocator.Error!LocalId {
+        return self.literal(layout_idx, .{ .i64_literal = .{ .value = value, .layout_idx = layout_idx } });
+    }
+
+    fn low(self: *ListOpRoot, ret_layout: layout.Idx, op: lir.LowLevel, args: []const LocalId) Allocator.Error!LocalId {
+        return self.lowUnique(ret_layout, op, args, 0);
+    }
+
+    fn lowUnique(self: *ListOpRoot, ret_layout: layout.Idx, op: lir.LowLevel, args: []const LocalId, unique_args: u64) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, ret_layout);
+        try self.push(.{ .low = .{ .target = target, .op = op, .args = try self.store.addLocalSpan(args), .unique_args = unique_args } });
+        return target;
+    }
+
+    fn incref(self: *ListOpRoot, value: LocalId, layout_idx: layout.Idx) Allocator.Error!void {
+        try self.push(.{ .rc = .{ .value = value, .layout_idx = layout_idx, .op = .incref } });
+    }
+
+    fn decref(self: *ListOpRoot, value: LocalId, layout_idx: layout.Idx) Allocator.Error!void {
+        try self.push(.{ .rc = .{ .value = value, .layout_idx = layout_idx, .op = .decref } });
+    }
+
+    fn field(self: *ListOpRoot, layout_idx: layout.Idx, source: LocalId, idx: u32) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .field = .{ .target = target, .source = source, .idx = idx } });
+        return target;
+    }
+
+    fn list(self: *ListOpRoot, list_layout: layout.Idx, elems: []const LocalId) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, list_layout);
+        try self.push(.{ .list = .{ .target = target, .elems = try self.store.addLocalSpan(elems) } });
+        return target;
+    }
+
+    fn record(self: *ListOpRoot, layout_idx: layout.Idx, fields: []const LocalId) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .record = .{ .target = target, .fields = try self.store.addLocalSpan(fields) } });
+        return target;
+    }
+
+    fn check(self: *ListOpRoot, value: LocalId, expected: u64) Allocator.Error!void {
+        if (self.acc) |acc| {
+            const factor = try self.int(.u64, @intCast(fold_factor));
+            const scaled = try self.low(.u64, .num_int_mul_wrap, &.{ acc, factor });
+            self.acc = try self.low(.u64, .num_int_add_wrap, &.{ scaled, value });
+        } else {
+            self.acc = value;
+        }
+        self.expected = self.expected *% fold_factor +% expected;
+    }
+
+    fn finish(self: *ListOpRoot) Allocator.Error!lir.LIR.LirProcSpecId {
+        if (self.proc) |proc| return proc;
+        const ret = try self.store.addCFStmt(.{ .ret = .{ .value = self.acc.? } }, .test_fixture);
+        self.proc = try addNoArgProc(self.store, try self.link(ret), .u64);
+        return self.proc.?;
+    }
+
+    /// Link the steps, in order, in front of `next`.
+    fn link(self: *ListOpRoot, first_next: CFStmtId) Allocator.Error!CFStmtId {
+        var next = first_next;
+        var i = self.steps.items.len;
+        while (i > 0) {
+            i -= 1;
+            next = try self.store.addCFStmt(switch (self.steps.items[i]) {
+                .literal => |s| .{ .assign_literal = .{ .target = s.target, .value = s.value, .next = next } },
+                .low => |s| .{ .assign_low_level = .{
+                    .target = s.target,
+                    .op = s.op,
+                    .rc_effect = try self.store.addRcEffect(s.op.rcEffect()),
+                    .extra = try self.store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .unique_args = s.unique_args }),
+                    .args = s.args,
+                    .next = next,
+                } },
+                .rc => |s| switch (s.op) {
+                    .incref => .{ .incref = .{
+                        .value = s.value,
+                        .rc = try self.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .incref, .layout_idx = s.layout_idx })),
+                        .next = next,
+                    } },
+                    .decref => .{ .decref = .{
+                        .value = s.value,
+                        .rc = try self.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = s.layout_idx })),
+                        .next = next,
+                    } },
+                },
+                .field => |s| .{ .assign_ref = .{
+                    .target = s.target,
+                    .op = LIR.RefOp.field(s.source, s.idx),
+                    .next = next,
+                } },
+                .list => |s| .{ .assign_list = .{ .target = s.target, .elems = s.elems, .next = next } },
+                .record => |s| .{ .assign_struct = .{ .target = s.target, .fields = s.fields, .next = next } },
+            }, .test_fixture);
+        }
+        return next;
+    }
+
+    /// Compile the root for the machine running the tests, run it, and
+    /// compare the folded result with the folded expectations.
+    fn expectRun(self: *ListOpRoot) RunError!void {
+        try expectProcResult(self.store, self.layouts, try self.finish(), self.expected);
+    }
+
+    fn expectProcResult(store: *LirStore, layouts: *layout.Store, root_proc: lir.LIR.LirProcSpecId, expected: u64) RunError!void {
+        const allocator = std.testing.allocator;
+        var strings = try StaticStringData.build(allocator, store, host_lir_codegen_target);
+        defer strings.deinit();
+        var codegen = try HostLirCodeGen.init(allocator, store, layouts, strings.view(), roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = undefined;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
+    }
+
+    /// Compile the root in object-file mode for one target of each native
+    /// architecture and report whether the code calls `function`.
+    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) (Allocator.Error || error{TestExpectedEqual})!bool {
+        const allocator = std.testing.allocator;
+        _ = try self.finish();
+        var found = [_]bool{ false, false };
+        inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }, 0..) |target, t| {
+            var strings = try StaticStringData.build(allocator, self.store, target);
+            defer strings.deinit();
+            var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
+            defer codegen.deinit();
+            codegen.generation_mode = .object_file;
+            try codegen.compileAllProcSpecs(self.store.getProcSpecs());
+            for (codegen.getSymbolNames()) |name| {
+                if (std.mem.eql(u8, name, function.symbolName())) found[t] = true;
+            }
+        }
+        try std.testing.expectEqual(found[0], found[1]);
+        return found[0];
+    }
+
+    /// Compile the root for every native target the dev backend supports, in
+    /// every generation mode, without running it.
+    fn expectCompilesForAllTargets(self: *ListOpRoot) Allocator.Error!void {
+        const allocator = std.testing.allocator;
+        _ = try self.finish();
+        inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.x64mac, RocTarget.arm64linux, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
+            inline for (.{ GenerationMode.native_execution, GenerationMode.shim_execution, GenerationMode.object_file }) |mode| {
+                var strings = try StaticStringData.build(allocator, self.store, target);
+                defer strings.deinit();
+                var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
+                defer codegen.deinit();
+                codegen.generation_mode = mode;
+                try codegen.compileAllProcSpecs(self.store.getProcSpecs());
+            }
+        }
+    }
+};
+
+/// Appends `values` (literals of `elem_layout`) to a fresh list of
+/// `capacity`, then checks the length, every stored element (widened to U64
+/// with `to_u64`), and both uniqueness checks.
+fn checkScalarAppends(r: *ListOpRoot, elem_layout: layout.Idx, to_u64: ?lir.LowLevel, capacity: i64, values: []const i64) Allocator.Error!void {
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(elem_layout));
+    var current = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, capacity)});
+    for (values, 0..) |value, i| {
+        current = try r.low(list_layout, .list_append_unsafe, &.{ current, try r.int(elem_layout, value) });
+        try r.check(try r.low(.u64, .list_len, &.{current}), i + 1);
+        try r.check(try r.low(.u64, .list_slack_unique, &.{current}), @intCast(capacity - @as(i64, @intCast(i + 1))));
+    }
+    for (values, 0..) |value, i| {
+        const elem = try r.low(elem_layout, .list_get_unsafe, &.{ current, try r.int(.u64, @intCast(i)) });
+        const widened = if (to_u64) |op| try r.low(.u64, op, &.{elem}) else elem;
+        const bits: u64 = @bitCast(value);
+        const expected: u64 = switch (r.layouts.layoutSize(r.layouts.getLayout(elem_layout))) {
+            1 => bits & 0xff,
+            2 => bits & 0xffff,
+            4 => bits & 0xffff_ffff,
+            else => bits,
+        };
+        try r.check(widened, expected);
+    }
+    try r.check(try r.low(.u64, .list_owned_unique, &.{current}), 1);
+    try r.decref(current, list_layout);
+}
+
+test "dev list_append_unsafe stores 1, 2, 4 and 8 byte elements in place" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    try checkScalarAppends(&r, .u8, .u8_to_u64, 4, &.{ 7, 200, 255 });
+    try checkScalarAppends(&r, .u16, .u16_to_u64, 3, &.{ 0xfffe, 1, 300 });
+    try checkScalarAppends(&r, .u32, .u32_to_u64, 5, &.{ 0xfedc_ba98, 2, 0x8000_0001 });
+    try checkScalarAppends(&r, .u64, null, 3, &.{ -1, 0x0123_4567_89ab_cdef, 42 });
+    try checkScalarAppends(&r, .i64, null, 2, &.{ -5, std.math.minInt(i64) });
+
+    // F64 elements, read back as their bits.
+    const f64_list = try r.layouts.insertLayout(layout.Layout.list(.f64));
+    var floats = try r.low(f64_list, .list_with_capacity, &.{try r.int(.u64, 2)});
+    floats = try r.low(f64_list, .list_append_unsafe, &.{ floats, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
+    floats = try r.low(f64_list, .list_append_unsafe, &.{ floats, try r.literal(.f64, .{ .f64_literal = -2.25 }) });
+    for ([_]f64{ 1.5, -2.25 }, 0..) |value, i| {
+        const elem = try r.low(.f64, .list_get_unsafe, &.{ floats, try r.int(.u64, @intCast(i)) });
+        try r.check(try r.low(.u64, .f64_to_bits, &.{elem}), @bitCast(value));
+    }
+    try r.check(try r.low(.u64, .list_slack_unique, &.{floats}), 0);
+    try r.decref(floats, f64_list);
+
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe fills the whole capacity one element at a time" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    var values: [16]i64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(i64, @intCast(i)) * 1_000_000_007 - 3;
+    try checkScalarAppends(&r, .i64, null, values.len, &values);
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe copies 16-byte, odd-sized and large elements exactly" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    // U128: both halves of each element survive.
+    const u128_list = try r.layouts.insertLayout(layout.Layout.list(.u128));
+    const wide_values = [_]u128{ 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, std.math.maxInt(u128) - 5 };
+    var wide = try r.low(u128_list, .list_with_capacity, &.{try r.int(.u64, 3)});
+    for (wide_values) |value| {
+        const lit = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = .u128 }) });
+        wide = try r.low(u128_list, .list_append_unsafe, &.{ wide, lit });
+    }
+    const shift = try r.int(.u8, 64);
+    for (wide_values, 0..) |value, i| {
+        const elem = try r.low(.u128, .list_get_unsafe, &.{ wide, try r.int(.u64, @intCast(i)) });
+        try r.check(try r.low(.u64, .u128_to_u64_wrap, &.{elem}), @truncate(value));
+        const high = try r.low(.u128, .num_shift_right_zf_by, &.{ elem, shift });
+        try r.check(try r.low(.u64, .u128_to_u64_wrap, &.{high}), @truncate(value >> 64));
+    }
+    try r.check(try r.low(.u64, .list_slack_unique, &.{wide}), 1);
+    try r.decref(wide, u128_list);
+
+    // A 3-byte record: the element offset is a multiply, not a shift, and
+    // the copy must not write past the element.
+    const triple = try r.layouts.putCaptureStruct(&.{ .u8, .u8, .u8 });
+    const triple_list = try r.layouts.insertLayout(layout.Layout.list(triple));
+    var triples = try r.low(triple_list, .list_with_capacity, &.{try r.int(.u64, 4)});
+    const triple_values = [_][3]i64{ .{ 1, 2, 3 }, .{ 250, 251, 252 }, .{ 9, 8, 7 } };
+    for (triple_values) |value| {
+        const rec = try r.record(triple, &.{ try r.int(.u8, value[0]), try r.int(.u8, value[1]), try r.int(.u8, value[2]) });
+        triples = try r.low(triple_list, .list_append_unsafe, &.{ triples, rec });
+    }
+    for (triple_values, 0..) |value, i| {
+        const elem = try r.low(triple, .list_get_unsafe, &.{ triples, try r.int(.u64, @intCast(i)) });
+        for (value, 0..) |byte, f| {
+            const got = try r.field(.u8, elem, @intCast(f));
+            try r.check(try r.low(.u64, .u8_to_u64, &.{got}), @intCast(byte));
+        }
+    }
+    try r.check(try r.low(.u64, .list_len, &.{triples}), triple_values.len);
+    try r.decref(triples, triple_list);
+
+    // A 40-byte record, wider than the inline limit, so it goes through the
+    // builtin call.
+    const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+    const big_list = try r.layouts.insertLayout(layout.Layout.list(big));
+    var bigs = try r.low(big_list, .list_with_capacity, &.{try r.int(.u64, 2)});
+    for (0..2) |n| {
+        var fields: [5]LocalId = undefined;
+        for (&fields, 0..) |*f, k| f.* = try r.int(.u64, @intCast(n * 100 + k + 1));
+        bigs = try r.low(big_list, .list_append_unsafe, &.{ bigs, try r.record(big, &fields) });
+    }
+    for (0..2) |n| {
+        const elem = try r.low(big, .list_get_unsafe, &.{ bigs, try r.int(.u64, @intCast(n)) });
+        for (0..5) |k| try r.check(try r.field(.u64, elem, @intCast(k)), n * 100 + k + 1);
+    }
+    try r.check(try r.low(.u64, .list_owned_unique, &.{bigs}), 1);
+    try r.decref(bigs, big_list);
+
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe of zero-sized elements only bumps the length" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const zst_list = try r.layouts.insertLayout(layout.Layout.listOfZst());
+    var units = try r.low(zst_list, .list_with_capacity, &.{try r.int(.u64, 3)});
+    for (0..3) |i| {
+        units = try r.low(zst_list, .list_append_unsafe, &.{ units, try r.record(.zst, &.{}) });
+        try r.check(try r.low(.u64, .list_len, &.{units}), i + 1);
+    }
+    try r.decref(units, zst_list);
+    try r.expectRun();
+}
+
+test "dev list uniqueness checks on unique, shared, sliced, empty and static lists" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+
+    // Unique with spare capacity, then shared, then unique again.
+    var unique = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 4)});
+    unique = try r.low(list_layout, .list_append_unsafe, &.{ unique, try r.int(.i64, 11) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 3);
+    try r.incref(unique, list_layout);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 0);
+    try r.decref(unique, list_layout);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 3);
+    // ARC's proof answers without reading the count.
+    try r.check(try r.lowUnique(.u64, .list_owned_unique, &.{unique}, 1), 1);
+    try r.decref(unique, list_layout);
+
+    // A list built at its exact length has no slack but is owned.
+    const exact = try r.list(list_layout, &.{ try r.int(.i64, 1), try r.int(.i64, 2), try r.int(.i64, 3) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{exact}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{exact}), 0);
+
+    // A seamless slice of a unique allocation is never owned and has no slack.
+    // `list_sublist` takes `{ len, start }`, fields in alphabetical order.
+    const range_layout = try r.layouts.putCaptureStruct(&.{ .u64, .u64 });
+    const range = try r.record(range_layout, &.{ try r.int(.u64, 2), try r.int(.u64, 1) });
+    const slice = try r.low(list_layout, .list_sublist, &.{ exact, range });
+    try r.check(try r.low(.u64, .list_len, &.{slice}), 2);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{slice}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{slice}), 0);
+    try r.decref(slice, list_layout);
+
+    // Empty lists: a literal and a zero-capacity allocation request.
+    const empty_literal = try r.list(list_layout, &.{});
+    try r.check(try r.low(.u64, .list_owned_unique, &.{empty_literal}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{empty_literal}), 0);
+    const zero_capacity = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 0)});
+    try r.check(try r.low(.u64, .list_owned_unique, &.{zero_capacity}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{zero_capacity}), 0);
+    try r.decref(zero_capacity, list_layout);
+
+    // Static data carries the whole-program-lifetime count, which is not 1.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "static bytes";
+    const static_bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u64, .list_len, &.{static_bytes}), text.len);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{static_bytes}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{static_bytes}), 0);
+
+    // A static literal with no backing bytes has a null data pointer and a
+    // nonzero capacity; neither check reads a count word for it.
+    const unit_list = try r.layouts.insertLayout(layout.Layout.list(.zst));
+    const units = try r.literal(unit_list, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView("", 0, 0),
+        .len = 3,
+    } });
+    try r.check(try r.low(.u64, .list_len, &.{units}), 3);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{units}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{units}), 0);
+
+    try r.expectRun();
+}
+
+test "dev inline list low-levels compile for every native target and generation mode" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    try checkScalarAppends(&r, .u16, .u16_to_u64, 2, &.{ 1, 2 });
+    const triple = try r.layouts.putCaptureStruct(&.{ .u8, .u8, .u8 });
+    const triple_list = try r.layouts.insertLayout(layout.Layout.list(triple));
+    var triples = try r.low(triple_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    const rec = try r.record(triple, &.{ try r.int(.u8, 1), try r.int(.u8, 2), try r.int(.u8, 3) });
+    triples = try r.low(triple_list, .list_append_unsafe, &.{ triples, rec });
+    try r.check(try r.low(.u64, .list_slack_unique, &.{triples}), 0);
+    try r.decref(triples, triple_list);
+    const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+    const big_list = try r.layouts.insertLayout(layout.Layout.list(big));
+    var bigs = try r.low(big_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    var big_fields: [5]LocalId = undefined;
+    for (&big_fields, 0..) |*f, k| f.* = try r.int(.u64, @intCast(k));
+    bigs = try r.low(big_list, .list_append_unsafe, &.{ bigs, try r.record(big, &big_fields) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{bigs}), 1);
+    try r.decref(bigs, big_list);
+    const zst_list = try r.layouts.insertLayout(layout.Layout.listOfZst());
+    var units = try r.low(zst_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    units = try r.low(zst_list, .list_append_unsafe, &.{ units, try r.record(.zst, &.{}) });
+    try r.check(try r.low(.u64, .list_len, &.{units}), 1);
+    try r.decref(units, zst_list);
+
+    try r.expectCompilesForAllTargets();
+}
+
+test "dev list low-levels call the builtin only for elements wider than the inline limit" {
+    const allocator = std.testing.allocator;
+    const append_fn = LowLevelBuiltins.listOp(.list_append_unsafe);
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+        const quad = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64 });
+        const list_layout = try r.layouts.insertLayout(layout.Layout.list(quad));
+        var l = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 2)});
+        const one = try r.int(.u64, 1);
+        l = try r.low(list_layout, .list_append_unsafe, &.{ l, try r.record(quad, &.{ one, one, one, one }) });
+        try r.check(try r.low(.u64, .list_owned_unique, &.{l}), 1);
+        try r.check(try r.low(.u64, .list_slack_unique, &.{l}), 1);
+        try r.decref(l, list_layout);
+        // The allocation still calls its builtin, so the check below can see calls.
+        try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.listOp(.list_with_capacity)));
+        try std.testing.expect(!try r.callsBuiltin(append_fn));
+        try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_owned_unique)));
+        try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_slack_unique)));
+    }
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+        const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+        const list_layout = try r.layouts.insertLayout(layout.Layout.list(big));
+        var l = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 1)});
+        const one = try r.int(.u64, 1);
+        l = try r.low(list_layout, .list_append_unsafe, &.{ l, try r.record(big, &.{ one, one, one, one, one }) });
+        try r.check(try r.low(.u64, .list_len, &.{l}), 1);
+        try r.decref(l, list_layout);
+        try std.testing.expect(try r.callsBuiltin(append_fn));
+    }
+}
+
+test "dev list_append_unsafe in a loop until the capacity is used" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    const layouts = &test_state.layout_store;
+    const capacity = 9;
+
+    const list_layout = try layouts.insertLayout(layout.Layout.list(.u64));
+    const acc = try addLocal(&store, list_layout);
+    const index = try addLocal(&store, .u64);
+    var next_join_point: u32 = 0;
+    const join_id = freshTestJoinPointId(&next_join_point);
+
+    // Exit: the slack reached zero, so every slot holds `index * 7 + 1`.
+    var exit = ListOpRoot.init(&store, layouts);
+    defer exit.deinit();
+    try exit.check(index, capacity);
+    try exit.check(try exit.low(.u64, .list_len, &.{acc}), capacity);
+    for (0..capacity) |k| {
+        try exit.check(try exit.low(.u64, .list_get_unsafe, &.{ acc, try exit.int(.u64, @intCast(k)) }), k * 7 + 1);
+    }
+    try exit.check(try exit.low(.u64, .list_owned_unique, &.{acc}), 1);
+    try exit.decref(acc, list_layout);
+    const exit_stmt = try exit.link(try store.addCFStmt(.{ .ret = .{ .value = exit.acc.? } }, .test_fixture));
+
+    // Continue: append one element and go around again.
+    var cont = ListOpRoot.init(&store, layouts);
+    defer cont.deinit();
+    const one = try cont.int(.u64, 1);
+    const scaled = try cont.low(.u64, .num_int_mul_wrap, &.{ index, try cont.int(.u64, 7) });
+    const elem = try cont.low(.u64, .num_int_add_wrap, &.{ scaled, one });
+    const next_acc = try cont.low(list_layout, .list_append_unsafe, &.{ acc, elem });
+    const next_index = try cont.low(.u64, .num_int_add_wrap, &.{ index, one });
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const set_index = try store.addCFStmt(.{ .set_local = .{ .target = index, .value = next_index, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const set_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = next_acc, .mode = .initialize_join_param, .next = set_index } }, .test_fixture);
+    const cont_stmt = try cont.link(set_acc);
+
+    // Loop header: stop once no slack is left.
+    var head = ListOpRoot.init(&store, layouts);
+    defer head.deinit();
+    const slack = try head.low(.u64, .list_slack_unique, &.{acc});
+    const full = try head.low(.bool, .num_is_eq, &.{ slack, try head.int(.u64, 0) });
+    const loop_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = full,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = exit_stmt }}),
+        .default_branch = cont_stmt,
+    } }, .test_fixture);
+    const loop_body = try head.link(loop_switch);
+
+    // Entry: an empty list with room for `capacity` elements.
+    var entry = ListOpRoot.init(&store, layouts);
+    defer entry.deinit();
+    const initial = try entry.low(list_layout, .list_with_capacity, &.{try entry.int(.u64, capacity)});
+    const zero = try entry.int(.u64, 0);
+    const initial_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_index = try store.addCFStmt(.{ .set_local = .{ .target = index, .value = zero, .mode = .initialize_join_param, .next = initial_jump } }, .test_fixture);
+    const init_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = initial, .mode = .initialize_join_param, .next = init_index } }, .test_fixture);
+    const remainder = try entry.link(init_acc);
+
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{ acc, index }),
+        .body = loop_body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const root_proc = try addNoArgProc(&store, join, .u64);
+    try ListOpRoot.expectProcResult(&store, layouts, root_proc, exit.expected);
 }
