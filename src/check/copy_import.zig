@@ -125,6 +125,17 @@ pub const AliasSource = struct {
 
 const AliasSourceMapping = std.AutoHashMap(AliasSource, Var);
 
+/// What a copy does with a rigid variable at the outermost rank, which no
+/// scheme of the source module quantifies.
+pub const UnquantifiedRigids = enum {
+    /// The copy is quantified, like every other copied variable.
+    quantify,
+    /// The copy belongs to no scheme either, so each use of the copied scheme
+    /// shares it: a variable a nested definition's annotation declares, in a
+    /// requirement of the scheme enclosing the definition.
+    keep,
+};
+
 /// Reusable heap buffers backing the copy's explicit worklist. A copy drains
 /// every buffer back to its entry length, so nesting a nominal-declaration
 /// copy inside a graph copy is safe.
@@ -157,6 +168,7 @@ const CopyContext = struct {
     source_names: SourceNames,
     dest_names: DestNames,
     allocator: std.mem.Allocator,
+    unquantified_rigids: UnquantifiedRigids,
     scratch: CopyScratch = .{},
 
     fn deinit(self: *CopyContext) void {
@@ -197,6 +209,7 @@ const Fill = struct {
     /// The representative of the class being copied.
     source: Var,
     placeholder: Var,
+    rank: types_mod.Rank,
     nominal_backing_structure: bool,
     /// A tag row a host-boundary annotation wrote is the same host row in
     /// every module that imports it (design.md "Row Joins").
@@ -553,6 +566,7 @@ pub fn copyVar(
     source_names: SourceNames,
     dest_names: DestNames,
     allocator: std.mem.Allocator,
+    unquantified_rigids: UnquantifiedRigids,
 ) std.mem.Allocator.Error!Var {
     var ctx = CopyContext{
         .source_store = source_store,
@@ -563,6 +577,7 @@ pub fn copyVar(
         .source_names = source_names,
         .dest_names = dest_names,
         .allocator = allocator,
+        .unquantified_rigids = unquantified_rigids,
     };
     defer ctx.deinit();
     return copyVarCtx(&ctx, source_var);
@@ -648,6 +663,10 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
     const fill = Fill{
         .source = resolved.var_,
         .placeholder = placeholder_var,
+        .rank = switch (ctx.unquantified_rigids) {
+            .quantify => .generalized,
+            .keep => if (resolved.desc.content == .rigid and resolved.desc.rank == .outermost) .outermost else .generalized,
+        },
         .nominal_backing_structure = resolved.desc.flags.nominal_backing_structure,
         .host_fixed_row = resolved.desc.flags.host_fixed_row,
         .uncommitted_record_tail = resolved.desc.flags.uncommitted_record_tail,
@@ -824,7 +843,7 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
     };
     try ctx.dest_store.dangerousSetVarDesc(fill.placeholder, .{
         .content = content,
-        .rank = types_mod.Rank.generalized,
+        .rank = fill.rank,
         .flags = .{
             .nominal_backing_structure = fill.nominal_backing_structure,
             .host_fixed_row = fill.host_fixed_row,
@@ -1338,6 +1357,7 @@ pub fn ensureNominalDeclsForStatements(
         .source_names = source_names,
         .dest_names = dest_names,
         .allocator = allocator,
+        .unquantified_rigids = .quantify,
     };
     defer ctx.deinit();
 
@@ -1413,7 +1433,7 @@ test "copy_import copies a spine deeper than any native-stack budget" {
     var mapping = VarMapping.init(allocator);
     defer mapping.deinit();
 
-    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, null, .of(&source_env), .of(&dest_env), allocator);
+    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, null, .of(&source_env), .of(&dest_env), allocator, .quantify);
     try std.testing.expect(dest_store.resolveVar(copied).desc.content == .structure);
 }
 
@@ -1442,7 +1462,7 @@ test "copy_import shares equal finished types and keeps every other class apart"
             };
             const elems = try source_store.appendVars(&.{ element, try source_store.freshFromContent(.{ .structure = .empty_tag_union }) });
             const tuple = try source_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } });
-            copied.* = try copyVar(&source_store, &dest_store, tuple, &mapping, null, &finished, .of(&source_env), .of(&dest_env), allocator);
+            copied.* = try copyVar(&source_store, &dest_store, tuple, &mapping, null, &finished, .of(&source_env), .of(&dest_env), allocator, .quantify);
         }
     }
     try std.testing.expectEqual(copies[0][0], copies[0][1]);

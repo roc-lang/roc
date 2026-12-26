@@ -933,7 +933,7 @@ fn nodeParamInfo(
             },
             .local_proc => |local| {
                 const scope_id = local.dispatch_scope orelse return null;
-                const local_module = program.moduleByIdx(node.target.module_idx).index;
+                const local_module = program.moduleByKey(local.module).index;
                 const templates = program.module(local_module).view.checked_procedure_templates;
                 const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
                 const vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars);
@@ -1599,7 +1599,18 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
     const fam_ = b.program.codec.families.items[family];
     const bound = try b.relateVariables(fam_.constructor_fn, actual, fam_.env.vars.len);
     defer b.allocator.free(bound);
-    const composition = switch (try b.beginCodecComposition(family, bound, actual)) {
+    const declarations = try b.allocator.alloc(?*Body.Declaration, fam_.locals.items.len);
+    defer b.allocator.free(declarations);
+    for (fam_.locals.items, declarations) |local, *declaration| declaration.* = switch (local.source) {
+        .local_proc => |node| local: {
+            if (fam_.module != b.module) invariant("a generated codec calling local procedures is used outside the module that recorded it");
+            break :local try b.localMethodDeclaration(node);
+        },
+        // Its dictionary is fixed by the variable of the family it is of,
+        // which `bound` gives.
+        .forwarded => null,
+    };
+    const composition = switch (try b.beginCodecComposition(family, bound, declarations, actual)) {
         .back_edge => |word| return word,
         .composing => |index| index,
     };
@@ -1616,10 +1627,7 @@ fn constructorAt(b: *Builder, family: u32, use_id: DerivationId, actual: TypeId)
         for (fam_.locals.items, captures[0..fam_.locals.items.len]) |local, *value| {
             const fn_ty = try b.program.substitute(b.allocator, local.fn_ty, bound);
             value.* = switch (local.source) {
-                .local_proc => |node| local: {
-                    if (fam_.module != b.module) invariant("a generated codec calling local procedures is used outside the module declaring them");
-                    break :local try b.localMethodWord(table.evidenceNode(node), fn_ty);
-                },
+                .local_proc => |node| try b.localMethodWord(node, fn_ty),
                 // The use's own evidence for the call's type variable.
                 .forwarded => |position| try b.dictionaryOfRef(use_refs[position], table.evidence_refs.items()[use_refs[position]], fn_ty),
             };

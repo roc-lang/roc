@@ -159,7 +159,8 @@ pub const tests = [_]TestCase{
         .source =
         \\{
         \\    s = Set.with_capacity(10).insert({}).insert({})
-        \\    s.len() == 1 and s.contains({}) and s.to_list() == [{}] and s.remove({}).is_empty() and s.clear().capacity() == s.capacity()
+        \\    capacity = s.capacity()
+        \\    s.len() == 1 and s.contains({}) and s.to_list() == [{}] and s.remove({}).is_empty() and s.clear().capacity() == 0 and s.len() == 1 and s.clear().capacity() == capacity
         \\}
         ,
         .expected = .{ .inspect_str = "True" },
