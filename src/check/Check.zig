@@ -716,8 +716,8 @@ unretired_requirement_fns: std.ArrayListUnmanaged(Var) = .empty,
 retired_rejection_changes: u64 = 0,
 rejected_dispatch_derived: bool = false,
 /// The schemes captured by the group frames now open that a boundary around
-/// them may retire, by the rank they were captured at.
-nested_schemes: std.ArrayListUnmanaged(std.ArrayListUnmanaged(NestedScheme)) = .empty,
+/// them may retire.
+nested_schemes: NestedSchemes = .{},
 /// The schemes a retirement looks at, by index.
 scratch_retiring_schemes: std.ArrayListUnmanaged(u32) = .empty,
 /// How many schemes and requirements retirements have looked at.
@@ -5426,7 +5426,6 @@ pub fn deinit(self: *Self) void {
         scheme.indexed_vars.deinit(self.gpa);
         scheme.dispatch_requirements.deinit(self.gpa);
     }
-    for (self.nested_schemes.items) |*schemes| schemes.deinit(self.gpa);
     var position_values = self.nominal_positions.valueIterator();
     while (position_values.next()) |positions| if (positions.*) |items| self.gpa.free(items);
     var known_value_iter = self.hoist_known_values.iterator();
@@ -18189,6 +18188,7 @@ pub fn checkBodies(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator.E
 
     try self.instantiatePlatformRequirementUses(env);
     try self.finalizeTypes(env, .{ .module = .{ .skip_numeric_defaults = skip_numeric_defaults } });
+    self.nested_schemes.forget(null);
 
     // Check generated-codec error demands against their owners' annotated
     // rows now that nothing further unifies: a codec can be validated during
@@ -25341,6 +25341,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
     _ = try self.checkExpr(expr_idx, &env, &Expected.none());
 
     try self.finalizeTypes(&env, .{ .repl_expr = expr_idx });
+    self.nested_schemes.forget(null);
     try self.retireOmissionsOfRejectedForeignDefaults();
     try self.resolveHostErrorOrigins();
     try self.reportPolymorphicConstrainedExpr(expr_idx);
@@ -27891,7 +27892,7 @@ fn popGroupFrame(self: *Self, group_index: u32) Allocator.Error!void {
     try self.logGroupFrameChange(self.group_stack.items.len - 1, self.group_stack.items[self.group_stack.items.len - 1].group_index);
     const frame = self.group_stack.pop().?;
     _ = self.group_frame_positions.remove(frame.group_index);
-    self.forgetNestedSchemes(frame.group_index);
+    self.nested_schemes.forget(frame.group_index);
 }
 
 fn clearGroupFrames(self: *Self) void {
@@ -52161,7 +52162,7 @@ fn ensureTypeScheme(self: *Self, root_var: Var, capture_rank: Rank) Allocator.Er
     });
     errdefer _ = self.type_schemes.pop();
     try self.type_schemes.items[scheme_idx].indexed_vars.append(self.gpa, root_var);
-    try self.noteNestedScheme(.{ .root_var = root_var, .group = self.currentGroupIndex() }, capture_rank);
+    try self.nested_schemes.note(self.gpa, .{ .root_var = root_var, .group = self.currentGroupIndex() }, capture_rank);
     return scheme_idx;
 }
 
@@ -52170,38 +52171,60 @@ fn ensureTypeScheme(self: *Self, root_var: Var, capture_rank: Rank) Allocator.Er
 /// was being checked when it was captured.
 const NestedScheme = struct { root_var: Var, group: ?u32 };
 
-fn noteNestedScheme(self: *Self, scheme: NestedScheme, capture_rank: Rank) Allocator.Error!void {
-    const index = @backingInt(capture_rank);
-    if (index >= self.nested_schemes.items.len) try self.nested_schemes.appendNTimes(self.gpa, .empty, index + 1 - self.nested_schemes.items.len);
-    try self.nested_schemes.items[index].append(self.gpa, scheme);
-}
+const NestedSchemes = struct {
+    /// By the rank each was captured at. The schemes of a group are together at
+    /// the end of each rank's list until the group's frame closes.
+    by_rank: std.ArrayListUnmanaged(std.ArrayListUnmanaged(NestedScheme)) = .empty,
 
-/// Take the innermost scheme of the current group captured at a rank past
-/// `boundary_rank` that was not taken yet. The schemes of a group are together
-/// at the end of each rank's list until the group's frame closes.
-fn takeNestedScheme(self: *Self, boundary_rank: Rank) ?NestedScheme {
-    const group = self.currentGroupIndex();
-    var index = self.nested_schemes.items.len;
-    while (index > @as(usize, @backingInt(boundary_rank)) + 1) {
-        index -= 1;
-        const schemes = &self.nested_schemes.items[index];
-        const last = schemes.getLastOrNull() orelse continue;
-        if (!std.meta.eql(last.group, group)) continue;
-        return schemes.pop();
+    pub fn deinit(self: *NestedSchemes, gpa: Allocator) void {
+        for (self.by_rank.items) |*schemes| schemes.deinit(gpa);
+        self.by_rank.deinit(gpa);
     }
-    return null;
-}
 
-/// The group is done: no boundary of its own is left to retire a scheme it
-/// captured.
-fn forgetNestedSchemes(self: *Self, group: u32) void {
-    for (self.nested_schemes.items) |*schemes| {
-        while (schemes.getLastOrNull()) |last| {
-            if (!std.meta.eql(last.group, @as(?u32, group))) break;
-            schemes.items.len -= 1;
+    pub fn count(self: *const NestedSchemes) usize {
+        var held: usize = 0;
+        for (self.by_rank.items) |schemes| held += schemes.items.len;
+        return held;
+    }
+
+    /// No boundary is around a scheme captured at the outermost rank.
+    fn note(self: *NestedSchemes, gpa: Allocator, scheme: NestedScheme, capture_rank: Rank) Allocator.Error!void {
+        const index: usize = @backingInt(capture_rank);
+        if (index <= @backingInt(Rank.outermost)) return;
+        if (index >= self.by_rank.items.len) try self.by_rank.appendNTimes(gpa, .empty, index + 1 - self.by_rank.items.len);
+        try self.by_rank.items[index].append(gpa, scheme);
+    }
+
+    /// The lists of the schemes captured past `rank`.
+    fn pastRank(self: *const NestedSchemes, rank: Rank) []const std.ArrayListUnmanaged(NestedScheme) {
+        return self.by_rank.items[@min(@as(usize, @backingInt(rank)) + 1, self.by_rank.items.len)..];
+    }
+
+    /// Take the innermost scheme of `group` captured past `boundary_rank` that
+    /// was not taken yet.
+    fn take(self: *NestedSchemes, group: ?u32, boundary_rank: Rank) ?NestedScheme {
+        var index = self.by_rank.items.len;
+        while (index > @as(usize, @backingInt(boundary_rank)) + 1) {
+            index -= 1;
+            const schemes = &self.by_rank.items[index];
+            const last = schemes.getLastOrNull() orelse continue;
+            if (!std.meta.eql(last.group, group)) continue;
+            return schemes.pop();
+        }
+        return null;
+    }
+
+    /// `group` is done, or everything outside a group is when it is null: no
+    /// boundary of its own is left to retire a scheme it captured.
+    fn forget(self: *NestedSchemes, group: ?u32) void {
+        for (self.by_rank.items) |*schemes| {
+            while (schemes.getLastOrNull()) |last| {
+                if (!std.meta.eql(last.group, group)) break;
+                schemes.items.len -= 1;
+            }
         }
     }
-}
+};
 
 /// A scheme recorded as holding a requirement, linked to the next one holding
 /// a requirement of the same callable.
@@ -53244,8 +53267,7 @@ fn nestedTemplatesThatEscape(self: *Self, roots: []const BoundaryRoot, rank: Ran
             if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| try self.appendHeldTemplates(scheme_idx, &templates);
         }
     }
-    const first_nested = @min(@as(usize, @backingInt(rank)) + 1, self.nested_schemes.items.len);
-    for (self.nested_schemes.items[first_nested..]) |schemes| {
+    for (self.nested_schemes.pastRank(rank)) |schemes| {
         for (schemes.items) |nested| {
             if (builtin.is_test) self.test_same_method_visits += 1;
             const scheme_idx = self.typeSchemeIndexForRoot(nested.root_var) orelse continue;
@@ -53840,7 +53862,7 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             if (self.typeSchemeIndexForRoot(root_var)) |scheme_idx| try retiring.append(self.gpa, @intCast(scheme_idx));
         }
     }
-    while (self.takeNestedScheme(boundary_rank)) |nested| {
+    while (self.nested_schemes.take(self.currentGroupIndex(), boundary_rank)) |nested| {
         if (self.typeSchemeIndexForRoot(nested.root_var)) |scheme_idx| try retiring.append(self.gpa, @intCast(scheme_idx));
     }
     if (builtin.mode == .debug) {
@@ -53904,7 +53926,7 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
         }
         // A boundary further out looks at the scheme again.
         if (@backingInt(scheme.capture_rank) > @backingInt(boundary_rank) and std.meta.eql(scheme.capture_group_index, self.currentGroupIndex())) {
-            try self.noteNestedScheme(.{ .root_var = scheme.root_var, .group = scheme.capture_group_index }, scheme.capture_rank);
+            try self.nested_schemes.note(self.gpa, .{ .root_var = scheme.root_var, .group = scheme.capture_group_index }, scheme.capture_rank);
         }
         if (!scheme_root_published) continue;
 
