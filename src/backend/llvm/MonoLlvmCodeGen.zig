@@ -540,9 +540,6 @@ pub const MonoLlvmCodeGen = struct {
     /// Build-only default-platform Linux executables link a small runtime
     /// object that owns process startup diagnostics and signal handling.
     enable_default_platform_runtime: bool = false,
-    /// Synthetic default-platform apps lower the default echo host call to
-    /// direct platform writes instead of calling an external host function.
-    enable_default_platform_hosted_calls: bool = false,
     /// Synthetic default-platform apps preserve source proc names and local
     /// debug locations for crash and stack-overflow diagnostics.
     enable_default_platform_diagnostics: bool = false,
@@ -15916,131 +15913,6 @@ pub const MonoLlvmCodeGen = struct {
         return self.abiTarget() == .x86_64_sysv;
     }
 
-    fn emitDefaultPlatformHostedCall(
-        self: *MonoLlvmCodeGen,
-        hosted: lir.LIR.HostedProc,
-        arg_ptrs: []const LlvmBuilder.Value,
-        arg_layouts: []const layout.Idx,
-        ret_layout: layout.Idx,
-    ) Error!bool {
-        if (!self.enable_default_platform_hosted_calls) return false;
-        if (!std.mem.eql(u8, self.store.getString(hosted.symbol), shim_symbols.roc_default_echo_line)) return false;
-
-        switch (self.target.os.tag) {
-            .linux, .freebsd, .netbsd => {},
-            // Without a system call ABI to inline (OpenBSD only lets libc make
-            // system calls), the line goes through the `roc_default_echo_line`
-            // the default platform's runtime exports.
-            .macos, .windows, .openbsd => return false,
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-        if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
-            return error.CompilationFailed;
-        }
-
-        try self.emitDefaultPlatformWrite(arg_ptrs[0]);
-
-        return true;
-    }
-
-    fn emitDefaultPlatformWrite(self: *MonoLlvmCodeGen, str_ptr: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-
-        const raw_len = try self.loadUsize(try self.offsetPtr(str_ptr, self.rocStrLenOffset()));
-        const is_small = try self.emitRocStrLenIsSmall(raw_len);
-        const small_block = wip.block(0, "echo_small_str") catch return error.OutOfMemory;
-        const heap_block = wip.block(0, "echo_heap_str") catch return error.OutOfMemory;
-        const after = wip.block(0, "echo_after") catch return error.OutOfMemory;
-        _ = wip.brCond(is_small, small_block, heap_block, .then_likely) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = small_block };
-        const last_byte = wip.load(.normal, .i8, try self.offsetPtr(str_ptr, self.rocStrFlagByteOffset()), LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-        const small_len_byte = wip.bin(.@"and", last_byte, builder.intValue(.i8, RocStr.small_str_len_mask) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const small_len = try self.coerceScalar(small_len_byte, usize_ty, false);
-        try self.emitDefaultPlatformWriteStdout(str_ptr, small_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = heap_block };
-        const big_ptr = try self.loadPointer(str_ptr);
-        try self.emitDefaultPlatformWriteStdout(big_ptr, raw_len);
-        _ = wip.br(after) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = after };
-    }
-
-    fn emitDefaultPlatformWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        switch (self.target.os.tag) {
-            .linux => try self.emitLinuxWriteStdout(ptr, len),
-            .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows, .openbsd => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
-        }
-    }
-
-    fn emitLinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        if (self.target.cpu.arch == .x86_64) {
-            try self.emitX86_64WriteStdout(ptr, len, 1);
-        } else if (self.target.cpu.arch == .aarch64) {
-            try self.emitAarch64LinuxWriteStdout(ptr, len);
-        } else {
-            return error.CompilationFailed;
-        }
-    }
-
-    /// Write to stdout with the x86-64 `syscall` instruction; `write_syscall`
-    /// is the target OS's `write` syscall number.
-    ///
-    /// The constraints cover what any of the kernels changes across the
-    /// instruction. Linux changes only `%rcx` and `%r11`. FreeBSD also zeroes
-    /// `%r8`-`%r10`, NetBSD returns a second value in `%rdx`, and both set
-    /// the carry flag on failure. `%rdx` also carries the length, so it is an
-    /// output as well as an input.
-    fn emitX86_64WriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value, write_syscall: u64) Error!void {
-        if (self.target.cpu.arch != .x86_64) return error.CompilationFailed;
-
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const ret_ty = builder.structType(.normal, &.{ .i64, .i64 }) catch return error.OutOfMemory;
-        const fn_ty = builder.fnType(ret_ty, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("syscall") catch return error.OutOfMemory,
-            builder.string("={rax},={rdx},{rax},{rdi},{rsi},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{dirflag},~{fpsr},~{flags},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(.i64, write_syscall) catch return error.OutOfMemory,
-                builder.intValue(.i64, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
-    fn emitAarch64LinuxWriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const fn_ty = builder.fnType(usize_ty, &.{ usize_ty, usize_ty, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
-
-        _ = wip.callAsm(
-            .none,
-            fn_ty,
-            .{ .sideeffect = true },
-            builder.string("svc #0") catch return error.OutOfMemory,
-            builder.string("={x0},{x8},{x0},{x1},{x2},~{memory}") catch return error.OutOfMemory,
-            &.{
-                builder.intValue(usize_ty, 64) catch return error.OutOfMemory,
-                builder.intValue(usize_ty, 1) catch return error.OutOfMemory,
-                ptr,
-                len,
-            },
-            "",
-        ) catch return error.OutOfMemory;
-    }
-
     /// Emit a hosted-function call using the platform C ABI: small arguments and the return
     /// travel in registers per `abi.lower`, with `*RocOps` threaded only when the signature
     /// touches Roc-managed memory. `arg_ptrs` point at each argument's value bytes; the result
@@ -16053,10 +15925,6 @@ pub const MonoLlvmCodeGen = struct {
         ret_ptr: LlvmBuilder.Value,
         ret_layout: layout.Idx,
     ) Error!void {
-        if (try self.emitDefaultPlatformHostedCall(hosted, arg_ptrs, arg_layouts, ret_layout)) {
-            return;
-        }
-
         const builder, const wip = try self.builderAndWip();
         const ptr_ty = try self.ptrType();
 
