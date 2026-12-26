@@ -138,8 +138,7 @@ pub fn echoHostedFn(str: RocStr) callconv(.c) void {
         js.js_echo(message.ptr, message.len);
     } else {
         const env: *EchoEnv = @ptrCast(@alignCast(ops.env));
-        const stdout_file: std.Io.File = .stdout();
-        stdout_file.writeStreamingAll(env.std_io, message) catch |err| handleStdoutError(err);
+        writeAll(env.std_io, .stdout(), message) catch |err| handleStdoutError(err);
     }
     // Returns {} (ZST)—no bytes to write to ret_bytes
 }
@@ -164,6 +163,41 @@ pub fn echoLineHostedFn() host_abi.HostedFn {
         host_abi.hostedFn(&echoHostedFnWasm)
     else
         host_abi.hostedFn(&echoHostedFn);
+}
+
+/// Writes all of `bytes` to `file`, waiting whenever a non-blocking `file` is
+/// full. Stdout and stderr can be non-blocking without the program's doing:
+/// whoever shares the open file sets it.
+fn writeAll(std_io: std.Io, file: std.Io.File, bytes: []const u8) std.Io.File.Writer.Error!void {
+    var remaining = bytes;
+    while (remaining.len != 0) {
+        const len = file.writeStreaming(std_io, &.{}, &.{remaining}, 1) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => |failure| return failure,
+        };
+        // Windows reports a full non-blocking pipe as a write of no bytes.
+        if (len == 0) waitWritable(std_io, file);
+        remaining = remaining[len..];
+    }
+}
+
+/// Blocks until a write to `file` can make progress. A failure to wait is
+/// dropped, because the next write reports what is wrong with `file`.
+fn waitWritable(std_io: std.Io, file: std.Io.File) void {
+    if (comptime builtin.os.tag == .windows) {
+        // Windows cannot wait for a pipe to become writable, so the write is
+        // tried again after a pause.
+        std.Io.sleep(std_io, .fromMilliseconds(1), .awake) catch {};
+        return;
+    }
+    var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+    _ = std.posix.poll(&fds, -1) catch {};
+}
+
+/// Writes `bytes` to stderr. A failure is dropped, because stderr is where it
+/// would be reported.
+fn writeStderr(std_io: std.Io, bytes: []const u8) void {
+    writeAll(std_io, .stderr(), bytes) catch {};
 }
 
 /// Handle stdout write errors: exit cleanly on broken pipe (standard
@@ -232,10 +266,9 @@ pub fn makeDefaultRocOps(env: *EchoEnv, hosted_fns: []host_abi.HostedFn) host_ab
             } else {
                 const echo_env: *EchoEnv = @ptrCast(@alignCast(ops.env));
                 const msg = bytes[0..len];
-                const stderr_file: std.Io.File = .stderr();
-                stderr_file.writeStreamingAll(echo_env.std_io, "[dbg] ") catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, msg) catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, "\n") catch {};
+                writeStderr(echo_env.std_io, "[dbg] ");
+                writeStderr(echo_env.std_io, msg);
+                writeStderr(echo_env.std_io, "\n");
             }
         }
         fn rocExpectFailed(ops: *host_abi.RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -246,10 +279,9 @@ pub fn makeDefaultRocOps(env: *EchoEnv, hosted_fns: []host_abi.HostedFn) host_ab
             } else {
                 const echo_env: *EchoEnv = @ptrCast(@alignCast(ops.env));
                 const msg = bytes[0..len];
-                const stderr_file: std.Io.File = .stderr();
-                stderr_file.writeStreamingAll(echo_env.std_io, "Expect failed: ") catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, msg) catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, "\n") catch {};
+                writeStderr(echo_env.std_io, "Expect failed: ");
+                writeStderr(echo_env.std_io, msg);
+                writeStderr(echo_env.std_io, "\n");
             }
         }
         fn rocCrashed(ops: *host_abi.RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -258,10 +290,9 @@ pub fn makeDefaultRocOps(env: *EchoEnv, hosted_fns: []host_abi.HostedFn) host_ab
             } else {
                 const echo_env: *EchoEnv = @ptrCast(@alignCast(ops.env));
                 const msg = bytes[0..len];
-                const stderr_file: std.Io.File = .stderr();
-                stderr_file.writeStreamingAll(echo_env.std_io, "Roc application crashed with this message:\n\n\t") catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, msg) catch {};
-                stderr_file.writeStreamingAll(echo_env.std_io, "\n\n") catch {};
+                writeStderr(echo_env.std_io, "Roc application crashed with this message:\n\n\t");
+                writeStderr(echo_env.std_io, msg);
+                writeStderr(echo_env.std_io, "\n\n");
                 std.process.exit(1);
             }
         }

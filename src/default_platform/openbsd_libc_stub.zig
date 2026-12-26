@@ -17,8 +17,10 @@ comptime {
         "_csu_finish",
         "exit",
         // The default platform runtime (c_runtime.zig).
+        "__errno",
         "free",
         "malloc",
+        "poll",
         "write",
         // Emulated thread-local storage in compiler-rt, which Zig builds into
         // every OpenBSD object it links libc for, and its failure path.

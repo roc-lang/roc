@@ -25,6 +25,10 @@ const c = switch (builtin.os.tag) {
         extern fn exit(code: i32) noreturn;
         extern fn _write(fd: i32, buf: [*]const u8, len: u32) i32;
         extern fn _setmode(fd: i32, mode: i32) i32;
+        extern fn _errno() *c_int;
+        /// The operating system error behind the last C runtime failure.
+        extern fn __doserrno() *c_ulong;
+        extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 
         /// `_setmode` flag that writes bytes as given, with no `\n` to
         /// `\r\n` translation.
@@ -33,6 +37,21 @@ const c = switch (builtin.os.tag) {
         fn write(fd: i32, buf: [*]const u8, len: usize) isize {
             const chunk_len: u32 = @intCast(@min(len, 0x7fff_ffff));
             return _write(fd, buf, chunk_len);
+        }
+
+        /// The errno of the `write` that just failed. A full non-blocking pipe
+        /// takes no bytes without an operating system error, which the C
+        /// runtime reports as a full disk.
+        fn writeErrno() std.c.E {
+            const errno: std.c.E = @fromBackingInt(@intCast(_errno().*));
+            if (errno == .NOSPC and __doserrno().* == 0) return .AGAIN;
+            return errno;
+        }
+
+        /// Windows cannot wait for a pipe to become writable, so the write is
+        /// tried again after a pause.
+        fn waitWritable(_: i32) void {
+            Sleep(1);
         }
     },
     .freestanding,
@@ -87,6 +106,28 @@ const c = switch (builtin.os.tag) {
         extern fn free(ptr: ?*anyopaque) void;
         extern fn exit(code: i32) noreturn;
         extern fn write(fd: i32, buf: [*]const u8, len: usize) isize;
+        extern fn poll(fds: [*]std.c.pollfd, count: std.c.nfds_t, timeout: c_int) c_int;
+
+        /// The errno of the `write` that just failed.
+        fn writeErrno() std.c.E {
+            return @fromBackingInt(@intCast(errnoLocation().*));
+        }
+
+        /// Where the C runtime keeps `errno`.
+        const errnoLocation = @extern(*const fn () callconv(.c) *c_int, .{
+            .name = if (builtin.os.tag.isDarwin())
+                "__error"
+            else if (builtin.os.tag == .openbsd)
+                "__errno"
+            else
+                "__errno_location",
+        });
+
+        fn waitWritable(fd: i32) void {
+            var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+            // The next write reports whatever keeps `fd` from becoming writable.
+            _ = poll(&fds, fds.len, -1);
+        }
     },
 };
 
@@ -135,12 +176,12 @@ fn cMain(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     runtimeInit();
     const args = if (comptime builtin.os.tag == .windows)
         windowsArgs() orelse {
-            writeAll(2, "Unable to read command-line arguments\n");
+            writeStderr("Unable to read command-line arguments\n");
             return 1;
         }
     else
         roc_args.fromPosixArgv(@intCast(@max(argc, 0)), argv, &rocAlloc) orelse {
-            writeAll(2, "Unable to allocate command-line arguments\n");
+            writeStderr("Unable to allocate command-line arguments\n");
             return 1;
         };
     const status = roc_default_start_main(args);
@@ -245,7 +286,7 @@ const darwin_stack_overflow = struct {
 
         const stack: std.c.stack_t = .{ .sp = &alt_stack, .size = @intCast(alt_stack_size), .flags = 0 };
         if (sigaltstack(&stack, null) != 0) {
-            writeAll(2, "Roc runtime failed to install signal stack\n");
+            writeStderr("Roc runtime failed to install signal stack\n");
             _exit(1);
         }
         installHandler(.SEGV);
@@ -259,7 +300,7 @@ const darwin_stack_overflow = struct {
             .flags = std.c.SA.SIGINFO | std.c.SA.ONSTACK,
         };
         if (sigaction(sig, &action, null) != 0) {
-            writeAll(2, "Roc runtime failed to install signal handler\n");
+            writeStderr("Roc runtime failed to install signal handler\n");
             _exit(1);
         }
     }
@@ -271,7 +312,7 @@ const darwin_stack_overflow = struct {
         } else null;
         switch (memory_fault.classifyFault(@intFromPtr(info.addr), stack_pointer, main_stack_bounds)) {
             .stack_overflow => {
-                writeAll(2, runtime_shared.stack_overflow_message);
+                writeStderr(runtime_shared.stack_overflow_message);
                 _exit(1);
             },
             .access_violation => {
@@ -342,27 +383,27 @@ fn defaultExit(code: u8) callconv(.c) noreturn {
 fn defaultEchoLine(str: RocStr) callconv(.c) void {
     var owned = str;
     const message = owned.asSlice();
-    writeAll(1, message);
+    output.echo(message);
     owned.decref(rocDealloc);
 }
 
 fn rocDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
-    writeAll(2, "[dbg] ");
-    writeAll(2, bytes[0..len]);
-    writeAll(2, "\n");
+    writeStderr("[dbg] ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     inline_expect_failed = true;
-    writeAll(2, "Expect failed: ");
-    writeAll(2, bytes[0..len]);
-    writeAll(2, "\n");
+    writeStderr("Expect failed: ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
-    writeAll(2, "Roc application crashed with this message:\n\n\t");
-    writeAll(2, bytes[0..len]);
-    writeAll(2, "\n\n");
+    writeStderr("Roc application crashed with this message:\n\n\t");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n\n");
     c.exit(1);
 }
 
@@ -416,11 +457,19 @@ fn allocationHeader(user: [*]u8) *AllocationHeader {
     return @ptrCast(@alignCast(user - @sizeOf(AllocationHeader)));
 }
 
-fn writeAll(fd: i32, bytes: []const u8) void {
-    var remaining = bytes;
-    while (remaining.len != 0) {
-        const written = c.write(fd, remaining.ptr, remaining.len);
-        if (written <= 0) return;
-        remaining = remaining[@intCast(written)..];
+const output = runtime_shared.Output(struct {
+    pub const Errno = std.c.E;
+
+    pub fn write(fd: i32, bytes: []const u8) runtime_shared.WriteResult(Errno) {
+        const result = c.write(fd, bytes.ptr, bytes.len);
+        if (result < 0) return .{ .failed = c.writeErrno() };
+        return .{ .written = @intCast(result) };
     }
-}
+
+    pub const waitWritable = c.waitWritable;
+
+    pub fn exit(code: u8) noreturn {
+        c.exit(code);
+    }
+});
+const writeStderr = output.writeStderr;

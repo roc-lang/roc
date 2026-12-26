@@ -25,8 +25,6 @@ const alignForward = runtime_shared.alignForward;
 
 pub const panic = std.debug.no_panic;
 
-const stdout_fd: i32 = 1;
-const stderr_fd: i32 = 2;
 const ansi_function_name = "\x1b[94m";
 const ansi_reset = "\x1b[0m";
 /// Every Roc allocation is preceded by three words: the distance back to the
@@ -174,7 +172,7 @@ fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     linuxRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
-        writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
+        writeStderr("Unable to allocate command-line arguments\n");
         exitFailure();
     };
     const status = roc_default_start_main(args);
@@ -208,22 +206,22 @@ fn runtimeInit() callconv(.c) void {
 }
 
 fn rocDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
-    writeLiteral(stderr_fd, "[dbg] ");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeStderr("[dbg] ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     inline_expect_failed = true;
-    writeLiteral(stderr_fd, "Expect failed: ");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeStderr("Expect failed: ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
-    writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n\n");
+    writeStderr("Roc application crashed with this message:\n\n\t");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n\n");
     printBacktrace(@returnAddress(), @frameAddress());
     exitFailure();
 }
@@ -234,9 +232,9 @@ fn rocDefaultCrashedWithFrames(
     source_frames: [*]const SourceFrame,
     source_frame_count: usize,
 ) callconv(.c) noreturn {
-    writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n\n");
+    writeStderr("Roc application crashed with this message:\n\n\t");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n\n");
     printBacktraceWithSourceFrames(source_frames[0..source_frame_count], @returnAddress(), @frameAddress());
     exitFailure();
 }
@@ -244,7 +242,7 @@ fn rocDefaultCrashedWithFrames(
 fn defaultEchoLine(str: RocStr) callconv(.c) void {
     var owned = str;
     const message = owned.asSlice();
-    writeAll(stdout_fd, message);
+    output.echo(message);
     owned.decref(rocDealloc);
 }
 
@@ -313,7 +311,7 @@ fn installSignalHandlers() void {
         0,
     );
     if (linux.errno(stack_addr) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to allocate signal stack\n");
+        writeStderr("Roc runtime failed to allocate signal stack\n");
         exitFailure();
     }
 
@@ -323,7 +321,7 @@ fn installSignalHandlers() void {
         .size = alt_signal_stack_size,
     };
     if (linux.errno(linux.sigaltstack(&stack, null)) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to install signal stack\n");
+        writeStderr("Roc runtime failed to install signal stack\n");
         exitFailure();
     }
 
@@ -342,7 +340,7 @@ fn installSignal(sig: linux.SIG) void {
         .flags = linux.SA.SIGINFO | linux.SA.ONSTACK,
     };
     if (linux.errno(linux.sigaction(sig, &action, null)) != .SUCCESS) {
-        writeLiteral(stderr_fd, "Roc runtime failed to install signal handler\n");
+        writeStderr("Roc runtime failed to install signal handler\n");
         exitFailure();
     }
 }
@@ -359,18 +357,18 @@ fn signalHandler(sig: linux.SIG, info: *const linux.siginfo_t, ctx: ?*anyopaque)
         // pointer alone.
         const stack_pointer: ?usize = if (interrupted) |registers| registers.stack_pointer else null;
         switch (memory_fault.classifyFault(fault_addr, stack_pointer, null)) {
-            .stack_overflow => writeLiteral(stderr_fd, runtime_shared.stack_overflow_message),
+            .stack_overflow => writeStderr(runtime_shared.stack_overflow_message),
             .access_violation => {
                 var address_buf: [2 + 2 * @sizeOf(usize)]u8 = undefined;
-                writeLiteral(stderr_fd, "Roc process terminated by a segmentation fault at address ");
-                writeAll(stderr_fd, memory_fault.formatHex(fault_addr, &address_buf));
-                writeLiteral(stderr_fd, "\n\n");
+                writeStderr("Roc process terminated by a segmentation fault at address ");
+                writeStderr(memory_fault.formatHex(fault_addr, &address_buf));
+                writeStderr("\n\n");
             },
         }
     } else {
-        writeLiteral(stderr_fd, "Roc process terminated by signal ");
-        writeUnsigned(stderr_fd, @backingInt(sig));
-        writeLiteral(stderr_fd, "\n\n");
+        writeStderr("Roc process terminated by signal ");
+        writeStderrUnsigned(@backingInt(sig));
+        writeStderr("\n\n");
     }
 
     if (interrupted) |registers| {
@@ -458,7 +456,7 @@ const BacktraceTable = struct {
 fn printBacktrace(first_ip: usize, first_frame_addr: usize) void {
     if (!hasMappedBacktraceFrame(first_ip, first_frame_addr)) return;
 
-    writeLiteral(stderr_fd, "Backtrace:\n");
+    writeStderr("Backtrace:\n");
     printMappedBacktraceFrames(first_ip, first_frame_addr);
 }
 
@@ -468,29 +466,29 @@ fn printBacktraceWithSourceFrames(source_frames: []const SourceFrame, first_ip: 
         return;
     }
 
-    writeLiteral(stderr_fd, "Backtrace:\n");
+    writeStderr("Backtrace:\n");
     for (source_frames) |frame| printSourceFrame(frame);
     printMappedBacktraceFrames(first_ip, first_frame_addr);
 }
 
 fn printSourceFrame(frame: SourceFrame) void {
-    writeLiteral(stderr_fd, "  ");
-    writeLiteral(stderr_fd, ansi_function_name);
-    writeAll(stderr_fd, frame.name_ptr[0..frame.name_len]);
-    writeLiteral(stderr_fd, ansi_reset);
+    writeStderr("  ");
+    writeStderr(ansi_function_name);
+    writeStderr(frame.name_ptr[0..frame.name_len]);
+    writeStderr(ansi_reset);
     if (frame.file_len != 0) {
-        writeLiteral(stderr_fd, " ");
-        writeAll(stderr_fd, frame.file_ptr[0..frame.file_len]);
+        writeStderr(" ");
+        writeStderr(frame.file_ptr[0..frame.file_len]);
         if (frame.line != 0) {
-            writeLiteral(stderr_fd, ":");
-            writeUnsigned(stderr_fd, frame.line);
+            writeStderr(":");
+            writeStderrUnsigned(frame.line);
             if (frame.column != 0) {
-                writeLiteral(stderr_fd, ":");
-                writeUnsigned(stderr_fd, frame.column);
+                writeStderr(":");
+                writeStderrUnsigned(frame.column);
             }
         }
     }
-    writeLiteral(stderr_fd, "\n");
+    writeStderr("\n");
 }
 
 fn printMappedBacktraceFrames(first_ip: usize, first_frame_addr: usize) void {
@@ -547,23 +545,23 @@ fn firstFrameFromAddress(frame_addr: usize) ?*const Frame {
 
 fn printMappedInstructionPointer(ip: usize) void {
     if (lookupBacktraceEntry(ip)) |entry| {
-        writeLiteral(stderr_fd, "  ");
-        writeLiteral(stderr_fd, ansi_function_name);
-        writeAll(stderr_fd, entry.name_ptr[0..entry.name_len]);
-        writeLiteral(stderr_fd, ansi_reset);
+        writeStderr("  ");
+        writeStderr(ansi_function_name);
+        writeStderr(entry.name_ptr[0..entry.name_len]);
+        writeStderr(ansi_reset);
         if (entry.file_len != 0) {
-            writeLiteral(stderr_fd, " ");
-            writeAll(stderr_fd, entry.file_ptr[0..entry.file_len]);
+            writeStderr(" ");
+            writeStderr(entry.file_ptr[0..entry.file_len]);
             if (entry.line != 0) {
-                writeLiteral(stderr_fd, ":");
-                writeUnsigned(stderr_fd, entry.line);
+                writeStderr(":");
+                writeStderrUnsigned(entry.line);
                 if (entry.column != 0) {
-                    writeLiteral(stderr_fd, ":");
-                    writeUnsigned(stderr_fd, entry.column);
+                    writeStderr(":");
+                    writeStderrUnsigned(entry.column);
                 }
             }
         }
-        writeLiteral(stderr_fd, "\n");
+        writeStderr("\n");
     }
 }
 
@@ -625,22 +623,32 @@ fn allocationHeaderPtr(user: [*]u8, index: usize) *usize {
     return @ptrCast(@alignCast(user - byte_offset));
 }
 
-fn writeLiteral(fd: i32, comptime text: []const u8) void {
-    writeAll(fd, text);
-}
+const output = runtime_shared.Output(struct {
+    pub const Errno = linux.E;
 
-fn writeAll(fd: i32, bytes: []const u8) void {
-    var remaining = bytes;
-    while (remaining.len != 0) {
-        const written = linux.write(fd, remaining.ptr, remaining.len);
-        if (linux.errno(written) != .SUCCESS) return;
-        remaining = remaining[written..];
+    pub fn write(fd: i32, bytes: []const u8) runtime_shared.WriteResult(Errno) {
+        const result = linux.write(fd, bytes.ptr, bytes.len);
+        return switch (linux.errno(result)) {
+            .SUCCESS => .{ .written = result },
+            else => |errno| .{ .failed = errno },
+        };
     }
-}
 
-fn writeUnsigned(fd: i32, value: anytype) void {
+    pub fn waitWritable(fd: i32) void {
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+        // The next write reports whatever keeps `fd` from becoming writable.
+        _ = linux.poll(&fds, fds.len, -1);
+    }
+
+    pub fn exit(code: u8) noreturn {
+        linux.exit_group(code);
+    }
+});
+const writeStderr = output.writeStderr;
+
+fn writeStderrUnsigned(value: anytype) void {
     var buf: [20]u8 = undefined;
-    writeAll(fd, runtime_shared.formatUnsigned(&buf, @intCast(value)));
+    writeStderr(runtime_shared.formatUnsigned(&buf, @intCast(value)));
 }
 
 fn exitFailure() noreturn {

@@ -270,6 +270,7 @@ pub const ModuleType = enum {
     symbol,
     sljmp,
     roc_args,
+    runtime_shared,
     echo_platform,
     docs,
     bump,
@@ -448,6 +449,12 @@ pub const ModuleType = enum {
             .roc_args => .{
                 .root = "src/default_platform/roc_args.zig",
                 .extra_imports = &.{"roc_str_view"},
+                .tests = .{ .unit = .{} },
+            },
+            // The default-platform runtimes import this file directly; the
+            // module is where its tests run.
+            .runtime_shared => .{
+                .root = "src/default_platform/runtime_shared.zig",
                 .tests = .{ .unit = .{} },
             },
             .echo_platform => .{
@@ -634,6 +641,7 @@ pub const RocModules = struct {
     roc_target: *Module,
     sljmp: *Module,
     roc_args: *Module,
+    runtime_shared: *Module,
     echo_platform: *Module,
     docs: *Module,
     bump: *Module,

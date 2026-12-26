@@ -21,8 +21,6 @@ const alignForward = runtime_shared.alignForward;
 
 pub const panic = std.debug.no_panic;
 
-const stdout_fd: usize = 1;
-const stderr_fd: usize = 2;
 /// Every Roc allocation is preceded by two words: the distance back to the
 /// start of its heap block, and the heap block's length.
 const allocation_header_words = 2;
@@ -40,10 +38,12 @@ const syscall_number = switch (bsd_os) {
     .freebsd => struct {
         const exit: usize = 1;
         const write: usize = 4;
+        const poll: usize = 209;
     },
     .netbsd => struct {
         const exit: usize = 1;
         const write: usize = 4;
+        const poll: usize = 209;
     },
 };
 
@@ -113,7 +113,7 @@ fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     bsdRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
-        writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
+        writeStderr("Unable to allocate command-line arguments\n");
         exitFailure();
     };
     const status = roc_default_start_main(args);
@@ -144,16 +144,16 @@ fn bsdStartX86_64() callconv(.naked) noreturn {
 fn runtimeInit() callconv(.c) void {}
 
 fn rocDbg(bytes: [*]const u8, len: usize) callconv(.c) void {
-    writeLiteral(stderr_fd, "[dbg] ");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeStderr("[dbg] ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocExpectFailed(bytes: [*]const u8, len: usize) callconv(.c) void {
     inline_expect_failed = true;
-    writeLiteral(stderr_fd, "Expect failed: ");
-    writeAll(stderr_fd, bytes[0..len]);
-    writeLiteral(stderr_fd, "\n");
+    writeStderr("Expect failed: ");
+    writeStderr(bytes[0..len]);
+    writeStderr("\n");
 }
 
 fn rocCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
@@ -169,37 +169,37 @@ fn rocDefaultCrashedWithFrames(
 ) callconv(.c) noreturn {
     writeCrashMessage(bytes[0..len]);
     if (source_frame_count != 0) {
-        writeLiteral(stderr_fd, "Backtrace:\n");
+        writeStderr("Backtrace:\n");
         for (source_frames[0..source_frame_count]) |frame| {
-            writeLiteral(stderr_fd, "  ");
-            writeAll(stderr_fd, frame.name_ptr[0..frame.name_len]);
+            writeStderr("  ");
+            writeStderr(frame.name_ptr[0..frame.name_len]);
             if (frame.file_len != 0) {
-                writeLiteral(stderr_fd, " ");
-                writeAll(stderr_fd, frame.file_ptr[0..frame.file_len]);
+                writeStderr(" ");
+                writeStderr(frame.file_ptr[0..frame.file_len]);
                 if (frame.line != 0) {
-                    writeLiteral(stderr_fd, ":");
-                    writeUnsigned(stderr_fd, frame.line);
+                    writeStderr(":");
+                    writeStderrUnsigned(frame.line);
                     if (frame.column != 0) {
-                        writeLiteral(stderr_fd, ":");
-                        writeUnsigned(stderr_fd, frame.column);
+                        writeStderr(":");
+                        writeStderrUnsigned(frame.column);
                     }
                 }
             }
-            writeLiteral(stderr_fd, "\n");
+            writeStderr("\n");
         }
     }
     exitFailure();
 }
 
 fn writeCrashMessage(bytes: []const u8) void {
-    writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
-    writeAll(stderr_fd, bytes);
-    writeLiteral(stderr_fd, "\n\n");
+    writeStderr("Roc application crashed with this message:\n\n\t");
+    writeStderr(bytes);
+    writeStderr("\n\n");
 }
 
 fn defaultEchoLine(str: RocStr) callconv(.c) void {
     var owned = str;
-    writeAll(stdout_fd, owned.asSlice());
+    output.echo(owned.asSlice());
     owned.decref(rocDealloc);
 }
 
@@ -355,22 +355,31 @@ fn isSyscallError(value: usize) bool {
     return @as(isize, @bitCast(value)) < 0;
 }
 
-fn writeLiteral(fd: usize, comptime text: []const u8) void {
-    writeAll(fd, text);
-}
+const output = runtime_shared.Output(struct {
+    pub const Errno = std.c.E;
 
-fn writeAll(fd: usize, bytes: []const u8) void {
-    var remaining = bytes;
-    while (remaining.len != 0) {
-        const result = rawSyscall3(syscall_number.write, fd, @intFromPtr(remaining.ptr), remaining.len);
-        if (isSyscallError(result) or result == 0) return;
-        remaining = remaining[result..];
+    pub fn write(fd: i32, bytes: []const u8) runtime_shared.WriteResult(Errno) {
+        const result = rawSyscall3(syscall_number.write, @intCast(fd), @intFromPtr(bytes.ptr), bytes.len);
+        if (isSyscallError(result)) return .{ .failed = @fromBackingInt(@intCast(0 -% result)) };
+        return .{ .written = result };
     }
-}
 
-fn writeUnsigned(fd: usize, value: anytype) void {
+    pub fn waitWritable(fd: i32) void {
+        var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+        const no_timeout: usize = @bitCast(@as(isize, -1));
+        // The next write reports whatever keeps `fd` from becoming writable.
+        _ = rawSyscall3(syscall_number.poll, @intFromPtr(&fds), fds.len, no_timeout);
+    }
+
+    pub fn exit(code: u8) noreturn {
+        rawExit(code);
+    }
+});
+const writeStderr = output.writeStderr;
+
+fn writeStderrUnsigned(value: anytype) void {
     var buf: [20]u8 = undefined;
-    writeAll(fd, runtime_shared.formatUnsigned(&buf, @intCast(value)));
+    writeStderr(runtime_shared.formatUnsigned(&buf, @intCast(value)));
 }
 
 fn exitFailure() noreturn {

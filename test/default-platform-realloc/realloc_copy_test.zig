@@ -33,6 +33,8 @@ comptime {
         @export(&free, .{ .name = "free" });
         @export(&exit, .{ .name = "exit" });
         @export(&write, .{ .name = "write" });
+        @export(&poll, .{ .name = "poll" });
+        @export(&errnoLocation, .{ .name = "__errno_location" });
     }
 }
 
@@ -50,7 +52,21 @@ fn exit(code: i32) callconv(.c) noreturn {
 }
 
 fn write(fd: i32, buf: [*]const u8, len: usize) callconv(.c) isize {
-    return @bitCast(linux.write(fd, buf, len));
+    const result = linux.write(fd, buf, len);
+    const write_errno = linux.errno(result);
+    if (write_errno == .SUCCESS) return @intCast(result);
+    errno = @backingInt(write_errno);
+    return -1;
+}
+
+var errno: c_int = 0;
+
+fn errnoLocation() callconv(.c) *c_int {
+    return &errno;
+}
+
+fn poll(fds: [*]linux.pollfd, count: linux.nfds_t, timeout: c_int) callconv(.c) c_int {
+    return if (linux.errno(linux.poll(fds, count, timeout)) == .SUCCESS) 1 else -1;
 }
 
 /// Instructions one `roc_realloc` executes when it grows an allocation holding
