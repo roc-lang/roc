@@ -33314,16 +33314,19 @@ retain, like a dying operand's.
 
 The certifier credits each supply retain to the container its supply chain
 was read from, never to the read. The retain is a real unit of exactly the
-slots the read reaches, so the container holds one more unit of those slots:
-an undismantled container gains a further unit with every other slot claimed,
-and a dismantling container's claims give those slots back. After a site's
+slots the read reaches, so the container gains a further unit with every other
+slot claimed. Those claims count against the container's units like any others,
+so a dismantling unit that gave the supplied slots away gets them back, and a
+record with several owners (`x = record` binds the record's own value) can be
+at a site of each one: every owner raises the fields it keeps, whether or not
+another owner gave the same fields away. After a site's
 supply retains the container therefore holds its original unit intact and a
 second unit missing exactly the masked fields. The receiver consumes the
 intact unit (an intact surplus unit consumed whole), and the second unit is
 the container's residual, released field by field at its death like any other
 dismantled unit. A supply retain is valid only as a retain of one unit, on a
-struct field of a container that is not conditional, and a refill only of
-slots the dismantling unit has claimed.
+struct field of a container that is not conditional. One that nothing consumes
+is a leak, which the terminal check finds in the container's remaining units.
 
 A field can also die while its container lives on with no whole use at all.
 `{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and

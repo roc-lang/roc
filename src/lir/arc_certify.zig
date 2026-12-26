@@ -2843,7 +2843,7 @@ const Certifier = struct {
                         return true;
                     }
                     if (!existing.eql(required)) {
-                        break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                        break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                     }
                     // A complete earlier claim set spent a whole unit, and
                     // settles against it. The field is then spent from an
@@ -2853,7 +2853,7 @@ const Certifier = struct {
                         try self.settleSpentClaims(state, container, existing, mutations);
                         const remaining = state.claimsOf(container);
                         if (remaining.intersects(claim)) {
-                            break :walk try self.claimRepeatedFields(state, container, required, range, mutations);
+                            break :walk try self.claimRepeatedFields(state, container, required, claim, mutations);
                         }
                         try self.claimContainerField(state, container, claim, remaining, mutations);
                         break :walk true;
@@ -2918,9 +2918,14 @@ const Certifier = struct {
     /// Credits the incref of a supply read's result to the container the
     /// supply chain was read from (`LIR.TakeKind.supply`). The incref is a
     /// real unit of exactly the slots the read reaches, so the container
-    /// holds one more unit of those slots: an undismantled container gains a
-    /// further unit with every other slot claimed, and a dismantling one gets
-    /// those slots back into the unit its claims describe. A whole-move site
+    /// gains a further unit with every other slot claimed. Those claims join
+    /// the claims of the units already being dismantled (`RepeatClaims`), so
+    /// a unit that gave the supplied slots away gets them back, and several
+    /// owners of one value can each raise the fields they keep. A supply that
+    /// nothing consumes stays in the balance and claims, where the leak check
+    /// finds it.
+    ///
+    /// A whole-move site
     /// raises the fields its container keeps this way, so the receiver takes
     /// the container's original unit and the container keeps a unit missing
     /// exactly the fields it gives up, which is the state an incref of the
@@ -2947,16 +2952,15 @@ const Certifier = struct {
         if (state.conditionalConditionOf(container) != null) {
             return self.fail("supply incref of local {d} reached conditional local {d}", .{ @backingInt(origin), @backingInt(container_origin) });
         }
-        const existing = state.claimsOf(container);
-        if (existing.isEmpty()) {
-            try state.addBalance(container, 1);
-            try state.setClaims(container, try required.withoutAll(self.state_arena.allocator(), supplied));
+        const given_up = try required.withoutAll(self.state_arena.allocator(), supplied);
+        try state.addBalance(container, 1);
+        if (state.claimsOf(container).isEmpty()) {
+            try state.setClaims(container, given_up);
             return;
         }
-        if (state.repeatClaimsOf(container) != null or !existing.containsAll(supplied)) {
-            return self.fail("supply incref of local {d} refilled slots local {d}'s dismantling unit still holds", .{ @backingInt(origin), @backingInt(container_origin) });
+        if (!try self.claimRepeatedFields(state, container, required, given_up, null)) {
+            return self.fail("supply incref of local {d} raised local {d}, whose units already gave away more fields than they held", .{ @backingInt(origin), @backingInt(container_origin) });
         }
-        try state.setClaims(container, try existing.withoutAll(self.state_arena.allocator(), supplied));
     }
 
     /// Settles a claim set that spent one whole unit of `container` while it
@@ -2995,8 +2999,9 @@ const Certifier = struct {
         }
     }
 
-    /// Claims the fields `required` names within `range` of `container`,
-    /// some of which an earlier claim already took from one of its units:
+    /// Claims the fields `claim` of `container`, whose refcounted fields are
+    /// `required`, some of which an earlier claim already took from one of
+    /// its units:
     /// each field is taken from the first unit that still holds it, so it
     /// joins the first claim layer missing it (`RepeatClaims`). Declines,
     /// changing nothing, when some field would need more units than the
@@ -3006,7 +3011,7 @@ const Certifier = struct {
         state: *State,
         container: ValueId,
         required: ClaimSet,
-        range: SlotRange,
+        claim: ClaimSet,
         mutations: ?*std.ArrayList(OwnershipMutation),
     ) Allocator.Error!bool {
         const balance = state.balanceOf(container);
@@ -3019,14 +3024,15 @@ const Certifier = struct {
         try layers.append(self.allocator, before_claims);
         var layer = before_repeat;
         while (layer) |repeat| : (layer = repeat.next) try layers.append(self.allocator, repeat.set);
-        var slot = range.first;
-        while (slot < range.first + range.count) : (slot += 1) {
-            if (!required.contains(slot)) continue;
-            var index: usize = 0;
-            while (index < layers.items.len and layers.items[index].contains(slot)) index += 1;
-            if (index == layers.items.len) try layers.append(self.allocator, .{});
-            layers.items[index] = try layers.items[index].withField(arena, slot);
+        // Each layer absorbs the fields it is missing and passes on the ones
+        // it already holds.
+        var unplaced = claim;
+        for (layers.items) |*held| {
+            const missing = try unplaced.withoutAll(arena, held.*);
+            held.* = try held.withAll(arena, missing);
+            unplaced = try unplaced.withoutAll(arena, missing);
         }
+        if (!unplaced.isEmpty()) try layers.append(self.allocator, unplaced);
         if (layers.items.len > @as(usize, @intCast(balance))) return false;
 
         var after_repeat: ?*const RepeatClaims = null;
@@ -11624,11 +11630,7 @@ fn keptFieldSite(shape: KeptFieldShape) (CertifyError || error{ TestExpectedErro
 
     switch (shape) {
         .sound => try f.certify(),
-        .releases_given_up, .unstamped => try testing.expectError(error.Certification, f.certify()),
-        .supplied_twice => {
-            try testing.expectError(error.Certification, f.certify());
-            try testing.expect(std.mem.find(u8, f.diag.message(), "refilled") != null);
-        },
+        .releases_given_up, .supplied_twice, .unstamped => try testing.expectError(error.Certification, f.certify()),
     }
 }
 
@@ -11640,12 +11642,65 @@ test "certify rejects a whole-move site whose container also releases the field 
     try keptFieldSite(.releases_given_up);
 }
 
-test "certify rejects a field supplied twice to one dismantling unit" {
+test "certify rejects a field supplied twice and released once" {
     try keptFieldSite(.supplied_twice);
 }
 
 test "certify rejects a kept field raised through an ordinary read" {
     try keptFieldSite(.unstamped);
+}
+
+/// Two owners of one record each raise field 0, move their original unit into
+/// a holder of their own, and release field 0. `owned_units` is how many whole
+/// units the record starts with, and `releases` how often field 0 is released.
+fn twoKeptFieldSites(owned_units: u16, releases: usize) (CertifyError || error{ TestExpectedError, TestUnexpectedError })!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const holder_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_str },
+    });
+    const pair = try f.local(f.pair_str);
+    const returned = try f.local(holder_layout);
+
+    var body = try f.ret(returned);
+    for (0..releases) |_| {
+        const residual = try f.local(.str);
+        body = try f.decrefStmt(residual, .str, body);
+        body = try takeFieldStmt(&f, residual, pair, 0, body);
+    }
+    const dropped = try f.local(holder_layout);
+    body = try f.decrefStmt(dropped, holder_layout, body);
+    for ([_]LIR.LocalId{ returned, dropped }) |holder| {
+        const kept = try f.local(.str);
+        body = try f.store.addCFStmt(.{ .assign_struct = .{
+            .target = holder,
+            .fields = try f.store.addLocalSpan(&.{pair}),
+            .next = body,
+        } }, .test_fixture);
+        body = try f.increfStmt(kept, .str, body);
+        body = try supplyFieldStmt(&f, kept, pair, 0, body);
+    }
+    for (1..owned_units) |_| body = try f.increfStmt(pair, f.pair_str, body);
+    _ = try f.addProc(&.{pair}, body, holder_layout);
+
+    if (owned_units == 2 and releases == 2) {
+        try f.certify();
+    } else {
+        try testing.expectError(error.Certification, f.certify());
+    }
+}
+
+test "certify two owners of one record that each raise the same kept field" {
+    try twoKeptFieldSites(2, 2);
+}
+
+test "certify rejects two whole moves of a record that owns one unit" {
+    try twoKeptFieldSites(1, 2);
+}
+
+test "certify rejects a kept field two owners raise unless it is released exactly twice" {
+    try twoKeptFieldSites(2, 1);
+    try twoKeptFieldSites(2, 3);
 }
 
 test "certify complete projections spend exactly the retained units" {
