@@ -2,7 +2,7 @@
 //!
 //! Two kinds of file get that platform: a headerless file with a `main!`
 //! declaration, and an `app` header that names no platform. Both are compiled
-//! as an app rooted at a staged copy that names the Echo platform written
+//! as an app rooted at a staged copy that names the Echo platform placed
 //! beside it, so the rest of the pipeline sees an ordinary app.
 //!
 //! The staged copy keeps the user's source byte-for-byte after the wiring the
@@ -26,7 +26,7 @@ const preferred_platform_alias = "pf";
 /// Where the staged app finds the Echo platform, relative to the staged app
 /// itself. Keeping this relative keeps a staged app's source identical from
 /// run to run, which is what lets the checked-module cache hit across runs
-/// even though the staging directory is new each time.
+/// however the staging directory is chosen.
 pub const platform_dir_name = ".roc_echo_platform";
 const platform_main_spec = "./" ++ platform_dir_name ++ "/main.roc";
 
