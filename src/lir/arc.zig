@@ -12890,17 +12890,8 @@ test "RC dying argument releases the fields its owning callee never reads before
 }
 
 /// `owns(t)` consumes the first two lists of its triple and never reads the
-/// third. Passes it a triple its caller borrows from `lender`, and checks
-/// that only the two lists it reads are retained for it, and nothing else is.
-fn expectBorrowedTripleRaisesReadFields(lender: enum { list_item, field_of_list_item, parameter }) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
-    var f = try ArcTest.init(testing.allocator);
-    defer f.deinit();
-    const triple_layout = try f.layouts.putStructFields(&.{
-        .{ .index = 0, .layout = f.list_i64 },
-        .{ .index = 1, .layout = f.list_i64 },
-        .{ .index = 2, .layout = f.list_i64 },
-    });
-
+/// third.
+fn addOwningTripleReader(f: *ArcTest, triple_layout: layout_mod.Idx) Allocator.Error!LIR.LirProcSpecId {
     const param = try f.local(triple_layout);
     const first = try f.local(f.list_i64);
     const second = try f.local(f.list_i64);
@@ -12912,7 +12903,25 @@ fn expectBorrowedTripleRaisesReadFields(lender: enum { list_item, field_of_list_
     const append_second = try f.assignLowLevel(second_appended, &.{ second, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build);
     const append_first = try f.assignLowLevel(first_appended, &.{ first, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), append_second);
     const read_second = try f.assignRefField(second, param, 1, try f.assignI64(elem, 5, append_first));
-    const owns = try f.addProc(&.{param}, try f.assignRefField(first, param, 0, read_second), f.pair_list);
+    return try f.addProc(&.{param}, try f.assignRefField(first, param, 0, read_second), f.pair_list);
+}
+
+fn tripleListLayout(f: *ArcTest) Allocator.Error!layout_mod.Idx {
+    return try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+}
+
+/// Passes `owns(t)` (`addOwningTripleReader`) a triple its caller borrows
+/// from `lender`, and checks that only the two lists it reads are retained
+/// for it, and nothing else is.
+fn expectBorrowedTripleRaisesReadFields(lender: enum { list_item, field_of_list_item, parameter }) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const triple_layout = try tripleListLayout(&f);
+    const owns = try addOwningTripleReader(&f, triple_layout);
 
     const triple = try f.local(triple_layout);
     const result = try f.local(f.pair_list);
@@ -12955,6 +12964,50 @@ test "RC a borrowed list item raises each field its owning callee reads" {
 
 test "RC a record read out of a borrowed list item raises each field its owning callee reads" {
     try expectBorrowedTripleRaisesReadFields(.field_of_list_item);
+}
+
+test "RC a payload taken from a union keeps the field read after a call that owns its other fields" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const triple_layout = try tripleListLayout(&f);
+    const owns = try addOwningTripleReader(&f, triple_layout);
+
+    // caller() = match make() { Triple(t) => { r = owns(t); u = t.1; append(u, 5) }, _ => [] }.
+    // The payload is the union's one unit. The callee consumes the first two
+    // lists, and the second is read afterwards, so the caller raises only
+    // that one for itself, before the call receives the payload's own units.
+    const union_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), triple_layout });
+    const made = try f.local(union_layout);
+    const discriminant = try f.local(.u32);
+    const triple = try f.local(triple_layout);
+    const result = try f.local(f.pair_list);
+    const kept = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const appended = try f.local(f.list_i64);
+    const empty = try f.local(f.list_i64);
+    const append = try f.assignLowLevel(appended, &.{ kept, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), try f.ret(appended));
+    const read_kept = try f.assignRefField(kept, triple, 1, try f.assignI64(elem, 5, append));
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = owns,
+        .args = try f.span(&.{triple}),
+        .next = read_kept,
+    } }, .test_fixture);
+    const take_payload = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = triple,
+        .op = .tagPayloadStruct(made, 1, 1),
+        .next = call,
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = discriminant,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = take_payload }}),
+        .default_branch = try f.assignList(empty, &.{}, try f.ret(empty)),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignCall(made, &.{}, try f.assignDiscriminant(discriminant, made, choose)), f.list_i64);
+    try f.run();
+
+    try testing.expectEqual(@as(usize, 0), f.countRc(triple, .incref));
+    try testing.expectEqual(@as(usize, 1), f.countIncrefs());
 }
 
 test "RC a parameter raises each field its owning callee reads" {

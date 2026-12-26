@@ -2990,7 +2990,15 @@ const Certifier = struct {
         for (0..self.originSlotCount(value)) |index| {
             const slot: u32 = @intCast(index);
             if (!required.contains(slot) or !reads.has(self.store, slot)) continue;
-            if (try self.parentUnit(state, value, .{ .first = slot, .count = 1 }, try self.valueWalkScratch(), null, .consume)) continue;
+            const own: SlotRange = .{ .first = slot, .count = 1 };
+            if (try self.parentUnit(state, value, own, try self.valueWalkScratch(), null, .consume)) continue;
+            // The units the value holds by name can be ones it raised for
+            // itself, while the unit it was taken with is still counted where
+            // it was read from. The call receives slots of that one.
+            if (try self.tryClaim(state, value)) {
+                try state.addBalance(value, 1);
+                if (try self.parentUnit(state, value, own, try self.valueWalkScratch(), null, .consume)) continue;
+            }
             self.diag.context_local = local;
             self.diag.context_proc = self.current_proc;
             return self.fail("call consumed slot {d} of local {d} without its ownership unit", .{ slot, @backingInt(local) });
