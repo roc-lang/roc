@@ -28776,25 +28776,34 @@ adds a fixed number of functions.
 
 Layout commit boxes the capture slots that growth needs. A capture slot is
 boxed when the value in it stores two copies of one large part inline
-(`layout.Store.boxesCaptureSlot`). A value's parts are the structs and tag
+(`src/layout/capture_slots.zig`). A value's parts are the structs and tag
 unions it stores inside itself, reached without following a box, a list or an
-erased callable; two parts are the same when they have the same layout; and a
-part is large above a fixed size. A value stored in an unboxed slot holds each
-large part once, so the size of a capture record is at most proportional to
-the number of distinct functions it is built from.
+erased callable, and two parts are the same when they have the same layout. A
+value holds two copies of a part when one struct reaches it through two of its
+fields; the variants of a tag union never exist at once, so a part that
+several of them hold is held once. A value stored in an unboxed slot holds
+each large part once, so the size of a capture record is at most proportional
+to the number of distinct functions it is built from.
+
+A part is large above a fixed size or above a fixed number of refcounted
+pointers. Copying a part costs its bytes and one refcount update per pointer,
+and optimized code often removes the bytes but not the updates, so a small
+part made mostly of pointers is as costly to repeat as a much bigger one
+without them.
 
 The rule reads committed layouts and nothing else. Its size is measured with
 8-byte pointers for every target, so compile-time evaluation on the host and
 the program it builds box the same slots. A function capturing the previous one
 once repeats no large part, so a chain of those is never boxed, whatever its
-length.
+length, and neither is one whose links each choose between functions that
+capture the previous one.
 
 The box belongs to the slot, as a recursion box does: the captured value keeps
 its own type and layout, constructing the capture record boxes it, and a read
 of the slot opens the box.
 
-Recursive boxing, the boxing of capture slots, list backing representation, transparent named-type
-backing, and zero-sized representations are layout-lowering responsibilities
+Recursive boxing, the boxing of capture slots, list backing representation,
+transparent named-type backing, and zero-sized representations are layout-lowering responsibilities
 for ordinary concrete constructors, field reads, tag payload reads, calls, and
 patterns. They are not modeled as conversion nodes. If the language exposes a
 real runtime operation such as allocating or reading an explicit `Box`, that

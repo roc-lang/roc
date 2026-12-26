@@ -15,6 +15,7 @@ const graph_mod = @import("./graph.zig");
 const rc_helper = @import("./rc_helper.zig");
 const layout_shape = @import("layout_shape");
 const field_order = layout_shape.field_order;
+const CaptureSlots = @import("./capture_slots.zig").CaptureSlots;
 const digest_mod = @import("./digest.zig");
 
 const target = base.target;
@@ -1245,47 +1246,9 @@ pub const Store = struct {
 
     /// The layout of `field`'s slot, given the layout its value or its
     /// recursion box has.
-    fn fieldSlotLayout(self: *Self, scratch: Allocator, field: graph_mod.Field, child: Idx) Allocator.Error!Idx {
-        if (!field.is_capture or !try self.boxesCaptureSlot(scratch, child)) return child;
+    fn fieldSlotLayout(self: *Self, capture_slots: *CaptureSlots, field: graph_mod.Field, child: Idx) Allocator.Error!Idx {
+        if (!field.is_capture or !try capture_slots.boxes(self, child)) return child;
         return try self.insertBox(child);
-    }
-
-    /// The size, on a target with 8-byte pointers, above which a part of a
-    /// captured value is large. Every target uses that size, so a value has
-    /// the same boxes on the compiler's host as in the program it builds.
-    const large_captured_part_size = 128;
-
-    /// Whether a capture slot holding a value of layout `value` is boxed:
-    /// the value stores two copies of one large part inline, its parts being
-    /// the structs and tag unions it stores inside itself.
-    ///
-    /// A function value stores its captures inline, so functions that each
-    /// capture the previous one twice would double in size at every step.
-    /// Doing that takes a value with two copies of one large part, so boxing
-    /// such a value keeps a function's size proportional to the functions
-    /// it is built from. A chain in which each function captures the previous
-    /// one once, such as an iterator's adapters, repeats no large part and
-    /// stays inline at any depth.
-    fn boxesCaptureSlot(self: *const Self, scratch: Allocator, value: Idx) Allocator.Error!bool {
-        // Two copies of a large part and nothing else.
-        if (self.sizeAt(self.getLayout(value), .u64) <= 2 * large_captured_part_size) return false;
-        var large_parts = std.AutoHashMap(Idx, void).init(scratch);
-        defer large_parts.deinit();
-        var stack: std.ArrayList(Idx) = .empty;
-        defer stack.deinit(scratch);
-        try stack.append(scratch, value);
-        while (stack.pop()) |part| {
-            const part_layout = self.getLayout(part);
-            switch (part_layout.tag) {
-                .struct_, .tag_union, .closure => {},
-                .scalar, .box, .box_of_zst, .list, .list_of_zst, .erased_callable, .ptr, .zst, .hole, .dynamic => continue,
-            }
-            if (self.sizeAt(part_layout, .u64) <= large_captured_part_size) continue;
-            if ((try large_parts.getOrPut(part)).found_existing) return true;
-            var children = digest_mod.Digests.Children.init(self, part);
-            while (children.next()) |child| try stack.append(scratch, child);
-        }
-        return false;
     }
 
     /// Whether a slot edge between two nodes of one size cycle is boxed. A
@@ -1910,6 +1873,7 @@ pub const Store = struct {
 
         const Finalizer = struct {
             store: *Self,
+            capture_slots: *CaptureSlots,
             allocator: Allocator,
             graph: *const LayoutGraph,
             raw_layouts: []Idx,
@@ -2114,7 +2078,7 @@ pub const Store = struct {
                             defer allocator.free(fields);
                             for (graph_fields, children, fields) |field, field_layout, *out| out.* = .{
                                 .index = field.index,
-                                .layout = try self_finalizer.store.fieldSlotLayout(allocator, field, field_layout),
+                                .layout = try self_finalizer.store.fieldSlotLayout(self_finalizer.capture_slots, field, field_layout),
                                 .is_padding = field.is_padding,
                             };
                             break :blk_struct if (span.order == .declared)
@@ -2143,8 +2107,11 @@ pub const Store = struct {
             }
         };
 
+        var capture_slots = CaptureSlots.init(scratch);
+        defer capture_slots.deinit();
         var finalizer = Finalizer{
             .store = self,
+            .capture_slots = &capture_slots,
             .allocator = scratch,
             .graph = graph,
             .raw_layouts = raw_layouts,
@@ -2196,6 +2163,7 @@ pub const Store = struct {
 
         const Resolver = struct {
             store: *Self,
+            capture_slots: *CaptureSlots,
             allocator: Allocator,
             graph: *const LayoutGraph,
             raw_layouts: []Idx,
@@ -2379,7 +2347,7 @@ pub const Store = struct {
                                     self_resolver.valueIdx(field.child);
                                 fields.appendAssumeCapacity(.{
                                     .index = field.index,
-                                    .layout = try self_resolver.store.fieldSlotLayout(self_resolver.allocator, field, field_layout),
+                                    .layout = try self_resolver.store.fieldSlotLayout(self_resolver.capture_slots, field, field_layout),
                                     .is_padding = field.is_padding,
                                 });
                             }
@@ -2429,6 +2397,7 @@ pub const Store = struct {
         @memset(ready_children, 0);
         var resolver = Resolver{
             .store = self,
+            .capture_slots = &capture_slots,
             .allocator = scratch,
             .graph = graph,
             .raw_layouts = raw_layouts,
@@ -4441,6 +4410,121 @@ test "commitGraph gives a recursion box and an explicit Box of the same type one
         const fields = try commitRecursionBoxBesideExplicitBox(&store, box_first);
         try testing.expectEqual(LayoutTag.box, store.getLayout(fields[0]).tag);
         try testing.expectEqual(fields[0], fields[1]);
+    }
+}
+
+/// What each function of a test chain captures of the previous one.
+const ChainLink = enum {
+    /// The previous function.
+    once,
+    /// A record of two copies of the previous function.
+    twice,
+    /// A tag union whose two variants each hold the previous function.
+    either,
+};
+
+/// Commits `step_count` function values, each capturing the previous one as
+/// `link` says and an `own` value. Returns the size of the last one's captures
+/// and whether any capture slot was boxed.
+fn commitCaptureChain(store: *Store, step_count: usize, link: ChainLink, own: Idx) Allocator.Error!struct { size: u32, boxed: bool } {
+    const allocator = std.testing.allocator;
+    var graph = LayoutGraph{};
+    defer graph.deinit(allocator);
+    var previous: GraphRef = .{ .canonical = own };
+    const captures = try allocator.alloc(GraphNodeId, step_count);
+    defer allocator.free(captures);
+    for (captures) |*capture| {
+        const captured: GraphRef = switch (link) {
+            .once => previous,
+            .twice => .{ .local = try testStructNode(&graph, &.{ previous, previous }) },
+            .either => blk: {
+                const variants = [_]GraphRef{
+                    .{ .local = try testStructNode(&graph, &.{ previous, .{ .canonical = .u8 } }) },
+                    .{ .local = try testStructNode(&graph, &.{ previous, .{ .canonical = .u16 } }) },
+                };
+                const node = try graph.reserveNode(allocator);
+                graph.setNode(node, .{ .tag_union = try graph.appendRefs(allocator, &variants) });
+                break :blk .{ .local = node };
+            },
+        };
+        capture.* = try graph.reserveNode(allocator);
+        graph.setNode(capture.*, .{ .struct_ = try graph.appendFields(allocator, &[_]graph_mod.Field{
+            .{ .index = 0, .child = captured, .is_capture = true },
+            .{ .index = 1, .child = .{ .canonical = own }, .is_capture = true },
+        }) });
+        previous = .{ .local = capture.* };
+    }
+    var commit = try store.commitGraph(&graph, previous);
+    defer commit.deinit(allocator);
+    var boxed = false;
+    for (captures) |capture| {
+        const capture_struct = store.getLayout(commit.value_layouts[@backingInt(capture)]).getStruct().idx;
+        if (store.getLayout(store.getStructFieldLayoutByOriginalIndex(capture_struct, 0)).tag == .box) boxed = true;
+    }
+    return .{ .size = store.layoutSize(store.getLayout(commit.root_idx)), .boxed = boxed };
+}
+
+fn testStructNode(graph: *LayoutGraph, children: []const GraphRef) Allocator.Error!GraphNodeId {
+    const allocator = std.testing.allocator;
+    var fields: [2]graph_mod.Field = undefined;
+    for (children, fields[0..children.len], 0..) |child, *field, index| field.* = .{ .index = @intCast(index), .child = child };
+    const node = try graph.reserveNode(allocator);
+    graph.setNode(node, .{ .struct_ = try graph.appendFields(allocator, fields[0..children.len]) });
+    return node;
+}
+
+test "commitGraph bounds functions that each capture the previous one twice (issue #15068)" {
+    const testing = std.testing;
+    // Stored inline throughout, the last of 64 would take over 2^64 bytes. A
+    // function holds two copies of at most a large part and its own captures.
+    for ([_]struct { own: Idx, max_size: u32 }{
+        .{ .own = .str, .max_size = 1024 },
+        .{ .own = .u64, .max_size = 4096 },
+    }) |case| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+        const chain = try commitCaptureChain(&store, 64, .twice, case.own);
+        try testing.expect(chain.boxed);
+        try testing.expect(chain.size <= case.max_size);
+    }
+}
+
+test "commitGraph boxes the same capture slots at both pointer widths" {
+    const testing = std.testing;
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) |step_count| {
+        for ([_]Idx{ .str, .u64 }) |own| {
+            var wide = try Store.init(testing.allocator, .u64);
+            defer wide.deinit();
+            var narrow = try Store.init(testing.allocator, .u32);
+            defer narrow.deinit();
+            const wide_chain = try commitCaptureChain(&wide, step_count, .twice, own);
+            const narrow_chain = try commitCaptureChain(&narrow, step_count, .twice, own);
+            try testing.expectEqual(wide_chain.boxed, narrow_chain.boxed);
+        }
+    }
+}
+
+test "commitGraph keeps functions that each capture the previous one once inline" {
+    const testing = std.testing;
+    for ([_]Idx{ .str, .u64 }) |own| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+        const chain = try commitCaptureChain(&store, 64, .once, own);
+        try testing.expect(!chain.boxed);
+        try testing.expectEqual(65 * store.layoutSize(store.getLayout(own)), chain.size);
+    }
+}
+
+test "commitGraph keeps functions that capture the previous one in either of two variants inline" {
+    const testing = std.testing;
+    for ([_]Idx{ .str, .u64 }) |own| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+        // Each step adds its own value and, at most, a discriminant and a
+        // `U16` that each take a word.
+        const chain = try commitCaptureChain(&store, 64, .either, own);
+        try testing.expect(!chain.boxed);
+        try testing.expect(chain.size <= 65 * (store.layoutSize(store.getLayout(own)) + 16));
     }
 }
 

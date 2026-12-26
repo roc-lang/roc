@@ -150,6 +150,7 @@ test "layout tests" {
     std.testing.refAllDecls(@import("layout.zig"));
     std.testing.refAllDecls(@import("graph.zig"));
     std.testing.refAllDecls(@import("rc_helper.zig"));
+    std.testing.refAllDecls(@import("capture_slots.zig"));
     std.testing.refAllDecls(@import("digest.zig"));
     std.testing.refAllDecls(@import("erased_call_abi.zig"));
     std.testing.refAllDecls(@import("host_boundary_digest.zig"));

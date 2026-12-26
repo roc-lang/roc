@@ -30,7 +30,7 @@ pub const Field = struct {
     is_padding: bool = false,
     /// True for a slot of a function value's capture record. The store boxes
     /// such a slot when its value repeats a large part of itself
-    /// (`Store.boxesCaptureSlot`).
+    /// (`CaptureSlots`).
     is_capture: bool = false,
 };
 
