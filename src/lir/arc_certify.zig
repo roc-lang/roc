@@ -8981,7 +8981,7 @@ test "certify accepts erased call reuse from a transparent outer owner" {
 /// Certify a procedure that calls its closure parameter through an alias and
 /// then calls the parameter itself, transferring a unit at each call. The
 /// alias holds a unit of its own only when `retained`.
-fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) !void {
+fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) CertifyError!void {
     const erased_callable = try f.layouts.insertErasedCallable();
     const owner = try f.local(erased_callable);
     const alias = try f.local(erased_callable);
