@@ -1366,11 +1366,16 @@ const Pass = struct {
             }
             // Group by member so the backward reachability marks are built
             // once per local, then reused for all its consumption queries.
+            // A jump that leaves a member in place hands its list to the
+            // next round, whose uses follow this round's consume. A consume
+            // that writes a member hands the list on to it: the member's
+            // reads from there are uses of what was handed on, and the value
+            // it held before ends at the write.
             outer: for (group_members) |member_entry| {
                 if (shared) break;
                 consume_it = consumes.keyIterator();
                 while (consume_it.next()) |stmt| {
-                    if (try order.usesAfter(@backingInt(stmt.*), member_entry.local)) {
+                    if (try order.operandUsedAfter(@backingInt(stmt.*), member_entry.local)) {
                         shared = true;
                         break :outer;
                     }
@@ -1718,9 +1723,8 @@ const Pass = struct {
     /// Inside the body (the statements reachable from the join's body
     /// without returning to its head), every jump back to the head must
     /// write `param`. A back edge that leaves it unwritten passes the
-    /// head's list along implicitly, a use that control-flow use ordering
-    /// does not see, so a consumption earlier in that iteration could be
-    /// judged the list's last use. Outside the body (the statements
+    /// head's list along with no statement that hands it on, and the entry
+    /// plan follows a list only through such statements. Outside the body (the statements
     /// reachable from the procedure's start without entering it), the
     /// argument is the list on every path to the loop: nothing there writes
     /// `param` or defines or reads a chain carrier through a chain edge,
@@ -4633,6 +4637,98 @@ test "promote metadata preserves exclusive consuming branches" {
     }, .none);
     try testMetadataTransfer(&f, proc, left, true);
     try testMetadataTransfer(&f, proc, right, true);
+}
+
+test "promote metadata splits a list a later round reads after a consume that leaves it in place" {
+    // loop(state, kept):
+    //   if flag { tmp = state; set kept := tmp; jump loop }
+    //   else { changed = list_set(state, 0, 9); ret changed }
+    // The copying round jumps without writing `state`, so the next round
+    // sets the list `kept` holds too. A round that gives `state` another
+    // list first leaves the set with the only use of its own.
+    for ([_]bool{ false, true }) |rewritten| {
+        var f = try PromoteTest.init(testing.allocator);
+        defer f.deinit();
+        const store = &f.store;
+        const flag = try store.addLocal(.{ .layout_idx = .u64 });
+        const input = try store.addLocal(.{ .layout_idx = f.list });
+        const other = try store.addLocal(.{ .layout_idx = f.list });
+        const state = try store.addLocal(.{ .layout_idx = f.list });
+        const kept = try store.addLocal(.{ .layout_idx = f.list });
+        const tmp = try store.addLocal(.{ .layout_idx = f.list });
+        const changed = try store.addLocal(.{ .layout_idx = f.list });
+        const loop = f.freshJoinPointId();
+        const site = try addSetSite(&f, changed, state, try store.addCFStmt(.{ .ret = .{ .value = changed } }, .test_fixture));
+        var again = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        if (rewritten) again = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = other, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+        const keep = try store.addCFStmt(.{ .set_local = .{ .target = kept, .value = tmp, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+        const copy = try store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(state), .next = keep } }, .test_fixture);
+        const choose = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = flag,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = copy }}),
+            .default_branch = site,
+        } }, .test_fixture);
+        const enter = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        const start_kept = try store.addCFStmt(.{ .set_local = .{ .target = kept, .value = other, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+        const start_state = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = input, .mode = .initialize_join_param, .next = start_kept } }, .test_fixture);
+        const join = try store.addCFStmt(.{ .join = .{
+            .id = loop,
+            .params = try store.addLocalSpan(&.{ state, kept }),
+            .body = choose,
+            .remainder = start_state,
+        } }, .test_fixture);
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(11663),
+            .args = try store.addLocalSpan(&.{ input, other, flag }),
+            .body = .some(join),
+            .ret_layout = f.list,
+        }, .none);
+        try testMetadataTransfer(&f, proc, site, rewritten);
+    }
+}
+
+test "promote metadata forwards a list a round writes back to its own loop variable" {
+    // loop(state):
+    //   if flag { tmp = state; set state := tmp; jump loop }
+    //   else { changed = list_set(state, 0, 9); ret changed }
+    // The write hands the list back to `state`, and the next round's reads
+    // of `state` are reads of what was handed on. The value `state` held
+    // ends at the write, so the list still has one use at a time.
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const flag = try store.addLocal(.{ .layout_idx = .u64 });
+    const input = try store.addLocal(.{ .layout_idx = f.list });
+    const state = try store.addLocal(.{ .layout_idx = f.list });
+    const tmp = try store.addLocal(.{ .layout_idx = f.list });
+    const changed = try store.addLocal(.{ .layout_idx = f.list });
+    const loop = f.freshJoinPointId();
+    const site = try addSetSite(&f, changed, state, try store.addCFStmt(.{ .ret = .{ .value = changed } }, .test_fixture));
+    const again = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const hand_back = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = tmp, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+    const copy = try store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(state), .next = hand_back } }, .test_fixture);
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = copy }}),
+        .default_branch = site,
+    } }, .test_fixture);
+    const enter = try store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const start = try store.addCFStmt(.{ .set_local = .{ .target = state, .value = input, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = loop,
+        .params = try store.addLocalSpan(&.{state}),
+        .body = choose,
+        .remainder = start,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(11664),
+        .args = try store.addLocalSpan(&.{ input, flag }),
+        .body = .some(join),
+        .ret_layout = f.list,
+    }, .none);
+    try testMetadataTransfer(&f, proc, site, true);
 }
 
 test "promote threads slack through an append-only loop" {

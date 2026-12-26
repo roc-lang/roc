@@ -6173,6 +6173,21 @@ pub const Uniqueness = struct {
     /// Bit set => some statement consumes the local's value (moves its
     /// unit, or would retain to do so).
     consumed: std.bit_set.DynamicBitSetUnmanaged,
+    /// Bit set => the local is used after a statement binds a result that
+    /// holds the local's allocation without being a pure alias of it: a
+    /// slice that consumed a unit of it, a result its operation gave
+    /// handles into it, a borrowed view of it holding a unit of its own, or
+    /// what a callee that does not only read it kept of it. Each such local
+    /// is also in `destroyed`. Uses are ordered the same way
+    /// in the emitted procedure, and it names each retain, so the certifier
+    /// re-derives this bit from it.
+    held_by_result: std.bit_set.DynamicBitSetUnmanaged,
+    /// Bit set => some result holds, in one of those ways, the local's
+    /// allocation or one reached from it (through a field read, or through
+    /// a view, alias or join parameter it feeds), whether or not the local
+    /// is used again. A borrowed parameter with this bit hands its caller's
+    /// argument a second holder.
+    shared_with_result: std.bit_set.DynamicBitSetUnmanaged,
     /// Per local whose every definition is a pure same-value alias or a
     /// read-only view of one source, the local it aliases. A runtime uniqueness
     /// check that only reads such a local reads the count of that source's
@@ -6187,6 +6202,8 @@ pub const Uniqueness = struct {
         allocator.free(self.conds);
         self.field_conds.deinit(allocator);
         self.consumed.deinit(allocator);
+        self.held_by_result.deinit(allocator);
+        self.shared_with_result.deinit(allocator);
     }
 
     /// Resolves the condition mask under which a runtime uniqueness check
@@ -6217,6 +6234,8 @@ pub const Uniqueness = struct {
                 .conds = try allocator.dupe(arc_sig.ParamMask, self.field_conds.conds),
             },
             .consumed = try self.consumed.clone(allocator),
+            .held_by_result = try self.held_by_result.clone(allocator),
+            .shared_with_result = try self.shared_with_result.clone(allocator),
             .read_source = try allocator.dupe(OptionalU32, self.read_source),
         };
     }
@@ -6280,7 +6299,22 @@ pub const BorrowFacts = struct {
 };
 
 const FieldStoreEdge = struct { source: u32, container: u32, field: u32, stmt: u32 };
-const MaskAliasEdge = struct { source: u32, target: u32 };
+/// One result bound at `stmt` that borrows `source` and is a view of
+/// `source`'s own allocation: a count added to `target` is a count added to
+/// `source`. `retained` when the emitted statement itself retains `source`
+/// for the result.
+const ViewResult = struct { target: u32, source: u32, stmt: u32, retained: bool };
+
+/// One use of `source` at `stmt` after which another value may hold
+/// `source`'s allocation without being a pure alias of it: a result that took
+/// the unit `source` gave up, a result whose operation added counts of its
+/// own, or whatever a callee that does not only read a borrowed argument
+/// kept of it.
+const SharedResult = struct { source: u32, stmt: u32 };
+/// `target`, bound at `stmt`, stores the fields `source` stores: an aggregate
+/// alias, a payload view, a union wrapping a struct payload, or a join
+/// parameter receiving the value.
+const MaskAliasEdge = struct { source: u32, target: u32, stmt: u32 };
 const FieldReadEdge = struct {
     container: u32,
     target: u32,
@@ -6410,9 +6444,11 @@ const OwnershipPlaces = struct {
         return members.row(self.group_of[index]);
     }
 
-    /// Resolves `out_used[i]` for whether some member of `indices[i]`'s place
-    /// is used after `stmts[i]`, batching multi-member groups to avoid
-    /// O(members * queries) scans.
+    /// Resolves `out_used[i]` for whether the value some member of
+    /// `indices[i]`'s place holds once `stmts[i]` has run is read afterwards,
+    /// batching multi-member groups to avoid O(members * queries) scans. A
+    /// member the statement itself defines (a borrowed result anchored on its
+    /// operand) counts by the reads of what the statement gave it.
     fn batchUsedAfter(
         self: *const OwnershipPlaces,
         allocator: Allocator,
@@ -6425,7 +6461,7 @@ const OwnershipPlaces = struct {
         std.debug.assert(indices.len == stmts.len and stmts.len == out_used.len);
         const members = self.members orelse {
             for (indices, stmts, out_used) |index, stmt, *used| {
-                used.* = try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
+                used.* = try order.valueUsedAfter(stmt, @fromBackingInt(@intCast(index_to_local[index])));
             }
             return;
         };
@@ -6442,7 +6478,7 @@ const OwnershipPlaces = struct {
             const row = members.row(group);
             if (row.len <= 1) {
                 used.* = if (row.len == 1)
-                    try order.usesAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
+                    try order.valueUsedAfter(stmt, @fromBackingInt(@intCast(index_to_local[row[0]])))
                 else
                     false;
                 continue;
@@ -6490,7 +6526,7 @@ const OwnershipPlaces = struct {
             const g_stmts = q_stmts[start..end];
             const g_out_idx = q_out_idx[start..end];
             try group_used.resize(allocator, g_stmts.len);
-            try order.anyUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
+            try order.anyValueUsedAfterBatch(allocator, group_locals.items, g_stmts, group_used.items);
             for (g_out_idx, group_used.items) |orig_idx, used| {
                 out_used[orig_idx] = used;
             }
@@ -6524,7 +6560,7 @@ fn settleEdgeChecks(order: *UseOrder, checks: []EdgeCheck, ctx: anytype) SolveEr
         }
     }.lessThan);
     for (checks) |check| {
-        if (try order.usesAfter(check.stmt, check.source)) ctx.dead(check.target, check.origin);
+        if (try order.valueUsedAfter(check.stmt, check.source)) ctx.dead(check.target, check.origin);
     }
 }
 
@@ -6563,7 +6599,7 @@ fn destroyOrderedConsumes(
             var twice = false;
             for (among[1..], among[0 .. among.len - 1]) |stmt, previous| twice = twice or stmt == previous;
             const local: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[index]));
-            if (!twice) try order.markAmong(local, among);
+            if (!twice) try order.markHeldAmong(local, among);
             for (among) |stmt| {
                 if (twice or order.after(stmt, local)) {
                     destroyed.set(index);
@@ -7479,6 +7515,7 @@ const UniquenessComponentTask = struct {
                 .marks = try .init(persistent, self.component.stmts.len),
                 .marked_local = .none,
                 .marked_uses = false,
+                .marked_held = false,
                 .work = .empty,
             };
             owner.workspace = .{
@@ -7534,7 +7571,7 @@ const UniquenessComponentTask = struct {
             for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
                 if (sig.paramMode(position) != .borrowed) continue;
                 const dense = self.domain.indexOf(GuardedList.at(params, position)) orelse continue;
-                if (uniqueness.destroyed.isSet(dense) or uniqueness.consumed.isSet(dense)) continue;
+                if (uniqueness.destroyed.isSet(dense) or uniqueness.consumed.isSet(dense) or uniqueness.shared_with_result.isSet(dense)) continue;
                 read_only |= arc_sig.paramBit(position).?;
             }
             sig.read_only_params = read_only;
@@ -7944,7 +7981,9 @@ fn settleUniquenessOracle(
             const row_start = rows.items.len;
             if (solution.pinned.isSet(proc_index)) try rows.appendSlice(allocator, old_rows);
             // Borrowed positions the body only reads add no holder to the
-            // caller's argument.
+            // caller's argument. A result holding the position's allocation
+            // is such a holder, whether or not the body uses the position
+            // again.
             if (!solution.pinned.isSet(proc_index)) {
                 const proc = store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
                 const params = store.getLocalSpan(proc.args);
@@ -7953,7 +7992,7 @@ fn settleUniquenessOracle(
                     if (sig.paramMode(position) != .borrowed) continue;
                     const raw = @backingInt(GuardedList.at(params, position));
                     if (raw >= rc_local.len or !rc_local[raw]) continue;
-                    if (uniqueness.destroyed.isSet(raw) or uniqueness.consumed.isSet(raw)) continue;
+                    if (uniqueness.destroyed.isSet(raw) or uniqueness.consumed.isSet(raw) or uniqueness.shared_with_result.isSet(raw)) continue;
                     read_only |= arc_sig.paramBit(position).?;
                 }
                 if (read_only != sig.read_only_params) {
@@ -8145,6 +8184,14 @@ fn computeUniquenessDetailed(
     // a consume destroys uniqueness only when another consume of the local
     // can still execute after it.
     var consumes = std.ArrayList(ConsumeAt).empty;
+    // Statements that give a local a unit beside the one its value already
+    // has: each emitted `incref`, and each view of a union's payload that
+    // holds a unit of its own while the payload stays in the union.
+    var retains = std.ArrayList(ConsumeAt).empty;
+    defer retains.deinit(allocator);
+    // Views of a union's struct payload that leave the payload in the union.
+    var payload_views = std.ArrayList(MaskAliasEdge).empty;
+    defer payload_views.deinit(allocator);
     defer consumes.deinit(allocator);
     var has_def = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
     defer has_def.deinit(allocator);
@@ -8199,6 +8246,13 @@ fn computeUniquenessDetailed(
     @memset(view_source, .none);
     var view_defs = std.ArrayList(AliasDef).empty;
     defer view_defs.deinit(allocator);
+    // Uses whose result may hold the argument's allocation and is not a pure
+    // alias of it: a slice, or a value with slices of the argument inside.
+    var shared_results = std.ArrayList(SharedResult).empty;
+    defer shared_results.deinit(allocator);
+    // Results that borrow an argument and view its own allocation.
+    var view_results = std.ArrayList(ViewResult).empty;
+    defer view_results.deinit(allocator);
     var join_incoming = std.ArrayList(UniqueJoinIncoming).empty;
     defer join_incoming.deinit(allocator);
     var join_incoming_stmts = std.ArrayList(u32).empty;
@@ -8392,9 +8446,21 @@ fn computeUniquenessDetailed(
                     },
                     .tag_payload_struct => {
                         marks.destroy(&foreign_def, assign.target);
-                        if (marks.indexOf(assign.target)) |target| if (marks.indexOf(assign.op.source)) |source| {
-                            try mask_aliases.append(allocator, .{ .source = source, .target = target });
+                        // A struct payload keeps its own field places behind
+                        // the union, so its view names the union's fields.
+                        // Any other payload is the union's single field, as
+                        // the statement that builds the union stores it.
+                        if (layouts.getLayout(store.getLocal(assign.target).layout_idx).tag != .struct_) {
+                            try noteFieldRead(&field_reads, marks, takes, store, allocator, assign.target, assign.op.source, 0, @intCast(stmt_index));
+                        } else if (marks.indexOf(assign.target)) |target| if (marks.indexOf(assign.op.source)) |source| {
+                            try mask_aliases.append(allocator, .{ .source = source, .target = target, .stmt = @intCast(stmt_index) });
                             field_def_counts[target] += 1;
+                            const take = switch (takes) {
+                                .none => false,
+                                .stamped => store.stmtRowOrDefault(assign.extra).take_kind == .take,
+                                .set => |planned| planned.takes.isSet(stmt_index),
+                            };
+                            if (!take) try payload_views.append(allocator, .{ .source = source, .target = target, .stmt = @intCast(stmt_index) });
                         };
                     },
                 }
@@ -8402,7 +8468,7 @@ fn computeUniquenessDetailed(
                 // fields.
                 if (assign.op.kind == .local) {
                     if (marks.indexOf(assign.target)) |target| if (marks.indexOf(assign.op.source)) |source| if (target != source) {
-                        try mask_aliases.append(allocator, .{ .source = source, .target = target });
+                        try mask_aliases.append(allocator, .{ .source = source, .target = target, .stmt = @intCast(stmt_index) });
                         field_def_counts[target] += 1;
                     };
                 }
@@ -8502,6 +8568,7 @@ fn computeUniquenessDetailed(
                         // callee only reads the position, it may retain a
                         // holder that outlives the call.
                         marks.destroy(&destroyed, arg);
+                        if (marks.indexOf(arg)) |source| try shared_results.append(allocator, .{ .source = source, .stmt = @intCast(stmt_index) });
                     }
                 }
             },
@@ -8518,6 +8585,7 @@ fn computeUniquenessDetailed(
                 for (0..GuardedList.borrowLen(args)) |index| {
                     const arg = GuardedList.at(args, index);
                     marks.destroy(&destroyed, arg);
+                    if (marks.indexOf(arg)) |source| try shared_results.append(allocator, .{ .source = source, .stmt = @intCast(stmt_index) });
                 }
             },
             .assign_packed_erased_fn => |assign_stmt| {
@@ -8527,9 +8595,13 @@ fn computeUniquenessDetailed(
                 if (assign.capture.get()) |capture| marks.destroy(&destroyed, capture);
                 if (assign.reuse.get()) |reuse| try marks.consumeAt(allocator, &consumes, reuse, @intCast(stmt_index));
             },
+            // A capture is a view of the matched string's own allocation.
+            // Emission retains the string at the head of the matching arm
+            // for the captures that arm binds owned.
             .str_match => |str_match_stmt| {
                 const str_match = store.stmtRow(str_match_stmt.data);
                 const steps = store.getStrMatchSteps(str_match.steps);
+                const retained_here = takes == .stamped and stmtRetains(store, str_match_stmt.on_match, str_match_stmt.source);
                 for (0..GuardedList.borrowLen(steps)) |step_index| {
                     const step = GuardedList.at(steps, step_index);
                     switch (step.capture) {
@@ -8537,6 +8609,9 @@ fn computeUniquenessDetailed(
                         .view => |local| {
                             marks.trackDef(&has_def, &multi_def, local);
                             marks.destroy(&foreign_def, local);
+                            if (marks.indexOf(str_match_stmt.source)) |source| if (marks.indexOf(local)) |target| {
+                                if (source != target) try view_results.append(allocator, .{ .target = target, .source = source, .stmt = @intCast(stmt_index), .retained = retained_here });
+                            };
                         },
                     }
                 }
@@ -8546,6 +8621,7 @@ fn computeUniquenessDetailed(
                 for (0..GuardedList.borrowLen(arms)) |arm_index| {
                     const arm = GuardedList.at(arms, arm_index);
                     const steps = store.getStrMatchSteps(arm.steps);
+                    const retained_here = takes == .stamped and stmtRetains(store, arm.on_match, str_match_set.source);
                     for (0..GuardedList.borrowLen(steps)) |step_index| {
                         const step = GuardedList.at(steps, step_index);
                         switch (step.capture) {
@@ -8553,14 +8629,27 @@ fn computeUniquenessDetailed(
                             .view => |local| {
                                 marks.trackDef(&has_def, &multi_def, local);
                                 marks.destroy(&foreign_def, local);
+                                if (marks.indexOf(str_match_set.source)) |source| if (marks.indexOf(local)) |target| {
+                                    if (source != target) try view_results.append(allocator, .{ .target = target, .source = source, .stmt = @intCast(stmt_index), .retained = retained_here });
+                                };
                             },
                         }
                     }
                 }
             },
             .assign_low_level => |assign| {
+                // An operation whose owned result consumes its lender is
+                // emitted as that consuming operation when the result is
+                // owned and as its borrowing variant otherwise. An emitted
+                // body names the operation chosen.
+                const consumes_lender = assign.op.arcOwnedResultConsumesLender() and
+                    (borrows == null or !borrows.?.borrowed.isSet(@backingInt(assign.target)));
+                const views_lender = !consumes_lender and
+                    (assign.op.arcBorrowedResultVariant() orelse assign.op).borrowedResult() == .lender_allocation;
                 const rc_effect = if (!consume_dead_boxes and assign.op.deadLenderArg() != null)
                     assign.op.arcLiveLenderRcEffect()
+                else if (consumes_lender)
+                    store.stmtRow(assign.rc_effect)
                 else
                     assign.op.arcInferenceRcEffect(store.stmtRow(assign.rc_effect));
                 marks.trackDef(&has_def, &multi_def, assign.target);
@@ -8596,6 +8685,21 @@ fn computeUniquenessDetailed(
                     if ((rc_effect.consume_args & bit) != 0) {
                         if (pass_through != position) try marks.consumeAt(allocator, &consumes, arg, @intCast(stmt_index));
                         read_only = false;
+                        // The unit taken from this argument lives on in a
+                        // result that may be the argument's own allocation.
+                        if (pass_through != position and !rc_effect.result_unique and
+                            (rc_effect.result_aliases_consumed_args & bit) != 0)
+                        {
+                            if (marks.indexOf(arg)) |source| try shared_results.append(allocator, .{ .source = source, .stmt = @intCast(stmt_index) });
+                        }
+                    } else if ((rc_effect.result_shares_args & bit) != 0) {
+                        // The operation leaves the argument with its owner
+                        // and gives the result handles into its allocation.
+                        if (marks.indexOf(arg)) |source| try shared_results.append(allocator, .{ .source = source, .stmt = @intCast(stmt_index) });
+                    } else if (views_lender and (rc_effect.result_borrows_args & bit) != 0) {
+                        if (marks.indexOf(arg)) |source| if (marks.indexOf(assign.target)) |target| {
+                            if (source != target) try view_results.append(allocator, .{ .target = target, .source = source, .stmt = @intCast(stmt_index), .retained = false });
+                        };
                     }
                     if ((rc_effect.retain_args & bit) != 0) {
                         marks.destroy(&destroyed, arg);
@@ -8649,7 +8753,7 @@ fn computeUniquenessDetailed(
                         // union's single field.
                         const payload_layout = layouts.getLayout(store.getLocal(payload).layout_idx);
                         if (payload_layout.tag == .struct_) {
-                            try mask_aliases.append(allocator, .{ .source = source, .target = container });
+                            try mask_aliases.append(allocator, .{ .source = source, .target = container, .stmt = @intCast(stmt_index) });
                         } else {
                             try field_stores.append(allocator, .{ .source = source, .container = container, .field = 0, .stmt = @intCast(stmt_index) });
                         }
@@ -8679,7 +8783,7 @@ fn computeUniquenessDetailed(
                                 // The parameter receives the value with its
                                 // stored fields; a record handed through a
                                 // join keeps its per-field origins.
-                                try mask_aliases.append(allocator, .{ .source = source.?, .target = target.? });
+                                try mask_aliases.append(allocator, .{ .source = source.?, .target = target.?, .stmt = @intCast(stmt_index) });
                             }
                         } else {
                             marks.destroy(&foreign_def, assign.target);
@@ -8696,6 +8800,7 @@ fn computeUniquenessDetailed(
             .incref => |rc| {
                 marks.destroy(&destroyed, rc.value);
                 marks.destroy(&retained, rc.value);
+                if (marks.indexOf(rc.value)) |value| try retains.append(allocator, .{ .index = value, .stmt = @intCast(stmt_index) });
             },
             .join => |join_stmt| {
                 const params = store.getLocalSpan(join_stmt.params);
@@ -8997,6 +9102,236 @@ fn computeUniquenessDetailed(
             }
         }{ .foreign = &foreign_def, .destroyed = &destroyed, .view_source = view_source });
     }
+    // A result that holds its argument's allocation without being a pure
+    // alias of it is a second holder of that allocation from the statement
+    // that binds it. A consuming slice keeps the unit it took; where the
+    // argument is used again, emission retained the argument for the
+    // operation. A sharing result holds the counts its operation added. A
+    // callee that does not only read a borrowed argument may keep a holder
+    // of it past the call. A borrowed view of the lender's own allocation
+    // is one once it holds a unit of its own: an owned view is retained
+    // where it is bound, and a borrowed one where a statement consumes it or
+    // adds a holder to it. An emitted body states each of these as an
+    // `incref` of the view, of a value aliasing it, or of the matched string
+    // at the head of the arm that binds a capture.
+    //
+    // The holder shares the allocation with every value that names it: the
+    // argument, the value the argument views or aliases, and the lender a
+    // borrowed view was cut from, link by link. Each of those used again
+    // after the holder is bound loses its uniqueness.
+    var held_by_result = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    errdefer held_by_result.deinit(allocator);
+    var shared_with_result = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    errdefer shared_with_result.deinit(allocator);
+    var consumed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    errdefer consumed.deinit(allocator);
+    for (consumes.items) |consume| consumed.set(consume.index);
+    // Locals holding a unit an emitted `incref` added: the retained local
+    // and each value it aliases, link by link.
+    var retained_units = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    defer retained_units.deinit(allocator);
+    if (borrows == null and takes == .stamped) {
+        // An `incref` of an alias retains the value the alias names, so the
+        // statement is recorded for each link too.
+        const emitted = retains.items.len;
+        for (0..emitted) |retain_index| {
+            const retain = retains.items[retain_index];
+            var cursor: u32 = retain.index;
+            var steps: usize = 0;
+            while (true) : (steps += 1) {
+                retained_units.set(cursor);
+                if (cursor != retain.index) try retains.append(allocator, .{ .index = cursor, .stmt = retain.stmt });
+                if (same_source_alias_counts[cursor] != def_counts[cursor]) break;
+                cursor = alias_source[cursor].get() orelse break;
+                if (steps > local_count) solveInvariant("ARC uniqueness alias chain contained a cycle");
+            }
+        }
+    }
+    // A read that leaves the field in its container and holds a unit of its
+    // own is a second holder of the field's allocation: an owned read is
+    // retained where it is bound, and a borrowed one where a statement
+    // consumes it or another occurrence adds a holder. An emitted body
+    // states each as an `incref` of the read or of a value aliasing it.
+    var kept_reads = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, field_reads.items.len);
+    defer kept_reads.deinit(allocator);
+    for (field_reads.items, 0..) |read, read_index| {
+        if (read.take) continue;
+        const holds_unit = if (borrows) |facts|
+            !facts.borrowed.isSet(index_to_local[read.target]) or consumed.isSet(read.target) or destroyed.isSet(read.target)
+        else switch (takes) {
+            .stamped => retained_units.isSet(read.target),
+            .none, .set => true,
+        };
+        if (holds_unit) kept_reads.set(read_index);
+    }
+    // A view of a payload that stays in its union is such a holder of the
+    // whole payload when it holds a unit of its own.
+    const emitted_retains = retains.items.len;
+    for (payload_views.items) |view| {
+        const holds_unit = if (borrows) |facts|
+            !facts.borrowed.isSet(index_to_local[view.target]) or consumed.isSet(view.target) or destroyed.isSet(view.target)
+        else switch (takes) {
+            .stamped => retained_units.isSet(view.target),
+            .none, .set => true,
+        };
+        if (holds_unit) try retains.append(allocator, .{ .index = view.target, .stmt = view.stmt });
+    }
+    const kept_views = retains.items[emitted_retains..];
+    if (shared_results.items.len != 0 or view_results.items.len != 0 or kept_reads.count() != 0 or kept_views.len != 0) {
+        var view_units = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer view_units.deinit(allocator);
+        if (borrows) |facts| {
+            view_units.setUnion(destroyed);
+            view_units.setUnion(consumed);
+            for (view_results.items) |view| {
+                if (!facts.borrowed.isSet(index_to_local[view.target])) view_units.set(view.target);
+            }
+        } else switch (takes) {
+            .stamped => view_units.setUnion(retained_units),
+            .none, .set => for (view_results.items) |view| view_units.set(view.target),
+        }
+
+        const view_keys = try allocator.alloc(u32, view_results.items.len);
+        defer allocator.free(view_keys);
+        for (view_results.items, 0..) |view, index| view_keys[index] = view.target;
+        var lender_rows = try EdgeRows.build(allocator, local_count, view_keys);
+        defer lender_rows.deinit(allocator);
+        const view_def_keys = try allocator.alloc(u32, view_defs.items.len);
+        defer allocator.free(view_def_keys);
+        for (view_defs.items, 0..) |def, index| view_def_keys[index] = def.target;
+        var view_def_rows = try EdgeRows.build(allocator, local_count, view_def_keys);
+        defer view_def_rows.deinit(allocator);
+
+        const HolderCheck = struct { local: u32, stmt: u32 };
+        var checks = std.ArrayList(HolderCheck).empty;
+        defer checks.deinit(allocator);
+        var reached = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer reached.deinit(allocator);
+        var frontier = std.ArrayList(u32).empty;
+        defer frontier.deinit(allocator);
+        var reached_list = std.ArrayList(u32).empty;
+        defer reached_list.deinit(allocator);
+
+        const holder_count = shared_results.items.len + view_results.items.len;
+        for (0..holder_count) |holder_index| {
+            const holder: struct { source: u32, stmt: u32 } = if (holder_index < shared_results.items.len) blk: {
+                const shared = shared_results.items[holder_index];
+                break :blk .{ .source = shared.source, .stmt = shared.stmt };
+            } else blk: {
+                const view = view_results.items[holder_index - shared_results.items.len];
+                if (!view.retained and !view_units.isSet(view.target)) continue;
+                break :blk .{ .source = view.source, .stmt = view.stmt };
+            };
+            reached_list.clearRetainingCapacity();
+            reached.set(holder.source);
+            try reached_list.append(allocator, holder.source);
+            try frontier.append(allocator, holder.source);
+            while (frontier.pop()) |local| {
+                try checks.append(allocator, .{ .local = local, .stmt = holder.stmt });
+                if (same_source_alias_counts[local] == def_counts[local]) if (alias_source[local].get()) |parent| {
+                    if (!reached.isSet(parent)) {
+                        reached.set(parent);
+                        try reached_list.append(allocator, parent);
+                        try frontier.append(allocator, parent);
+                    }
+                };
+                // A view bound on several paths names whichever source its
+                // path bound.
+                if (view_source[local] != .none) for (view_def_rows.row(local)) |def_index| {
+                    const parent = view_defs.items[def_index].source;
+                    if (reached.isSet(parent)) continue;
+                    reached.set(parent);
+                    try reached_list.append(allocator, parent);
+                    try frontier.append(allocator, parent);
+                };
+                for (lender_rows.row(local)) |view_index| {
+                    const parent = view_results.items[view_index].source;
+                    if (reached.isSet(parent)) continue;
+                    reached.set(parent);
+                    try reached_list.append(allocator, parent);
+                    try frontier.append(allocator, parent);
+                }
+            }
+            for (reached_list.items) |local| {
+                reached.unset(local);
+                shared_with_result.set(local);
+            }
+        }
+
+        // The holder also holds part of what every local feeding those
+        // values stores: each source a view or alias may name, each value
+        // a join parameter receives, the container a value was read out of
+        // without taking it, and every local that container's fields come
+        // from. A kept read is such a holder of part of its container, and
+        // a kept view of a payload is one of the whole payload. Such a local
+        // keeps its own origin and its other fields; it is no longer only
+        // read.
+        {
+            var kept_iter = kept_reads.iterator(.{});
+            while (kept_iter.next()) |read_index| shared_with_result.set(field_reads.items[read_index].container);
+            for (kept_views) |view| shared_with_result.set(view.index);
+            var shared_iter = shared_with_result.iterator(.{});
+            while (shared_iter.next()) |index| try frontier.append(allocator, @intCast(index));
+        }
+        if (frontier.items.len != 0) {
+            const keys = try allocator.alloc(u32, @max(field_reads.items.len, mask_aliases.items.len));
+            defer allocator.free(keys);
+            for (field_reads.items, 0..) |read, index| keys[index] = read.target;
+            var read_containers = try EdgeRows.build(allocator, local_count, keys[0..field_reads.items.len]);
+            defer read_containers.deinit(allocator);
+            for (mask_aliases.items, 0..) |edge, index| keys[index] = edge.target;
+            var mask_sources = try EdgeRows.build(allocator, local_count, keys[0..mask_aliases.items.len]);
+            defer mask_sources.deinit(allocator);
+            while (frontier.pop()) |local| {
+                if (alias_source[local].get()) |parent| {
+                    if (!shared_with_result.isSet(parent)) {
+                        shared_with_result.set(parent);
+                        try frontier.append(allocator, parent);
+                    }
+                }
+                for (view_def_rows.row(local)) |def_index| {
+                    const parent = view_defs.items[def_index].source;
+                    if (shared_with_result.isSet(parent)) continue;
+                    shared_with_result.set(parent);
+                    try frontier.append(allocator, parent);
+                }
+                for (read_containers.row(local)) |read_index| {
+                    const read = field_reads.items[read_index];
+                    if (read.take or shared_with_result.isSet(read.container)) continue;
+                    shared_with_result.set(read.container);
+                    try frontier.append(allocator, read.container);
+                }
+                for (mask_sources.row(local)) |edge_index| {
+                    const parent = mask_aliases.items[edge_index].source;
+                    if (shared_with_result.isSet(parent)) continue;
+                    shared_with_result.set(parent);
+                    try frontier.append(allocator, parent);
+                }
+            }
+        }
+
+        std.mem.sort(HolderCheck, checks.items, {}, struct {
+            fn lessThan(_: void, a: HolderCheck, b: HolderCheck) bool {
+                return a.local < b.local;
+            }
+        }.lessThan);
+        const check_indices = try allocator.alloc(u32, checks.items.len);
+        defer allocator.free(check_indices);
+        const check_stmts = try allocator.alloc(u32, checks.items.len);
+        defer allocator.free(check_stmts);
+        const check_used = try allocator.alloc(bool, checks.items.len);
+        defer allocator.free(check_used);
+        for (checks.items, check_indices, check_stmts) |check, *index, *stmt| {
+            index.* = check.local;
+            stmt.* = check.stmt;
+        }
+        try places.batchUsedAfter(allocator, order, index_to_local, check_indices, check_stmts, check_used);
+        for (checks.items, check_used) |check, used| {
+            if (!used or held_by_result.isSet(check.local)) continue;
+            destroyed.set(check.local);
+            held_by_result.set(check.local);
+        }
+    }
     if (workspace) |cached| {
         try cached.consumption.apply(cached.allocator, order, consumes.items, index_to_local, &destroyed);
     } else {
@@ -9057,7 +9392,8 @@ fn computeUniquenessDetailed(
     // container or of the field, holding its own unit, can reach it: a
     // consuming use of the container (which retains every field the
     // container keeps using), or another read of the same field that was
-    // retained.
+    // kept or whose allocation a result holds. The other read may go through
+    // any container that can name the same stored fields.
     var eligible_reads = std.ArrayList(FieldReadEdge).empty;
     defer eligible_reads.deinit(allocator);
     if (field_reads.items.len != 0) {
@@ -9073,6 +9409,9 @@ fn computeUniquenessDetailed(
         defer read_rows.deinit(allocator);
         var killed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, field_reads.items.len);
         defer killed.deinit(allocator);
+        for (field_reads.items, 0..) |read, read_index| {
+            if (!read.take and shared_with_result.isSet(read.target)) kept_reads.set(read_index);
+        }
         var sources = std.ArrayList(u32).empty;
         defer sources.deinit(allocator);
         // One walk per container from its consumes, and one per field from
@@ -9087,7 +9426,7 @@ fn computeUniquenessDetailed(
             // from which a take follows kills the container's takes.
             sources.clearRetainingCapacity();
             for (reads) |read_index| if (field_reads.items[read_index].moves()) try sources.append(allocator, field_reads.items[read_index].stmt);
-            try order.markAmong(container, sources.items);
+            try order.markHeldAmong(container, sources.items);
             var container_killed = false;
             for (consume_rows.row(@intCast(container_index))) |consume_index| {
                 if (order.after(consumes.items[consume_index].stmt, container)) {
@@ -9109,16 +9448,12 @@ fn computeUniquenessDetailed(
                     const read = field_reads.items[read_index];
                     if (read.moves() and read.field == take.field) try sources.append(allocator, read.stmt);
                 }
-                try order.markAmong(container, sources.items);
+                try order.markHeldAmong(container, sources.items);
                 var field_killed = false;
                 for (reads) |other_index| {
                     const other = field_reads.items[other_index];
-                    if (other.take or other.field != take.field) continue;
-                    const holds_unit = if (borrows) |facts| !facts.borrowed.isSet(index_to_local[other.target]) else switch (takes) {
-                        .stamped => retained.isSet(other.target),
-                        .none, .set => true,
-                    };
-                    if (holds_unit and order.after(other.stmt, container)) {
+                    if (other.field != take.field or !kept_reads.isSet(other_index)) continue;
+                    if (order.after(other.stmt, container)) {
                         field_killed = true;
                         break;
                     }
@@ -9131,6 +9466,7 @@ fn computeUniquenessDetailed(
                 }
             }
         }
+        try killTakesHeldThroughOtherContainers(allocator, order, &places, index_to_local, field_reads.items, read_rows, consumes.items, retains.items, takes == .stamped, mask_aliases.items, &kept_reads, &killed);
         // Takes into one join result cell stand or fall together: a cell
         // with any rejected take keeps that definition foreign.
         var rejected_cells = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
@@ -9181,10 +9517,6 @@ fn computeUniquenessDetailed(
     );
     for (field_masks, dead_masks) |*mask, dead| mask.* &= ~dead;
 
-    var consumed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
-    errdefer consumed.deinit(allocator);
-    for (consumes.items) |consume| consumed.set(consume.index);
-
     // unique: born under no condition, with no holder-adding occurrence.
     var unique = try born.clone(allocator);
     errdefer unique.deinit(allocator);
@@ -9224,8 +9556,290 @@ fn computeUniquenessDetailed(
         .conds = conds,
         .field_conds = field_conds,
         .consumed = consumed,
+        .held_by_result = held_by_result,
+        .shared_with_result = shared_with_result,
     };
     return result;
+}
+
+/// Containers joined by `MaskAliasEdge`s view one set of stored fields: an
+/// edge's target stores what its source stores. A kept read of a field
+/// through one container is a second holder of what a take of that field
+/// through another yields when both hold the same stored value. A second
+/// unit of the whole value is a second holder of every field: a consuming
+/// use of a container, which retains the value while it stays in use, and a
+/// retained container, such as a view of a payload whose union stays in use.
+/// The definition an edge names is a consuming use of its source that hands
+/// the source's fields to the target, so it adds a unit only when the source,
+/// or a value the source lends, is used again afterwards. An emitted body
+/// states that as an `incref` (`stamped`); before emission the later use of
+/// a member of the source's ownership place says it.
+///
+/// The value a container holds where one of those statements runs can be
+/// held, at that statement, only by a container it shares stored fields
+/// with: one its fields come from, or one those flow into. From there the
+/// value moves on only through an edge whose statement reads a holder before
+/// that holder is defined again. The search follows the value from holder to
+/// holder this way, into a join's body when the holder is a parameter the
+/// join declares, and rejects a take that reads a holder before that holder
+/// is defined again. The caller orders a take against the reads and
+/// consuming uses of its own container.
+fn killTakesHeldThroughOtherContainers(
+    allocator: Allocator,
+    order: *UseOrder,
+    places: *const OwnershipPlaces,
+    index_to_local: []const u32,
+    reads: []const FieldReadEdge,
+    read_rows: EdgeRows,
+    consumes: []const ConsumeAt,
+    retains: []const ConsumeAt,
+    stamped: bool,
+    aliases: []const MaskAliasEdge,
+    kept_reads: *const std.bit_set.DynamicBitSetUnmanaged,
+    killed: *std.bit_set.DynamicBitSetUnmanaged,
+) SolveError!void {
+    if (aliases.len == 0) return;
+    const local_count = index_to_local.len;
+
+    // Containers connected by edges in either direction, and per group the
+    // fields something takes and the fields something keeps. Only a group
+    // with a taken field that is kept, or with a take and a consuming use,
+    // can hold a take to reject.
+    const group = try allocator.alloc(u32, local_count);
+    defer allocator.free(group);
+    for (group, 0..) |*slot, index| slot.* = @intCast(index);
+    const Groups = struct {
+        fn find(parents: []u32, start: u32) u32 {
+            var cursor = start;
+            while (parents[cursor] != cursor) {
+                parents[cursor] = parents[parents[cursor]];
+                cursor = parents[cursor];
+            }
+            return cursor;
+        }
+    };
+    for (aliases) |edge| {
+        const source = Groups.find(group, edge.source);
+        const target = Groups.find(group, edge.target);
+        if (source != target) group[@max(source, target)] = @min(source, target);
+    }
+    // Edges ordered by statement, to find the edges one statement makes.
+    const by_stmt = try allocator.alloc(u32, aliases.len);
+    defer allocator.free(by_stmt);
+    for (by_stmt, 0..) |*slot, index| slot.* = @intCast(index);
+    std.mem.sortUnstable(u32, by_stmt, aliases, struct {
+        fn lessThan(edges: []const MaskAliasEdge, a: u32, b: u32) bool {
+            return edges[a].stmt < edges[b].stmt;
+        }
+    }.lessThan);
+    const taken = try allocator.alloc(u64, local_count);
+    defer allocator.free(taken);
+    @memset(taken, 0);
+    for (reads, 0..) |read, read_index| {
+        if (!read.take or read.field >= 64 or killed.isSet(read_index)) continue;
+        taken[Groups.find(group, read.container)] |= @as(u64, 1) << @as(u6, @intCast(read.field));
+    }
+
+    const Holder = struct {
+        container: u32,
+        /// The container holds the value once this statement has run.
+        stmt: u32,
+        fields: u64,
+    };
+    const Seed = struct { container: u32, stmt: u32, fields: u64 };
+    const EdgeStmt = struct {
+        edges: []const MaskAliasEdge,
+        stmt: u32,
+
+        fn compare(self: @This(), edge_index: u32) std.math.Order {
+            return std.math.order(self.stmt, self.edges[edge_index].stmt);
+        }
+    };
+    var seeds = std.ArrayList(Seed).empty;
+    defer seeds.deinit(allocator);
+    for (reads, 0..) |read, read_index| {
+        if (read.take or read.field >= 64 or !kept_reads.isSet(read_index)) continue;
+        const fields = taken[Groups.find(group, read.container)] & (@as(u64, 1) << @as(u6, @intCast(read.field)));
+        if (fields != 0) try seeds.append(allocator, .{ .container = read.container, .stmt = read.stmt, .fields = fields });
+    }
+    for (consumes) |consume| {
+        const fields = taken[Groups.find(group, consume.index)];
+        if (fields == 0) continue;
+        const first_edge = std.sort.lowerBound(u32, by_stmt, EdgeStmt{ .edges = aliases, .stmt = consume.stmt }, EdgeStmt.compare);
+        var edge_end = first_edge;
+        while (edge_end < by_stmt.len and aliases[by_stmt[edge_end]].stmt == consume.stmt) edge_end += 1;
+        const stmt_edges = by_stmt[first_edge..edge_end];
+        if (stmt_edges.len != 0) {
+            if (stamped) continue;
+            // The source keeps a unit while the value of any member of
+            // its ownership place other than the edge's own target is read
+            // afterwards, in a later round of a loop that leaves the member
+            // in place too.
+            var single: [1]u32 = undefined;
+            const kept = for (places.membersOf(consume.index, &single)) |member| {
+                const is_target = for (stmt_edges) |edge_index| {
+                    if (aliases[edge_index].source == consume.index and aliases[edge_index].target == member) break true;
+                } else false;
+                if (is_target) continue;
+                if (try order.valueUsedAfter(consume.stmt, @fromBackingInt(@intCast(index_to_local[member])))) break true;
+            } else false;
+            if (!kept) continue;
+        }
+        try seeds.append(allocator, .{ .container = consume.index, .stmt = consume.stmt, .fields = fields });
+    }
+    for (retains) |retain| {
+        const fields = taken[Groups.find(group, retain.index)];
+        if (fields != 0) try seeds.append(allocator, .{ .container = retain.index, .stmt = retain.stmt, .fields = fields });
+    }
+    if (seeds.items.len == 0) return;
+
+    const keys = try allocator.alloc(u32, aliases.len);
+    defer allocator.free(keys);
+    for (aliases, 0..) |edge, index| keys[index] = edge.target;
+    var sources_of = try EdgeRows.build(allocator, local_count, keys);
+    defer sources_of.deinit(allocator);
+    for (aliases, 0..) |edge, index| keys[index] = edge.source;
+    var targets_of = try EdgeRows.build(allocator, local_count, keys);
+    defer targets_of.deinit(allocator);
+
+    // Each seed's value is held, where the seed's statement runs, by the
+    // containers its own container's fields come from and by everything
+    // those flow into.
+    var holders = std.ArrayList(Holder).empty;
+    defer holders.deinit(allocator);
+    {
+        var above = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer above.deinit(allocator);
+        var related = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer related.deinit(allocator);
+        var above_list = std.ArrayList(u32).empty;
+        defer above_list.deinit(allocator);
+        var related_list = std.ArrayList(u32).empty;
+        defer related_list.deinit(allocator);
+        var frontier = std.ArrayList(u32).empty;
+        defer frontier.deinit(allocator);
+        for (seeds.items) |seed| {
+            above_list.clearRetainingCapacity();
+            related_list.clearRetainingCapacity();
+            above.set(seed.container);
+            try above_list.append(allocator, seed.container);
+            try frontier.append(allocator, seed.container);
+            while (frontier.pop()) |local| {
+                for (sources_of.row(local)) |edge_index| {
+                    const source = aliases[edge_index].source;
+                    if (above.isSet(source)) continue;
+                    above.set(source);
+                    try above_list.append(allocator, source);
+                    try frontier.append(allocator, source);
+                }
+            }
+            for (above_list.items) |local| {
+                above.unset(local);
+                related.set(local);
+                try related_list.append(allocator, local);
+                try frontier.append(allocator, local);
+            }
+            while (frontier.pop()) |local| {
+                for (targets_of.row(local)) |edge_index| {
+                    const target = aliases[edge_index].target;
+                    if (related.isSet(target)) continue;
+                    related.set(target);
+                    try related_list.append(allocator, target);
+                    try frontier.append(allocator, target);
+                }
+            }
+            for (related_list.items) |local| {
+                related.unset(local);
+                // A container the seed's statement defines holds, from there
+                // on, what that statement gives it: the seed's value when
+                // the statement is an edge into it, and a new value
+                // otherwise, such as the result of the call that consumed
+                // the seed's container.
+                if (order.defines(seed.stmt, @fromBackingInt(@intCast(index_to_local[local])))) {
+                    const from_edge = for (sources_of.row(local)) |edge_index| {
+                        if (aliases[edge_index].stmt == seed.stmt) break true;
+                    } else false;
+                    if (!from_edge) continue;
+                }
+                try holders.append(allocator, .{ .container = local, .stmt = seed.stmt, .fields = seed.fields });
+            }
+        }
+    }
+
+    // The fields each edge has already carried on: an edge carries a field
+    // once, so the search ends.
+    const carried = try allocator.alloc(u64, aliases.len);
+    defer allocator.free(carried);
+    @memset(carried, 0);
+    var batch = std.ArrayList(Holder).empty;
+    defer batch.deinit(allocator);
+    var take_stmts = std.ArrayList(u32).empty;
+    defer take_stmts.deinit(allocator);
+    while (holders.items.len != 0) {
+        // One container's holders at a time, so each of its takes and edges
+        // is marked once for all of them.
+        const container = holders.items[holders.items.len - 1].container;
+        batch.clearRetainingCapacity();
+        var held: u64 = 0;
+        var index: usize = 0;
+        while (index < holders.items.len) {
+            if (holders.items[index].container != container) {
+                index += 1;
+                continue;
+            }
+            const holder = holders.swapRemove(index);
+            held |= holder.fields;
+            try batch.append(allocator, holder);
+        }
+        const local: LIR.LocalId = @fromBackingInt(@intCast(index_to_local[container]));
+
+        const own_reads = read_rows.row(container);
+        var fields: u64 = 0;
+        for (own_reads) |read_index| {
+            const read = reads[read_index];
+            if (read.take and read.field < 64 and !killed.isSet(read_index)) fields |= @as(u64, 1) << @as(u6, @intCast(read.field));
+        }
+        fields &= held;
+        while (fields != 0) : (fields &= fields - 1) {
+            const field: u32 = @ctz(fields);
+            const bit = @as(u64, 1) << @as(u6, @intCast(field));
+            take_stmts.clearRetainingCapacity();
+            for (own_reads) |read_index| {
+                const read = reads[read_index];
+                if (read.take and read.field == field) try take_stmts.append(allocator, read.stmt);
+            }
+            try order.markHeldAmong(local, take_stmts.items);
+            const reached = for (batch.items) |holder| {
+                if ((holder.fields & bit) != 0 and order.after(holder.stmt, local)) break true;
+            } else false;
+            if (!reached) continue;
+            for (own_reads) |read_index| {
+                const read = reads[read_index];
+                if (read.take and read.field == field) killed.set(read_index);
+            }
+        }
+
+        for (targets_of.row(container)) |edge_index| {
+            if ((held & ~carried[edge_index]) == 0) continue;
+            const edge = aliases[edge_index];
+            try order.markHeldAmong(local, &.{edge.stmt});
+            var moved: u64 = 0;
+            for (batch.items) |holder| {
+                if ((holder.fields & ~carried[edge_index] & ~moved) == 0) continue;
+                if (order.after(holder.stmt, local)) moved |= holder.fields;
+            }
+            moved &= ~carried[edge_index];
+            if (moved == 0) continue;
+            carried[edge_index] |= moved;
+            try holders.append(allocator, .{ .container = edge.target, .stmt = edge.stmt, .fields = moved });
+        }
+    }
+}
+
+/// Whether the statement at `stmt` is an `incref` of `value`.
+fn stmtRetains(store: *const LirStore, stmt: LIR.CFStmtId, value: LIR.LocalId) bool {
+    const statement = store.getCFStmt(stmt);
+    return statement == .incref and statement.incref.value == value;
 }
 
 /// Records a field or payload read for the take-conditioned inheritance
@@ -9365,6 +9979,8 @@ const UniquenessTest = struct {
             try testing.expectEqual(expected.unique.isSet(index), actual.unique.isSet(index));
             try testing.expectEqual(expected.destroyed.isSet(index), actual.destroyed.isSet(index));
             try testing.expectEqual(expected.consumed.isSet(index), actual.consumed.isSet(index));
+            try testing.expectEqual(expected.held_by_result.isSet(index), actual.held_by_result.isSet(index));
+            try testing.expectEqual(expected.shared_with_result.isSet(index), actual.shared_with_result.isSet(index));
             for (0..64) |field| try testing.expectEqual(expected.field_conds.get(@intCast(index), @intCast(field)), actual.field_conds.get(@intCast(index), @intCast(field)));
         }
     }
@@ -9632,9 +10248,10 @@ test "uniqueness workspace reuses topology and exact use queries across signatur
         // Re-querying all recorded edges must not walk a single predecessor.
         workspace.order.marked_local = .none;
         const visits = workspace.order.backward_visits;
-        var answer_iter = workspace.use_answers.answers.iterator();
+        try testing.expect(workspace.use_answers.value_answers.count() != 0);
+        var answer_iter = workspace.use_answers.value_answers.iterator();
         while (answer_iter.next()) |entry| {
-            try testing.expectEqual(entry.value_ptr.*, try workspace.order.usesAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
+            try testing.expectEqual(entry.value_ptr.*, try workspace.order.valueUsedAfter(@backingInt(entry.key_ptr.stmt), entry.key_ptr.local));
         }
         try testing.expectEqual(visits, workspace.order.backward_visits);
     }
@@ -9679,6 +10296,1324 @@ test "uniqueness: a field taken through a retained complete projection is shared
         // which shares every field it stores.
         try testing.expectEqual(!retained, uniqueness.unique.isSet(@backingInt(taken)));
         try testing.expectEqual(!retained, uniqueness.field_masks[@backingInt(projected)] != 0);
+    }
+}
+
+test "uniqueness: a holder of a value read from a field is a holder of part of the container" {
+    // record = parameter; first = record.0; kept = use(first); return kept.
+    // A result that holds what `first` reads, or a callee that does not
+    // only read it, gives the caller's record a second holder of that field.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const Use = enum { length, sharing_result, lending_call, reading_call };
+    for ([_]Use{ .length, .sharing_result, .lending_call, .reading_call }) |use| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const callee_param = try f.local(f.list);
+        const callee = try f.proc(&.{callee_param}, null, .str);
+        const record = try f.local(single_field);
+        const first = try f.local(f.list);
+        const kept = try f.local(.str);
+        const ret = try f.ret(kept);
+        const used = switch (use) {
+            .length, .sharing_result => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = kept,
+                .op = if (use == .length) .list_len else .str_from_utf8_lossy,
+                .rc_effect = try f.store.addRcEffect(if (use == .length) LIR.LowLevel.list_len.rcEffect() else LIR.LowLevel.str_from_utf8_lossy.rcEffect()),
+                .args = try f.store.addLocalSpan(&.{first}),
+                .next = ret,
+            } }, .test_fixture),
+            .lending_call, .reading_call => try f.call(kept, callee, &.{first}, ret),
+        };
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = used } }, .test_fixture);
+        _ = try f.proc(&.{record}, read, .str);
+        const rc = @as([4]bool, @splat(true));
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(record));
+        borrowed.set(@backingInt(first));
+        var sigs = [_]arc_sig.RcSig{
+            .{ .borrowed_params = 1, .read_only_params = if (use == .reading_call) 1 else 0 },
+            .{ .borrowed_params = 1 },
+        };
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .none, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        const held = use == .sharing_result or use == .lending_call;
+        try testing.expectEqual(held, uniqueness.shared_with_result.isSet(@backingInt(first)));
+        try testing.expectEqual(held, uniqueness.shared_with_result.isSet(@backingInt(record)));
+        // The record's own origin is untouched: only part of what it stores
+        // has the second holder.
+        try testing.expect(!uniqueness.destroyed.isSet(@backingInt(record)));
+        try testing.expect(!uniqueness.held_by_result.isSet(@backingInt(record)));
+    }
+}
+
+test "uniqueness: a holder reaches every value its argument may name" {
+    // A result sharing a join parameter shares the field read that
+    // initialized it, and a result sharing a view bound on two branches
+    // shares both branches' sources.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    {
+        // first = record.0; joined := first; jump; join: kept = share(joined)
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const record = try f.local(single_field);
+        const first = try f.local(f.list);
+        const joined = try f.local(f.list);
+        const kept = try f.local(.str);
+        const share = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = kept,
+            .op = .str_from_utf8_lossy,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_utf8_lossy.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{joined}),
+            .next = try f.ret(kept),
+        } }, .test_fixture);
+        var join_ids = body_clone.JoinParamIndex.init(allocator);
+        defer join_ids.deinit();
+        const join_id = join_ids.freshJoinPoint();
+        const jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const incoming = try f.store.addCFStmt(.{ .set_local = .{ .target = joined, .value = first, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = incoming } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.store.addLocalSpan(&.{joined}), .body = share, .remainder = read } }, .test_fixture);
+        _ = try f.proc(&.{record}, body, .str);
+        const rc = @as([4]bool, @splat(true));
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(record));
+        borrowed.set(@backingInt(first));
+        borrowed.set(@backingInt(joined));
+        var sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .none, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expect(uniqueness.shared_with_result.isSet(@backingInt(first)));
+        try testing.expect(uniqueness.shared_with_result.isSet(@backingInt(record)));
+    }
+    {
+        // if flag { view = left } else { view = right }; kept = share(view)
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const flag = try f.local(.u64);
+        const left = try f.local(f.list);
+        const right = try f.local(f.list);
+        const view = try f.local(f.list);
+        const kept = try f.local(.str);
+        var arms: [2]LIR.CFStmtId = undefined;
+        for (&arms, [_]LIR.LocalId{ left, right }) |*arm, source| {
+            const share = try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = kept,
+                .op = .str_from_utf8_lossy,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_utf8_lossy.rcEffect()),
+                .args = try f.store.addLocalSpan(&.{view}),
+                .next = try f.ret(kept),
+            } }, .test_fixture);
+            arm.* = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(source), .next = share } }, .test_fixture);
+        }
+        const body = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = flag,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = arms[0] }}),
+            .default_branch = arms[1],
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture);
+        _ = try f.proc(&.{ flag, left, right }, body, .str);
+        const rc = [_]bool{ false, true, true, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(left));
+        borrowed.set(@backingInt(right));
+        borrowed.set(@backingInt(view));
+        var sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 0b110 }};
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .none, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expect(uniqueness.shared_with_result.isSet(@backingInt(left)));
+        try testing.expect(uniqueness.shared_with_result.isSet(@backingInt(right)));
+    }
+}
+
+test "uniqueness: a field lent to a callee that may keep it is not taken unique afterwards" {
+    // list = []; record = { list }; first = record.0; kept = callee(first);
+    // taken = record.0 (take); return taken.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]arc_sig.ParamMask{ 0, 1 }) |read_only| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const callee_param = try f.local(f.list);
+        const callee = try f.proc(&.{callee_param}, null, .str);
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const first = try f.local(f.list);
+        const kept = try f.local(.str);
+        const taken = try f.local(f.list);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(record, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const call = try f.call(kept, callee, &.{first}, take);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = call } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = read } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = @as([6]bool, @splat(true));
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(first));
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var sigs = [_]arc_sig.RcSig{ .{ .borrowed_params = 1, .read_only_params = read_only }, .all_owned };
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(read_only != 0, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a field kept through one view of a record is not taken unique through another" {
+    // list = []; record = { list }; left = record; right = record;
+    // first = <one container>.0; taken = <another container>.0 (take);
+    // return taken. The containers name one record, so a kept `first` is a
+    // second holder of what the take yields whichever pair the two reads go
+    // through. A `first` that holds no unit is none, and neither is one bound
+    // after the take.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const Through = enum { record_then_view, view_then_record, two_views };
+    const Read = enum { kept, borrowed, kept_after_take };
+    for ([_]Through{ .record_then_view, .view_then_record, .two_views }) |through| {
+        for ([_]Read{ .kept, .borrowed, .kept_after_take }) |read_kind| {
+            var f = try UniquenessTest.init();
+            defer f.deinit();
+            const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+            const list = try f.local(f.list);
+            const record = try f.local(single_field);
+            const left = try f.local(single_field);
+            const right = try f.local(single_field);
+            const first = try f.local(f.list);
+            const taken = try f.local(f.list);
+            const read_container = switch (through) {
+                .record_then_view => record,
+                .view_then_record, .two_views => left,
+            };
+            const take_container = switch (through) {
+                .record_then_view, .two_views => right,
+                .view_then_record => record,
+            };
+            const ret = try f.ret(taken);
+            var take: LIR.CFStmtId = undefined;
+            const reads = switch (read_kind) {
+                .kept, .borrowed => blk: {
+                    take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(take_container, 0), .next = ret } }, .test_fixture);
+                    break :blk try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(read_container, 0), .next = take } }, .test_fixture);
+                },
+                .kept_after_take => blk: {
+                    const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(read_container, 0), .next = ret } }, .test_fixture);
+                    take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(take_container, 0), .next = read } }, .test_fixture);
+                    break :blk take;
+                },
+            };
+            const alias_right = try f.store.addCFStmt(.{ .assign_ref = .{ .target = right, .op = .local(record), .next = reads } }, .test_fixture);
+            const alias_left = try f.store.addCFStmt(.{ .assign_ref = .{ .target = left, .op = .local(record), .next = alias_right } }, .test_fixture);
+            const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = alias_left } }, .test_fixture);
+            const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+            _ = try f.proc(&.{}, body, f.list);
+            const rc = @as([6]bool, @splat(true));
+            var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+            defer borrowed.deinit(allocator);
+            borrowed.set(@backingInt(left));
+            borrowed.set(@backingInt(right));
+            if (read_kind == .borrowed) borrowed.set(@backingInt(first));
+            var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+            defer takes.deinit(allocator);
+            takes.set(@backingInt(take));
+            var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+            defer retaining.deinit(allocator);
+            var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+            defer uniqueness.deinit(allocator);
+            try testing.expectEqual(read_kind != .kept, uniqueness.unique.isSet(@backingInt(taken)));
+        }
+    }
+}
+
+test "uniqueness: a field kept in one round of a loop is still taken unique from the next round's record" {
+    // list = []; record = { list }; state := record; loop:
+    //   if flag { view = state; first = view.0; state := <next>; again }
+    //   else { other = state; taken = other.0 (take); return taken }
+    // A round that hands the loop a new record leaves the kept `first`
+    // holding the previous record's field, which no later take reads. A
+    // round that hands the same record back through `view` leaves `first`
+    // holding the field the take then yields.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const Next = enum { new_record, same_record, same_record_unkept };
+    for ([_]Next{ .new_record, .same_record, .same_record_unkept }) |next_kind| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const state = try f.local(single_field);
+        const view = try f.local(single_field);
+        const first = try f.local(f.list);
+        const fresh = try f.local(f.list);
+        const next_record = try f.local(single_field);
+        const other = try f.local(single_field);
+        const taken = try f.local(f.list);
+        var join_ids = body_clone.JoinParamIndex.init(allocator);
+        defer join_ids.deinit();
+        const loop = join_ids.freshJoinPoint();
+
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(other, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const leave = try f.store.addCFStmt(.{ .assign_ref = .{ .target = other, .op = .local(state), .next = take } }, .test_fixture);
+
+        const again = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        const hand_on = switch (next_kind) {
+            .new_record => blk: {
+                const write = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = next_record, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+                const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = next_record, .fields = try f.store.addLocalSpan(&.{fresh}), .next = write } }, .test_fixture);
+                break :blk try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+            },
+            .same_record, .same_record_unkept => try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = view, .mode = .initialize_join_param, .next = again } }, .test_fixture),
+        };
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(view, 0), .next = hand_on } }, .test_fixture);
+        const stay = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(state), .next = read } }, .test_fixture);
+
+        const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = flag,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = stay }}),
+            .default_branch = leave,
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture);
+        const enter = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        const start = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = record, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+        const join = try f.store.addCFStmt(.{ .join = .{ .id = loop, .params = try f.store.addLocalSpan(&.{state}), .body = choose, .remainder = start } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = join } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{flag}, body, f.list);
+
+        const rc = [_]bool{ false, true, true, true, true, true, true, true, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(view));
+        borrowed.set(@backingInt(other));
+        if (next_kind == .same_record_unkept) borrowed.set(@backingInt(first));
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(next_kind != .same_record, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a record copied into another loop variable by a round that leaves it in place has two holders" {
+    // state := record; kept := other_record; loop:
+    //   if flag { tmp = state; kept := tmp; again }
+    //   else { taken = state.0 (take); first = kept.0; length = len(first); return taken }
+    // The round that copies `state` into `kept` jumps without writing
+    // `state`, so the next round's `state` is the record `kept` now holds
+    // too. A round that writes `state` a new record leaves `kept` the only
+    // holder of the old one.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |rewritten| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const flag = try f.local(.u64);
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const other_list = try f.local(f.list);
+        const other_record = try f.local(single_field);
+        const state = try f.local(single_field);
+        const kept = try f.local(single_field);
+        const tmp = try f.local(single_field);
+        const fresh = try f.local(f.list);
+        const next_record = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        var join_ids = body_clone.JoinParamIndex.init(allocator);
+        defer join_ids.deinit();
+        const loop = join_ids.freshJoinPoint();
+
+        const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = try f.ret(taken),
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(kept, 0), .next = measure } }, .test_fixture);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(state, 0), .next = read } }, .test_fixture);
+
+        const again = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        const hand_on = if (rewritten) blk: {
+            const write = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = next_record, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+            const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = next_record, .fields = try f.store.addLocalSpan(&.{fresh}), .next = write } }, .test_fixture);
+            break :blk try f.store.addCFStmt(.{ .assign_list = .{ .target = fresh, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        } else again;
+        const keep = try f.store.addCFStmt(.{ .set_local = .{ .target = kept, .value = tmp, .mode = .initialize_join_param, .next = hand_on } }, .test_fixture);
+        const copy = try f.store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(state), .next = keep } }, .test_fixture);
+
+        const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = flag,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = copy }}),
+            .default_branch = take,
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture);
+        const enter = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+        const start_kept = try f.store.addCFStmt(.{ .set_local = .{ .target = kept, .value = other_record, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+        const start = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = record, .mode = .initialize_join_param, .next = start_kept } }, .test_fixture);
+        const join = try f.store.addCFStmt(.{ .join = .{ .id = loop, .params = try f.store.addLocalSpan(&.{ state, kept }), .body = choose, .remainder = start } }, .test_fixture);
+        const other_store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = other_record, .fields = try f.store.addLocalSpan(&.{other_list}), .next = join } }, .test_fixture);
+        const other_body = try f.store.addCFStmt(.{ .assign_list = .{ .target = other_list, .elems = try f.store.addLocalSpan(&.{}), .next = other_store } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = other_body } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{flag}, body, f.list);
+
+        const rc = [_]bool{ false, true, true, true, true, true, true, true, true, true, true, true, false };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(rewritten, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+/// A join over `state` and `kept` that a jump enters without writing
+/// `state`. As a loop, each is given its value by a definition in place
+/// before the join, the arm `flag` selects runs `keep` and jumps back through
+/// `again`, and the other arm runs `leave`. Entered once, `state` is defined
+/// in place before the join, `keep` runs before the jump that enters it and
+/// defines `kept`, and the body is `leave`: nothing runs twice, so only the
+/// order of `keep` and the body's reads relates them. A value's depth is the
+/// number of single-field records around its list.
+const SelfPassLoop = struct {
+    const Shape = enum { loop, once };
+
+    f: UniquenessTest,
+    join_ids: body_clone.JoinParamIndex,
+    loop: LIR.JoinPointId,
+    shapes: [3]layout_mod.Idx,
+    flag: LIR.LocalId,
+    state: LIR.LocalId,
+    kept: LIR.LocalId,
+    state_depth: usize,
+    kept_depth: usize,
+
+    fn init(state_depth: usize, kept_depth: usize) SolveError!SelfPassLoop {
+        var f = try UniquenessTest.init();
+        errdefer f.deinit();
+        const record = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const nested = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = record }});
+        const shapes = [_]layout_mod.Idx{ f.list, record, nested };
+        const flag = try f.local(.u64);
+        const state = try f.local(shapes[state_depth]);
+        const kept = try f.local(shapes[kept_depth]);
+        var join_ids = body_clone.JoinParamIndex.init(std.testing.allocator);
+        const loop = join_ids.freshJoinPoint();
+        return .{
+            .f = f,
+            .join_ids = join_ids,
+            .loop = loop,
+            .shapes = shapes,
+            .flag = flag,
+            .state = state,
+            .kept = kept,
+            .state_depth = state_depth,
+            .kept_depth = kept_depth,
+        };
+    }
+
+    fn deinit(self: *SelfPassLoop) void {
+        self.join_ids.deinit();
+        self.f.deinit();
+    }
+
+    fn local(self: *SelfPassLoop, depth: usize) SolveError!LIR.LocalId {
+        return self.f.local(self.shapes[depth]);
+    }
+
+    /// Defines `target` as a new value of `depth`, then runs `next`.
+    fn fresh(self: *SelfPassLoop, target: LIR.LocalId, depth: usize, next: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+        if (depth == 0) {
+            return self.f.store.addCFStmt(.{ .assign_list = .{ .target = target, .elems = try self.f.store.addLocalSpan(&.{}), .next = next } }, .test_fixture);
+        }
+        const inner = try self.local(depth - 1);
+        const wrap = try self.f.store.addCFStmt(.{ .assign_struct = .{ .target = target, .fields = try self.f.store.addLocalSpan(&.{inner}), .next = next } }, .test_fixture);
+        return self.fresh(inner, depth - 1, wrap);
+    }
+
+    /// Reads the length of `list`, then runs `next`.
+    fn measure(self: *SelfPassLoop, list: LIR.LocalId, next: LIR.CFStmtId) SolveError!LIR.CFStmtId {
+        return self.f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = try self.f.local(.u64),
+            .op = .list_len,
+            .rc_effect = try self.f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try self.f.store.addLocalSpan(&.{list}),
+            .next = next,
+        } }, .test_fixture);
+    }
+
+    /// The jump that ends `keep`: back to the loop's head, or into the join
+    /// entered once. It leaves `state` in place unless `rewritten` defines a
+    /// new value for it first.
+    fn again(self: *SelfPassLoop, rewritten: bool) SolveError!LIR.CFStmtId {
+        const jump = try self.f.store.addCFStmt(.{ .jump = .{ .target = self.loop } }, .test_fixture);
+        return if (rewritten) self.fresh(self.state, self.state_depth, jump) else jump;
+    }
+
+    /// Solves the procedure the join makes. `takes` are the field reads that
+    /// move their field out, and each of `views` is a borrowed alias followed
+    /// by the local that leads its liveness group.
+    fn solve(
+        self: *SelfPassLoop,
+        shape: Shape,
+        keep: LIR.CFStmtId,
+        leave: LIR.CFStmtId,
+        takes: []const LIR.CFStmtId,
+        views: []const [2]LIR.LocalId,
+    ) SolveError!Uniqueness {
+        const allocator = std.testing.allocator;
+        const f = &self.f;
+        const params = try f.store.addLocalSpan(&.{ self.state, self.kept });
+        const body = switch (shape) {
+            .loop => in_loop: {
+                const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+                    .cond = self.flag,
+                    .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = keep }}),
+                    .default_branch = leave,
+                    .default_is_cold = false,
+                    .continuation = null,
+                } }, .test_fixture);
+                const enter = try f.store.addCFStmt(.{ .jump = .{ .target = self.loop } }, .test_fixture);
+                const join = try f.store.addCFStmt(.{ .join = .{ .id = self.loop, .params = params, .body = choose, .remainder = enter } }, .test_fixture);
+                break :in_loop try self.fresh(self.state, self.state_depth, try self.fresh(self.kept, self.kept_depth, join));
+            },
+            .once => try self.fresh(self.state, self.state_depth, try f.store.addCFStmt(.{ .join = .{ .id = self.loop, .params = params, .body = leave, .remainder = keep } }, .test_fixture)),
+        };
+        _ = try f.proc(&.{self.flag}, body, f.list);
+
+        const local_count = f.store.localCount();
+        const rc = try allocator.alloc(bool, local_count);
+        defer allocator.free(rc);
+        const leaders = try allocator.alloc(u32, local_count);
+        defer allocator.free(leaders);
+        for (rc, leaders, 0..) |*counted, *leader, index| {
+            counted.* = f.store.getLocal(@fromBackingInt(@intCast(index))).layout_idx != .u64;
+            leader.* = @intCast(index);
+        }
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+        defer borrowed.deinit(allocator);
+        for (views) |view| {
+            borrowed.set(@backingInt(view[0]));
+            leaders[@backingInt(view[0])] = @backingInt(view[1]);
+        }
+        var take_set = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer take_set.deinit(allocator);
+        for (takes) |take| take_set.set(@backingInt(take));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        return computeUniquenessDetailed(allocator, &f.store, rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &take_set, .retaining_projections = &retaining } }, .{ .borrowed = &borrowed, .leaders = leaders }, null, null);
+    }
+};
+
+test "uniqueness: a list copied into another loop variable by a round that leaves it in place is unique in neither" {
+    // loop(state, kept):
+    //   if flag { tmp = state; kept := tmp; again }
+    //   else { length = len(state); return kept }
+    // The copying round jumps without defining `state`, so the next round
+    // reads through `state` the list `kept` holds too. Entered once, the
+    // copy runs before the jump and nothing else consumes the list, so only
+    // the copy's own check finds the body's read.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError![2]bool {
+            var loop = try SelfPassLoop.init(0, 0);
+            defer loop.deinit();
+            const tmp = try loop.local(0);
+            const leave = try loop.measure(loop.state, try loop.f.ret(loop.kept));
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = tmp, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const copy = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(loop.state), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, copy, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return .{ uniqueness.unique.isSet(@backingInt(loop.kept)), uniqueness.unique.isSet(@backingInt(loop.state)) };
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual([2]bool{ false, false }, try Case.run(shape, false));
+        try std.testing.expectEqual([2]bool{ true, true }, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a list stored in one round of a loop and returned by a later one is consumed twice" {
+    // loop(state, kept):
+    //   if flag { box = { state }; kept := box; again }
+    //   else { return state }
+    // The storing round leaves `state` in place, so the round that returns
+    // it consumes the list the record already holds. Entered once, the
+    // store and the return each run once, and the return follows the store.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 1);
+            defer loop.deinit();
+            const box = try loop.local(1);
+            const leave = try loop.f.ret(loop.state);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = box, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, store, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(loop.state));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field stored from a list a later round of the loop still reads is not taken unique" {
+    // loop(state, kept):
+    //   if flag { box = { state }; kept := box; again }
+    //   else { taken = kept.0 (take); length = len(state); return taken }
+    // The storing round leaves `state` in place, so the store is not the
+    // list's last use: the next round reads it, directly or through a
+    // borrowed view in its ownership place. The same holds when another
+    // local's place has the view, and when the store runs once before the
+    // jump that enters the join.
+    const Place = enum { alone, another_grouped, with_view };
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, place: Place, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 1);
+            defer loop.deinit();
+            const box = try loop.local(1);
+            const taken = try loop.local(0);
+            const view = try loop.local(0);
+            const spare = try loop.local(0);
+            const done = try loop.f.ret(taken);
+            const viewed = switch (place) {
+                .alone => loop.state,
+                .another_grouped => spare,
+                .with_view => loop.state,
+            };
+            var read = switch (place) {
+                .alone => try loop.measure(loop.state, done),
+                .another_grouped => try loop.measure(loop.state, try loop.measure(view, done)),
+                .with_view => try loop.measure(view, done),
+            };
+            if (place != .alone) read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(viewed), .next = read } }, .test_fixture);
+            if (place == .another_grouped) read = try loop.fresh(spare, 0, read);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.kept, 0), .next = read } }, .test_fixture);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = box, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = keep } }, .test_fixture);
+            const views: []const [2]LIR.LocalId = if (place == .alone) &.{} else &.{.{ view, viewed }};
+            var uniqueness = try loop.solve(shape, store, take, &.{take}, views);
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]Place{ .alone, .another_grouped, .with_view }) |place| {
+        for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+            try std.testing.expectEqual(false, try Case.run(shape, place, false));
+            try std.testing.expectEqual(true, try Case.run(shape, place, true));
+        }
+    }
+}
+
+test "uniqueness: a list sliced in one round of a loop and read by a later one is held by the slice" {
+    // loop(state, kept):
+    //   if flag { slice = sublist(state); kept := slice; again }
+    //   else { length = len(state); return kept }
+    // The slicing round leaves `state` in place, so the next round reads
+    // the list whose allocation the slice holds. So does the body of a join
+    // entered once after the slice.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(0, 0);
+            defer loop.deinit();
+            const slice = try loop.local(0);
+            const leave = try loop.measure(loop.state, try loop.f.ret(loop.kept));
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = slice, .mode = .initialize_join_param, .next = try loop.again(rewritten) } }, .test_fixture);
+            const cut = try loop.f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = slice,
+                .op = .list_sublist,
+                .rc_effect = try loop.f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+                .args = try loop.f.store.addLocalSpan(&.{ loop.state, loop.flag }),
+                .next = keep,
+            } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, cut, leave, &.{}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(loop.state));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field of a record stored in one round of a loop is not taken unique by a later one" {
+    // loop(state, kept):
+    //   if flag { kept = { state }; again }
+    //   else { taken = state.0 (take); inner = kept.0; first = inner.0; length = len(first); return taken }
+    // The storing round leaves `state` in place, so the next round takes a
+    // field of the record `kept` holds too. No local here shares stored
+    // fields with another through an alias, so only the order of the store
+    // and the take says so.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 2);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const inner = try loop.local(1);
+            const first = try loop.local(0);
+            const measure = try loop.measure(first, try loop.f.ret(taken));
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(inner, 0), .next = measure } }, .test_fixture);
+            const open = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = inner, .op = .field(loop.kept, 0), .next = read } }, .test_fixture);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.state, 0), .next = open } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = loop.kept, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = try loop.again(rewritten) } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, store, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field kept in one round of a loop is not taken unique from the same record by a later one" {
+    // loop(state, kept):
+    //   if flag { kept = state.0; again }
+    //   else { taken = state.0 (take); length = len(kept); return taken }
+    // The reading round leaves `state` in place, so the next round takes
+    // the field `kept` holds a unit of.
+    const Case = struct {
+        fn run(shape: SelfPassLoop.Shape, rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 0);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const measure = try loop.measure(loop.kept, try loop.f.ret(taken));
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.state, 0), .next = measure } }, .test_fixture);
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = loop.kept, .op = .field(loop.state, 0), .next = try loop.again(rewritten) } }, .test_fixture);
+            var uniqueness = try loop.solve(shape, read, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    for ([_]SelfPassLoop.Shape{ .loop, .once }) |shape| {
+        try std.testing.expectEqual(false, try Case.run(shape, false));
+        try std.testing.expectEqual(true, try Case.run(shape, true));
+    }
+}
+
+test "uniqueness: a field taken through a view of a record a union stored before the jump is not taken unique" {
+    // state = { [] }; join(state, kept) { view = state; taken = view.0 (take); return taken }
+    // remainder: tagged = Tag(state); kept = { [] }; jump
+    // The union stores the record's fields, and `state` keeps a unit of
+    // them only if it is read afterwards. Its one later read is the
+    // borrowed view in the join's body, past the jump that leaves `state`
+    // in place, and no alias of `state` is made. So only that read makes
+    // the union a second holder of the field the take yields.
+    const Case = struct {
+        fn run(rewritten: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 1);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const view = try loop.local(1);
+            const tag_layout = try loop.f.layouts.putTagUnion(&.{ try loop.f.layouts.ensureZstLayout(), loop.shapes[1] });
+            const tagged = try loop.f.local(tag_layout);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+            const look = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(loop.state), .next = take } }, .test_fixture);
+            const store = try loop.f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = loop.state, .next = try loop.fresh(loop.kept, 1, try loop.again(rewritten)) } }, .test_fixture);
+            var uniqueness = try loop.solve(.once, store, look, &.{take}, &.{.{ view, loop.state }});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    try std.testing.expectEqual(false, try Case.run(false));
+    try std.testing.expectEqual(true, try Case.run(true));
+}
+
+test "uniqueness: a field kept before its record is handed to a join parameter is not taken unique from the parameter" {
+    // state = { [] }; join(state, kept) { taken = kept.0 (take); return taken }
+    // remainder: first = state.0; kept := state; jump
+    // `first` holds a unit of the field, and the write hands the record to
+    // `kept`. The take reads `kept` in the join's body, so only following
+    // the value the write gave `kept` across the jump finds it.
+    const Case = struct {
+        fn run(kept_read: bool) SolveError!bool {
+            var loop = try SelfPassLoop.init(1, 1);
+            defer loop.deinit();
+            const taken = try loop.local(0);
+            const first = try loop.local(0);
+            const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(loop.kept, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+            const keep = try loop.f.store.addCFStmt(.{ .set_local = .{ .target = loop.kept, .value = loop.state, .mode = .initialize_join_param, .next = try loop.again(false) } }, .test_fixture);
+            const read = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(loop.state, 0), .next = keep } }, .test_fixture);
+            var uniqueness = try loop.solve(.once, if (kept_read) read else keep, take, &.{take}, &.{});
+            defer uniqueness.deinit(std.testing.allocator);
+            return uniqueness.unique.isSet(@backingInt(taken));
+        }
+    };
+    try std.testing.expectEqual(true, try Case.run(false));
+    try std.testing.expectEqual(false, try Case.run(true));
+}
+
+test "uniqueness: a field stored in a borrowed record that is read afterwards is not taken unique" {
+    // state = []; join(state, kept) { taken = box.0 (take); return taken }
+    // remainder: box = { state }; kept = []; jump
+    // `box` is a borrowed view in the list's ownership place, and the store
+    // is the last statement to read `state` itself. The take reads the
+    // record the store defined, so the place is read after the store and
+    // the store does not hold the list's unit.
+    var loop = try SelfPassLoop.init(0, 0);
+    defer loop.deinit();
+    const box = try loop.local(1);
+    const taken = try loop.local(0);
+    const take = try loop.f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(box, 0), .next = try loop.f.ret(taken) } }, .test_fixture);
+    const store = try loop.f.store.addCFStmt(.{ .assign_struct = .{ .target = box, .fields = try loop.f.store.addLocalSpan(&.{loop.state}), .next = try loop.fresh(loop.kept, 0, try loop.again(false)) } }, .test_fixture);
+    var uniqueness = try loop.solve(.once, store, take, &.{take}, &.{.{ box, loop.state }});
+    defer uniqueness.deinit(std.testing.allocator);
+    try std.testing.expect(!uniqueness.unique.isSet(@backingInt(taken)));
+}
+
+test "uniqueness: a field of a record a callee took a copy of is not taken unique through a view" {
+    // list = []; record = { list }; tagged = Tag(record);
+    // kept = callee(tagged); view = payload of tagged;
+    // taken = view.0 (take); return taken. A callee that takes the union
+    // while its payload is still read holds a retained copy of every field.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |consumes| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const callee_param = try f.local(tag_layout);
+        const callee = try f.proc(&.{callee_param}, null, .i64);
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const tagged = try f.local(tag_layout);
+        const kept = try f.local(.i64);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const call = try f.call(kept, callee, &.{tagged}, project);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = record, .next = call } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = make_tag } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, false, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var sigs = [_]arc_sig.RcSig{ if (consumes) .all_owned else .{ .borrowed_params = 1, .read_only_params = 1 }, .all_owned };
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!consumes, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a field of a payload a kept view holds is not taken unique through another view" {
+    // list = []; record = { list }; tagged = Tag(record);
+    // copy = payload of tagged; first = copy.0; length = len(first);
+    // view = payload of tagged (take); taken = view.0 (take); return taken.
+    // A view that holds a unit of its own while the payload stays in the
+    // union is a second holder of the whole payload, and a field moved out
+    // of it is a copy of the field the union still stores. A view that only
+    // lends the payload is none.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |kept| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const tagged = try f.local(tag_layout);
+        const copy = try f.local(single_field);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = project,
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(copy, 0), .next = measure } }, .test_fixture);
+        const peek = try f.store.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .tagPayloadStruct(tagged, 1, 1), .next = read } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = record, .next = peek } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = make_tag } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, true, false, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        if (kept) {
+            takes.set(@backingInt(read));
+        } else {
+            borrowed.set(@backingInt(copy));
+            borrowed.set(@backingInt(first));
+        }
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!kept, uniqueness.unique.isSet(@backingInt(taken)));
+        try testing.expect(!uniqueness.unique.isSet(@backingInt(first)));
+    }
+}
+
+test "uniqueness: a field of a record wrapped in a union while it stays in use is not taken unique from the union" {
+    // list = []; record = { list }; tagged = Tag(record);
+    // [first = record.0; length = len(first);]
+    // view = payload of tagged (take); taken = view.0 (take); return taken.
+    // The union takes the record's unit. A record read again afterwards
+    // keeps a unit of its own, so the union's payload has two holders; a
+    // record the union was the last use of hands its unit over.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |read_after| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const tagged = try f.local(tag_layout);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = project,
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = measure } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = record, .next = if (read_after) read else project } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = make_tag } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, false, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(first));
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!read_after, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a record wrapped in a union while a value lent from it stays in use keeps a unit" {
+    // list = []; record = { list }; first = record.0 (lent by record);
+    // [length = len(first);] tagged = Tag(record);
+    // view = payload of tagged (take); taken = view.0 (take);
+    // [length = len(first);] return taken.
+    // `first` reads the record's allocation without a unit of its own, so
+    // the record stays alive, with a unit the union does not get, for as
+    // long as `first` is used.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |used_after| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const tagged = try f.local(tag_layout);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const done = try f.ret(taken);
+        const measure_after = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = done,
+        } }, .test_fixture);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = if (used_after) measure_after else done } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = record, .next = project } }, .test_fixture);
+        const measure_before = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = make_tag,
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = if (used_after) make_tag else measure_before } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = read } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, false, true, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(first));
+        var leaders: [rc.len]u32 = undefined;
+        for (&leaders, 0..) |*leader, index| leader.* = @intCast(index);
+        leaders[@backingInt(first)] = @backingInt(record);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, .{ .borrowed = &borrowed, .leaders = &leaders }, null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!used_after, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a record moved into a union through a view of it has one holder" {
+    // list = []; record = { list }; tmp = record (a view the record lends);
+    // tagged = Tag(tmp); view = payload of tagged (take);
+    // taken = view.0 (take); [first = record.0; length = len(first);]
+    // return taken.
+    // Storing the view in the union moves the record's unit there, through
+    // `tmp`: the uses of `tmp` after it is bound are uses of that one unit,
+    // so the record keeps none unless it is read again itself.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |record_read_after| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const tmp = try f.local(single_field);
+        const tagged = try f.local(tag_layout);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const done = try f.ret(taken);
+        const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = done,
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = measure } }, .test_fixture);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = if (record_read_after) read else done } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = tmp, .next = project } }, .test_fixture);
+        const lend = try f.store.addCFStmt(.{ .assign_ref = .{ .target = tmp, .op = .local(record), .next = make_tag } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = lend } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, true, true, true, false };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(tmp));
+        borrowed.set(@backingInt(first));
+        var leaders: [rc.len]u32 = undefined;
+        for (&leaders, 0..) |*leader, index| leader.* = @intCast(index);
+        leaders[@backingInt(tmp)] = @backingInt(record);
+        leaders[@backingInt(first)] = @backingInt(record);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, .{ .borrowed = &borrowed, .leaders = &leaders }, null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!record_read_after, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a field kept before its record is bound to a join parameter is not taken unique in the join's body" {
+    // list = []; record = { list }; first = record.0;
+    // join done(tagged) { view = payload of tagged (take); taken = view.0 (take); return taken }
+    // tagged = Tag(record); jump done.
+    // The statement that builds the union defines the join's parameter, and
+    // the jump hands the body that value, with the field `first` copied.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |kept| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const first = try f.local(f.list);
+        const tagged = try f.local(tag_layout);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        var join_ids = body_clone.JoinParamIndex.init(allocator);
+        defer join_ids.deinit();
+        const done = join_ids.freshJoinPoint();
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(tagged, 1, 1), .next = take } }, .test_fixture);
+        const enter = try f.store.addCFStmt(.{ .jump = .{ .target = done } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = tagged, .variant_index = 1, .discriminant = 1, .payload = record, .next = enter } }, .test_fixture);
+        const join = try f.store.addCFStmt(.{ .join = .{ .id = done, .params = try f.store.addLocalSpan(&.{tagged}), .body = project, .remainder = make_tag } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(record, 0), .next = join } }, .test_fixture);
+        const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = read } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+        _ = try f.proc(&.{}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        if (!kept) borrowed.set(@backingInt(first));
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(!kept, uniqueness.unique.isSet(@backingInt(taken)));
+    }
+}
+
+test "uniqueness: a union's payload that is itself a union is the outer union's single field" {
+    // record = { list }; inner = Tag(record); outer = Wrap(inner);
+    // unwrapped = payload of outer (take); view = payload of unwrapped (take);
+    // taken = view.0 (take); return taken.
+    // The outer union stores the inner one as its one field, so what it
+    // knows is whether the inner union is unique, not whether the record's
+    // first field is. A `list` the caller may still hold stays foreign
+    // however many unions wrap it.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |nested| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const wrap_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), tag_layout });
+        const list = try f.local(f.list);
+        const record = try f.local(single_field);
+        const inner = try f.local(tag_layout);
+        const outer = try f.local(wrap_layout);
+        const unwrapped = try f.local(tag_layout);
+        const view = try f.local(single_field);
+        const taken = try f.local(f.list);
+        const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(view, 0), .next = try f.ret(taken) } }, .test_fixture);
+        const project = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .tagPayloadStruct(if (nested) unwrapped else inner, 1, 1), .next = take } }, .test_fixture);
+        const unwrap = try f.store.addCFStmt(.{ .assign_ref = .{ .target = unwrapped, .op = .tagPayloadStruct(outer, 1, 1), .next = project } }, .test_fixture);
+        const wrap = try f.store.addCFStmt(.{ .assign_tag = .{ .target = outer, .variant_index = 1, .discriminant = 1, .payload = inner, .next = unwrap } }, .test_fixture);
+        const make_tag = try f.store.addCFStmt(.{ .assign_tag = .{ .target = inner, .variant_index = 1, .discriminant = 1, .payload = record, .next = if (nested) wrap else project } }, .test_fixture);
+        const body = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = make_tag } }, .test_fixture);
+        _ = try f.proc(&.{list}, body, f.list);
+        const rc = [_]bool{ true, true, true, true, true, true, true };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        takes.set(@backingInt(take));
+        takes.set(@backingInt(project));
+        takes.set(@backingInt(unwrap));
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, arc_sig.SigTable.all_owned, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expect(!uniqueness.unique.isSet(@backingInt(list)));
+        try testing.expect(!uniqueness.unique.isSet(@backingInt(taken)));
+        if (nested) try testing.expect(uniqueness.unique.isSet(@backingInt(unwrapped)));
+    }
+}
+
+test "uniqueness: a call that consumes a loop's record does not make its result a holder of that record" {
+    // list = []; record = { list }; state := record; loop:
+    //   if flag { next = step(state); state := next; again }
+    //   else { other = state; taken = other.0 (take); return taken }
+    // The call takes the record it is given and defines `next` with a new
+    // value, which is all the next round's `state` holds.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+    const callee_param = try f.local(single_field);
+    const step = try f.proc(&.{callee_param}, null, single_field);
+    const flag = try f.local(.u64);
+    const list = try f.local(f.list);
+    const record = try f.local(single_field);
+    const state = try f.local(single_field);
+    const next = try f.local(single_field);
+    const other = try f.local(single_field);
+    const taken = try f.local(f.list);
+    var join_ids = body_clone.JoinParamIndex.init(allocator);
+    defer join_ids.deinit();
+    const loop = join_ids.freshJoinPoint();
+
+    const take = try f.store.addCFStmt(.{ .assign_ref = .{ .target = taken, .op = .field(other, 0), .next = try f.ret(taken) } }, .test_fixture);
+    const leave = try f.store.addCFStmt(.{ .assign_ref = .{ .target = other, .op = .local(state), .next = take } }, .test_fixture);
+    const again = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const hand_on = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = next, .mode = .initialize_join_param, .next = again } }, .test_fixture);
+    const stay = try f.call(next, step, &.{state}, hand_on);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 1, .body = stay }}),
+        .default_branch = leave,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = loop } }, .test_fixture);
+    const start = try f.store.addCFStmt(.{ .set_local = .{ .target = state, .value = record, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = loop, .params = try f.store.addLocalSpan(&.{state}), .body = choose, .remainder = start } }, .test_fixture);
+    const store = try f.store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try f.store.addLocalSpan(&.{list}), .next = join } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_list = .{ .target = list, .elems = try f.store.addLocalSpan(&.{}), .next = store } }, .test_fixture);
+    _ = try f.proc(&.{flag}, body, f.list);
+
+    const rc = [_]bool{ true, false, true, true, true, true, true, true };
+    var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+    defer borrowed.deinit(allocator);
+    borrowed.set(@backingInt(other));
+    var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+    defer takes.deinit(allocator);
+    takes.set(@backingInt(take));
+    var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+    defer retaining.deinit(allocator);
+    // The callee's result and its field are unique when its argument is.
+    const conditions = [_]arc_sig.RetCondition{ .{ .field = arc_sig.RetCondition.whole_value, .params = 1 }, .{ .field = 0, .params = 1 } };
+    var sigs = [_]arc_sig.RcSig{ .all_owned, .all_owned };
+    sigs[0].ret_conditions = .{ .start = 0, .len = conditions.len };
+    const table = arc_sig.SigTable{ .sigs = &sigs, .ret_conditions = &conditions };
+    var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, table, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+    defer uniqueness.deinit(allocator);
+    try testing.expect(uniqueness.unique.isSet(@backingInt(taken)));
+}
+
+test "uniqueness: a kept read of a field is a holder of part of every container the field came through" {
+    // pick(record) = { view = record; first = view.0; return first } or
+    // count(record) = { view = record; first = view.0; return len(first) }.
+    // A `first` the body returns holds a unit of its own, whether it is bound
+    // owned or retained where it is returned, and is a second holder of part
+    // of the record, so the record is no longer only read. A `first` that is
+    // only measured is none.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const Read = enum { owned_returned, borrowed_returned, borrowed_measured };
+    for ([_]Read{ .owned_returned, .borrowed_returned, .borrowed_measured }) |read_kind| {
+        const kept = read_kind != .borrowed_measured;
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const record = try f.local(single_field);
+        const view = try f.local(single_field);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const use = if (kept) try f.ret(first) else try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = try f.ret(length),
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(view, 0), .next = use } }, .test_fixture);
+        const alias = try f.store.addCFStmt(.{ .assign_ref = .{ .target = view, .op = .local(record), .next = read } }, .test_fixture);
+        _ = try f.proc(&.{record}, alias, if (kept) f.list else .u64);
+        const rc = [_]bool{ true, true, true, false };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(record));
+        borrowed.set(@backingInt(view));
+        if (read_kind != .owned_returned) borrowed.set(@backingInt(first));
+        var sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .none, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(kept, uniqueness.shared_with_result.isSet(@backingInt(view)));
+        try testing.expectEqual(kept, uniqueness.shared_with_result.isSet(@backingInt(record)));
+        try testing.expect(!uniqueness.destroyed.isSet(@backingInt(record)));
+    }
+}
+
+test "uniqueness: a kept view of a parameter's payload is a holder of part of the parameter" {
+    // pick(tagged) = { copy = payload of tagged; first = copy.0 (take); return first } or
+    // count(tagged) = { copy = payload of tagged; first = copy.0; return len(first) }.
+    // A view that holds a unit of its own gives up a copy of each field
+    // moved out of it, so the union is no longer only read. A view that
+    // lends the payload to a read is no holder.
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    for ([_]bool{ false, true }) |kept| {
+        var f = try UniquenessTest.init();
+        defer f.deinit();
+        const single_field = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list }});
+        const tag_layout = try f.layouts.putTagUnion(&.{ try f.layouts.ensureZstLayout(), single_field });
+        const tagged = try f.local(tag_layout);
+        const copy = try f.local(single_field);
+        const first = try f.local(f.list);
+        const length = try f.local(.u64);
+        const use = if (kept) try f.ret(first) else try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = length,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.store.addLocalSpan(&.{first}),
+            .next = try f.ret(length),
+        } }, .test_fixture);
+        const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = first, .op = .field(copy, 0), .next = use } }, .test_fixture);
+        const peek = try f.store.addCFStmt(.{ .assign_ref = .{ .target = copy, .op = .tagPayloadStruct(tagged, 1, 1), .next = read } }, .test_fixture);
+        _ = try f.proc(&.{tagged}, peek, if (kept) f.list else .u64);
+        const rc = [_]bool{ true, true, true, false };
+        var borrowed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, rc.len);
+        defer borrowed.deinit(allocator);
+        borrowed.set(@backingInt(tagged));
+        var takes = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer takes.deinit(allocator);
+        if (kept) {
+            takes.set(@backingInt(read));
+        } else {
+            borrowed.set(@backingInt(copy));
+            borrowed.set(@backingInt(first));
+        }
+        var retaining = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, f.store.cfStmtCount());
+        defer retaining.deinit(allocator);
+        var sigs = [_]arc_sig.RcSig{.{ .borrowed_params = 1 }};
+        var uniqueness = try computeUniquenessDetailed(allocator, &f.store, &rc, .{ .sigs = &sigs }, null, null, null, true, &f.layouts, .{ .set = .{ .takes = &takes, .retaining_projections = &retaining } }, UniquenessTest.borrowFacts(&borrowed), null, null);
+        defer uniqueness.deinit(allocator);
+        try testing.expectEqual(kept, uniqueness.shared_with_result.isSet(@backingInt(tagged)));
+        try testing.expect(!uniqueness.consumed.isSet(@backingInt(tagged)));
     }
 }
 
