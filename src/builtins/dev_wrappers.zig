@@ -1005,13 +1005,14 @@ pub fn roc_builtins_list_set(out: *RocList, list_bytes: ?[*]u8, list_len: usize,
 pub fn roc_builtins_list_swap(out: *RocList, list_bytes: ?[*]u8, list_len: usize, list_cap: usize, alignment: u32, element_width: usize, index_1: u64, index_2: u64, elements_refcounted: bool, element_incref: ?RcIncFn, element_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) void {
     const roc_ops = in_process_host.ops();
     const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
-    if (elements_refcounted) {
-        const inc_ctx = elementIncrefContext(requireElementIncref(element_incref, roc_ops));
-        const dec_ctx = elementDecrefContext(requireElementDecref(element_decref, roc_ops));
-        out.* = listSwap(l, alignment, element_width, index_1, index_2, true, inc_ctx, &callbackListElementIncref, dec_ctx, &callbackListElementDecref, update_mode, &copy_fallback, roc_ops);
-    } else {
-        out.* = listSwap(l, alignment, element_width, index_1, index_2, false, null, @ptrCast(&rcNone), null, @ptrCast(&rcNone), update_mode, &copy_fallback, roc_ops);
-    }
+    // One call, whatever the item type, so that LLVM folds `listSwap` into its
+    // only caller here: a speed build inlines this wrapper at every call
+    // (`BuiltinFn.inlinePin`), and that must inline the swap with it.
+    const inc_ctx = if (elements_refcounted) elementIncrefContext(requireElementIncref(element_incref, roc_ops)) else null;
+    const dec_ctx = if (elements_refcounted) elementDecrefContext(requireElementDecref(element_decref, roc_ops)) else null;
+    const inc_item: list.Inc = if (elements_refcounted) &callbackListElementIncref else &rcNone;
+    const dec_item: list.Dec = if (elements_refcounted) &callbackListElementDecref else &rcNone;
+    out.* = listSwap(l, alignment, element_width, index_1, index_2, elements_refcounted, inc_ctx, inc_item, dec_ctx, dec_item, update_mode, &copy_fallback, roc_ops);
 }
 
 /// Wrapper: listReserve. The update mode is forwarded to the builtin's
