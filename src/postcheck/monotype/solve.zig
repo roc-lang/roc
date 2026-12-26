@@ -5231,6 +5231,39 @@ pub const InstGraph = struct {
         }
     }
 
+    /// Whether the type holds an anonymous tag union or record outside any
+    /// nominal type's backing. A relation can still lift one into a nominal
+    /// type over the same structure, which no relation does to the containers,
+    /// primitives and nominal types around it.
+    pub fn holdsLiftableStructure(self: *InstGraph, root: NodeId) Allocator.Error!bool {
+        var pending = std.ArrayList(NodeId).empty;
+        defer pending.deinit(self.allocator);
+        var seen = self.node_set_pool.acquire();
+        defer self.node_set_pool.release(&seen);
+        var current = root;
+        while (true) {
+            const node = self.find(current);
+            if (!(try seen.getOrPut(node)).found_existing) switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content follows redirects and expands leaves
+                .tag_union, .record, .empty_tag_union, .empty_record => return true,
+                .unresolved, .primitive, .erased, .zst, .hole => {},
+                .list, .box => |child| try pending.append(self.allocator, child),
+                .tuple => |items| try pending.appendSlice(self.allocator, items),
+                .func => |function| {
+                    try pending.appendSlice(self.allocator, function.args);
+                    try pending.append(self.allocator, function.ret);
+                },
+                .named => |named| {
+                    try pending.appendSlice(self.allocator, named.args);
+                    if (named.kind == .alias) {
+                        if (named.backing.get()) |backing| try pending.append(self.allocator, backing.node);
+                    }
+                },
+            };
+            current = pending.pop() orelse return false;
+        }
+    }
+
     /// Whether checked structure of this content can be lifted into a named
     /// type through that type's backing, as `unifyThroughBacking` does.
     fn contentLiftsIntoNamed(node_content: InstNode) bool {

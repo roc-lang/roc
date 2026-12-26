@@ -24300,9 +24300,26 @@ source-interface or constructor evidence, or generated-private representation
 authority. Structure reaching a hole stays
 open instead of settling, so requests that differ only in their holes' contents
 share one input identity and one summary, and relating the summary back to a
-request fills its holes. Captured holes carry the explicit `interface_parameter`
-origin. This is completed relation data and survives persistent serialization;
-it is distinct from an unfinished instantiation `placeholder`, which the cache
+request fills its holes.
+
+A request can hold a hole's class where the callee's checked signature holds
+structure of its own: two arguments of one request type `Try(Paint, Light)`
+meet signatures `[Ok([Red, ..r]), Err(e)]` and `[Ok(o), Err([Blue, ..s])]`, so
+the class of `o` meets the first signature's union. When relating the
+signature to the detached request leaves an anonymous tag union or record in a
+hole's cell, outside any nominal type's backing, the signature decides that
+slot and the request's own type says which nominal type the structure lifts
+into. The slot is then no hole: the request is captured again with that slot as
+itself, until the signature decides none of the remaining holes. This happens
+before the expansion is recorded or relates anything else, so no summary exists
+for the request that hid the slot, and the outcome depends only on that request
+and the callee's signature. Without this rule the callee's body would relate
+the anonymous structure, whose equal finished copies share one cell, and
+relating back would lift that cell into both `Paint` and `Light`.
+
+Captured holes carry the explicit `interface_parameter` origin. This is
+completed relation data and survives persistent serialization; it is distinct
+from an unfinished instantiation `placeholder`, which the cache
 loader rejects. An interface parameter has no default and must be bound before
 final demand validation or materialization, just as an unfinished placeholder
 must be filled. Unification with a checked variable preserves the checked

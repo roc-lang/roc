@@ -33338,6 +33338,10 @@ const BodyContext = struct {
         );
     }
 
+    /// The request's cells that expansion receives as interface parameters:
+    /// the substitution of each value-position scheme variable, except the
+    /// request roots `decided_roots` marks, which the callee's signature
+    /// decides (`signatureDecidedRoots`).
     fn parametricRequestHoles(
         self: *BodyContext,
         allocator: Allocator,
@@ -33345,6 +33349,7 @@ const BodyContext = struct {
         view: ModuleView,
         template: *const checked.CheckedProcedureTemplate,
         subst: SpecSubstitution,
+        decided_roots: []const bool,
     ) Allocator.Error!ParametricHoles {
         if (subst.len == 0) return .{};
         const cached = try self.builder.parametric_scheme_vars.getOrPut(self.builder.allocator, template_ref);
@@ -33356,25 +33361,15 @@ const BodyContext = struct {
         }
         const mask = cached.value_ptr.*;
         if (mask.len != subst.len) Common.invariant("parametric request substitution differed from its scheme's quantified variables");
-        var count: usize = 0;
-        for (mask, subst) |is_parametric, slot| {
-            switch (slot) {
-                .node => |node| if (is_parametric and !self.classHasFixedSlot(mask, subst, node)) {
-                    count += 1;
-                },
-                .checked_error => {},
-            }
-        }
-        if (count == 0) return .{};
-        const nodes = try allocator.alloc(NodeId, count);
-        const root_indices = try allocator.alloc(u32, count);
+        const nodes = try allocator.alloc(NodeId, subst.len);
+        const root_indices = try allocator.alloc(u32, subst.len);
         var next: usize = 0;
         // Request roots are the function request followed by each node slot.
         var root_index: u32 = 1;
         for (mask, subst) |is_parametric, slot| {
             switch (slot) {
                 .node => |node| {
-                    if (is_parametric and !self.classHasFixedSlot(mask, subst, node)) {
+                    if (is_parametric and !decided_roots[root_index] and !self.classHasFixedSlot(mask, subst, node)) {
                         nodes[next] = node;
                         root_indices[next] = root_index;
                         next += 1;
@@ -33384,7 +33379,29 @@ const BodyContext = struct {
                 .checked_error => {},
             }
         }
-        return .{ .nodes = nodes, .root_indices = root_indices };
+        return .{ .nodes = nodes[0..next], .root_indices = root_indices[0..next] };
+    }
+
+    /// Mark in `decided_roots` each request root captured as a hole whose
+    /// cell in `roots` the callee's signature has related to structure a later
+    /// use can lift into a nominal type. Such a hole is no parameter of the
+    /// interface: the request holds the type every use of the structure has
+    /// to agree with, which the hole hides. Returns whether any was marked.
+    fn signatureDecidedRoots(
+        self: *BodyContext,
+        holes: ParametricHoles,
+        hole_classes: []const solve.MaybeNodeId,
+        roots: []const NodeId,
+        decided_roots: []bool,
+    ) Allocator.Error!bool {
+        var found = false;
+        for (holes.root_indices, hole_classes) |root_index, hole_class| {
+            if (hole_class == .none) continue;
+            if (!try self.graph.holdsLiftableStructure(roots[root_index])) continue;
+            decided_roots[root_index] = true;
+            found = true;
+        }
+        return found;
     }
 
     /// Whether a slot the mask keeps out of the holes holds `node`'s class.
@@ -33607,23 +33624,68 @@ const BodyContext = struct {
         request_fn_node: NodeId,
         replay_state: *InterfaceReplayState,
     ) Allocator.Error!?*DirectCalleeExpansion {
+        var root_count: usize = 1;
+        for (request_edge.subst) |slot| {
+            if (slot == .node) root_count += 1;
+        }
+        const decided_roots = try self.allocator.alloc(bool, root_count);
+        defer self.allocator.free(decided_roots);
+        @memset(decided_roots, false);
+        // Each repetition marks at least one more root as decided.
+        while (true) {
+            switch (try self.expandTemplateInterface(
+                template_ref,
+                callee_view,
+                template,
+                stored_evidence,
+                request_edge,
+                request_fn_node,
+                decided_roots,
+                replay_state,
+            )) {
+                .related => return null,
+                .expanding => |expansion| return expansion,
+                .signature_decided_holes => self.builder.count("interface_signature_decided_requests"),
+            }
+        }
+    }
+
+    const TemplateInterfaceExpansion = union(enum) {
+        /// The request holds everything the interface implies.
+        related,
+        /// The caller runs the expansion as a frame.
+        expanding: *DirectCalleeExpansion,
+        /// The callee's signature decides roots captured as holes, now marked
+        /// in `decided_roots`. Nothing was related to the request.
+        signature_decided_holes,
+    };
+
+    /// `applyTemplateInterfaceRelations` for a request whose `decided_roots`
+    /// are captured as themselves rather than as holes.
+    fn expandTemplateInterface(
+        self: *BodyContext,
+        template_ref: names.ProcTemplate,
+        callee_view: ModuleView,
+        template: checked.CheckedProcedureTemplate,
+        stored_evidence: StoredConstFnEvidence,
+        request_edge: EdgeEvidence,
+        request_fn_node: NodeId,
+        decided_roots: []bool,
+        replay_state: *InterfaceReplayState,
+    ) Allocator.Error!TemplateInterfaceExpansion {
         var edge = request_edge;
         const evidence_digest = stored_evidence.digest;
         var input_arena = self.graph.acquireArena();
         var arena_transferred = false;
         defer if (!arena_transferred) self.graph.releaseArena(input_arena);
-        var root_count: usize = 1;
-        for (edge.subst) |slot| {
-            if (slot == .node) root_count += 1;
-        }
-        const request_roots = try input_arena.allocator().alloc(NodeId, root_count);
+        const request_roots = try input_arena.allocator().alloc(NodeId, decided_roots.len);
         request_roots[0] = request_fn_node;
         var root_index_out: usize = 1;
         for (edge.subst) |slot| if (slot == .node) {
             request_roots[root_index_out] = slot.node;
             root_index_out += 1;
         };
-        const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst);
+        const holes = try self.parametricRequestHoles(input_arena.allocator(), template_ref, callee_view, &template, edge.subst, decided_roots);
         const hole_classes = try input_arena.allocator().alloc(solve.MaybeNodeId, holes.nodes.len);
         const input = try InterfaceConstraints.captureRequestWithHoles(self.graph, input_arena.allocator(), request_roots, holes.nodes, hole_classes);
         for (hole_classes) |hole_class| if (hole_class != .none) {
@@ -33659,7 +33721,7 @@ const BodyContext = struct {
                         replay_state.entries.items[current].lowlink = @min(replay_state.entries.items[current].lowlink, raw_entry);
                     }
                     try self.relateInterfaceRoots(entry.roots, request_roots);
-                    return null;
+                    return .related;
                 },
                 .ready => {
                     if (!self.builder.replay_interface_summaries.enabled()) continue;
@@ -33677,15 +33739,14 @@ const BodyContext = struct {
             switch (found.summary) {
                 .unchanged => {
                     self.builder.count("interface_summary_unchanged_hits");
-                    return null;
+                    return .related;
                 },
                 .constraints => |constraints| {
                     try self.relateInterfaceRoots(try self.instantiateFoundConstraints(found.domain, constraints), request_roots);
-                    return null;
+                    return .related;
                 },
             }
         }
-        self.builder.count("interface_summary_expansions");
         const expansion = try self.allocator.create(DirectCalleeExpansion);
         arena_transferred = true;
         expansion.* = .{
@@ -33706,6 +33767,30 @@ const BodyContext = struct {
             slot_index += 1;
         };
         edge.subst = try self.builder.requestDeterminedSubstitution(self.graph, callee_view, &template, detached_subst);
+        try BodyContext.initInto(
+            &expansion.callee_ctx,
+            self.allocator,
+            self.builder,
+            callee_view,
+            template_ref,
+            self.graph,
+            self.draft,
+        );
+        expansion.callee_ctx_live = true;
+        const callee_ctx = &expansion.callee_ctx;
+        callee_ctx.owner_context_fn_key = self.owner_context_fn_key;
+        callee_ctx.current_fn_key = self.current_fn_key;
+        callee_ctx.evidence = rootEvidenceWithSubstitution(template_ref, templateSchemaIn(callee_view, &template), edge);
+        try callee_ctx.seedSubstitution(callee_ctx.evidence.schema.?, edge.subst);
+        const root_node = try callee_ctx.instNode(template.checked_fn_root);
+        try widenClosedResultRowToRequest(self.graph, callee_view, template.checked_fn_root, root_node, roots[0]);
+        if (template.target == .hosted) {
+            try relateFunctionRequestInterface(self.graph, root_node, roots[0]);
+        } else {
+            try relateConstructionFunctionRequestInterface(self.graph, root_node, roots[0]);
+        }
+        if (try self.signatureDecidedRoots(holes, hole_classes, roots, decided_roots)) return .signature_decided_holes;
+        self.builder.count("interface_summary_expansions");
         const replay_index = replay_state.entries.items.len;
         try replay_state.entries.append(self.allocator, .{
             .address = address,
@@ -33731,29 +33816,6 @@ const BodyContext = struct {
         expansion.parent = parent;
         expansion.restores_current = true;
         try replay_state.buckets.append(self.allocator, address, @intCast(replay_index));
-
-        try BodyContext.initInto(
-            &expansion.callee_ctx,
-            self.allocator,
-            self.builder,
-            callee_view,
-            template_ref,
-            self.graph,
-            self.draft,
-        );
-        expansion.callee_ctx_live = true;
-        const callee_ctx = &expansion.callee_ctx;
-        callee_ctx.owner_context_fn_key = self.owner_context_fn_key;
-        callee_ctx.current_fn_key = self.current_fn_key;
-        callee_ctx.evidence = rootEvidenceWithSubstitution(template_ref, templateSchemaIn(callee_view, &template), edge);
-        try callee_ctx.seedSubstitution(callee_ctx.evidence.schema.?, edge.subst);
-        const root_node = try callee_ctx.instNode(template.checked_fn_root);
-        try widenClosedResultRowToRequest(self.graph, callee_view, template.checked_fn_root, root_node, roots[0]);
-        if (template.target == .hosted) {
-            try relateFunctionRequestInterface(self.graph, root_node, roots[0]);
-        } else {
-            try relateConstructionFunctionRequestInterface(self.graph, root_node, roots[0]);
-        }
         try callee_ctx.relateMaterializedEvidenceConstraints(callee_ctx, callee_ctx.evidence.schema.?, edge.vector);
         if (try templateInterfaceIsClosed(callee_view, &template)) {
             // A closed interface is complete once the request is related to
@@ -33767,7 +33829,7 @@ const BodyContext = struct {
         expansion.hole_classes = hole_classes;
         expansion.roots = roots;
         expanding = true;
-        return expansion;
+        return .{ .expanding = expansion };
     }
 
     /// A callee interface expansion: its replay entry is on the replay stack
