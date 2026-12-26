@@ -1,6 +1,7 @@
 # Derived `is_eq : _` and `to_hash : _` of generic nominals instantiated with
 # a function-body type with its own `is_eq` and `to_hash`, and a derived
-# `is_eq : _` on types declared in the function body itself.
+# `is_eq : _` on types declared in the function body itself, both compared with
+# `==` and called by name, from the body, a closure, and a sibling method.
 
 Pair(a) := { left : a, right : a }.{
 	is_eq : _
@@ -28,6 +29,7 @@ main! = |_args| {
 	}
 
 	Plain := { v : U64, tag : Str }.{
+		same = |x, y| Plain.is_eq(x, y)
 		is_eq : _
 	}
 
@@ -43,6 +45,12 @@ main! = |_args| {
 	tagged_shape = Tagged.Two(a, b) == Tagged.One(b)
 	plain = Plain.{ v: 1, tag: "x" } == Plain.{ v: 1, tag: "y" }
 	in_closure = (|| Pair.{ left: a, right: b } == Pair.{ left: far, right: b })()
+	first = Plain.{ v: 1, tag: "x" }
+	named = Plain.is_eq(first, Plain.{ v: 1, tag: "x" })
+	matches_first = |other| Plain.is_eq(first, other)
+	named_in_closure = [Plain.{ v: 2, tag: "x" }, first].map(matches_first)
+	named_in_method = Plain.same(first, Plain.{ v: 1, tag: "y" })
+	echo!("${Str.inspect(named)} ${Str.inspect(named_in_closure)} ${Str.inspect(named_in_method)} ")
 	echo!("${Str.inspect(distinct)} ${Str.inspect(found)} ${Str.inspect(boxed)} ${Str.inspect(boxed_pair)} ${Str.inspect(tagged)} ${Str.inspect(tagged_shape)} ${Str.inspect(plain)} ${Str.inspect(in_closure)}\n")
 	Ok({})
 }
