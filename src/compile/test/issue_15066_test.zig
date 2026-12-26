@@ -83,3 +83,54 @@ test "issue 15066: a record rest updated with the field its pattern took out kee
         \\}
     , dev_options, expectAppRunsSuccessfully);
 }
+
+test "issue 15066: a rest reads a field its pattern destructures in every pattern position" {
+    try harness.runLoweredInspection(
+        \\parameter = |{ items, ..rest }| items.len() + rest.items.len() + rest.count
+        \\
+        \\statement = |r| {
+        \\    { items, ..rest } = r
+        \\    { ..rest, items: items.append("next") }
+        \\}
+        \\
+        \\guarded = |r| match r {
+        \\    { items, ..rest } if rest.items.len() < 2 => { ..rest, items: items.append("next") }
+        \\    { items: _, ..rest } => rest
+        \\}
+        \\
+        \\nested = |{ inner: { items, ..deep }, ..rest }| { ..rest, inner: { ..deep, items: items.append("next") } }
+        \\
+        \\main! = |_| {
+        \\    r = { count: 7.U64, items: ["kept"] }
+        \\    if parameter(r) != 9 {
+        \\        Err(Exit(1))
+        \\    } else if statement(r) != { count: 7, items: ["kept", "next"] } {
+        \\        Err(Exit(2))
+        \\    } else if guarded(guarded(r)) != { count: 7, items: ["kept", "next"] } {
+        \\        Err(Exit(3))
+        \\    } else if nested({ inner: r, name: "outer" }) != { inner: { count: 7, items: ["kept", "next"] }, name: "outer" } {
+        \\        Err(Exit(4))
+        \\    } else if statement({ items: [] }) != { items: ["next"] } {
+        \\        Err(Exit(5))
+        \\    } else {
+        \\        Ok({})
+        \\    }
+        \\}
+    , dev_options, expectAppRunsSuccessfully);
+}
+
+test "issue 15066: a row variable stands for a record naming the field written outside it" {
+    try harness.runLoweredInspection(
+        \\strip = |{ items: _, ..rest }| rest
+        \\
+        \\put_back = |r, x| { ..strip(r), items: r.items.append(x) }
+        \\
+        \\main! = |_| {
+        \\    if put_back({ count: 7.U64, items: ["kept"] }, "next") != { count: 7, items: ["kept", "next"] } {
+        \\        Err(Exit(1))
+        \\    } else {
+        \\        Ok({})
+        \\    }
+        \\}
+    , dev_options, expectAppRunsSuccessfully);
+}

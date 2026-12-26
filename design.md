@@ -16023,8 +16023,9 @@ of a repeated label cannot reach it. Variants of one label are ordered by the
 digests of their payload types when the row is lowered
 (`Lowerer.orderRepeatedLabels`), so two rows holding the same variants are one
 Lambda Mono type. `.boxy` never meets a repeated label: a checked row lists a
-label once, and Boxy's rows are checked rows, so its descriptors and its
-runtime treat a label named twice in one row as a compiler bug.
+label once, and Boxy merges a row with the row it substitutes for its variable
+(Row Union Normalization), so its descriptors and its runtime treat a label
+named twice in one row as a compiler bug.
 
 **The host boundary.** A host is compiled before the Roc program against the
 rows its declarations wrote, so a host row cannot join a wider one. Every tag
@@ -16904,6 +16905,12 @@ required. The row means what it would mean with only the innermost
 occurrence. Occurrences whose relation fails, or would make the row
 anonymously recursive, are a type error.
 
+A record pattern's rest binder has the type of the source row's extension, so
+its record holds a field the pattern destructures exactly when that type names
+the field: `|{ items, ..rest }| { ..rest, items: [] }` binds `rest` to a record
+with `items` in it, whose value is the source's (`.boxy`:
+`Builder.emitRecordRest`; Monotype: `BodyContext.recordRestNodeForPattern`).
+
 A chain can repeat a label only when a row's tail is shared with a type that
 is not unified with the row itself; `?` composition's residual tails are one
 producer, a nominal backing opened with a row argument that its declaration
@@ -16912,7 +16919,7 @@ record composition would be a third. Ordinary
 unification never introduces a repeat, because relating two rows partitions
 their labels.
 
-Five consumers keep the rule exact:
+Six consumers keep the rule exact:
 
 - Unification relates every repeated occurrence it gathers to the first one
   (`relateChainDuplicateTags` / `relateChainDuplicateFields`), so a relation
@@ -16954,6 +16961,13 @@ Five consumers keep the rule exact:
   source tail it gathers after relating heads, which those relations can
   expose. A conflict is reported at the contribution. A projected row never
   holds a label twice.
+- Substituting a record or tag row for a row's variable can repeat a label the
+  row writes outside the variable: `{ items : a, ..r }` with `r` standing for
+  `{ items : a, count : U64 }`. The checked store's substitution omits the
+  outer copy (`CheckedTypeSubstitution`), Boxy's type rewrite and conversion
+  merge the two rows' fields into one run, and Monotype's flattened rows keep
+  the outermost occurrence (`InstGraph.flattenRecordRow`, `flattenTagRow`), so
+  each names a label once.
 - Type rendering (`TypeWriter`, and the snapshot diff's row gatherers) shows
   each label once, with its innermost occurrence, since that is what the row
   means. A conflicting repeat is the conflicting-label report's to show.
@@ -29258,7 +29272,9 @@ which stops at the first differing chunk.
 Named record-rest binders are derived values, not durable pattern decisions.
 Monotype pattern lowering removes the rest binder from the record pattern,
 captures that exact record occurrence in a compiler-generated local, and
-constructs the remainder record explicitly from the solved field cells. When
+constructs the remainder record explicitly from the solved field cells: the
+fields the pattern does not destructure, and any destructured field the
+binder's own type names (Row Union Normalization). When
 the guard uses the remainder, the match branch owns an irrefutable statement
 span that runs after the structural pattern succeeds and before the guard; its
 locals remain in scope for the branch body. A remainder used only by the body

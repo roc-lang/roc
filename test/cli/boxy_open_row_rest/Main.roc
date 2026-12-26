@@ -6,6 +6,9 @@ Main := [].{
     # A recursive nominal whose own record stores its recursive fields in
     # boxes, while the larger record holding them stores them inline.
     Tree := [Leaf, Node({ left : Tree, right : Tree })]
+
+    # A nominal whose backing extends its argument.
+    Bag(r) := { tag : Str, ..r }
 }
 
 items_of = |r| r.items
@@ -19,6 +22,14 @@ strip = |{ value: _, ..rest }| rest
 push = |r, x| { ..r, items: r.items.append(x) }
 
 push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
+
+without_items = |{ items: _, ..rest }| rest
+
+restore_items = |f, r| { ..f(r), items: r.items.append("restored") }
+
+both = |{ a, ..x }, { b, ..y }| ({ ..x, a: a + 1 }, { ..y, b: b + 1 })
+
+retag = |Main.Bag.{ tag, ..rest }| Main.Bag.{ ..rest, tag: tag.concat("!") }
 
 same : { ..a } -> { ..a }
 same = |r| r
@@ -75,4 +86,18 @@ expect {
 # A row naming no fields over the empty record.
 expect {
     same({}) == {} and same({ items: ["kept"] }).items == ["kept"]
+}
+
+# A function value's row variable stands for a record naming the field written
+# outside it.
+expect {
+    r = { count: 7.U64, items: ["kept"] }
+    restored = restore_items(without_items, r)
+    restored.items == ["kept", "restored"] and restored.count == 7 and without_items(r).count == 7
+}
+
+# So does the argument of a nominal, whose declaration names the field too.
+expect {
+    (p, q) = both({ a: 1.U64, b: 2.U64 }, { a: 3.U64, b: 4.U64 })
+    p == { a: 2, b: 2 } and q == { a: 3, b: 5 }
 }

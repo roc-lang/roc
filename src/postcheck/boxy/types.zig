@@ -2031,7 +2031,9 @@ pub const Converter = struct {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
-                // A remainder that converted to a closed record joins this row.
+                // A remainder that converted to a closed record joins this
+                // row. A label both name is one field (design.md "Row Union
+                // Normalization"), and the row's own sorts first.
                 if (ext) |ext_ty| switch (self.store.get(ext_ty)) {
                     .empty_record => ext = null,
                     .record => |ext_record| if (ext_record.ext == .none) {
@@ -2049,6 +2051,13 @@ pub const Converter = struct {
                         return s.nameLessThan(a.name, b.name);
                     }
                 }.lessThan);
+                var unique: usize = 0;
+                for (fields.items) |field| {
+                    if (unique != 0 and fields.items[unique - 1].name == field.name) continue;
+                    fields.items[unique] = field;
+                    unique += 1;
+                }
+                fields.shrinkRetainingCapacity(unique);
                 return try self.store.intern(.{ .record = .{ .fields = fields.items, .ext = ext, .tail_node = tail_node } });
             },
             .tag_union => |tag_union| {

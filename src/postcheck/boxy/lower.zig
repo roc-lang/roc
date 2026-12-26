@@ -3457,24 +3457,29 @@ pub const Program = struct {
         return try self.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.store.emptyRecord(), .effectful = false } });
     }
 
-    /// Sorts `fields` by label, given that `fields[0..own]` and
-    /// `fields[own..]` are each sorted already.
-    fn mergeSortedFields(allocator: Allocator, store: *const types.Store, fields: []types.Field, own: usize) Allocator.Error!void {
-        if (own == 0 or own == fields.len) return;
-        if (store.nameLessThan(fields[own - 1].name, fields[own].name)) return;
-        const first = try allocator.dupe(types.Field, fields[0..own]);
+    /// Merges a row's own fields, `fields[0..own]`, with its remainder's,
+    /// `fields[own..]`, by label, given that each run is sorted already. A
+    /// label both name is one field (design.md "Row Union Normalization").
+    fn mergeSortedFields(allocator: Allocator, store: *const types.Store, fields: *std.ArrayList(types.Field), own: usize) Allocator.Error!void {
+        const items = fields.items;
+        if (own == 0 or own == items.len) return;
+        if (store.nameLessThan(items[own - 1].name, items[own].name)) return;
+        const first = try allocator.dupe(types.Field, items[0..own]);
         defer allocator.free(first);
         var left: usize = 0;
         var right: usize = own;
-        for (fields) |*out| {
-            if (right == fields.len or (left < first.len and store.nameLessThan(first[left].name, fields[right].name))) {
-                out.* = first[left];
+        var merged: usize = 0;
+        while (left < first.len or right < items.len) : (merged += 1) {
+            if (right == items.len or (left < first.len and !store.nameLessThan(items[right].name, first[left].name))) {
+                if (right < items.len and items[right].name == first[left].name) right += 1;
+                items[merged] = first[left];
                 left += 1;
             } else {
-                out.* = fields[right];
+                items[merged] = items[right];
                 right += 1;
             }
         }
+        fields.shrinkRetainingCapacity(merged);
     }
 
     fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
@@ -3603,7 +3608,7 @@ pub const Program = struct {
                         .record => |ext_record| {
                             const own = fields.items.len;
                             try fields.appendSlice(gpa, self.store.fieldSpan(ext_record.fields));
-                            try mergeSortedFields(allocator, &self.store, fields.items, own);
+                            try mergeSortedFields(allocator, &self.store, fields, own);
                             ext = ext_record.ext.get();
                         },
                         .variable => {},

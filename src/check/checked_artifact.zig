@@ -7223,7 +7223,7 @@ pub const CheckedTypeStore = struct {
                     defer scratch.deinit();
                     for (substitution.payload_pairs.items) |pair| {
                         if (!try self.view().rootAliasTransparentEql(&scratch, pair[0], pair[1]))
-                            checkedArtifactInvariant("substitution changed the payload of a repeated tag", .{});
+                            checkedArtifactInvariant("substitution changed the type of a repeated tag or field", .{});
                     }
                     substitution.payload_pairs.clearRetainingCapacity();
                 }
@@ -7414,28 +7414,51 @@ fn cloneCheckedTypeBuildPayload(
             } };
         },
         .record => |record| blk: {
-            const fields: []const CheckedRecordField = if (record.fields.len == 0) &.{} else fields_blk: {
-                const out = try allocator.alloc(CheckedRecordField, record.fields.len);
-                for (record.fields, out) |field, *slot| {
-                    const ty = cloned.typeId();
-                    slot.* = .{
-                        .name = field.name,
-                        .ty = ty,
-                        .kind = if (field.kind.undeterminedVariable() != null) kind: {
-                            const variable = cloned.typeId();
-                            break :kind switch (store.payload(variable)) {
-                                .field_kind => |committed| switch (committed) {
-                                    .required => .required,
-                                    .optional => .optional,
-                                },
-                                .pending => checkedArtifactInvariant("a cloned record field's kind was still pending", .{}),
-                                .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => .undetermined(variable),
-                            };
-                        } else field.kind,
-                    };
-                }
-                break :fields_blk out;
-            };
+            // As for a tag row below: only fields introduced by substituting
+            // the extension can repeat a head label, and the outer copy is
+            // the one omitted. An extension settled to reach no variable is
+            // its own image, which introduces nothing.
+            const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
+            const suffix = if (store.rootIdentity(record.ext) == .free)
+                null
+            else if (try substitution.boundActual(store, record.ext)) |actual|
+                if (store.payloadTag(actual) == .record) actual else null
+            else
+                substitution.added_suffixes.get(ext);
+            var kept = record.fields.len;
+            const repeated: ?*const CheckedTypeSubstitution.FieldLabels = if (suffix) |actual| labels: {
+                try substitution.added_suffixes.put(allocator, target, actual);
+                const labels = try substitution.suffixFieldLabels(store, actual, allocator);
+                for (record.fields) |field| kept -= @intFromBool(labels.contains(field.name));
+                break :labels labels;
+            } else null;
+            const fields: []CheckedRecordField = if (kept == 0) &.{} else try allocator.alloc(CheckedRecordField, kept);
+            errdefer if (kept != 0) allocator.free(fields);
+            var written: usize = 0;
+            for (record.fields) |field| {
+                const ty = cloned.typeId();
+                const instantiated: CheckedRecordField = .{
+                    .name = field.name,
+                    .ty = ty,
+                    .kind = if (field.kind.undeterminedVariable() != null) kind: {
+                        const variable = cloned.typeId();
+                        break :kind switch (store.payload(variable)) {
+                            .field_kind => |committed| switch (committed) {
+                                .required => .required,
+                                .optional => .optional,
+                            },
+                            .pending => checkedArtifactInvariant("a cloned record field's kind was still pending", .{}),
+                            .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => .undetermined(variable),
+                        };
+                    } else field.kind,
+                };
+                if (repeated) |labels| if (labels.get(field.name)) |existing| {
+                    if (existing != ty) try substitution.checkPayloadPair(allocator, ty, existing);
+                    continue;
+                };
+                fields[written] = instantiated;
+                written += 1;
+            }
             break :blk .{ .record = .{ .fields = fields, .ext = cloned.typeId() } };
         },
         .tuple => |elems| .{ .tuple = try cloned.typeIds(allocator, elems.len) },
@@ -9623,8 +9646,11 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
 pub const CheckedTypeSubstitution = struct {
     const TagLocation = struct { row: CheckedTypeId, index: u32 };
     const Labels = collections.DenseMapUnmanaged(canonical.TagLabelId, TagLocation);
+    /// The type of each field a record suffix names.
+    const FieldLabels = collections.DenseMapUnmanaged(canonical.RecordFieldLabelId, CheckedTypeId);
     added_suffixes: collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty,
     suffix_indexes: collections.DenseMapUnmanaged(CheckedTypeId, Labels) = .empty,
+    field_suffix_indexes: collections.DenseMapUnmanaged(CheckedTypeId, FieldLabels) = .empty,
     payload_pairs: std.ArrayListUnmanaged([2]CheckedTypeId) = .empty,
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
@@ -9660,6 +9686,9 @@ pub const CheckedTypeSubstitution = struct {
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
         self.suffix_indexes.deinit(allocator);
+        var field_indexes = self.field_suffix_indexes.valueIterator();
+        while (field_indexes.next()) |labels| labels.deinit(allocator);
+        self.field_suffix_indexes.deinit(allocator);
         self.added_suffixes.deinit(allocator);
         self.images.deinit();
     }
@@ -9696,6 +9725,25 @@ pub const CheckedTypeSubstitution = struct {
             var index: u32 = 0;
             while (tags.next()) |tag| : (index += 1) try entry.value_ptr.put(allocator, tag.name, .{ .row = row, .index = index });
             row = payload.tag_union.ext;
+        }
+        return entry.value_ptr;
+    }
+
+    fn suffixFieldLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const FieldLabels {
+        const entry = try self.field_suffix_indexes.getOrPut(allocator, actual);
+        if (entry.found_existing) return entry.value_ptr;
+        entry.value_ptr.* = .empty;
+        var row = actual;
+        var seen: collections.DenseMapUnmanaged(CheckedTypeId, void) = .empty;
+        defer seen.deinit(allocator);
+        while (!(try seen.getOrPut(allocator, row)).found_existing) {
+            const payload = store.payload(row);
+            if (payload != .record) break;
+            for (0..payload.record.fields.len()) |index| {
+                const field = payload.record.fields.get(index);
+                try entry.value_ptr.put(allocator, field.name, field.ty);
+            }
+            row = payload.record.ext;
         }
         return entry.value_ptr;
     }
@@ -44009,6 +44057,40 @@ test "issue 13213 substituting a row tail preserves the union of repeated tags" 
     const instantiated = try store.cloneCheckedTypeRootSubstituting(allocator, open, &substitution);
 
     // [Oops, ..[Oops]] denotes [Oops], including for canonical identity.
+    const expected = try store.rootKey(closed);
+    const actual = try store.rootKey(instantiated);
+    try std.testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);
+}
+
+test "substituting a row tail preserves the union of repeated fields" {
+    const allocator = std.testing.allocator;
+    var names = canonical.CanonicalNameStore.init(allocator);
+    defer names.deinit();
+    var store = CheckedTypeStore{};
+    defer store.deinit(allocator);
+    try attachTestSynthesizedKeys(allocator, &store, &names);
+
+    const items = try names.internRecordFieldLabel("items");
+    const count = try names.internRecordFieldLabel("count");
+    const tail = try testRowTail(allocator, &store, .{ .flex = .{} });
+    const unit = try store.appendSyntheticPayloadRoot(allocator, .empty_record);
+    const open = try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+        .fields = try allocator.dupe(CheckedRecordField, &.{.{ .name = items, .ty = unit, .kind = .required }}),
+        .ext = tail,
+    } });
+    const closed = try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+        .fields = try allocator.dupe(CheckedRecordField, &.{
+            .{ .name = count, .ty = unit, .kind = .required },
+            .{ .name = items, .ty = unit, .kind = .required },
+        }),
+        .ext = unit,
+    } });
+    var substitution = CheckedTypeSubstitution.init(allocator, &.{tail}, &.{closed});
+    defer substitution.deinit();
+    const instantiated = try store.cloneCheckedTypeRootSubstituting(allocator, open, &substitution);
+
+    // { items, ..{ count, items } } denotes { count, items }, including for
+    // canonical identity.
     const expected = try store.rootKey(closed);
     const actual = try store.rootKey(instantiated);
     try std.testing.expectEqualSlices(u8, &expected.bytes, &actual.bytes);

@@ -70139,28 +70139,37 @@ const BodyContext = struct {
         }
     }
 
+    /// The record a pattern's rest binder holds: the source's fields without
+    /// the ones the pattern destructures. The binder's checked type is the
+    /// source row's extension, which can name a destructured field too, as an
+    /// update of the rest that supplies the field makes it do. The two
+    /// occurrences are one field of the source (design.md "Row Union
+    /// Normalization"), so the rest holds that field as well.
     fn recordRestNodeForPattern(
         self: *BodyContext,
         source_node: NodeId,
         destructs: []const CIR.Pattern.RecordDestruct.Idx,
         rest_pattern: CIR.Pattern.Idx,
     ) Allocator.Error!NodeId {
+        const checked_rest_node = try self.lowerTypeNode(self.view.bodies.patternType(rest_pattern));
+        var left_out: collections.DenseMapUnmanaged(names.RecordFieldNameId, void) = .empty;
+        defer left_out.deinit(self.allocator);
+        for (destructs) |destruct_idx| {
+            const destruct = self.view.bodies.recordDestruct(destruct_idx);
+            switch (destruct.kind) {
+                .required, .sub_pattern => {
+                    try left_out.put(self.allocator, try recordFieldName(self.nameStoreMut(), self.view, destruct.label), {});
+                },
+                .rest => {},
+            }
+        }
+        for ((try self.graph.recordRowNodes(checked_rest_node)).fields) |field| _ = left_out.remove(field.name);
+
         const source_fields = (try self.graph.recordNodes(source_node)).fields;
-        var remaining = std.ArrayList(InstField).empty;
+        var remaining = try std.ArrayList(InstField).initCapacity(self.allocator, source_fields.len);
         defer remaining.deinit(self.allocator);
         for (source_fields) |field| {
-            var consumed = false;
-            for (destructs) |destruct_idx| {
-                const destruct = self.view.bodies.recordDestruct(destruct_idx);
-                switch (destruct.kind) {
-                    .required, .sub_pattern => {
-                        const name = try recordFieldName(self.nameStoreMut(), self.view, destruct.label);
-                        if (field.name == name) consumed = true;
-                    },
-                    .rest => {},
-                }
-            }
-            if (!consumed) try remaining.append(self.allocator, field);
+            if (!left_out.contains(field.name)) remaining.appendAssumeCapacity(field);
         }
 
         const rest_node = if (remaining.items.len == 0)
@@ -70170,10 +70179,7 @@ const BodyContext = struct {
                 .fields = try self.graph.arena().dupe(InstField, remaining.items),
                 .ext = try self.graph.newNode(.empty_record),
             } });
-        try self.graph.unify(
-            try self.lowerTypeNode(self.view.bodies.patternType(rest_pattern)),
-            rest_node,
-        );
+        try self.graph.unify(checked_rest_node, rest_node);
         return rest_node;
     }
 
