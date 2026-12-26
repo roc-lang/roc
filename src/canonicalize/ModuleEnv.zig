@@ -3220,7 +3220,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .var_captured_by_function => |data| blk: {
+        inline .var_captured_by_function, .var_captured_by_method => |data, tag| blk: {
             const region_info = self.calcRegionInfo(data.region);
 
             var report = try Report.init(allocator, "Closing Over A Var", "", .runtime_error, .source);
@@ -3233,6 +3233,12 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
             try report.document.addLineBreak();
+            if (tag == .var_captured_by_method) {
+                try report.document.addReflowingText("Methods can't capture values from the function body around them. Pass ");
+                try report.document.addUnqualifiedSymbol(ident_name);
+                try report.document.addReflowingText(" to the method as an argument instead.");
+                break :blk report;
+            }
             try report.document.addReflowingText("Functions can't close over a ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(", because it might be reassigned after the function is defined. Instead, you can assign its value to a constant outside the function, and use that constant inside the function:");

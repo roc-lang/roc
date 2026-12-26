@@ -181,6 +181,52 @@ test "the suggested constant avoids names that are taken or reserved" {
         \\    (f, $items, $item, $if)
         \\}
     , &.{ .{ "$items, $item, $if)\n    (f", "current_items" }, .{ "$item, $if)\n    (f", "current_item" }, .{ "$if)\n    (f", "current_if" } });
+    try expectVarCaptures(
+        \\{
+        \\    total = 1
+        \\    current_total = 2
+        \\    var $total = total + current_total
+        \\    f = || $total
+        \\    (f, $total)
+        \\}
+    , &.{.{ "$total\n", "current_current_total" }});
+}
+
+test "a method of a local type cannot read a var of the function around it, even through a constant" {
+    const source =
+        \\{
+        \\    var $x = 1
+        \\    T := [A].{
+        \\        before = [1].map(|n| n + $x)
+        \\        method = |_| {
+        \\            var $own = 2
+        \\            _ = [1].map(|n| n * $own)
+        \\            [1].map(|n| n - $x)
+        \\        }
+        \\        value = $x
+        \\        expect [1].map(|n| n / $x) == []
+        \\    }
+        \\    (T.method, $x)
+        \\}
+    ;
+    var test_env = try TestEnv.init(source);
+    defer test_env.deinit();
+    _ = try test_env.canonicalizeExpr() orelse return error.TestUnexpectedResult;
+    try testing.expect(!test_env.hasParseErrors());
+    const diagnostics = try test_env.getDiagnostics();
+    defer testing.allocator.free(diagnostics);
+    const Tag = std.meta.Tag(@TypeOf(diagnostics[0]));
+    const expected = [_]struct { Tag, []const u8 }{
+        .{ .var_captured_by_function, "$x)\n        method" },
+        .{ .var_captured_by_function, "$own)" },
+        .{ .var_captured_by_method, "$x)\n        }" },
+        .{ .var_captured_by_function, "$x) == []" },
+    };
+    try testing.expectEqual(expected.len, diagnostics.len);
+    for (expected, diagnostics) |read, diagnostic| {
+        try testing.expectEqual(read[0], std.meta.activeTag(diagnostic));
+        try testing.expectEqualStrings(read[1], source[diagnostic.toRegion().start.offset..][0..read[1].len]);
+    }
 }
 
 test "updating an outer var is reported as a write, not also as a read" {

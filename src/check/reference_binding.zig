@@ -217,6 +217,7 @@ pub fn source(env: *ModuleEnv, mapper: anytype) @TypeOf(mapper.*).Error!void {
                 .diag_invalid_main_type_rename_in_exposing,
                 .diag_var_across_function_boundary,
                 .diag_var_captured_by_function,
+                .diag_var_captured_by_method,
                 .diag_var_update_call_target_immutable,
                 .diag_var_update_call_target_field,
                 .diag_var_update_call_target_not_binding,

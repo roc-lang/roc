@@ -36,6 +36,15 @@ reads_and_writes = || {
 	}
 	(add_one, $count)
 }
+
+reads_in_method = |n| {
+	var $offset = n
+	$offset = $offset + 1
+	Counter := { count : U64 }.{
+		value = |counter| counter.count + $offset
+	}
+	Counter.{ count: $offset }.value()
+}
 ~~~
 # EXPECTED
 CLOSING OVER A VAR - var_captured_by_function.md:6:26:6:32

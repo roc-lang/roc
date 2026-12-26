@@ -4758,8 +4758,11 @@ declared, and no later stage decides which of a `var`'s values a closure sees.
 An `expect` is not a function, so an `expect` inside a function can read that
 function's `var`s ("Control Flow and Var Writes Inside `expect`" says which it
 can write). The report suggests a name for a constant to hold the value: the
-`var`'s name without its `$`, or with `current_` before it when that name is
-taken or reserved.
+`var`'s name without its `$`, with `current_` before it as often as it takes to
+get a name that is neither taken nor reserved. A read from a method of a type
+declared inside the `var`'s function reports `var_captured_by_method` instead,
+which says to pass the value as an argument, because a method can't capture a
+constant either ("Methods Never Capture").
 
 Canonicalization also reports a read of a `var` that some path to it has not
 assigned, and replaces that read with a runtime error

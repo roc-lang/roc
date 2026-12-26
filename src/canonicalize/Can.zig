@@ -4089,6 +4089,7 @@ fn prepareAssociatedDeclBody(
     anno_name_region: ?Region,
     type_var_scope: ?TypeVarScopeIdx,
 ) std.mem.Allocator.Error!AssociatedDeclBodyWork {
+    self.scopes.items[self.currentScopeIdx()].in_method = self.declBodyIsLambda(decl.body);
     const pattern_region = self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getPattern(decl.pattern).to_tokenized_region());
     try self.warnAboutBindingName(decl_ident, pattern_region, .immutable);
     const pattern_idx = try self.findOrCreateAssocPattern(
@@ -5144,6 +5145,7 @@ fn canonicalizeAssociatedItems(
     self: *Self,
     state: *AssociatedItemsState,
 ) std.mem.Allocator.Error!AssociatedItemsResult {
+    self.scopes.items[self.currentScopeIdx()].in_method = false;
     const work = state.work;
     const owner_stmt_idx = work.owner_stmt_idx;
     const parent_name = work.qualified_name_idx;
@@ -10029,6 +10031,12 @@ fn canonicalizeUnqualifiedIdentExpr(
 
     if (self.isVarPattern(binding.value) and self.crossesFunctionBoundary(binding.scope)) {
         try self.used_patterns.put(binding.value, {});
+        if (self.crossesMethodBoundary(binding.scope)) {
+            return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_method = .{
+                .ident = ident,
+                .region = region,
+            } });
+        }
         return try self.canonicalizedMalformedExpr(Diagnostic{ .var_captured_by_function = .{
             .ident = ident,
             .constant = try self.constantNameForVar(ident),
@@ -10047,21 +10055,20 @@ fn canonicalizeUnqualifiedIdentExpr(
 }
 
 /// The name an error suggests for a constant that holds the value of the `var`
-/// named `ident`: the name without its `$`, or with a `current_` prefix when
-/// that is not a name the constant could have.
+/// named `ident`: the name without its `$`, with as many `current_` prefixes
+/// as it takes to be a name the constant could have.
 fn constantNameForVar(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(self.env.gpa);
-    try buf.appendSlice(self.env.gpa, "current_");
-    const prefix_len = buf.items.len;
-    try buf.appendSlice(self.env.gpa, std.mem.trimStart(u8, self.env.getIdent(ident), "$"));
-
-    const without_prefix = try self.env.insertIdent(Ident.for_text(buf.items[prefix_len..]));
-    const taken = without_prefix.eql(ident) or
-        Token.keywords.has(buf.items[prefix_len..]) or
-        self.scopeContains(.ident, without_prefix) != null or
-        self.active_decl_values.contains(without_prefix);
-    return if (taken) try self.env.insertIdent(Ident.for_text(buf.items)) else without_prefix;
+    var name = std.ArrayList(u8).empty;
+    defer name.deinit(self.env.gpa);
+    try name.appendSlice(self.env.gpa, std.mem.trimStart(u8, self.env.getIdent(ident), "$"));
+    while (true) {
+        const constant = try self.env.insertIdent(Ident.for_text(name.items));
+        const taken = Token.keywords.has(name.items) or
+            self.scopeContains(.ident, constant) != null or
+            self.active_decl_values.contains(constant);
+        if (!taken) return constant;
+        try name.insertSlice(self.env.gpa, 0, "current_");
+    }
 }
 
 /// The value name `ident` most likely misspells among the unqualified value
@@ -15964,7 +15971,7 @@ fn runExprKernel(
             const capture_info: Expr.Capture.Span = blk: {
                 const scratch_start = self.env.store.scratch.?.captures.top();
                 for (captures_slice) |pattern_idx| {
-                    std.debug.assert(!self.isVarPattern(pattern_idx)); // reading a var across a function boundary is `var_captured_by_function`
+                    std.debug.assert(!self.isVarPattern(pattern_idx)); // `canonicalizeUnqualifiedIdentExpr` rejects a read of a var from inside another function
                     const name = self.boundPatternIdent(pattern_idx) orelse
                         base.invariant("canonicalization invariant violated: a captured pattern binds no identifier", .{});
                     const capture = Expr.Capture{
@@ -22444,6 +22451,15 @@ fn scopeFindBinding(
 fn crossesFunctionBoundary(self: *const Self, scope_idx: u32) bool {
     for (self.scopes.items[scope_idx + 1 ..]) |scope| {
         if (scope.is_function_boundary) return true;
+    }
+    return false;
+}
+
+/// Whether the current scope is inside a method of a type declared in scope
+/// `scope_idx` or in a scope nested in it.
+fn crossesMethodBoundary(self: *const Self, scope_idx: u32) bool {
+    for (self.scopes.items[scope_idx + 1 ..]) |scope| {
+        if (scope.in_method) return true;
     }
     return false;
 }
