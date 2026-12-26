@@ -82,6 +82,7 @@ term	api	and_then	Try/#join_map	Try.join_map
 term	api	(>>=)	Try/#join_map	Try.join_map
 term	api	Result.try	Try/#join_map	Try.join_map
 term	api	join_map_err	Try/#on_err	Try.on_err
+term	guides	repl	langref/repl/	The REPL
 
 # Empty-search suggestions: query and group label.
 suggestion	List	a type
