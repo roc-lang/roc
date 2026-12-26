@@ -147,6 +147,10 @@ This release fixes hundreds of reported bugs.
   `take! : Str => Box(a)` is now an error at compile time, while
   `take! : Box(a) => Box(a)` is still allowed. This only affects platform
   authors. See [Hosted type modules](docs/langref/modules.md#hosted-type-modules).
+- **Functions can't close over a `var`.** Using a `$variable` inside a nested function
+  that didn't declare it is now an error. Assign its value to a constant first (such as
+  `count = $count`), and use the constant inside the function. See
+  [`var` keyword](docs/langref/naming.md#var-keyword).
 
 ### Better Error Messages
 
