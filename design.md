@@ -35912,9 +35912,24 @@ not inherit the root's ownership. Test planning consumes this classification
 from `CompiledModuleInfo.package_origin`; it must not re-derive ownership from
 module paths, package cache directories, or package names.
 
-Skipping a package's roots is a planning decision, not an execution one. The
-package is still resolved, checked, and lowered exactly as before, so code a
-tested root reaches into a dependency is compiled and linked the same way.
+No command runs the top-level `expect`s of a package the developer does not
+own, so no command compiles them either. The build environment gives every
+module of such a package the `.dependency` module role before any module is
+scheduled, and canonicalization leaves that module's top-level `expect`s out,
+including the ones written in a module-visible type's associated block. They
+are still parsed, so a syntax error in one is reported. A name or type error
+in one is not. Inline `expect`s inside function bodies are code the consumer
+can run and are unaffected.
+
+The rule is the same for every command, so `roc check`, `roc build` and
+`roc test` share a dependency's cache entries. A dependency has no top-level
+`expect` to diagram, so a run that records every expect's values ("Expect
+Failure Diagrams") shares them too. The role is part of the
+canonicalized-module key, the typing key and the checked-module key: the same
+source is a different module when the developer owns it. Everything else in the
+package is resolved, checked, and lowered as in the developer's own packages,
+so code a tested root reaches into a dependency is compiled and linked the same
+way.
 
 ## Optimized Test Execution
 
