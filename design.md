@@ -4108,8 +4108,9 @@ item, ignoring `Skip` steps. `reserve` takes an additional item count;
 `capacity` reports how many items the set holds before growing: the smaller of
 the entry list's room and the hash table's growth threshold, which rounds up to
 a power of two and so can exceed the room `with_capacity` or `reserve` gave the
-entries. `clear` keeps that capacity for a unique set; a shared one clears to an
-empty set with capacity 0 without allocating, as `List.clear` does.
+entries. `clear` keeps that capacity for a unique set; one that shares its
+entries or its hash table clears to an empty set with capacity 0 without
+allocating, as `List.clear` does.
 `release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
@@ -11904,6 +11905,15 @@ does not discard the contract of the local procedure's checked body. Synthetic
 imported schemes and ordinary source bindings retain their producer-authored
 classification through serialization and rechecking.
 
+A method of a body-local type also stays instantiable after that scope closes.
+No source expression names it any more, but the type can leave the scope, in a
+returned value or in a codec requirement the enclosing function captured, and a
+later dispatch on the type selects the method. Its scheme therefore keeps its
+requirements for those uses to copy (`TypeScheme.left_scope`), so a use records
+the same evidence pairs whether it is checked inside the scope or after it.
+Such a scheme is no obligation of its own: its requirements were published when
+the scope closed, and finalization neither publishes nor reports them again.
+
 A generic local declaration binds its own composite evidence parameters. Its
 construction recipe records those entries as `from_scheme`, separately from
 checked callable paths and captured enclosing evidence. Checked use edges
@@ -15223,10 +15233,20 @@ copy takes its own copy first, so the shared one stays pristine. A body that
 took over its annotation's predeclared generation (Def Checking Order) already
 has such a copy when the predeclared scheme quantifies a variable: the scheme
 was copied from that generation and is only ever instantiated, so it serves
-as the annotation's pristine copy (`Check.retainedAnnotationBackup`). Identity
-compares only the flags a copy carries (`DescriptorFlags.copied`), so a type
-whose classes record a defaulting decision or a rejection is identical to its
-own copy and shares it like any other.
+as the annotation's pristine copy (`Check.retainedAnnotationBackup`). A
+block-local annotation's copy shares each type variable of an enclosing
+annotation that the annotation names, by looking it up or through the context
+of a body-local type (Body-Local Type Context), as its predeclared scheme does
+(`Check.generatedAnnotationBackup`, `Check.collectEnclosingRigidVars`). Every
+such faithful copy, a predeclared scheme's included, also shares the platform
+abstract types, which belong to the module and which ordinary instantiation
+shares by rank. A binding whose body is rejected takes its type from that copy,
+so a separate copy of the enclosing variable would give the binding a type its
+annotation does not declare: a value's would not match the enclosing variable,
+and a function's would accept every type in its place. Identity compares only
+the flags a copy carries (`DescriptorFlags.copied`), so a type whose classes
+record a defaulting decision or a rejection is identical to its own copy and
+shares it like any other.
 
 A row the reference itself WRITES as a type argument is decided the same way,
 by composition rather than by inheritance. A declaration's formal stands
@@ -17125,7 +17145,7 @@ same codec once more, without end. Checking keeps the chain of derivations
 explicit instead: each derivation records a frame
 (`Check.codec_derivation_frames`) naming the derivation whose method
 instantiation required its relation, read from the requirements registered
-while that derivation ran (`codec_derivation_frame_by_child_fn_var`). A relation
+while that derivation ran (`codec_derivation_child_by_fn_var`). A relation
 whose value shape, format, and state equal those of a derivation in its own
 chain (compared as `derivedCodecVarsEql` compares a recursive nominal's
 applications) is that derivation recurring. Its runtime callable is unified
@@ -17139,6 +17159,36 @@ instantiates nothing. Checked output indexes a recurring relation at its
 derivation (`EvidencePass.buildIndexes`), so the method's evidence names the
 derivation that calls the method, and Monotype specializes the cycle like any
 recursive call.
+
+The key is only as exact as the method instantiation that builds it, so a
+selected method instantiates the scheme its other uses do. Its predeclared
+scheme stands in until its group's boundary has published its own
+(`Check.standInSchemeVar`). Afterwards the requirements its body left on the
+scheme name the scheme's own variables, and a copy of the predeclared scheme
+beside them would leave the state a requirement asks for unrelated to the state
+the method was called with.
+
+A chain can also never recur. A string method that encodes a `Str` at a
+state of `[state]` asks for a derivation at `s`, then `List(s)`, then
+`List(List(s))`, and one that asks at a variable nothing determines asks at a
+new variable each time. Every requirement a derivation registers records the
+scheme's requirement it is a copy of (`CodecDerivationChild`), and every frame
+records it in turn. When an ancestor derived the same scheme requirement and
+its value shape, format, and state each embed in the relation's
+(`dispatchReceiverEmbedGrade`), the relation's derivation selects at least the
+methods the ancestor's did, so it requires the relation once more. One such
+step can come from the types a use supplied, so a frame records it
+(`embeds_ancestor`), as ordinary dispatch records its first growth step; a
+relation that takes a second is rejected as Recursive Dispatch
+(`Check.placeCodecDerivation`). The scheme's own instance and each of its uses
+walk the chain at variables of their own, so the error is identified by the
+scheme requirement and reported once for it (`Check.reported_codec_chains`).
+Comparing only derivations of one scheme requirement is what accepts a format
+whose methods encode several fixed types, each larger than the last: each is a
+requirement of its own, and the chain through them ends. A module has finitely
+many scheme requirements and type constructors, so an endless chain would have
+to embed the derivations of one requirement in each other without end, and every
+chain is therefore either finite or rejected.
 
 Under `.boxy` the cycle is a dictionary that captures itself: the constructor
 captures its format's local procedures, and the method's own scheme
@@ -17265,13 +17315,16 @@ The instance's copy of each of the template's variables is that variable
 throughout the instance's derivation (`Check.final_codec_instance_copies`). A
 format method of a type declared in the definition's body can name the
 definition's own variable in its signature (`rename_field : LocalFormat(a),
-Str -> Str`, with `a` the enclosing function's), and instantiating the method
-for the derivation reads that variable as the instance's copy rather than
-copying it again (`instantiateGeneratedCodecMethodTarget`). A second copy would
+Str -> Str`, with `a` the enclosing function's). The variable is part of the
+type's context, so the instance's copy of the format lists the instance's copy
+of it, and instantiating the method for the derivation reads it from there
+(Body-Local Type Context) rather than copying it again. A second copy would
 carry the variable's `where` requirements as an instantiated relation of its
 own, whose receiver the instance's rigid copy then answers without being the
-variable the definition's clause declares. A derivation a format method's own
-requirement asks for reads the copies of the derivation that required it.
+variable the definition's clause declares. A variable the method itself
+quantifies is no part of that context: each instantiation copies it, so a
+method that requires its own codec at another state is instantiated at that
+state, even when the template is the method's own requirement.
 
 The instance's copies stand for the variables the template quantifies, and
 nothing but the instance reaches them, so the ambiguity rule never judges
@@ -34320,6 +34373,22 @@ guards; that check is never answered from a proof. `List.keep_if_try` swaps
 kept items down the same way: it can stop at an `Err`, and a swap leaves
 every slot holding a live item, so the list is released like any other on
 that path.
+
+`Dict.keep_if` filters its entry list with `List.keep_if`, and so do the Dict
+and Set filters built on it. When no entry was dropped, every entry kept its
+index, so the bucket table is still right and passes through unread. Otherwise
+the table is rebuilt. `dict_empty_table` picks the table to fill: it empties
+the old one in place when `list_owned_unique` says nothing else refers to it,
+and otherwise allocates one for the entries that were kept, or none when no
+entry was. A shared table is therefore never copied.
+
+`Dict.clear` runs `List.clear` on the entries and then on the bucket table. The
+two are shared separately: overwriting or mapping the values of a shared
+dictionary copies its entries and leaves the table shared. When either comes
+back with no room, the cleared dictionary has no table and so no capacity, and
+the clear allocates nothing. Entries that kept their room stay with it, and
+`dict_ensure_capacity` sizes the next table for that room, so refilling the
+dictionary allocates one table instead of growing from the smallest.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
