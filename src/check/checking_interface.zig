@@ -372,6 +372,7 @@ const Publication = struct {
     }
 
     /// Publish one type; the result is its variable in the projected store.
+    /// A variable no scheme quantifies stays so, for an importer to decide on.
     fn ty(self: *Publication, source: Var) Allocator.Error!Var {
         const copied = try copy_import.copyVar(
             &self.env.types,

@@ -6741,7 +6741,10 @@ and each platform requirement's identity variables in canonical slot order. The
 copy is canonicalized and sealed like a module's own store, so a row is read in
 one piece, and is packed into one block that holds exactly its entries. It lives
 in the module's environment, is persisted with it, and is rebound with it when a
-restored environment's owners or source nodes have moved.
+restored environment's owners or source nodes have moved. The copy leaves a rigid
+variable no scheme quantifies unquantified: a published codec relation can name
+one a nested definition's annotation declares, and an importer that quantified
+it would give each use of the scheme its own.
 
 Besides types, the interface holds every fact an importer looks up while it
 resolves its references and checks: exposed names, method bindings, what each
