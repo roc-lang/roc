@@ -2,11 +2,12 @@
 //!
 //! A function value stores its captures inline, so functions that each capture
 //! the previous one twice would double in size at every step. Doing that takes
-//! a value that holds two copies of one large part, so a capture slot is boxed
-//! when its value does, which keeps a function's size proportional to the
-//! functions it is built from. A chain in which each function captures the
-//! previous one once, such as an iterator's adapters, repeats no large part and
-//! stays inline at any depth.
+//! a value that holds two copies of one large part, so a capture slot holding
+//! functions (`graph.Field.captures_function`) is boxed when its value does,
+//! which keeps a function's size proportional to the functions it is built
+//! from. A chain in which each function captures the previous one once, such
+//! as an iterator's adapters, repeats no large part and stays inline at any
+//! depth.
 //!
 //! A value's parts are the structs and tag unions it stores inside itself.
 //! It holds two copies of a part when one struct reaches that part through two
@@ -59,7 +60,8 @@ pub const CaptureSlots = struct {
         self.parts.deinit(self.allocator);
     }
 
-    /// Whether a capture slot holding a value of layout `value` is boxed.
+    /// Whether a capture slot holding a value of layout `value`, which stores
+    /// a function's captures, is boxed.
     pub fn boxes(self: *CaptureSlots, store: *const Store, value: Idx) Allocator.Error!bool {
         if (store.sizeAt(store.getLayout(value), .u64) < smallest_repeating_size) return false;
         if (self.parts.get(value)) |part| return part.repeats;

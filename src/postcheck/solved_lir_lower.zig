@@ -943,6 +943,8 @@ const Lowerer = struct {
     /// node was local to its graph. A layout graph reuses a cached child only
     /// through this digest, so the child stays visible to recursion analysis.
     type_layout_digests: collections.DenseMap(Type.TypeId, layout.GraphDigest),
+    /// The answers `storesCaptures` has found.
+    types_storing_captures: collections.DenseMap(Type.TypeId, bool),
     named_layout_index: std.HashMap(NamedLayoutBucket, std.ArrayList(Type.TypeId), NamedLayoutBucketContext, std.hash_map.default_max_load_percentage),
     /// Each laid-out type's `RepresentationShape`, so a named layout lookup
     /// compares only candidates whose shapes can be equivalent.
@@ -1409,6 +1411,7 @@ const Lowerer = struct {
             .type_layouts = collections.DenseMap(Type.TypeId, layout.Idx).init(allocator),
             .frozen_capture_layouts = collections.DenseMap(layout.Idx, layout.Idx).init(allocator),
             .type_layout_digests = collections.DenseMap(Type.TypeId, layout.GraphDigest).init(allocator),
+            .types_storing_captures = collections.DenseMap(Type.TypeId, bool).init(allocator),
             .named_layout_index = std.HashMap(NamedLayoutBucket, std.ArrayList(Type.TypeId), NamedLayoutBucketContext, std.hash_map.default_max_load_percentage).initContext(allocator, .{}),
             .representation_shapes = collections.DenseMap(Type.TypeId, RepresentationShape).init(allocator),
             .layout_owner_types = collections.DenseMap(Type.TypeId, Type.TypeId).init(allocator),
@@ -1571,6 +1574,7 @@ const Lowerer = struct {
         self.type_layouts.deinit();
         self.frozen_capture_layouts.deinit();
         self.type_layout_digests.deinit();
+        self.types_storing_captures.deinit();
         self.runtime_schema_requests.deinit(self.allocator);
         self.layout_requests.deinit(self.allocator);
         self.roots.deinit(self.allocator);
@@ -15302,6 +15306,62 @@ const Lowerer = struct {
         return self.knownLayoutForType(ty) orelse commit.value_layouts[@backingInt(node)];
     }
 
+    /// Whether a value of type `root` stores a function's captures inside
+    /// itself, reached without following a box, a list or an erased callable.
+    fn storesCaptures(self: *Lowerer, root: Type.TypeId) Common.LowerError!bool {
+        var pending: std.ArrayList(Type.TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        var visited: collections.DenseMap(Type.TypeId, void) = .init(self.allocator);
+        defer visited.deinit();
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |ty| {
+            if (self.types_storing_captures.get(ty)) |known| {
+                if (!known) continue;
+                try self.types_storing_captures.put(root, true);
+                return true;
+            }
+            const content = self.types.get(ty);
+            switch (content) {
+                .primitive, .list, .box, .erased_fn, .erased_capture_ptr, .zst, .hole => continue,
+                .named, .record, .capture_record, .tuple, .tag_union, .callable => {},
+            }
+            if ((try visited.getOrPut(ty)).found_existing) continue;
+            switch (content) {
+                .primitive, .list, .box, .erased_fn, .erased_capture_ptr, .zst, .hole => unreachable, // skipped above
+                .named => |named| {
+                    if (named.builtin_owner.get()) |owner| if (builtinOwnerLayout(owner) != null) continue;
+                    const backing = named.backing.get() orelse Common.invariant("named type without runtime backing reached layout selection");
+                    try pending.append(self.allocator, backing.ty);
+                },
+                .record => |fields| {
+                    const span = self.types.fieldSpan(fields);
+                    for (0..span.len) |index| try pending.append(self.allocator, GuardedList.at(span, index).ty);
+                },
+                .capture_record => |fields| {
+                    const span = self.types.captureFieldSpan(fields);
+                    for (0..span.len) |index| try pending.append(self.allocator, GuardedList.at(span, index).storage_ty);
+                },
+                .tuple => |items| try self.appendTypeSpan(&pending, items),
+                .tag_union => |tags| {
+                    const span = self.types.tagSpan(tags);
+                    for (0..span.len) |index| try self.appendTypeSpan(&pending, GuardedList.at(span, index).payloads);
+                },
+                .callable => |variants| {
+                    const span = self.types.fnVariantSpan(variants);
+                    for (0..span.len) |index| {
+                        if (GuardedList.at(span, index).capture_ty.get() == null) continue;
+                        try self.types_storing_captures.put(root, true);
+                        return true;
+                    }
+                },
+            }
+        }
+        // Nothing `root` reaches stores captures, so no type visited does.
+        var visited_types = visited.keyIterator();
+        while (visited_types.next()) |ty| try self.types_storing_captures.put(ty.*, false);
+        return false;
+    }
+
     const LayoutGraphBuilder = struct {
         lowerer: *Lowerer,
         graph: *layout.Graph,
@@ -15542,7 +15602,9 @@ const Lowerer = struct {
                     const field_span = types.captureFieldSpan(fields);
                     const frame = try self.fieldsFrame(field_span.len);
                     for (frame.kind.fields.tys, 0..) |*field_ty, index| field_ty.* = GuardedList.at(field_span, index).storage_ty;
-                    for (frame.kind.fields.items) |*item| item.is_capture = true;
+                    for (frame.kind.fields.items, frame.kind.fields.tys) |*item, field_ty| {
+                        item.captures_function = try self.lowerer.storesCaptures(field_ty);
+                    }
                     return .{ .push = frame };
                 },
                 .tuple => |items| {

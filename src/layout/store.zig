@@ -1181,7 +1181,7 @@ pub const Store = struct {
                     try sink.writeU32(@intCast(fields.len));
                     for (fields) |field| {
                         try sink.writeU32(field.index);
-                        try sink.writeByte(@as(u8, @intFromBool(field.is_padding)) | @as(u8, @intFromBool(field.is_capture)) << 1);
+                        try sink.writeByte(@as(u8, @intFromBool(field.is_padding)) | @as(u8, @intFromBool(field.captures_function)) << 1);
                         try sink.child(resolveNominalRef(graph, field.child));
                     }
                 },
@@ -1246,7 +1246,7 @@ pub const Store = struct {
     /// The layout of `field`'s slot, given the layout its value or its
     /// recursion box has.
     fn fieldSlotLayout(self: *Self, capture_slots: *CaptureSlots, field: graph_mod.Field, child: Idx) Allocator.Error!Idx {
-        if (!field.is_capture or !try capture_slots.boxes(self, child)) return child;
+        if (!field.captures_function or !try capture_slots.boxes(self, child)) return child;
         return try self.insertBox(child);
     }
 
@@ -1405,7 +1405,7 @@ pub const Store = struct {
                             .index = field.index,
                             .child = translateGraphRef(mapping, field.child),
                             .is_padding = field.is_padding,
-                            .is_capture = field.is_capture,
+                            .captures_function = field.captures_function,
                         });
                     }
                     var translated = try destination.appendFields(scratch, fields.items);
@@ -4448,8 +4448,8 @@ fn commitCaptureChain(store: *Store, step_count: usize, link: ChainLink, own: Id
         };
         capture.* = try graph.reserveNode(allocator);
         graph.setNode(capture.*, .{ .struct_ = try graph.appendFields(allocator, &[_]graph_mod.Field{
-            .{ .index = 0, .child = captured, .is_capture = true },
-            .{ .index = 1, .child = .{ .canonical = own }, .is_capture = true },
+            .{ .index = 0, .child = captured, .captures_function = true },
+            .{ .index = 1, .child = .{ .canonical = own }, .captures_function = true },
         }) });
         previous = .{ .local = capture.* };
     }

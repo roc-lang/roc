@@ -28835,28 +28835,31 @@ would then double in size at every step of a chain of them, although each step
 adds a fixed number of functions.
 
 Layout commit boxes the capture slots that growth needs. A capture slot is
-boxed when the value in it stores two copies of one large part inline
-(`src/layout/capture_slots.zig`). A value's parts are the structs and tag
-unions it stores inside itself, reached without following a box, a list or an
-erased callable, and two parts are the same when they have the same layout. A
-value holds two copies of a part when one struct reaches it through two of its
-fields; the variants of a tag union never exist at once, so a part that
-several of them hold is held once. A value stored in an unboxed slot holds
-each large part once, so the size of a capture record is at most proportional
-to the number of distinct functions it is built from.
+boxed when the value in it stores some function's captures and two copies of
+one large part inline (`src/layout/capture_slots.zig`). The layout graph says
+which capture slots hold functions, from their types; a slot holding only data
+is never boxed for its size, since that is the size its type declares. A
+value's parts are the structs and tag unions it stores inside itself, reached
+without following a box, a list or an erased callable, and two parts are the
+same when they have the same layout. A value holds two copies of a part when
+one struct reaches it through two of its fields; the variants of a tag union
+never exist at once, so a part that several of them hold is held once. A value
+stored in an unboxed slot holds each large part once, so the size of a capture
+record is at most proportional to the number of distinct functions it is built
+from.
 
 A part is large above a fixed size or above a fixed number of refcounted
 pointers. Copying a part costs its bytes and one refcount update per pointer,
-and optimized code often removes the bytes but not the updates, so a small
-part made mostly of pointers is as costly to repeat as a much bigger one
-without them.
+and optimized code often removes the bytes but not the updates, so a small part
+made mostly of pointers is as costly to repeat as a much bigger one without
+them.
 
-The rule reads committed layouts and nothing else. Its size is measured with
-8-byte pointers for every target, so compile-time evaluation on the host and
-the program it builds box the same slots. A function capturing the previous one
-once repeats no large part, so a chain of those is never boxed, whatever its
-length, and neither is one whose links each choose between functions that
-capture the previous one.
+The rule reads committed layouts and that mark, both functions of the value's
+type, and nothing else. Its size is measured with 8-byte pointers for every
+target, so compile-time evaluation on the host and the program it builds box
+the same slots. Capturing the previous function once repeats nothing, so the
+length of a chain of such functions never makes it box, and neither does a
+chain whose links each choose between functions that capture the previous one.
 
 The box belongs to the slot, as a recursion box does: the captured value keeps
 its own type and layout, constructing the capture record boxes it, and a read
@@ -28865,11 +28868,11 @@ of the slot opens the box.
 Recursive boxing, the boxing of capture slots, list backing representation,
 transparent named-type backing, and zero-sized representations are
 layout-lowering responsibilities for ordinary concrete constructors, field
-reads, tag payload reads, calls, and patterns. They are not modeled as conversion nodes. If the language exposes a
-real runtime operation such as allocating or reading an explicit `Box`, that
-operation must enter Lambda Mono as a named concrete expression or low-level
-operation whose meaning is defined by its producer stage, not as an
-after-the-result conversion.
+reads, tag payload reads, calls, and patterns. They are not modeled as
+conversion nodes. If the language exposes a real runtime operation such as
+allocating or reading an explicit `Box`, that operation must enter Lambda Mono
+as a named concrete expression or low-level operation whose meaning is defined
+by its producer stage, not as an after-the-result conversion.
 
 ## Direct LIR Lowering
 
