@@ -55446,6 +55446,12 @@ fn groundUnquantifiedLiteralParameters(self: *Self, env: *Env) std.mem.Allocator
     }
     var synthetic = self.synthetic_binding_schemes.keyIterator();
     while (synthetic.next()) |scheme_var| try stack.append(self.gpa, scheme_var.*);
+    // A defaulted field's expression is a scheme of its own (design.md
+    // "Defaulted Fields"): every construction that omits the field
+    // instantiates the expression's type at the field's, so a copy of a
+    // declaration parameter that type mentions is fixed there.
+    var defaults = self.pending_default_seen.keyIterator();
+    while (defaults.next()) |default_expr| try stack.append(self.gpa, ModuleEnv.varFrom(default_expr.*));
     while (stack.pop()) |current| {
         const resolved = self.types.resolveVar(current);
         if ((try reached.getOrPut(resolved.var_)).found_existing) continue;
