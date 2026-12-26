@@ -13308,7 +13308,9 @@ in a program instantiates the adapters at its own lambda sets, and LIR
 lowering lowers each adapter once per distinct instance ("Lambda Set
 Instances"). A chain built
 once, however deep, has one finite lambda set per adapter instance, and nothing
-is boxed or erased.
+is boxed or erased. An adapter that captures one large iterator twice, such as
+`Iter.concat` of an iterator with itself, repeats a large part, so a later
+adapter over it boxes it ("Capture Slots").
 
 The `rest` field of a step result has the iterator's own type, so one chain
 instance's step set is a recursive lambda set. A chain whose depth has no
@@ -28569,8 +28571,9 @@ lowering that no capture-free `assign_packed_erased_fn` remains. If no explicit 
 slot and no box holds it, finite lambda-set dispatch is used.
 
 A nominal or opaque type is laid out as its backing. A value holding a
-callable is boxed or erased only at the boundaries above and where layout's
-recursion analysis boxes a recursive slot; opacity alone never boxes a record
+callable is boxed or erased only at the boundaries above, where layout's
+recursion analysis boxes a recursive slot, and where a capture slot repeats a
+large part ("Capture Slots"); opacity alone never boxes a record
 that holds a callable, since an opaque type never crosses the host boundary.
 
 No ordinary source expression becomes erased because direct lowering finds
@@ -28763,7 +28766,34 @@ require incompatible representations for the same value, compilation has found a
 compiler bug. The builder stops with an invariant failure. It must not invent a
 conversion path, conversion table, wrapper, or reshaping step to continue.
 
-Recursive boxing, list backing representation, transparent named-type
+#### Capture Slots
+
+A finite callable stores its capture record inline, so a function value holds
+everything it captures by value. Two functions that each capture the previous
+pair (a handler's `matches` and `run`, both reading the handler they extend)
+would then double in size at every step of a chain of them, although each step
+adds a fixed number of functions.
+
+Layout commit boxes the capture slots that growth needs. A capture slot is
+boxed when the value in it stores two copies of one large part inline
+(`layout.Store.boxesCaptureSlot`). A value's parts are the structs and tag
+unions it stores inside itself, reached without following a box, a list or an
+erased callable; two parts are the same when they have the same layout; and a
+part is large above a fixed size. A value stored in an unboxed slot holds each
+large part once, so the size of a capture record is at most proportional to
+the number of distinct functions it is built from.
+
+The rule reads committed layouts and nothing else. Its size is measured with
+8-byte pointers for every target, so compile-time evaluation on the host and
+the program it builds box the same slots. A function capturing the previous one
+once repeats no large part, so a chain of those is never boxed, whatever its
+length.
+
+The box belongs to the slot, as a recursion box does: the captured value keeps
+its own type and layout, constructing the capture record boxes it, and a read
+of the slot opens the box.
+
+Recursive boxing, the boxing of capture slots, list backing representation, transparent named-type
 backing, and zero-sized representations are layout-lowering responsibilities
 for ordinary concrete constructors, field reads, tag payload reads, calls, and
 patterns. They are not modeled as conversion nodes. If the language exposes a
