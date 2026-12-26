@@ -1361,7 +1361,7 @@ pub const RootRequest = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 244);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 240);
 }
 
 /// An ordered subset of a `RootRequestTable`'s requests, by their `order`s.
@@ -12928,7 +12928,6 @@ pub const LocalBindingRef = struct {
 
 /// Public `HostedProcRef` declaration.
 pub const HostedProcRef = struct {
-    module_idx: u32,
     def: CIR.Def.Idx,
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
@@ -14172,7 +14171,6 @@ fn categorizeTopLevelValueRef(
         .procedure_binding => |binding| if (hostedProcForDef(hosted_procs, entry.def)) |hosted|
             .{ .hosted_proc = .{
                 .binding = .{ .hosted = .{
-                    .module_idx = hosted.module_idx,
                     .def = hosted.def_idx,
                     .proc = hosted.proc,
                     .template = hosted.template,
@@ -15306,8 +15304,21 @@ const EvidencePass = struct {
     const ChainLevel = struct {
         params: []const EvidenceParam,
         by_dispatcher: DispatcherParams,
+        /// The generalized local this level is the scope of, or `.none` for
+        /// a template's.
+        scope: collections.OptionalId(DispatchScopeId) = .none,
+        /// A template level's params in the published pool. A generalized
+        /// local's are its scope's (`DispatchRefScope.evidence_params`).
+        template_params: artifact_serialize.Span = .{},
 
         const empty: ChainLevel = .{ .params = &.{}, .by_dispatcher = .{} };
+    };
+    /// Where an edge stands: the innermost generalized local around it, or
+    /// `.none` in a template's own body, and the published params of that
+    /// template.
+    const EdgePosition = struct {
+        scope: collections.OptionalId(DispatchScopeId) = .none,
+        template_params: artifact_serialize.Span = .{},
     };
     const SchemeSchema = struct {
         params: []EvidenceParam,
@@ -15390,10 +15401,14 @@ const EvidencePass = struct {
     /// identity, independent of which checker record requested it.
     evidence_node_buckets: std.AutoHashMap(u64, static_dispatch.EvidenceNodeId),
     evidence_node_next: std.ArrayList(collections.OptionalId(static_dispatch.EvidenceNodeId)),
+    /// By `evidence_nodes` index, the position of the edge the node was first
+    /// built for, which its evidence is read at.
+    evidence_node_positions: std.ArrayListUnmanaged(EdgePosition) = .empty,
     record_in_progress: collections.DenseMap(u32, void),
     /// Site-evidence dedupe (a checked expr can be reachable from two
-    /// templates, e.g. a const body and its entry wrapper).
-    site_seen: collections.DenseMap(u32, void),
+    /// templates, e.g. a const body and its entry wrapper), with the position
+    /// each site's evidence is read at.
+    site_seen: collections.DenseMap(u32, EdgePosition),
 
     evidence_nodes: std.ArrayList(static_dispatch.EvidenceNode),
     evidence_refs: std.ArrayList(static_dispatch.CheckedEvidence),
@@ -15538,7 +15553,7 @@ const EvidencePass = struct {
             .evidence_node_buckets = std.AutoHashMap(u64, static_dispatch.EvidenceNodeId).init(allocator),
             .evidence_node_next = .empty,
             .record_in_progress = collections.DenseMap(u32, void).init(allocator),
-            .site_seen = collections.DenseMap(u32, void).init(allocator),
+            .site_seen = collections.DenseMap(u32, EdgePosition).init(allocator),
             .evidence_nodes = .empty,
             .evidence_refs = .empty,
             .site_evidence = .empty,
@@ -15580,6 +15595,7 @@ const EvidencePass = struct {
         self.node_by_record.deinit();
         self.evidence_node_buckets.deinit();
         self.evidence_node_next.deinit(self.allocator);
+        self.evidence_node_positions.deinit(self.allocator);
         self.record_in_progress.deinit();
         self.site_seen.deinit();
         self.evidence_nodes.deinit(self.allocator);
@@ -15819,7 +15835,7 @@ const EvidencePass = struct {
                 self.current_chain = &.{};
                 const spans = (try self.evidenceRefsForRecord(deferred.record_idx, .commit)).?;
                 if (spans.refs.len == 0 and spans.subst.len == 0) continue;
-                try self.site_seen.put(deferred.site_key, {});
+                try self.site_seen.put(deferred.site_key, self.currentPosition());
                 try self.site_evidence.append(self.allocator, .{
                     .key = deferred.site_key,
                     .start = spans.refs.start,
@@ -15846,7 +15862,7 @@ const EvidencePass = struct {
         try self.retireUnreachedForwardedCodecCalls();
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecContracts();
 
-        self.recordForwardedRequirements();
+        try self.recordForwardedRequirements();
 
         std.mem.sort(static_dispatch.SiteEvidenceEntry, self.site_evidence.items, {}, siteEvidenceLessThan);
         std.mem.sort(static_dispatch.DestructuredUse, self.destructured_uses.items, {}, destructuredUseLessThan);
@@ -15884,40 +15900,77 @@ const EvidencePass = struct {
         if (builtin.mode == .debug) try self.debugVerifyGeneratedCodecRoleAgreement();
     }
 
-    /// Record, for each captured codec requirement a scheme's body hands on
-    /// from an edge at its own scope, the first such edge
-    /// (`EvidenceParamRecord.forwarded`): a use of a procedure or a dispatch
-    /// edge whose evidence fills a parameter of the scheme it instantiates
-    /// with the requirement. A Boxy caller building the requirement's codec
-    /// enters that edge to reach the instance of the procedure whose body
-    /// declares the codec's local procedures (design.md "Sealed Result
-    /// Rows"). Every edge handing one requirement on instantiates its callee
-    /// at the types the requirement's relation names, with the requirement's
-    /// other dictionaries taken from the same scope, so any of them gives the
-    /// same instance.
-    fn recordForwardedRequirements(self: *EvidencePass) void {
-        const pool = self.templates.evidence_params_pool.items();
+    /// Record, for each captured codec requirement a scheme's body hands on,
+    /// the first edge that does (`EvidenceParamRecord.forwarded`) and the
+    /// scope holding it: a use of a procedure or a dispatch edge whose
+    /// evidence fills a parameter of the scheme it instantiates with the
+    /// requirement. A Boxy caller building the requirement's codec enters
+    /// that edge to reach the instance of the procedure whose body declares
+    /// the codec's local procedures (design.md "Sealed Result Rows"). Every
+    /// edge handing one requirement on instantiates its callee at the types
+    /// the requirement's relation names, with the requirement's other
+    /// dictionaries taken from the same scope, so any of them gives the same
+    /// instance. An edge in the scheme's own scope is recorded where there
+    /// is one, since a caller enters no other scope to reach it.
+    fn recordForwardedRequirements(self: *EvidencePass) Allocator.Error!void {
+        var nested: std.ArrayListUnmanaged(NestedForward) = .empty;
+        defer nested.deinit(self.allocator);
         for (self.site_evidence.items) |site| {
-            recordForwardedFrom(pool, self.evidence_refs.items[site.start..][0..site.len], .{ .use = @fromBackingInt(site.key) });
+            try self.recordForwardedFrom(&nested, .{ .start = site.start, .len = site.len }, .{ .use = @fromBackingInt(site.key) }, self.site_seen.get(site.key).?);
         }
         // A node bound to an alias records the evidence of the alias's
         // scope, whose parameters its chain hands on to the target's.
-        for (self.evidence_nodes.items, 0..) |node, raw| switch (node.nested) {
-            .resolved, .through_alias => |span| recordForwardedFrom(pool, self.evidence_refs.items[span.start..][0..span.len], .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }),
+        for (self.evidence_nodes.items, self.evidence_node_positions.items, 0..) |node, position, raw| switch (node.nested) {
+            .resolved, .through_alias => |span| try self.recordForwardedFrom(&nested, span, .{ .node = @fromBackingInt(@as(u32, @intCast(raw))) }, position),
             .from_callable => {},
         };
+        // A relation naming no variable of a local is one requirement of the
+        // local's scheme and of each enclosing scheme that states it.
+        const pool = self.templates.evidence_params_pool.items();
+        const scopes = self.templates.dispatch_scopes.items();
+        for (nested.items) |forward| {
+            var enclosing: ?DispatchScopeId = forward.forwarded.scope.get();
+            while (enclosing) |inner| {
+                enclosing = scopes[@backingInt(inner)].parent.get();
+                const params = if (enclosing) |outer| scopes[@backingInt(outer)].evidence_params else forward.template_params;
+                for (pool[params.start..][0..params.len]) |*param| {
+                    if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
+                    if (param.statesRequirementOf(&pool[forward.owner])) param.forwarded = forward.forwarded;
+                }
+            }
+        }
     }
 
-    fn recordForwardedFrom(pool: []static_dispatch.EvidenceParamRecord, entries: []const static_dispatch.CheckedEvidence, edge: static_dispatch.RequirementEdge) void {
-        for (entries, 0..) |entry, index| switch (entry.resolution) {
+    /// An edge in a generalized local that hands captured codec requirement
+    /// `owner` on, in the published params of the template `template_params`
+    /// are of. A scheme around the local records it only when no edge in its
+    /// own scope hands the requirement on.
+    const NestedForward = struct {
+        owner: u32,
+        forwarded: static_dispatch.ForwardedRequirement,
+        template_params: artifact_serialize.Span,
+    };
+
+    /// Record the captured codec requirements `edge`, whose evidence is
+    /// `span`, hands on from the scope it stands in, and append those a
+    /// scheme around that scope can state to `nested`.
+    fn recordForwardedFrom(
+        self: *EvidencePass,
+        nested: *std.ArrayListUnmanaged(NestedForward),
+        span: artifact_serialize.Span,
+        edge: static_dispatch.RequirementEdge,
+        position: EdgePosition,
+    ) Allocator.Error!void {
+        const pool = self.templates.evidence_params_pool.items();
+        for (self.evidence_refs.items[span.start..][0..span.len], 0..) |entry, index| switch (entry.resolution) {
             .constraint => |constraint| {
+                const owner = constraint.scheme_param orelse continue;
+                if (pool[owner].source != .scheme_requirement) continue;
+                const forwarded: static_dispatch.ForwardedRequirement = .{ .edge = edge, .callee_param = @intCast(index), .scope = position.scope };
                 // Depth zero is the innermost scope around the edge, the
                 // scope whose parameter `scheme_param` names.
-                if (constraint.index.depth != 0) continue;
-                const owner = constraint.scheme_param orelse continue;
-                const param = &pool[owner];
-                if (param.source != .scheme_requirement or param.forwarded.edge != .none) continue;
-                param.forwarded = .{ .edge = edge, .callee_param = @intCast(index) };
+                if (constraint.index.depth == 0 and pool[owner].forwarded.edge == .none) pool[owner].forwarded = forwarded;
+                if (position.scope != .none) try nested.append(self.allocator, .{ .owner = owner, .forwarded = forwarded, .template_params = position.template_params });
             },
             .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
         };
@@ -16250,7 +16303,7 @@ const EvidencePass = struct {
         }
         const scheme_var = self.templateEvidenceSchemeVar(template, template_defs) orelse return .empty;
         const schema = try self.schemeSchema(scheme_var);
-        return .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher };
+        return .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher, .template_params = template.evidence_params };
     }
 
     fn enumerateTemplateParams(
@@ -17068,11 +17121,20 @@ const EvidencePass = struct {
         while (current) |id| {
             const scope = self.template_iterator_refs.scopes[@backingInt(id)];
             const schema = try self.schemeSchema(scope.scheme_var);
-            try self.chain_scratch.append(self.allocator, .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher });
+            try self.chain_scratch.append(self.allocator, .{ .params = schema.params, .by_dispatcher = schema.by_dispatcher, .scope = .some(id) });
             current = scope.parent.get();
         }
         try self.chain_scratch.append(self.allocator, template_level);
         return self.chain_scratch.items;
+    }
+
+    /// The position of the edge whose evidence is being resolved.
+    fn currentPosition(self: *const EvidencePass) EdgePosition {
+        if (self.current_chain.len == 0) return .{};
+        return .{
+            .scope = self.current_chain[0].scope,
+            .template_params = self.current_chain[self.current_chain.len - 1].template_params,
+        };
     }
 
     fn paramsForScope(self: *EvidencePass, _: DispatchScopeId, scheme_var: Var) Allocator.Error![]const EvidenceParam {
@@ -17973,7 +18035,7 @@ const EvidencePass = struct {
             if (self.import_views.viewForKey(target_key)) |view| {
                 return .{ .table = view.checked_procedure_templates, .template = view.checked_procedure_templates.get(procedure.template.template) };
             }
-            if (target.module_idx != self.module.moduleIndex()) {
+            if (!target_key.eql(self.import_views.current_owner)) {
                 checkedArtifactInvariant("procedure evidence target artifact was unavailable during checked publication", .{});
             }
             break :imported self.templates;
@@ -18111,19 +18173,7 @@ const EvidencePass = struct {
                     .resolved => |resolution| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, resolution orelse
                         checkedArtifactInvariant("committed evidence resolution was not total", .{}))),
                     .node => |request| {
-                        // A body-local method record instantiated via `receiverContext`
-                        // substitutes enclosing rigid context variables directly in `pairs`
-                        // without copying the enclosing `where` clause's `fn_var`, leaving
-                        // checking to discharge that requirement on the enclosing call site.
-                        const source_dispatcher = param.receiver();
-                        const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
-                            param.constraint.origin == .where_clause and
-                            self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
-                            !self.types.sameClass(context.var_, source_dispatcher))
-                            .publication
-                        else
-                            request.selection;
-                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, node_selection)) {
+                        switch (try self.beginEvidenceNode(request.target, request.dispatcher_ty, request.constraint_fn_var, null, frame.renamings, request.selection)) {
                             .done => |node_id| frame.entries.appendAssumeCapacity(self.evidenceFromResolution(context, .{ .direct_pending = node_id })),
                             .record => |nested| {
                                 frame.pending = context;
@@ -18413,6 +18463,7 @@ const EvidencePass = struct {
         const node_id: static_dispatch.EvidenceNodeId = @fromBackingInt(@intCast(@as(u32, @intCast(self.evidence_nodes.items.len))));
         try self.evidence_nodes.append(self.allocator, candidate);
         try self.evidence_node_next.append(self.allocator, .of(self.evidence_node_buckets.get(hash)));
+        try self.evidence_node_positions.append(self.allocator, self.currentPosition());
         try self.evidence_node_buckets.put(hash, node_id);
         return node_id;
     }
@@ -19010,7 +19061,7 @@ const EvidencePass = struct {
             }
             const span = try self.appendEvidenceRefs(entries.items);
             const subst = try self.appendSiteSubstitution(scope.scheme_var, &.{}, &.{});
-            try self.site_seen.put(site_key, {});
+            try self.site_seen.put(site_key, self.currentPosition());
             try self.site_evidence.append(self.allocator, .{
                 .key = site_key,
                 .start = span.start,
@@ -19060,7 +19111,7 @@ const EvidencePass = struct {
         self.current_chain = chain;
         defer self.current_chain = &.{};
         const spans = (try self.evidenceRefsForRecord(record_idx, .from_callable)).?;
-        try self.site_seen.put(site_key, {});
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{
             .key = site_key,
             .start = spans.refs.start,
@@ -19111,7 +19162,7 @@ const EvidencePass = struct {
             try self.deferred_use_sites.append(self.allocator, .{ .record_idx = record_idx, .site_key = site_key });
             return;
         };
-        try self.site_seen.put(site_key, {});
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{
             .key = site_key,
             .start = spans.refs.start,
@@ -19207,7 +19258,7 @@ const EvidencePass = struct {
         }
 
         const span = try self.appendEvidenceRefs(entries.items);
-        try self.site_seen.put(site_key, {});
+        try self.site_seen.put(site_key, self.currentPosition());
         try self.site_evidence.append(self.allocator, .{ .key = site_key, .start = span.start, .len = span.len });
     }
 
@@ -20916,6 +20967,61 @@ pub const CheckedProcedureTemplateTable = struct {
     /// A generalized-local scope's literal requirements.
     pub fn scopeLiteralRequirements(self: *const CheckedProcedureTemplateTable, scope: *const DispatchRefScope) []const LiteralRequirement {
         return self.literal_requirements_pool.items()[scope.literal_requirements.start .. scope.literal_requirements.start + scope.literal_requirements.len];
+    }
+
+    /// The quantified variables of `template`'s generalized-local scope
+    /// `enclosing`, or its own for none.
+    fn enclosingSchemeVars(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, enclosing: collections.OptionalId(DispatchScopeId)) []const CheckedTypeId {
+        const scope_id = enclosing.get() orelse return self.templateSchemeVars(template);
+        return self.scopeSchemeVars(&self.dispatch_scopes.items()[@backingInt(scope_id)]);
+    }
+
+    /// Where a scope of `template` that encloses `scope` quantifies
+    /// `variable`, one of `scope`'s own quantified variables; null when none
+    /// does, so the variable is `scope`'s alone. A local's scheme quantifies
+    /// every variable its type names, and a variable of an enclosing
+    /// function is one variable in both schemes. Depth 0 is the innermost
+    /// enclosing scope.
+    pub fn enclosingSchemeVar(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, variable: CheckedTypeId) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            for (self.enclosingSchemeVars(template, enclosing), 0..) |candidate, index| {
+                if (candidate == variable) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
+    }
+
+    /// The evidence parameter of a scope of `template` that encloses `scope`
+    /// stating the requirement that `param`, one of `scope`'s own, states:
+    /// one method of one enclosing variable (`enclosingSchemeVar`). Null
+    /// when the requirement is `scope`'s alone.
+    pub fn enclosingEvidenceParam(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, param: *const static_dispatch.EvidenceParamRecord) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            const span = if (enclosing.get()) |scope_id| self.dispatch_scopes.items()[@backingInt(scope_id)].evidence_params else template.evidence_params;
+            for (self.evidence_params_pool.items()[span.start .. span.start + span.len], 0..) |*candidate, index| {
+                if (candidate.statesRequirementOf(param)) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
+    }
+
+    /// The literal requirement of a scope of `template` that encloses `scope`
+    /// which converts the literal `requirement`, one of `scope`'s own,
+    /// converts, at the same type.
+    pub fn enclosingLiteralRequirement(self: *const CheckedProcedureTemplateTable, template: *const CheckedProcedureTemplate, scope: *const DispatchRefScope, requirement: *const LiteralRequirement) ?static_dispatch.EvidenceChainIndex {
+        var enclosing = scope.parent;
+        var depth: u32 = 0;
+        while (true) : (depth += 1) {
+            const span = if (enclosing.get()) |scope_id| self.dispatch_scopes.items()[@backingInt(scope_id)].literal_requirements else template.literal_requirements;
+            for (self.literal_requirements_pool.items()[span.start .. span.start + span.len], 0..) |*candidate, index| {
+                if (candidate.ty == requirement.ty and candidate.site.eql(requirement.site)) return .{ .depth = depth, .index = @intCast(index) };
+            }
+            enclosing = self.dispatch_scopes.items()[@backingInt(enclosing.get() orelse return null)].parent;
+        }
     }
 
     /// The `literal_argument` roots the template's edges read.
@@ -23783,7 +23889,7 @@ const ResolvedDispatchCallableSpecializer = struct {
     /// this module owns the target, else its projection.
     fn projectTargetCallable(self: *ResolvedDispatchCallableSpecializer, target: static_dispatch.MethodTarget) Allocator.Error!CheckedTypeId {
         const target_key = switch (target.kind) {
-            .local_proc => return target.callable_ty,
+            .local_proc => |local| local.module,
             .callable_binding => |binding| binding.module,
             .structural => checkedArtifactInvariant("structural method registry result was published as a direct callable target", .{}),
             .procedure => |procedure| procedure.template.artifact,
@@ -24707,7 +24813,13 @@ fn publishLiteralArgumentRoots(
     }
 
     // The edges: every instantiation of a scheme inside this module.
-    const CalleeRef = union(enum) { template: canonical.ProcedureTemplateRef, scope: DispatchScopeId };
+    const CalleeRef = union(enum) {
+        template: canonical.ProcedureTemplateRef,
+        scope: DispatchScopeId,
+        /// A generalized local of another module: a method of a type that
+        /// module declares in a function body.
+        imported_scope: struct { artifact: canonical.ArtifactRef, id: DispatchScopeId },
+    };
     const EdgeRec = struct {
         key: LiteralEdge,
         callee: CalleeRef,
@@ -24820,10 +24932,20 @@ fn publishLiteralArgumentRoots(
                         }),
                         .monomorphic, .alias, .derived_from_callable => {},
                     },
-                    // A method declared in a function body is called through
-                    // its function value, whose scheme its construction or
-                    // use instantiates.
-                    .local_proc, .structural => {},
+                    // A method declared in a function body is a generalized
+                    // local, whose scheme the dispatch instantiates as a use
+                    // of the local by name does.
+                    .local_proc => |local| if (local.dispatch_scope) |scope_id| try self.add(.{
+                        .key = .{ .node = id },
+                        .callee = if (local.module.eql(self.owner))
+                            .{ .scope = scope_id }
+                        else
+                            .{ .imported_scope = .{ .artifact = local.module, .id = scope_id } },
+                        .subst = self.plans.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+                        .scope = scope,
+                        .owner_expr = owner_expr,
+                    }),
+                    .structural => {},
                 }
                 switch (node.nested) {
                     .resolved => try self.entries(self.plans.nestedEvidence(node)),
@@ -25420,6 +25542,17 @@ fn publishLiteralArgumentRoots(
                         .artifact = null,
                     };
                 },
+                .imported_scope => |imported| {
+                    const view = views.viewForKey(imported.artifact) orelse return null;
+                    const table = view.checked_procedure_templates;
+                    const scope = &table.dispatch_scopes.items()[@backingInt(imported.id)];
+                    return .{
+                        .key = null,
+                        .obligations = table.scopeLiteralRequirements(scope),
+                        .vars = table.scopeSchemeVars(scope),
+                        .artifact = imported.artifact,
+                    };
+                },
             }
         }
     }.get;
@@ -25431,6 +25564,8 @@ fn publishLiteralArgumentRoots(
     }.get;
     var formals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer formals.deinit(allocator);
+    var actuals = std.ArrayListUnmanaged(CheckedTypeId).empty;
+    defer actuals.deinit(allocator);
     const EdgeType = struct {
         instance: ?LiteralRequirementInstance,
         instantiated_is_flex: bool,
@@ -25451,6 +25586,7 @@ fn publishLiteralArgumentRoots(
         const key: SchemeKey = switch (edge.callee) {
             .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template) } else continue,
             .scope => |id| .{ .scope = @backingInt(id) },
+            .imported_scope => continue,
         };
         const entry = try callers.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -25511,7 +25647,32 @@ fn publishLiteralArgumentRoots(
             }
             formals.clearRetainingCapacity();
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
-            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, edge.subst) else null;
+            actuals.clearRetainingCapacity();
+            try actuals.appendSlice(allocator, edge.subst);
+            // A generalized local's requirement can also name a variable a
+            // scheme around the edge quantifies. The edge leaves it as it is,
+            // so the requirement that scheme publishes names the scheme's own
+            // variable, which an importing module substitutes at its use.
+            // The callee's own variables come first, since the first match
+            // wins: a local that calls itself at another type is also a
+            // scheme around the edge.
+            if (edge.subst.len != 0 and edge.callee == .scope) if (edge.scope) |around| {
+                var current = around.scope;
+                while (current) |id| {
+                    const enclosing = templates.dispatch_scopes.items()[id];
+                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
+                    try formals.appendSlice(allocator, vars);
+                    try actuals.appendSlice(allocator, vars);
+                    current = if (enclosing.parent.get()) |parent| @backingInt(parent) else null;
+                }
+                if (around.template) |template_index| {
+                    const enclosing = templates.templates.items()[template_index];
+                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
+                    try formals.appendSlice(allocator, vars);
+                    try actuals.appendSlice(allocator, vars);
+                }
+            };
+            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
             defer if (substitution) |*s| s.deinit();
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.
@@ -40261,6 +40422,7 @@ const MethodBindingTargets = struct {
         if (!self.module_index.reachesStatement(statement)) return null;
         return .{ .target = .{
             .kind = .{ .local_proc = .{
+                .module = self.artifact_key.digest(),
                 .binder = local.binder,
                 .expr = local.expr,
                 .context_anchor = statement,
@@ -43037,8 +43199,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xE3, 0xD3, 0x4E, 0xBD, 0x49, 0xD8, 0xC9, 0x0C, 0x7C, 0xD7, 0xD7, 0x2B, 0x1D, 0x67, 0xC0, 0xD6,
-        0xD8, 0x1E, 0x90, 0xF6, 0x8A, 0xA5, 0xFD, 0x23, 0x8F, 0x39, 0xBC, 0x3C, 0x76, 0xDF, 0x54, 0xF2,
+        0xC1, 0xF8, 0xF7, 0x2C, 0xD0, 0x33, 0x2C, 0x40, 0xAA, 0x74, 0x54, 0x27, 0x11, 0x4F, 0x28, 0xFA,
+        0xB6, 0xA9, 0x40, 0x94, 0x77, 0x60, 0xC2, 0x3C, 0x5B, 0x4B, 0xC8, 0x61, 0x5F, 0x78, 0xFE, 0xD6,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
@@ -43063,15 +43225,14 @@ test "closed direct evidence excludes specialization-dependent nested recipes" {
         .{ .dispatcher_ty = callable_ty, .resolution = .{ .direct = evidence_1 } },
     };
     const procedure_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_0,
         .kind = .{ .procedure = .{ .proc = undefined, .template = undefined } },
         .callable_ty = callable_ty,
     };
     const local_target = static_dispatch.StoredMethodTarget{
-        .module_idx = 0,
         .def_idx = def_1,
         .kind = .{ .local_proc = .{
+            .module = .{},
             .binder = local_binder,
             .expr = local_expr,
             .context_anchor = context_anchor,
@@ -43121,7 +43282,6 @@ test "template dispatch classification separates direct calls from graph relatio
     var evidence_nodes = [_]static_dispatch.StoredEvidenceNode{
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_0,
                 .kind = .{ .procedure = .{
                     .proc = undefined,
@@ -43134,9 +43294,9 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_1,
                 .kind = .{ .local_proc = .{
+                    .module = .{},
                     .binder = local_binder,
                     .expr = local_expr,
                     .context_anchor = context_anchor,
@@ -43147,7 +43307,6 @@ test "template dispatch classification separates direct calls from graph relatio
         },
         .{
             .target = .{
-                .module_idx = 0,
                 .def_idx = def_2,
                 .kind = .{ .procedure = .{
                     .proc = undefined,

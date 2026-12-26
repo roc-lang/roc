@@ -186,3 +186,59 @@ test "a mismatch inside a nested function whose local values reach the enclosing
         \\}
     , &.{ "Type Mismatch", escape_title }, &.{"acc"});
 }
+
+test "a nested generic function's local type may use both functions' variables inside the outer function" {
+    try expectNoErrors(
+        \\describe : a -> (Str -> Try(Str, [])) where [a.label : () -> Str]
+        \\describe = |a| {
+        \\    inner : b -> (Str -> Try(Str, [])) where [b.label : () -> Str]
+        \\    inner = |_b| {
+        \\        Local := [Default].{
+        \\            rename_field : Local, Str -> Str
+        \\            rename_field = |_, name| name
+        \\
+        \\            encode_record_start = |state, _| Ok({ container: {}, rest: state })
+        \\
+        \\            encode_record_field = |_, state, _name| Ok({ container: {}, rest: state })
+        \\
+        \\            encode_record_end = |_, state| Ok(state)
+        \\
+        \\            encode_str = |value, state| {
+        \\                Outer : a
+        \\                Inner : b
+        \\                Ok(Str.concat(Str.concat(state, value), Str.concat(Outer.label(), Inner.label())))
+        \\            }
+        \\        }
+        \\
+        \\        encode : v, Str -> Try(Str, []) where [v.encoder_for : Local -> (v, Str -> Try(Str, []))]
+        \\        encode = |v, st| {
+        \\            V : v
+        \\            V.encoder_for(Local.Default)(v, st)
+        \\        }
+        \\
+        \\        |st| encode({ name: "hi" }, st)
+        \\    }
+        \\    inner(a)
+        \\}
+    );
+}
+
+test "a nested generic function's local type using the outer variable may not leave the outer function" {
+    try expectEscapes(
+        \\make : a -> _
+        \\make = |_a| {
+        \\    inner = |_b| {
+        \\        Local := [L].{
+        \\            size : Local -> U64
+        \\            size = |_| {
+        \\                empty : List(a)
+        \\                empty = []
+        \\                List.len(empty)
+        \\            }
+        \\        }
+        \\        Local.L
+        \\    }
+        \\    inner(1.U64)
+        \\}
+    , &.{"make"}, &.{"a"});
+}

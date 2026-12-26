@@ -880,8 +880,7 @@ fn methodTargetIdentityEql(
     right: static_dispatch.MethodTarget,
     right_callable_key: names.CanonicalTypeKey,
 ) bool {
-    return left.module_idx == right.module_idx and
-        left.def_idx == right.def_idx and
+    return left.def_idx == right.def_idx and
         valueEql(left.kind, right.kind) and
         keyBytesEql(left_callable_key, right_callable_key);
 }
@@ -916,7 +915,6 @@ fn writeMethodTarget(
         },
         .local_proc, .structural, .callable_binding => {},
     }
-    writeU32(hasher, target.module_idx);
     writeU32(hasher, @backingInt(target.def_idx));
     writeU8(hasher, @backingInt(target.kind));
     switch (target.kind) {
@@ -930,6 +928,7 @@ fn writeMethodTarget(
             writeU32(hasher, @backingInt(procedure.template.template));
         },
         .local_proc => |local| {
+            writeEvidenceModule(hasher, &local.module.bytes, site_names);
             writeU32(hasher, @backingInt(local.binder));
             writeU32(hasher, @backingInt(local.expr));
         },
@@ -972,7 +971,6 @@ test "function evidence identity uses checked callable type keys" {
     const left_targets = [_]check.ConstStore.ConstFnTargetEvidence{.{
         .view = .{},
         .method = .{
-            .module_idx = 3,
             .def_idx = @fromBackingInt(@intCast(4)),
             .kind = .{ .structural = .parser },
             .callable_ty = @fromBackingInt(@intCast(5)),
