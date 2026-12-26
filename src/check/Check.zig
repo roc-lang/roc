@@ -1808,7 +1808,7 @@ plain_wait_pending: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 /// that is the last of them.
 plain_wait_visited: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 plain_wait_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
-/// The variables `collectReachableVarsExcluding` has yet to visit.
+/// The variables `collectReachableVarsWithin` has yet to visit.
 reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
 /// Reachable-variable sets lent to one query at a time
 /// (`collectReachableVars` and its callers); a query nested in another
@@ -1885,22 +1885,17 @@ reported_dispatch_vars: collections.DenseMap(Var, void),
 /// Scratch for the ambiguity verdict apply: the re-validated creation-verdict
 /// receiver vars the node walk flags expressions against.
 ambiguity_verdict_vars: collections.DenseMap(Var, void),
+/// What the event's scheme requirement relations reach.
+ambiguity_relations: RelationReach,
 /// Per-event traversal memo keyed by both reachable var and opaque receiver.
 /// Different receiver exclusions cannot share visitation state, while repeated
 /// requirements with the same receiver can reuse the completed walk.
 scheme_relation_reachability: std.AutoHashMap(SchemeReachabilityVisit, void),
-/// Vars reachable through explicit scheme-requirement relations, whose walks
-/// treat the shared receiver as an opaque boundary (`collectReachableVarsExcluding`).
-/// Kept apart from the plain-walk sets by construction: a receiver-excluding
-/// walk prunes every path through the receiver, so entries here may lack part
-/// of their closure, while the plain walks' membership early-return is only
-/// sound over sets whose every member carries its full closure. Consumers merge
-/// this overlay into their set once all plain walks into it have run.
-scheme_relation_reachable_vars: collections.EpochBitSet(Var, .insertion),
 /// Scratch for `defaultLiteralsAtGeneralizationBoundary`: what the def
 /// root(s) being generalized reach (constraint-signature edges included), and
-/// what their scheme requirement relations do.
+/// what their scheme requirement relations do (`boundaryReaches`).
 boundary_reach: InterfaceReach,
+boundary_relations: RelationReach,
 /// Scratch for `boundaryDefaultLeaksIntoSignature`: closure of one boundary
 /// literal's constraint signatures, intersected with
 /// `boundary_reach` to detect interface leaks.
@@ -2535,8 +2530,9 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reported_dispatch_vars = .keyed,
     .ambiguity_verdict_vars = .scratch,
     .scheme_relation_reachability = .scratch,
-    .scheme_relation_reachable_vars = .scratch,
+    .ambiguity_relations = .scratch,
     .boundary_reach = .scratch,
+    .boundary_relations = .scratch,
     .boundary_leak_vars = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
@@ -2816,11 +2812,53 @@ const TypeScheme = struct {
     /// rank deeper must leave that group's schemes alive.
     capture_group_index: ?u32,
     indexed_vars: std.ArrayListUnmanaged(Var) = .empty,
-    dispatch_requirements: std.ArrayListUnmanaged(SchemeDispatchRequirement) = .empty,
+    dispatch_requirements: SchemeRequirements = .{},
     /// Whether an instantiation has copied this scheme's requirements. A
     /// requirement that settles after that is logged in
     /// `late_settled_scheme_requirements`.
     requirements_copied: bool = false,
+};
+
+/// The pending requirements of one scheme, in the order it got them. One that
+/// settles is taken out but leaves its place until most places are empty, so
+/// taking one out costs the same however many the scheme holds.
+const SchemeRequirements = struct {
+    places: std.ArrayListUnmanaged(Place) = .empty,
+    /// How many places hold a requirement.
+    count: usize = 0,
+
+    const Place = struct {
+        requirement: SchemeDispatchRequirement,
+        /// The entry of `scheme_requirement_holder_links` that names this place.
+        holder: collections.OptionalU32 = .none,
+        empty: bool = false,
+    };
+
+    const Iterator = struct {
+        places: []Place,
+
+        fn next(self: *Iterator) ?*SchemeDispatchRequirement {
+            while (self.places.len != 0) {
+                const place = &self.places[0];
+                self.places = self.places[1..];
+                if (!place.empty) return &place.requirement;
+            }
+            return null;
+        }
+    };
+
+    fn iterator(self: *const SchemeRequirements) Iterator {
+        return .{ .places = self.places.items };
+    }
+
+    fn append(self: *SchemeRequirements, gpa: Allocator, place: Place) Allocator.Error!void {
+        try self.places.append(gpa, place);
+        self.count += 1;
+    }
+
+    fn deinit(self: *SchemeRequirements, gpa: Allocator) void {
+        self.places.deinit(gpa);
+    }
 };
 
 const StructuralSchemeRequirementOrigin = struct {
@@ -3579,14 +3617,12 @@ fn copySchemeDispatchRequirements(
     skip_shared_receiver_copies: bool,
     out: *std.ArrayListUnmanaged(InstantiatedSchemeDispatchRequirement),
 ) std.mem.Allocator.Error!void {
-    const requirements_len = self.type_schemes.items[scheme_idx].dispatch_requirements.items.len;
-    if (requirements_len != 0) self.type_schemes.items[scheme_idx].requirements_copied = true;
-    var requirement_idx: usize = 0;
-    while (requirement_idx < requirements_len) : (requirement_idx += 1) {
-        // Instantiation grows the type store but not `type_schemes`; copy
-        // the record before doing either copy operation.
-        const requirement = self.type_schemes.items[scheme_idx].dispatch_requirements.items[requirement_idx];
-        if (try self.copySchemeDispatchRequirement(requirement, instantiator, skip_shared_receiver_copies)) |copy| {
+    const scheme = &self.type_schemes.items[scheme_idx];
+    if (scheme.dispatch_requirements.count != 0) scheme.requirements_copied = true;
+    // Instantiation grows the type store but not `type_schemes`.
+    var requirements = scheme.dispatch_requirements.iterator();
+    while (requirements.next()) |requirement| {
+        if (try self.copySchemeDispatchRequirement(requirement.*, instantiator, skip_shared_receiver_copies)) |copy| {
             try out.append(self.gpa, copy);
         }
     }
@@ -5274,7 +5310,8 @@ fn initAssumePrepared(
         }
 
         const constraint = types.getStaticDispatchConstraintAt(serialized_requirement.constraint_index);
-        const already_recorded = for (rehydrated_type_schemes.items[scheme_idx].dispatch_requirements.items) |existing| {
+        var recorded = rehydrated_type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        const already_recorded = while (recorded.next()) |existing| {
             if (existing.receiver_var == receiver_var and
                 existing.constraint.fn_var == constraint.fn_var and
                 existing.constraint.fn_name.eql(constraint.fn_name))
@@ -5283,7 +5320,7 @@ fn initAssumePrepared(
             }
         } else false;
         if (already_recorded) continue;
-        try rehydrated_type_schemes.items[scheme_idx].dispatch_requirements.append(gpa, .{
+        try rehydrated_type_schemes.items[scheme_idx].dispatch_requirements.append(gpa, .{ .requirement = .{
             .receiver_var = receiver_var,
             .constraint = constraint,
             .deferred_generated_codec = true,
@@ -5293,7 +5330,7 @@ fn initAssumePrepared(
                 .receiver_var = receiver_var,
                 .constraint_fn_var = constraint.fn_var,
             },
-        });
+        } });
     }
 
     // Rehydrate the durable rejection records onto their constraint callables'
@@ -5383,7 +5420,8 @@ fn initAssumePrepared(
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .scheme_relation_reachability = std.AutoHashMap(SchemeReachabilityVisit, void).init(gpa),
-        .scheme_relation_reachable_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
+        .ambiguity_relations = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
+        .boundary_relations = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
         .boundary_reach = .{ .direct = collections.EpochBitSet(Var, .unlisted).init(gpa) },
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
@@ -15760,7 +15798,8 @@ fn setInstantiatedCopyRegions(
 /// An outer receiver can ground after the defining frame released its queue.
 /// The scheme retains the exact relation that must be checked in that case.
 fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) Allocator.Error!void {
-    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+    var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+    while (requirements.next()) |requirement| {
         if (requirement.deferred_generated_codec) continue;
         if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
             self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
@@ -15788,7 +15827,7 @@ fn schemeHasEvidenceParams(self: *Self, root: Var) std.mem.Allocator.Error!bool 
 
 fn schemeHasExplicitRequirements(self: *Self, root: Var) bool {
     const scheme_idx = self.typeSchemeIndexForRoot(root) orelse return false;
-    return self.type_schemes.items[scheme_idx].dispatch_requirements.items.len != 0;
+    return self.type_schemes.items[scheme_idx].dispatch_requirements.count != 0;
 }
 
 fn recordSharedSchemeUse(
@@ -18498,7 +18537,7 @@ fn interfaceNodeIsSettled(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
     if (self.file_check.?.unpublished_relation_nodes.contains(node_idx)) return false;
     for ([_]Var{ ModuleEnv.varFrom(node_idx), declaredTypeOf(context, node_idx) }) |scheme_var| {
         const index = self.type_scheme_by_var.get(scheme_var) orelse continue;
-        if (self.type_schemes.items[index].dispatch_requirements.items.len != 0) return false;
+        if (self.type_schemes.items[index].dispatch_requirements.count != 0) return false;
     }
     return true;
 }
@@ -21223,7 +21262,7 @@ fn receiverIsPinned(self: *Self, var_: Var, by: PendingChoices.Pinned) Allocator
         const walked = self.debug_pinned_vars.by.getPtrConst(by).contains(self.types.resolveVar(var_).var_);
         if (pinned != walked) base.invariant("the index and a walk disagree on what pins a receiver", .{});
     }
-    return pinned or (by != .lambda_param and self.scheme_relation_reachable_vars.contains(self.types.resolveVar(var_).var_));
+    return pinned or (by != .lambda_param and try self.relationsReach(&self.ambiguity_relations, var_));
 }
 
 /// Collect what `askAmbiguityPins` asks about by walking every type it names.
@@ -21260,37 +21299,14 @@ pub fn lambdaParamPatterns(self: *const Self, params: CIR.Pattern.Span) []const 
 fn beginAmbiguityJudgment(self: *Self) void {
     self.ambiguity_interfaces.clearRetainingCapacity();
     self.ambiguity_facts.clearRetainingCapacity();
-    self.scheme_relation_reachability.clearRetainingCapacity();
-    self.scheme_relation_reachable_vars.clearRetainingCapacity();
+    self.beginRelationReach(&self.ambiguity_relations);
 }
 
-/// Add one scheme root: its interface, and its requirement relations to the
-/// receiver-excluded overlay.
-fn addAmbiguityRoot(self: *Self, interface_root: Var, scheme_root: Var) std.mem.Allocator.Error!void {
+/// Add one scheme root of the boundary at `boundary_rank`: its interface, and
+/// its requirement relations.
+fn addAmbiguityRoot(self: *Self, interface_root: Var, scheme_root: Var, boundary_rank: Rank) std.mem.Allocator.Error!void {
     try self.ambiguity_interfaces.append(self.gpa, interface_root);
-    try self.addSchemeRequirementRelationsToReachableSet(scheme_root);
-}
-
-/// Add the callable side of a root scheme's explicit requirements without
-/// traversing through the shared receiver. The relation is part of the
-/// published interface; the receiver and its unrelated constraint graph are
-/// not made reachable merely because the callable names it as argument zero.
-/// The walk collects into `scheme_relation_reachable_vars`—never into a
-/// plain-walk set, whose membership early-return demands closure-complete
-/// entries the receiver pruning cannot provide.
-fn addSchemeRequirementRelationsToReachableSet(
-    self: *Self,
-    scheme_root: Var,
-) Allocator.Error!void {
-    const scheme_idx = self.typeSchemeIndexForRoot(scheme_root) orelse return;
-    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
-        const receiver_root = self.types.resolveVar(requirement.receiver_var).var_;
-        try self.collectReachableVarsExcluding(
-            requirement.constraint.fn_var,
-            receiver_root,
-            &self.scheme_relation_reachable_vars,
-        );
-    }
+    try self.addSchemeRelationReach(scheme_root, boundary_rank, &self.ambiguity_relations);
 }
 
 /// The expression recorded in a constraint's provenance, or null for a
@@ -23001,7 +23017,7 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
         if (!asked) {
             self.beginAmbiguityJudgment();
             for (roots) |root| {
-                try self.addAmbiguityRoot(root.interface, root.owner);
+                try self.addAmbiguityRoot(root.interface, root.owner, env.rank());
             }
             try self.askAmbiguityPins(self.open_literal_vars_def_start, self.checked_lambda_params_def_start);
             asked = true;
@@ -23042,7 +23058,7 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
         const def_var = ModuleEnv.varFrom(def_idx);
         if (self.types.varResolvesToFunction(def_var)) {
-            try self.addAmbiguityRoot(def_var, def_var);
+            try self.addAmbiguityRoot(def_var, def_var, .outermost);
         }
     }
     try self.askAmbiguityPins(0, 0);
@@ -23668,29 +23684,20 @@ fn collectReachableVars(self: *Self, var_: Var, out: anytype) std.mem.Allocator.
     _ = try self.collectReachableVarsWithin(var_, .everything, out);
 }
 
-fn collectReachableVarsExcluding(
-    self: *Self,
-    root: Var,
-    excluded_root: Var,
-    out: anytype,
-) std.mem.Allocator.Error!void {
-    _ = try self.collectReachableVarsWithin(root, .{ .excluding = excluded_root }, out);
-}
-
 /// Where a walk of what a type reaches stops.
 const ReachLimit = union(enum) {
     everything,
-    /// At this variable.
-    excluding: Var,
     /// At the requirements on a variable that a scope enclosing the boundary
     /// at this rank owns.
     boundary: Rank,
+    /// There, and at the class of `receiver_root`.
+    relation: struct { receiver_root: Var, boundary: Rank },
     /// At the requirements on every variable.
     requirements,
 };
 
-/// `collectReachableVars` within `limit`. Returns whether a `boundary` or
-/// `requirements` limit left requirements out.
+/// `collectReachableVars` within `limit`. Returns whether the limit left
+/// requirements out.
 fn collectReachableVarsWithin(
     self: *Self,
     root: Var,
@@ -23704,11 +23711,10 @@ fn collectReachableVarsWithin(
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         switch (limit) {
-            .excluding => |excluded| {
-                const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = excluded };
-                if (self.scheme_relation_reachability.contains(visit)) continue;
-                try self.scheme_relation_reachability.put(visit, {});
-                if (resolved.isRootedAt(excluded)) continue;
+            .relation => |relation| {
+                const visit = SchemeReachabilityVisit{ .var_ = resolved.var_, .excluded_root = relation.receiver_root };
+                if ((try self.scheme_relation_reachability.getOrPut(visit)).found_existing) continue;
+                if (resolved.isRootedAt(relation.receiver_root)) continue;
             },
             .everything, .boundary, .requirements => if (out.contains(resolved.var_)) continue,
         }
@@ -23728,16 +23734,19 @@ fn collectReachableVarsWithin(
             // chain. (This is the spec's "recurse fully into arg structure".)
             .flex, .rigid => {
                 const constraints_range = contentConstraintRange(resolved.desc.content) orelse unreachable; // contentConstraintRange returns a range for flex and rigid content
-                switch (limit) {
-                    .everything, .excluding => {},
-                    .boundary => |rank| if (resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(rank)) {
-                        if (constraints_range.len() != 0) left_out = true;
-                        continue;
-                    },
-                    .requirements => {
-                        if (constraints_range.len() != 0) left_out = true;
-                        continue;
-                    },
+                const boundary: ?Rank = switch (limit) {
+                    .everything => .generalized,
+                    .boundary => |rank| rank,
+                    .relation => |relation| relation.boundary,
+                    .requirements => null,
+                };
+                const enclosing = if (boundary) |rank|
+                    resolved.desc.rank != .generalized and @backingInt(resolved.desc.rank) < @backingInt(rank)
+                else
+                    true;
+                if (enclosing) {
+                    if (constraints_range.len() != 0) left_out = true;
+                    continue;
                 }
                 for (self.types.sliceStaticDispatchConstraints(constraints_range)) |constraint| {
                     try pending.append(self.gpa, constraint.fn_var);
@@ -23843,6 +23852,79 @@ fn interfaceReaches(self: *Self, reach: *InterfaceReach, var_: Var) Allocator.Er
         if (reached != walked.contains(root)) base.invariant("the index and a walk disagree on what an interface reaches", .{});
     }
     return reached;
+}
+
+/// What the requirement relations of schemes at a boundary reach: each from its
+/// callable, through the signatures of the requirements on the variables it
+/// reaches, but not through its own receiver. The relation is part of the
+/// published interface, but the receiver and its unrelated requirements are not
+/// reached merely because the callable names it as argument zero.
+///
+/// As for an `InterfaceReach`, the walk stops at the requirements on an
+/// enclosing scope's variables.
+const RelationReach = struct {
+    direct: collections.EpochBitSet(Var, .unlisted),
+    left_out: bool = false,
+    relations: std.ArrayListUnmanaged(PendingChoices.Relation) = .empty,
+    /// The question that asks the index about `relations`
+    /// (`PendingChoices.askRelations`), or zero before the first.
+    question: u32 = 0,
+
+    /// Free everything it holds.
+    pub fn deinit(self: *RelationReach, gpa: Allocator) void {
+        self.direct.deinit();
+        self.relations.deinit(gpa);
+    }
+};
+
+fn beginRelationReach(self: *Self, reach: *RelationReach) void {
+    reach.direct.clearRetainingCapacity();
+    reach.left_out = false;
+    reach.question = 0;
+    reach.relations.clearRetainingCapacity();
+    if (self.scheme_relation_reachability.count() != 0) self.scheme_relation_reachability.clearRetainingCapacity();
+}
+
+/// Add to `reach` the requirement relations of the scheme of `scheme_root`,
+/// which the boundary at `boundary_rank` generalizes.
+fn addSchemeRelationReach(self: *Self, scheme_root: Var, boundary_rank: Rank, reach: *RelationReach) Allocator.Error!void {
+    const scheme_idx = self.typeSchemeIndexForRoot(scheme_root) orelse return;
+    var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+    while (requirements.next()) |requirement| {
+        const relation: PendingChoices.Relation = .{ .receiver_var = requirement.receiver_var, .fn_var = requirement.constraint.fn_var };
+        try reach.relations.append(self.gpa, relation);
+        const receiver_root = self.types.resolveVar(relation.receiver_var).var_;
+        if (try self.collectReachableVarsWithin(relation.fn_var, .{ .relation = .{ .receiver_root = receiver_root, .boundary = boundary_rank } }, &reach.direct)) reach.left_out = true;
+    }
+}
+
+/// Whether one of the relations of `reach` reaches `var_`.
+fn relationsReach(self: *Self, reach: *RelationReach, var_: Var) Allocator.Error!bool {
+    const root = self.types.resolveVar(var_).var_;
+    if (reach.direct.contains(root)) return true;
+    if (!reach.left_out) return false;
+    if (!self.pending_choices.answersRelations(self.types, reach.question)) reach.question = try self.pending_choices.askRelations(self, reach.relations.items);
+    const reached = try self.pending_choices.relationsReach(self, root);
+    if (builtin.mode == .debug and self.pending_choices.holds(self.types, root)) {
+        const visits = self.test_reachable_visits;
+        defer self.test_reachable_visits = visits;
+        var walked = self.reach_marks.acquire();
+        defer self.reach_marks.release(&walked);
+        self.scheme_relation_reachability.clearRetainingCapacity();
+        for (reach.relations.items) |relation| {
+            const receiver_root = self.types.resolveVar(relation.receiver_var).var_;
+            _ = try self.collectReachableVarsWithin(relation.fn_var, .{ .relation = .{ .receiver_root = receiver_root, .boundary = .generalized } }, &walked);
+        }
+        if (reached != walked.contains(root)) base.invariant("the index and a walk disagree on what requirement relations reach", .{});
+    }
+    return reached;
+}
+
+/// Whether the interfaces of the boundary being closed, or the requirement
+/// relations of its schemes, reach `var_` (`collectBoundaryReachableVars`).
+fn boundaryReaches(self: *Self, var_: Var) Allocator.Error!bool {
+    if (self.boundary_relations.direct.contains(self.types.resolveVar(var_).var_)) return true;
+    return try self.interfaceReaches(&self.boundary_reach, var_) or try self.relationsReach(&self.boundary_relations, var_);
 }
 
 fn collectDataReachableVars(self: *Self, root: Var, out: anytype) std.mem.Allocator.Error!void {
@@ -51826,7 +51908,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     // signature-reachable too, so its literal also stays open; the
                     // thunk simply generalizes as a polymorphic function (see
                     // `reportPolymorphicTopLevelValues`).
-                    if (try self.interfaceReaches(&self.boundary_reach, resolved.var_)) continue;
+                    if (try self.boundaryReaches(resolved.var_)) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
                     try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
@@ -52103,7 +52185,7 @@ fn boundaryDefaultLeaksIntoSignature(self: *Self, literal_var: Var) std.mem.Allo
             if (self.types.callableHasRoot(constraint.fn_var, leak_var.*)) continue :leak;
         }
         if (self.isReceiverCopyCallable(resolved.var_, leak_var.*)) continue;
-        if (try self.interfaceReaches(&self.boundary_reach, leak_var.*)) return true;
+        if (try self.boundaryReaches(leak_var.*)) return true;
     }
     return false;
 }
@@ -52253,23 +52335,58 @@ const NestedSchemes = struct {
 
 /// A scheme recorded as holding a requirement, linked to the next one holding
 /// a requirement of the same callable.
-const SchemeRequirementHolder = struct { scheme_root: Var, next: collections.OptionalU32 };
+///
+/// `place` is where the scheme's list has the requirement, while the
+/// requirement's own `holder` is this entry.
+const SchemeRequirementHolder = struct { scheme_root: Var, place: u32, next: collections.OptionalU32 };
 
 fn addSchemeRequirement(self: *Self, scheme_idx: usize, requirement: SchemeDispatchRequirement) Allocator.Error!void {
     const scheme = &self.type_schemes.items[scheme_idx];
-    try scheme.dispatch_requirements.append(self.gpa, requirement);
     const fn_var = requirement.constraint.fn_var;
-    try self.noteSchemeRequirementHolder(scheme.root_var, fn_var);
+    const holder = try collections.nextBiasedId(self.scheme_requirement_holder_links.items.len);
+    const holders = try self.scheme_requirement_holders.getOrPutValue(self.gpa, fn_var, .none);
+    try self.scheme_requirement_holder_links.append(self.gpa, .{
+        .scheme_root = scheme.root_var,
+        .place = @intCast(scheme.dispatch_requirements.places.items.len),
+        .next = holders.value_ptr.*,
+    });
+    holders.value_ptr.* = .some(holder);
+    try scheme.dispatch_requirements.append(self.gpa, .{ .requirement = requirement, .holder = .some(holder) });
     if (self.settled_static_dispatch_constraint_fns.contains(fn_var) or self.staticDispatchConstraintIsInactive(requirement.constraint)) {
         try self.unretired_requirement_fns.append(self.gpa, fn_var);
     }
 }
 
-fn noteSchemeRequirementHolder(self: *Self, scheme_root: Var, fn_var: Var) Allocator.Error!void {
-    const link = try collections.nextBiasedId(self.scheme_requirement_holder_links.items.len);
-    const holders = try self.scheme_requirement_holders.getOrPutValue(self.gpa, fn_var, .none);
-    try self.scheme_requirement_holder_links.append(self.gpa, .{ .scheme_root = scheme_root, .next = holders.value_ptr.* });
-    holders.value_ptr.* = .some(link);
+/// Move the requirement a scheme has at `read` to `write.*`, for a pass over
+/// the scheme's requirements that keeps some of them and ends with
+/// `endSchemeRequirements`.
+fn keepSchemeRequirement(self: *Self, scheme_idx: usize, write: *usize, read: usize) void {
+    const places = self.type_schemes.items[scheme_idx].dispatch_requirements.places.items;
+    places[write.*] = places[read];
+    if (places[read].holder.get()) |holder| self.scheme_requirement_holder_links.items[holder].place = @intCast(write.*);
+    write.* += 1;
+}
+
+fn endSchemeRequirements(self: *Self, scheme_idx: usize, write: usize) void {
+    const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+    requirements.places.shrinkRetainingCapacity(write);
+    requirements.count = write;
+}
+
+/// Take the requirement at `place` out of a scheme's list.
+fn takeOutSchemeRequirement(self: *Self, scheme_idx: usize, place: usize) void {
+    const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+    requirements.places.items[place].empty = true;
+    requirements.count -= 1;
+    if (requirements.count * 2 >= requirements.places.items.len) return;
+    // More places are empty than not, so this looks at fewer than two for each
+    // one it frees.
+    if (builtin.is_test) self.test_scheme_retirement_visits += 2 * (requirements.places.items.len - requirements.count);
+    var write: usize = 0;
+    for (0..requirements.places.items.len) |read| {
+        if (!requirements.places.items[read].empty) self.keepSchemeRequirement(scheme_idx, &write, read);
+    }
+    self.endSchemeRequirements(scheme_idx, write);
 }
 
 /// Record that the relation of the callable `fn_var` was consumed.
@@ -52348,15 +52465,17 @@ fn typeSchemeRequirementIndex(
     constraint: StaticDispatchConstraint,
 ) Allocator.Error!?usize {
     const positions = &self.scheme_requirement_positions;
-    const requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.items;
-    for (requirements[positions.known..], positions.known..) |requirement, index| {
+    const places = self.type_schemes.items[scheme_idx].dispatch_requirements.places.items;
+    for (places[positions.known..], positions.known..) |place, index| {
+        if (place.empty) continue;
+        const requirement = &place.requirement;
         const known = try positions.by_relation.getOrPut(self.gpa, SchemeRequirementPositions.relationOf(self.types, requirement.receiver_var, requirement.constraint));
         if (!known.found_existing) known.value_ptr.* = @intCast(index);
     }
-    positions.known = requirements.len;
+    positions.known = places.len;
     const found = positions.by_relation.get(SchemeRequirementPositions.relationOf(self.types, receiver_var, constraint)) orelse return null;
     if (builtin.mode == .debug) {
-        const requirement = requirements[found];
+        const requirement = &places[found].requirement;
         std.debug.assert(self.types.sameClass(requirement.receiver_var, receiver_var) and self.types.sameCallable(requirement.constraint.fn_var, constraint.fn_var));
     }
     return found;
@@ -52457,7 +52576,7 @@ fn generalizedIdentityVars(self: *Self, var_: Var, value: ?Var, env: *Env) Alloc
 /// enclosed lambdas have not already walked.
 fn generalizedSchemeHasDeduplicationWork(self: *Self, scheme_var: Var) Allocator.Error!bool {
     if (self.typeSchemeIndexForRoot(scheme_var)) |scheme_idx| {
-        if (self.type_schemes.items[scheme_idx].dispatch_requirements.items.len > 1) return true;
+        if (self.type_schemes.items[scheme_idx].dispatch_requirements.count > 1) return true;
     }
     if (try self.structureWalkFinds(&.{scheme_var}, .deduplication_work)) return true;
     var reached = self.scratch_row_label_seen.keyIterator();
@@ -52656,7 +52775,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         if (constraints.len() > 1) break true;
     } else false;
     const has_scheme_candidates = if (self.typeSchemeIndexForRoot(scheme_var)) |scheme_idx|
-        self.type_schemes.items[scheme_idx].dispatch_requirements.items.len > 1
+        self.type_schemes.items[scheme_idx].dispatch_requirements.count > 1
     else
         false;
     if (!has_receiver_candidates and !has_scheme_candidates) return;
@@ -52772,21 +52891,22 @@ fn deduplicateGeneralizedDispatchRequirements(
     }
 
     const scheme_idx = self.typeSchemeIndexForRoot(scheme_var) orelse return;
-    if (self.type_schemes.items[scheme_idx].dispatch_requirements.items.len <= 1) return;
+    if (self.type_schemes.items[scheme_idx].dispatch_requirements.count <= 1) return;
 
     const seen = &scratch.seen;
-    try seen.ensureTotalCapacity(self.gpa, @intCast(self.type_schemes.items[scheme_idx].dispatch_requirements.items.len));
+    try seen.ensureTotalCapacity(self.gpa, @intCast(self.type_schemes.items[scheme_idx].dispatch_requirements.count));
 
     var write: usize = 0;
     var read: usize = 0;
-    while (read < self.type_schemes.items[scheme_idx].dispatch_requirements.items.len) : (read += 1) {
-        const requirement = self.type_schemes.items[scheme_idx].dispatch_requirements.items[read];
+    while (read < self.type_schemes.items[scheme_idx].dispatch_requirements.places.items.len) : (read += 1) {
+        const place = self.type_schemes.items[scheme_idx].dispatch_requirements.places.items[read];
+        if (place.empty) continue;
+        const requirement = place.requirement;
         if (builtin.is_test) self.test_deduplication_visits += 1;
         // Literal metadata participates in defaulting and is intentionally
         // aggregated by the literal-specific path, not this method-target pass.
         if (requirement.constraint.origin == .from_literal) {
-            self.type_schemes.items[scheme_idx].dispatch_requirements.items[write] = requirement;
-            write += 1;
+            self.keepSchemeRequirement(scheme_idx, &write, read);
             continue;
         }
 
@@ -52803,7 +52923,7 @@ fn deduplicateGeneralizedDispatchRequirements(
                 try self.mergeEquivalentGeneralizedCallables(entry.value_ptr.fn_var, requirement.constraint.fn_var, &scratch, env);
             if (same_callable) {
                 try self.recordDeduplicatedDispatchRelation(requirement.constraint.fn_var, entry.value_ptr.fn_var);
-                const retained = &self.type_schemes.items[scheme_idx].dispatch_requirements.items[entry.value_ptr.write_index];
+                const retained = &self.type_schemes.items[scheme_idx].dispatch_requirements.places.items[entry.value_ptr.write_index].requirement;
                 retained.deferred_generated_codec = retained.deferred_generated_codec or requirement.deferred_generated_codec;
                 retained.pristine_codec_is_scheme_only = retained.pristine_codec_is_scheme_only or requirement.pristine_codec_is_scheme_only;
                 retained.validates_final_instance = retained.validates_final_instance or requirement.validates_final_instance;
@@ -52815,10 +52935,9 @@ fn deduplicateGeneralizedDispatchRequirements(
                 .write_index = write,
             };
         }
-        self.type_schemes.items[scheme_idx].dispatch_requirements.items[write] = requirement;
-        write += 1;
+        self.keepSchemeRequirement(scheme_idx, &write, read);
     }
-    self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
+    self.endSchemeRequirements(scheme_idx, write);
 }
 
 test "row union normalization relates repeated labels and omits outer copies" {
@@ -52949,7 +53068,7 @@ test "issue 11350 singleton dispatch requirements need no deduplication scratch"
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expectEqual(attached_count, contentConstraintRange(checker.types.resolveVar(root).desc.content).?.len());
             if (checker.typeSchemeIndexForRoot(root)) |scheme_idx| {
-                try std.testing.expectEqual(side_table_case - 1, checker.type_schemes.items[scheme_idx].dispatch_requirements.items.len);
+                try std.testing.expectEqual(side_table_case - 1, checker.type_schemes.items[scheme_idx].dispatch_requirements.count);
             }
         }
     }
@@ -53330,7 +53449,8 @@ fn nestedTemplatesThatEscape(self: *Self, roots: []const BoundaryRoot, rank: Ran
 /// Add the callable of each requirement of a scheme, and the creation template
 /// of each quantified one.
 fn appendHeldTemplates(self: *Self, scheme_idx: usize, templates: *collections.DenseMap(Var, void)) Allocator.Error!void {
-    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+    var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+    while (requirements.next()) |requirement| {
         const fn_var = self.types.resolveVar(requirement.constraint.fn_var);
         try templates.put(fn_var.var_, {});
         if (fn_var.desc.rank == .generalized) try templates.put(self.types.resolveVar(requirement.structural_origin.constraint_fn_var).var_, {});
@@ -53500,8 +53620,9 @@ fn collectSameMethodCopies(
     out.clearRetainingCapacity();
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
-            try self.appendSameMethodCopy(requirement, rank, out);
+        var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
+            try self.appendSameMethodCopy(requirement.*, rank, out);
         }
     }
 }
@@ -53749,47 +53870,62 @@ fn retireResolvedTypeSchemeRequirements(self: *Self) Allocator.Error!void {
     self.retired_rejection_changes = rejection_changes;
     self.rejected_dispatch_derived = false;
 
-    const retiring = &self.scratch_retiring_schemes;
-    retiring.clearRetainingCapacity();
+    // The schemes that may have no requirement left.
+    const emptied = &self.scratch_retiring_schemes;
+    emptied.clearRetainingCapacity();
     if (rejected) {
-        try retiring.ensureUnusedCapacity(self.gpa, self.type_schemes.items.len);
-        for (0..self.type_schemes.items.len) |scheme_idx| retiring.appendAssumeCapacity(@intCast(scheme_idx));
+        for (0..self.type_schemes.items.len) |scheme_idx| {
+            const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+            var write: usize = 0;
+            for (0..requirements.places.items.len) |read| {
+                if (builtin.is_test) self.test_scheme_retirement_visits += 1;
+                if (requirements.places.items[read].empty) continue;
+                if (!try self.schemeRequirementRetires(scheme_idx, read)) self.keepSchemeRequirement(scheme_idx, &write, read);
+            }
+            self.endSchemeRequirements(scheme_idx, write);
+            if (write == 0) try emptied.append(self.gpa, @intCast(scheme_idx));
+        }
     } else for (self.unretired_requirement_fns.items) |fn_var| {
-        var holder = self.scheme_requirement_holders.get(fn_var) orelse .none;
-        while (holder.get()) |link| {
-            holder = self.scheme_requirement_holder_links.items[link].next;
-            const scheme_idx = self.typeSchemeIndexForRoot(self.scheme_requirement_holder_links.items[link].scheme_root) orelse continue;
-            try retiring.append(self.gpa, @intCast(scheme_idx));
+        var next = self.scheme_requirement_holders.get(fn_var) orelse .none;
+        while (next.get()) |link| {
+            if (builtin.is_test) self.test_scheme_retirement_visits += 1;
+            const holder = self.scheme_requirement_holder_links.items[link];
+            next = holder.next;
+            const scheme_idx = self.typeSchemeIndexForRoot(holder.scheme_root) orelse continue;
+            const requirements = &self.type_schemes.items[scheme_idx].dispatch_requirements;
+            if (holder.place >= requirements.places.items.len) continue;
+            const place = &requirements.places.items[holder.place];
+            if (place.empty or !std.meta.eql(place.holder, .some(link))) continue;
+            if (!try self.schemeRequirementRetires(scheme_idx, holder.place)) continue;
+            self.takeOutSchemeRequirement(scheme_idx, holder.place);
+            if (requirements.count == 0) try emptied.append(self.gpa, @intCast(scheme_idx));
         }
     }
     self.unretired_requirement_fns.clearRetainingCapacity();
 
-    var schemes: RetiringSchemes = .init(retiring);
-    while (schemes.next()) |scheme_idx| {
-        const scheme = &self.type_schemes.items[scheme_idx];
-        std.debug.assert(self.type_scheme_by_var.get(scheme.root_var) == @as(?u32, @intCast(scheme_idx)));
-
-        var write: usize = 0;
-        for (scheme.dispatch_requirements.items) |requirement| {
-            if (builtin.is_test) self.test_scheme_retirement_visits += 1;
-            const verdict = self.requirementRetirement(requirement);
-            if (verdict == .kept) {
-                scheme.dispatch_requirements.items[write] = requirement;
-                write += 1;
-            } else if (verdict == .settled and scheme.requirements_copied) {
-                try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var);
-            }
-        }
-        scheme.dispatch_requirements.shrinkRetainingCapacity(write);
-        if (write == 0) schemes.remove(self, scheme_idx);
-    }
+    var schemes: RetiringSchemes = .init(emptied);
+    while (schemes.next()) |scheme_idx| schemes.remove(self, scheme_idx);
     if (builtin.mode == .debug) {
         for (self.type_schemes.items) |scheme| {
-            for (scheme.dispatch_requirements.items) |requirement| {
-                if (self.requirementRetirement(requirement) != .kept) base.invariant("retirement left a requirement whose relation was consumed or rejected", .{});
+            var requirements = scheme.dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
+                if (self.requirementRetirement(requirement.*) != .kept) base.invariant("retirement left a requirement whose relation was consumed or rejected", .{});
             }
         }
     }
+}
+
+/// Whether the requirement a scheme has at `place` retires, noting one that
+/// settled after a use copied it.
+fn schemeRequirementRetires(self: *Self, scheme_idx: usize, place: usize) Allocator.Error!bool {
+    const scheme = &self.type_schemes.items[scheme_idx];
+    const requirement = scheme.dispatch_requirements.places.items[place].requirement;
+    switch (self.requirementRetirement(requirement)) {
+        .kept => return false,
+        .rejected => {},
+        .settled => if (scheme.requirements_copied) try self.late_settled_scheme_requirements.append(self.gpa, requirement.constraint.fn_var),
+    }
+    return true;
 }
 
 const RequirementRetirement = enum { kept, settled, rejected };
@@ -53929,7 +54065,8 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
         // requirement changes a type.
         const scheme = &self.type_schemes.items[scheme_idx];
         if (try self.interfaceReaches(&reach, scheme.root_var)) try reach.direct.insert(self.types.resolveVar(scheme.root_var).var_);
-        for (scheme.dispatch_requirements.items) |requirement| {
+        var requirements = scheme.dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
             const receiver = self.types.resolveVar(requirement.receiver_var);
             if (receiver.desc.rank == .generalized and try self.interfaceReaches(&reach, receiver.var_)) try reach.direct.insert(receiver.var_);
         }
@@ -53965,10 +54102,11 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // Evidence for the binding's body reads that variable as a
             // parameter of the binding's scheme, found through the
             // published requirement, and each use substitutes it.
-            for (scheme.dispatch_requirements.items) |requirement| {
+            var requirements = scheme.dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
                 if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
-                if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement))
-                    try self.publishBindingSchemeCodecRequirement(scheme, requirement, &self.retired_binding_scheme_codec_requirements);
+                if (requirement.deferred_generated_codec or try self.requirementReachesUnrootedSchemeVar(scheme.root_var, requirement.*))
+                    try self.publishBindingSchemeCodecRequirement(scheme, requirement.*, &self.retired_binding_scheme_codec_requirements);
             }
             schemes.remove(self, scheme_idx);
             continue;
@@ -53984,11 +54122,12 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
         // never assumed stable across it.
         var write: usize = 0;
         var read: usize = 0;
-        while (read < self.type_schemes.items[scheme_idx].dispatch_requirements.items.len) : (read += 1) {
-            const requirement = self.type_schemes.items[scheme_idx].dispatch_requirements.items[read];
+        while (read < self.type_schemes.items[scheme_idx].dispatch_requirements.places.items.len) : (read += 1) {
+            const place = self.type_schemes.items[scheme_idx].dispatch_requirements.places.items[read];
+            if (place.empty) continue;
+            const requirement = place.requirement;
             if (requirement.deferred_generated_codec) {
-                self.type_schemes.items[scheme_idx].dispatch_requirements.items[write] = requirement;
-                write += 1;
+                self.keepSchemeRequirement(scheme_idx, &write, read);
                 continue;
             }
             // A copy the boundary attached to its receiver in place of the
@@ -54005,10 +54144,9 @@ fn retireStructurallyPublishedTypeSchemeRequirements(
             // callable the unifier cannot establish as equal stays an
             // explicit requirement.
             if (structurally_published and try self.retiredRequirementCallableUnified(requirement, env)) continue;
-            self.type_schemes.items[scheme_idx].dispatch_requirements.items[write] = requirement;
-            write += 1;
+            self.keepSchemeRequirement(scheme_idx, &write, read);
         }
-        self.type_schemes.items[scheme_idx].dispatch_requirements.shrinkRetainingCapacity(write);
+        self.endSchemeRequirements(scheme_idx, write);
         if (write == 0) schemes.remove(self, scheme_idx);
     }
 }
@@ -54026,11 +54164,15 @@ fn debugAssertSchemesOutsideBoundaryKeep(self: *Self, roots: []const BoundaryRoo
         if (among) continue;
         const retires = if (!published_vars.contains(self.types.resolveVar(scheme.root_var).var_))
             std.meta.eql(scheme.capture_group_index, self.currentGroupIndex()) and @backingInt(scheme.capture_rank) > @backingInt(env.rank())
-        else for (scheme.dispatch_requirements.items) |requirement| {
-            if (requirement.deferred_generated_codec) continue;
-            if (self.requirementCallableIsAttached(requirement, &published_vars) or
-                self.requirementHasPublishedStructuralOrigin(requirement, &published_vars)) break true;
-        } else false;
+        else retires: {
+            var requirements = scheme.dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
+                if (requirement.deferred_generated_codec) continue;
+                if (self.requirementCallableIsAttached(requirement.*, &published_vars) or
+                    self.requirementHasPublishedStructuralOrigin(requirement.*, &published_vars)) break :retires true;
+            }
+            break :retires false;
+        };
         if (retires) base.invariant("a boundary would retire a scheme captured outside it", .{});
     }
 }
@@ -54130,11 +54272,12 @@ fn finalizeTypeSchemeRequirementsAtCheckedBoundary(self: *Self) Allocator.Error!
 
     for (self.type_schemes.items) |scheme| {
         const scheme_is_err = self.types.resolveVar(scheme.root_var).desc.content == .err;
-        for (scheme.dispatch_requirements.items) |requirement| {
+        var requirements = scheme.dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
             if (self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
 
             if (requirement.deferred_generated_codec) {
-                try self.publishBindingSchemeCodecRequirement(&scheme, requirement, &published);
+                try self.publishBindingSchemeCodecRequirement(&scheme, requirement.*, &published);
                 continue;
             }
 
@@ -54217,7 +54360,8 @@ fn retireNonGeneralizedTypeSchemes(self: *Self, roots: []const BoundaryRoot) All
         if (self.isBindingSchemeVar(scheme.root_var)) continue;
         // Recording a candidate never adds or removes a scheme, so the index
         // and the requirements list stay valid across the loop.
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+        var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
             // The relation moves outward unchanged, so it keeps the
             // expression a rejection poisons.
             try self.recordSchemeRequirementCandidate(
@@ -54242,7 +54386,8 @@ fn activateSchemeDeferredCodecConstraints(
 ) Allocator.Error!void {
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
+        var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
             // A relation still parked for finalization that reaches this
             // scheme's quantified variables is a template too: validating it
             // in place would rewrite variables its uses already copied.
@@ -54636,7 +54781,7 @@ fn captureSchemeDispatchRequirements(
             // lookup state.
             const scheme_idx = if (self.typeSchemeIndexForRoot(root.owner)) |existing_scheme_idx| blk: {
                 if (try self.typeSchemeRequirementIndex(existing_scheme_idx, candidate.receiver_var, candidate.constraint)) |requirement_idx| {
-                    const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.items[requirement_idx];
+                    const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.places.items[requirement_idx].requirement;
                     existing.deferred_generated_codec = existing.deferred_generated_codec or scheme_codec;
                     existing.pristine_codec_is_scheme_only = existing.pristine_codec_is_scheme_only or unresolved_codec;
                     continue;
@@ -54703,8 +54848,9 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
     defer shared.deinit(self.gpa);
     for (roots) |root| {
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
-            try shared.append(self.gpa, .{ .requirement = requirement, .linked = @intCast(shared.items.len) });
+        var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
+            try shared.append(self.gpa, .{ .requirement = requirement.*, .linked = @intCast(shared.items.len) });
         }
     }
     if (shared.items.len == 0) return;
@@ -54743,7 +54889,8 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
         self.scheme_requirement_positions.begin();
         held.clearRetainingCapacity();
         if (self.typeSchemeIndexForRoot(root.owner)) |scheme_idx| {
-            for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+            var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
                 try held.put(self.gpa, self.types.resolveVar(requirement.constraint.fn_var).var_, {});
             }
         }
@@ -54771,17 +54918,6 @@ fn isQuantifiedVar(self: *const Self, var_: Var) bool {
         .flex, .rigid => resolved.desc.rank == .generalized,
         .alias, .structure, .field_presence, .err => false,
     };
-}
-
-fn addSchemeDispatchRequirementsToBoundaryReachability(
-    self: *Self,
-    roots: []const BoundaryRoot,
-) Allocator.Error!void {
-    self.scheme_relation_reachability.clearRetainingCapacity();
-    self.scheme_relation_reachable_vars.clearRetainingCapacity();
-    for (roots) |root| {
-        try self.addSchemeRequirementRelationsToReachableSet(root.owner);
-    }
 }
 
 fn assertSchemeRequirementBoundaryQuiescent(self: *const Self, roots: []const BoundaryRoot) void {
@@ -55061,7 +55197,7 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
         .none => false,
         .gated => resolved.desc.rank == rank and
             self.varLiteralKind(resolved.var_) != null and
-            !try self.interfaceReaches(&self.boundary_reach, resolved.var_),
+            !try self.boundaryReaches(resolved.var_),
     };
 }
 
@@ -55082,8 +55218,8 @@ fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
 }
 
 /// The reachable closure of every def root at this boundary (recursing into
-/// `where`-constraint signatures), plus the receiver-excluded overlay of the
-/// roots' scheme requirement relations, into `boundary_reach`. A
+/// `where`-constraint signatures), into `boundary_reach`, and what the roots'
+/// scheme requirement relations reach, into `boundary_relations`. A
 /// recursive group generalizes as one unit, so all members' roots seed the
 /// same protection set. Recursive references need no special seeding: the
 /// binding-group recursion rule unifies them with the member's in-flight type
@@ -55091,15 +55227,8 @@ fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
 /// reachable from the member's root.
 fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot, env: *const Env) std.mem.Allocator.Error!void {
     try self.collectInterfaceReach(roots, &self.boundary_reach, env.rank());
-    try self.addSchemeDispatchRequirementsToBoundaryReachability(roots);
-
-    // Every plain walk into the boundary set is done; fold in the
-    // receiver-excluded relation overlay for the membership-only consumers
-    // (defaulting protection and leak detection).
-    var relation_iter = self.scheme_relation_reachable_vars.keyIterator();
-    while (relation_iter.next()) |var_| {
-        try self.boundary_reach.direct.insert(var_.*);
-    }
+    self.beginRelationReach(&self.boundary_relations);
+    for (roots) |root| try self.addSchemeRelationReach(root.owner, env.rank(), &self.boundary_relations);
 }
 
 /// Relate the requirements this boundary generalizes: each receiver's
@@ -55392,7 +55521,8 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
     while (true) {
         var appended = false;
         for (self.type_schemes.items) |scheme| {
-            for (scheme.dispatch_requirements.items) |requirement| {
+            var requirements = scheme.dispatch_requirements.iterator();
+            while (requirements.next()) |requirement| {
                 if (requirement.pristine_codec_is_scheme_only) continue;
                 if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
                     self.staticDispatchConstraintIsInactive(requirement.constraint))
@@ -58821,7 +58951,8 @@ fn appendLocalSchemeMintNames(
 ) Allocator.Error!void {
     self.scratch_method_mint_requirements.clearRetainingCapacity();
     if (self.typeSchemeIndexForRoot(root)) |scheme_idx| {
-        for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
+        var requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.iterator();
+        while (requirements.next()) |requirement| {
             try self.scratch_method_mint_requirements.append(self.gpa, .{
                 .receiver = requirement.receiver_var,
                 .constraint = requirement.constraint,
@@ -68437,7 +68568,7 @@ test "issue 11444: complete imported schemes share a cache and roll back with th
         const scheme_idx = checker.typeSchemeIndexForRoot(method).?;
         try std.testing.expectEqual(
             source.module_env.bindingSchemeCodecRequirementsForNode(nodes[0]).len,
-            checker.type_schemes.items[scheme_idx].dispatch_requirements.items.len,
+            checker.type_schemes.items[scheme_idx].dispatch_requirements.count,
         );
 
         // Exercise method-first lookup too, followed by an ordinary hit.

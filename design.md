@@ -16279,7 +16279,7 @@ An argument of a type alias that the alias's backing does not mention is no
 part of the type for a caller, so it pins nothing.
 
 A boundary asks the same of its own interface alone: whether it reaches a
-literal, which then stays open (`Check.boundary_reach`), and whether it reaches
+literal, which then stays open (`Check.boundaryReaches`), and whether it reaches
 a nested definition's type or a receiver, which decides what that definition's
 scheme keeps. It walks its interface forward, and through the requirements on
 the variables it owns, but stops at a receiver of an enclosing scope, whose
@@ -16290,6 +16290,23 @@ requirements is asked the same way, from the requirement's callable
 (`Check.requirementReachesUnrootedSchemeVar`): the callable is quantified when
 it mentions a quantified variable, and the type reaches it only through a
 requirement that then reaches everything it mentions.
+
+A scheme's requirements are part of its interface, so what their callables
+reach is pinned and stays open too. The receiver of such a requirement usually
+belongs to an enclosing scope, and its other requirements are not reached
+merely because the callable names it, so what a requirement reaches is what its
+callable reaches without passing through its own receiver. The forward walk
+stops at enclosing receivers here as well, and the index answers the rest
+(`Check.relationsReach`). Requirements with different receivers can disagree on
+what they reach, but only about a variable that they reach through each other's
+receivers. So the index first asks whether any of them reaches the variable
+around every receiver, then whether any reaches it at all, and asks for the
+requirements of each receiver on their own only when the first answer is no and
+the second is yes.
+
+Entries of a class's list that no such question follows, such as an
+instantiation's pending copies, come after the ones it does, so many uses of a
+nested definition cost its siblings' judgments nothing.
 
 Debug builds check each answer against a walk forward from everything that
 pins (`Check.debugWalkPins`).
@@ -17662,7 +17679,7 @@ without consulting any use.
 
 An interpolation whose target this boundary's literal defaulting decides is not
 related there: a receiver of the boundary's rank that no root's interface
-reaches (`Check.boundary_reach`) defaults, and each of its interpolations is
+reaches (`Check.boundaryReaches`) defaults, and each of its interpolations is
 then discharged against the default on its own, exactly as when the target was
 decided before the boundary. Relating parts there would let one value retype
 another, and relating the receiver's interpolations into one requirement

@@ -159,6 +159,10 @@ const Node = struct {
     /// class, so those are in a list of their own, `own_reached_by`. One in
     /// `reached_by` whose receiver came to be this class goes there when a
     /// question meets it.
+    ///
+    /// The ones `pins` asks about, which reach the class directly from another
+    /// class's constraint, come before the others in `reached_by`, so that
+    /// question does not read the others.
     reached_by: Chain = .{},
     own_reached_by: Chain = .{},
     params: Chain = .{},
@@ -198,8 +202,9 @@ const Node = struct {
 const Chain = struct { first: OptionalU32 = .none, last: OptionalU32 = .none, count: u32 = 0 };
 
 /// A choice that reaches a class. It does so `directly` unless it reaches the
-/// class through nothing but arguments of aliases.
-const Reach = struct { choice: ChoiceIdx, next: OptionalU32, directly: bool };
+/// class through nothing but arguments of aliases. One is `superseded` when
+/// another entry of the class's list records the same choice.
+const Reach = struct { choice: ChoiceIdx, next: OptionalU32, directly: bool, superseded: bool = false };
 const Step = struct { var_: Var, choice: ChoiceIdx, directly: bool = true };
 const Join = struct { node: NodeIdx, choice: ChoiceIdx, directly: bool };
 const Frame = struct { node: NodeIdx, previous: OptionalU32 = .none, next: OptionalU32 };
@@ -243,6 +248,20 @@ rounds: [2]u32 = @splat(1),
 pin_question: u32 = 0,
 first_literal: usize = 0,
 first_lambda: usize = 0,
+/// How often the index has taken in changed classes, and the count the last
+/// question of each kind was asked at.
+class_changes: u32 = 0,
+pins_asked_at: u32 = 0,
+relations_asked_at: u32 = 0,
+/// The last question about what requirement relations reach (`askRelations`).
+relation_question: u32 = 0,
+/// The relations' receivers, each once, and the index of each.
+relation_receivers: std.ArrayListUnmanaged(Var) = .empty,
+relation_receiver_index: std.AutoHashMapUnmanaged(ClassIdx, u32) = .empty,
+/// The classes the relations' own types reach, for the relations of each
+/// receiver and for all of them.
+relation_sources: std.AutoHashMapUnmanaged(RelationNode, void) = .empty,
+relation_answers: std.AutoHashMapUnmanaged(RelationNode, bool) = .empty,
 /// The names that make a requirement a literal's conversion.
 literal_idents: ?literal_defaulting.LiteralMethodIdents = null,
 /// How many recorded facts the index has read or written.
@@ -263,6 +282,10 @@ pub fn deinit(self: *PendingChoices, gpa: Allocator) void {
     self.changed_nodes.deinit(gpa);
     self.frames.deinit(gpa);
     self.parts.deinit(gpa);
+    self.relation_receivers.deinit(gpa);
+    self.relation_receiver_index.deinit(gpa);
+    self.relation_sources.deinit(gpa);
+    self.relation_answers.deinit(gpa);
     self.literals_taken.gaps.deinit(gpa);
     self.lambdas_taken.gaps.deinit(gpa);
 }
@@ -502,6 +525,7 @@ pub fn releaseParked(self: *PendingChoices) void {
 fn takeClassEvents(self: *PendingChoices, gpa: Allocator, store: *Store) Allocator.Error!void {
     const events = store.classEvents(.method_choices);
     if (events.len == 0) return;
+    self.class_changes += 1;
     for (events) |event| {
         self.work();
         switch (event) {
@@ -595,7 +619,7 @@ fn joinNodes(self: *PendingChoices, gpa: Allocator, from: ClassIdx, into: ClassI
             self.work();
             const reach = self.reaches.items[index];
             next = reach.next;
-            if (!self.choiceAt(reach.choice).retired) try self.joins.append(gpa, .{ .node = kept_idx, .choice = reach.choice, .directly = reach.directly });
+            if (!reach.superseded and !self.choiceAt(reach.choice).retired) try self.joins.append(gpa, .{ .node = kept_idx, .choice = reach.choice, .directly = reach.directly });
         }
     }
     self.forgetAnswers();
@@ -660,6 +684,7 @@ fn tellPart(self: *PendingChoices, gpa: Allocator, idx: NodeIdx, part: Var, dire
             self.work();
             const reach = self.reaches.items[index];
             next = reach.next;
+            if (reach.superseded) continue;
             try self.steps.append(gpa, .{ .var_ = part, .choice = reach.choice, .directly = directly and reach.directly });
         }
     }
@@ -680,7 +705,7 @@ fn reissueReaching(self: *PendingChoices, gpa: Allocator, idx: NodeIdx) Allocato
             const reach = self.reaches.items[index];
             next = reach.next;
             const old = self.choiceAt(reach.choice).*;
-            if (old.retired) continue;
+            if (reach.superseded or old.retired) continue;
             self.choiceAt(reach.choice).retired = true;
             const new = try self.addChoice(gpa, old.fn_var, old.source);
             self.choiceAt(new).literal = old.literal;
@@ -714,11 +739,18 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
     if (member.found_existing) {
         const reach = &self.reaches.items[member.value_ptr.*];
         if (reach.directly or !directly) return;
-        reach.directly = true;
         switch (self.choiceAt(choice).source) {
             .lambda_param => |lambda| self.nodeAt(idx).params_end = @max(self.nodeAt(idx).params_end, lambda + 1),
-            .constraint, .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
+            .constraint => |constraint| if (self.liveNode(constraint.receiver) != idx) {
+                reach.superseded = true;
+                const index: u32 = @intCast(self.reaches.items.len);
+                member.value_ptr.* = index;
+                try self.reaches.append(gpa, .{ .choice = choice, .next = .none, .directly = true });
+                self.prependReach(&self.nodeAt(idx).reached_by, index);
+            },
+            .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
         }
+        self.reaches.items[member.value_ptr.*].directly = true;
     } else {
         const index: u32 = @intCast(self.reaches.items.len);
         member.value_ptr.* = index;
@@ -727,14 +759,15 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
         switch (self.choiceAt(choice).source) {
             // The lambdas a question asks about are the last ones.
             .lambda_param => |lambda| {
-                self.reaches.items[index].next = node.params.first;
-                if (node.params.first == .none) node.params.last = .some(index);
-                node.params.first = .some(index);
-                node.params.count += 1;
+                self.prependReach(&node.params, index);
                 node.params_end = @max(node.params_end, lambda + 1);
             },
             .constraint => |constraint| {
-                self.appendReach(if (self.liveNode(constraint.receiver) == idx) &node.own_reached_by else &node.reached_by, index);
+                if (self.liveNode(constraint.receiver) == idx) {
+                    self.appendReach(&node.own_reached_by, index);
+                } else if (directly) {
+                    self.prependReach(&node.reached_by, index);
+                } else self.appendReach(&node.reached_by, index);
                 self.forgetAnswers();
             },
             .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {
@@ -751,6 +784,14 @@ fn addReach(self: *PendingChoices, gpa: Allocator, store: *const Store, idx: Nod
         self.work();
         try self.steps.append(gpa, .{ .var_ = part, .choice = choice, .directly = directly and position >= arguments });
     }
+}
+
+/// Put the reach at `index` at the start of `chain`.
+fn prependReach(self: *PendingChoices, chain: *Chain, index: u32) void {
+    self.reaches.items[index].next = chain.first;
+    if (chain.first == .none) chain.last = .some(index);
+    chain.first = .some(index);
+    chain.count += 1;
 }
 
 /// Put the reach at `index` at the end of `chain`.
@@ -951,7 +992,7 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
         const reach = self.reaches.items[index];
         frame.next = reach.next;
         const choice = self.choiceAt(reach.choice);
-        switch (choice.source) {
+        if (!reach.superseded) switch (choice.source) {
             .constraint, .parked => {},
             .lambda_param => unreachable, // lambda parameters are in `Node.params`
             .copied, .copied_receiver => |copied| if (checker.instantiation_dispatchers.items[copied].deferred_enqueued) {
@@ -960,8 +1001,8 @@ pub fn decides(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Err
             .waiting, .waiting_receiver => |waiting| if (!self.waitingAt(waiting).open) {
                 choice.retired = true;
             },
-        }
-        if (choice.retired) {
+        };
+        if (reach.superseded or choice.retired) {
             self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
             continue;
         }
@@ -1024,7 +1065,7 @@ fn moveToOwn(self: *PendingChoices, frame: *Frame, index: u32) void {
 /// of `idx`, which it no longer reaches.
 fn unlinkReach(self: *PendingChoices, chain: *Chain, idx: NodeIdx, previous: OptionalU32, reach: Reach) void {
     unchain(self.reaches.items, chain, previous, reach);
-    _ = self.members.remove(.{ .node = idx, .choice = reach.choice });
+    if (!reach.superseded) _ = self.members.remove(.{ .node = idx, .choice = reach.choice });
 }
 
 fn unchain(reaches: []Reach, chain: *Chain, previous: OptionalU32, reach: Reach) void {
@@ -1066,6 +1107,7 @@ pub fn askPins(self: *PendingChoices, checker: anytype, interfaces: []const Var,
     self.first_literal = first_literal;
     self.first_lambda = first_lambda;
     self.pin_question += 1;
+    self.pins_asked_at = self.class_changes;
     self.parts.clearRetainingCapacity();
     try self.parts.appendSlice(gpa, interfaces);
     try self.walkTypes(gpa, store, .interface_reach);
@@ -1082,7 +1124,7 @@ pub fn askInterfaces(self: *PendingChoices, checker: anytype, interfaces: []cons
 /// Whether `question` (`askInterfaces`) is the one `pins` answers, about the
 /// types as they are.
 pub fn answers(self: *const PendingChoices, store: *const Store, question: u32) bool {
-    return self.pin_question == question and store.classEvents(.method_choices).len == 0;
+    return self.pin_question == question and self.pins_asked_at == self.class_changes and store.classEvents(.method_choices).len == 0;
 }
 
 /// Whether the index holds the class of `var_`.
@@ -1098,26 +1140,52 @@ pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allo
     std.debug.assert(store.classEvents(.method_choices).len == 0);
     const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
 
-    const kind = @backingInt(by);
+    return self.searchBackward(gpa, start, PinSearch{ .choices = self, .store = store, .by = by });
+}
+
+/// What `pins` asks of each class on its way.
+const PinSearch = struct {
+    choices: *PendingChoices,
+    store: *const Store,
+    by: Pinned,
+
+    fn answered(self: PinSearch, idx: NodeIdx) ?bool {
+        const answer = self.choices.nodeAt(idx).pinned[@backingInt(self.by)];
+        return if (answer.round == self.choices.pin_question) answer.decided else null;
+    }
+
+    fn remember(self: PinSearch, _: Allocator, idx: NodeIdx, pinned: bool) Allocator.Error!void {
+        self.choices.nodeAt(idx).pinned[@backingInt(self.by)] = .{ .round = self.choices.pin_question, .decided = pinned };
+    }
+
+    fn isSource(self: PinSearch, idx: NodeIdx) bool {
+        return self.choices.isPinSource(self.store, idx, self.by);
+    }
+};
+
+/// Whether a source of `search` reaches the class of `start`: it is the class,
+/// or it reaches the receiver of a requirement whose signature reaches the
+/// class.
+fn searchBackward(self: *PendingChoices, gpa: Allocator, start: NodeIdx, search: anytype) Allocator.Error!bool {
     self.last_mark += 1;
     const mark = self.last_mark;
     self.frames.clearRetainingCapacity();
     self.visited.clearRetainingCapacity();
     var entering: ?NodeIdx = start;
-    const pinned = search: while (true) {
+    const found = search: while (true) {
         if (entering) |idx| {
             entering = null;
             self.work();
             const node = self.nodeAt(idx);
             if (node.mark == mark) continue;
             node.mark = mark;
-            if (node.pinned[kind].round == self.pin_question) {
-                if (node.pinned[kind].decided) break :search true;
+            if (search.answered(idx)) |known| {
+                if (known) break :search true;
                 continue;
             }
             try self.frames.append(gpa, .{ .node = idx, .next = node.reached_by.first });
             try self.visited.append(gpa, idx);
-            if (self.isPinSource(store, idx, by)) break :search true;
+            if (search.isSource(idx)) break :search true;
         }
         if (self.frames.items.len == 0) break :search false;
         const frame = &self.frames.items[self.frames.items.len - 1];
@@ -1129,30 +1197,140 @@ pub fn pins(self: *PendingChoices, checker: anytype, var_: Var, by: Pinned) Allo
         const reach = self.reaches.items[index];
         frame.next = reach.next;
         const choice = self.choiceAt(reach.choice);
-        if (choice.retired) {
+        if (reach.superseded or choice.retired) {
             self.unlinkReach(&self.nodeAt(frame.node).reached_by, frame.node, frame.previous, reach);
             continue;
         }
-        switch (choice.source) {
-            .constraint => |constraint| {
-                const receiver = self.liveNode(constraint.receiver);
-                if (receiver == frame.node) {
-                    self.moveToOwn(frame, index);
-                    continue;
-                }
-                if (reach.directly) entering = receiver;
-            },
-            .copied, .copied_receiver, .waiting, .waiting_receiver, .parked => {},
-            .lambda_param => unreachable, // lambda parameters are in `Node.params`
+        if (choice.source != .constraint or !reach.directly) {
+            // Neither it nor what follows it is a requirement that reaches the
+            // class for a caller.
+            self.frames.items.len -= 1;
+            continue;
         }
+        const receiver = self.liveNode(choice.source.constraint.receiver);
+        if (receiver == frame.node) {
+            self.moveToOwn(frame, index);
+            continue;
+        }
+        entering = receiver;
         frame.previous = .some(index);
     };
-    if (pinned) {
-        for (self.frames.items) |frame| self.nodeAt(frame.node).pinned[kind] = .{ .round = self.pin_question, .decided = true };
+    if (found) {
+        for (self.frames.items) |frame| try search.remember(gpa, frame.node, true);
     } else {
-        for (self.visited.items) |idx| self.nodeAt(idx).pinned[kind] = .{ .round = self.pin_question, .decided = false };
+        for (self.visited.items) |idx| try search.remember(gpa, idx, false);
     }
-    return pinned;
+    return found;
+}
+
+/// A requirement on `receiver_var` that a scheme holds, with its callable.
+pub const Relation = struct { receiver_var: Var, fn_var: Var };
+
+/// A class the relations `of` are asked about.
+const RelationNode = struct { of: RelationsOf, node: NodeIdx };
+
+/// The relations a search is about, which says what it may not pass through.
+const RelationsOf = enum(u32) {
+    /// All of them, through any class.
+    all,
+    /// All of them, through the receiver of none.
+    all_around_receivers,
+    /// The ones of the receiver at the index from here on in
+    /// `relation_receivers`, not through that receiver.
+    first_receiver,
+    _,
+
+    fn receiver(index: usize) RelationsOf {
+        return @fromBackingInt(@backingInt(RelationsOf.first_receiver) + @as(u32, @intCast(index)));
+    }
+};
+
+const RelationSearch = struct {
+    choices: *PendingChoices,
+    of: RelationsOf,
+
+    fn answered(self: RelationSearch, idx: NodeIdx) ?bool {
+        const receiver = self.choices.relation_receiver_index.get(self.choices.nodeAt(idx).class);
+        const barred = switch (self.of) {
+            .all => false,
+            .all_around_receivers => receiver != null,
+            .first_receiver, _ => receiver != null and RelationsOf.receiver(receiver.?) == self.of,
+        };
+        if (barred) return false;
+        return self.choices.relation_answers.get(.{ .of = self.of, .node = idx });
+    }
+
+    fn remember(self: RelationSearch, gpa: Allocator, idx: NodeIdx, reached: bool) Allocator.Error!void {
+        try self.choices.relation_answers.put(gpa, .{ .of = self.of, .node = idx }, reached);
+    }
+
+    fn isSource(self: RelationSearch, idx: NodeIdx) bool {
+        const of: RelationsOf = if (self.of == .all_around_receivers) .all else self.of;
+        return self.choices.relation_sources.contains(.{ .of = of, .node = idx });
+    }
+};
+
+/// Prepare to ask whether one of `relations` reaches a variable without passing
+/// through the relation's own receiver, and return what names the question.
+pub fn askRelations(self: *PendingChoices, checker: anytype, relations: []const Relation) Allocator.Error!u32 {
+    const gpa = checker.gpa;
+    const store: *Store = checker.types;
+    try self.updateClasses(checker);
+    self.relation_question += 1;
+    self.relations_asked_at = self.class_changes;
+    self.relation_receivers.clearRetainingCapacity();
+    self.relation_receiver_index.clearRetainingCapacity();
+    self.relation_sources.clearRetainingCapacity();
+    self.relation_answers.clearRetainingCapacity();
+    for (relations) |relation| {
+        self.work();
+        const receiver_class = store.resolveVar(relation.receiver_var).desc_idx;
+        const known = try self.relation_receiver_index.getOrPut(gpa, receiver_class);
+        if (!known.found_existing) {
+            known.value_ptr.* = @intCast(self.relation_receivers.items.len);
+            try self.relation_receivers.append(gpa, relation.receiver_var);
+        }
+        const of = RelationsOf.receiver(known.value_ptr.*);
+        self.parts.clearRetainingCapacity();
+        try self.parts.append(gpa, relation.fn_var);
+        while (self.parts.pop()) |var_| {
+            self.work();
+            const idx = try self.nodeFor(gpa, store, var_) orelse continue;
+            const node = self.nodeAt(idx);
+            if (std.meta.eql(node.class, receiver_class)) continue;
+            if ((try self.relation_sources.getOrPut(gpa, .{ .of = of, .node = idx })).found_existing) continue;
+            try self.relation_sources.put(gpa, .{ .of = .all, .node = idx }, {});
+            if (node.content == .alias) {
+                try self.parts.append(gpa, store.getAliasBackingVar(node.content.alias));
+            } else try appendParts(store, gpa, node.content, &self.parts, false);
+        }
+    }
+    try self.recordReaches(gpa, store);
+    return self.relation_question;
+}
+
+/// Whether `question` (`askRelations`) is the one `relationsReach` answers,
+/// about the types as they are.
+pub fn answersRelations(self: *const PendingChoices, store: *const Store, question: u32) bool {
+    return self.relation_question == question and self.relations_asked_at == self.class_changes and store.classEvents(.method_choices).len == 0;
+}
+
+/// Whether a relation of the question reaches `var_` without passing through
+/// its own receiver.
+pub fn relationsReach(self: *PendingChoices, checker: anytype, var_: Var) Allocator.Error!bool {
+    const gpa = checker.gpa;
+    const store: *Store = checker.types;
+    std.debug.assert(store.classEvents(.method_choices).len == 0);
+    const start = self.nodeOfClass(store.resolveVar(var_).desc_idx) orelse return false;
+    // What reaches the variable around every receiver goes around each
+    // relation's own, and what none reaches at all none reaches that way.
+    // Only between the two does the answer depend on whose relation it is.
+    if (try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .all_around_receivers })) return true;
+    if (!try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .all })) return false;
+    for (0..self.relation_receivers.items.len) |index| {
+        if (try self.searchBackward(gpa, start, RelationSearch{ .choices = self, .of = .receiver(index) })) return true;
+    }
+    return false;
 }
 
 /// Whether a type `by` pins through reaches the class of `idx` other than
