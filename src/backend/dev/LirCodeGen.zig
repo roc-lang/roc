@@ -5275,19 +5275,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 2 => {
                     try self.emitShiftPair(b, value.reg, 56, 40);
                     try self.emitShiftPair(t, value.reg, 48, 56);
-                    try self.codegen.emitOr(.w64, b, b, t);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
                 },
                 4 => {
                     try self.emitShiftPair(b, value.reg, 40, 24);
                     try self.emitShiftPair(t, value.reg, 32, 56);
-                    try self.codegen.emitOr(.w64, b, b, t);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
                 },
                 8 => {
                     try self.emitShiftPair(b, value.reg, 40, 0);
                     try self.emitShiftPair(t, value.reg, 8, 32);
-                    try self.codegen.emitOr(.w64, b, b, t);
+                    try self.codegen.emitOr(widths.wide64_width, b, b, t);
                     c = try self.allocTempGeneral();
-                    try self.emitShiftImm(.shr, .w64, c.?, value.reg, 56);
+                    try self.emitShiftImm(.shr, widths.wide64_width, c.?, value.reg, 56);
                 },
                 else => base.invariant("LIR/codegen invariant violated: hasher_write_u64 width {d}", .{width}),
             }
@@ -5341,11 +5341,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitSeedXorWord(y, seed, words[0], primes[2], k);
                 try self.emitSeedXorWord(z, seed, words[1], primes[3], k);
                 try self.emitWyMum(y, y, z, k);
-                try self.codegen.emitXor(.w64, x, x, y);
+                try self.codegen.emitXor(widths.wide64_width, x, x, y);
             }
-            try self.emitLoadImm(.w64, k, @bitCast(frame_len));
-            try self.codegen.emitXor(.w64, x, x, k);
-            try self.emitLoadImm(.w64, k, @bitCast(primes[4]));
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(frame_len));
+            try self.codegen.emitXor(widths.wide64_width, x, x, k);
+            try self.emitLoadImm(widths.wide64_width, k, @bitCast(primes[4]));
             try self.emitWyMum(x, x, k, y);
             return x;
         }
@@ -5355,13 +5355,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitSeedXorWord(self: *Self, dst: GeneralReg, seed: GeneralReg, word: HasherWord, constant: u64, scratch: GeneralReg) Allocator.Error!void {
             switch (word) {
                 .imm => |imm| {
-                    try self.emitLoadImm(.w64, scratch, @bitCast(imm ^ constant));
-                    try self.codegen.emitXor(.w64, dst, seed, scratch);
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(imm ^ constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
                 },
                 .reg => |reg| {
-                    try self.emitLoadImm(.w64, scratch, @bitCast(constant));
-                    try self.codegen.emitXor(.w64, dst, seed, scratch);
-                    try self.codegen.emitXor(.w64, dst, dst, reg);
+                    try self.emitLoadImm(widths.wide64_width, scratch, @bitCast(constant));
+                    try self.codegen.emitXor(widths.wide64_width, dst, seed, scratch);
+                    try self.codegen.emitXor(widths.wide64_width, dst, dst, reg);
                 },
             }
         }
@@ -5369,8 +5369,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// dst = (src << left) >> right, logical shifts; a zero `right` is
         /// skipped.
         fn emitShiftPair(self: *Self, dst: GeneralReg, src: GeneralReg, left: u8, right: u8) Allocator.Error!void {
-            try self.emitShiftImm(.shl, .w64, dst, src, left);
-            if (right != 0) try self.emitShiftImm(.shr, .w64, dst, dst, right);
+            try self.emitShiftImm(.shl, widths.wide64_width, dst, src, left);
+            if (right != 0) try self.emitShiftImm(.shr, widths.wide64_width, dst, dst, right);
         }
 
         /// dst = high ^ low of the 128-bit product a * b, wyhash's `mum`.
@@ -5452,14 +5452,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const b, const c, const d, const t = try self.allocTempGenerals(4);
             try self.emitShiftPair(b, low.reg, 40, 0);
             try self.emitShiftPair(t, low.reg, 8, 32);
-            try self.codegen.emitOr(.w64, b, b, t);
-            try self.emitShiftImm(.shr, .w64, c, low.reg, 56);
-            try self.emitShiftImm(.shl, .w64, c, c, 32);
+            try self.codegen.emitOr(widths.wide64_width, b, b, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, c, low.reg, 56);
+            try self.emitShiftImm(.shl, widths.wide64_width, c, c, 32);
             try self.emitShiftPair(t, high.reg, 40, 0);
-            try self.codegen.emitOr(.w64, c, c, t);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
             try self.emitShiftPair(t, high.reg, 8, 32);
-            try self.codegen.emitOr(.w64, c, c, t);
-            try self.emitShiftImm(.shr, .w64, d, high.reg, 56);
+            try self.codegen.emitOr(widths.wide64_width, c, c, t);
+            try self.emitShiftImm(.shr, widths.wide64_width, d, high.reg, 56);
             self.codegen.freeGeneral(t);
             self.freeMoved(high, parts.high, seed.reg);
             self.freeMoved(low, parts.low, seed.reg);
