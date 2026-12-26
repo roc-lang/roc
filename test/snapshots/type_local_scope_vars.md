@@ -255,14 +255,14 @@ main! = |_| {}
 					(e-runtime-error (tag "erroneous_value_expr")))
 				(s-let
 					(p-assign (ident "_result3"))
-					(e-call (constraint-fn-var 260)
+					(e-call (constraint-fn-var 259)
 						(e-lookup-local
 							(p-assign (ident "g")))
 						(e-lookup-local
 							(p-assign (ident "a")))))
 				(s-let
 					(p-assign (ident "_result4"))
-					(e-call (constraint-fn-var 263)
+					(e-call (constraint-fn-var 262)
 						(e-lookup-local
 							(p-assign (ident "g")))
 						(e-lookup-local
