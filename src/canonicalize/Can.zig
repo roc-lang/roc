@@ -6679,7 +6679,7 @@ fn canonicalizeDestructuredLiteralDef(
         break :blk switch (item.part) {
             .pattern => |sub_pattern| try self.canonicalizePatternInGroup(sub_pattern) orelse
                 try self.pushPatternNotCanonicalized(sub_pattern),
-            .name => |name| try self.bindDestructuredName(name.ident, name.region),
+            .name => |name| try self.bindPatternName(name.ident, name.region),
         };
     };
     if (self.currentScopeIdx() == 0) {
@@ -6774,10 +6774,11 @@ fn destructuredLiteralPatternBindsName(self: *Self, root: AST.Pattern.Idx, name:
     return false;
 }
 
-/// Bind a name a top-level destructured literal introduces: the placeholder
-/// of a reference ahead of the declaration when there is one, otherwise a new
-/// binder introduced into scope like a punned record field's.
-fn bindDestructuredName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
+/// Bind a name that a pattern introduces with no pattern node of its own, such
+/// as a string pattern's capture or a punned field of a destructured literal:
+/// the placeholder of a reference ahead of the declaration when there is one,
+/// otherwise a new binder introduced into scope.
+fn bindPatternName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
     if (try self.claimPatternBinder(ident, region)) |duplicate| return duplicate;
     if (try self.adoptForwardBinder(ident, region)) |placeholder| {
         try self.warnAboutBindingName(ident, region, .immutable);
@@ -17782,42 +17783,7 @@ fn introduceStringPatternCapture(
         } });
     };
 
-    if (self.var_binder_position != null and self.bindsVar(ident_idx)) {
-        return try self.rejectVarBinder(ident_idx, self.parse_ir.tokens.resolve(token));
-    }
-
-    const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{
-        .ident = ident_idx,
-    } }, region);
-
-    switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
-        .success => try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable),
-        .shadowing_warning => |original_region| {
-            try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable);
-            try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
-                .ident = ident_idx,
-                .region = region,
-                .original_region = original_region,
-            } });
-        },
-        .top_level_var_error => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{
-                .invalid_top_level_statement = .{
-                    .stmt = try self.env.insertString("var"),
-                    .region = region,
-                },
-            });
-        },
-        .var_across_function_boundary => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .ident_already_in_scope = .{
-                .ident = ident_idx,
-                .region = region,
-            } });
-        },
-        .var_reassigned_in_expect, .var_reassignment_ok => unreachable, // is_declaration is true, and these results require a non-declaration
-    }
-
-    return pattern_idx;
+    return try self.bindPatternName(ident_idx, self.parse_ir.tokens.resolve(token));
 }
 
 fn canonicalizeStringPattern(
@@ -17848,13 +17814,13 @@ fn canonicalizeStringPattern(
                 }
             },
             .capture => |capture| {
+                if (capture.unreachable_after_capture) {
+                    try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
+                    } });
+                    continue;
+                }
                 if (pending_capture) |pending| {
-                    if (current_text.items.len == 0) {
-                        try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
-                            .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
-                        } });
-                        continue;
-                    }
                     const delimiter = try self.env.insertString(current_text.items);
                     current_text.clearRetainingCapacity();
                     try steps.append(self.env.gpa, .{
