@@ -968,11 +968,6 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emitLoadOrdered(0xC85FFC00, dst, base);
         }
 
-        /// LDAR Xt, [Xn]: 64-bit load-acquire.
-        pub fn ldar(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
-            try self.emitLoadOrdered(0xC8DFFC00, dst, base);
-        }
-
         /// STXR Ws, Xt, [Xn]: 64-bit store-exclusive with no ordering
         /// semantics. `status` receives 0 on success and 1 when the exclusive
         /// monitor was lost; it must differ from `src` and `base`.
@@ -1225,6 +1220,15 @@ pub fn Emit(comptime machine_abi: Abi) type {
             const scratch = addressScratchReg(base, null);
             try self.emitAddressOffset(scratch, base, offset);
             try self.ldurRegMem(width, dst, scratch, 0);
+        }
+
+        /// LDAR <Xt|Wt>, [<Xn|SP>]: load with acquire ordering. Takes no
+        /// offset, so `base` holds the exact address.
+        pub fn ldarRegMem(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            // size 001000 1 1 0 11111 1 11111 Rn Rt
+            const size: u32 = if (width == .w64) 0b11 else 0b10;
+            const inst: u32 = (size << 30) | 0x08DFFC00 | (@as(u32, base.enc()) << 5) | dst.enc();
+            try self.emit32(inst);
         }
 
         /// STR with signed offset (i32)
@@ -1965,7 +1969,7 @@ test "mov reg, reg" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xE0, 0x03, 0x01, 0xAA }, asm_buf.buf.items);
 }
 
-test "exclusive and acquire loads and stores encode 64-bit accesses" {
+test "exclusive loads and stores encode 64-bit accesses" {
     var asm_buf = LinuxEmit.init(std.testing.allocator);
     defer asm_buf.deinit();
 
@@ -1977,14 +1981,11 @@ test "exclusive and acquire loads and stores encode 64-bit accesses" {
     try asm_buf.ldaxr(.X1, .X2);
     // stlxr w3, x1, [x2] = 0xC803FC41
     try asm_buf.stlxr(.X3, .X1, .X2);
-    // ldar x1, [x2] = 0xC8DFFC41
-    try asm_buf.ldar(.X1, .X2);
     try std.testing.expectEqualSlices(u8, &[_]u8{
         0x41, 0x7C, 0x5F, 0xC8,
         0x41, 0x7C, 0x03, 0xC8,
         0x41, 0xFC, 0x5F, 0xC8,
         0x41, 0xFC, 0x03, 0xC8,
-        0x41, 0xFC, 0xDF, 0xC8,
     }, asm_buf.buf.items);
 }
 
@@ -2075,6 +2076,16 @@ test "packed integer scalar lane bridges" {
     // umov w10, v9.h[5]
     try asm_buf.extractVectorLaneUnsigned(.X10, .V9, 16, 5);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x2A, 0x3D, 0x16, 0x0E }, asm_buf.buf.items);
+}
+
+test "ldar encodes acquire loads" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldar x0, [x1] = 0xC8DFFC20; ldar w2, [x3] = 0x88DFFC62
+    try asm_buf.ldarRegMem(.w64, .X0, .X1);
+    try asm_buf.ldarRegMem(.w32, .X2, .X3);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x20, 0xFC, 0xDF, 0xC8, 0x62, 0xFC, 0xDF, 0x88 }, asm_buf.buf.items);
 }
 
 test "signed-offset memory helpers use exact byte offsets" {
