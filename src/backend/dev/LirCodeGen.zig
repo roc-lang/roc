@@ -13199,7 +13199,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The absolute difference of two I128, U128 or Dec values at a 4-byte
         /// word.
-        fn generateWide128AbsDiff(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, input_layout: layout.Idx) Allocator.Error!ValueLocation {
+        fn generateWide128AbsDiff(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, input_layout: layout.Idx) GenerateError!ValueLocation {
             switch (isa) {
                 .arm32 => {
                     const a = try self.wide128OnStack(a_loc);
@@ -13209,10 +13209,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // If a < b, negate the difference. The flags are right
                     // even when the subtraction overflows.
                     const mask = try self.allocTempGeneral();
-                    defer self.codegen.freeGeneral(mask);
                     try self.codegen.emit.movRegModImm(mask, arm32.ModImm.of(0));
                     try self.codegen.emit.dataProc(if (input_layout == .u128) .lo else .lt, .mvn, false, mask, .r0, .{ .imm = arm32.ModImm.of(0) });
                     try self.emitNegateWide128ByMask(slot, slot, mask);
+                    self.codegen.freeGeneral(mask);
+                    // The difference is never negative, so a Dec result with
+                    // its sign bit set is a difference greater than
+                    // Dec.highest.
+                    if (input_layout == .dec) {
+                        const high = try self.allocTempGeneral();
+                        try self.codegen.emitLoadStack(widths.word_width, high, slot + 12);
+                        try self.emitCmpImm(widths.word_width, high, 0);
+                        self.codegen.freeGeneral(high);
+                        try self.emitCrashOnCond(condCode(.less), CheckedArithmetic.decAbsDiffOverflowMessage());
+                    }
                     return .{ .stack_i128 = slot };
                 },
                 .aarch64, .x86_64 => @compileError("a 128-bit integer only fits two registers at an 8-byte word"),
@@ -13895,7 +13905,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// For floats, uses float sub + float abs.
         /// For integers: compares a and b, then subtracts the smaller from the larger.
         /// This avoids wrapping/overflow issues that abs(a - b) would cause.
-        fn generateAbsDiff(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, ret_layout: layout.Idx, operand_layout: layout.Idx) Allocator.Error!ValueLocation {
+        fn generateAbsDiff(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, ret_layout: layout.Idx, operand_layout: layout.Idx) GenerateError!ValueLocation {
             // Float: subtract then take float absolute value
             if (ret_layout == .f32 or ret_layout == .f64) {
                 const width = FloatWidth.fromLayout(ret_layout);
@@ -13997,7 +14007,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Generate 128-bit |a - b| using SUBS/SBCS for comparison flags.
-        fn generateAbsDiff128(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, input_layout: layout.Idx) Allocator.Error!ValueLocation {
+        fn generateAbsDiff128(self: *Self, a_loc: ValueLocation, b_loc: ValueLocation, input_layout: layout.Idx) GenerateError!ValueLocation {
             const is_signed = (input_layout == .i128 or input_layout == .dec);
 
             if (widths.word_bits == 32) return self.generateWide128AbsDiff(a_loc, b_loc, input_layout);
@@ -34516,6 +34526,11 @@ test "arm32 finds 128-bit absolute values, absolute differences and the lowest v
                             try emit.movRegModImm(.r0, arm32.ModImm.of(0));
                             try emit.dataProc(if (case.layout_idx == .u128) .lo else .lt, .mvn, false, .r0, .r0, .{ .imm = arm32.ModImm.of(0) });
                             try negateArm32TestWords(emit, slot, slot);
+                            if (case.layout_idx == .dec) {
+                                try emit.ldrRegMem(.r0, .fp, slot + 12);
+                                try emit.cmpRegModImm(.r0, arm32.ModImm.of(0));
+                                try want.emitCrashOnCond(.lt, CheckedArithmetic.decAbsDiffOverflowMessage());
+                            }
                         },
                         .lowest => {
                             try emit.ldrRegMem(.r0, .fp, -20);
