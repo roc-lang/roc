@@ -242,7 +242,7 @@ fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
 }
 
-const MainError = error{MissingValue} || LoadError || RunError || builtin_static.StaticViewError || std.Io.File.Writer.Error;
+const MainError = error{MissingValue} || LoadError || RunError || Allocator.Error || std.Io.File.Writer.Error;
 
 /// Benchmark each SPEC given on the command line and print its timings.
 pub fn main(init: std.process.Init) MainError!void {
@@ -279,7 +279,7 @@ pub fn main(init: std.process.Init) MainError!void {
     defer builtin_module.deinit();
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const out = &stdout_writer.interface;
     try out.print("{s:<32} {s:>9} {s:>9} {s:>12} {s:>12} {s:>12} {s:>12}\n", .{ "program", "parse+can", "check", "check min", "check med", "total min", "total med" });
     try out.flush();

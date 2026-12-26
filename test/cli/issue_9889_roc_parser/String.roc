@@ -25,7 +25,7 @@ String :: {}.{
 	parse_str : Parser(Utf8, a), Str -> Try(a, [ParsingFailure(Str), ParsingIncomplete(Str)])
 	parse_str = |parser, input| {
 		parser
-			->parse_utf8(str_to_raw(input))
+			|> parse_utf8(str_to_raw(input))
 			.map_err(
 				|problem| {
 					match problem {
@@ -46,13 +46,13 @@ String :: {}.{
 	## at_sign = Parser.const(AtSign).skip(codeunit('@'))
 	##
 	## expect parse_str(at_sign, "@") == Ok(AtSign)
-	## expect at_sign->parse_str_partial("@").map_ok(|r| { r.val }) == Ok(AtSign)
-	## expect at_sign->parse_str_partial("$").is_err()
+	## expect (at_sign |> parse_str_partial("@")).map_ok(|r| { r.val }) == Ok(AtSign)
+	## expect (at_sign |> parse_str_partial("$")).is_err()
 	## ```
 	parse_str_partial : Parser(Utf8, a), Str -> Try({ val : a, input : Str }, [ParsingFailure(Str)])
 	parse_str_partial = |parser, input| {
 		parser
-			->parse_utf8_partial(str_to_raw(input))
+			|> parse_utf8_partial(str_to_raw(input))
 			.map_ok(
 				|{ val: val, input: rest_raw }| {
 					{ val: val, input: str_from_utf8(rest_raw) }
@@ -86,8 +86,8 @@ String :: {}.{
 	## is_digit : U8 -> Bool
 	## is_digit = |b| { b >= '0' and b <= '9' }
 	##
-	## expect codeunit_satisfies->parse_str(is_digit, "0") == Ok('0')
-	## expect codeunit_satisfies->parse_str(is_digit, "*").is_err()
+	## expect codeunit_satisfies |> parse_str(is_digit, "0") == Ok('0')
+	## expect (codeunit_satisfies |> parse_str(is_digit, "*")).is_err()
 	## ```
 	codeunit_satisfies : (U8 -> Bool) -> Parser(Utf8, U8)
 	codeunit_satisfies = |check| {
@@ -118,8 +118,8 @@ String :: {}.{
 	## at_sign : Parser(Utf8, [AtSign])
 	## at_sign = Parser.const(AtSign).skip(codeunit('@'))
 	##
-	## expect at_sign->parse_str("@") == Ok(AtSign)
-	## expect at_sign->parse_str_partial("$").is_err()
+	## expect at_sign |> parse_str("@") == Ok(AtSign)
+	## expect (at_sign |> parse_str_partial("$")).is_err()
 	## ```
 	codeunit : U8 -> Parser(Utf8, U8)
 	codeunit = |expected_code_unit| {
@@ -163,14 +163,14 @@ String :: {}.{
 
 	## Parse the given `Str`
 	## ```roc
-	## expect string("Foo")->parse_str("Foo") == Ok("Foo")
-	## expect string("Foo")->parse_str("Bar").is_err()
+	## expect string("Foo") |> parse_str("Foo") == Ok("Foo")
+	## expect (string("Foo") |> parse_str("Bar")).is_err()
 	## ```
 	string : Str -> Parser(Utf8, Str)
 	string = |expected_string| {
 		expected_string
-			->str_to_raw()
-			->utf8()
+			|> str_to_raw()
+			|> utf8()
 			.map(
 				|_val| {
 					expected_string
@@ -189,8 +189,8 @@ String :: {}.{
 			Bool.True
 		},
 	)
-	expect any_codeunit->parse_str("a") == Ok('a')
-	expect any_codeunit->parse_str("\$") == Ok(36)
+	expect any_codeunit |> parse_str("a") == Ok('a')
+	expect any_codeunit |> parse_str("\$") == Ok(36)
 
 	## Matches any `Utf8` and consumes all the input without fail.
 	## ```roc
@@ -226,8 +226,8 @@ String :: {}.{
 	)
 
 	## ```roc
-	## expect digit->parse_str("0") == Ok(0)
-	## expect digit->parse_str("not a digit").is_err()
+	## expect digit |> parse_str("0") == Ok(0)
+	## expect (digit |> parse_str("not a digit")).is_err()
 	## ```
 	digit : Parser(Utf8, U64)
 	digit = 
@@ -248,8 +248,8 @@ String :: {}.{
 
 	## Parse a sequence of digits into a `U64`, accepting leading zeroes
 	## ```roc
-	## expect digits->parse_str("0123") == Ok(123)
-	## expect digits->parse_str("not a digit").is_err()
+	## expect digits |> parse_str("0123") == Ok(123)
+	## expect (digits |> parse_str("not a digit")).is_err()
 	## ```
 	digits : Parser(Utf8, U64)
 	digits = 
@@ -276,9 +276,9 @@ String :: {}.{
 	##     .map(|x| { x == "true" })
 	## }
 	##
-	## expect bool_parser->parse_str("true") == Ok(Bool.True)
-	## expect bool_parser->parse_str("false") == Ok(Bool.False)
-	## expect bool_parser->parse_str("not a bool").is_err()
+	## expect bool_parser |> parse_str("true") == Ok(Bool.True)
+	## expect bool_parser |> parse_str("false") == Ok(Bool.False)
+	## expect (bool_parser |> parse_str("not a bool")).is_err()
 	## ```
 	one_of : List(Parser(Utf8, a)) -> Parser(Utf8, a)
 	one_of = |parsers| {
@@ -303,7 +303,7 @@ String :: {}.{
 	str_from_utf8 : Utf8 -> Str
 	str_from_utf8 = |raw_str| {
 		raw_str
-			->Str.from_utf8()
+			|> Str.from_utf8()
 			?? {
 				crash "Unexpected problem while turning a List U8 (that was originally a Str) back into a Str. This should never happen!"
 			}

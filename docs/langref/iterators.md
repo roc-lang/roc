@@ -16,7 +16,7 @@ total = (1..=100).iter().sum() # 5050
 
 Iterators can be transformed using methods like [`map`](../Iter#map), [`keep_if`](../Iter#keep_if),
 [`drop_if`](../Iter#drop_if), [`with_index`](../Iter#with_index), [`take_first`](../Iter#take_first),
-and [`drop_first`](../Iter#drop_first). Each of these returns a new iterator:
+[`drop_first`](../Iter#drop_first), and [`join_map`](../Iter#join_map). Each of these returns a new iterator:
 
 ```roc
 evens_times_ten : List(U64)
@@ -26,6 +26,23 @@ evens_times_ten = [1, 2, 3, 4, 5, 6]
     .map(|n| n * 10)
     .collect() # [20, 40, 60]
 ```
+
+[`join_map`](../Iter#join_map) turns each item into an iterator of its own, and yields the items of
+all of those iterators in order:
+
+```roc
+counts : List(U64)
+counts = [1, 2, 3]
+    .iter()
+    .join_map(|n| (0..<n).iter())
+    .collect() # [0, 0, 1, 0, 1, 2]
+```
+
+This is also the way to join together a number of iterators that's only known at runtime. You could
+build the same sequence by calling [`concat`](../Iter#concat) in a loop, but the more iterators you
+join that way, the more `concat`s each item has to go through. `join_map` only ever holds the outer
+iterator and the inner one it's currently going through, so each item costs the same no matter how
+many inner iterators there are.
 
 Iterators can also be combined into a single value, using methods like [`fold`](../Iter#fold),
 [`sum`](../Iter#sum), [`min`](../Iter#min), and [`max`](../Iter#max).

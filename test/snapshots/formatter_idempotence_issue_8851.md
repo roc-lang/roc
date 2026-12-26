@@ -8,23 +8,35 @@ type=snippet
 a = 0->b().c()
 ~~~
 # EXPECTED
-NAME NOT IN SCOPE - formatter_idempotence_issue_8851.md:1:8:1:9
+VAR UPDATE CALL CANNOT BE CONTINUED - formatter_idempotence_issue_8851.md:1:11:1:15
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
-		(region (start 1 8) (end 1 9))
+		(title "Var Update Call Cannot Be Continued")
+		(region (start 1 11) (end 1 15))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "b")
-			(reflow " in this scope."))
+			(reflow "I was parsing a var update call, and I found more syntax attached after its method call."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "A var update call covers exactly one method call, optionally followed by ")
+			(annotated code "?")
+			(reflow ". Give its result a name first, and then continue from that name.")
 			(line-break)
 			(line-break)
-			(source-region (file "formatter_idempotence_issue_8851.md") (start 1 8) (end 1 9) (annotation error) (line-text "a = 0->b().c()")))))
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "byte = $seed->u8()")
+			(line-break)
+			(indent 1)
+			(text "byte.to_str()")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(source-region (file "formatter_idempotence_issue_8851.md") (start 1 11) (end 1 15) (annotation error) (line-text "a = 0->b().c()")))))
 ~~~
 # TOKENS
 ~~~zig
@@ -38,25 +50,18 @@ EndOfFile,
 	(statements
 		(s-decl
 			(p-ident (raw "a"))
-			(e-method-call (method ".c")
-				(receiver
-					(e-arrow-call
-						(e-int (raw "0"))
-						(e-apply
-							(e-ident (raw "b")))))
-				(args)))))
+			(e-malformed (reason "expr_var_update_call_suffix")))))
 ~~~
 # FORMATTED
 ~~~roc
-a = (0 |> b).c()
+a =
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "a"))
-		(e-runtime-error (tag "erroneous_value_expr")
-			(e-runtime-error (tag "erroneous_value_expr")))))
+		(e-runtime-error (tag "expr_syntax_error"))))
 ~~~
 # TYPES
 ~~~clojure

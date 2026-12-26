@@ -61,11 +61,14 @@ pub const Statement = union(enum) {
     /// Not valid at the top level of a module
     ///
     /// ```roc
-    /// foo_ = "bar"
+    /// $foo = "bar"
     /// ```
     s_reassign: struct {
         pattern_idx: Pattern.Idx,
         expr: Expr.Idx,
+        /// The source syntax the reassignment came from, which a type error in
+        /// it reports in that syntax's own terms.
+        form: ReassignForm = .assignment,
     },
     /// The "crash" keyword instruct a runtime crash with message
     ///
@@ -263,6 +266,19 @@ pub const Statement = union(enum) {
     pub const Kind = std.meta.Tag(@This());
 
     pub const Idx = enum(u32) { _ };
+
+    /// The source syntax an `s_reassign` came from.
+    pub const ReassignForm = enum(u8) {
+        /// `$x = value`, or a destructure that writes a `var`.
+        assignment,
+        /// A var update call written as a statement: `$x->f(args)` is
+        /// `$x = $x.f(args)`.
+        var_update_statement,
+        /// A var update call used as a value: `$x->f(args)` is
+        /// `{ (returned, $x) = $x.f(args); returned }`, and this is that
+        /// block's reassignment.
+        var_update_expression,
+    };
     pub const Span = extern struct { span: DataSpan };
 
     pub fn pushToSExprTree(self: *const @This(), env: *const ModuleEnv, tree: *SExprTree, stmt_idx: Statement.Idx) std.mem.Allocator.Error!void {
@@ -295,6 +311,11 @@ pub const Statement = union(enum) {
             },
             .s_reassign => |r| {
                 const begin = try env.beginSExprNodeAt(tree, "s-reassign", stmt_idx);
+                switch (r.form) {
+                    .assignment => {},
+                    .var_update_statement => try tree.pushStringPair("form", "var-update-statement"),
+                    .var_update_expression => try tree.pushStringPair("form", "var-update-expression"),
+                }
                 const attrs = tree.beginNode();
 
                 try env.store.getPattern(r.pattern_idx).pushToSExprTree(env, tree, r.pattern_idx);

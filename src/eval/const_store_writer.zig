@@ -1317,13 +1317,16 @@ pub const Writer = struct {
                 const roc_str: *const RocStr = @ptrCast(@alignCast(value.ptr));
                 break :blk @intFromPtr(roc_str.asSlice().ptr);
             } else null,
+            // Functions that capture one function share its allocation, so a
+            // value holding many paths to it stores it, and everything it
+            // captures, once.
+            .erased_callable => @intFromPtr(self.readErasedCallablePointer(value)),
             .hole => writerInvariant("a demand hole reached a compile-time value"),
             .dynamic => writerInvariant("a dynamic value reached a compile-time value"),
             .box_of_zst,
             .list_of_zst,
             .struct_,
             .closure,
-            .erased_callable,
             .zst,
             .tag_union,
             .ptr,
@@ -1420,7 +1423,7 @@ const ValueFormImage = struct {
     /// points at.
     fn allocation(self: *ValueFormImage, dest: frozen_graph.Destination, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, size: usize, alignment: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!frozen_graph.Destination {
         self.allocations += 1;
-        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .count = element_count orelse 1, .kind = .value }, size, alignment, contains_refcounted, element_count);
+        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .extent = .of(.value, element_count orelse 1) }, size, alignment, contains_refcounted, element_count);
         try self.graph.relocate(dest, reserved.dest);
         return reserved.dest;
     }

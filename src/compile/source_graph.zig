@@ -146,8 +146,8 @@ pub const Graph = struct {
                 try self.enqueue(module.package, logical);
             }
             for (imports.external) |external| {
-                self.failure = .{ .path = module.path, .import_name = external };
-                const qualified = base.module_path.parseQualifiedImport(external) orelse
+                self.failure = .{ .path = module.path, .import_name = external.import_name };
+                const qualified = base.module_path.parseQualifiedImport(external.import_name) orelse
                     base.invariant("parser inventory contains a non-qualified external import", .{});
                 const package = self.resolved.packages[module.package];
                 const target: usize = target: {

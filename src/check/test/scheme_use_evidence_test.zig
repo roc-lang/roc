@@ -210,7 +210,7 @@ test "scheme use evidence resolves Builtin Iter min and max through exact raw wh
     var artifact_owns_module = false;
     errdefer if (!artifact_owns_module) builtin_module.deinit();
 
-    var artifact = try checked_artifact.CheckedModuleArtifact.viewStaticBuiltin(
+    var artifact = checked_artifact.CheckedModuleArtifact.viewStaticBuiltin(
         compiled_builtins.builtin_artifact_bin,
         gpa,
         .{ .static_builtin = builtin_module.env },

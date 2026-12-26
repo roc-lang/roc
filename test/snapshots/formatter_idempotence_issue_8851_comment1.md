@@ -9,20 +9,46 @@ a=0->b
       .c()
 ~~~
 # EXPECTED
-NAME NOT IN SCOPE - formatter_idempotence_issue_8851_comment1.md:1:6:1:7
+EXPECTED METHOD CALL AFTER `->` - formatter_idempotence_issue_8851_comment1.md:1:6:1:7
 # PROBLEMS
 ~~~clojure
 (reports
 	(report
 		(severity runtime_error)
-		(title "Name Not In Scope")
+		(title "Expected Method Call After `->`")
 		(region (start 1 6) (end 1 7))
 		(headline
-			(reflow "Nothing is named ")
-			(annotated symbol-unqualified "b")
-			(reflow " in this scope."))
+			(reflow "I was parsing a var update call, and I expected a method call after `->`."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(annotated code "$x->f(args)")
+			(reflow " calls the method ")
+			(annotated code "f")
+			(reflow " on the ")
+			(annotated code "var")
+			(reflow " binding ")
+			(annotated code "$x")
+			(reflow " and stores the result back in ")
+			(annotated code "$x")
+			(reflow ". The right side of ")
+			(annotated code "->")
+			(reflow " must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow " instead.")
+			(line-break)
+			(line-break)
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "$items->append(item)")
+			(line-break)
+			(indent 1)
+			(text "value |> next")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "Names that start with lowercase letters are value names or record field names, depending on the surrounding syntax.")
 			(line-break)
 			(line-break)
 			(source-region (file "formatter_idempotence_issue_8851_comment1.md") (start 1 6) (end 1 7) (annotation error) (line-text "a=0->b")))))
@@ -40,25 +66,18 @@ EndOfFile,
 	(statements
 		(s-decl
 			(p-ident (raw "a"))
-			(e-method-call (method ".c")
-				(receiver
-					(e-arrow-call
-						(e-int (raw "0"))
-						(e-ident (raw "b"))))
-				(args)))))
+			(e-malformed (reason "expr_var_update_call_expects_method")))))
 ~~~
 # FORMATTED
 ~~~roc
-a = 0 |> b
-	.c()
+a =
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "a"))
-		(e-runtime-error (tag "erroneous_value_expr")
-			(e-runtime-error (tag "erroneous_value_expr")))))
+		(e-runtime-error (tag "expr_syntax_error"))))
 ~~~
 # TYPES
 ~~~clojure

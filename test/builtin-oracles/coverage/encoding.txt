@@ -116,8 +116,7 @@ Encoding.Json.parse_u32 - one-line delegate to JsonEncoding.parse_u32 with ident
 Encoding.Json.parse_u64 - one-line delegate to JsonEncoding.parse_u64 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_u64 is covered by jsonNumberPrefix,jsonToU64
 Encoding.Json.parse_u8 - one-line delegate to JsonEncoding.parse_u8 with identical arguments and result; no builtin or derived codec calls it (derived codecs dispatch on JsonEncoding), and only a hand-written parser_for/encoder_for handed Json internal encoding and state values could, as user code cannot name those types; JsonEncoding.parse_u8 is covered by heJsonDoc,jsonNumberPrefix
 Encoding.Json.parser_camel heJsonDoc
-Encoding.Json.skip_json_array heJsonDoc
-Encoding.Json.skip_json_object heJsonDoc
+Encoding.Json.skip_json_object_key heJsonDoc
 Encoding.Json.skip_json_value heJsonDoc
 Encoding.Json.snake_to_camel heJsonDoc,heJsonScalars
 Encoding.Json.split_json_number_exponent jsonToDec,jsonNumberPrefix

@@ -32,19 +32,17 @@ const unbundle = @import("unbundle");
 const FuzzHarness = @import("FuzzHarness.zig");
 
 const package_resolution = compile.package_resolution;
-const cache_module = compile.cache_module;
 
 /// Every persistence decoder covered by this target.
 pub const Decoder = enum(u8) {
-    cache_module = 0,
-    package_sidecar = 1,
-    install_manifest = 2,
-    base58_and_bundle_path = 3,
-    unbundle_stream = 4,
-    lir_image = 5,
-    dev_run_image = 6,
-    artifact_framing = 7,
-    tar_stream = 8,
+    package_sidecar = 0,
+    install_manifest = 1,
+    base58_and_bundle_path = 2,
+    unbundle_stream = 3,
+    lir_image = 4,
+    dev_run_image = 5,
+    artifact_framing = 6,
+    tar_stream = 7,
 
     pub fn fromByte(byte: u8) Decoder {
         const count = @typeInfo(Decoder).@"enum".field_names.len;
@@ -92,7 +90,6 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 
     switch (decoder) {
-        .cache_module => fuzzCacheModule(gpa, payload),
         .package_sidecar => fuzzPackageSidecar(gpa, payload),
         .install_manifest => fuzzInstallManifest(payload),
         .base58_and_bundle_path => fuzzBase58AndBundlePath(payload),
@@ -108,15 +105,6 @@ fn copyAligned16(gpa: std.mem.Allocator, payload: []const u8) std.mem.Allocator.
     const aligned = try gpa.alignedAlloc(u8, .@"16", payload.len);
     @memcpy(aligned, payload);
     return aligned;
-}
-
-fn fuzzCacheModule(gpa: std.mem.Allocator, payload: []const u8) void {
-    const aligned = copyAligned16(gpa, payload) catch return;
-    defer gpa.free(aligned);
-
-    // Only the module cache header is decoded: the module environment past
-    // it is a cache entry's contents, which `restore` reads as written.
-    _ = cache_module.CacheModule.fromMappedMemory(aligned) catch return;
 }
 
 fn fuzzPackageSidecar(gpa: std.mem.Allocator, payload: []const u8) void {

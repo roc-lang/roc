@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=Arrow syntax with parenthesized lambda expressions
+description=A parenthesized lambda after `->` is not a var update call
 type=snippet
 ~~~
 # SOURCE
@@ -15,9 +15,121 @@ test2 = "hello"->(|_| "world")
 test3 = ""->(|s| if s.is_empty() "empty" else "not empty")
 ~~~
 # EXPECTED
-NIL
+EXPECTED METHOD CALL AFTER `->` - arrow_lambda.md:2:13:2:14
+EXPECTED METHOD CALL AFTER `->` - arrow_lambda.md:5:18:5:19
+EXPECTED METHOD CALL AFTER `->` - arrow_lambda.md:8:13:8:14
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity runtime_error)
+		(title "Expected Method Call After `->`")
+		(region (start 2 13) (end 2 14))
+		(headline
+			(reflow "I was parsing a var update call, and I expected a method call after `->`."))
+		(document
+			(annotated code "$x->f(args)")
+			(reflow " calls the method ")
+			(annotated code "f")
+			(reflow " on the ")
+			(annotated code "var")
+			(reflow " binding ")
+			(annotated code "$x")
+			(reflow " and stores the result back in ")
+			(annotated code "$x")
+			(reflow ". The right side of ")
+			(annotated code "->")
+			(reflow " must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow " instead.")
+			(line-break)
+			(line-break)
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "$items->append(item)")
+			(line-break)
+			(indent 1)
+			(text "value |> next")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(source-region (file "arrow_lambda.md") (start 2 13) (end 2 14) (annotation error) (line-text "test1 = 10->(|x| x + 1)"))))
+	(report
+		(severity runtime_error)
+		(title "Expected Method Call After `->`")
+		(region (start 5 18) (end 5 19))
+		(headline
+			(reflow "I was parsing a var update call, and I expected a method call after `->`."))
+		(document
+			(annotated code "$x->f(args)")
+			(reflow " calls the method ")
+			(annotated code "f")
+			(reflow " on the ")
+			(annotated code "var")
+			(reflow " binding ")
+			(annotated code "$x")
+			(reflow " and stores the result back in ")
+			(annotated code "$x")
+			(reflow ". The right side of ")
+			(annotated code "->")
+			(reflow " must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow " instead.")
+			(line-break)
+			(line-break)
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "$items->append(item)")
+			(line-break)
+			(indent 1)
+			(text "value |> next")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(source-region (file "arrow_lambda.md") (start 5 18) (end 5 19) (annotation error) (line-text "test2 = \"hello\"->(|_| \"world\")"))))
+	(report
+		(severity runtime_error)
+		(title "Expected Method Call After `->`")
+		(region (start 8 13) (end 8 14))
+		(headline
+			(reflow "I was parsing a var update call, and I expected a method call after `->`."))
+		(document
+			(annotated code "$x->f(args)")
+			(reflow " calls the method ")
+			(annotated code "f")
+			(reflow " on the ")
+			(annotated code "var")
+			(reflow " binding ")
+			(annotated code "$x")
+			(reflow " and stores the result back in ")
+			(annotated code "$x")
+			(reflow ". The right side of ")
+			(annotated code "->")
+			(reflow " must be one method name followed directly by its arguments in parentheses. To pass a value to a function, use ")
+			(annotated code "|>")
+			(reflow " instead.")
+			(line-break)
+			(line-break)
+			(text "For example:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "$items->append(item)")
+			(line-break)
+			(indent 1)
+			(text "value |> next")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(source-region (file "arrow_lambda.md") (start 8 13) (end 8 14) (annotation error) (line-text "test3 = \"\"->(|s| if s.is_empty() \"empty\" else \"not empty\")")))))
+~~~
 # TOKENS
 ~~~zig
 LowerIdent,OpAssign,Int,OpArrow,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,LowerIdent,OpPlus,Int,CloseRound,
@@ -32,110 +144,47 @@ EndOfFile,
 	(statements
 		(s-decl
 			(p-ident (raw "test1"))
-			(e-arrow-call
-				(e-int (raw "10"))
-				(e-lambda
-					(args
-						(p-ident (raw "x")))
-					(e-binop (op "+")
-						(e-ident (raw "x"))
-						(e-int (raw "1"))))))
+			(e-malformed (reason "expr_var_update_call_expects_method")))
 		(s-decl
 			(p-ident (raw "test2"))
-			(e-arrow-call
-				(e-string
-					(e-string-part (raw "hello")))
-				(e-lambda
-					(args
-						(p-underscore))
-					(e-string
-						(e-string-part (raw "world"))))))
+			(e-malformed (reason "expr_var_update_call_expects_method")))
 		(s-decl
 			(p-ident (raw "test3"))
-			(e-arrow-call
-				(e-string
-					(e-string-part (raw "")))
-				(e-lambda
-					(args
-						(p-ident (raw "s")))
-					(e-if-then-else
-						(e-method-call (method ".is_empty")
-							(receiver
-								(e-ident (raw "s")))
-							(args))
-						(e-string
-							(e-string-part (raw "empty")))
-						(e-string
-							(e-string-part (raw "not empty")))))))))
+			(e-malformed (reason "expr_var_update_call_expects_method")))))
 ~~~
 # FORMATTED
 ~~~roc
 # Basic lambda after arrow
-test1 = 10 |> (|x| x + 1)
+test1 =
 
 # Lambda ignoring argument
-test2 = "hello" |> (|_| "world")
+test2 =
 
 # Lambda with if expression
-test3 = "" |> (|s| if (s.is_empty()) "empty" else "not empty")
+test3 =
 ~~~
 # CANONICALIZE
 ~~~clojure
 (can-ir
 	(d-let
 		(p-assign (ident "test1"))
-		(e-call (constraint-fn-var 242)
-			(e-lambda
-				(args
-					(p-assign (ident "x")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 241)
-					(receiver
-						(e-lookup-local
-							(p-assign (ident "x"))))
-					(args
-						(e-num (value "1")))))
-			(e-num (value "10"))))
+		(e-runtime-error (tag "expr_syntax_error")))
 	(d-let
 		(p-assign (ident "test2"))
-		(e-call (constraint-fn-var 243)
-			(e-lambda
-				(args
-					(p-underscore))
-				(e-string
-					(e-literal (string "world"))))
-			(e-string
-				(e-literal (string "hello")))))
+		(e-runtime-error (tag "expr_syntax_error")))
 	(d-let
 		(p-assign (ident "test3"))
-		(e-call (constraint-fn-var 245)
-			(e-lambda
-				(args
-					(p-assign (ident "s")))
-				(e-if
-					(if-branches
-						(if-branch
-							(e-dispatch-call (method "is_empty") (constraint-fn-var 244)
-								(receiver
-									(e-lookup-local
-										(p-assign (ident "s"))))
-								(args))
-							(e-string
-								(e-literal (string "empty")))))
-					(if-else
-						(e-string
-							(e-literal (string "not empty"))))))
-			(e-string
-				(e-literal (string ""))))))
+		(e-runtime-error (tag "expr_syntax_error"))))
 ~~~
 # TYPES
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "Dec"))
-		(patt (type "Str"))
-		(patt (type "Str")))
+		(patt (type "Error"))
+		(patt (type "Error"))
+		(patt (type "Error")))
 	(expressions
-		(expr (type "Dec"))
-		(expr (type "Str"))
-		(expr (type "Str"))))
+		(expr (type "Error"))
+		(expr (type "Error"))
+		(expr (type "Error"))))
 ~~~

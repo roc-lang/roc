@@ -23,6 +23,7 @@ IterModel :: {}.{
 		Prepend(U8),
 		Append(U8),
 		Concat(List(U8), Bool),
+		JoinMap(U8, Bool),
 		Lift,
 	]
 
@@ -129,6 +130,18 @@ IterModel :: {}.{
 	sorted : U64, U8 -> Try(U64, U64)
 	sorted = |c, t| if (c % 2 == t.to_u64() % 2) Ok((c + 1) % modulus) else Err((c + 2) % modulus)
 
+	## The zero to two codes `JoinMap` replaces a code with.
+	joined : U64, U8 -> List(U64)
+	joined = |c, t| {
+		first = (c * 13 + 1) % modulus
+		second = (c * 13 + 2) % modulus
+		match (c + t.to_u64()) % 3 {
+			0 => []
+			1 => [first]
+			_ => [first, second]
+		}
+	}
+
 	# --- Reference ---
 
 	source_codes : Case -> List(U64)
@@ -221,6 +234,15 @@ IterModel :: {}.{
 		Prepend(c) => [c.to_u64()].concat(xs)
 		Append(c) => xs.concat([c.to_u64()])
 		Concat(more, _) => xs.concat(more.map(|c| c.to_u64()))
+		JoinMap(t, _) => {
+			var $out = []
+			for x in xs {
+				for y in joined(x, t) {
+					$out = $out.append(y)
+				}
+			}
+			$out
+		}
 		Lift => xs
 	}
 
@@ -233,24 +255,31 @@ IterModel :: {}.{
 	expected = |case| layers(case).last() ?? []
 
 	## Whether the pipeline promises an exact length up front, computed from
-	## the stage kinds alone. A count-changing filter loses the length; a
-	## zero count or zero stride makes it exactly zero again.
+	## the stage kinds and `JoinMap`'s input. A count-changing filter loses the
+	## length; a zero count or zero stride makes it exactly zero again.
+	## `JoinMap` knows its length only when its input is known to be empty.
 	known : Case -> Bool
 	known = |case| {
 		start = match case.source {
 			Unknown => Bool.False
 			_ => Bool.True
 		}
-		case.stages.fold(
-			start,
-			|k, stage| match stage {
+		inputs = layers(case)
+		var $known = start
+		var $i = 0
+		for stage in case.stages {
+			input = inputs.get($i) ?? crash "layer"
+			$known = match stage {
 				Keep(_) | Drop(_) | KeepOks(_) | KeepErrs(_) => Bool.False
-				Take(n) => k or n == 0
-				StepBy(s) => k or s == 0
-				Concat(_, unknown) => k and !unknown
-				_ => k
-			},
-		)
+				Take(n) => $known or n == 0
+				StepBy(s) => $known or s == 0
+				Concat(_, unknown) => $known and !unknown
+				JoinMap(_, _) => $known and input.is_empty()
+				_ => $known
+			}
+			$i = $i + 1
+		}
+		$known
 	}
 
 	expected_hint : Case -> Try(U64, [Unknown])
@@ -296,6 +325,20 @@ IterModel :: {}.{
 		$out
 	}
 
+	## Input positions that produced each output of a `JoinMap` stage.
+	join_origins : List(U64), U8 -> List(U64)
+	join_origins = |xs, t| {
+		var $out = []
+		var $i = 0
+		for x in xs {
+			for _ in joined(x, t) {
+				$out = $out.append($i)
+			}
+			$i = $i + 1
+		}
+		$out
+	}
+
 	## Translate a demand on a stage's output into a demand on its input.
 	## `Count(d)` pulls exactly d items and never asks for the end; `All`
 	## pulls every item and then the terminating `Done`.
@@ -326,6 +369,7 @@ IterModel :: {}.{
 					Prepend(_) => Count(d - U64.min(d, 1))
 					Append(_) | Concat(_, _) => if (d <= n) Count(d) else All
 					DropFirst(k) => Count(d + k.to_u64())
+					JoinMap(t, _) => Count(producing(join_origins(input, t), d))
 					_ => Count(producing(origins(input, stage), d))
 				}
 			}
@@ -420,7 +464,7 @@ IterModel :: {}.{
 
 	stage_gen : Fuzz.Generator(Stage)
 	stage_gen = |state0| {
-		{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 12)
+		{ value: kind, state: state1 } = state0.u64_in_inclusive_range(0, 13)
 		{ value: p, state: state2 } = Fuzz.u8(state1)
 		match kind {
 			0 => { value: Map(p), state: state2 }
@@ -438,6 +482,7 @@ IterModel :: {}.{
 				{ value: more, state: state3 } = Fuzz.list(Fuzz.u8, 6)(state2)
 				{ value: Concat(more, p % 2 == 1), state: state3 }
 			}
+			12 => { value: JoinMap(p / 2, p % 2 == 1), state: state2 }
 			_ => { value: Lift, state: state2 }
 		}
 	}
@@ -496,6 +541,8 @@ IterModel :: {}.{
 		Append(_) => "append"
 		Concat(_, Bool.True) => "concat unknown"
 		Concat(_, Bool.False) => "concat"
+		JoinMap(_, Bool.True) => "join map unknown"
+		JoinMap(_, Bool.False) => "join map"
 		Lift => "lift"
 	}
 

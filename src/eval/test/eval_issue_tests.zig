@@ -1423,7 +1423,7 @@ pub const tests = [_]TestCase{
             \\
             \\    personal_top_three : List(Score) -> List(Score)
             \\    personal_top_three = |scores| {
-            \\        scores->sort_desc().take_first(3)
+            \\        (scores |> sort_desc()).take_first(3)
             \\    }
             \\}
             \\
@@ -1533,7 +1533,7 @@ pub const tests = [_]TestCase{
         \\
         \\is_lowercase = |c| c >= 97
         \\
-        \\main = [100]->uppercase_help
+        \\main = [100] |> uppercase_help
         ,
         .expected = .{ .inspect_str = "[100]" },
     },

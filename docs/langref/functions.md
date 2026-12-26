@@ -212,14 +212,14 @@ for `a`:
 
 ```roc
 countdown : U64, a -> a
-countdown = |count, x| if count == 0 x else countdown(count - 1, x)
+countdown = |count, x| if (count == 0) x else countdown(count - 1, x)
 ```
 
 However, this gives an error at compile time:
 
 ```roc
 depth : U64, a -> U64
-depth = |n, x| if n == 0 0 else 1 + depth(n - 1, [x]) # ERROR! Passes List(a) where depth takes a.
+depth = |n, x| if (n == 0) 0 else 1 + depth(n - 1, [x]) # ERROR! Passes List(a) where depth takes a.
 ```
 
 Calling `depth(3, "hi")` would call `depth` with a `Str`, then a `List(Str)`, then a
@@ -234,7 +234,7 @@ Passing the same type variables in a different order is an error too:
 
 ```roc
 swap : U64, a, b -> U64
-swap = |n, x, y| if n == 0 0 else 1 + swap(n - 1, y, x) # ERROR! Passes b for a and a for b.
+swap = |n, x, y| if (n == 0) 0 else 1 + swap(n - 1, y, x) # ERROR! Passes b for a and a for b.
 ```
 
 The rule only applies to a function calling itself, whether directly or by way of other

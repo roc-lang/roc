@@ -18,6 +18,7 @@ const NodeStore = @import("NodeStore.zig");
 const CIR = @import("CIR.zig");
 const HoistRoots = @import("hoist_roots.zig");
 const DependencyGraph = @import("DependencyGraph.zig");
+const ModuleInterface = @import("ModuleInterface.zig");
 
 const TypeWriter = types_mod.TypeWriter;
 const CompactWriter = collections.CompactWriter;
@@ -91,8 +92,26 @@ pub const ModuleKind = union(enum) {
 
 /// Module role known before header canonicalization.
 pub const ModuleRole = enum(u8) {
+    /// The developer's own source: a module of the root package, or of a
+    /// package reached from it through filesystem paths alone.
     user,
+    /// The compiler's own builtin source.
     builtin,
+    /// A module of a package whose tests are its author's: one downloaded
+    /// from a URL, or one the compiler carries. No command runs its top-level
+    /// `expect`s, so canonicalization leaves them out of the module
+    /// (design.md "Test Root Ownership").
+    dependency,
+};
+
+/// Which top-level `expect`s of a module canonicalization rewrites to record
+/// their intermediate values (design.md "Expect Failure Diagrams").
+pub const ExpectDiagrams = enum(u8) {
+    /// Each `expect!`. Running one again would repeat its effects, so it
+    /// records its values the only time it runs.
+    effectful,
+    /// Every top-level `expect`.
+    every,
 };
 
 /// Well-known identifiers that are interned once and reused throughout compilation.
@@ -1130,8 +1149,15 @@ pub const CheckingDependency = struct {
     /// Producer-owned interface slot to current source node.
     references: collections.SafeList(u32) = .{},
     published: bool = false,
+    /// The types importers read. Builtin has none: it is complete before any
+    /// module that imports it is checked, so importers read its own store.
+    interface: ?*ModuleInterface = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
+        if (self.interface) |interface| {
+            interface.deinit(allocator);
+            allocator.destroy(interface);
+        }
         self.owners.deinit(allocator);
         self.references.deinit(allocator);
     }
@@ -1141,16 +1167,32 @@ pub const CheckingDependency = struct {
         owners: collections.SafeList(base.ModuleIdentity.Hash).Serialized,
         references: collections.SafeList(u32).Serialized,
         published: u64,
+        interface: ModuleInterface.Serialized,
+        has_interface: u64,
 
         pub fn serialize(self: *@This(), value: *const CheckingDependency, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
             self.digest = value.digest;
             self.published = @intFromBool(value.published);
             try self.owners.serialize(&value.owners, allocator, writer);
             try self.references.serialize(&value.references, allocator, writer);
+            self.has_interface = @intFromBool(value.interface != null);
+            if (value.interface) |interface| {
+                try self.interface.serialize(interface, allocator, writer);
+            } else {
+                self.interface = std.mem.zeroes(ModuleInterface.Serialized);
+            }
         }
 
-        pub fn deserializeInto(self: *const @This(), address: usize) CheckingDependency {
-            return .{ .digest = self.digest, .owners = self.owners.deserializeInto(address), .references = self.references.deserializeInto(address), .published = self.published != 0 };
+        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Allocator.Error!CheckingDependency {
+            const interface = if (self.has_interface != 0) try gpa.create(ModuleInterface) else null;
+            if (interface) |loaded| loaded.* = self.interface.deserializeInto(address, gpa, access);
+            return .{
+                .digest = self.digest,
+                .owners = self.owners.deserializeInto(address),
+                .references = self.references.deserializeInto(address),
+                .published = self.published != 0,
+                .interface = interface,
+            };
         }
     };
 };
@@ -1209,6 +1251,8 @@ types: TypeStore,
 module_kind: ModuleKind,
 /// The compiler role of this module, known before header canonicalization.
 module_role: ModuleRole,
+/// Which top-level `expect`s record their intermediate values.
+expect_diagrams: ExpectDiagrams,
 /// All the definitions in the module (populated by canonicalization)
 all_defs: CIR.Def.Span,
 /// Module-global value definitions: top-level values, associated items, and
@@ -1304,6 +1348,9 @@ module_identity_displays: collections.SafeList(Ident.Idx),
 /// content identity has been computed (after import resolution, before
 /// type-checking).
 self_module_identity: collections.OptionalId(base.ModuleIdentity.Idx),
+/// The hash `self_module_identity` names. Kept outside the table, which this
+/// module's checking still adds to while importers read this.
+content_identity: base.ModuleIdentity.Hash = @splat(0),
 /// The digest of `common.source`, taken once where the source bytes were
 /// first in hand. Every identity and cache key that depends on the source
 /// text reads this instead of hashing the text: the content identity above,
@@ -1465,6 +1512,9 @@ pub const HostedEntry = struct {
         resolved,
         missing_module,
         missing_value,
+        /// The target's module has no source file, which the import that names
+        /// the module reports.
+        source_not_found,
     };
 
     /// The type module name (e.g., "Stdout"); null for unqualified functions
@@ -1728,6 +1778,7 @@ pub const DeferredImportRef = extern struct {
 pub fn initCIRFields(self: *Self, module_name: []const u8) Allocator.Error!void {
     self.module_kind = .module; // Placeholder - set to actual kind during header canonicalization
     self.module_role = .user;
+    self.expect_diagrams = .effectful;
     self.all_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.global_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
     self.top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } };
@@ -1782,6 +1833,7 @@ pub fn initWithSourceDigest(
         .types = try TypeStore.initFromSourceLen(gpa, source_len),
         .module_kind = .module, // Placeholder - set to actual kind during header canonicalization
         .module_role = .user,
+        .expect_diagrams = .effectful,
         .all_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .global_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
         .top_level_value_defs = .{ .span = .{ .start = 0, .len = 0 } },
@@ -2222,9 +2274,8 @@ pub fn replaceExprWithRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: 
 }
 
 /// Settles a deferred import reference expression that resolves to nothing
-/// as a runtime error and records the diagnostic.
-pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, reason: CIR.Diagnostic) std.mem.Allocator.Error!void {
-    const diag_idx = try self.addDiagnostic(reason);
+/// as a runtime error whose recovery reason is `diag_idx`.
+pub fn settleDeferredExprAsRuntimeError(self: *Self, expr_idx: CIR.Expr.Idx, diag_idx: CIR.Diagnostic.Idx) void {
     self.store.settleDeferredExprAsRuntimeError(expr_idx, diag_idx);
     self.debugAssertArraysInSync();
 }
@@ -2633,7 +2684,7 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             try report.document.addLineBreak();
             switch (data.declared) {
-                .alias, .where_alias => try report.document.addReflowingText("Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."),
+                .alias, .where_alias, .nominal_backing => try report.document.addReflowingText("Underscores in type annotations mean \"I don't care about this type\", which doesn't make sense when declaring a type. If you need a placeholder type variable, use a named type variable like `a` instead."),
                 .nominal, .@"opaque" => try report.document.addReflowingText("A bare underscore in a type annotation means \"I don't care about this type\", so it does not declare a type parameter. If this parameter is intentionally phantom, give it an underscore-prefixed name like `_a` instead."),
             }
 
@@ -3146,14 +3197,86 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
 
             break :blk report;
         },
-        .var_across_function_boundary => blk: {
+        .var_across_function_boundary => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
             var report = try Report.init(allocator, "Var Reassignment Error", "", .runtime_error, .source);
             try report.headline.addReflowingText("Cannot reassign a ");
             try report.headline.addKeyword("var");
             try report.headline.addReflowingText(" from outside the function where it was declared.");
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
             try report.document.addReflowingText("Variables declared with ");
             try report.document.addKeyword("var");
             try report.document.addReflowingText(" can only be reassigned within the same function scope.");
+
+            break :blk report;
+        },
+        .var_update_call_target_immutable => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+            const ident_name = self.getIdent(data.ident);
+
+            var report = try Report.init(allocator, "Var Update Of Immutable Binding", "", .runtime_error, .source);
+            const owned_ident = try report.addOwnedString(ident_name);
+            try report.headline.addUnqualifiedSymbol(owned_ident);
+            try report.headline.addReflowingText(" is not a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(", so ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" cannot update it.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call stores the method's result back into the binding on the left of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(", so that binding must be declared with ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(". To call a method without storing its result, use ");
+            try report.document.addInlineCode(".");
+            try report.document.addReflowingText(" instead of ");
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(". To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
+
+            break :blk report;
+        },
+        .var_update_call_target_field => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Var Update Of A Field", "", .runtime_error, .source);
+            try report.headline.addReflowingText("A var update call cannot update a record field.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addInlineCode("->");
+            try report.document.addReflowingText(" stores the method's result back into a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding, and a field is part of a record rather than a binding of its own. Update the whole record instead:");
+            try report.document.addLineBreaks(2);
+            try report.document.addCodeBlock("$record = { ..$record, field: $record.field.method(args) }");
+
+            break :blk report;
+        },
+        .var_update_call_target_not_binding => |data| blk: {
+            const region_info = self.calcRegionInfo(data.region);
+
+            var report = try Report.init(allocator, "Invalid Var Update Target", "", .runtime_error, .source);
+            try report.headline.addReflowingText("The left side of ");
+            try report.headline.addInlineCode("->");
+            try report.headline.addReflowingText(" must be a ");
+            try report.headline.addKeyword("var");
+            try report.headline.addReflowingText(" binding.");
+
+            try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
+            try report.document.addLineBreak();
+            try report.document.addReflowingText("A var update call, like ");
+            try report.document.addInlineCode("$items->append(item)");
+            try report.document.addReflowingText(", calls a method on a ");
+            try report.document.addKeyword("var");
+            try report.document.addReflowingText(" binding and stores the result back into that binding. To pass a value to a function, use ");
+            try report.document.addInlineCode("|>");
+            try report.document.addReflowingText(".");
 
             break :blk report;
         },
@@ -4434,6 +4557,7 @@ pub const Serialized = extern struct {
     types: TypeStore.Serialized,
     module_kind: ModuleKind.Serialized,
     module_role: ModuleRole,
+    expect_diagrams: ExpectDiagrams,
     all_defs: CIR.Def.Span,
     global_value_defs: CIR.Def.Span,
     top_level_value_defs: CIR.Def.Span,
@@ -4515,6 +4639,7 @@ pub const Serialized = extern struct {
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
             "staged_source_map", // Workspace information, recorded by the coordinator.
+            "content_identity", // The self entry of `module_identities`, read back from it.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },
         .serialized_only_fields = &.{
@@ -4530,6 +4655,12 @@ pub const Serialized = extern struct {
             .{ .owner = "import_mapping", .serialized = "import_mapping_reserved" },
         },
     };
+
+    fn contentIdentity(self: *const Serialized, base_addr: usize) base.ModuleIdentity.Hash {
+        const own: @FieldType(Self, "self_module_identity") = @fromBackingInt(@intCast(self.self_module_identity_reserved));
+        const identities = self.module_identities.deserialize(base_addr);
+        return identities.getText(@backingInt(own.get() orelse return @splat(0)))[0..@sizeOf(base.ModuleIdentity.Hash)].*;
+    }
 
     comptime {
         collections.serde_validation.assertSerializedRelocatable(Serialized);
@@ -4553,6 +4684,7 @@ pub const Serialized = extern struct {
         // Copy simple values directly
         self.module_kind = ModuleKind.Serialized.encode(env.module_kind);
         self.module_role = env.module_role;
+        self.expect_diagrams = env.expect_diagrams;
         self.all_defs = env.all_defs;
         self.global_value_defs = env.global_value_defs;
         self.top_level_value_defs = env.top_level_value_defs;
@@ -4660,11 +4792,13 @@ pub const Serialized = extern struct {
         gpa: std.mem.Allocator,
         source: []const u8,
         module_basename: []const u8,
-    ) (std.mem.Allocator.Error || error{CorruptSerializedModuleEnv})!Self {
+    ) std.mem.Allocator.Error!Self {
         std.debug.assert(@intFromPtr(self) == @intFromPtr(backing.ptr));
-        if (self.imports.imports.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.import_idents.len != 0) return error.CorruptSerializedModuleEnv;
-        if (self.imports.resolved_modules.len != 0) return error.CorruptSerializedModuleEnv;
+        if (base.checks_cache_contents and
+            (self.imports.imports.len != 0 or self.imports.import_idents.len != 0 or self.imports.resolved_modules.len != 0))
+        {
+            base.invariant("the embedded Builtin module records imports", .{});
+        }
         // The view's lists hold mutable item pointers, so this is where the
         // bytes' constness is dropped. Nothing writes through a static view;
         // an optimized native build keeps the bytes in read-only data, where a
@@ -4697,6 +4831,7 @@ pub const Serialized = extern struct {
             .types = self.types.deserializeInto(base_addr, gpa, access),
             .module_kind = self.module_kind.decode(),
             .module_role = self.module_role,
+            .expect_diagrams = self.expect_diagrams,
             .all_defs = self.all_defs,
             .global_value_defs = self.global_value_defs,
             .top_level_value_defs = self.top_level_value_defs,
@@ -4723,6 +4858,7 @@ pub const Serialized = extern struct {
             .module_identities = self.module_identities.deserialize(base_addr),
             .module_identity_displays = self.module_identity_displays.deserializeInto(base_addr),
             .self_module_identity = @fromBackingInt(@intCast(self.self_module_identity_reserved)),
+            .content_identity = self.contentIdentity(base_addr),
             .source_digest = .{ .bytes = self.source_digest },
             .diagnostics = self.diagnostics,
             .store = self.store.deserializeInto(base_addr, gpa),
@@ -4731,7 +4867,7 @@ pub const Serialized = extern struct {
             .invoking_defs = self.invoking_defs.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
-            .checking_dependency = self.checking_dependency.deserializeInto(base_addr),
+            .checking_dependency = try self.checking_dependency.deserializeInto(base_addr, gpa, access),
             .runtime_prepared = self.runtime_prepared,
             .idents = self.idents,
             .import_mapping = types_mod.import_mapping.ImportMapping.init(gpa),
@@ -4764,6 +4900,7 @@ pub const Serialized = extern struct {
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
         };
+        errdefer env.checking_dependency.deinit(gpa);
         if (access == .writable) try env.store.ensureScratch();
 
         env.debugAssertModuleBasename();
@@ -5650,6 +5787,14 @@ pub fn addDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Erro
     return expr_idx;
 }
 
+/// Creates a diagnostic that is a node's recovery reason without being one of
+/// the module's reported diagnostics.
+pub fn addUnreportedDiagnostic(self: *Self, reason: CIR.Diagnostic) std.mem.Allocator.Error!CIR.Diagnostic.Idx {
+    const diag_idx = try self.store.addDiagnosticUnregistered(reason);
+    self.debugAssertArraysInSync();
+    return diag_idx;
+}
+
 /// Add a new malformed node to the node store.
 pub const addMalformed = storeAdder("addMalformed");
 
@@ -6137,7 +6282,7 @@ pub fn moduleIdentityDisplayText(self: *const Self, idx: base.ModuleIdentity.Idx
 
 /// This module's own deep content identity hash; null until finalized.
 pub fn contentIdentityHash(self: *const Self) ?*const base.ModuleIdentity.Hash {
-    return self.moduleIdentityHash(self.self_module_identity.get() orelse return null);
+    return if (self.self_module_identity == .none) null else &self.content_identity;
 }
 
 /// This module's own identity table entry. Panics if not yet finalized:
@@ -6156,7 +6301,17 @@ pub fn setContentIdentity(self: *Self, hash: base.ModuleIdentity.Hash) std.mem.A
         }
         return;
     }
-    self.self_module_identity = .some(try self.internModuleIdentity(&hash, self.display_module_name_idx));
+    const identity = try self.internModuleIdentity(&hash, self.display_module_name_idx);
+    self.content_identity = hash;
+    self.self_module_identity = .some(identity);
+}
+
+/// Replace the identity table with one whose entries name the same modules at
+/// the same indices, by their current hashes.
+pub fn rebindModuleIdentities(self: *Self, identities: base.SerialStringInterner) void {
+    self.module_identities.deinit(self.gpa);
+    self.module_identities = identities;
+    if (self.self_module_identity.get()) |own| self.content_identity = self.moduleIdentityHash(own).*;
 }
 
 /// Compute and record this module's deep content identity from its resolved

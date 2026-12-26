@@ -18,6 +18,7 @@ If you're looking for a beginner tutorial, check out [roc-lang.org/tutorial](htt
   - [`=` (assignment)](statements#assignment)
     - [Type Annotations](statements#type-annotations)
     - [Reassignment with `var`](statements#reassignment)
+    - [Var Update Calls (`->`)](statements#var-update-calls)
   - [`import`](statements#import)
   - [`dbg`](statements#dbg)
   - [`expect`](statements#expect)
@@ -206,6 +207,14 @@ If you're looking for a beginner tutorial, check out [roc-lang.org/tutorial](htt
     - [Host](platforms#host)
     - [Memory management](platforms#memory-management)
     - [Program start](platforms#program-start)
+
+### Tools
+
+- [The REPL](repl)
+  - [Commands](repl#commands)
+  - [Root Modules](repl#root-modules)
+  - [Running Effects](repl#running-effects)
+  - [Tests in the REPL](repl#tests-in-the-repl)
 
 ### Advanced
 

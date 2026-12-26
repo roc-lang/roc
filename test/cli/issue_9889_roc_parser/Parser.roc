@@ -318,7 +318,7 @@ Parser(input, a) :: { fun : input -> Parser.ParseResult(input, a) }.{
 	lazy : ({} -> Parser(input, a)) -> Parser(input, a)
 	lazy = |thunk| {
 		const({})
-			->and_then(thunk)
+			|> and_then(thunk)
 	}
 
 	# # A parser that tries to apply the given parser and returns

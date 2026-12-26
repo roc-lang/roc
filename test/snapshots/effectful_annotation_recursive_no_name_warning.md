@@ -191,14 +191,14 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 309)
+			(e-dispatch-call (method "plus") (constraint-fn-var 293)
 				(receiver
 					(e-num (value "1")))
 				(args
-					(e-call (constraint-fn-var 311)
+					(e-call (constraint-fn-var 295)
 						(e-lookup-local
 							(p-assign (ident "recurse")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 309)
+						(e-dispatch-call (method "plus") (constraint-fn-var 293)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -224,10 +224,10 @@ main! = |_| {
 								(e-num (value "0"))))
 						(e-num (value "1"))))
 				(if-else
-					(e-call (constraint-fn-var 318)
+					(e-call (constraint-fn-var 302)
 						(e-lookup-local
 							(p-assign (ident "pongIt")))
-						(e-dispatch-call (method "minus") (constraint-fn-var 316)
+						(e-dispatch-call (method "minus") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -253,10 +253,10 @@ main! = |_| {
 								(e-num (value "0"))))
 						(e-num (value "2"))))
 				(if-else
-					(e-call (constraint-fn-var 320)
+					(e-call (constraint-fn-var 304)
 						(e-lookup-local
 							(p-assign (ident "pingIt")))
-						(e-dispatch-call (method "minus") (constraint-fn-var 316)
+						(e-dispatch-call (method "minus") (constraint-fn-var 300)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "n"))))
@@ -271,7 +271,7 @@ main! = |_| {
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 323)
+			(e-call (constraint-fn-var 307)
 				(e-lookup-local
 					(p-assign (ident "recurse")))
 				(e-lookup-local
@@ -284,7 +284,7 @@ main! = |_| {
 			(e-block
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 326)
+					(e-call (constraint-fn-var 310)
 						(e-lookup-local
 							(p-assign (ident "caller")))
 						(e-num (value "0"))))

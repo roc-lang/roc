@@ -37,6 +37,7 @@ pub const Plan = struct {
                 .import_name = ast.env.getIdent(imp.module_name),
                 .base = imp.base,
                 .parent_count = imp.parent_count,
+                .region = ast.tokenizedRegionToRegion(.{ .start = imp.region.start, .end = imp.region.end }),
             }) else null;
             try targets.put(gpa, ast.env.getIdent(ident), if (module) |m| .{
                 .module = m,

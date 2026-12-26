@@ -1141,7 +1141,7 @@ pub fn splitLast(source: RocStr, delimiter: RocStr, roc_ops: *RocOps) SplitLastR
         };
     }
 
-    const index = delimiter_search.Plan.initLast(delimiter_bytes).findLast(source_bytes, delimiter_bytes) orelse {
+    const index = delimiter_search.findLast(source_bytes, delimiter_bytes) orelse {
         return .{
             .before = RocStr.empty(),
             .found = false,
@@ -1663,13 +1663,45 @@ fn joinedLength(strs: []const RocStr, separator_len: usize) usize {
     return total +| separator_len *| (strs.len - 1);
 }
 
-/// An interpolated literal's parts written once: the lengths summed, one
-/// small or heap string allocated, each part copied in. Every part is
-/// borrowed. The length saturates so an impossible total reaches the
-/// allocation guard instead of wrapping to a buffer the copies overrun.
-pub fn strFromParts(parts: []const RocStr, roc_ops: *RocOps) RocStr {
+/// An interpolated literal's parts, at least one, written once: the lengths
+/// summed, then each part copied into one string. The first part is consumed
+/// and the others are borrowed. When the first part's allocation is reusable,
+/// the others are appended to it, so building a string by interpolating it
+/// into itself is linear; otherwise one small or heap string of exactly the
+/// total length is allocated. The length saturates so an impossible total
+/// reaches the allocation guard instead of wrapping to a buffer the copies
+/// overrun.
+pub fn strFromParts(parts: []const RocStr, update_mode: UpdateMode, roc_ops: *RocOps) RocStr {
     var total: usize = 0;
     for (parts) |part| total +|= part.len();
+    const first = parts[0];
+    if (first.canReuseAllocation(update_mode)) {
+        var grown = first.reallocateForAppend(total, update_mode, roc_ops);
+        const dest = grown.asU8ptrMut();
+        var offset: usize = first.len();
+        for (parts[1..]) |part| {
+            const part_len = part.len();
+            // A part may be a seamless slice into the buffer `grown` reuses.
+            @memmove(dest[offset..][0..part_len], part.asU8ptr()[0..part_len]);
+            offset += part_len;
+        }
+        return grown.uniqueResult(roc_ops);
+    }
+
+    const result = strWritingParts(parts, total, roc_ops);
+    first.decref(roc_ops);
+    return result;
+}
+
+/// `strFromParts` with every part borrowed: always one fresh small or heap
+/// string of exactly the total length.
+pub fn strFromPartsBorrowed(parts: []const RocStr, roc_ops: *RocOps) RocStr {
+    var total: usize = 0;
+    for (parts) |part| total +|= part.len();
+    return strWritingParts(parts, total, roc_ops);
+}
+
+inline fn strWritingParts(parts: []const RocStr, total: usize, roc_ops: *RocOps) RocStr {
     var result = RocStr.allocate(total, roc_ops);
     const dest = result.asU8ptrMut();
     var offset: usize = 0;
@@ -1680,13 +1712,13 @@ pub fn strFromParts(parts: []const RocStr, roc_ops: *RocOps) RocStr {
     return result;
 }
 
-test "strFromParts: small, big and empty parts, none and one" {
+test "strFromParts: small, big and empty parts, and one" {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
     const ops = test_env.getOps();
 
     const small = [_]RocStr{ RocStr.fromSliceSmall("12"), RocStr.fromSliceSmall("."), RocStr.fromSliceSmall("05") };
-    const small_result = strFromParts(&small, ops);
+    const small_result = strFromParts(&small, .Immutable, ops);
     defer small_result.decref(ops);
     try std.testing.expect(small_result.isSmallStr());
     try std.testing.expectEqualStrings("12.05", small_result.asSlice());
@@ -1694,25 +1726,65 @@ test "strFromParts: small, big and empty parts, none and one" {
     const big_text = "abcdefghijklmnopqrstuvwxyz0123456789";
     const big = [_]RocStr{ RocStr.fromSlice(big_text, ops), RocStr.fromSliceSmall(""), RocStr.fromSliceSmall("-"), RocStr.fromSlice(big_text, ops) };
     defer for (big) |part| part.decref(ops);
-    const big_result = strFromParts(&big, ops);
+    big[0].incref(1, ops);
+    const big_result = strFromParts(&big, .Immutable, ops);
     defer big_result.decref(ops);
     try std.testing.expect(!big_result.isSmallStr());
     try std.testing.expectEqualStrings(big_text ++ "-" ++ big_text, big_result.asSlice());
 
     const crossing = [_]RocStr{ RocStr.fromSliceSmall("12345678901"), RocStr.fromSliceSmall("123456789012"), RocStr.fromSliceSmall("x") };
-    const crossing_result = strFromParts(&crossing, ops);
+    const crossing_result = strFromParts(&crossing, .Immutable, ops);
     defer crossing_result.decref(ops);
     try std.testing.expect(!crossing_result.isSmallStr());
     try std.testing.expectEqualStrings("12345678901123456789012x", crossing_result.asSlice());
 
-    const none = [_]RocStr{};
-    const none_result = strFromParts(&none, ops);
-    try std.testing.expect(none_result.isSmallStr());
-    try std.testing.expectEqualStrings("", none_result.asSlice());
-
     const one = [_]RocStr{RocStr.fromSliceSmall("only")};
-    const one_result = strFromParts(&one, ops);
+    const one_result = strFromParts(&one, .Immutable, ops);
     try std.testing.expectEqualStrings("only", one_result.asSlice());
+}
+
+test "strFromParts: appends to a first part nothing else holds, and copies a shared one" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    const big_text = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+    // Room for both other parts: the result is the first part's allocation.
+    const grown = reserve(RocStr.fromSlice(big_text, ops), 64, .Immutable, ops);
+    const grown_bytes = grown.asU8ptr();
+    const appended = strFromParts(&.{ grown, RocStr.fromSliceSmall(", "), RocStr.fromSliceSmall("next") }, .Immutable, ops);
+    defer appended.decref(ops);
+    try std.testing.expectEqual(grown_bytes, appended.asU8ptr());
+    try std.testing.expectEqualStrings(big_text ++ ", next", appended.asSlice());
+
+    // Growing takes a geometric step, so repeating it is linear.
+    var text = RocStr.fromSlice(big_text, ops);
+    var moves: usize = 0;
+    for (0..4096) |_| {
+        const capacity = text.getCapacity();
+        text = strFromParts(&.{ text, RocStr.fromSliceSmall("x"), RocStr.fromSliceSmall("y") }, .Immutable, ops);
+        if (text.getCapacity() != capacity) moves += 1;
+    }
+    defer text.decref(ops);
+    try std.testing.expectEqual(big_text.len + 2 * 4096, text.len());
+    try std.testing.expect(moves < 32);
+
+    // Borrowed, a first part nothing else holds is left as it was.
+    const borrowed = strFromPartsBorrowed(&.{ text, RocStr.fromSliceSmall("!") }, ops);
+    defer borrowed.decref(ops);
+    try std.testing.expect(borrowed.asU8ptr() != text.asU8ptr());
+    try std.testing.expectEqual(text.len() + 1, borrowed.len());
+    try std.testing.expect(text.isUnique());
+
+    // Another reference holds the first part: it keeps its bytes.
+    const shared = reserve(RocStr.fromSlice(big_text, ops), 64, .Immutable, ops);
+    defer shared.decref(ops);
+    shared.incref(1, ops);
+    const copied = strFromParts(&.{ shared, RocStr.fromSliceSmall("!") }, .Immutable, ops);
+    defer copied.decref(ops);
+    try std.testing.expect(shared.asU8ptr() != copied.asU8ptr());
+    try std.testing.expectEqualStrings(big_text, shared.asSlice());
+    try std.testing.expectEqualStrings(big_text ++ "!", copied.asSlice());
 }
 
 /// Str.toUtf8 - converts a string to a list of UTF-8 bytes.
