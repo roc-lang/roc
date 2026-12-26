@@ -38,7 +38,10 @@ reads_and_writes = || {
 }
 ~~~
 # EXPECTED
-NIL
+CLOSING OVER A VAR - var_captured_by_function.md:6:26:6:32
+CLOSING OVER A VAR - var_captured_by_function.md:21:9:21:15
+VAR REASSIGNMENT ERROR - var_captured_by_function.md:27:3:27:9
+CLOSING OVER A VAR - var_captured_by_function.md:28:3:28:9
 # PROBLEMS
 ~~~clojure
 (reports

@@ -30,6 +30,7 @@ VAR NAME MISSING `$` - can_var_scoping_regular_var.md:3:6:3:12
 VAR NAME MISSING `$` - can_var_scoping_regular_var.md:4:6:4:12
 VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:12:3:12:9
 VAR REASSIGNMENT ERROR - can_var_scoping_regular_var.md:13:3:13:9
+CLOSING OVER A VAR - can_var_scoping_regular_var.md:14:3:14:9
 UNUSED VARIABLE - can_var_scoping_regular_var.md:2:17:2:22
 # PROBLEMS
 ~~~clojure
