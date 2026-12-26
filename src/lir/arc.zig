@@ -2299,11 +2299,7 @@ const SwitchSummary = struct {
 /// the exact result-discriminant switch that refines them.
 const RestoredResource = union(enum) {
     unit: LIR.LocalId,
-    /// The unit of a field taken out of a container for the call. It returns
-    /// to its place on a restoring edge that still holds the container.
-    /// Otherwise the container has moved into the call or died at it, and
-    /// `carrier`, the operand that took the field, holds the unit alone.
-    field: struct { place: arc_dismantle.Take, carrier: LIR.LocalId },
+    field: arc_dismantle.Take,
     /// The unit handed back for an argument position whose caller kept its
     /// own unit of the value, or whose unit came from a container's stored
     /// field that no receipt refills. The restoring edge releases it.
@@ -4636,10 +4632,7 @@ const Inserter = struct {
                 if (owned.contains(unit)) arcInvariant("ARC outcome restoration duplicated a live ownership unit");
                 try owned.set(unit);
             },
-            .field => |field| if (owned.contains(field.place.root))
-                try owned.restoreResidualField(field.place.root, field.place.field_mask)
-            else
-                try owned.set(field.carrier),
+            .field => |field| try owned.restoreResidualField(field.root, field.field_mask),
             .release => {},
         };
     }
@@ -7040,8 +7033,7 @@ const Inserter = struct {
     fn restoredResourceEql(a: RestoredResource, b: RestoredResource) bool {
         return switch (a) {
             .unit => |unit| b == .unit and b.unit == unit,
-            .field => |field| b == .field and b.field.carrier == field.carrier and
-                b.field.place.root == field.place.root and b.field.place.field_mask == field.place.field_mask,
+            .field => |field| b == .field and b.field.root == field.root and b.field.field_mask == field.field_mask,
             .release => |receipt| b == .release and b.release.local == receipt.local and b.release.position == receipt.position,
         };
     }
@@ -7817,7 +7809,10 @@ const Inserter = struct {
             const used_after_call = field_receipt != null or root_receipt != null or
                 (local != target and try self.groupUsedInPath(next, local));
             const restored_resource: RestoredResource = if (field_receipt) |receipt|
-                .{ .field = .{ .place = receipt.place, .carrier = owner } }
+                if (owned.contains(receipt.place.root))
+                    .{ .field = receipt.place }
+                else
+                    .{ .unit = owner }
             else if (root_receipt) |root|
                 .{ .unit = root }
             else
@@ -21860,78 +21855,6 @@ test "RC outcome restitution follows results returned through a terminal join an
     const variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
     try testing.expectEqual(@as(u64, 1), try f.uniqueArgsInProc(variant, changed));
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
-}
-
-/// A call takes one list of a pair and hands it back on failure, and also
-/// receives the pair, whose last use it is: the pair moves into a callee that
-/// consumes its other list (`consumes_second`), and is otherwise lent and dies
-/// right after the call.
-fn returnFieldOfEndedPair(consumes_second: bool) (Allocator.Error || error{TestExpectedEqual})!void {
-    var f = try ArcTest.init(testing.allocator);
-    defer f.deinit();
-    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
-        try f.layouts.ensureZstLayout(),
-        f.list_i64,
-    });
-
-    // callee(list, choose, pair) = if choose { use(pair.1); Ok(append(list, choose)) } else { Err }.
-    // It hands `list` back with Err and never reads the pair's first list.
-    const param = try f.local(f.list_i64);
-    const choose = try f.local(.i64);
-    const pair_param = try f.local(f.pair_list);
-    const second = try f.local(f.list_i64);
-    const consumed = try f.local(f.list_i64);
-    const changed = try f.local(f.list_i64);
-    const result = try f.local(outcome_layout);
-    const success_tag = try f.assignTag(result, 1, changed, try f.ret(result));
-    const mutate = try f.assignLowLevel(changed, &.{ param, choose }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), success_tag);
-    const use_second = if (consumes_second)
-        try f.assignCall(consumed, &.{second}, mutate)
-    else
-        try f.expectStmt(second, mutate);
-    const success = try f.assignRefField(second, pair_param, 1, use_second);
-    const failure = try f.assignTag(result, 0, null, try f.ret(result));
-    const callee = try f.addProc(&.{ param, choose, pair_param }, try f.switchStmt(choose, success, failure, null), outcome_layout);
-
-    // caller() = { pair = (a, b); match callee(pair.0, 1, pair) { Ok(_) => 1, Err => 0 } }.
-    // The read takes the pair's first list, and no path after the call holds
-    // the pair, so the list the callee hands back has no pair to return to.
-    const left = try f.local(f.list_i64);
-    const right = try f.local(f.list_i64);
-    const pair = try f.local(f.pair_list);
-    const first = try f.local(f.list_i64);
-    const caller_choose = try f.local(.i64);
-    const call_result = try f.local(outcome_layout);
-    const discriminant = try f.local(.u8);
-    const value = try f.local(.i64);
-    const on_success = try f.assignI64(value, 1, try f.ret(value));
-    const on_failure = try f.assignI64(value, 0, try f.ret(value));
-    const refine = try f.switchStmt(discriminant, on_success, on_failure, null);
-    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
-    const call = try f.store.addCFStmt(.{ .assign_call = .{
-        .target = call_result,
-        .proc = callee,
-        .args = try f.span(&.{ first, caller_choose, pair }),
-        .next = read_discriminant,
-    } }, .test_fixture);
-    const read_first = try f.assignRefField(first, pair, 0, try f.assignI64(caller_choose, 1, call));
-    const make_pair = try f.assignStruct(pair, &.{ left, right }, read_first);
-    _ = try f.addProc(&.{}, try f.assignList(left, &.{}, try f.assignList(right, &.{}, make_pair)), .i64);
-    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
-
-    for ([_]LIR.LocalId{ left, right, pair, first }) |local| {
-        try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
-    }
-    // A consuming callee's borrowed base procedure retains `second`.
-    try testing.expectEqual(@as(usize, @intFromBool(consumes_second)), f.countIncrefs());
-}
-
-test "RC outcome restitution hands a taken field back to its read when the record moves into the same call" {
-    try returnFieldOfEndedPair(true);
-}
-
-test "RC outcome restitution hands a taken field back to its read when the record dies at the same call" {
-    try returnFieldOfEndedPair(false);
 }
 
 test "RC specialization: borrowed final argument does not clone for release-only moves" {

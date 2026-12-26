@@ -32304,12 +32304,11 @@ receipts, representatives or views, so this terminates. Dismantle analysis
 records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
-aggregate resource is still present as a residual shell at a restituting edge,
-the edge refills exactly that field in the root residual mask. When the
-aggregate resource has ended before the edge (after its last take, by moving
-without that field into the same call, or by dying at that call), the
-field-read binding is the unit's carrier instead, so the edge restores that
-standalone binding for ordinary path-local release. A structurally ownership-complete
+aggregate resource is still present as a residual shell, a restituting edge
+refills exactly that field in the root residual mask. When the aggregate
+resource has already ended after its last take, the field-read binding is the
+unit's carrier instead, so the restituting edge restores that standalone
+binding for ordinary path-local release. A structurally ownership-complete
 field or tag-payload read transfers only the root unit; dismantle analysis must
 not record a partial-field receipt for the same call position. Thus absent root,
 empty residual shell, and spent field remain distinct without manufacturing an
