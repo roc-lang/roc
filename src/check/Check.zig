@@ -15596,6 +15596,46 @@ fn instantiateVarHelp(
     return self.instantiateVarHelpFromScheme(var_to_instantiate, var_to_instantiate, instantiator, env, region_behavior, force_type_scheme_root, evidence);
 }
 
+/// Put in `instantiator.var_map` what an instance of `var_to_instantiate`
+/// does not copy: the variables it shares, and the ones its context already
+/// has a copy of.
+fn seedInstantiation(self: *Self, instantiator: *Instantiator, var_to_instantiate: Var) Allocator.Error!void {
+    // Vars the caller asked to share keep their identity in the copy: the
+    // walk's `var_map` lookup resolves them to themselves instead of minting
+    // a placeholder.
+    for (instantiator.share_vars) |shared_var| {
+        const resolved_shared = self.types.resolveVar(shared_var);
+        try instantiator.var_map.put(resolved_shared.var_, resolved_shared.var_);
+    }
+    for (instantiator.shared_subtrees) |subtree| {
+        try instantiator.var_map.put(self.types.resolveVar(subtree.source).var_, subtree.copy);
+    }
+    for (self.codec_instance_copies) |copy| {
+        try instantiator.var_map.put(self.types.resolveVar(copy.source).var_, copy.copy);
+    }
+    for (self.method_receiver_context) |sub| {
+        try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
+    }
+    // An instance of a body-local type declaration's template shares the
+    // declaration's context variables, which the template lists themselves
+    // (design.md "Body-Local Type Context"): every use inside the body means
+    // the body's own variables, including uses generated before the
+    // enclosing annotation makes its variable rigid. Once the enclosing
+    // function generalizes its rigid variable, an instance copies it like
+    // any other generalized variable.
+    for (self.typeDeclTemplateContext(var_to_instantiate)) |rigid| {
+        // A platform abstract type is a rigid of the module's outermost
+        // rank from before any template is generated, so an instance
+        // shares it by rank. It is no variable of the instantiating rank to
+        // register there: a declaration body instantiates at the
+        // generalized rank, below it.
+        if (self.isPlatformAbstractTypeBinder(rigid)) continue;
+        const context = self.types.resolveVar(ModuleEnv.varFrom(rigid));
+        if (context.desc.content == .rigid and context.desc.rank == .generalized) continue;
+        try instantiator.var_map.put(context.var_, context.var_);
+    }
+}
+
 fn instantiateVarHelpFromScheme(
     self: *Self,
     var_to_instantiate: Var,
@@ -15632,40 +15672,7 @@ fn instantiateVarHelpFromScheme(
     instantiator.constrained_row_tail_copies = &row_tail_copies;
     defer instantiator.constrained_row_tail_copies = null;
 
-    // Vars the caller asked to share keep their identity in the copy: the
-    // walk's `var_map` lookup resolves them to themselves instead of minting
-    // a placeholder.
-    for (instantiator.share_vars) |shared_var| {
-        const resolved_shared = self.types.resolveVar(shared_var);
-        try instantiator.var_map.put(resolved_shared.var_, resolved_shared.var_);
-    }
-    for (instantiator.shared_subtrees) |subtree| {
-        try instantiator.var_map.put(self.types.resolveVar(subtree.source).var_, subtree.copy);
-    }
-    for (self.codec_instance_copies) |copy| {
-        try instantiator.var_map.put(self.types.resolveVar(copy.source).var_, copy.copy);
-    }
-    for (self.method_receiver_context) |sub| {
-        try instantiator.var_map.put(self.types.resolveVar(sub.source).var_, sub.copy);
-    }
-    // An instance of a body-local type declaration's template shares the
-    // declaration's context variables, which the template lists themselves
-    // (design.md "Body-Local Type Context"): every use inside the body means
-    // the body's own variables, including uses generated before the
-    // enclosing annotation makes its variable rigid. Once the enclosing
-    // function generalizes its rigid variable, an instance copies it like
-    // any other generalized variable.
-    for (self.typeDeclTemplateContext(var_to_instantiate)) |rigid| {
-        // A platform abstract type is a rigid of the module's outermost
-        // rank from before any template is generated, so an instance
-        // shares it by rank. It is no variable of the instantiating rank to
-        // register there: a declaration body instantiates at the
-        // generalized rank, below it.
-        if (self.isPlatformAbstractTypeBinder(rigid)) continue;
-        const context = self.types.resolveVar(ModuleEnv.varFrom(rigid));
-        if (context.desc.content == .rigid and context.desc.rank == .generalized) continue;
-        try instantiator.var_map.put(context.var_, context.var_);
-    }
+    try self.seedInstantiation(instantiator, var_to_instantiate);
 
     // Every variable the instantiation creates from here on is one of its
     // copies.
@@ -61342,7 +61349,7 @@ fn varIsStructure(self: *const Self, var_: Var, comptime tag: std.meta.Tag(types
 /// `content` with each child replaced by its frozen copy.
 fn frozenContent(self: *Self, copies: *const collections.DenseMapUnmanaged(Var, Var), content: types_mod.Content) Allocator.Error!types_mod.Content {
     return switch (content) {
-        .flex, .rigid, .err => unreachable, // freezeTypeGraphRoots rejects graphs with flex, rigid, or err content, and the replay caller passes only presence, alias, or structure content
+        .flex, .rigid, .err => unreachable, // freezeTypeGraphRoots rejects graphs with flex, rigid, or err content
         .field_presence => content,
         .alias => |alias| blk: {
             const backing = self.frozenCopy(copies, self.types.getAliasBackingVar(alias));
@@ -62717,7 +62724,7 @@ fn replayDispatchTarget(
     if (!try self.pairDispatchReplayInstance(replay_source.frozen_root, constraint.fn_var)) return null;
     var expected_callable_tree: std.ArrayListUnmanaged(u8) = .empty;
     defer expected_callable_tree.deinit(self.gpa);
-    if (std.debug.runtime_safety) try self.verifyDispatchReplayAgainstFresh(replay_source, constraint, method_lookup, &expected_callable_tree);
+    if (std.debug.runtime_safety) try self.verifyDispatchReplayAgainstFresh(replay_source, dispatcher_var, constraint, method_lookup, &expected_callable_tree);
 
     try self.dispatch_target_instantiations.ensureUnusedCapacity(self.gpa, 1);
     try self.dispatch_target_instantiation_by_fn_var.ensureUnusedCapacity(self.gpa, 1);
@@ -62787,6 +62794,7 @@ fn replayDispatchTarget(
 fn verifyDispatchReplayAgainstFresh(
     self: *Self,
     replay_source: DispatchReplaySource,
+    dispatcher_var: Var,
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
     expected_callable: *std.ArrayListUnmanaged(u8),
@@ -62803,7 +62811,7 @@ fn verifyDispatchReplayAgainstFresh(
     {
         var probe = self.beginProbe(.dispatch_replay_check, null);
         defer self.probeDiscard(&probe);
-        const fresh_instance = try self.copySchemeForReplayCheck(scheme_root);
+        const fresh_instance = try self.instantiateMethodForReplayCheck(scheme_root, dispatcher_var, method_lookup);
         if (!(try self.probeRelate(&probe, fresh_instance, constraint.fn_var, .{})).isEstablished()) {
             base.invariant("a replayed dispatch edge's callable does not relate to a fresh instance of its method", .{});
         }
@@ -62815,75 +62823,37 @@ fn verifyDispatchReplayAgainstFresh(
     }
 }
 
-/// A copy of the scheme at `root` for `verifyDispatchReplayAgainstFresh`:
-/// its generalized classes are copied, as instantiation copies them, without
-/// registering anything with a solver environment, and the rest is shared.
-fn copySchemeForReplayCheck(self: *Self, root: Var) Allocator.Error!Var {
-    var copies: collections.DenseMapUnmanaged(Var, Var) = .empty;
-    defer copies.deinit(self.gpa);
-    var order: std.ArrayListUnmanaged(Var) = .empty;
-    defer order.deinit(self.gpa);
-    var stack: std.ArrayListUnmanaged(Var) = .empty;
-    defer stack.deinit(self.gpa);
-    try stack.append(self.gpa, root);
-    while (stack.pop()) |next| {
-        const resolved = self.types.resolveVar(next);
-        const entry = try copies.getOrPut(self.gpa, resolved.var_);
-        if (entry.found_existing) continue;
-        if (resolved.desc.rank != .generalized) {
-            entry.value_ptr.* = resolved.var_;
-            continue;
-        }
-        entry.value_ptr.* = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .outermost);
-        try order.append(self.gpa, resolved.var_);
-        switch (resolved.desc.content) {
-            .flex, .rigid, .err, .field_presence => {},
-            .alias => |alias| {
-                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
-                try stack.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
-            },
-            .structure => |flat| switch (flat) {
-                .empty_record, .empty_tag_union => {},
-                .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                    try stack.append(self.gpa, func.ret);
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
-                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
-                },
-                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
-                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
-                .record => |record| {
-                    try stack.append(self.gpa, record.ext);
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| switch (presence.decode()) {
-                        .required => |field_var| try stack.append(self.gpa, field_var),
-                        .unknown => |unknown| {
-                            try stack.append(self.gpa, unknown.var_);
-                            try stack.append(self.gpa, unknown.presence);
-                        },
-                    };
-                },
-                .tag_union => |tag_union| {
-                    try stack.append(self.gpa, tag_union.ext);
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
-                },
-            },
-        }
-    }
-    for (order.items) |original| {
-        const original_content = self.types.resolveVar(original).desc.content;
-        const content: types_mod.Content = switch (original_content) {
-            .flex, .rigid => .{ .flex = types_mod.Flex.init() },
-            .err => .err,
-            .field_presence, .alias => try self.frozenContent(&copies, original_content),
-            .structure => |flat| switch (flat) {
-                .fn_unbound => |func| .{ .structure = .{ .fn_unbound = try self.frozenFunc(&copies, func) } },
-                .empty_record, .empty_tag_union, .fn_pure, .fn_effectful, .tuple, .nominal_type, .record, .tag_union => try self.frozenContent(&copies, original_content),
-            },
-        };
-        try self.types.dangerousSetVarDesc(copies.get(original).?, .{ .content = content, .rank = .outermost });
-    }
-    return copies.get(self.types.resolveVar(root).var_).?;
+/// The instance of a selected method's scheme that
+/// `verifyDispatchReplayAgainstFresh` compares a replay with: what
+/// `instantiateDispatchTargetMethodVar` instantiates for the same edge,
+/// without its dispatch requirements and without registering anything with a
+/// solver environment. Runs inside the check's probe.
+fn instantiateMethodForReplayCheck(
+    self: *Self,
+    scheme_root: Var,
+    dispatcher_var: Var,
+    method_lookup: StaticDispatchMethodBinding,
+) Allocator.Error!Var {
+    std.debug.assert(self.types.probeOpen());
+    const is_type_scheme = method_lookup.is_this_module and self.isBindingSchemeVar(scheme_root);
+    if (!is_type_scheme and self.types.resolveVar(scheme_root).desc.rank != .generalized) return scheme_root;
+
+    var receiver_context = try self.receiverContext(dispatcher_var);
+    defer receiver_context.deinit(self.gpa);
+    const context_before = self.method_receiver_context;
+    defer self.method_receiver_context = context_before;
+    self.method_receiver_context = receiver_context.subs();
+
+    var instantiator = self.baseInstantiator(.outermost, .fresh_flex);
+    instantiator.polarity_var_behavior = .close;
+    instantiator.purpose = .expected_shape;
+    if (is_type_scheme) instantiator.share_vars = self.holeSharedVars(scheme_root) orelse &.{};
+    self.var_map.clearRetainingCapacity();
+    try self.seedInstantiation(&instantiator, scheme_root);
+    return if (is_type_scheme)
+        instantiator.instantiateTypeScheme(scheme_root)
+    else
+        instantiator.instantiateVar(scheme_root);
 }
 
 /// End every freeze once checking is done. The type store checks that each
