@@ -249,8 +249,8 @@ test "a rejected use of a type two published definitions share leaves the other'
 test "a match that waits for an outer method choice is published when checking ends" {
     var test_env = try TestEnv.init("A",
         \\A := [A].{
-        \\    digit : a -> U64
-        \\    digit = |_| match str.to_utf8().get(0) {
+        \\    digit : a, U64 -> U64
+        \\    digit = |_, i| match str.to_utf8().get(i) {
         \\        Ok(_) => 1
         \\    }
         \\}
@@ -265,8 +265,8 @@ test "a match that waits for an outer method choice is published when checking e
 test "a waiting match that covers its settled type reports nothing" {
     var test_env = try TestEnv.init("A",
         \\A := [A].{
-        \\    digit : a -> U64
-        \\    digit = |_| match str.to_utf8().get(0) {
+        \\    digit : a, U64 -> U64
+        \\    digit = |_, i| match str.to_utf8().get(i) {
         \\        Ok(_) => 1
         \\        Err(_) => 0
         \\    }

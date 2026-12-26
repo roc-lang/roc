@@ -447,8 +447,11 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
 
     var env = try TestEnv.init("Test", source.written());
     defer env.deinit();
-    try env.assertNoErrors();
     const checker = &env.checker;
+    // Matching a constant is a warning of its own.
+    if (shape == .shared_result) {
+        for (checker.problems.problems.items) |item| try std.testing.expect(item == .comptime_condition);
+    } else try env.assertNoErrors();
     return .{
         .choices = checker.pending_choices.test_work,
         .waiting = checker.flex_waiters.test_work,
