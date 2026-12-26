@@ -29394,25 +29394,11 @@ pub const CompileTimeRootTable = struct {
 
         try publishCompileTimeRootRequestEligibility(allocator, module, checked_types, roots.items[eligibility_published..], selected_hoisted_roots, platform_identities);
         if (validations.items.len != 0) {
-            // Only a published owner getting a request evaluates the match.
-            // Pattern extractions cannot forward: even a callable extraction
-            // has to run the pattern. Other selected expression owners are data.
-            var owners = collections.DenseMapUnmanaged(CIR.Node.Idx, void).empty;
-            defer owners.deinit(allocator);
-            for (roots.items) |owner| {
-                if (owner.request_eligibility != .eligible) continue;
-                const body = owner.hoisted_body orelse continue;
-                switch (body) {
-                    .expr => try owners.put(allocator, ModuleEnv.nodeIdxFrom(owner.rootExpr()), {}),
-                    .pattern_extraction => |extraction| try owners.put(allocator, ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern), {}),
-                    .pattern_error, .valueless_binding, .pattern_validation => {},
-                }
-            }
-            for (validations.items) |index| {
+            const evaluated = try validationsEvaluatedByRoots(allocator, roots.items, selected_hoisted_roots, validations.items);
+            defer allocator.free(evaluated);
+            for (validations.items, evaluated) |index, evaluated_by_root| {
+                if (evaluated_by_root) continue;
                 const selected = selected_hoisted_roots[index];
-                const validation = selected.body.pattern_validation;
-                if (owners.contains(ModuleEnv.nodeIdxFrom(validation.scrutinee_pattern))) continue;
-                if (selected.validation_owner_expr.get()) |expr| if (owners.contains(ModuleEnv.nodeIdxFrom(expr))) continue;
                 const body = try selectedHoistedRootBody(allocator, module, checked_types, module_index, selected);
                 try appendCompileTimeRoot(&roots, allocator, .{
                     .module_idx = module.moduleIndex(),
@@ -32221,13 +32207,14 @@ fn publishCheckedExhaustivenessSites(
     var root_owners = try CheckedTreeOwners.init(allocator, node_count, any_pattern_site);
     defer root_owners.deinit(allocator);
     const root_count = compile_time_roots.roots.items().len;
-    const next_destructure_root = try allocator.alloc(collections.OptionalU32, root_count);
-    defer allocator.free(next_destructure_root);
-    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners, next_destructure_root);
+    var evaluators = try SiteEvaluators.init(allocator, root_count);
+    defer evaluators.deinit(allocator);
+    root_owners.shared = &evaluators;
+    try claimReplacingRootTrees(allocator, bodies, compile_time_roots, root_requests, &root_owners);
     const root_pairing = try rootRequestPairing(allocator, compile_time_roots, root_requests);
     defer allocator.free(root_pairing);
     // Per claimant root, by root id, the span of `replacing_roots` naming it
-    // and the other pattern roots of its destructure, once a site needs it.
+    // and the other roots that evaluate its sites, once a site needs it.
     const replacing_spans = try allocator.alloc(?artifact_serialize.Span, root_count);
     defer allocator.free(replacing_spans);
     @memset(replacing_spans, null);
@@ -32284,7 +32271,7 @@ fn publishCheckedExhaustivenessSites(
             .{ .compile_time_replaced_by_roots = replacing_spans[@backingInt(root.id)] orelse span: {
                 const start: u32 = @intCast(replacing_roots.items.len);
                 var member: ?u32 = @backingInt(root.id);
-                while (member) |member_index| : (member = next_destructure_root[member_index].get()) {
+                while (member) |member_index| : (member = evaluators.next[member_index].get()) {
                     std.debug.assert(@backingInt(compile_time_roots.roots.items()[member_index].id) == member_index);
                     try replacing_roots.append(allocator, compile_time_roots.roots.items()[member_index].id);
                 }
@@ -32334,6 +32321,120 @@ fn publishCheckedExhaustivenessSites(
     return CheckedExhaustivenessSiteTable.fromOwnedSites(allocator, sites, owned_roots);
 }
 
+/// Which other claimants' trees hold each claimant's nodes. Compile-time
+/// roots' trees nest or are the same tree, and a nested root precedes the
+/// roots that hold it, so the claimants after one form a chain: the roots
+/// sharing its tree, then each root around them.
+const SiteEvaluators = struct {
+    /// Per claimant, the next claimant whose tree holds its nodes.
+    next: []collections.OptionalU32,
+    /// Per claimant, a later claimant on its chain, or itself when it is
+    /// last. Lookups shorten the paths they follow.
+    later: []u32,
+
+    fn init(allocator: Allocator, claimant_count: usize) Allocator.Error!SiteEvaluators {
+        const next = try allocator.alloc(collections.OptionalU32, claimant_count);
+        errdefer allocator.free(next);
+        @memset(next, .none);
+        const later = try allocator.alloc(u32, claimant_count);
+        for (later, 0..) |*slot, index| slot.* = @intCast(index);
+        return .{ .next = next, .later = later };
+    }
+
+    fn deinit(self: *SiteEvaluators, allocator: Allocator) void {
+        allocator.free(self.next);
+        allocator.free(self.later);
+    }
+
+    fn last(self: *SiteEvaluators, claimant: u32) u32 {
+        var current = claimant;
+        while (self.later[current] != current) {
+            self.later[current] = self.later[self.later[current]];
+            current = self.later[current];
+        }
+        return current;
+    }
+
+    /// Record that `claimant`, the latest claimant, also holds nodes `owner`
+    /// was first to claim.
+    fn share(self: *SiteEvaluators, owner: u32, claimant: u32) void {
+        const end = self.last(owner);
+        if (end == claimant) return;
+        std.debug.assert(end < claimant and self.next[claimant] == .none);
+        self.next[end] = .some(claimant);
+        self.later[end] = claimant;
+    }
+};
+
+test "site evaluators chain the roots sharing a tree and the roots around them" {
+    var evaluators = try SiteEvaluators.init(std.testing.allocator, 6);
+    defer evaluators.deinit(std.testing.allocator);
+    // 0 and 1 share a tree, 2 is a separate one, 4 holds all three, and 5
+    // holds 4. 3 is unrelated.
+    evaluators.share(0, 1);
+    evaluators.share(0, 1);
+    evaluators.share(0, 4);
+    evaluators.share(2, 4);
+    evaluators.share(4, 5);
+    try std.testing.expectEqualSlices(collections.OptionalU32, &.{ .some(1), .some(4), .some(4), .none, .some(5), .none }, evaluators.next);
+}
+
+/// Whether each selected validation root, by its position in `validations`,
+/// matches a destructure another root evaluates: an eligible hoisted root, or
+/// a validation root enclosing it. An enclosing validation root that is
+/// itself evaluated by another root lies within that root, which then
+/// evaluates both.
+fn validationsEvaluatedByRoots(
+    allocator: Allocator,
+    roots: []const CompileTimeRoot,
+    selected_hoisted_roots: []const hoist_roots.SelectedHoistedRoot,
+    validations: []const u32,
+) Allocator.Error![]bool {
+    var position_count: usize = 0;
+    for (validations) |index| position_count = @max(position_count, @as(usize, selected_hoisted_roots[index].validations.end) + 1);
+    // How many more roots evaluate each position than the one before it.
+    const changes = try allocator.alloc(i32, position_count);
+    defer allocator.free(changes);
+    @memset(changes, 0);
+    // The destructures an extraction root matches against its own pattern.
+    var extracted = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+    defer extracted.deinit(allocator);
+    for (roots) |root| {
+        if (root.request_eligibility != .eligible) continue;
+        const selected = switch (root.source) {
+            .hoisted => |hoisted| selected_hoisted_roots[hoisted.index],
+            .def, .expr, .statement, .required_binding, .literal, .literal_argument => continue,
+        };
+        switch (selected.body) {
+            .expr => {},
+            .pattern_extraction => |extraction| try extracted.put(allocator, extraction.scrutinee_pattern, {}),
+            .pattern_error, .valueless_binding => continue,
+            .pattern_validation => checkedArtifactInvariant("a validation root was published before the roots that may evaluate it", .{}),
+        }
+        countEvaluatedValidations(changes, selected.validations);
+    }
+    for (validations) |index| countEvaluatedValidations(changes, selected_hoisted_roots[index].validations);
+    var evaluators: i32 = 0;
+    for (changes) |*change| {
+        evaluators += change.*;
+        change.* = evaluators;
+    }
+
+    const evaluated = try allocator.alloc(bool, validations.len);
+    for (validations, evaluated) |index, *is_evaluated| {
+        const selected = selected_hoisted_roots[index];
+        is_evaluated.* = changes[selected.validations.end] != 0 or
+            extracted.contains(selected.body.pattern_validation.scrutinee_pattern);
+    }
+    return evaluated;
+}
+
+fn countEvaluatedValidations(changes: []i32, range: hoist_roots.ValidationRange) void {
+    // Every validation past the last selected one was pruned.
+    if (range.start < changes.len) changes[range.start] += 1;
+    if (range.end < changes.len) changes[range.end] -= 1;
+}
+
 /// For every node of the checked trees claimed so far, the first claimant
 /// whose tree holds it. Each claim walks only the nodes no earlier claim
 /// walked as far, so claiming every tree of a module visits each node at most
@@ -32350,6 +32451,9 @@ const CheckedTreeOwners = struct {
     /// Whether claims walk patterns. Only a destructure's site is a pattern,
     /// so a module with none never asks for a pattern's owner.
     patterns: bool,
+    /// Where to record the later claimants whose trees hold a node, if the
+    /// caller asks for them.
+    shared: ?*SiteEvaluators = null,
     pending: std.ArrayList(Node) = .empty,
 
     const Node = union(enum) {
@@ -32380,13 +32484,18 @@ const CheckedTreeOwners = struct {
     /// Give `claimant` node `raw` alone, unless it has an owner. The node is
     /// not walked: a later claim whose tree holds it still walks below it.
     fn claimNode(self: *CheckedTreeOwners, raw: u32, claimant: u32) void {
-        if (self.node_owners[raw] == .none) self.node_owners[raw] = .some(claimant);
+        const node_owner = self.node_owners[raw].get() orelse {
+            self.node_owners[raw] = .some(claimant);
+            return;
+        };
+        if (node_owner != claimant) if (self.shared) |shared| shared.share(node_owner, claimant);
     }
 
     /// Whether `raw` is new to a claim that walks `function_bodies` as
     /// given; marks it walked that far and gives it to `claimant` unless it
     /// has an owner.
     fn enter(self: *CheckedTreeOwners, raw: u32, claimant: u32, function_bodies: FunctionBodySearch) bool {
+        self.claimNode(raw, claimant);
         if (self.walked.isSet(raw)) return false;
         switch (function_bodies) {
             .enter => self.walked.set(raw),
@@ -32395,7 +32504,6 @@ const CheckedTreeOwners = struct {
                 self.walked_outside_functions.set(raw);
             },
         }
-        if (self.node_owners[raw] == .none) self.node_owners[raw] = .some(claimant);
         return true;
     }
 
@@ -32620,19 +32728,9 @@ fn claimReplacingRootTrees(
     compile_time_roots: *const CompileTimeRootTable,
     root_requests: *const RootRequestTable,
     owners: *CheckedTreeOwners,
-    /// Out, per root index: the next requested pattern root, in table order,
-    /// of the same top-level destructure, or none. A destructure's first
-    /// such root claims its trees; it and the roots this links after it all
-    /// evaluate every site those trees hold.
-    next_destructure_root: []collections.OptionalU32,
 ) Allocator.Error!void {
     var requested_roots = try requestedCompileTimeRoots(allocator, compile_time_roots, root_requests);
     defer requested_roots.deinit(allocator);
-    @memset(next_destructure_root, .none);
-    // Per destructure, by its right-hand side, its last pattern root so far.
-    const LastDestructureRoot = struct { claimant: u32, scrutinee_pattern: CIR.Pattern.Idx };
-    var last_destructure_root = std.AutoHashMapUnmanaged(CIR.Expr.Idx, LastDestructureRoot).empty;
-    defer last_destructure_root.deinit(allocator);
     for (compile_time_roots.roots.items(), 0..) |root, index| {
         const claimant: u32 = @intCast(index);
         const function_bodies: FunctionBodySearch = switch (compileTimeRootSourceReplacement(root.kind)) {
@@ -32652,15 +32750,6 @@ fn claimReplacingRootTrees(
                     .pattern_validation => |validation| .{ validation.base_expr, validation.scrutinee_pattern },
                     .expr, .pattern_error, .valueless_binding => unreachable, // the enclosing prong matches only pattern_extraction and pattern_validation
                 };
-                // Every pattern root of one destructure carries its
-                // right-hand side and complete pattern, so each runs the
-                // same sites; the first claims them.
-                const last = try last_destructure_root.getOrPut(allocator, base_expr);
-                if (last.found_existing) {
-                    std.debug.assert(last.value_ptr.scrutinee_pattern == exact_pattern);
-                    next_destructure_root[last.value_ptr.claimant] = .some(claimant);
-                }
-                last.value_ptr.* = .{ .claimant = claimant, .scrutinee_pattern = exact_pattern };
                 // Pattern roots evaluate both their match of the base
                 // expression against the pattern and the base expression
                 // itself. The pattern node alone stands for the former;
@@ -43125,8 +43214,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x8A, 0x20, 0xE0, 0x91, 0x4A, 0x6F, 0x7C, 0x34, 0x35, 0x49, 0x6F, 0x85, 0xA3, 0x3E, 0xE9, 0x5E,
-        0x1C, 0xF1, 0xD1, 0xD9, 0xA4, 0x08, 0x29, 0x4C, 0x90, 0x00, 0xC7, 0x72, 0x41, 0x6D, 0x7E, 0x8A,
+        0xDF, 0x6E, 0x6E, 0x7F, 0x3D, 0x6D, 0xD2, 0x38, 0x72, 0xF4, 0xF3, 0x50, 0x4A, 0xB6, 0x2D, 0x58,
+        0x09, 0xD9, 0xC3, 0xAA, 0xBC, 0xEF, 0xE5, 0x09, 0xED, 0xAA, 0xF8, 0x7B, 0xA9, 0x3C, 0xDD, 0xA5,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
