@@ -807,6 +807,7 @@ const CustomCase = enum {
     issue_10022_deep_tail_recursion,
     issue_10015_url_random_test_size,
     docs_main_platform_url_package,
+    url_package_expects_not_compiled,
     docs_broken_links_reported,
     build_issue_9435_hosted_nominal_return,
     bundle_complex_package,
@@ -1135,6 +1136,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_10022_deep_tail_recursion,
         .issue_10015_url_random_test_size,
         .docs_main_platform_url_package,
+        .url_package_expects_not_compiled,
         .docs_broken_links_reported,
         .build_issue_9435_hosted_nominal_return,
         .bundle_complex_package,
@@ -5941,6 +5943,14 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set with a fallback updates a unique list of refcounted items in place (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_set_refcounted_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 strings, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set with a fallback updates a unique list of refcounted items in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_refcounted_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 strings, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set with a fallback updates a unique list of refcounted items in place (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_refcounted_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 strings, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set with a fallback updates a unique list of refcounted items in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_refcounted_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 strings, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set updates a unique list in place when the item is read again (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_item_reused.roc", .contains = &.{.{ .stream = .stderr, .text = "writes: 32 32 32 32 32, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set updates a unique list in place when the item is read again (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_set_item_reused.roc", .contains = &.{.{ .stream = .stderr, .text = "writes: 32 32 32 32 32, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set updates a unique list in place when the item is read again (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_item_reused.roc", .contains = &.{.{ .stream = .stderr, .text = "writes: 32 32 32 32 32, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14079: List.set updates a unique list in place when the item is read again (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_item_reused.roc", .contains = &.{.{ .stream = .stderr, .text = "writes: 32 32 32 32 32, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized for the same deferred-call heap block as the dev case above.
     .{ .id = 0, .suite = .subcommands, .name = "issue 12971: a while loop over a var holding a record of two Dicts, in a function with two callers, inserts in place (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_while_record_two_dicts.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 updates of two dicts of 1016: 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11162: Dict overwrites stay unique across a closure (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_insert_overwrite_closure.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 1016, closure overwrite allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -7137,6 +7147,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 9912: associated value self-reference reports invalid assignment instead of overflowing", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/issue_9912_assoc_self_value/SelfRef.roc", .exit = .not_panic, .stderr_min_len = 1, .contains = &.{.{ .stream = .stderr, .text = "invalid assignment to itself" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 9912: platform module via --main with unresolvable package reports import errors without overflow", .body = .{ .command = .{ .args = &.{ "check", "--main=test/cli/issue_9912_platform_url_package/platform/main.roc", "--no-cache" }, .roc_file = "test/cli/issue_9912_platform_url_package/platform/Api.roc", .exit = .not_panic, .stderr_min_len = 1, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 9912: roc docs uses --main platform URL package dependencies", .body = .{ .custom = .docs_main_platform_url_package } },
+    .{ .id = 0, .suite = .subcommands, .name = "a URL package's top-level expects are not compiled by check, build or test", .body = .{ .custom = .url_package_expects_not_compiled } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check succeeds on Parser type module", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/package_simple_parser/Parser.roc", .not_contains = &.{.{ .stream = .stderr, .text = "error" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check succeeds when block-local associated value captures local value", .body = .{ .command = .{ .args = &.{ "check", "--no-cache" }, .roc_file = "test/cli/block_local_assoc_capture/Test.roc", .exit = .success } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs expects in Parser type module (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--no-cache" }, .roc_file = "test/package_simple_parser/Parser.roc", .contains = &.{ .{ .stream = .stdout, .text = "passed" }, .{ .stream = .stdout, .text = "(7)" } } } } },
@@ -8646,6 +8657,7 @@ fn runCustomCase(
         .issue_10022_deep_tail_recursion => customIssue10022DeepTailRecursion(io, allocator, &env, &timer, timeout_ms),
         .issue_10015_url_random_test_size => customIssue10015UrlRandomTestSize(io, allocator, &env, &timer, timeout_ms),
         .docs_main_platform_url_package => customDocsMainPlatformUrlPackage(io, allocator, &env, &timer, timeout_ms),
+        .url_package_expects_not_compiled => customUrlPackageExpectsNotCompiled(io, allocator, &env, &timer, timeout_ms),
         .docs_broken_links_reported => customDocsBrokenLinksReported(io, allocator, &env, &timer, timeout_ms),
         .build_issue_9435_hosted_nominal_return => customBuildIssue9435(io, allocator, &env, &timer, timeout_ms),
         .bundle_complex_package => customBundleComplexPackage(io, allocator, &env, &timer, timeout_ms),
@@ -20751,6 +20763,100 @@ fn customIssue10015UrlRandomTestSize(
         },
     })) |failure| return failure;
 
+    return null;
+}
+
+/// Every top-level `expect` of the URL package has a type or name error. The
+/// two tests that run are the app's own `expect` and the package's inline
+/// `expect`, which it reaches.
+fn customUrlPackageExpectsNotCompiled(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const fake_hash = "FakeHashAbcDefGhiJkLmNoPqRsTuVwXyZ123456789o";
+    const package_dir = std.fs.path.join(allocator, &.{ env.dirs.roc_cache_dir, "roc", "packages", fake_hash }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate package cache path: {}", .{err});
+    const app_dir = createWorkSubdir(io, allocator, env, "url-package-expects") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create app dir: {}", .{err});
+    const app_path = std.fs.path.join(allocator, &.{ app_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err});
+
+    const files = [_]struct { dir: []const u8, name: []const u8, data: []const u8 }{
+        .{ .dir = package_dir, .name = "main.roc", .data = "package [Counter] {}\n" },
+        .{
+            .dir = package_dir,
+            .name = "Counter.roc",
+            .data =
+            \\Counter := { count : I64 }.{
+            \\    next : Counter -> Counter
+            \\    next = |counter| {
+            \\        expect counter.count >= 0
+            \\        { count: counter.count + 1 }
+            \\    }
+            \\
+            \\    expect Counter.next("not a counter") == 1
+            \\}
+            \\
+            \\expect Counter.next("not a counter") == 1
+            \\
+            \\expect no_such_name
+            \\
+            ,
+        },
+        .{
+            .dir = app_dir,
+            .name = "main.roc",
+            .data = "app [main!] { counter: \"https://example.com/roc/counter/1.2.3/" ++ fake_hash ++ ".tar.zst\" }\n" ++
+                \\
+                \\import counter.Counter
+                \\
+                \\start : Counter
+                \\start = { count: 41 }
+                \\
+                \\main! = |_args| {
+                \\    echo!(Str.inspect(start.next().count))
+                \\    Ok({})
+                \\}
+                \\
+                \\expect start.next().count == 42
+                \\
+            ,
+        },
+    };
+    for (files) |file| {
+        std.Io.Dir.cwd().createDirPath(io, file.dir) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create {s}: {}", .{ file.dir, err });
+        const path = std.fs.path.join(allocator, &.{ file.dir, file.name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate a source path: {}", .{err});
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file.data }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ path, err });
+    }
+    const output_path = std.fs.path.join(allocator, &.{ app_dir, "app" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const output_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output argument: {}", .{err});
+
+    const commands = [_]CommandCase{
+        .{ .args = &.{ "check", "--no-cache", app_path } },
+        .{ .args = &.{ "build", "--no-cache", "--opt=dev", output_arg, app_path } },
+        .{
+            .args = &.{ "test", "--no-cache", app_path },
+            .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }},
+        },
+        // The cached commands share the package's entries.
+        .{ .args = &.{ "check", app_path } },
+        .{ .args = &.{ "build", "--opt=dev", output_arg, app_path } },
+        .{
+            .args = &.{ "test", app_path },
+            .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }},
+        },
+    };
+    for (commands) |command| {
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, command)) |failure| return failure;
+    }
     return null;
 }
 
