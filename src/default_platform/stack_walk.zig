@@ -11,11 +11,8 @@ const builtin = @import("builtin");
 const eh_frame = @import("eh_frame");
 const elf = std.elf;
 
-const isa: eh_frame.Isa = switch (builtin.cpu.arch) {
-    .x86_64 => .x86_64,
-    .aarch64 => .aarch64,
-    else => |arch| @compileError("no stack walk for " ++ @tagName(arch)),
-};
+/// The instruction set, by the name its CPU architecture has.
+const isa: eh_frame.Isa = @field(eh_frame.Isa, @tagName(builtin.cpu.arch));
 
 /// The registers of one frame, by DWARF register number.
 pub const Registers = struct {
@@ -27,8 +24,10 @@ pub const Registers = struct {
 
     const register_count = 33;
 
+    /// No register known.
     pub const none: Registers = .{ .pc = 0, .values = @splat(0), .known = .empty };
 
+    /// Record the value of `register`.
     pub fn set(self: *Registers, register: u64, value: usize) void {
         self.values[@intCast(register)] = value;
         self.known.set(@intCast(register));
@@ -39,6 +38,7 @@ pub const Registers = struct {
         return self.values[@intCast(register)];
     }
 
+    /// The stack pointer, when it is known.
     pub fn stackPointer(self: *const Registers) ?usize {
         return self.get(isa.sp());
     }

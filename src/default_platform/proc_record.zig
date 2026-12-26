@@ -12,7 +12,9 @@
 /// `__start_roc_proc_records` and `__stop_roc_proc_records` around a section
 /// named by a C identifier.
 pub const section_name = "roc_proc_records";
+/// The symbol at the first record.
 pub const section_start = "__start_" ++ section_name;
+/// The symbol after the last record.
 pub const section_end = "__stop_" ++ section_name;
 
 /// Which of a procedure's functions a record describes.

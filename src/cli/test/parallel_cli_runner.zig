@@ -18082,10 +18082,6 @@ fn customDefaultPlatformDebugBacktrace(
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = message };
     }
 
-    if (target == .arm64musl) {
-        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "arm64musl default-platform diagnostics need ARM64 unwinding support" };
-    }
-
     const app_filename = std.fmt.allocPrint(allocator, "default_platform_{s}_{s}.roc", .{ kind.fileStem(), target.cliName() }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate default platform app filename: {}", .{err});
     const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, app_filename }) catch |err|
