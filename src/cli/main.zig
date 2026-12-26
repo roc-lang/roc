@@ -3415,49 +3415,16 @@ fn writeDefaultAppSyntheticRunSource(ctx: *CliCtx, app_path: []const u8, staged:
 fn rocRunDefaultApp(ctx: *CliCtx, args: cli_args.RunArgs, staged: *default_app.Staged) CliMainError!void {
     defer staged.deinit(ctx.gpa);
 
-    // Write synthetic app + echo platform files into a unique temp directory.
-    // The coordinator reads platform/module files from disk, so the synthetic
-    // sources must exist on the filesystem (a `cliEchoReadFile` filesystem
-    // override only helps build_env paths, not the coordinator spawned by
-    // `buildLirRuntimeImageWithCoordinator`).
-    const temp_dir = createUniqueTempDir(ctx) catch |err| {
-        ctx.io.stderr().print("error: failed to create temp dir: {}\n", .{err}) catch {};
-        return err;
-    };
-    defer std.Io.Dir.cwd().deleteTree(ctx.io.std_io, temp_dir) catch {};
-
-    const platform_dir = std.fs.path.join(ctx.arena, &.{ temp_dir, default_app.platform_dir_name }) catch return error.OutOfMemory;
-    std.Io.Dir.cwd().createDirPath(ctx.io.std_io, platform_dir) catch |err| {
-        ctx.io.stderr().print("error: failed to create platform dir {s}: {}\n", .{ platform_dir, err }) catch {};
-        return err;
-    };
-
-    const app_path = std.fs.path.join(ctx.arena, &.{ temp_dir, std.fs.path.basename(args.path) }) catch return error.OutOfMemory;
-    const platform_main_path = std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" }) catch return error.OutOfMemory;
-    const echo_module_path = std.fs.path.join(ctx.arena, &.{ platform_dir, "Echo.roc" }) catch return error.OutOfMemory;
-
-    writeDefaultAppSyntheticRunSource(ctx, app_path, staged) catch |err| {
-        ctx.io.stderr().print("error: failed to write {s}: {}\n", .{ app_path, err }) catch {};
-        return err;
-    };
-    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = echo_platform.platform_main_source }) catch |err| {
-        ctx.io.stderr().print("error: failed to write {s}: {}\n", .{ platform_main_path, err }) catch {};
-        return err;
-    };
-    std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = echo_module_path, .data = echo_platform.echo_module_source }) catch |err| {
-        ctx.io.stderr().print("error: failed to write {s}: {}\n", .{ echo_module_path, err }) catch {};
-        return err;
-    };
-
+    const app = try virtualDefaultApp(ctx, args.path, staged);
     const original_source_dir = std.fs.path.dirname(args.path) orelse ".";
     var reporter = makeReporter(ctx, "roc", args.timings);
     defer reporter.deinit();
     reporter.start();
     const shm_result = try buildLirImageWithBuildEnv(
         ctx,
-        app_path,
+        app.app_path,
         original_source_dir,
-        SyntheticDefaultAppMapping.fromStaged(args.path, staged),
+        app.mapping,
         args.max_threads,
         args.opt,
         currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt),
@@ -6611,9 +6578,11 @@ fn evaluateLirImageEntrypoint(
     };
 }
 
-/// Source mapping for a default app staged into a temp dir: the
-/// core remaps diagnostics from the synthetic file back to the user's file.
+/// Source mapping for a staged default app: the core remaps diagnostics from
+/// the synthetic file back to the user's file.
 const SyntheticDefaultAppMapping = struct {
+    /// Where the staged sources are when they are not on disk.
+    virtual_sources: ?*CoreCtx.VirtualDir = null,
     original_path: []const u8,
     original_source: []const u8,
     /// Bytes and lines the staging inserted before the user's body; see
@@ -6638,6 +6607,42 @@ fn applySyntheticDefaultAppMapping(build_env: *BuildEnv, mapping: ?SyntheticDefa
     build_env.setSyntheticRootSourceMappingWithLineOffset(m.original_path, m.original_source, m.header_len, m.header_lines);
     // Crash reports name the user's file rather than its staged copy.
     build_env.setStagedEntryUserPath(m.original_path);
+    if (m.virtual_sources) |dir| {
+        dir.base = build_env.filesystem;
+        build_env.filesystem = dir.io();
+    }
+}
+
+/// A default app whose staged sources are served from memory, for commands
+/// that write nothing beside them.
+const VirtualDefaultApp = struct {
+    app_path: []const u8,
+    mapping: SyntheticDefaultAppMapping,
+};
+
+/// Give a staged default app and the Echo platform paths in an in-memory
+/// directory. The paths live in `ctx.arena`; the app's source is borrowed from
+/// `staged`.
+fn virtualDefaultApp(ctx: *CliCtx, original_path: []const u8, staged: *const default_app.Staged) WatchPathError!VirtualDefaultApp {
+    const original_abs = try absolutePathFromCwd(ctx, original_path);
+    defer ctx.gpa.free(original_abs);
+
+    // The user's file is a regular file, so no path below it can exist.
+    const dir_path = try std.fs.path.join(ctx.arena, &.{ original_abs, ".roc_default_app" });
+    const app_path = try std.fs.path.join(ctx.arena, &.{ dir_path, std.fs.path.basename(original_path) });
+    const platform_dir = try std.fs.path.join(ctx.arena, &.{ dir_path, default_app.platform_dir_name });
+    const files = try ctx.arena.dupe(CoreCtx.VirtualDir.File, &.{
+        .{ .path = app_path, .content = staged.synthetic_source },
+        .{ .path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" }), .content = echo_platform.platform_main_source },
+        .{ .path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "Echo.roc" }), .content = echo_platform.echo_module_source },
+    });
+
+    const dir = try ctx.arena.create(CoreCtx.VirtualDir);
+    dir.* = .{ .path = dir_path, .files = files, .base = ctx.coreCtx() };
+
+    var mapping = SyntheticDefaultAppMapping.fromStaged(original_path, staged);
+    mapping.virtual_sources = dir;
+    return .{ .app_path = app_path, .mapping = mapping };
 }
 
 fn lowerLirWithBuildEnv(
@@ -22860,27 +22865,6 @@ fn finishRocCheck(
     }
 }
 
-fn writeDefaultAppCheckSourceFiles(
-    ctx: *CliCtx,
-    temp_dir: []const u8,
-    original_path: []const u8,
-    staged: *const default_app.Staged,
-) (Allocator.Error || std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError)![]const u8 {
-    const platform_dir = try std.fs.path.join(ctx.arena, &.{ temp_dir, default_app.platform_dir_name });
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, platform_dir);
-
-    const app_filename = std.fs.path.basename(original_path);
-    const app_path = try std.fs.path.join(ctx.arena, &.{ temp_dir, app_filename });
-    const platform_main_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "main.roc" });
-    const echo_module_path = try std.fs.path.join(ctx.arena, &.{ platform_dir, "Echo.roc" });
-
-    try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = app_path, .data = staged.synthetic_source });
-    try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = platform_main_path, .data = echo_platform.platform_main_source });
-    try std.Io.Dir.cwd().writeFile(ctx.io.std_io, .{ .sub_path = echo_module_path, .data = echo_platform.echo_module_source });
-
-    return app_path;
-}
-
 fn rocCheckDefaultApp(
     ctx: *CliCtx,
     args: cli_args.CheckArgs,
@@ -22890,17 +22874,12 @@ fn rocCheckDefaultApp(
 ) RocCheckError!CheckResult {
     defer staged.deinit(ctx.gpa);
 
-    const temp_dir = createUniqueTempDir(ctx) catch |err| {
-        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
-    };
-    defer std.Io.Dir.cwd().deleteTree(ctx.io.std_io, temp_dir) catch {};
-
-    const app_path = try writeDefaultAppCheckSourceFiles(ctx, temp_dir, args.path, staged);
+    const app = try virtualDefaultApp(ctx, args.path, staged);
     const original_source_dir = std.fs.path.dirname(args.path) orelse ".";
 
     var check_result = try checkFileWithBuildEnv(
         ctx,
-        app_path,
+        app.app_path,
         null,
         null,
         null,
@@ -22910,7 +22889,7 @@ fn rocCheckDefaultApp(
         args.max_threads,
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
-        SyntheticDefaultAppMapping.fromStaged(args.path, staged),
+        app.mapping,
         reporter,
     );
     errdefer check_result.deinit(ctx.gpa);
@@ -22927,27 +22906,21 @@ const DefaultAppCheckResultWithBuildEnv = struct {
     }
 };
 
+/// The result's build environment borrows `staged`.
 fn rocCheckDefaultAppPreserved(
     ctx: *CliCtx,
     args: cli_args.CheckArgs,
-    staged: *default_app.Staged,
+    staged: *const default_app.Staged,
     cache_config: CacheConfig,
     track_watch_inputs: bool,
     reporter: *progress.Reporter,
 ) RocCheckError!DefaultAppCheckResultWithBuildEnv {
-    defer staged.deinit(ctx.gpa);
-
-    const temp_dir = createUniqueTempDir(ctx) catch |err| {
-        return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
-    };
-    defer std.Io.Dir.cwd().deleteTree(ctx.io.std_io, temp_dir) catch {};
-
-    const app_path = try writeDefaultAppCheckSourceFiles(ctx, temp_dir, args.path, staged);
+    const app = try virtualDefaultApp(ctx, args.path, staged);
     const original_source_dir = std.fs.path.dirname(args.path) orelse ".";
 
     var result_with_env = try checkFileWithBuildEnvPreserved(
         ctx,
-        app_path,
+        app.app_path,
         null,
         null,
         null,
@@ -22958,14 +22931,14 @@ fn rocCheckDefaultAppPreserved(
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
         track_watch_inputs,
-        SyntheticDefaultAppMapping.fromStaged(args.path, staged),
+        app.mapping,
         reporter,
     );
     errdefer result_with_env.deinit(ctx.gpa);
 
     return .{
         .result_with_env = result_with_env,
-        .synthetic_app_path = app_path,
+        .synthetic_app_path = app.app_path,
     };
 }
 
@@ -23020,6 +22993,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
 
         if (try stageDefaultApp(ctx, args.path, .checking)) |staged| {
             var owned_staged = staged;
+            defer owned_staged.deinit(ctx.gpa);
             var default_result = rocCheckDefaultAppPreserved(
                 ctx,
                 args,

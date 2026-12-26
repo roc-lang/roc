@@ -822,6 +822,7 @@ const CustomCase = enum {
     install_hash_mismatch,
     issue_13451_bump_hash_mismatch_cache,
     issue_14419_headerless_check_unwritable_cache,
+    default_app_commands_without_output_need_no_cache,
     url_bundle_expanded_limit,
     install_glue_roundtrip,
     glue_debug,
@@ -1152,6 +1153,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .install_hash_mismatch,
         .issue_13451_bump_hash_mismatch_cache,
         .issue_14419_headerless_check_unwritable_cache,
+        .default_app_commands_without_output_need_no_cache,
         .url_bundle_expanded_limit,
         .install_glue_roundtrip,
         .glue_debug,
@@ -6980,6 +6982,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13451: roc bump rejects an old bundle with a hash mismatch and leaves no package cache entry", .body = .{ .custom = .issue_13451_bump_hash_mismatch_cache } },
     // https://github.com/roc-lang/roc/issues/14419: checking produces no output, so it needs no writable cache folder.
     .{ .id = 0, .suite = .subcommands, .name = "issue 14419: roc check on a headerless app succeeds when the cache folder cannot be created", .body = .{ .custom = .issue_14419_headerless_check_unwritable_cache } },
+    .{ .id = 0, .suite = .subcommands, .name = "a default app is interpreted without a writable cache folder and checked without a home folder", .body = .{ .custom = .default_app_commands_without_output_need_no_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install/glue roundtrip for a glue spec plugin", .body = .{ .custom = .install_glue_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "1 test passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
@@ -8672,6 +8675,7 @@ fn runCustomCase(
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
         .issue_13451_bump_hash_mismatch_cache => customIssue13451BumpHashMismatchCache(io, allocator, &env, &timer, timeout_ms),
         .issue_14419_headerless_check_unwritable_cache => customIssue14419HeaderlessCheckUnwritableCache(io, allocator, &env, &timer, timeout_ms),
+        .default_app_commands_without_output_need_no_cache => customDefaultAppCommandsWithoutOutputNeedNoCache(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
         .install_glue_roundtrip => customInstallGlueRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .glue_debug => customGlueDebug(io, allocator, &env, &timer, timeout_ms),
@@ -22201,6 +22205,42 @@ fn customIssue14419HeaderlessCheckUnwritableCache(io: std.Io, allocator: Allocat
         })) |failure| return failure;
     }
     return null;
+}
+
+/// Neither command writes an output file, so neither needs a place to write.
+fn customDefaultAppCommandsWithoutOutputNeedNoCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const cache_keys = [_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" };
+
+    var unwritable = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer unwritable.env_map.deinit();
+    const regular_file = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "not_a_directory" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate file path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = regular_file, .data = "" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write {s}: {}", .{ regular_file, err });
+    const cache_root = std.fs.path.join(allocator, &.{ regular_file, "cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache path: {}", .{err});
+    for (cache_keys) |key| {
+        unwritable.env_map.put(key, cache_root) catch |err|
+            return customInfraFailure(allocator, timer, "failed to set {s}: {}", .{ key, err });
+    }
+    if (runRocAndCheck(io, allocator, &unwritable, timer, timeout_ms, .{
+        .args = &.{ "run", "--opt=interpreter", "--no-cache" },
+        .roc_file = "test/echo/effectful_expects.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "hi" }},
+    })) |failure| return failure;
+
+    var homeless = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err|
+        return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}) };
+    defer homeless.env_map.deinit();
+    for (cache_keys ++ [_][]const u8{"HOME"}) |key| _ = homeless.env_map.swapRemove(key);
+    return runRocAndCheck(io, allocator, &homeless, timer, timeout_ms, .{
+        .args = &.{ "check", "--no-cache" },
+        .roc_file = "test/cli/issue_14419_headerless_app.roc",
+        .exit = .success,
+        .contains = &.{.{ .stream = .stdout, .text = "No errors found" }},
+    });
 }
 
 fn createWorkSubdir(io: std.Io, allocator: Allocator, env: *const CaseEnv, name: []const u8) CliRunnerError![]const u8 {

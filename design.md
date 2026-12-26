@@ -37129,6 +37129,13 @@ Preparation uses only parser state and releases it before compilation. It does
 not allocate a type store, run an extra checking pass, or retain dependency ASTs.
 Checking remains responsible for validating implementations and entrypoint types.
 
+A staged default app is compiled from generated sources: the user's file with
+its platform wiring, and the Echo platform. `check` and the interpreter's
+run-once path write no files of their own, so they serve those sources from
+memory (`CoreCtx.VirtualDir`) at paths below the user's file, and need no
+writable directory. Commands that link an executable write the sources into the
+scratch directory that already holds their link inputs.
+
 ## Isolated Effects
 
 A top-level `expect!` is a test whose body may perform effects. It is the only
@@ -39102,8 +39109,8 @@ procedures it generates, the payloads they pack, and the erased procedures they
 register all agree with the program's values.
 
 Headerless default apps never hot reload. They compile through synthetic
-temporary source files that are discarded after each run, so there is nothing
-stable to reload; they always run once, even where the shared-memory shim is
+sources that are discarded after each run, so there is nothing stable to
+reload; they always run once, even where the shared-memory shim is
 available. Hot loading therefore applies only to apps with a real platform
 header. Windows uses explicit shared-memory handle inheritance for both the host
 shim child and the internal rebuild worker.
