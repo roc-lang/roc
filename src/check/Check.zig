@@ -68822,7 +68822,6 @@ fn placeCodecDerivation(
     self.scratch_embed_memo.clearRetainingCapacity();
     self.scratch_embed_active_pairs.clearRetainingCapacity();
     self.scratch_embed_cut_count = 0;
-    const requirement = self.types.resolveVar(child.requirement_fn_var).var_;
     var embeds_ancestor = false;
     ancestor = child.frame;
     while (ancestor) |index| {
@@ -68830,14 +68829,14 @@ fn placeCodecDerivation(
         ancestor = frame.parent;
         if (frame.kind != kind) continue;
         const ancestor_requirement = frame.requirement_fn_var orelse continue;
-        if (self.types.resolveVar(ancestor_requirement).var_ != requirement) continue;
+        if (!self.types.sameCallable(ancestor_requirement, child.requirement_fn_var)) continue;
         const embeds = for (codecDerivationFrameKey(frame), key) |ancestor_part, part| {
             if (try self.dispatchReceiverEmbedGrade(ancestor_part, part) == .none) break false;
         } else true;
         if (!embeds) continue;
         if (frame.embeds_ancestor) return .{ .never_recurs = .{
             .ancestor_dispatcher = frame.dispatcher_var,
-            .requirement_fn_var = requirement,
+            .requirement_fn_var = self.types.resolveVar(child.requirement_fn_var).var_,
         } };
         embeds_ancestor = true;
     }
