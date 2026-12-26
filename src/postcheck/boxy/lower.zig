@@ -2519,19 +2519,17 @@ pub const Program = struct {
         }
         // A type is interned after its parts, so in the order of their ids
         // every row node inside another is bound before it.
-        var filled: ?usize = null;
-        while (true) {
-            var next: ?usize = null;
-            for (target.row_nodes, captured, 0..) |node, whole, position| {
-                if (whole != .none) continue;
-                if (filled) |last| if (!rowNodeBefore(target.row_nodes[last], node)) continue;
-                if (next) |least| if (!rowNodeBefore(node, target.row_nodes[least])) continue;
-                next = position;
-            }
-            const position = next orelse break;
-            bound[target.row_nodes[position].index] = try self.plainRowNode(target.row_nodes, position, bound);
-            filled = position;
+        var plain: std.ArrayList(RowNode) = .empty;
+        defer plain.deinit(self.allocator);
+        for (target.row_nodes, captured) |node, whole| {
+            if (whole == .none) try plain.append(self.allocator, node);
         }
+        std.mem.sortUnstable(RowNode, plain.items, {}, struct {
+            fn before(_: void, left: RowNode, right: RowNode) bool {
+                return @backingInt(left.ty) < @backingInt(right.ty);
+            }
+        }.before);
+        for (plain.items) |node| bound[node.index] = try self.plainRowNode(target.row_nodes, node, bound);
         // Bool, primitive or builtin nominal, is the tag union `[False,
         // True]`, whose tags a body builds by position.
         for (target.row_nodes) |node| {
@@ -2545,21 +2543,11 @@ pub const Program = struct {
         }
     }
 
-    /// The order `fillRowNodes` binds plain row nodes in.
-    fn rowNodeBefore(a: RowNode, b: RowNode) bool {
-        if (a.ty != b.ty) return @backingInt(a.ty) < @backingInt(b.ty);
-        return a.index < b.index;
-    }
-
-    /// The plain record or tag union row node `position` of `row_nodes` is
-    /// at the bindings `bound`, with each other row node inside it at its
+    /// The plain record or tag union `node`, one of a worker's `row_nodes`,
+    /// is at the bindings `bound`, with each other row node inside it at its
     /// own binding.
-    fn plainRowNode(self: *Program, row_nodes: []const RowNode, position: usize, bound: []const TypeId) Allocator.Error!TypeId {
-        const others = try self.allocator.alloc(RowNode, row_nodes.len - 1);
-        defer self.allocator.free(others);
-        @memcpy(others[0..position], row_nodes[0..position]);
-        @memcpy(others[position..], row_nodes[position + 1 ..]);
-        return try self.rewriteTypeWithRowNodes(self.allocator, row_nodes[position].ty, .{ .dense = bound }, null, others, .strip);
+    fn plainRowNode(self: *Program, row_nodes: []const RowNode, node: RowNode, bound: []const TypeId) Allocator.Error!TypeId {
+        return try self.rewriteTypeWithRowNodes(self.allocator, node.ty, .{ .dense = bound }, null, row_nodes, .parts, .strip);
     }
 
     /// Whether `ty`, found at a row node's position by relating a method
@@ -2628,7 +2616,7 @@ pub const Program = struct {
         const identity = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         defer self.allocator.free(identity);
         for (identity, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
-        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, null, target.row_nodes, .keep);
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, null, target.row_nodes, .root_and_parts, .keep);
         try self.row_node_reads.put(self.allocator, key, read);
         return read;
     }
@@ -3561,7 +3549,7 @@ pub const Program = struct {
     }
 
     fn rewriteType(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{}, .keep);
+        return try self.rewriteTypeWithRowNodes(allocator, root, bound, function_as, &.{}, .root_and_parts, .keep);
     }
 
     /// `ty` of worker `id`'s scope at the instantiation `bound`, each closed
@@ -3569,7 +3557,7 @@ pub const Program = struct {
     /// (`Store.tailNode`): the whole value of a use that relates nothing to
     /// the node.
     pub fn plainValue(self: *Program, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
-        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{}, .strip);
+        return try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = bound }, null, &.{}, .root_and_parts, .strip);
     }
 
     /// Whether a rewritten closed row node keeps its position
@@ -3594,8 +3582,17 @@ pub const Program = struct {
         }
     };
 
-    /// `rewriteType`, reading each of `row_nodes` as its position's binding.
-    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, tail_nodes: TailNodes) Allocator.Error!TypeId {
+    /// Where a rewrite reads row nodes as their positions' bindings.
+    const RowNodeReach = enum {
+        root_and_parts,
+        /// The rewritten type itself is rewritten through its parts, even
+        /// where it is a row node.
+        parts,
+    };
+
+    /// `rewriteType`, reading each of `row_nodes` within `reach` as its
+    /// position's binding.
+    fn rewriteTypeWithRowNodes(self: *Program, allocator: Allocator, root: TypeId, bound: Bindings, function_as: ?TypeId, row_nodes: []const RowNode, reach: RowNodeReach, tail_nodes: TailNodes) Allocator.Error!TypeId {
         // Nothing below calls back into the program, so one scratch serves
         // every rewrite.
         const scratch = &self.rewrite_scratch;
@@ -3611,7 +3608,7 @@ pub const Program = struct {
             if (read.known(frame.ty) != null) continue;
             const node = self.store.get(frame.ty);
             if (!frame.expanded) {
-                const row_node = for (row_nodes) |candidate| {
+                const row_node = if (reach == .parts and frame.ty == root) null else for (row_nodes) |candidate| {
                     if (candidate.ty == frame.ty) break candidate;
                 } else null;
                 if (row_node) |whole| {
@@ -4146,12 +4143,13 @@ pub const Program = struct {
     /// determined, never for a worker's scope variable.
     const placeholder_base: u32 = 1 << 30;
 
-    /// The row nodes of a worker's scope whose whole values
-    /// `relateThroughRequirements` has not found, which its types name by
-    /// their positions' placeholders (`placeholder_base`).
+    /// The row nodes of a worker's scope. `relateThroughRequirements` names
+    /// one whose whole value it has not found by its position's placeholder
+    /// (`placeholder_base`).
     const UnresolvedRowNodes = struct {
         row_nodes: []const RowNode = &.{},
-        /// Each row node's record or tag union at what is related so far.
+        /// Each row node's whole value where it is found, or else its record
+        /// or tag union at what is related so far.
         structures: []const TypeId = &.{},
 
         /// The record or tag union the placeholder variable `index` stands
@@ -4250,9 +4248,9 @@ pub const Program = struct {
         defer self.allocator.free(partial);
         try self.bindPlaceholders(related, partial);
         var settled = false;
-        for (row_nodes, 0..) |node, position| {
+        for (row_nodes) |node| {
             if (related[node.index] != .none) continue;
-            const plain = try self.plainRowNode(row_nodes, position, partial);
+            const plain = try self.plainRowNode(row_nodes, node, partial);
             if (try self.mentionsPlaceholder(plain)) continue;
             related[node.index] = .some(plain);
             settled = true;
@@ -4299,7 +4297,7 @@ pub const Program = struct {
                 if (try self.relateDetermined(&.{.{ node.ty, whole }}, row_nodes, related)) changed = true;
             }
             try self.bindPlaceholders(related, partial);
-            for (row_nodes, structures, 0..) |_, *structure, position| structure.* = try self.plainRowNode(row_nodes, position, partial);
+            for (row_nodes, structures) |node, *structure| structure.* = related[node.index].get() orelse try self.plainRowNode(row_nodes, node, partial);
             const env: types.Env = .{ .module = module_index, .vars = vars, .bound = partial };
             for (params) |param| {
                 const dispatcher = if (row_nodes.len == 0)
