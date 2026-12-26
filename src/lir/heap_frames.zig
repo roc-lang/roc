@@ -18,11 +18,12 @@
 //! Those segments are for deep values only. The procedure's own body stays
 //! ordinary native recursion, as its **native form**, with one more parameter:
 //! how many bytes of native frames may still wait. Each call into the cycle
-//! passes that less the caller's own frame. When too few would be left, the
-//! activation moves to a frame stack instead: a **leaving** procedure of that
-//! call writes the activation's record, and the segments make the call and do
-//! the rest of the activation. The procedure other code calls keeps its id and
-//! signature and starts a native form with a fixed number of bytes.
+//! passes that less the caller's own frame. When the caller's frame takes more
+//! than that, the activation moves to a frame stack instead: a **leaving**
+//! procedure of that call writes the activation's record, and the segments make
+//! the call and do the rest of the activation. The procedure other code calls
+//! keeps its id and signature and starts a native form with a fixed number of
+//! bytes.
 //!
 //! The pass runs after ARC and moves values as bytes: a record's slot holds
 //! exactly what the local held, so every reference count, borrow and transfer
@@ -45,6 +46,7 @@ const collections = @import("collections");
 const layout_mod = @import("layout");
 const core = @import("lir_core");
 const body_clone = @import("body_clone.zig");
+const OverflowFusion = @import("overflow_fusion.zig");
 const invariant = base.invariant;
 
 const LIR = core.LIR;
@@ -1183,11 +1185,13 @@ const Cycle = struct {
     /// Give a member's native form the member's own statements, calling the
     /// native forms of the cycle.
     ///
-    /// Every native activation has room for the cycle's largest frame. A call
-    /// that waits leaves its callee what its own frame does not take, and when
-    /// that is less, the activation leaves the native stack. The caller checks,
-    /// so an activation that calls nothing checks nothing, and leaving ends the
-    /// native form, so nothing on its other paths has to survive a second call.
+    /// Every native activation has room for the cycle's largest frame, which
+    /// the number it gets leaves out. A call that waits passes on what its own
+    /// frame does not take, and when its frame takes more than there is, the
+    /// activation leaves the native stack. So one subtraction both checks and
+    /// makes the callee's number. The caller checks, so an activation that
+    /// calls nothing checks nothing, and leaving ends the native form, so
+    /// nothing on its other paths has to survive a second call.
     fn buildNative(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
         const spec = store.getProcSpec(body.source);
@@ -1206,18 +1210,19 @@ const Cycle = struct {
             }
             const own = try store.addLocal(.{ .layout_idx = .u64 });
             const less = try store.addLocal(.{ .layout_idx = .u64 });
-            const needed = try store.addLocal(.{ .layout_idx = .u64 });
-            const enough = try store.addLocal(.{ .layout_idx = .bool });
+            const exceeded = try store.addLocal(.{ .layout_idx = .bool });
             native.assign_call.args = try self.argsAnd(stmt.assign_call.args, less);
             const leave = try self.leaveNative(body, body.segment_of[index] - 1, origin);
+            // A backend computes the predicate and the difference at once
+            // (`OverflowFusion`).
+            var wait: Chain = .{ .cycle = self, .origin = origin };
+            try wait.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
             var chain: Chain = .{ .cycle = self, .origin = origin };
             try chain.literal(own, body.native_bytes);
-            try chain.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
-            try chain.literal(needed, self.largest_native_bytes);
-            try chain.lowLevel(enough, .num_is_gte, &.{ less, needed }, 0);
+            try chain.lowLevel(exceeded, .num_int_sub_overflows, &.{ room, own }, 0);
             const first = try chain.finish(try store.addCFStmt(.{ .switch_stmt = .{
-                .cond = enough,
-                .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = try store.addCFStmt(native, origin) }}),
+                .cond = exceeded,
+                .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = try wait.finish(try store.addCFStmt(native, origin)) }}),
                 .default_branch = leave,
                 .default_is_cold = true,
             } }, origin));
@@ -1306,7 +1311,7 @@ const Cycle = struct {
         const room = try store.addLocal(.{ .layout_idx = .u64 });
         const args = store.getProcSpecImmediate(body.source).args;
         var chain: Chain = .{ .cycle = self, .origin = origin };
-        try chain.literal(room, native_walk_bytes);
+        try chain.literal(room, native_walk_bytes - self.largest_native_bytes);
         const target = if (body.result) |result| result.local else try store.addLocal(.{ .layout_idx = store.getProcSpecImmediate(body.source).ret_layout });
         const first = try chain.finish(try store.addCFStmt(.{ .assign_call = .{
             .target = target,
@@ -2391,12 +2396,13 @@ test "a walk starts in native frames and continues on a frame stack once no more
     try testing.expectEqual(@as(usize, 1), try f.rewrite(arena.allocator()));
 
     const start = f.store.getCFStmt(f.store.getProcSpecImmediate(proc).body.get().?).assign_literal;
-    try testing.expectEqual(@as(i64, native_walk_bytes), start.value.i64_literal.value);
+    // The first frame's own two `U64` locals are already taken out.
+    const frame_bytes = frame_overhead_bytes + 16;
+    try testing.expectEqual(@as(i64, native_walk_bytes - frame_bytes), start.value.i64_literal.value);
     const native = (try f.callsOf(arena.allocator(), proc))[0].proc;
-    // Two `U64` locals wait at each level. If the callee would have too little
-    // room, the activation ends in a procedure of the call's own, which gets
-    // what the rest of it reads. Otherwise it waits for the native form, which
-    // gets what room is left.
+    // If its frame takes more than may still wait, the activation ends in a
+    // procedure of the call's own, which gets what the rest of it reads.
+    // Otherwise it waits for the native form, which gets what is left.
     const native_args = f.store.getLocalSpan(f.store.getProcSpecImmediate(native).args);
     try testing.expectEqual(@as(usize, 2), native_args.len);
     const calls = try f.callsOf(arena.allocator(), native);
@@ -2409,9 +2415,15 @@ test "a walk starts in native frames and continues on a frame stack once no more
     try testing.expectEqual(leave_call.target, f.store.getCFStmt(leave_call.next).ret.value);
     try testing.expect(f.store.getProcSpecImmediate(leave_call.proc).shapes.rarely_called);
     const own = f.store.getCFStmt(f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).switch_stmt.default_branch).assign_literal;
-    try testing.expectEqual(@as(i64, frame_overhead_bytes + 16), own.value.i64_literal.value);
-    const left = f.store.getCFStmt(own.next).assign_low_level;
-    try testing.expectEqual(LIR.LowLevel.num_int_sub_proven_cannot_overflow, left.op);
+    try testing.expectEqual(@as(i64, frame_bytes), own.value.i64_literal.value);
+    const exceeded = f.store.getCFStmt(own.next).assign_low_level;
+    try testing.expectEqual(LIR.LowLevel.num_int_sub_overflows, exceeded.op);
+    const choose = f.store.getCFStmt(exceeded.next).switch_stmt;
+    try testing.expect(choose.default_is_cold);
+    // The difference comes from the subtraction that checks.
+    const fused = OverflowFusion.findResultConsumer(&f.store, own.next).?;
+    try testing.expectEqual(GuardedList.at(f.store.getCFSwitchBranches(choose.branches), 0).body, fused.consumer_stmt);
+    const left = f.store.getCFStmt(fused.consumer_stmt).assign_low_level;
     try testing.expectEqual(GuardedList.at(native_args, 1), GuardedList.at(f.store.getLocalSpan(left.args), 0));
     try testing.expectEqual(left.target, GuardedList.at(f.store.getLocalSpan(native_call.args), 1));
     // A value that calls nothing returns without looking at its room.

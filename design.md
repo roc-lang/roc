@@ -33996,27 +33996,28 @@ custom method.
 still wait. A call into the cycle that waits for its result passes that less the
 bytes of the caller's own frame, and a call that replaces its frame
 (Frame-Replacing Calls) passes the same number. Every native activation has room
-for the largest frame in the cycle. When a callee would not, the caller's own
-activation *leaves* the native stack: a procedure belonging to that one call
-takes the values the rest of the activation reads, starts a frame stack, writes
-the activation's record on it, and runs the segments, which make the call and
-finish the activation. Its result is the native form's result. The caller makes
-this check because a value with nothing nested in it, which most of the nodes of
-a bushy value are, then costs nothing more. Leaving ends the native form instead
+for the largest frame in the cycle, which the number leaves out. When the
+caller's frame takes more than may still wait, the caller's own activation
+*leaves* the native stack: a procedure belonging to that one call takes the
+values the rest of the activation reads, starts a frame stack, writes the
+activation's record on it, and runs the segments, which make the call and finish
+the activation. Its result is the native form's result. The caller makes this
+check because a value with nothing nested in it, which most of the nodes of a
+bushy value are, then costs nothing more. Leaving ends the native form instead
 of returning to it, so its other paths keep the registers and the short prologue
 they would have without the check. The branch to it is marked cold, and the
 procedure is marked `rarely_called`, which keeps LLVM from inlining its frame
 into the native form's. The procedure the rest of the program calls keeps its id
-and signature and starts a native form with `native_walk_bytes`. If some
-member's frame takes more than that, or has a dynamic frame region, whose size
-only the running program knows, there are no native forms, and that procedure
-runs the segments itself. A frame counts as its locals plus a fixed overhead. A
-backend's own frame differs somewhat: it can share bytes between locals and add
-temporaries. A value that fits costs one comparison and one subtraction per
-waiting call more than native recursion, and never touches a frame stack. The
-budget is a share of a stack rather than all of it because what the segments
-call, such as a program's own `is_eq` for one field, runs on the native stack
-above the waiting frames.
+and signature and starts a native form with `native_walk_bytes` less the largest
+frame. If some member's frame takes more than all of `native_walk_bytes`, or has
+a dynamic frame region, whose size only the running program knows, there are no
+native forms, and that procedure runs the segments itself. A frame counts as its
+locals plus a fixed overhead. A backend's own frame differs somewhat: it can
+share bytes between locals and add temporaries. A value that fits costs one
+subtraction and a branch on its borrow per waiting call more than native
+recursion, and never touches a frame stack. The budget is a share of a stack
+rather than all of it because what the segments call, such as a program's own
+`is_eq` for one field, runs on the native stack above the waiting frames.
 
 **The rewrite.** The segments are the member's body cut at its calls
 into the cycle. Each segment is a procedure that runs from one cut to the next.

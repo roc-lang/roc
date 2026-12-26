@@ -262,16 +262,22 @@ fn loadWord(bytes: []const u8) u64 {
     return read_bytes(1, bytes) | read_bytes(1, bytes[middle..]) << @intCast(8 * middle) | read_bytes(1, bytes[last..]) << @intCast(8 * last);
 }
 
+/// The bytes of `bytes`, at most `hasher_one_block_max`, in little-endian
+/// order. Past eight bytes, the last word is read whole from the end of the
+/// input, and the bytes the word before it already holds are shifted out.
+fn loadValue(bytes: []const u8) [3]u64 {
+    const len = bytes.len;
+    std.debug.assert(len <= hasher_one_block_max);
+    if (len <= 8) return .{ loadWord(bytes), 0, 0 };
+    const first = read_bytes(8, bytes);
+    const end = read_bytes(8, bytes[len - 8 ..]);
+    if (len <= 16) return .{ first, end >> @intCast(8 * (16 - len)), 0 };
+    return .{ first, read_bytes(8, bytes[8..]), end >> @intCast(8 * (24 - len)) };
+}
+
 fn hasherFeed(seed: u64, domain: u8, bytes: []const u8) u64 {
     if (bytes.len <= hasher_one_block_max) {
-        var value: [3]u64 = @splat(0);
-        var rest = bytes;
-        for (&value) |*word| {
-            const count = @min(rest.len, 8);
-            word.* = loadWord(rest[0..count]);
-            rest = rest[count..];
-        }
-        return hasherFeedWords(seed, domain, @intCast(bytes.len), value);
+        return hasherFeedWords(seed, domain, @intCast(bytes.len), loadValue(bytes));
     }
 
     const framed = 32 - hasher_frame_bytes;
