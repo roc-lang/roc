@@ -30918,39 +30918,41 @@ rules, when:
   argument it lent, where an owned return takes the argument's unit through
   the merged borrow, as before these rules;
 - it, or a borrowed binding that borrows through it, is an argument at a
-  borrowed position of a procedure in the caller's emission unit that
-  consumes the parameter there. A procedure consumes a parameter that a
-  demanded binding reads through (the procedure retains a field or payload
-  it reads out of the parameter), and one that it passes on, whole or by a
-  borrow through it, at a position that is consumed in this same sense or
-  that is a worker position of the next rule. Dismantle analysis may give
-  that call an owned variant that takes the read, or forwards the unit to a
-  variant that does (see "Mode Specialization"), and that variant takes the
-  unit its argument holds. So a list wrapped in a record is appended to in
-  place however many procedures only pass the record along before one of
-  them appends. None of the borrows this rule follows is an item of a list or
-  the payload of a box: those stay in their lender's allocation, so whoever
-  consumes one retains it whether its lender is owned or not, and a loop that
-  passes each item of a list on borrows the list. This rule applies only where some use of the merged borrow
-  is the last read of its operand's place (a binding, and the fields and
-  payloads read out of it to reach the operand). There the place's unit is
-  free, and a borrow would keep the place's container live past its own last
-  read, so a call given both the container and the merged borrow could not
-  take the container. A place read after every use of the merged borrow keeps
-  its unit throughout: the procedure may consume its parameter on some paths
-  only, and only a part of it, so owning would retain more, and more often,
-  than the procedure's own retain does. Reads of the container's other parts
-  leave the place alone, so an encoder that wraps each field of a record in
-  turn hands each one over, and one that wraps the whole record once per
-  field lends it until the last. A borrowed call result cannot move out of
+  borrowed position of a procedure in the caller's emission unit that consumes
+  the parameter there. A procedure consumes a parameter that a demanded
+  binding reads through (the procedure retains a field or payload it reads out
+  of the parameter), and one that it passes on, whole or by a borrow through
+  it, at a position that is consumed in this same sense or that is a worker
+  position of the next rule. Dismantle analysis may give that call an owned
+  variant that takes the read, or forwards the unit to a variant that does
+  (see "Mode Specialization"), and that variant takes the unit its argument
+  holds. So a list wrapped in a record is appended to in place however many
+  procedures only pass the record along before one of them appends. None of
+  the borrows this rule follows is an item of a list or the payload of a box:
+  those stay in their lender's allocation, so whoever consumes one retains it
+  whether its lender is owned or not, and a loop that passes each item of a
+  list on borrows the list. This rule applies only where some use of the
+  merged borrow is the last read of its operand's place (a binding, and the
+  fields and payloads read out of it to reach the operand). There the place's
+  unit is free, and a borrow would keep the place's container live past its
+  own last read, so a call given both the container and the merged borrow
+  could not take the container. A place read after every use of the merged
+  borrow keeps its unit throughout: the procedure may consume its parameter on
+  some paths only, and only a part of it, so owning would retain more, and
+  more often, than the procedure's own retain does. Reads of the container's
+  other parts leave the place alone, so an encoder that wraps each field of a
+  record in turn hands each one over, and one that wraps the whole record once
+  per field lends it until the last. A borrowed call result cannot move out of
   its lender, so it has the whole lender as its place. An item of a list, the
   payload of a box, and any part of one have no place, because no unit of
   theirs is ever free: a merged borrow of one stays borrowed here. An operand
   that is itself a merged borrow holds no unit of its own, so what counts is
-  whether one of the values it was made from can hand one over. A join
-  parameter has one operand per written value and is demanded when any
-  of them passes this test: the procedure takes the unit on those paths, and
-  every other path pays one retain whether the parameter owns or borrows;
+  whether one of the values it was made from can hand one over. A constant has
+  no unit either, so a join parameter that takes an item on one path and a
+  constant on another stays borrowed. A join parameter has one operand per
+  written value and is demanded when any of them passes this test: the
+  procedure takes the unit on those paths, and every other path pays one
+  retain whether the parameter owns or borrows;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that
