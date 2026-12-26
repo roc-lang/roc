@@ -51,6 +51,7 @@ CLOSING OVER A VAR - var_captured_by_function.md:6:26:6:32
 CLOSING OVER A VAR - var_captured_by_function.md:21:9:21:15
 VAR REASSIGNMENT ERROR - var_captured_by_function.md:27:3:27:9
 CLOSING OVER A VAR - var_captured_by_function.md:28:3:28:9
+CLOSING OVER A VAR - var_captured_by_function.md:37:37:37:44
 # PROBLEMS
 ~~~clojure
 (reports
@@ -133,7 +134,23 @@ CLOSING OVER A VAR - var_captured_by_function.md:28:3:28:9
 			(annotation-start code-block)
 			(indent 1)
 			(text "count = $count")
-			(annotation-end))))
+			(annotation-end)))
+	(report
+		(severity runtime_error)
+		(title "Closing Over A Var")
+		(region (start 37 37) (end 37 44))
+		(headline
+			(reflow "This function can't use ")
+			(annotated symbol-unqualified "$offset")
+			(reflow ", because it is a ")
+			(annotated keyword "var")
+			(reflow " declared outside the function."))
+		(document
+			(source-region (file "var_captured_by_function.md") (start 37 37) (end 37 44) (annotation error) (line-text "\t\tvalue = |counter| counter.count + $offset"))
+			(line-break)
+			(reflow "Methods can't capture values from the function body around them. Pass ")
+			(annotated symbol-unqualified "$offset")
+			(reflow " to the method as an argument instead."))))
 ~~~
 # TOKENS
 ~~~zig
@@ -164,6 +181,14 @@ LowerIdent,OpAssign,LowerIdent,OpPlus,Int,
 LowerIdent,
 CloseCurly,
 OpenRound,LowerIdent,Comma,LowerIdent,CloseRound,
+CloseCurly,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,OpenCurly,
+KwVar,LowerIdent,OpAssign,LowerIdent,
+LowerIdent,OpAssign,LowerIdent,OpPlus,Int,
+UpperIdent,OpColonEqual,OpenCurly,LowerIdent,OpColon,UpperIdent,CloseCurly,Dot,OpenCurly,
+LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,LowerIdent,NoSpaceDotLowerIdent,OpPlus,LowerIdent,
+CloseCurly,
+UpperIdent,Dot,OpenCurly,LowerIdent,OpColon,LowerIdent,CloseCurly,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,
 CloseCurly,
 EndOfFile,
 ~~~
@@ -279,7 +304,47 @@ EndOfFile,
 										(e-ident (raw "$count"))))))
 						(e-tuple
 							(e-ident (raw "add_one"))
-							(e-ident (raw "$count")))))))))
+							(e-ident (raw "$count")))))))
+		(s-decl
+			(p-ident (raw "reads_in_method"))
+			(e-lambda
+				(args
+					(p-ident (raw "n")))
+				(e-block
+					(statements
+						(s-var (name "$offset")
+							(e-ident (raw "n")))
+						(s-decl
+							(p-ident (raw "$offset"))
+							(e-binop (op "+")
+								(e-ident (raw "$offset"))
+								(e-int (raw "1"))))
+						(s-type-decl
+							(header (name "Counter")
+								(args))
+							(ty-record
+								(anno-record-field (name "count")
+									(ty (name "U64"))))
+							(associated
+								(s-decl
+									(p-ident (raw "value"))
+									(e-lambda
+										(args
+											(p-ident (raw "counter")))
+										(e-binop (op "+")
+											(e-field-access
+												(receiver
+													(e-ident (raw "counter")))
+												(segment (mode "required") (field "count")))
+											(e-ident (raw "$offset")))))))
+						(e-method-call (method ".value")
+							(receiver
+								(e-nominal-record
+									(mapper (e-tag (raw "Counter")))
+									(backing (e-record
+											(field (field "count")
+												(e-ident (raw "$offset")))))))
+							(args))))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -304,7 +369,7 @@ NO CHANGE
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 316)
+							(e-dispatch-call (method "plus") (constraint-fn-var 350)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -312,7 +377,7 @@ NO CHANGE
 									(e-lookup-local
 										(p-assign (ident "item"))))))
 						(e-empty_record)))
-				(e-dispatch-call (method "map") (constraint-fn-var 319)
+				(e-dispatch-call (method "map") (constraint-fn-var 353)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "items"))))
@@ -340,7 +405,7 @@ NO CHANGE
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 337)
+							(e-dispatch-call (method "plus") (constraint-fn-var 371)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -352,7 +417,7 @@ NO CHANGE
 					(p-assign (ident "total"))
 					(e-lookup-local
 						(p-var-assign (ident "$total"))))
-				(e-dispatch-call (method "map") (constraint-fn-var 340)
+				(e-dispatch-call (method "map") (constraint-fn-var 374)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "items"))))
@@ -363,7 +428,7 @@ NO CHANGE
 							(e-lambda
 								(args
 									(p-assign (ident "item")))
-								(e-dispatch-call (method "div_by") (constraint-fn-var 339)
+								(e-dispatch-call (method "div_by") (constraint-fn-var 373)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "item"))))
@@ -382,7 +447,7 @@ NO CHANGE
 						(p-assign (ident "items"))))
 				(s-reassign
 					(p-var-assign (ident "$items"))
-					(e-dispatch-call (method "append") (constraint-fn-var 349)
+					(e-dispatch-call (method "append") (constraint-fn-var 383)
 						(receiver
 							(e-lookup-local
 								(p-var-assign (ident "$items"))))
@@ -412,7 +477,57 @@ NO CHANGE
 						(e-lookup-local
 							(p-assign (ident "add_one")))
 						(e-lookup-local
-							(p-var-assign (ident "$count")))))))))
+							(p-var-assign (ident "$count"))))))))
+	(d-let
+		(p-assign (ident "reads_in_method"))
+		(e-lambda
+			(args
+				(p-assign (ident "n")))
+			(e-block
+				(s-var
+					(p-var-assign (ident "$offset"))
+					(e-lookup-local
+						(p-assign (ident "n"))))
+				(s-reassign
+					(p-var-assign (ident "$offset"))
+					(e-dispatch-call (method "plus") (constraint-fn-var 401)
+						(receiver
+							(e-lookup-local
+								(p-var-assign (ident "$offset"))))
+						(args
+							(e-num (value "1")))))
+				(s-nominal-decl
+					(ty-header (name "Counter"))
+					(ty-record
+						(field (field "count")
+							(ty-lookup (name "U64") (builtin)))))
+				(s-let
+					(p-assign (ident "Counter.value"))
+					(e-lambda
+						(args
+							(p-assign (ident "counter")))
+						(e-runtime-error (tag "erroneous_value_expr")
+							(e-field-access
+								(receiver
+									(e-lookup-local
+										(p-assign (ident "counter"))))
+								(segments
+									(segment (name "count") (mode "required"))))
+							(e-runtime-error (tag "var_captured_by_method")))))
+				(e-dispatch-call (method "value") (constraint-fn-var 410)
+					(receiver
+						(e-nominal (nominal "Counter")
+							(e-record
+								(fields
+									(field (name "count")
+										(e-lookup-local
+											(p-var-assign (ident "$offset"))))))))
+					(args)))))
+	(s-nominal-decl
+		(ty-header (name "Counter"))
+		(ty-record
+			(field (field "count")
+				(ty-lookup (name "U64") (builtin))))))
 ~~~
 # TYPES
 ~~~clojure
@@ -421,10 +536,15 @@ NO CHANGE
 		(patt (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (_arg -> _ret) -> b, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
 		(patt (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (item -> item) -> b, item.div_by : item, item -> item, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
 		(patt (type "a -> (_arg -> _ret) where [a.append : a, b -> a, b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]"))
-		(patt (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]")))
+		(patt (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]"))
+		(patt (type "U64 -> _ret")))
+	(type_decls
+		(nominal (type "Counter")
+			(ty-header (name "Counter"))))
 	(expressions
 		(expr (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (_arg -> _ret) -> b, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
 		(expr (type "a -> b where [a.iter : a -> Iter(item), a.map : a, (item -> item) -> b, item.div_by : item, item -> item, item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)]), item.plus : item, item -> item]"))
 		(expr (type "a -> (_arg -> _ret) where [a.append : a, b -> a, b.from_numeral : Numeral -> Try(b, [InvalidNumeral(Str)])]"))
-		(expr (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]"))))
+		(expr (type "() -> ((() -> _ret), a) where [a.from_numeral : Numeral -> Try(a, [InvalidNumeral(Str)])]"))
+		(expr (type "U64 -> _ret"))))
 ~~~
