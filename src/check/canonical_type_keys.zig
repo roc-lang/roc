@@ -259,11 +259,6 @@ pub const TypeWriter = struct {
     /// What `state_digester` takes into account of the class log.
     state_log: types.store.ClassLogReader = .{},
     inspector: Inspector,
-    /// Walks that visit each class once between them, until it changes
-    /// (`appendNewIdentityVars`).
-    new_identities: Inspector,
-    /// What `new_identities` takes into account of the class log.
-    new_identities_log: types.store.ClassLogReader = .{},
     /// Count scheme digest requests in tests; no storage in compiler builds.
     test_scheme_digests: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
@@ -277,7 +272,6 @@ pub const TypeWriter = struct {
             .mode_digester = Digester.init(allocator, store, env),
             .state_digester = state_digester,
             .inspector = Inspector.init(allocator, store, env),
-            .new_identities = Inspector.init(allocator, store, env),
         };
     }
 
@@ -286,7 +280,6 @@ pub const TypeWriter = struct {
         self.mode_digester.deinit();
         self.state_digester.deinit();
         self.inspector.deinit();
-        self.new_identities.deinit();
     }
 
     /// Whether requests report rows that repeat a label (see
@@ -296,7 +289,6 @@ pub const TypeWriter = struct {
         self.mode_digester.adapter.report_duplicate_rows = report;
         self.state_digester.adapter.report_duplicate_rows = report;
         self.inspector.report_duplicate_rows = report;
-        self.new_identities.report_duplicate_rows = report;
     }
 
     /// The row found repeating a label during the last request, if any. Its
@@ -306,13 +298,11 @@ pub const TypeWriter = struct {
         const row = self.digester.adapter.duplicate_row orelse
             self.mode_digester.adapter.duplicate_row orelse
             self.state_digester.adapter.duplicate_row orelse
-            self.inspector.duplicate_row orelse
-            self.new_identities.duplicate_row;
+            self.inspector.duplicate_row;
         self.digester.adapter.duplicate_row = null;
         self.mode_digester.adapter.duplicate_row = null;
         self.state_digester.adapter.duplicate_row = null;
         self.inspector.duplicate_row = null;
-        self.new_identities.duplicate_row = null;
         return row;
     }
 
@@ -485,40 +475,6 @@ pub const TypeWriter = struct {
         defer self.inspector.walk_identity_constraints = true;
         self.inspector.resetDigest();
         try self.inspector.writeVar(var_);
-    }
-
-    /// Start a run of `appendNewIdentityVars` requests, for as long as the
-    /// caller's class log stays open (`TypeStore.beginClassLog`).
-    pub fn beginNewIdentityVars(self: *TypeWriter) void {
-        self.new_identities.resetDigest();
-        self.new_identities_log.catchUp(self.new_identities.adapter.store);
-    }
-
-    /// Append the identities `var_` reaches, following identity constraints,
-    /// that this run has not appended since they last changed: those in
-    /// classes the run has yet to visit, and those in classes that changed
-    /// after it did, wherever they are. A request a duplicate row cut short
-    /// is asked again, in a new run.
-    pub fn appendNewIdentityVars(self: *TypeWriter, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
-        const inspector = &self.new_identities;
-        inspector.identity_variables.clearRetainingCapacity();
-        errdefer inspector.resetDigest();
-        var changed_classes: std.ArrayListUnmanaged(Var) = .empty;
-        defer changed_classes.deinit(inspector.allocator);
-        while (true) switch (self.new_identities_log.next(inspector.adapter.store)) {
-            .changed => |changed| {
-                if (inspector.visited.remove(@backingInt(changed))) try changed_classes.append(inspector.allocator, changed);
-            },
-            .stale => {
-                inspector.resetDigest();
-                changed_classes.clearRetainingCapacity();
-                break;
-            },
-            .current => break,
-        };
-        try inspector.writeVar(var_);
-        for (changed_classes.items) |changed| try inspector.writeVar(changed);
-        try out.appendSlice(inspector.allocator, inspector.identity_variables.items);
     }
 
     /// Append one fresh traversal's identities to caller-owned storage.

@@ -1788,10 +1788,10 @@ plain_wait_visited: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 plain_wait_seen: collections.EpochBitSet(Var, .unlisted),
 /// The classes `waitsForPlainDecision` proved to hold no undecided tail:
 /// while no boundary is deciding, and below the rank of the one that is.
-plain_wait_proven: struct { open: ProvenClasses, deciding: ProvenClasses, bound: u32 = 0 },
+plain_wait_proven: PlainWaitProven,
 /// The classes proved to hold nothing that keeps them from supporting
 /// `is_eq`, and `to_hash` (`firstStructuralDeriveBlocker`).
-derive_proven: std.EnumArray(EqHashDerivation, ProvenClasses),
+derive_proven: DeriveProven,
 /// The variables `collectReachableVarsExcluding` has yet to visit.
 reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
 /// Reachable-variable sets lent to one query at a time
@@ -5364,7 +5364,7 @@ fn initAssumePrepared(
         .plain_wait_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .size_memo_row_parts = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
-        .derive_proven = .init(.{ .equality = .init(gpa), .hash = .init(gpa) }),
+        .derive_proven = .{ .equality = .init(gpa), .hash = .init(gpa) },
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
@@ -5397,7 +5397,7 @@ pub fn fixupTypeWriter(self: *Self) void {
 }
 
 /// Struct-typed field types that own no memory, so `deinit` releases nothing.
-const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, ExhaustivenessContext.Context, problem.RelationOwner, MethodLookupMemo };
+const deinit_exempt_types = [_]type{ std.mem.Allocator, BuiltinContext, ExhaustivenessContext.Context, problem.RelationOwner, MethodLookupMemo, types_mod.store.ClassLogReader };
 
 /// Deinit owned fields. Memory owned by container elements is released
 /// first; then every field whose type declares `deinit` releases itself. Each
@@ -9380,6 +9380,31 @@ const ProvenClasses = struct {
             },
             .current => return null,
         };
+    }
+};
+
+/// What `waitsForPlainDecision` proved, kept apart for the two kinds of bound
+/// (`plainDecisionBound`) that alternate.
+const PlainWaitProven = struct {
+    open: ProvenClasses,
+    deciding: ProvenClasses,
+    /// The bound `deciding`'s proofs were made under.
+    bound: u32 = 0,
+
+    pub fn deinit(self: *PlainWaitProven) void {
+        self.open.deinit();
+        self.deciding.deinit();
+    }
+};
+
+/// What `firstStructuralDeriveBlocker` proved, for each derivation.
+const DeriveProven = struct {
+    equality: ProvenClasses,
+    hash: ProvenClasses,
+
+    pub fn deinit(self: *DeriveProven) void {
+        self.equality.deinit();
+        self.hash.deinit();
     }
 };
 
@@ -51907,19 +51932,14 @@ fn generalizedSchemeHasDeduplicationWork(self: *Self, scheme_var: Var) Allocator
     return false;
 }
 
-/// Append what `var_` reaches that a merged callable may have given more
-/// requirements, or that no earlier merge reached
-/// (`TypeWriter.appendNewIdentityVars`). A type parameter many operators
-/// compare merges one callable per comparison, and each reaches all of them.
 fn appendGeneralizedIdentityVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var), value: ?Var, env: *Env) Allocator.Error!void {
     self.canonical_key_writer.setReportDuplicateRows(true);
     defer self.canonical_key_writer.setReportDuplicateRows(false);
     const base_len = out.items.len;
     while (true) {
-        try self.canonical_key_writer.appendNewIdentityVars(var_, out);
+        try self.canonical_key_writer.appendIdentityVarsFromVar(var_, out);
         if (!try self.normalizeReportedDuplicateRow(value, env)) return;
         out.shrinkRetainingCapacity(base_len);
-        self.canonical_key_writer.beginNewIdentityVars();
     }
 }
 
@@ -51932,8 +51952,15 @@ const DispatchDedupScratch = struct {
     pending_receivers: std.ArrayListUnmanaged(Var) = .empty,
     snapshot: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty,
     retained_constraints: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty,
-    retained_by_key: std.AutoHashMapUnmanaged(GeneralizedAttachedConstraintKey, Var) = .empty,
+    retained_by_key: std.AutoHashMapUnmanaged(GeneralizedAttachedConstraintKey, RetainedCallable) = .empty,
+    /// The retained callables of one receiver that others merged into.
+    merged_callables: std.ArrayListUnmanaged(Var) = .empty,
     seen: std.AutoHashMapUnmanaged(GeneralizedSchemeRequirementKey, SeenRequirement) = .empty,
+
+    const RetainedCallable = struct {
+        fn_var: Var,
+        took_others: bool = false,
+    };
 
     const SeenRequirement = struct {
         fn_var: Var,
@@ -51954,6 +51981,7 @@ const DispatchDedupScratch = struct {
         self.snapshot.deinit(gpa);
         self.retained_constraints.deinit(gpa);
         self.retained_by_key.deinit(gpa);
+        self.merged_callables.deinit(gpa);
         self.seen.deinit(gpa);
     }
 
@@ -51964,6 +51992,7 @@ const DispatchDedupScratch = struct {
         self.snapshot.clearRetainingCapacity();
         self.retained_constraints.clearRetainingCapacity();
         self.retained_by_key.clearRetainingCapacity();
+        self.merged_callables.clearRetainingCapacity();
         self.seen.clearRetainingCapacity();
     }
 };
@@ -52004,10 +52033,6 @@ fn deduplicateGeneralizedDispatchRequirements(
         false;
     if (!has_receiver_candidates and !has_scheme_candidates) return;
 
-    _ = self.types.beginClassLog();
-    defer self.types.endClassLog();
-    self.canonical_key_writer.beginNewIdentityVars();
-
     var scratch = self.dispatch_dedup_scratch orelse DispatchDedupScratch.init(self.gpa);
     self.dispatch_dedup_scratch = null;
     defer {
@@ -52033,6 +52058,7 @@ fn deduplicateGeneralizedDispatchRequirements(
     const snapshot = &scratch.snapshot;
     const retained_constraints = &scratch.retained_constraints;
     const retained_by_key = &scratch.retained_by_key;
+    const merged_callables = &scratch.merged_callables;
 
     while (pending_receivers.pop()) |receiver_var| {
         // Unifying two callables appends merged constraint ranges to the
@@ -52048,6 +52074,7 @@ fn deduplicateGeneralizedDispatchRequirements(
         }
 
         retained_by_key.clearRetainingCapacity();
+        merged_callables.clearRetainingCapacity();
         for (snapshot.items) |constraint| {
             // Literal metadata is aggregated by the literal-specific path.
             if (constraint.origin == .from_literal) continue;
@@ -52059,14 +52086,20 @@ fn deduplicateGeneralizedDispatchRequirements(
             };
             const entry = try retained_by_key.getOrPut(self.gpa, key);
             if (!entry.found_existing) {
-                entry.value_ptr.* = constraint.fn_var;
+                entry.value_ptr.* = .{ .fn_var = constraint.fn_var };
                 continue;
             }
-            const merged = try self.unifyEquivalentGeneralizedCallables(entry.value_ptr.*, constraint.fn_var, env);
+            const merged = try self.unifyEquivalentGeneralizedCallables(entry.value_ptr.fn_var, constraint.fn_var, env);
             self.canonical_key_writer.invalidateAnchoredKeys();
-            if (merged) {
-                try self.appendGeneralizedIdentityVars(entry.value_ptr.*, pending_receivers, value, env);
+            if (merged and !entry.value_ptr.took_others) {
+                entry.value_ptr.took_others = true;
+                try merged_callables.append(self.gpa, entry.value_ptr.fn_var);
             }
+        }
+        // Whatever a merged callable reaches may merge in turn. One walk per
+        // callable that took others covers every merge into it.
+        for (merged_callables.items) |fn_var| {
+            try self.appendGeneralizedIdentityVars(fn_var, pending_receivers, value, env);
         }
 
         const resolved = self.types.resolveVar(receiver_var);
@@ -57208,9 +57241,10 @@ fn dispatchDerivationParentOutsideClass(
 fn shrinkComponentDerivationsTo(self: *Self, new_len: usize) void {
     while (self.component_derivations.items.len > new_len) {
         const derivation = self.component_derivations.pop().?;
-        _ = self.component_derivation_top_by_child_fn_var.remove(derivation.child_fn_var);
         const did_remove = self.component_derivation_by_child_fn_var.remove(derivation.child_fn_var);
         std.debug.assert(did_remove);
+        const did_remove_top = self.component_derivation_top_by_child_fn_var.remove(derivation.child_fn_var);
+        std.debug.assert(did_remove_top);
     }
 }
 
@@ -63386,7 +63420,10 @@ fn firstStructuralDeriveBlocker(
         defer self.closed_walk_seen.endTraversal();
         return try self.drainStructuralDerive(pending, derivation, &self.closed_walk_seen);
     }
-    const proven = self.derive_proven.getPtr(derivation);
+    const proven = switch (derivation) {
+        .equality => &self.derive_proven.equality,
+        .hash => &self.derive_proven.hash,
+    };
     errdefer proven.classes.clearRetainingCapacity();
     var changed_parts: std.ArrayList(Var) = .empty;
     defer changed_parts.deinit(self.gpa);
@@ -64134,9 +64171,11 @@ fn mkDerivedComponentConstraint(
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
     const top = self.component_derivation_top_by_child_fn_var.get(parent_constraint.fn_var) orelse parent_constraint.fn_var;
-    try self.component_derivation_top_by_child_fn_var.ensureUnusedCapacity(self.gpa, 1);
-    try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
-    self.component_derivation_top_by_child_fn_var.putAssumeCapacityNoClobber(constraint_fn_var, top);
+    {
+        try self.component_derivation_top_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, top);
+        errdefer _ = self.component_derivation_top_by_child_fn_var.remove(constraint_fn_var);
+        try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
+    }
     self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var });
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
@@ -65090,7 +65129,9 @@ fn updateOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
     const reading = &boundary.reading.?;
     if (reading.detachments != self.types.class_log_detachments) return self.rereadOpenRowBoundary(boundary, env);
     const rank = env.rank();
-    for (self.types.class_log.items[reading.log_position..]) |changed| {
+    // Lowering a tail's rank logs it, so the log can grow meanwhile.
+    while (reading.log_position < self.types.class_log.items.len) : (reading.log_position += 1) {
+        const changed = self.types.class_log.items[reading.log_position];
         if (reading.reached.contains(changed)) {
             // An error no longer reaches the parts its class had.
             if (self.types.resolveVarWord(changed).word.kind == .err) return self.rereadOpenRowBoundary(boundary, env);
@@ -65098,7 +65139,6 @@ fn updateOpenRowBoundary(self: *Self, boundary: *OpenRowBoundary, env: *Env) All
         }
         try self.generalizer.adjustChangedEscape(changed, rank, reading.first_new, &reading.escapes_seen);
     }
-    reading.log_position = self.types.class_log.items.len;
 }
 
 /// Keep the candidates that `env`'s innermost pool holds, in its order.
