@@ -19213,7 +19213,8 @@ fn pruneSelectedHoistedRootsAfterSolving(self: *Self) Allocator.Error!void {
     var stability = HoistedStabilityCache{};
     defer stability.deinit(self.gpa);
 
-    var concreteness_scan = NonConcreteHoistedTypeScan{ .check = self };
+    var concreteness_scan = NonConcreteHoistedTypeScan.init(self);
+    defer concreteness_scan.deinit();
     var concreteness = HoistedTypeConcreteness.init(self.gpa, &concreteness_scan);
     defer concreteness.deinit();
 
@@ -19584,7 +19585,7 @@ fn hoistedRootTypeIsConcrete(
         .var_ = self.types.resolveVarWord(var_).var_,
     });
     if (builtin.mode == .debug) {
-        if (concrete != try self.varIsConcreteHoistedConstType(purpose, var_)) {
+        if (concrete != try self.varIsConcreteHoistedConstType(purpose, var_, &concreteness.context.scheme_tails)) {
             hoistSelectionInvariant("a hoisted root type's shared concreteness answer differs from its own scan's");
         }
     }
@@ -19595,14 +19596,14 @@ fn hoistedRootTypeIsConcrete(
 /// Closes concrete recursive dispatch while solving is still changing types,
 /// so it scans the type as it stands at each call.
 fn varHasConcreteType(self: *Self, var_: Var) Allocator.Error!bool {
-    return try self.varIsConcreteHoistedConstType(.solved_value, var_);
+    return try self.varIsConcreteHoistedConstType(.callable_binding, var_, null);
 }
 
 /// `varIsConcreteHoistedConstTypeInternal` in a closed walk of its own.
-fn varIsConcreteHoistedConstType(self: *Self, purpose: HoistedRootTypePurpose, var_: Var) Allocator.Error!bool {
+fn varIsConcreteHoistedConstType(self: *Self, purpose: HoistedRootTypePurpose, var_: Var, scheme_tails: ?*SchemeTagTails) Allocator.Error!bool {
     self.closed_walk_seen.beginTraversal();
     defer self.closed_walk_seen.endTraversal();
-    return try self.varIsConcreteHoistedConstTypeInternal(purpose, var_, &self.closed_walk_seen);
+    return try self.varIsConcreteHoistedConstTypeInternal(purpose, var_, scheme_tails, &self.closed_walk_seen);
 }
 
 /// Resolve a nominal application's declaration backing TEMPLATE for read-only
@@ -19636,14 +19637,45 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// The representation whose complete checked type this walk is proving.
 /// Data archived in ConstStore must not contain a callable. A callable binding
 /// instead has an exact callable payload, so its signature may itself contain
-/// function types in argument and result positions. For either, a tag union
-/// ending in an uncommitted tag tail is not concrete: a scheme quantifies the
-/// tail, and each use of the scheme copies the tag union and may lift its copy
-/// into a nominal type (design.md "Uncommitted Tag Tails"), so the value is
-/// not one value for every use. A `solved_value`, which no root stores, is
-/// concrete once solving has fixed its complete type, functions and tag tails
-/// included.
-const HoistedRootTypePurpose = enum { data_constant, callable_binding, solved_value };
+/// function types in argument and result positions.
+const HoistedRootTypePurpose = enum { data_constant, callable_binding };
+
+/// The uncommitted tag tails a use of one of the module's schemes copies: the
+/// ones a binding scheme's type, a constraint on it, or a requirement
+/// captured with it reaches. Each use may lift its copy of a tag union ending
+/// in one into a nominal type (design.md "Uncommitted Tag Tails"), so a value
+/// of such a type inside the scheme's binding is not one value for every use,
+/// and no hoisted root holds it. A quantified tail no scheme reaches is the
+/// same closed row in every use.
+///
+/// The schemes are walked when the first tail is asked about, and the answer
+/// holds while no type changes.
+const SchemeTagTails = struct {
+    check: *Self,
+    reached: ?collections.EpochBitSet(Var, .unlisted) = null,
+
+    fn deinit(tails: *SchemeTagTails) void {
+        if (tails.reached) |*reached| tails.check.reach_marks.release(reached);
+    }
+
+    /// Whether `resolved` is an uncommitted tag tail a use of a scheme copies.
+    fn holds(tails: *SchemeTagTails, resolved: types_mod.ResolvedVarDesc) Allocator.Error!bool {
+        if (resolved.desc.content != .structure or resolved.desc.content.structure != .empty_tag_union) return false;
+        if (!resolved.desc.flags.uncommitted_tag_tail) return false;
+        if (tails.reached == null) {
+            tails.reached = tails.check.reach_marks.acquire();
+            const self = tails.check;
+            const reached = &tails.reached.?;
+            var schemes = self.binding_scheme_nodes.iterator(.{});
+            while (schemes.next()) |raw_node| try self.collectReachableVars(@fromBackingInt(@intCast(raw_node)), reached);
+            for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+                try self.collectReachableVars(@fromBackingInt(@intCast(requirement.receiver_var)), reached);
+                try self.collectReachableVars(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var, reached);
+            }
+        }
+        return tails.reached.?.contains(resolved.var_);
+    }
+};
 
 /// Copy a record's field value-type variables onto `scratch_record_field_vars`
 /// and return the start mark of the pushed batch. The batch is
@@ -19672,25 +19704,26 @@ fn varIsConcreteHoistedConstTypeInternal(
     self: *Self,
     purpose: HoistedRootTypePurpose,
     var_: Var,
+    scheme_tails: ?*SchemeTagTails,
     visited: *collections.EpochBitSet(Var, .unlisted),
 ) Allocator.Error!bool {
-    var scan = HoistedConstTypeScan{ .check = self, .purpose = purpose, .visited = visited };
+    var scan = HoistedConstTypeScan{ .check = self, .purpose = purpose, .scheme_tails = scheme_tails, .visited = visited };
     return HoistedConstTypeScan.Eval.run(self.gpa, &scan, .{ .walk = .value_graph, .var_ = var_ });
 }
 
 /// One type's own part in whether a type is concrete enough to archive as a
 /// hoisted constant (or, for a callable binding, to carry an exact callable
-/// payload): the answer when `desc` alone decides it, or null after
+/// payload): the answer when `content` alone decides it, or null after
 /// listing in `components` (`components.add(walk, var)`) the types that must
 /// all be concrete for it to be.
 fn hoistedConstTypeComponents(
     self: *Self,
     purpose: HoistedRootTypePurpose,
     walk: HoistedConstWalk,
-    desc: types_mod.Descriptor,
+    content: Content,
     components: anytype,
 ) Allocator.Error!?bool {
-    switch (desc.content) {
+    switch (content) {
         .err,
         .flex,
         .field_presence,
@@ -19701,10 +19734,11 @@ fn hoistedConstTypeComponents(
             try components.add(walk, self.types.getAliasBackingVar(alias));
         },
         .structure => |flat| switch (flat) {
-            .empty_record => return true,
-            .empty_tag_union => return purpose == .solved_value or !desc.flags.uncommitted_tag_tail,
+            .empty_record,
+            .empty_tag_union,
+            => return true,
             .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                if (purpose == .data_constant) return false;
+                if (purpose != .callable_binding) return false;
                 for (self.types.sliceVars(func.args)) |arg| try components.add(walk, arg);
                 try components.add(walk, func.ret);
             },
@@ -19748,6 +19782,9 @@ fn hoistedConstTypeComponents(
 const HoistedConstTypeScan = struct {
     check: *Self,
     purpose: HoistedRootTypePurpose,
+    /// The tag tails whose tag unions are not concrete, or null to ask only
+    /// whether solving has fixed the type.
+    scheme_tails: ?*SchemeTagTails,
     visited: *collections.EpochBitSet(Var, .unlisted),
 
     const Leaf = struct { walk: HoistedConstWalk, var_: Var };
@@ -19765,10 +19802,11 @@ const HoistedConstTypeScan = struct {
         const self = scan.check;
         const resolved = self.types.resolveVar(leaf.var_);
         if (try scan.visited.testAndInsert(resolved.var_)) return .{ .value = true };
+        if (scan.scheme_tails) |scheme_tails| if (try scheme_tails.holds(resolved)) return .{ .value = false };
         const decided = try self.hoistedConstTypeComponents(
             scan.purpose,
             leaf.walk,
-            resolved.desc,
+            resolved.desc.content,
             Components{ .items = items },
         ) orelse return .{ .group = .all };
         return .{ .value = decided };
@@ -19922,6 +19960,15 @@ const HoistedTypeConcreteness = checked_reachability.AnyReachable(HoistedTypeNod
 /// Expands one `HoistedTypeNode` for `HoistedTypeConcreteness`.
 const NonConcreteHoistedTypeScan = struct {
     check: *Self,
+    scheme_tails: SchemeTagTails,
+
+    fn init(self: *Self) NonConcreteHoistedTypeScan {
+        return .{ .check = self, .scheme_tails = .{ .check = self } };
+    }
+
+    fn deinit(scan: *NonConcreteHoistedTypeScan) void {
+        scan.scheme_tails.deinit();
+    }
 
     pub fn visit(scan: *NonConcreteHoistedTypeScan, children: anytype, node: HoistedTypeNode) Allocator.Error!?bool {
         const self = scan.check;
@@ -19940,10 +19987,11 @@ const NonConcreteHoistedTypeScan = struct {
         };
         const resolved = self.types.resolveVar(node.var_);
         std.debug.assert(resolved.isRootedAt(node.var_));
+        if (try scan.scheme_tails.holds(resolved)) return true;
         const concrete = try self.hoistedConstTypeComponents(
             node.purpose,
             node.walk,
-            resolved.desc,
+            resolved.desc.content,
             Components{ .types = self.types, .purpose = node.purpose, .children = children },
         ) orelse return null;
         return !concrete;
@@ -19982,14 +20030,15 @@ test "hoisted root concreteness shares answers across roots and settles a recurs
     };
     for (purposes, expected) |purpose, answers| {
         for (vars, answers) |var_, answer| {
-            try std.testing.expectEqual(answer, try self.varIsConcreteHoistedConstType(purpose, var_));
+            try std.testing.expectEqual(answer, try self.varIsConcreteHoistedConstType(purpose, var_, null));
         }
     }
 
     // One set of shared answers gives every root that answer in either
     // query order, and expands a type the roots share once.
     for ([_]bool{ false, true }) |reversed| {
-        var scan = NonConcreteHoistedTypeScan{ .check = self };
+        var scan = NonConcreteHoistedTypeScan.init(self);
+        defer scan.deinit();
         var concreteness = HoistedTypeConcreteness.init(std.testing.allocator, &scan);
         defer concreteness.deinit();
         for (purposes, expected) |purpose, answers| {
@@ -20042,7 +20091,8 @@ test "hoisted root concreteness shares answers across roots and settles a recurs
         .var_ = self.types.resolveVarWord(loop_args[0]).var_,
     };
 
-    var scan = NonConcreteHoistedTypeScan{ .check = self };
+    var scan = NonConcreteHoistedTypeScan.init(self);
+    defer scan.deinit();
     var concreteness = HoistedTypeConcreteness.init(std.testing.allocator, &scan);
     defer concreteness.deinit();
     try std.testing.expect(!try self.hoistedRootTypeIsConcrete(&concreteness, .data_constant, rec_var));
@@ -20051,7 +20101,8 @@ test "hoisted root concreteness shares answers across roots and settles a recurs
     try std.testing.expectEqual(expanded, concreteness.nodes.items.len);
 
     // Asked on its own first, the inner application has the same answer.
-    var alone_scan = NonConcreteHoistedTypeScan{ .check = self };
+    var alone_scan = NonConcreteHoistedTypeScan.init(self);
+    defer alone_scan.deinit();
     var alone = HoistedTypeConcreteness.init(std.testing.allocator, &alone_scan);
     defer alone.deinit();
     try std.testing.expect(try alone.visit(inner));

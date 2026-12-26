@@ -1077,6 +1077,43 @@ test "refutable destructure inside a function whose value needs no evidence sele
     try std.testing.expectEqual(@as(usize, 1), validations);
 }
 
+test "a value whose closed tag row each call copies selects no root" {
+    // `beside`'s parameter ends in the same closed row as `fixed`, so each
+    // call decides whether `fixed` is a nominal type's value.
+    var test_env = try TestEnv.init("Test",
+        \\beside = |c| {
+        \\    fixed = Blue
+        \\    match c {
+        \\        Red => [fixed, c]
+        \\        Blue => [c, fixed]
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+    try std.testing.expectEqual(@as(usize, 0), test_env.checker.selectedHoistedRoots().len);
+}
+
+test "a value whose closed tag row no call copies selects a root" {
+    // The closed row of `fixed` occurs only inside `apart`, so it is one
+    // value for every call.
+    var test_env = try TestEnv.init("Test",
+        \\apart = |arg| {
+        \\    fixed = Blue
+        \\    match fixed {
+        \\        Red => 1.I64
+        \\        Blue => arg
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+
+    const roots = test_env.checker.selectedHoistedRoots();
+    try std.testing.expect(roots.len >= 1);
+    try std.testing.expect(roots[0].pattern != .none);
+}
+
 test "non-concrete extraction retains refutable destructure validation root" {
     var test_env = try TestEnv.init("Test",
         \\main = |arg| {

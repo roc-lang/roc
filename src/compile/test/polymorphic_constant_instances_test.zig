@@ -50,7 +50,7 @@ fn instancesOf(source: []const u8, strategy: base.SpecializationStrategy) TestEr
         if (argument.site.kind != .constant_instance or argument.site.node != @backingInt(constant.id)) continue;
         instances.count += 1;
         if (argument.canonical) instances.canonical += 1;
-        if (root.payload == .const_node) instances.stored += 1;
+        if (root.payloadFor(strategy) == .const_node) instances.stored += 1;
     }
     return instances;
 }

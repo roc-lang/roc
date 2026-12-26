@@ -6557,7 +6557,7 @@ pub const Builder = struct {
         const alias_ty = self.bodies().exprType(local.expr);
         const generic: types.Env = .{ .module = self.module, .vars = vars, .bound = generic_bound };
         const generic_fn = try self.program.converter().convert(self.module, alias_ty, generic);
-        const related = try self.relateLocalUse(generic, outer_count, generic_fn, use_ty);
+        const related = try self.relateLocalUse(scheme, generic, outer_count, generic_fn, use_ty);
         defer self.allocator.free(related);
         const taken = try self.localSchemeOwnTypes(scheme, related[outer_count..], subst, evidence, self.readingScope());
         defer self.allocator.free(taken);
@@ -6799,7 +6799,7 @@ pub const Builder = struct {
         for (generic_bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const generic: types.Env = .{ .module = self.module, .vars = vars, .bound = generic_bound };
         const generic_fn = try self.program.converter().convert(self.module, self.bodies().exprType(lambda_expr), generic);
-        const related = try self.relateLocalUse(generic, outer_bound.len, generic_fn, use_ty);
+        const related = try self.relateLocalUse(scheme, generic, outer_bound.len, generic_fn, use_ty);
         errdefer self.allocator.free(related);
         for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
             if (slot.* == .none) slot.* = .some(ty);
@@ -6812,10 +6812,11 @@ pub const Builder = struct {
 
     /// What a use at type `use_ty` of a generalized local of type `formal`
     /// relates each variable of `generic`, the scope of that type, to: a
-    /// variable its type, and each closed row node of the local's own
-    /// scheme, whose variables start at `first_own`, the whole type at its
+    /// variable its type, and each closed row node of the local's own scheme
+    /// `scheme`, whose variables start at `first_own`, the whole type at its
     /// position. Caller frees.
-    fn relateLocalUse(self: *Builder, generic: types.Env, first_own: usize, formal: TypeId, use_ty: TypeId) Allocator.Error![]lower.Related {
+    fn relateLocalUse(self: *Builder, scheme: lower.LocalScheme, generic: types.Env, first_own: usize, formal: TypeId, use_ty: TypeId) Allocator.Error![]lower.Related {
+        if (scheme.row_node_count == 0) return try self.program.relateVariablesPartial(self.allocator, &.{.{ formal, use_ty }}, generic.vars.len);
         const row_nodes = try self.program.closedRowNodes(generic, first_own);
         defer self.allocator.free(row_nodes);
         const captured = try self.allocator.alloc(lower.Related, row_nodes.len);
@@ -8188,7 +8189,7 @@ pub const Builder = struct {
         const lambda_ty = self.bodies().exprType(lambda_expr);
         const generic: types.Env = .{ .module = self.module, .vars = vars, .bound = generic_bound };
         const generic_fn = try self.program.converter().convert(self.module, lambda_ty, generic);
-        const related = try self.relateLocalUse(generic, outer_count, generic_fn, try self.valueType(call.func));
+        const related = try self.relateLocalUse(scheme, generic, outer_count, generic_fn, try self.valueType(call.func));
         defer self.allocator.free(related);
         const own_types = try self.localSchemeOwnTypes(scheme, related[outer_count..], self.siteSubstitution(call.func), evidence, self.readingScope());
         defer self.allocator.free(own_types);
@@ -11596,7 +11597,7 @@ pub const Builder = struct {
             for (variables, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
             const generic: types.Env = .{ .module = self.module, .vars = vars, .bound = variables };
             const formal = try self.program.converter().convert(self.module, lambda_ty, generic);
-            const related = try self.relateLocalUse(generic, outer_count, formal, try self.convert(instance_ty));
+            const related = try self.relateLocalUse(scheme, generic, outer_count, formal, try self.convert(instance_ty));
             defer self.allocator.free(related);
             const first_node = scheme.variables().len;
             @memcpy(own_related[first_node..], related[outer_count + first_node ..]);

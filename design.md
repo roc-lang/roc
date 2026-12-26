@@ -8008,7 +8008,10 @@ nodes, in the order Boxy gives them scheme positions
 (`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
 other template's signature is walked for them. A generalized local scope that
 holds one has its scheme's closed row nodes published the same way
-(`DispatchRefScope.closed_row_nodes`). Boxy reads the lists, and an
+(`DispatchRefScope.closed_row_nodes`). A platform/app pairing images the
+lists as it images the schemes they belong to (`PlatformPairing`): a node
+whose tags hold one of the platform's abstract types is, under the pairing,
+the image holding the app's type. Boxy reads the lists, and an
 importing unit reads the imported artifact's lists, so both derive a worker's
 hidden inputs from the same checked data, and the Boxy interface digest
 hashes a template's list's length beside the scheme's variable count. A
@@ -9766,6 +9769,26 @@ members of a completed component then take one answer together
 the same question while solving is still changing types scans its type on its
 own at each call, and a debug build compares every shared answer with that
 scan's.
+
+For a root, a tag union ending in an uncommitted tag tail that a scheme
+reaches is not concrete either (Uncommitted Tag Tails). Each use of that
+scheme's binding copies the tail and may lift its tag unions into a nominal
+type, so a value of such a type inside the binding differs between uses: in
+`beside = |c| { fixed = Blue ... [fixed, c] ... }`, where a match closes the
+row of `c`, `Str.inspect(fixed)` prints what `c`'s nominal type prints. A
+quantified tail that no scheme reaches keeps no root out, because it is the
+same closed row in every use. The pass finds the tails the module's binding
+schemes and their captured requirements reach with one walk, made when a root
+first reaches an uncommitted tag tail (`SchemeTagTails`). The
+recursive-dispatch check stores no value and does not ask about tails.
+
+A function a top-level destructuring binds has a callable binding root whether
+or not its type is concrete, and the root gets no request when its type holds
+a tag union ending in an uncommitted tag tail: each use of the name
+instantiates the function, as it does one whose type has a variable. Pinned
+by `src/check/test/hoist_roots_test.zig`,
+`test/cli/printing_follows_use/LocalFunctions.roc`, and
+`test/cli/printing_follows_use/FunctionsInConstants.roc`.
 
 Hoisted-root selection is positional as well as dependency-based, and the
 checker carries that position as explicit checking context while computing
@@ -17719,7 +17742,9 @@ function, or a lambda generalized where a value stores it (the function of
 scheme's variables (`LocalScheme.rowNodes`), whether or not the scheme has a
 variable: each use of the local fills them as a call fills a template's, and
 a stored lambda's one construction fills them from the instance the value
-stores (`SiteEvidenceEntry.instance_ty`). A node an enclosing scope's scheme
+stores (`SiteEvidenceEntry.instance_ty`). Checking therefore writes a
+`nested_function_use` scheme-use record for every stored generalized lambda,
+with an empty substitution when its scheme has no variable. A node an enclosing scope's scheme
 holds too, as a local function's parameter compared with one of the enclosing
 function's has, is the enclosing scope's in the local's body. A worker whose only
 hidden inputs are closed row nodes takes a type table like any other: a root

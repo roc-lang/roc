@@ -26008,7 +26008,11 @@ fn publishLiteralArgumentRoots(
             .key = .{ .canonical = @fromBackingInt(constant.template) },
             .callee = .{ .template = templates.templateRef(owner_artifact, @fromBackingInt(constant.template)) },
             .subst = actuals,
-            .use_ty = null,
+            // A constant with no variable copies its tag unions as a plain
+            // use does, so the two have one type key. The substitution of a
+            // constant with variables copies the type already, the variables
+            // its tag unions hold included.
+            .use_ty = if (vars.len == 0) tag_unions.signature(null, .{ .template = constant.template }).use_ty else null,
             .scope = null,
             .owner_expr = constant.owner_expr,
         });
@@ -30436,6 +30440,7 @@ fn publishCompileTimeRootRequestEligibility(
         // uncommitted tail, which each use copies, leaves it open as a
         // variable does (design.md "Uncommitted Tag Tails").
         const copies_tag_union = root.kind == .callable_binding and root.source == .hoisted and copies: {
+            if (try tag_union_walk.types.rootIsClosed(root.checked_type)) break :copies false;
             tag_unions.clearRetainingCapacity();
             try tag_union_walk.append(root.checked_type, &.{}, &.{}, &.{}, &tag_unions);
             break :copies tag_unions.items.len != 0;
@@ -43976,8 +43981,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xC1, 0xF8, 0xF7, 0x2C, 0xD0, 0x33, 0x2C, 0x40, 0xAA, 0x74, 0x54, 0x27, 0x11, 0x4F, 0x28, 0xFA,
-        0xB6, 0xA9, 0x40, 0x94, 0x77, 0x60, 0xC2, 0x3C, 0x5B, 0x4B, 0xC8, 0x61, 0x5F, 0x78, 0xFE, 0xD6,
+        0x4B, 0xBD, 0xF6, 0xBF, 0xEB, 0xD8, 0x93, 0xE2, 0x4D, 0x92, 0x34, 0x1A, 0xB6, 0xDA, 0x64, 0x5C,
+        0x7C, 0x64, 0x48, 0x12, 0xAC, 0x53, 0x89, 0x81, 0x93, 0xD6, 0x80, 0xC3, 0xAF, 0x09, 0xD3, 0x2F,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
