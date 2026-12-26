@@ -33,7 +33,10 @@ pub const Scope = struct {
     imported: []const *const ModuleEnv = &.{},
     environments: std.AutoHashMapUnmanaged(Hash, *const ModuleEnv) = .empty,
     ordinals: std.AutoHashMapUnmanaged(Hash, u32) = .empty,
+    /// The owners' ordinals, in order. Known before any dependency is checked.
     hasher: base.Sha256 = base.Sha256.init(.{}),
+    /// Every dependency, in scope order.
+    dependencies: std.ArrayList(*const ModuleEnv) = .empty,
 
     pub fn init(allocator: Allocator, own_identity: Hash) Allocator.Error!Scope {
         var scope = Scope{ .allocator = allocator };
@@ -47,6 +50,7 @@ pub const Scope = struct {
         self.owners.deinit(self.allocator);
         self.ordinals.deinit(self.allocator);
         self.environments.deinit(self.allocator);
+        self.dependencies.deinit(self.allocator);
     }
 
     pub fn appendOwner(self: *Scope, identity: Hash) Allocator.Error!u32 {
@@ -58,19 +62,14 @@ pub const Scope = struct {
         return entry.value_ptr.*;
     }
 
-    /// Add an already-published dependency at its explicit position in the
-    /// checking scope. Missing producer data is an invariant, never a full-key
-    /// substitute or an inferred public signature.
+    /// Add a dependency at its explicit position in the checking scope.
     pub fn appendDependency(self: *Scope, env: *const ModuleEnv) Allocator.Error!void {
         const identity = env.contentIdentityHash() orelse
             base.invariant("checking dependency owners have finalized content identities", .{});
         try self.environments.put(self.allocator, identity.*, env);
         const owner_ordinal = try self.appendOwner(identity.*);
         hashU32(&self.hasher, owner_ordinal);
-        if (!env.checking_dependency.published) {
-            base.invariant("checking consumes a dependency only after its checking interface is published", .{});
-        }
-        self.hasher.update(&env.checking_dependency.digest);
+        try self.dependencies.append(self.allocator, env);
     }
 
     pub fn ordinal(self: *const Scope, identity: Hash) u32 {
@@ -78,8 +77,18 @@ pub const Scope = struct {
             base.invariant("a checking reference's owner belongs to the producer's explicit scope", .{});
     }
 
+    /// The scope's identity, which includes what each dependency's checking
+    /// can depend on, so every dependency must be completely checked. Missing
+    /// producer data is an invariant, never a full-key substitute or an
+    /// inferred public signature.
     pub fn digest(self: *const Scope) Hash {
         var hasher = self.hasher;
+        for (self.dependencies.items) |env| {
+            if (!env.checking_dependency.published) {
+                base.invariant("a checking scope's identity is taken once every dependency is completely checked", .{});
+            }
+            hasher.update(&env.checking_dependency.digest);
+        }
         return hasher.finalResult();
     }
 
@@ -90,6 +99,24 @@ pub const Scope = struct {
         return owners;
     }
 };
+
+/// An identity table with every owner replaced and every index unchanged.
+fn reboundIdentities(
+    gpa: Allocator,
+    original: *const base.SerialStringInterner,
+    replacements: *const std.AutoHashMapUnmanaged(Hash, Hash),
+) Allocator.Error!base.SerialStringInterner {
+    var identities = try base.SerialStringInterner.initCapacity(gpa, original.count());
+    errdefer identities.deinit(gpa);
+    for (0..original.count()) |i| {
+        const old: *const Hash = @ptrCast(original.getText(@intCast(i)).ptr);
+        const replacement = replacements.get(old.*) orelse
+            base.invariant("cached source owners were published in its explicit owner-binding scope", .{});
+        const rebound = try identities.insert(gpa, &replacement);
+        if (rebound != i) base.invariant("typing cache admission preserved distinct nominal owners", .{});
+    }
+    return identities;
+}
 
 /// Bind a solved environment whose admission already established the same
 /// checking scope and declaration-reference contract. Store-local owner ids
@@ -110,19 +137,16 @@ pub fn bindOwners(env: *ModuleEnv, current: *const Scope) Allocator.Error!void {
         entry.value_ptr.* = new;
     }
 
-    var identities = try base.SerialStringInterner.initCapacity(env.gpa, env.module_identities.count());
+    var identities = try reboundIdentities(env.gpa, &env.module_identities, &replacements);
     errdefer identities.deinit(env.gpa);
-    for (0..env.module_identities.count()) |i| {
-        const old = env.moduleIdentityHash(@fromBackingInt(@as(u32, @intCast(i))));
-        const replacement = replacements.get(old.*) orelse
-            base.invariant("cached source owners were published in its explicit owner-binding scope", .{});
-        const rebound = try identities.insert(env.gpa, &replacement);
-        if (rebound != i) base.invariant("typing cache admission preserved distinct nominal owners", .{});
+    if (env.checking_dependency.interface) |interface| {
+        const interface_identities = try reboundIdentities(env.gpa, &interface.identities, &replacements);
+        interface.identities.deinit(env.gpa);
+        interface.identities = interface_identities;
     }
     var owners = try current.copyOwners(env.gpa);
     errdefer owners.deinit(env.gpa);
-    env.module_identities.deinit(env.gpa);
-    env.module_identities = identities;
+    env.rebindModuleIdentities(identities);
     env.checking_dependency.owners.deinit(env.gpa);
     env.checking_dependency.owners = owners;
 }
