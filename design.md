@@ -30445,6 +30445,22 @@ committed layout is a struct spreads over several slots of one box, so its
 read is never a view of its product's slots: ARC moves it, retains it, or
 releases it whole, and never one of its slots through the box.
 
+A borrowed read of a boxable slot yields a value that sits in the slot's box.
+The value's count and the box's count are separate, and the product owns the
+box, so three things that hold for an unboxed slot do not hold here:
+
+- An operand that consumes the value does not move the slot's unit, because
+  only a take at the read releases the box. A borrowed read whose value
+  reaches a consuming operand is therefore solved as a take at the read, as a
+  view is (see Field Takes From Dying Aggregates), and never at the operand.
+  Where that take is rejected, the operand retains the value.
+- A retain of the value does not supply the slot with a unit. A whole move of
+  a product that a borrowed boxable field outlives retains the product
+  itself and then releases the fields that are not kept, instead of
+  retaining each kept field.
+- A taken slot has no box left to refill, so a call never hands a unit back
+  into it (see Ownership places compose with restitution).
+
 A dynamic tag union has no enumerated shape, but each of its payload reads
 names the variant it reads: the read sits under the arm that matched the tag,
 or follows the constructor that built it. Boxy lowering, which knows the tag's
@@ -30481,7 +30497,20 @@ Lowering marks the read of such a payload `RefExtra.payload_boxable`, and
 where ARC moves the union's unit into the payload it stamps the read exactly
 as it stamps a take of a boxable field; the backend then releases the slot
 with `roc_desc_tag_payload_release_box`. That covers a payload that moves out
-whole. A product payload, through its nominal wrappers, is never in a
+whole.
+
+A borrowed read of such a payload is the root of an ownership place of its
+own, not part of the union's place: what is read out of the payload moves the
+unit the payload holds, and moving the union's unit is the stamped read's
+work. The payload holds the union's unit from its read on (a take binding, or
+an owned-only one where only an owned emission holds the union's unit) when
+a consuming operand receives its value, when a procedure returning a borrow
+returns it, or when a container read out of it gives up fields. A payload
+read out of another such payload holds a unit only where the enclosing one
+does, so holding the inner one holds the outer one. Any other borrowed payload
+stays an ordinary borrow of the union, and its consumers retain.
+
+A product payload, through its nominal wrappers, is never in a
 recursion box itself, since the committed layout boxes its fields instead.
 A payload that is boxable in some instantiation but not a product in every
 one would give up its fields one at a time through a view of the box, so
@@ -32251,7 +32280,10 @@ resource has already ended after its last take, the field-read binding is the
 unit's carrier instead, so the restituting edge restores that standalone
 binding for ordinary path-local release. A structurally ownership-complete
 field or tag-payload read transfers only the root unit; dismantle analysis must
-not record a partial-field receipt for the same call position. Thus absent root,
+not record a partial-field receipt for the same call position. A field or
+payload whose take released a recursion box gets no receipt of either kind,
+because its slot is gone: where an outcome still uses the aggregate, the read
+retains instead. Thus absent root,
 empty residual shell, and spent field remain distinct without manufacturing an
 aggregate value after its lifetime.
 
@@ -32434,6 +32466,10 @@ it is solved as a read of its container. The innermost view whose definition
 is a take decides, per emission, where every view nested in it reads its
 slots: in an emission where that take applies, the view holding the slots is
 no view, and a view nested in it reads that view's own container.
+
+A read of a boxable product field follows the same rule without being a view:
+where its value reaches a consuming operand it is first solved as a take at
+the read, and a consuming operand is never a use-point take of it.
 
 Every such view is solved as a take first. A view that the solve does not
 commit as a take leaves its binding borrowed from the container, so the
@@ -32633,7 +32669,10 @@ of their indices. A read of a scalar, whether a struct field or a tag
 payload, needs only its container's inline representation, so it stays valid
 after every refcounted slot of the container has been claimed. The required
 claim set is derived once per queried layout from its committed refcounted
-slots. A field read that holds no unit and has claimed
+slots. The certifier rejects a claim made through a value that a borrowed read
+left in a boxable slot, and a supply read of such a slot, so a unit never
+leaves a recursion box except by the take that releases it. A field read that
+holds no unit and has claimed
 nothing of its own is a view of its parent struct's slots, so a claim through
 it is a claim of the parent's slots offset by its first slot, and a read
 through it of a slot already claimed is a read after a take unless the view's

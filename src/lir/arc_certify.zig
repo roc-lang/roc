@@ -13839,6 +13839,52 @@ test "certify dynamic product scalar reads preserve representation but not relea
     }
 }
 
+/// Reads the only refcounted slot of an owned dynamic parameter (a record's
+/// field, or a tag union's only payload) and releases the value read.
+fn certifySlotRelease(comptime slot: enum { field, payload }, boxable: bool, extra: LIR.RefExtra) CertifyError!void {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const dynamic = try f.layouts.dynamicLayout();
+    const desc = try f.local(.opaque_ptr);
+    const container = try f.store.addLocal(.{
+        .layout_idx = dynamic,
+        .dyn = .{ .desc = desc, .storage = .param },
+        .product = if (slot == .payload) .none else try f.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try f.store.addU32Span(&.{@backingInt(dynamic)}),
+            .slots = try f.store.addU32Span(&.{ 0, 1 }),
+            .descriptors = try f.store.addLocalSpan(&.{desc}),
+            .boxable = try f.store.addU32Span(&.{@intFromBool(boxable)}),
+        }),
+    });
+    const value = try f.store.addLocal(.{ .layout_idx = dynamic, .dyn = .{ .desc = desc, .storage = .frame } });
+    const result = try f.local(.i64);
+    var read_extra = extra;
+    read_extra.payload_boxable = slot == .payload and boxable;
+    const release = try f.decrefStmt(value, dynamic, try f.assignI64(result, try f.ret(result)));
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = value,
+        .op = if (slot == .field) .field(container, 0) else .tagPayloadStruct(container, 1, 1),
+        .extra = try f.store.addOptionalStmtRow(LIR.RefExtra, read_extra),
+        .next = release,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ desc, container }, read, .i64);
+    f.certify() catch |err| {
+        if (boxable and err == error.Certification) return err;
+        std.debug.print("certification failed: {s}\n", .{f.diag.message()});
+        return err;
+    };
+}
+
+test "certify moves a boxable slot's unit only through the read that releases its recursion box" {
+    inline for (.{ .field, .payload }) |slot| {
+        try certifySlotRelease(slot, false, .{});
+        try certifySlotRelease(slot, true, .{ .take_kind = .take, .releases_recursion_box = true });
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{}));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .take }));
+        try testing.expectError(error.Certification, certifySlotRelease(slot, true, .{ .take_kind = .supply }));
+    }
+}
+
 test "certify dynamic erased call retains the explicit ownership source across a join" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
