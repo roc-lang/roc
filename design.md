@@ -17422,16 +17422,19 @@ used:
   `is_eq` or `to_hash` (`ProvenClasses`): everything a proven class reaches is
   proven, so a changed class is proven again from its present parts, and one
   that no longer qualifies ends every proof;
-- the keys and measures the recursive dispatch rules compare (Pending Dispatch
-  Requirements In Type Schemes). Each is a function of a class's own content and its children's,
-  so a changed class that computes to the same key or measure leaves everything
-  built on it standing, and one that does not discards them all. While those
-  dispatches are logged, an edge is not compared with its ancestors at all when
-  its receiver is smaller than each of theirs (`smallestLineageReceiver`), or
-  when no edge has its state (`dispatchStateRecorded`);
-- which classes reach only quantified variables, so that resolving a frozen
-  scheme's relation can lower no enclosing variable through them
-  (`collectFrozenRelationEnclosingVars`).
+- the keys the recursive dispatch rules compare (Pending Dispatch Requirements
+  In Type Schemes). A key belongs to what a type denotes, so it stands whatever
+  changes; a change only decides which types still denote it. A changed class
+  that denotes the same type leaves everything built on it standing, and one
+  that does not is forgotten along with the classes described from it, and no
+  others (`Engine.confirm`);
+- how large the receivers those rules compare are (`dispatchReceiverSize`). A
+  row counts the tail it ends in as one part whether it is open or closed, so
+  closing a row changes no measure;
+- for each dispatch edge, the distinct targets its ancestors selected
+  (`lineageTargets`) and how large their receivers are
+  (`smallestLineageReceiver`, `recordLineageReceiver`). An edge looks past every
+  ancestor whose receiver is larger than its own without visiting it.
 
 An occurrence that leaves its class is not described by the log, and discards
 every such fact. Nothing is read or added while a probe is open, because the
@@ -19788,11 +19791,14 @@ the enclosing function's own `k` as a fresh variable that nothing relates to
 A variable an enclosing scope owns is never quantified by a scheme nested in
 that scope. `restoreEnclosingVarRanks` enforces this where the two can meet:
 resolving a relation owned by a scheme whose boundary has already captured its
-requirements (`captured_scheme_owners`). Before such a relation resolves,
-`collectFrozenRelationEnclosingVars` records every non-generalized variable
-its callable and receiver reach, with its rank. Afterwards, each recorded
-variable that the resolution merged into a generalized class gets its rank
-back, and so does everything the class reaches. This is what
+requirements (`captured_scheme_owners`). Only a merge can quantify such a
+variable there, so while such a relation resolves, the type store notes each
+merge of a non-generalized variable that existed before, with the rank it had
+(`TypeStore.beginRankNotes`). Afterwards, each noted variable that is now in a
+generalized class gets its rank back, and so does everything the class reaches.
+The cost is that of the merges, whatever the size of the types the relation
+relates. Debug builds check that no variable the relation's callable and
+receiver reached was left quantified. This is what
 checking the local function after the enclosing variable was known would have
 inferred: the variable is the enclosing scope's, shared by every use.
 
@@ -19805,10 +19811,10 @@ two uses of `h` share it.
 
 This is a policy rewrite: it accepts programs that rank-minimum unification
 alone rejects with an unresolved requirement at the local function's use. The
-snapshot covers the **whole queue entry** before its first relation can
+notes cover the **whole queue entry** from before its first relation can
 resolve, not one method at a time: one method can merge an enclosing variable
 that a sibling reaches, including when the sibling re-defers. A flex receiver
-that only waits has nothing to restore. No snapshot survives from one attempt
+that only waits has nothing to restore. No note survives from one attempt
 to the next; once the receiver grounds, its relations see the current graph.
 
 Every checked expression drains the queue, so a drain leaves the entries that
