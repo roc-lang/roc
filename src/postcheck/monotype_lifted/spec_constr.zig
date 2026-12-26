@@ -12396,11 +12396,13 @@ const Cloner = struct {
         // return type holds neither a tag union nor a function.
         const return_is_gainable = try typeHoldsTagOrFunction(arena, program, program.getFn(callee).ret);
         const args = program.exprSpan(call.args);
+        const crosses = try arena.alloc(bool, args.len);
         var any_specializable = false;
-        for (0..args.len) |index| {
+        for (crosses, 0..) |*arg_crosses, index| {
             var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
             const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
-            if (!try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, slot)) continue;
+            arg_crosses.* = try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, slot);
+            if (!arg_crosses.*) continue;
             if (!return_is_gainable) {
                 if (used_args) |uses| {
                     if (uses[index] and try session.calleeConsumes(seed.oracle(), callee, slot)) {
@@ -12411,7 +12413,104 @@ const Cloner = struct {
             }
             return .inline_required;
         }
-        return if (any_specializable) .argument_specializable else .none;
+        if (!any_specializable) return .none;
+
+        // A call, to a worker or not, keeps every operand alive until it is
+        // made. Where the callee reads one on only some paths, as
+        // `Try.ok_or` reads its default, inlining drops it on the others; a
+        // list kept alive would be copied by the update that produced a
+        // crossing argument (`list.set(i, x).ok_or(list)`).
+        const callee_fn = program.getFn(callee);
+        const params = program.typedLocalSpan(callee_fn.args);
+        for (crosses, 0..) |arg_crosses, index| {
+            const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
+            if (try self.callExtendsLifetime(callee, slot, GuardedList.at(args, index), GuardedList.at(params, index).ty, arg_crosses)) return .inline_required;
+        }
+        const capture_params = program.typedLocalSpan(callee_fn.captures);
+        for (0..operands.len) |index| {
+            const operand = GuardedList.at(operands, index);
+            const slot = InlineCrossing.captureSlot(program, callee, operand.id);
+            if (try self.callExtendsLifetime(callee, .{ .kind = .capture, .index = slot }, operand.value, GuardedList.at(capture_params, slot).ty, false)) return .inline_required;
+        }
+        return .argument_specializable;
+    }
+
+    /// How many parts of one operand `callExtendsLifetime` tells apart. A
+    /// record or tuple past the limit is one part, read when any of it is.
+    const lifetime_parts_limit: usize = 64;
+
+    /// Whether passing `operand` to `callee` can keep refcounted data alive
+    /// that some path through the callee never reads. Each field of a record
+    /// and item of a tuple is judged by itself. Of an operand that `crosses`,
+    /// the known tags and callables are what a worker takes apart.
+    fn callExtendsLifetime(self: *Cloner, callee: Ast.FnId, slot: InlineCrossing.Slot, operand: Ast.ExprId, ty: Type.TypeId, crosses: bool) Allocator.Error!bool {
+        const Part = struct { ty: Type.TypeId, steps: []const InlineCrossing.Step };
+        const program = self.pass.program;
+        const types = &program.types;
+        const arena = self.arena.allocator();
+        const session = self.crossingSession();
+        var parts: std.ArrayList(Part) = .empty;
+        try parts.append(arena, .{ .ty = ty, .steps = &.{} });
+        var next: usize = 0;
+        while (next < parts.items.len) : (next += 1) {
+            const part = parts.items[next];
+            if (!try typeHoldsRefcounted(arena, program, part.ty)) continue;
+            var content = types.get(part.ty);
+            while (content == .named) content = types.get((content.named.backing.get() orelse break).ty);
+            if (content == .record) {
+                const fields = types.fieldSpan(content.record);
+                const count = GuardedList.borrowLen(fields);
+                if (parts.items.len + count <= lifetime_parts_limit) {
+                    for (0..count) |index| {
+                        const field = GuardedList.at(fields, index);
+                        try parts.append(arena, .{ .ty = field.ty, .steps = try std.mem.concat(arena, InlineCrossing.Step, &.{ part.steps, &.{InlineCrossing.Step.field(field.name)} }) });
+                    }
+                    continue;
+                }
+            } else if (content == .tuple) {
+                const items = types.span(content.tuple);
+                const count = GuardedList.borrowLen(items);
+                if (parts.items.len + count <= lifetime_parts_limit) {
+                    for (0..count) |index| {
+                        try parts.append(arena, .{ .ty = GuardedList.at(items, index), .steps = try std.mem.concat(arena, InlineCrossing.Step, &.{ part.steps, &.{InlineCrossing.Step.item(@intCast(index))} }) });
+                    }
+                    continue;
+                }
+            }
+            if (partIsConstant(program, operand, part.steps)) continue;
+            if (crosses and try self.crossingKnownAt(operand, part.steps, InlineCrossing.argument_consumers)) continue;
+            if (!try session.readsOnEveryPath(callee, slot, part.steps)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the part of `operand` at `steps` is written as a constant,
+    /// which is alive whether or not a call holds it.
+    fn partIsConstant(program: *const Ast.Program, operand: Ast.ExprId, steps: []const InlineCrossing.Step) bool {
+        var current = operand;
+        var depth: usize = 0;
+        while (true) {
+            const data = program.getExpr(current).data;
+            if (data == .str_lit or data == .bytes_lit or data == .static_data_candidate or data == .comptime_value) return true;
+            if (data == .nominal) {
+                current = data.nominal;
+                continue;
+            }
+            if (depth == steps.len) return false;
+            if (data == .record) {
+                const fields = program.fieldExprSpan(data.record);
+                current = for (0..fields.len) |index| {
+                    const field = GuardedList.at(fields, index);
+                    if (steps[depth].isField(field.name)) break field.value;
+                } else return false;
+            } else if (data == .tuple) {
+                const items = program.exprSpan(data.tuple);
+                current = for (0..items.len) |index| {
+                    if (steps[depth].isItem(@intCast(index))) break GuardedList.at(items, index);
+                } else return false;
+            } else return false;
+            depth += 1;
+        }
     }
 
     /// The parts of an argument or capture this clone knows.
@@ -16358,6 +16457,34 @@ fn appendPrefixRead(arena: Allocator, reads: *std.ArrayList(Ast.LocalId), seen: 
 /// a function or erased callable, or a named type whose backing is not
 /// visible, anywhere in the type.
 fn typeHoldsTagOrFunction(allocator: Allocator, program: *const Ast.Program, root: Type.TypeId) Allocator.Error!bool {
+    return typeHolds(allocator, program, root, isTagOrFunction);
+}
+
+fn isTagOrFunction(content: Type.Content) bool {
+    return switch (content) {
+        .tag_union, .func, .erased => true,
+        .named => |named| named.backing.get() == null,
+        .primitive, .record, .tuple, .list, .box, .zst, .hole => false,
+    };
+}
+
+/// Whether a value of type `root` can hold refcounted data. A function value
+/// can, in its captures.
+fn typeHoldsRefcounted(allocator: Allocator, program: *const Ast.Program, root: Type.TypeId) Allocator.Error!bool {
+    return typeHolds(allocator, program, root, isRefcounted);
+}
+
+fn isRefcounted(content: Type.Content) bool {
+    return switch (content) {
+        .primitive => |primitive| primitive == .str,
+        .list, .box, .func, .erased, .hole => true,
+        .named => |named| named.backing.get() == null,
+        .record, .tuple, .tag_union, .zst => false,
+    };
+}
+
+/// Whether `matches` holds for `root` or any type inside it.
+fn typeHolds(allocator: Allocator, program: *const Ast.Program, root: Type.TypeId, comptime matches: fn (Type.Content) bool) Allocator.Error!bool {
     const types = &program.types;
     var visited: collections.DenseMapUnmanaged(Type.TypeId, void) = .empty;
     defer visited.deinit(allocator);
@@ -16366,11 +16493,7 @@ fn typeHoldsTagOrFunction(allocator: Allocator, program: *const Ast.Program, roo
     try pending.append(types.allocator, root);
     while (pending.pop()) |ty| {
         if ((try visited.getOrPut(allocator, ty)).found_existing) continue;
-        switch (types.get(ty)) {
-            .tag_union, .func, .erased => return true,
-            .named => |named| if (named.backing.get() == null) return true,
-            .primitive, .record, .tuple, .list, .box, .zst, .hole => {},
-        }
+        if (matches(types.get(ty))) return true;
         try types.appendChildTypes(ty, &pending);
     }
     return false;
