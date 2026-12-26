@@ -112,6 +112,13 @@ pub fn Channel(comptime T: type) type {
             reservation.commit(item);
         }
 
+        /// `sendGrowable`, but the item is the next one received.
+        pub fn sendGrowableFirst(self: *Self, item: T) error{ Closed, OutOfMemory }!void {
+            var reservation = try self.reserveSendGrowable();
+            defer reservation.deinit();
+            reservation.commitFirst(item);
+        }
+
         /// One send slot protected from other producers until deinit. Once
         /// reserved, publication cannot fail. Do not copy the reservation or
         /// call another operation on this channel while holding it.
@@ -125,6 +132,18 @@ pub fn Channel(comptime T: type) type {
                 std.debug.assert(!ch.closed and ch.count < ch.buffer.len);
                 ch.buffer[ch.write_pos] = item;
                 ch.write_pos = (ch.write_pos + 1) % ch.buffer.len;
+                ch.count += 1;
+                self.committed = true;
+                ch.not_empty.signal(ch.std_io);
+            }
+
+            /// `commit`, but the item is the next one received.
+            pub fn commitFirst(self: *SendReservation, item: T) void {
+                std.debug.assert(!self.committed);
+                const ch = self.channel;
+                std.debug.assert(!ch.closed and ch.count < ch.buffer.len);
+                ch.read_pos = (ch.read_pos + ch.buffer.len - 1) % ch.buffer.len;
+                ch.buffer[ch.read_pos] = item;
                 ch.count += 1;
                 self.committed = true;
                 ch.not_empty.signal(ch.std_io);
@@ -370,6 +389,21 @@ test "Channel sendGrowable with wrap-around growth" {
     try std.testing.expectEqual(@as(u32, 30), ch.recv().?);
     try std.testing.expectEqual(@as(u32, 40), ch.recv().?);
     try std.testing.expectEqual(@as(u32, 50), ch.recv().?);
+}
+
+test "Channel sendGrowableFirst puts an item ahead of the queued ones" {
+    var ch = try Channel(u32).init(std.testing.allocator, 2, std.testing.io);
+    defer ch.deinit();
+
+    // Into an empty queue, then wrapping the read position backwards.
+    try ch.sendGrowableFirst(2);
+    try ch.sendGrowableFirst(1);
+    // Into a full queue, which grows.
+    try ch.sendGrowableFirst(0);
+    try ch.sendGrowable(3);
+    try std.testing.expectEqual(@as(usize, 4), ch.len());
+    for (0..4) |expected| try std.testing.expectEqual(@as(u32, @intCast(expected)), ch.recv().?);
+    try std.testing.expect(ch.isEmpty());
 }
 
 test "post-check publication reservation preserves wrapped queue on OOM" {

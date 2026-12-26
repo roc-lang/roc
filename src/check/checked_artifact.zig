@@ -388,22 +388,24 @@ fn hashByteSlice(hasher: anytype, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-/// Everything a module reads from disk, as one hash: its source text and the
-/// state of each data file it imports. The source text and each present data
+/// Everything a module's canonicalization reads, as one hash: its source text,
+/// the state of each data file it imports, and which of its `expect`s it
+/// diagrams. The source text and each present data
 /// file enter through the digest taken where their bytes were read
 /// (`ModuleEnv.source_digest`, `FileDependency.content_hash`), so this never
-/// touches file bytes. A module with no file imports is named by its source
-/// digest alone.
+/// touches file bytes. A module with no file imports that diagrams only its
+/// `expect!`s is named by its source digest alone.
 fn hashModuleSourceInputs(module_env: *const ModuleEnv) [32]u8 {
     const deps = module_env.file_dependencies.items();
     const staged = module_env.staged_source_map;
-    if (deps.len == 0 and staged == null) {
+    if (deps.len == 0 and staged == null and module_env.expect_diagrams == .effectful) {
         return module_env.source_digest.bytes;
     }
 
     var hasher = base.Sha256.init(.{});
-    hashByteSlice(&hasher, "roc-module-source-inputs-v4");
+    hashByteSlice(&hasher, "roc-module-source-inputs-v5");
     hasher.update(&module_env.source_digest.bytes);
+    hasher.update(&.{@backingInt(module_env.expect_diagrams)});
     // A staged copy's lowered code names the user's lines, not the copy's.
     if (staged) |map| {
         hasher.update(&.{1});
@@ -4848,7 +4850,7 @@ pub const CheckedTypeStoreView = struct {
     /// The module's source types, read from its sealed solver store; null
     /// for a store holding only synthesized types.
     sealed: ?sealed_type_view.SealedTypeView = null,
-    /// The key slots of the module's source types.
+    /// The keys of the module's source types.
     sealed_keys: ?*sealed_type_keys.SealedTypeKeys = null,
     /// The key slots of the store's synthesized types.
     synthesized_keys: ?*SynthesizedTypeKeys = null,
@@ -6366,7 +6368,7 @@ pub const CheckedTypeStore = struct {
             if (!type_ids.isSynthesized(parent_id)) {
                 const var_ = type_ids.asVar(parent_id);
                 if (!self.sealed_var_facts.items()[parent].reached) continue;
-                if (self.sealed_env.?.types.resolveVar(var_).var_ != var_) continue;
+                if (!self.sealed_env.?.types.isClassRoot(var_)) continue;
             }
             const before = edge_children.items.len;
             try self.appendSubstitutionChildren(allocator, parent_id, &edge_children);
@@ -7067,6 +7069,13 @@ pub const CheckedTypeStore = struct {
         return try self.internScheme(allocator, .synthetic, root);
     }
 
+    /// Free the walk scratch, whose position column alone has a word for
+    /// every variable of the module's solver store.
+    fn releaseReachScratch(self: *CheckedTypeStore, allocator: Allocator) void {
+        self.reach_scratch.deinit(allocator);
+        self.reach_scratch = .{};
+    }
+
     pub fn deinit(self: *CheckedTypeStore, allocator: Allocator) void {
         // A loaded store's tables borrow the relocated buffer.
         self.structural_roots.deinit(allocator);
@@ -7241,13 +7250,17 @@ pub const CheckedTypeStore = struct {
         source: CheckedTypeId,
         substitution: *CheckedTypeSubstitution,
     ) Allocator.Error!union(enum) { done: CheckedTypeId, clone: struct { target: CheckedTypeId, snapshot: CheckedTypePayloadBuild } } {
+        // Every formal reaches a variable, so a root settled to reach none
+        // is no formal, holds none, and is its own image.
+        if (self.rootIdentity(source) == .free) return .{ .done = source };
+
         // A formal is matched by identity: an earlier substitution that
         // passed over a variable it did not bind cloned it as a synthetic
         // root naming the variable as its identity origin, so a scheme's
         // variable reaches a later instantiation under another root, as a
         // literal requirement of a nested local function forwarded through
         // its enclosing generalized local does.
-        if (substitution.boundActual(self, source)) |actual| return .{ .done = actual };
+        if (try substitution.boundActual(self, source)) |actual| return .{ .done = actual };
         if (substitution.images.get(source)) |existing| return .{ .done = existing };
         if (substitution.independent) |reaches| if (!reaches.contains(source)) return .{ .done = source };
 
@@ -7450,7 +7463,7 @@ fn cloneCheckedTypeBuildPayload(
             // introduced by substituting its extension can repeat a head
             // label. Keep the shared suffix intact and omit the outer copy.
             const ext: CheckedTypeId = @fromBackingInt(cloned.items[cloned.items.len - 1]);
-            const suffix = if (substitution.boundActual(store, tag_union.ext)) |actual|
+            const suffix = if (try substitution.boundActual(store, tag_union.ext)) |actual|
                 if (store.payloadTag(actual) == .tag_union) actual else null
             else
                 substitution.added_suffixes.get(ext);
@@ -9609,11 +9622,15 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
+    /// The identity origin of each formal, filled by the first `boundActual`.
+    formal_origins: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
 
-    /// `formals` and `actuals` must outlive the substitution.
+    /// Every formal is a flex or rigid variable, or an alias a platform
+    /// requirement names one by, so every formal reaches a variable. `formals`
+    /// and `actuals` must outlive the substitution.
     pub fn init(
         allocator: Allocator,
         formals: []const CheckedTypeId,
@@ -9631,6 +9648,7 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
+        self.formal_origins.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
@@ -9639,10 +9657,20 @@ pub const CheckedTypeSubstitution = struct {
         self.images.deinit();
     }
 
-    fn boundActual(self: *const CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) ?CheckedTypeId {
+    /// The actual of the formal that stands for the same identity as
+    /// `source`, if any. `store` is the one store the substitution clones
+    /// into.
+    fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        if (self.formal_origins.items.len != self.formals.len) {
+            try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
+            for (self.formals) |formal| {
+                std.debug.assert(store.rootIdentity(formal) != .free);
+                self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+            }
+        }
         const origin = store.identityOrigin(source);
-        for (self.formals, self.actuals) |formal, actual| {
-            if (source == formal or origin == store.identityOrigin(formal)) return actual;
+        for (self.formal_origins.items, self.actuals) |formal_origin, actual| {
+            if (formal_origin == origin) return actual;
         }
         return null;
     }
@@ -15760,7 +15788,6 @@ const EvidencePass = struct {
                 .checked_error => continue,
                 .success => {},
             }
-            if (!solution.is_function) continue;
 
             if (solution.scheme_use) |record| {
                 self.current_chain = &.{};
@@ -16290,8 +16317,10 @@ const EvidencePass = struct {
                     const entry = try self.value_use_by_node.getOrPut(record.node_idx);
                     if (entry.found_existing) {
                         const previous = module_env.scheme_uses.items()[entry.value_ptr.*];
-                        std.debug.assert(self.types.resolveVar(@fromBackingInt(@intCast(previous.scheme_root))).var_ ==
-                            self.types.resolveVar(@fromBackingInt(@intCast(record.scheme_root))).var_);
+                        std.debug.assert(self.types.sameClass(
+                            @fromBackingInt(@intCast(previous.scheme_root)),
+                            @fromBackingInt(@intCast(record.scheme_root)),
+                        ));
                     } else {
                         entry.value_ptr.* = @intCast(i);
                     }
@@ -16381,7 +16410,7 @@ const EvidencePass = struct {
                     const copy_root = self.types.resolveVar(@fromBackingInt(@intCast(source_call.dispatcher_var))).var_;
                     const renamings = module_env.generated_codec_renamings.items()[source_derivation.renamings_start..][0..source_derivation.renamings_len];
                     const dispatcher_var: Var = for (renamings) |renaming| {
-                        if (self.types.resolveVar(@fromBackingInt(@intCast(renaming.copy_var))).var_ == copy_root) break @fromBackingInt(@intCast(renaming.source_var));
+                        if (self.types.variableHasRoot(@fromBackingInt(@intCast(renaming.copy_var)), copy_root)) break @fromBackingInt(@intCast(renaming.source_var));
                     } else copy_root;
                     try self.forwarded_codec_calls.append(self.allocator, .{
                         .call = derivation.calls.start + @as(u32, @intCast(call_index)),
@@ -16928,6 +16957,22 @@ const EvidencePass = struct {
         if (self.schemas_by_root.get(owner)) |schema| return schema;
         const env = self.module.moduleEnvConst();
         const requirements = env.bindingSchemeCodecRequirementsForNode(@fromBackingInt(@intCast(@backingInt(root))));
+        if (requirements.len == 0) {
+            // A type that reaches no variable quantifies nothing and carries
+            // no dispatch requirement.
+            if (self.checked_types.store.sealedSourceView().closedSchemeTagTail(owner)) |holds_uncommitted_tag_tail| {
+                try self.debugAssertClosedScheme(root, holds_uncommitted_tag_tail);
+                const schema = SchemeSchema{
+                    .params = &.{},
+                    .by_dispatcher = .{ .rows = &.{} },
+                    .path_nodes = &.{},
+                    .identity_vars = &.{},
+                    .holds_uncommitted_tag_tail = holds_uncommitted_tag_tail,
+                };
+                try self.schemas_by_root.put(owner, schema);
+                return schema;
+            }
+        }
         var explicit = std.ArrayListUnmanaged(dispatch_evidence.SchemeRequirement).empty;
         defer explicit.deinit(self.allocator);
         var relation_roots = std.ArrayListUnmanaged(Var).empty;
@@ -16990,6 +17035,20 @@ const EvidencePass = struct {
         };
         try self.schemas_by_root.put(owner, schema);
         return schema;
+    }
+
+    /// Debug builds verify that walking the scheme rooted at `root` finds
+    /// what its type's published facts say: no variable, no evidence
+    /// parameter, and exactly the uncommitted tag tail they name.
+    fn debugAssertClosedScheme(self: *EvidencePass, root: Var, holds_uncommitted_tag_tail: bool) Allocator.Error!void {
+        if (builtin.mode != .debug) return;
+        var params = std.ArrayListUnmanaged(EvidenceParam).empty;
+        defer params.deinit(self.allocator);
+        try dispatch_evidence.enumerateEvidenceParams(self.allocator, self.types, root, &self.enum_scratch, &params);
+        const identity_vars = try self.identity_writer.identityVarsFromScheme(root, &.{});
+        defer self.allocator.free(identity_vars);
+        std.debug.assert(params.items.len == 0 and identity_vars.len == 0);
+        std.debug.assert(self.identity_writer.lastSchemeHeldUncommittedTagTail() == holds_uncommitted_tag_tail);
     }
 
     fn enumerateParams(self: *EvidencePass, root: Var, out: *std.ArrayListUnmanaged(EvidenceParam)) Allocator.Error!void {
@@ -17069,7 +17128,7 @@ const EvidencePass = struct {
             try self.evidence_params_pool.append(self.allocator, .{
                 .callable_contracts = .{ .start = contract_start, .len = @intCast(param.callable_contracts.len) },
                 .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
-                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) param.constraint.openRowValue().? else param.dispatcher_var) orelse
+                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.receiver()) orelse
                     checkedArtifactInvariant("checked evidence parameter dispatcher type was not published", .{}),
                 .callable_ty = self.checked_types.rootForSourceVar(self.module, param.constraint.fn_var) orelse
                     checkedArtifactInvariant("checked evidence parameter callable type was not published", .{}),
@@ -17275,13 +17334,13 @@ const EvidencePass = struct {
             // A row variable holds one requirement per record or tag union
             // ending in it; the relation's own value names which.
             if (param.constraint.openRowValue()) |stated| {
-                if (constraint_fn_var != null and self.types.resolveVar(stated).var_ != self.types.resolveVar(called_value).var_) continue;
+                if (constraint_fn_var != null and !self.types.sameVariable(stated, called_value)) continue;
             }
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {
-                if (self.types.resolveVar(param.constraint.fn_var).var_ != fn_root) {
+                if (!self.types.callableHasRoot(param.constraint.fn_var, fn_root)) {
                     for (param.callable_contracts, 0..) |contract, contract_index| {
-                        if (self.types.resolveVar(contract.fn_var).var_ == fn_root) return .{
+                        if (self.types.callableHasRoot(contract.fn_var, fn_root)) return .{
                             .index = @intCast(k),
                             .callable_relation = .independent_per_use,
                             .callable_contract = @intCast(contract_index),
@@ -17314,7 +17373,7 @@ const EvidencePass = struct {
         const module_env = self.module.moduleEnvConst();
         const record = module_env.scheme_uses.items()[record_idx];
         if (record.slot_kind != @backingInt(ModuleEnv.SchemeUseRecord.Slot.where_method_use) or
-            self.types.resolveVar(@as(Var, @fromBackingInt(@intCast(record.slot_data)))).var_ != fn_root)
+            !self.types.callableHasRoot(@as(Var, @fromBackingInt(@intCast(record.slot_data))), fn_root))
         {
             checkedArtifactInvariant("where-method-use index named the wrong scheme-use record", .{});
         }
@@ -17324,10 +17383,10 @@ const EvidencePass = struct {
             checkedArtifactInvariant("where-method-use record omitted its signature callable copy", .{});
         // Either callable may be written through a transparent alias, whose
         // backing, not the alias view, is what the use relation unified.
-        if (self.types.resolveThroughAliases(copied_callable).var_ != self.types.resolveThroughAliases(fn_var).var_) {
+        if (!self.types.resolveThroughAliases(copied_callable).isRootedAt(self.types.resolveThroughAliases(fn_var).var_)) {
             checkedArtifactInvariant("where-method-use callable copy did not resolve to its body constraint", .{});
         }
-        if (self.types.resolveVar(candidate.constraint.fn_var).var_ == signature_root) return .independent_reuse_slot_nested;
+        if (self.types.callableHasRoot(candidate.constraint.fn_var, signature_root)) return .independent_reuse_slot_nested;
         return .independent_per_use;
     }
 
@@ -17541,7 +17600,7 @@ const EvidencePass = struct {
                 for (chain, 0..) |level, depth| {
                     for (level.params, 0..) |param, index| {
                         if (param.source != .scheme_requirement) continue;
-                        if (self.types.resolveVar(param.constraint.fn_var).var_ != self.types.resolveVar(fn_var).var_) continue;
+                        if (!self.types.sameCallable(param.constraint.fn_var, fn_var)) continue;
                         if (try self.names.internMethodIdent(self.module.identStoreConst(), param.constraint.fn_name) != method) continue;
                         return .{ .resolved = .{ .evidence_dependent = .{
                             .scheme_param = param.published_index orelse checkedArtifactInvariant("forwarded scheme requirement was not published", .{}),
@@ -17584,7 +17643,7 @@ const EvidencePass = struct {
                     const record = module_env.scheme_uses.items()[record_idx];
                     const pairs = module_env.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
                     if (self.pairForResolved(pairs, resolved.var_)) |fresh| {
-                        if (self.types.resolveVar(fresh).var_ != resolved.var_) {
+                        if (!self.types.classHasRoot(fresh, resolved.var_)) {
                             const fresh_fn: ?Var = if (constraint_fn_var) |fn_var| self.pairForResolved(pairs, self.types.resolveVar(fn_var).var_) else null;
                             const fresh_dispatcher_ty = self.checked_types.rootForSourceVar(self.module, fresh) orelse
                                 checkedArtifactInvariant("checked dispatch use instantiation type was not published", .{});
@@ -18056,11 +18115,11 @@ const EvidencePass = struct {
                         // substitutes enclosing rigid context variables directly in `pairs`
                         // without copying the enclosing `where` clause's `fn_var`, leaving
                         // checking to discharge that requirement on the enclosing call site.
-                        const source_dispatcher = param.constraint.openRowValue() orelse param.dispatcher_var;
+                        const source_dispatcher = param.receiver();
                         const node_selection: MethodTargetSelection = if (request.selection == .dispatch_edge and
                             param.constraint.origin == .where_clause and
                             self.pairForResolved(frame.pairs, self.types.resolveVar(param.constraint.fn_var).var_) == null and
-                            self.types.resolveVar(context.var_).var_ != self.types.resolveVar(source_dispatcher).var_)
+                            !self.types.sameClass(context.var_, source_dispatcher))
                             .publication
                         else
                             request.selection;
@@ -18807,7 +18866,7 @@ const EvidencePass = struct {
         for (params) |param| {
             const evidence = (try self.evidenceForVar(
                 param,
-                param.dispatcher_var,
+                param.receiver(),
                 param.constraint.fn_var,
                 .root_default,
             )) orelse checkedArtifactInvariant(
@@ -18940,7 +18999,7 @@ const EvidencePass = struct {
             for (params) |param| {
                 const evidence = (try self.evidenceForVar(
                     param,
-                    param.dispatcher_var,
+                    param.receiver(),
                     param.constraint.fn_var,
                     .commit,
                 )) orelse checkedArtifactInvariant(
@@ -19109,16 +19168,25 @@ const EvidencePass = struct {
         defer entries.deinit(self.allocator);
         try entries.ensureTotalCapacity(self.allocator, scope_params.len);
         for (scope_params) |param| {
-            if ((param.path_len > 0 and param.source != .constraint_callable) or param.source == .scheme_requirement) {
+            // A scheme requirement resolves from the scheme, and a scheme
+            // parameter with a path from the eventual callable. A row
+            // variable's requirement publishes no path (`appendEvidenceParams`),
+            // so like a constraint-callable one it resolves now.
+            const projects_from_callable = switch (param.source) {
+                .scheme_callable => param.path_len > 0,
+                .scheme_requirement => true,
+                .constraint_callable, .open_row_value, .row_remainder => false,
+            };
+            if (projects_from_callable) {
                 // A callable-derived scope's type can also reach a receiver
                 // an enclosing scope binds, which forwards to that scope.
                 if (param.source != .scheme_requirement) {
-                    if (try self.evidenceForVar(param, param.dispatcher_var, param.constraint.fn_var, .defer_resolution)) |evidence| {
+                    if (try self.evidenceForVar(param, param.receiver(), param.constraint.fn_var, .defer_resolution)) |evidence| {
                         entries.appendAssumeCapacity(evidence);
                         continue;
                     }
                 }
-                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.dispatcher_var) orelse
+                const dispatcher_ty = self.checked_types.rootForSourceVar(self.module, param.receiver()) orelse
                     checkedArtifactInvariant("checked nested-procedure evidence dispatcher type was not published", .{});
                 entries.appendAssumeCapacity(.{
                     .dispatcher_ty = dispatcher_ty,
@@ -19128,7 +19196,7 @@ const EvidencePass = struct {
             }
             const evidence = (try self.evidenceForVar(
                 param,
-                param.dispatcher_var,
+                param.receiver(),
                 param.constraint.fn_var,
                 .commit,
             )) orelse checkedArtifactInvariant(
@@ -20088,11 +20156,19 @@ pub const NestedProcSite = struct {
     direct_calls_only: bool = false,
     checked_expr: collections.OptionalId(CIR.Expr.Idx),
     checked_pattern: collections.OptionalId(CIR.Pattern.Idx),
+    /// The procedure's source name (design.md "Procedure Source Names"):
+    /// the name of the nearest enclosing procedure that has a name of its
+    /// own, a dot, and then the binder a local function is declared with or,
+    /// for a lambda bound to no name, `lambda@<line>:<column>` of the lambda.
+    /// A site a defaulted field's expression owns, with no named procedure
+    /// between them, begins with that field's `<type>.<field>` instead.
+    /// `fromTemplates` names every site it records.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 comptime {
     std.debug.assert(@sizeOf(CheckedExhaustivenessSite) == 84);
-    std.debug.assert(@sizeOf(NestedProcSite) == 84);
+    std.debug.assert(@sizeOf(NestedProcSite) == 88);
 }
 
 /// Public `NestedProcSiteTable` declaration.
@@ -20114,6 +20190,7 @@ pub const NestedProcSiteTable = struct {
     pub fn fromTemplates(
         allocator: Allocator,
         owner_artifact: canonical.ArtifactRef,
+        names: *canonical.CanonicalNameStore,
         bodies: *const CheckedBodies,
         default_exprs: []const CIR.Expr.Idx,
         compile_time_roots: *const CompileTimeRootTable,
@@ -20175,6 +20252,8 @@ pub const NestedProcSiteTable = struct {
             builder.beginScan();
             try builder.scanExpr(default, .{ .default_root = default }, false);
         }
+
+        try builder.nameProcedures(names, templates, entry_wrappers, compile_time_roots);
 
         const sites = try builder.sites.toOwnedSlice(allocator);
         errdefer allocator.free(sites);
@@ -20737,6 +20816,31 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.templates.items()[@backingInt(id)];
     }
 
+    /// The name the programmer gave template `id`'s procedure, if it has
+    /// one (design.md "Procedure Source Names"): a promoted local
+    /// procedure's from its entry in `promoted`, and any other template's
+    /// export name. `names` is the module's canonical name store.
+    pub fn sourceName(self: *const CheckedProcedureTemplateTable, names: anytype, id: canonical.CheckedProcedureTemplateId) ?canonical.ExportNameId {
+        const proc_base = names.procBase(self.get(id).proc_base);
+        return switch (proc_base.kind) {
+            .promoted_local => self.promotedEntry(id).source_name.get() orelse
+                checkedArtifactInvariant("a promoted local procedure had no source name", .{}),
+            .checked_source, .hosted_wrapper, .intrinsic_wrapper, .entry_wrapper => proc_base.export_name.get(),
+        };
+    }
+
+    /// Promoted template `id`'s entry in `promoted`, which lists templates
+    /// in ascending order.
+    fn promotedEntry(self: *const CheckedProcedureTemplateTable, id: canonical.CheckedProcedureTemplateId) PromotedProcedureTemplateEntry {
+        const entries = self.promoted.items();
+        const index = std.sort.binarySearch(PromotedProcedureTemplateEntry, entries, id, struct {
+            fn order(target: canonical.CheckedProcedureTemplateId, entry: PromotedProcedureTemplateEntry) std.math.Order {
+                return std.math.order(@backingInt(target), @backingInt(entry.template.template));
+            }
+        }.order) orelse checkedArtifactInvariant("a promoted local procedure's template had no promoted entry", .{});
+        return entries[index];
+    }
+
     pub fn view(self: *const CheckedProcedureTemplateTable) CheckedProcedureTemplateTableView {
         return .{ .templates = self.templates.items() };
     }
@@ -21015,6 +21119,26 @@ const NestedProcSiteBuilder = struct {
     /// Expressions whose whole subtree records nothing
     /// (`skippableInertExprs`), so their subtrees are not scanned.
     inert: ?*const std.DynamicBitSetUnmanaged = null,
+    /// Each lambda or closure a declaration binds to a plain name, by the
+    /// expression, with that binder: the procedure's source name ends in it.
+    named_procs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
+    /// Each promoted local procedure's binder, with the procedure whose body
+    /// declares it: the procedure's source name begins with that one's.
+    promoted_parents: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, SourceNameParent) = .empty,
+    /// Whether the current scan is a hoisted root's entry wrapper's. A
+    /// top-level value that always crashes is evaluated by both a constant's
+    /// root and a hoisted root, so both scans reach its expression; a
+    /// top-level destructure's expression only hoisted roots reach.
+    hoisted_scan: bool = false,
+
+    /// The procedure whose source name a nested procedure's begins with.
+    const SourceNameParent = union(enum) {
+        template: canonical.CheckedProcedureTemplateId,
+        site: u32,
+        /// A defaulted field's expression, which no procedure encloses: the
+        /// name begins with the field's (`nameProcedures`).
+        default_root: CIR.Expr.Idx,
+    };
 
     const LocalProcUse = struct {
         binder: CIR.Pattern.Idx,
@@ -21068,6 +21192,8 @@ const NestedProcSiteBuilder = struct {
         self.selected_procs.deinit(self.allocator);
         self.callee_lookups.deinit(self.allocator);
         self.local_proc_uses.deinit(self.allocator);
+        self.named_procs.deinit(self.allocator);
+        self.promoted_parents.deinit(self.allocator);
         self.work.deinit(self.allocator);
     }
 
@@ -21081,6 +21207,17 @@ const NestedProcSiteBuilder = struct {
     fn beginScan(self: *NestedProcSiteBuilder) void {
         self.current_scan += 1;
         self.current_scope = .root;
+        self.hoisted_scan = false;
+    }
+
+    /// Record that a declaration, `var`, or reassignment binds the lambda or
+    /// closure `expr` to the plain name `pattern`, which its source name
+    /// then ends in.
+    fn recordNamedProc(self: *NestedProcSiteBuilder, pattern: CIR.Pattern.Idx, expr: CIR.Expr.Idx) Allocator.Error!void {
+        const value_kind = self.bodies.exprDataKind(expr);
+        if (value_kind != .lambda and value_kind != .closure) return;
+        // `assign` covers `var` binders as well.
+        if (self.bodies.patternDataKind(pattern) == .assign) try self.named_procs.put(self.allocator, expr, pattern);
     }
 
     fn scanCheckedBody(self: *NestedProcSiteBuilder, root_expr: CIR.Expr.Idx, template: canonical.ProcedureTemplateRef) Allocator.Error!void {
@@ -21090,6 +21227,7 @@ const NestedProcSiteBuilder = struct {
 
     fn scanEntryWrapper(self: *NestedProcSiteBuilder, wrapper: EntryWrapper, root: CompileTimeRoot) Allocator.Error!void {
         self.beginScan();
+        self.hoisted_scan = root.source == .hoisted;
         const parts = root.bodyParts();
         if (parts.expr) |expr| try self.scanExpr(expr, .{ .template = wrapper.template }, false);
         if (parts.pattern) |pattern| try self.scanPattern(pattern, .{ .template = wrapper.template });
@@ -21458,12 +21596,29 @@ const NestedProcSiteBuilder = struct {
         const children = self.beginChildren();
         switch (self.bodies.statementData(statement_id)) {
             .decl => |decl| {
+                try self.recordNamedProc(decl.pattern, decl.expr);
                 try self.pushPattern(decl.pattern, owner);
                 try self.pushExpr(decl.expr, owner);
             },
-            // The promoted procedure's sites belong to its own template.
-            .promoted_proc => {},
+            // The promoted procedure's sites belong to its own template. When
+            // a constant's scan also reaches a hoisted root's declaration, the
+            // procedure or constant that scan reaches it in is its parent.
+            .promoted_proc => |promoted| {
+                const parent: SourceNameParent = if (self.open_sites.getLastOrNull()) |site|
+                    .{ .site = @backingInt(site) }
+                else switch (owner) {
+                    .template => |template| .{ .template = template.template },
+                    .default_root => |root| .{ .default_root = root },
+                };
+                if (!self.hoisted_scan) {
+                    try self.promoted_parents.put(self.allocator, promoted.pattern, parent);
+                } else {
+                    const entry = try self.promoted_parents.getOrPut(self.allocator, promoted.pattern);
+                    if (!entry.found_existing) entry.value_ptr.* = parent;
+                }
+            },
             .var_ => |var_| {
+                try self.recordNamedProc(var_.pattern, var_.expr);
                 try self.pushPattern(var_.pattern, owner);
                 try self.pushExpr(var_.expr, owner);
             },
@@ -21471,6 +21626,7 @@ const NestedProcSiteBuilder = struct {
                 try self.pushPattern(var_.pattern, owner);
             },
             .reassign => |reassign| {
+                try self.recordNamedProc(reassign.pattern, reassign.expr);
                 try self.pushPattern(reassign.pattern, owner);
                 try self.pushExpr(reassign.expr, owner);
             },
@@ -21506,6 +21662,261 @@ const NestedProcSiteBuilder = struct {
             => {},
         }
         self.endChildren(children);
+    }
+
+    /// A procedure `nameProcedures` names (a site, or a template), or the
+    /// defaulted field a parentless site's name begins with, by that field's
+    /// name: `<type>.<field>`.
+    const NamedProc = union(enum) {
+        site: u32,
+        template: u32,
+        default_field: canonical.ExportNameId,
+    };
+
+    /// Give every recorded site, and every promoted local procedure's
+    /// template, its source name (`NestedProcSite.source_name`,
+    /// `PromotedProcedureTemplateEntry.source_name`). A name begins with its
+    /// parent's: the nearest procedure enclosing it that a declaration binds
+    /// to a name, or else its owner's template, or for a defaulted field's
+    /// expression `<type>.<field>`. A site's parent is found from
+    /// its enclosing site's, which is recorded before it. Names are then
+    /// given by walking each unnamed chain up to a named procedure and naming
+    /// it back down, so every parent is named before its children.
+    fn nameProcedures(
+        self: *NestedProcSiteBuilder,
+        names: *canonical.CanonicalNameStore,
+        templates: *CheckedProcedureTemplateTable,
+        entry_wrappers: *const EntryWrapperTable,
+        compile_time_roots: *const CompileTimeRootTable,
+    ) Allocator.Error!void {
+        const template_items = templates.templates.items();
+        const sites = self.sites.items;
+        const site_names = try self.allocator.alloc(?canonical.ExportNameId, sites.len);
+        defer self.allocator.free(site_names);
+        @memset(site_names, null);
+        const template_names = try self.allocator.alloc(?canonical.ExportNameId, template_items.len);
+        defer self.allocator.free(template_names);
+        var named_template_set = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, template_items.len);
+        defer named_template_set.deinit(self.allocator);
+        var promoted_patterns = std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx).empty;
+        defer promoted_patterns.deinit(self.allocator);
+        for (templates.promoted.items()) |entry| try promoted_patterns.put(self.allocator, @backingInt(entry.template.template), entry.pattern);
+        // The entry wrappers of hoisted roots, whose expressions a constant's
+        // scan may also reach (`hoisted_scan`).
+        var hoisted_templates = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, template_items.len);
+        defer hoisted_templates.deinit(self.allocator);
+        for (template_items, 0..) |template, index| {
+            if (promoted_patterns.contains(@intCast(index))) continue;
+            template_names[index] = switch (template.body) {
+                .entry_wrapper => |wrapper| blk: {
+                    const root = compile_time_roots.root(entry_wrappers.get(wrapper).root);
+                    break :blk switch (root.source) {
+                        // A top-level definition's root, named by its binder
+                        // when that is a plain name.
+                        .def => if (root.pattern.get()) |pattern| if (self.bodies.patternDataKind(pattern) == .assign)
+                            try names.internExportName(self.binderText(pattern))
+                        else
+                            null else null,
+                        .hoisted => hoisted: {
+                            hoisted_templates.set(index);
+                            break :hoisted null;
+                        },
+                        .expr, .statement, .required_binding, .literal, .literal_argument => null,
+                    };
+                },
+                .checked_body, .intrinsic_wrapper, .unimplemented => names.procBase(template.proc_base).export_name.get(),
+            };
+            named_template_set.set(index);
+        }
+        const site_in_hoisted_scan = struct {
+            fn check(site: NestedProcSite, hoisted: *const std.DynamicBitSetUnmanaged) bool {
+                return switch (site.owner) {
+                    .template => |template| hoisted.isSet(@backingInt(template.template)),
+                    .default_root => false,
+                };
+            }
+        }.check;
+
+        var default_fields = DefaultFieldNames{};
+        defer default_fields.deinit(self.allocator);
+
+        // Each site's binder, when a declaration binds it to a name, and its
+        // parent.
+        const site_binders = try self.allocator.alloc(?CIR.Pattern.Idx, sites.len);
+        defer self.allocator.free(site_binders);
+        const site_parents = try self.allocator.alloc(?NamedProc, sites.len);
+        defer self.allocator.free(site_parents);
+        for (sites, site_binders, site_parents, 0..) |site, *binder, *parent, index| {
+            const expr = site.checked_expr.get() orelse
+                checkedArtifactInvariant("a nested procedure site had no expression", .{});
+            binder.* = self.named_procs.get(expr);
+            parent.* = if (self.site_parents.items[index].get()) |enclosing|
+                self.namedParentOfSite(@backingInt(enclosing), site_binders, site_parents)
+            else switch (site.owner) {
+                .template => |template| .{ .template = @backingInt(template.template) },
+                .default_root => |root| .{ .default_field = try default_fields.name(self, names, root) },
+            };
+        }
+
+        var chain = std.ArrayList(NamedProc).empty;
+        defer chain.deinit(self.allocator);
+        var text = std.ArrayList(u8).empty;
+        defer text.deinit(self.allocator);
+        for (0..sites.len + template_items.len) |index| {
+            chain.clearRetainingCapacity();
+            var current: ?NamedProc = if (index < sites.len) .{ .site = @intCast(index) } else .{ .template = @intCast(index - sites.len) };
+            while (current) |proc| {
+                const named = switch (proc) {
+                    .site => |site| site_names[site] != null,
+                    .template => |template| named_template_set.isSet(template),
+                    .default_field => true,
+                };
+                if (named) break;
+                try chain.append(self.allocator, proc);
+                current = try self.namedParent(proc, &promoted_patterns, site_binders, site_parents, names, &default_fields);
+            }
+            while (chain.pop()) |proc| {
+                text.clearRetainingCapacity();
+                if (try self.namedParent(proc, &promoted_patterns, site_binders, site_parents, names, &default_fields)) |parent| {
+                    const parent_name = switch (parent) {
+                        .site => |site| site_names[site],
+                        .template => |template| template_names[template],
+                        .default_field => |name| name,
+                    };
+                    if (parent_name) |name| {
+                        try text.appendSlice(self.allocator, names.exportNameText(name));
+                        try text.append(self.allocator, '.');
+                    }
+                }
+                switch (proc) {
+                    .site => |site| {
+                        if (site_binders[site]) |binder| {
+                            try text.appendSlice(self.allocator, self.binderText(binder));
+                        } else {
+                            try self.appendLambdaPosition(&text, sites[site].checked_expr.get().?);
+                        }
+                        site_names[site] = try names.internExportName(text.items);
+                    },
+                    .template => |template| {
+                        try text.appendSlice(self.allocator, self.binderText(promoted_patterns.get(template).?));
+                        template_names[template] = try names.internExportName(text.items);
+                        named_template_set.set(template);
+                    },
+                    .default_field => checkedArtifactInvariant("a defaulted field joined a chain of procedures to name", .{}),
+                }
+            }
+        }
+
+        // A procedure a hoisted root's scan reaches, when a constant's scan
+        // reaches it too (`hoisted_scan`), takes the name that scan gives it.
+        var name_by_expr = std.AutoHashMapUnmanaged(CIR.Expr.Idx, canonical.ExportNameId).empty;
+        defer name_by_expr.deinit(self.allocator);
+        if (hoisted_templates.count() != 0) for (sites, site_names) |site, name| {
+            if (site_in_hoisted_scan(site, &hoisted_templates)) continue;
+            try name_by_expr.put(self.allocator, site.checked_expr.get().?, name.?);
+        };
+        if (hoisted_templates.count() != 0) for (sites, site_names) |site, *name| {
+            if (!site_in_hoisted_scan(site, &hoisted_templates)) continue;
+            if (name_by_expr.get(site.checked_expr.get().?)) |enclosing_name| name.* = enclosing_name;
+        };
+        for (sites, site_names) |*site, name| site.source_name = .of(name.?);
+        for (templates.promoted.items()) |*entry| entry.source_name = .of(template_names[@backingInt(entry.template.template)].?);
+    }
+
+    /// The parent (`nameProcedures`) of a procedure whose nearest enclosing
+    /// site is `site`: that site when a declaration binds it to a name, and
+    /// otherwise that site's own parent.
+    fn namedParentOfSite(_: *const NestedProcSiteBuilder, site: u32, site_binders: []const ?CIR.Pattern.Idx, site_parents: []const ?NamedProc) ?NamedProc {
+        return if (site_binders[site] != null) .{ .site = site } else site_parents[site];
+    }
+
+    /// `proc`'s parent (`nameProcedures`), or null when it has none: a
+    /// template other than a promoted local procedure's, or a defaulted
+    /// field.
+    fn namedParent(
+        self: *const NestedProcSiteBuilder,
+        proc: NamedProc,
+        promoted_patterns: *const std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx),
+        site_binders: []const ?CIR.Pattern.Idx,
+        site_parents: []const ?NamedProc,
+        names: *canonical.CanonicalNameStore,
+        default_fields: *DefaultFieldNames,
+    ) Allocator.Error!?NamedProc {
+        return switch (proc) {
+            .site => |site| site_parents[site],
+            .template => |template| {
+                const binder = promoted_patterns.get(template) orelse return null;
+                const declared_in = self.promoted_parents.get(binder) orelse
+                    checkedArtifactInvariant("a promoted local procedure's declaration was never scanned", .{});
+                return switch (declared_in) {
+                    .site => |site| self.namedParentOfSite(site, site_binders, site_parents),
+                    .template => |owner| .{ .template = @backingInt(owner) },
+                    .default_root => |root| .{ .default_field = try default_fields.name(self, names, root) },
+                };
+            },
+            .default_field => null,
+        };
+    }
+
+    /// Each defaulted field's name, `<type>.<field>`, by its default
+    /// expression, for the names of the procedures in that expression. The
+    /// module's nominal declarations are read the first time a name is
+    /// needed, and each name is interned the first time it is needed.
+    const DefaultFieldNames = struct {
+        fields: ?std.AutoHashMapUnmanaged(CIR.Expr.Idx, can.default_omissions.DefaultedField) = null,
+        interned: std.AutoHashMapUnmanaged(CIR.Expr.Idx, canonical.ExportNameId) = .empty,
+
+        fn deinit(self: *DefaultFieldNames, allocator: Allocator) void {
+            if (self.fields) |*fields| fields.deinit(allocator);
+            self.interned.deinit(allocator);
+        }
+
+        fn name(
+            self: *DefaultFieldNames,
+            builder: *const NestedProcSiteBuilder,
+            names: *canonical.CanonicalNameStore,
+            default: CIR.Expr.Idx,
+        ) Allocator.Error!canonical.ExportNameId {
+            const env = builder.bodies.env;
+            if (self.interned.get(default)) |interned| return interned;
+            if (self.fields == null) self.fields = try can.default_omissions.defaultedFields(builder.allocator, env);
+            const field = self.fields.?.get(default) orelse
+                checkedArtifactInvariant("a defaulted field's expression belonged to no nominal declaration's field", .{});
+            var text = std.ArrayList(u8).empty;
+            defer text.deinit(builder.allocator);
+            try text.print(builder.allocator, "{s}.{s}", .{ env.common.idents.getText(field.type_name), env.common.idents.getText(field.field_name) });
+            const interned = try names.internExportName(text.items);
+            try self.interned.put(builder.allocator, default, interned);
+            return interned;
+        }
+    };
+
+    fn binderText(self: *const NestedProcSiteBuilder, binder: CIR.Pattern.Idx) []const u8 {
+        const pattern = self.bodies.env.store.getPattern(binder);
+        const ident = if (pattern == .assign)
+            pattern.assign.ident
+        else if (pattern == .var_assign)
+            pattern.var_assign.ident
+        else
+            checkedArtifactInvariant("a named procedure's binder was not a plain name", .{});
+        return self.bodies.env.common.idents.getText(ident);
+    }
+
+    /// Append `lambda@<line>:<column>` (both counted from 1) for the lambda
+    /// at `expr`, or `lambda` alone when it is in staged wiring rather than
+    /// the user's source.
+    fn appendLambdaPosition(self: *const NestedProcSiteBuilder, text: *std.ArrayList(u8), expr: CIR.Expr.Idx) Allocator.Error!void {
+        try text.appendSlice(self.allocator, "lambda");
+        const env = self.bodies.env;
+        const line_starts = env.common.getLineStartsAll();
+        const region = self.bodies.exprRegion(expr);
+        if (line_starts.len == 0 or region.isEmpty()) return;
+        const offset = region.start.offset;
+        const line = base.RegionInfo.lineIdx(line_starts, offset);
+        const column = base.RegionInfo.columnIdx(line_starts, line, offset) catch
+            checkedArtifactInvariant("a lambda's region resolved to an invalid line and column", .{});
+        const user_line = if (env.staged_source_map) |map| map.userLineIdx(line, offset) orelse return else line;
+        try text.print(self.allocator, "@{d}:{d}", .{ user_line + 1, column + 1 });
     }
 
     /// Enter the body of the site `addSite` just recorded.
@@ -24898,33 +25309,43 @@ fn publishLiteralArgumentRoots(
         try collector.nodes(node, null, module.def(target.def_idx).expr.idx);
     }
 
-    // The platform's invocation of each app procedure that satisfies a
-    // requirement instantiates the procedure's scheme at the types checking
+    // The platform's invocation of each app binding that satisfies a
+    // requirement instantiates the binding's scheme at the types checking
     // solved for it.
     for (requirement_solutions, requirement_root_substs) |solution, subst| {
-        if (solution.outcome != .success or !solution.is_function) continue;
+        if (solution.outcome != .success) continue;
         const top_level = top_level_values.lookupByDef(solution.def) orelse continue;
-        const binding = switch (top_level.value) {
-            .procedure_binding => |binding| binding,
-            .const_ref => continue,
-        };
-        const body = top_level_procedure_bindings.get(binding).body;
-        const template = switch (body) {
-            .direct_template => |direct| switch (direct.template) {
-                .checked => |template| template,
-                .lifted, .synthetic => continue,
+        const template: canonical.ProcedureTemplateRef, const invokes: PlatformRequirementEdge.Invoked = switch (top_level.value) {
+            .procedure_binding => |binding| switch (top_level_procedure_bindings.get(binding).body) {
+                .direct_template => |direct| switch (direct.template) {
+                    .checked => |template| .{ template, .procedure },
+                    .lifted, .synthetic => continue,
+                },
+                // A binding that is not itself a procedure (`main! = run!`)
+                // is invoked through its entry wrapper, whose scheme is the
+                // binding's.
+                .callable_eval_template => |id| .{ (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template, .entry_wrapper },
+                .checked_error => continue,
             },
-            // A binding that is not itself a procedure (`main! = run!`) is
-            // invoked through its entry wrapper, whose scheme is the
-            // binding's.
-            .callable_eval_template => |id| (wrappers.lookupByRoot(callable_eval_templates.get(id).root) orelse continue).template,
-            .checked_error => continue,
+            // A required value (design.md "Platform-Required Values") is
+            // read through its entry wrapper too: its type can name a
+            // variable nothing in the app pins, which the wrapper's scheme
+            // quantifies, so the platform's read supplies the wrapper's
+            // literal arguments at the solved requirement.
+            .const_ref => |const_ref| blk: {
+                const pattern = switch (const_ref.owner) {
+                    .top_level_binding => |top_level_binding| top_level_binding.pattern,
+                    .hoisted_root => checkedArtifactInvariant("a platform requirement's value is a hoisted constant", .{}),
+                };
+                const root = roots.lookupIdByPattern(pattern) orelse continue;
+                break :blk .{ (wrappers.lookupByRoot(root) orelse continue).template, .entry_wrapper };
+            },
         };
         try collector.add(.{
             .key = .{ .requirement = .{
                 .requires_idx = solution.requires_idx,
                 .template = template.template,
-                .invokes = if (body == .callable_eval_template) .entry_wrapper else .procedure,
+                .invokes = invokes,
             } },
             .callee = .{ .template = template },
             .subst = plans.site_substitutions.items()[subst.start..][0..subst.len],
@@ -24971,7 +25392,7 @@ fn publishLiteralArgumentRoots(
             switch (ref) {
                 .template => |tref| {
                     if (tref.artifact.eql(owner)) {
-                        const template = templates_.templates.items()[@backingInt(tref.template)];
+                        const template = &templates_.templates.items()[@backingInt(tref.template)];
                         const key: SchemeKey = .{ .template = @backingInt(tref.template) };
                         return .{
                             .key = key,
@@ -24982,7 +25403,7 @@ fn publishLiteralArgumentRoots(
                     }
                     const view = views.viewForKey(tref.artifact) orelse return null;
                     const table = view.checked_procedure_templates;
-                    const template = table.get(tref.template);
+                    const template = &table.templates.items()[@backingInt(tref.template)];
                     return .{
                         .key = null,
                         .obligations = table.literal_requirements_pool.items()[template.literal_requirements.start..][0..template.literal_requirements.len],
@@ -24991,7 +25412,7 @@ fn publishLiteralArgumentRoots(
                     };
                 },
                 .scope => |id| {
-                    const scope = templates_.dispatch_scopes.items()[@backingInt(id)];
+                    const scope = &templates_.dispatch_scopes.items()[@backingInt(id)];
                     const key: SchemeKey = .{ .scope = @backingInt(id) };
                     return .{
                         .key = key,
@@ -25039,7 +25460,7 @@ fn publishLiteralArgumentRoots(
     // Edges are visited in rounds, each in edge order: an edge whose callee
     // grows is revisited later in the same round when it comes after the
     // edge that grew it, and in the next round otherwise. The first round
-    // visits every edge.
+    // visits every edge, so it walks the list and queues nothing.
     const EdgeOrder = struct {
         fn order(_: void, a: u32, b: u32) std.math.Order {
             return std.math.order(a, b);
@@ -25053,9 +25474,12 @@ fn publishLiteralArgumentRoots(
     defer in_this_round.deinit(allocator);
     var in_next_round = try std.DynamicBitSetUnmanaged.initEmpty(allocator, edges.items.len);
     defer in_next_round.deinit(allocator);
-    for (0..edges.items.len) |edge_index| try this_round.push(allocator, @intCast(edge_index));
+    var first_round_visited: u32 = 0;
     while (true) {
-        const edge_index = this_round.pop() orelse {
+        const edge_index = if (first_round_visited < edges.items.len) index: {
+            defer first_round_visited += 1;
+            break :index first_round_visited;
+        } else this_round.pop() orelse {
             if (next_round.items.len == 0) break;
             for (next_round.items) |next| {
                 in_next_round.unset(next);
@@ -25067,7 +25491,7 @@ fn publishLiteralArgumentRoots(
         };
         in_this_round.unset(edge_index);
         {
-            const edge = edges.items[edge_index];
+            const edge = &edges.items[edge_index];
             const args = &edge_args.items[edge_index];
             const callee = resolveCallee(edge.callee, owner_artifact, templates, &scope_states, import_views) orelse continue;
             if (args.items.len >= callee.obligations.len) continue;
@@ -25332,10 +25756,7 @@ fn publishLiteralArgumentRoots(
                 });
                 if (arg == .root) {
                     const id: ComptimeRootId = @fromBackingInt(@intCast(@as(u32, @intCast(first_root + arg.root))));
-                    for (holders.items) |template_index| {
-                        const list = &demand[template_index];
-                        if (!sliceContains(ComptimeRootId, list.items, id)) try list.append(allocator, id);
-                    }
+                    for (holders.items) |template_index| try demand[template_index].append(allocator, id);
                 }
             }
             const entry: LiteralEdgeEntry = .{
@@ -25372,7 +25793,10 @@ fn publishLiteralArgumentRoots(
         for (templates.templates.items()[0..template_count], demand) |*template, list| {
             const start: u32 = @intCast(demand_pool.items.len);
             std.sort.pdq(ComptimeRootId, list.items, {}, comptimeRootIdLessThan);
-            try demand_pool.appendSlice(allocator, list.items);
+            // Several edges of one template can supply one root.
+            for (list.items, 0..) |id, index| {
+                if (index == 0 or id != list.items[index - 1]) try demand_pool.append(allocator, id);
+            }
             template.literal_argument_demand = .{ .start = start, .len = @intCast(demand_pool.items.len - start) };
         }
         templates.literal_argument_demand_pool.deinit(allocator);
@@ -27766,7 +28190,7 @@ pub const LiteralEdge = union(enum(u8)) {
     use: CIR.Expr.Idx,
     /// Each root matching the same lookup instantiates it at its own types.
     pattern_base: ComptimeRootId,
-    /// The platform's invocation of the app procedure that satisfies a
+    /// The platform's invocation of the app binding that satisfies a
     /// requirement, which the app's checking instantiated
     /// (`PlatformRequirementSolution`).
     requirement: PlatformRequirementEdge,
@@ -27809,7 +28233,8 @@ pub const PlatformRequirementEdge = struct {
     pub const Invoked = enum(u32) {
         /// The binding is the procedure.
         procedure,
-        /// The binding is a value (`main! = run!`) and `template` is its
+        /// The binding is a value (`main! = run!`, or a required value such as
+        /// `view = { f: |m| ... }`) and `template` is its
         /// entry wrapper, which takes no arguments and returns the value.
         entry_wrapper,
     };
@@ -40359,6 +40784,7 @@ pub fn publishFromTypedModule(
     var nested_proc_sites = try NestedProcSiteTable.fromTemplates(
         allocator,
         owner_artifact,
+        &canonical_names,
         &publicationBodies(module_env, &canonical_names, &checked_type_publication, analyses, resolved_tables),
         default_exprs,
         &compile_time_roots,
@@ -40611,12 +41037,14 @@ pub fn publishFromTypedModule(
         artifact.evaluation_state = .finalized;
         try artifact.verifyComplete();
     }
-    // The key slots keep every key publication computed. The writers'
+    // The module keeps every key publication computed. The writers'
     // descriptions only share work between computations, so they are not
     // kept alive for the rest of the build; a later request starts a fresh
     // writer.
     sealed_keys.releaseWriter();
     if (artifact.checked_types.synthesized_keys) |keys| keys.releaseWriter();
+    // Only publication walks the source types to mark what it reaches.
+    artifact.checked_types.releaseReachScratch(allocator);
     analyses_owned = false;
     clock.lap(.finish);
     return artifact;
@@ -42528,8 +42956,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x88, 0xAC, 0xF4, 0x0B, 0x49, 0x3A, 0xDC, 0x68, 0xBC, 0x52, 0x30, 0xC5, 0xD6, 0x48, 0xE9, 0xDD,
-        0x3A, 0xC8, 0xFA, 0x17, 0xA4, 0x9B, 0xEF, 0xB9, 0xEC, 0xC7, 0x80, 0x86, 0x91, 0x05, 0x1B, 0x6D,
+        0xC8, 0x8B, 0x0A, 0x5F, 0xA6, 0x19, 0xA3, 0xA3, 0xA1, 0xC2, 0xAF, 0x12, 0x3D, 0x32, 0x7E, 0xA1,
+        0x3A, 0xE3, 0xB4, 0xCF, 0x73, 0xA2, 0x41, 0xA9, 0x6E, 0x8A, 0x58, 0x7F, 0x80, 0x99, 0x03, 0xA2,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
