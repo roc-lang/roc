@@ -720,6 +720,11 @@ rejected_dispatch_derived: bool = false,
 nested_schemes: NestedSchemes = .{},
 /// The schemes a retirement looks at, by index.
 scratch_retiring_schemes: std.ArrayListUnmanaged(u32) = .empty,
+/// Where the requirements of the scheme a loop adds to are in its list.
+scheme_requirement_positions: SchemeRequirementPositions = .{},
+/// The pattern node of each literal pattern's conversion callable, which is the
+/// literal's stable identity.
+pattern_literals: std.AutoHashMapUnmanaged(Var, CIR.Node.Idx) = .empty,
 /// How many schemes and requirements retirements have looked at.
 test_scheme_retirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// The context each waiting obligation was last re-deferred in (see
@@ -2212,6 +2217,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .rejected_dispatch_derived = .keyed,
     .nested_schemes = .frame_partitioned,
     .scratch_retiring_schemes = .scratch,
+    .scheme_requirement_positions = .scratch,
+    .pattern_literals = .keyed,
     .test_scheme_retirement_visits = .scratch,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
@@ -16727,6 +16734,7 @@ fn mkFlexWithFromNumeralConstraint(
 
     if (source_node) |node_idx| {
         try self.cir.recordNumeralDispatchPlan(node_idx, flex_var, fn_var, pattern_failure_owner);
+        if (pattern_failure_owner != null) try self.notePatternLiteral(node_idx, fn_var);
     }
     try self.recordOpenLiteralVar(flex_var, constraint_range, occurrence_failure_expr);
 
@@ -16789,6 +16797,7 @@ fn mkFlexWithFromQuoteConstraint(
     const fn_var = try self.freshFromContent(func_content, env, region);
     if (source_node) |node_idx| {
         try self.cir.recordQuoteDispatchPlan(node_idx, flex_var, fn_var, pattern_failure_owner);
+        if (pattern_failure_owner != null) try self.notePatternLiteral(node_idx, fn_var);
     }
 
     const constraint = types_mod.StaticDispatchConstraint{
@@ -21914,14 +21923,17 @@ fn literalPatternFailureExprForConstraint(
 ) ?CIR.Expr.Idx {
     const literal_kind = constraint.origin.literalKind() orelse return null;
     if (literal_kind == .interpolation) return null;
-    for (self.cir.store.literalDispatchPlans()) |plan| {
-        if (!literalDispatchPlanMatchesConstraint(plan, constraint)) continue;
-        const node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(plan.node_idx));
-        if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) continue;
-        const raw = plan.patternFailureOwner(&self.cir.store) orelse continue;
-        return self.literalFailureOwnerExpr(@fromBackingInt(@intCast(raw)));
-    }
-    return null;
+    const node_idx = self.pattern_literals.get(constraint.fn_var) orelse return null;
+    if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) return null;
+    const plan = self.cir.store.literalDispatchPlanForNode(node_idx) orelse return null;
+    if (!literalDispatchPlanMatchesConstraint(plan, constraint)) return null;
+    const raw = plan.patternFailureOwner(&self.cir.store) orelse return null;
+    return self.literalFailureOwnerExpr(@fromBackingInt(@intCast(raw)));
+}
+
+fn notePatternLiteral(self: *Self, node_idx: CIR.Node.Idx, fn_var: Var) Allocator.Error!void {
+    if (isExprNodeTag(self.cir.store.nodes.get(node_idx).tag)) return;
+    try self.pattern_literals.put(self.gpa, fn_var, node_idx);
 }
 
 /// The source occurrences of rejected literal relations, collected before
@@ -22070,16 +22082,6 @@ fn literalDispatchPlanKindForFn(self: *Self, fn_var: Var) ?LiteralDispatchPlan.K
     return null;
 }
 
-fn deferredConstraintFailureExpr(self: *Self, deferred: DeferredConstraintCheck) ?CIR.Expr.Idx {
-    if (deferred.failure_expr.get()) |raw| return @fromBackingInt(@intCast(raw));
-
-    for (self.types.sliceStaticDispatchConstraints(deferred.constraints)) |constraint| {
-        if (constraint.origin.literalKind() == null) continue;
-        if (self.literalPatternFailureExprForConstraint(constraint)) |expr_idx| return expr_idx;
-    }
-    return null;
-}
-
 /// The failure expression `constraint` resolves under (`dispatchSiteOf`):
 /// none for an expression's own dispatch, which reports at its own provenance
 /// and poisons its expression exactly as when the expression queues it
@@ -22120,6 +22122,9 @@ const DeferredEntryOwnership = struct {
     children_start: usize,
     /// The dispatch site of the constraint being resolved, if it has one.
     site: ?DispatchSite = null,
+    /// The part of the entry's constraints that holds every literal conversion,
+    /// once something asked for it.
+    literals: ?StaticDispatchConstraint.SafeList.Range = null,
 };
 
 /// Make `constraint` the one its entry is resolving, returning the failure
@@ -22172,8 +22177,8 @@ fn passOnDeferredEntryFailureExpr(self: *Self, env: *Env, ownership: *DeferredEn
     if (queued > ownership.children_start) {
         const failure_expr: StaticDispatchConstraint.Provenance.OptExprIdx = if (ownership.site) |site| switch (site.kind) {
             .own, .own_derived, .loop_derived => if (siteFailureExpr(site, ownership.entry)) |expr| .some(@backingInt(expr)) else .none,
-            .use_owned => self.deferredEntryChildFailureExpr(ownership.entry),
-        } else self.deferredEntryChildFailureExpr(ownership.entry);
+            .use_owned => self.deferredEntryChildFailureExpr(ownership),
+        } else self.deferredEntryChildFailureExpr(ownership);
         inheritDeferredConstraintFailureExpr(env, ownership.children_start, failure_expr);
     }
     ownership.children_start = queued;
@@ -22181,9 +22186,28 @@ fn passOnDeferredEntryFailureExpr(self: *Self, env: *Env, ownership: *DeferredEn
 
 /// The failure expression the obligations an entry's own resolution queues
 /// inherit from it.
-fn deferredEntryChildFailureExpr(self: *Self, entry: DeferredConstraintCheck) StaticDispatchConstraint.Provenance.OptExprIdx {
-    const expr_idx = self.deferredConstraintFailureExpr(entry) orelse return .none;
-    return .some(@backingInt(expr_idx));
+fn deferredEntryChildFailureExpr(self: *Self, ownership: *DeferredEntryOwnership) StaticDispatchConstraint.Provenance.OptExprIdx {
+    if (ownership.entry.failure_expr != .none) return ownership.entry.failure_expr;
+    const literals = ownership.literals orelse literals: {
+        const range = ownership.entry.constraints;
+        var first: u32 = range.count;
+        var end: u32 = range.count;
+        for (self.types.sliceStaticDispatchConstraints(range), 0..) |constraint, index| {
+            if (constraint.origin.literalKind() == null) continue;
+            first = @min(first, @as(u32, @intCast(index)));
+            end = @intCast(index + 1);
+        }
+        const found: StaticDispatchConstraint.SafeList.Range = .{
+            .start = @fromBackingInt(@backingInt(range.start) + first),
+            .count = @intCast(end - first),
+        };
+        ownership.literals = found;
+        break :literals found;
+    };
+    for (self.types.sliceStaticDispatchConstraints(literals)) |constraint| {
+        if (self.literalPatternFailureExprForConstraint(constraint)) |expr_idx| return .some(@backingInt(expr_idx));
+    }
+    return .none;
 }
 
 fn inheritDeferredConstraintFailureExpr(
@@ -46891,6 +46915,7 @@ fn copyImportedBindingSchemeCodecRequirements(
     if (source_requirements.len == 0) return;
 
     const scheme_idx = try self.ensureTypeScheme(copied_scheme_root, .generalized);
+    self.scheme_requirement_positions.begin();
     const first_new_var: usize = @intCast(self.types.len());
     for (source_requirements) |source_requirement| {
         const source_constraint = source.store().getStaticDispatchConstraintAt(source_requirement.constraint_index);
@@ -46931,7 +46956,7 @@ fn copyImportedBindingSchemeCodecRequirements(
         // records its destination use expression separately as `failure_expr`.
         constraint.provenance = .{};
 
-        if (self.typeSchemeHasRequirement(scheme_idx, receiver_var, constraint)) continue;
+        if (try self.typeSchemeRequirementIndex(scheme_idx, receiver_var, constraint) != null) continue;
         try self.addSchemeRequirement(scheme_idx, .{
             .receiver_var = receiver_var,
             .constraint = constraint,
@@ -52287,30 +52312,54 @@ fn removeTypeSchemeAt(self: *Self, scheme_idx: usize) void {
     }
 }
 
+/// The position of each relation of one scheme in its requirement list, for a
+/// loop that adds to the scheme and joins no types meanwhile.
+const SchemeRequirementPositions = struct {
+    by_relation: std.AutoHashMapUnmanaged(Relation, u32) = .empty,
+    /// How many of the scheme's requirements are in `by_relation`.
+    known: usize = 0,
+
+    const Relation = struct { receiver_root: Var, fn_root: Var, fn_name: Ident.Idx };
+
+    pub fn deinit(self: *SchemeRequirementPositions, gpa: Allocator) void {
+        self.by_relation.deinit(gpa);
+    }
+
+    fn begin(self: *SchemeRequirementPositions) void {
+        self.by_relation.clearRetainingCapacity();
+        self.known = 0;
+    }
+
+    fn relationOf(types: *const types_mod.Store, receiver_var: Var, constraint: StaticDispatchConstraint) Relation {
+        return .{
+            .receiver_root = types.resolveVar(receiver_var).var_,
+            .fn_root = types.resolveVar(constraint.fn_var).var_,
+            .fn_name = constraint.fn_name,
+        };
+    }
+};
+
+/// Where the scheme that `scheme_requirement_positions` began for holds the
+/// relation of `constraint` on `receiver_var`.
 fn typeSchemeRequirementIndex(
     self: *Self,
     scheme_idx: usize,
     receiver_var: Var,
     constraint: StaticDispatchConstraint,
-) ?usize {
-    const receiver_root = self.types.resolveVar(receiver_var).var_;
-    const fn_root = self.types.resolveVar(constraint.fn_var).var_;
-    for (self.type_schemes.items[scheme_idx].dispatch_requirements.items, 0..) |existing, requirement_idx| {
-        if (!self.types.classHasRoot(existing.receiver_var, receiver_root)) continue;
-        if (!self.types.callableHasRoot(existing.constraint.fn_var, fn_root)) continue;
-        if (!existing.constraint.fn_name.eql(constraint.fn_name)) continue;
-        return requirement_idx;
+) Allocator.Error!?usize {
+    const positions = &self.scheme_requirement_positions;
+    const requirements = self.type_schemes.items[scheme_idx].dispatch_requirements.items;
+    for (requirements[positions.known..], positions.known..) |requirement, index| {
+        const known = try positions.by_relation.getOrPut(self.gpa, SchemeRequirementPositions.relationOf(self.types, requirement.receiver_var, requirement.constraint));
+        if (!known.found_existing) known.value_ptr.* = @intCast(index);
     }
-    return null;
-}
-
-fn typeSchemeHasRequirement(
-    self: *Self,
-    scheme_idx: usize,
-    receiver_var: Var,
-    constraint: StaticDispatchConstraint,
-) bool {
-    return self.typeSchemeRequirementIndex(scheme_idx, receiver_var, constraint) != null;
+    positions.known = requirements.len;
+    const found = positions.by_relation.get(SchemeRequirementPositions.relationOf(self.types, receiver_var, constraint)) orelse return null;
+    if (builtin.mode == .debug) {
+        const requirement = requirements[found];
+        std.debug.assert(self.types.sameClass(requirement.receiver_var, receiver_var) and self.types.sameCallable(requirement.constraint.fn_var, constraint.fn_var));
+    }
+    return found;
 }
 
 const GeneralizedSchemeRequirementKey = struct {
@@ -54488,6 +54537,7 @@ fn captureSchemeDispatchRequirements(
         // Undecided candidates are relinked, in order, into the owner's
         // remaining chain.
         var undecided: ?SchemeRequirementCandidateChain = null;
+        self.scheme_requirement_positions.begin();
         var next_candidate: collections.OptionalU32 = .some(owner_chain.first);
         while (next_candidate.get()) |candidate_idx| {
             const candidate = self.scheme_requirement_candidates.items[candidate_idx];
@@ -54585,7 +54635,7 @@ fn captureSchemeDispatchRequirements(
             // Empty schemes have no semantic meaning and only add hot-path
             // lookup state.
             const scheme_idx = if (self.typeSchemeIndexForRoot(root.owner)) |existing_scheme_idx| blk: {
-                if (self.typeSchemeRequirementIndex(existing_scheme_idx, candidate.receiver_var, candidate.constraint)) |requirement_idx| {
+                if (try self.typeSchemeRequirementIndex(existing_scheme_idx, candidate.receiver_var, candidate.constraint)) |requirement_idx| {
                     const existing = &self.type_schemes.items[existing_scheme_idx].dispatch_requirements.items[requirement_idx];
                     existing.deferred_generated_codec = existing.deferred_generated_codec or scheme_codec;
                     existing.pristine_codec_is_scheme_only = existing.pristine_codec_is_scheme_only or unresolved_codec;
@@ -54690,6 +54740,7 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
     defer held.deinit(self.gpa);
     for (roots) |root| {
         @memset(needed, false);
+        self.scheme_requirement_positions.begin();
         held.clearRetainingCapacity();
         if (self.typeSchemeIndexForRoot(root.owner)) |scheme_idx| {
             for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |requirement| {
@@ -54707,7 +54758,7 @@ fn shareGroupSchemeDispatchRequirements(self: *Self, roots: []const BoundaryRoot
             const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse try self.ensureTypeScheme(root.owner, env.rank());
             const callable = try held.getOrPut(self.gpa, self.types.resolveVar(item.requirement.constraint.fn_var).var_);
             if (callable.found_existing and
-                self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
+                try self.typeSchemeRequirementIndex(scheme_idx, item.requirement.receiver_var, item.requirement.constraint) != null) continue;
             try self.addSchemeRequirement(scheme_idx, item.requirement);
         }
     }
@@ -64095,7 +64146,7 @@ inline fn processDeferredDispatchEntryRelations(
         self.passOnDeferredEntryFailureExpr(env, &ownership);
         drain.stopped_children = .{
             .start = ownership.children_start,
-            .failure_expr = self.deferredEntryChildFailureExpr(ownership.entry),
+            .failure_expr = self.deferredEntryChildFailureExpr(&ownership),
         };
         return .stopped;
     }
