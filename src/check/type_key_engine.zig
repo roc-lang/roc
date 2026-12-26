@@ -1537,15 +1537,15 @@ pub fn Engine(comptime Adapter: type) type {
             if (self.placements.items.len == 0) return null;
             const root = self.maps.nodes.items[order.root.get().?];
             const index = self.maps.get(state.order, root.key) orelse return null;
-            const base = index -% (root.value +% order.delta);
+            const placed_at = index -% (root.value +% order.delta);
             // Each placement's base is past every earlier one's.
-            const found = std.sort.binarySearch(Placement, self.placements.items, base, struct {
+            const found = std.sort.binarySearch(Placement, self.placements.items, placed_at, struct {
                 fn compare(sought: u32, placement: Placement) std.math.Order {
                     return std.math.order(sought, placement.base);
                 }
             }.compare) orelse return null;
             if (!std.meta.eql(self.placements.items[found].order, order)) return null;
-            return state.defined - base;
+            return state.defined - placed_at;
         }
 
         /// Call only while the owning writer is idle or locked. Counts owned
