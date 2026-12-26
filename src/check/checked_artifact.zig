@@ -453,7 +453,7 @@ fn hashCheckingContextIdentity(identity: CheckingContextIdentity) [32]u8 {
 
 /// The digest of the checking inputs of a module that its imports' and its
 /// app pairing's implementations do not reach: its imports' names, explicit
-/// root requests, validation mode and platform requirement context.
+/// root requests, validation mode, module role and platform requirement context.
 pub fn checkingContextPolicyHash(identity: CheckingContextIdentity) [32]u8 {
     var hasher = base.Sha256.init(.{});
     hashCheckingContextPolicy(&hasher, identity, false);
@@ -491,6 +491,7 @@ fn hashCheckingContextPolicy(hasher: *base.Sha256, identity: CheckingContextIden
         hashExplicitRootRequestInput(hasher, root);
     }
     hashByteSlice(hasher, @tagName(identity.validation));
+    hashByteSlice(hasher, @tagName(identity.module_role));
 }
 
 fn hashExplicitRootRequestInput(
@@ -567,6 +568,10 @@ pub const CheckingContextIdentity = struct {
     /// same source that disagree here produce different checked output and
     /// must not share a cache entry.
     validation: can.Can.Validation = .checking,
+    /// The module's role. Canonicalization leaves a dependency's top-level
+    /// `expect`s out of the module, so a dependency and the developer's own
+    /// copy of the same source produce different checked output.
+    module_role: can.ModuleEnv.ModuleRole = .user,
 
     pub const Serialized = extern struct {
         imports: SerializedSlice(ImportIdentity) = .{},
@@ -574,6 +579,7 @@ pub const CheckingContextIdentity = struct {
         platform_requirement_context: artifact_serialize.SerializedOptional(PlatformRequirementContextKey) = .{},
         platform_app_relation: artifact_serialize.SerializedOptional(PlatformAppRelationKey) = .{},
         validation: artifact_serialize.SerializedScalar(can.Can.Validation, .checking) = .{},
+        module_role: artifact_serialize.SerializedScalar(can.ModuleEnv.ModuleRole, .user) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(CheckingContextIdentity, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -612,6 +618,7 @@ pub const CheckingContextIdentity = struct {
             .platform_app_relation = platform_app_relation,
             .explicit_roots = .fromOwnedSlice(roots),
             .validation = validation,
+            .module_role = module_env.module_role,
         };
     }
 
@@ -16314,14 +16321,19 @@ const EvidencePass = struct {
     /// expression, which the root of every name the destructure binds shares,
     /// so that body's evidence resolves against no one name's params: a
     /// requirement the root's instantiation fixes resolves as an unpinned one
-    /// does at that read.
+    /// does at that read. A valueless binding's own root likewise shares its
+    /// body with the valueless-binding root, the only one of the two that
+    /// runs, which takes no params.
     fn templateChainLevel(
         self: *EvidencePass,
         template: CheckedProcedureTemplate,
         template_defs: *const collections.DenseMap(u32, Var),
     ) Allocator.Error!ChainLevel {
         switch (template.body) {
-            .entry_wrapper => |wrapper_id| if (self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root).source_pattern != .none) return .empty,
+            .entry_wrapper => |wrapper_id| {
+                const root = self.compile_time_roots.root(self.entry_wrappers.get(wrapper_id).root);
+                if (root.source_pattern != .none or root.completion == .valueless) return .empty;
+            },
             .checked_body, .intrinsic_wrapper, .unimplemented => {},
         }
         const scheme_var = self.templateEvidenceSchemeVar(template, template_defs) orelse return .empty;
@@ -25256,31 +25268,25 @@ fn publishLiteralArgumentRoots(
     const PolymorphicConstant = struct { template: u32, requirement: u32, root: ComptimeRootId, ty: CheckedTypeId, owner_expr: CIR.Expr.Idx };
     var polymorphic_constants = std.ArrayListUnmanaged(PolymorphicConstant).empty;
     defer polymorphic_constants.deinit(allocator);
-    // An unannotated top-level value that always crashes binds nothing: its
-    // valueless-binding root is the one evaluation of its right-hand side,
-    // so the value has no instance to evaluate.
-    var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-    defer valueless_bindings.deinit(allocator);
-    for (roots.roots.items()) |root| {
-        const body = root.hoisted_body orelse continue;
-        if (body == .valueless_binding) try valueless_bindings.put(allocator, body.valueless_binding, {});
-    }
-    // The entry wrappers of valueless bindings' constant roots, in template
-    // order. Such a root is never requested, so its wrapper's body is never
-    // lowered: the right-hand side's one evaluation is its valueless-binding
-    // root, whose wrapper holds the right-hand side's edges at that root's
-    // closed instance. The constant's wrapper quantifies the right-hand
-    // side's variables, so holding the same edges would forward their
-    // literal arguments to a scheme no caller instantiates.
+    // The entry wrappers of valueless bindings' own roots
+    // (`CompileTimeRootCompletion.valueless`), in template order. Such a root
+    // is never requested, so its wrapper's body is never lowered and the
+    // binding has no instance to evaluate: the right-hand side's one
+    // evaluation is its valueless-binding root, whose wrapper holds the
+    // right-hand side's edges at that root's closed instance. The binding's
+    // wrapper quantifies the right-hand side's variables, so holding the same
+    // edges would forward their literal arguments to a scheme no caller
+    // instantiates.
     var valueless_wrappers = std.ArrayListUnmanaged(u32).empty;
     defer valueless_wrappers.deinit(allocator);
     for (roots.roots.items()) |root| {
+        if (root.completion == .valueless) {
+            const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's own root has no entry wrapper", .{});
+            if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
+            continue;
+        }
         switch (root.kind) {
-            .constant => if (root.pattern.get()) |pattern| if (valueless_bindings.contains(pattern)) {
-                const wrapper = wrappers.lookupByRoot(root.id) orelse checkedArtifactInvariant("a valueless binding's constant root has no entry wrapper", .{});
-                if (wrapper.template.artifact.eql(owner_artifact)) try valueless_wrappers.append(allocator, @backingInt(wrapper.template.template));
-                continue;
-            },
+            .constant => {},
             .callable_binding => if (callableEvalTemplateIsAlias(callable_eval_templates, root.id)) continue,
             // A hoisted constant is a local value binding, which is weak
             // (design.md "Value Bindings Generalize By Expression"): every
@@ -29112,6 +29118,12 @@ pub const CompileTimeRootCompletion = enum(u8) {
     /// The root's checked expression is in value form: the checked-value
     /// writer stores it from the expression, and nothing runs.
     write_value,
+    /// Nothing completes the root. It is the own root of a top-level binding
+    /// that always crashes, which binds nothing: the binding's
+    /// valueless-binding root (`hoist_roots.Body.valueless_binding`) is the
+    /// one evaluation of its right-hand side, and this root is never
+    /// requested.
+    valueless,
 };
 
 /// Whether a selected compile-time root may become a root request.
@@ -29823,6 +29835,20 @@ pub const CompileTimeRootTable = struct {
             });
         }
 
+        // The bindings of the selected roots: a selected data constant that
+        // only reads one is no root unless needed, as checking decided
+        // when it withheld the read from `read_by_root`.
+        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer selected_bindings.deinit(allocator);
+        // The top-level bindings that bind nothing
+        // (`CompileTimeRootCompletion.valueless`).
+        var valueless_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
+        defer valueless_bindings.deinit(allocator);
+        for (selected_hoisted_roots) |selected| {
+            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
+            if (selected.body == .valueless_binding) try valueless_bindings.put(allocator, selected.body.valueless_binding, {});
+        }
+
         for (value_binding_defs) |def_idx| {
             const def = module.def(def_idx);
             if (def.expr.data == .e_derived_method) {
@@ -29834,6 +29860,7 @@ pub const CompileTimeRootTable = struct {
             // const template already records that the value is missing.
             if (def.expr.data == .e_anno_only) continue;
 
+            const valueless = valueless_bindings.contains(def.pattern.idx);
             const source_ty = module.defType(def_idx);
             if (sourceTypeIsFunction(module, source_ty)) {
                 if (def.expr.data == .e_runtime_error) continue;
@@ -29845,10 +29872,11 @@ pub const CompileTimeRootTable = struct {
                     .expr = reachedRootExpr(module_index, def.expr.idx),
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
+                    .completion = if (valueless) .valueless else .evaluate,
                 });
             } else {
                 const expr = reachedRootExpr(module_index, def.expr.idx);
-                const shape = try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
+                const shape: ValueFormShape = if (valueless) .other else try valueFormWalk(allocator, bodies, expr, &value_form_stack, null);
                 if (shape == .reads_constants) try constant_readers.append(allocator, @intCast(roots.items.len));
                 try appendCompileTimeRoot(&roots, allocator, .{
                     .module_idx = module.moduleIndex(),
@@ -29858,7 +29886,7 @@ pub const CompileTimeRootTable = struct {
                     .expr = expr,
                     .checked_type = try checkedTypeIdForVar(allocator, module, checked_types, source_ty),
                     .payload = .pending,
-                    .completion = if (shape == .value_form) .write_value else .evaluate,
+                    .completion = if (valueless) .valueless else if (shape == .value_form) .write_value else .evaluate,
                 });
             }
         }
@@ -29869,14 +29897,6 @@ pub const CompileTimeRootTable = struct {
         defer scope.deinit(allocator);
         try scope.addLocalRoots(allocator, roots.items, 0);
         var eligibility_published: usize = 0;
-        // The bindings of the selected roots: a selected data constant that
-        // only reads one is no root unless needed, as checking decided
-        // when it withheld the read from `read_by_root`.
-        var selected_bindings = collections.DenseMapUnmanaged(CIR.Pattern.Idx, void).empty;
-        defer selected_bindings.deinit(allocator);
-        for (selected_hoisted_roots) |selected| {
-            if (selected.pattern.get()) |pattern| try selected_bindings.put(allocator, pattern, {});
-        }
 
         var validations = std.ArrayList(u32).empty;
         defer validations.deinit(allocator);
@@ -30023,6 +30043,7 @@ pub const CompileTimeRootTable = struct {
                 switch (published.completion) {
                     .evaluate => evaluated += 1,
                     .write_value => written += 1,
+                    .valueless => {},
                 }
             }
             std.debug.print("hoist-roots: {s} selected={d} evaluated={d} written={d} inline={d}\n", .{
@@ -30282,6 +30303,12 @@ fn publishCompileTimeRootRequestEligibility(
     defer callable.deinit();
     for (roots) |*root| {
         base.dev_diagnostics.countTestWork(.checked_root_eligibility_queries, 1);
+        // A valueless binding's right-hand side is evaluated by its
+        // valueless-binding root alone.
+        if (root.completion == .valueless) {
+            root.request_eligibility = .ineligible;
+            continue;
+        }
         // A sealed literal argument root is evaluated at a type whose
         // variables no use fixes: always requested, although its type is not
         // concrete.
@@ -43702,8 +43729,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x77, 0xE3, 0x0E, 0x3A, 0x5E, 0xC4, 0x0A, 0x84, 0x5F, 0xD2, 0x81, 0x43, 0x93, 0xEF, 0x62, 0xC0,
-        0xC6, 0x36, 0x1C, 0x7C, 0xA4, 0x8F, 0x97, 0x10, 0xF3, 0x99, 0xA0, 0xFB, 0xB2, 0x2A, 0x41, 0x3B,
+        0x31, 0x86, 0xB8, 0xFD, 0x58, 0xD4, 0x61, 0xD1, 0xB3, 0x85, 0x2C, 0x81, 0xA6, 0xDF, 0xD4, 0xF4,
+        0xA7, 0xD3, 0xAA, 0xFB, 0xA2, 0x25, 0x69, 0xA5, 0xCE, 0x8B, 0xB8, 0x71, 0xDA, 0xD4, 0x70, 0xC0,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

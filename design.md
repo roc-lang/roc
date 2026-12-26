@@ -2173,20 +2173,25 @@ checker recovery. The recovery rules:
   (`hoist_roots.Body.valueless_binding`, output as a `hoisted_validation`
   root): the root evaluates the right-hand side for its effects up to where
   it crashes and archives nothing, so its result is unit-valued like any
-  validation root's, and no erroneous type is lowered. The binding's own
-  constant root has no concrete type and is never requested; nothing reads
-  it. Its `dbg` and other effects therefore run exactly once, at compile
-  time, in every lowering mode, and a crash with a message is reported as a
-  compile-time crash. The constant root's entry wrapper holds none of the
-  right-hand side's instantiation edges (Literal Arguments): the
-  valueless-binding root's wrapper holds them at that root's closed
-  instance, so a polymorphic constant the right-hand side reads is a root
-  there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. A value whose annotation is erroneous is unannotated
-  here, because the annotation declares no type: its right-hand side is the
-  runtime error and every use is erroneous at the use, so it binds nothing
-  the same way, and no instance of it is ever evaluated at the annotation's
-  erroneous type. Any other annotated value keeps its annotated type, is
+  validation root's, and no erroneous type is lowered. The binding's own root
+  is marked where it is published (`CompileTimeRootCompletion.valueless`) and
+  is never requested; nothing reads it. The right-hand side's `dbg` and other
+  effects therefore run exactly once, at compile time, in every lowering mode,
+  and a crash with a message is reported as a compile-time crash. Both roots'
+  entry wrappers hold the one right-hand side, and only the valueless-binding
+  root's runs, with no dictionary parameters, so the right-hand side's method
+  evidence never names a parameter of the binding's scheme: in
+  `handlers = { on_click: send, on_key: nope }` with `send = |x| x.dispatch()`
+  and `nope` undeclared, the requirement of the read of `send` resolves as one
+  no use fixes. The binding's own entry wrapper also holds none of the right-hand
+  side's instantiation edges (Literal Arguments): the valueless-binding root's
+  wrapper holds them at that root's closed instance, so a polymorphic constant
+  the right-hand side reads is a root there, never forwarded to the binding
+  wrapper's scheme, which no caller instantiates. A value whose annotation is
+  erroneous is unannotated here, because the annotation declares no type: its
+  right-hand side is the runtime error and every use is erroneous at the use,
+  so it binds nothing the same way, and no instance of it is ever evaluated at
+  the annotation's erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -32051,11 +32056,11 @@ refcounted item argument still needs its own receipt.
 
 A position's receipt either restores or releases. A restoring receipt moves
 the argument's exact unit into the call and places it back in its ownership
-place on the restoring arms. The must-owned set has one bit per ownership
-place, so only one position can restore into a place: when several positions
-name the same representation-transparent ownership place (the same local
-twice, or a local together with a same-value alias), only the first can
-restore, and the rest release. A releasing receipt hands the callee the argument's own unit when the
+place on the restoring arms. The must-owned set has one bit per unit local, so
+only one position can restore a unit local: when several positions name one (the
+same local twice, or a local together with a borrowed alias), only the first can
+restore, and the rest release. An owned alias holds a unit of its own and
+restores that. A releasing receipt hands the callee the argument's own unit when the
 argument dies at the call and a retained unit otherwise, and each restoring arm
 releases the unit the callee hands back at its first statement. A position whose
 operand carries a container's taken field unit also releases, since no receipt
@@ -32112,9 +32117,13 @@ position releases. ARC decides every named position without mutating the
 call-entry state, then applies all transfers, retains and registrations
 together. A call requires the convention when some restoring position is used
 after the call. It retains the unconditional base convention when no position
-requires it, when the call's result has no explicit refinement, or when a row
-names a borrowed position. Dismantle analysis records a field-place receipt
-only under the same refinement and owned-position conditions, so a recorded
+requires it, when the call's result has no explicit refinement, when a row
+names a borrowed position, or when outcomes that share the refinement's default
+arm disagree on a position that needs a receipt. Such an arm has one ownership
+state but receives the unit on only some of its paths, so it could neither keep
+nor release it; the debug certifier rejects that call, and one whose returned
+units no switch refines. Dismantle analysis records a field-place receipt
+only under the same refinement, agreement and owned-position conditions, so a recorded
 field or root receipt always selects the span. Fixed-point revisits replace or
 clear the whole call-position receipt set before recording a new atomic
 decision.
@@ -32126,14 +32135,17 @@ would ordinarily retain. It instead moves the local's unit into the alias when
 the alias is an argument of a checked direct call reached with only
 same-container aliases, non-RC field reads, and statements that do not mention
 the local in between, and that call's outcome switch restores the local's unit
-on every arm where the local is read again, and when the call's outcome rows
-name no restitutable position needing a receipt other than the alias's. The
+on every arm where the local is read again. The
 alias bind registers the local as the resource the refinement restores for that position, exactly
 as an ownership-complete field read registers its root, so the call's outcome
-admission sees the root receipt and selects the outcome convention. Admission
-is atomic over every restitutable position, and a moved unit cannot be taken
-back once the alias is bound; with one restitutable position every condition the
-admission checks is already proven at the alias bind. Without
+admission sees the root receipt and selects the outcome convention. A moved
+unit cannot be taken back once the alias is bound or the field is read, so both
+binds prove first that the call admits the convention and that the carrying
+position restores: no other argument names the moved unit's local or reads its
+place, and the position takes nothing out of a container. The call's other
+positions impose no condition, since each restores or releases a receipt of its
+own. Thus `List.set(strs, i, fresh) ?? strs` moves `strs` into an out-of-line
+`List.set` although the refcounted item needs a receipt too. Without
 this, the retained alias would be the call's only argument unit and the callee
 would find its input shared on every call, so an append in a loop would copy
 the list each iteration.
@@ -32148,8 +32160,17 @@ second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
 requires the field-read binding's only operand read to be that direct call,
-and the read to stand for no reread (Field Takes From Dying Aggregates).
-Dismantle analysis records `(call statement, argument position) -> (root,
+the read to stand for no reread (Field Takes From Dying Aggregates), and the
+binding to have exactly one definition, because a binding that another path
+defines can reach the call holding a value that is not the field's.
+While solving a container, a receipt ends the field's observations at the
+edges that restore it, so a read before the call can be the field's last. That
+holds only if the receipt's own read takes the field. When it does not, for
+example because another read between it and the call observes the field, the
+receipt's read retains, the call has nothing to return to the container, and
+the container is solved again without that receipt. A round only declines more
+receipts, representatives or views, so this terminates. Dismantle analysis
+records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
 aggregate resource is still present as a residual shell, a restituting edge
@@ -32468,6 +32489,10 @@ match likewise uses only its source:
 a borrowed capture view reaches the source's place through its borrow link,
 and an owned capture retains through the source at the match. Only releases
 use every place.
+A borrow with several lenders lives in the place of every one of them, so its
+use is a use of each of those places (see Borrows Beyond One Lender): a list
+such a borrow still reads never moves into a call, whichever of the lenders it
+is.
 
 Each emission settles its ownership places once, before it plans anything
 (`OwnershipPlan`). For every local of the procedure's frame the plan records
@@ -35946,9 +35971,24 @@ not inherit the root's ownership. Test planning consumes this classification
 from `CompiledModuleInfo.package_origin`; it must not re-derive ownership from
 module paths, package cache directories, or package names.
 
-Skipping a package's roots is a planning decision, not an execution one. The
-package is still resolved, checked, and lowered exactly as before, so code a
-tested root reaches into a dependency is compiled and linked the same way.
+No command runs the top-level `expect`s of a package the developer does not
+own, so no command compiles them either. The build environment gives every
+module of such a package the `.dependency` module role before any module is
+scheduled, and canonicalization leaves that module's top-level `expect`s out,
+including the ones written in a module-visible type's associated block. They
+are still parsed, so a syntax error in one is reported. A name or type error
+in one is not. Inline `expect`s inside function bodies are code the consumer
+can run and are unaffected.
+
+The rule is the same for every command, so `roc check`, `roc build` and
+`roc test` share a dependency's cache entries. A dependency has no top-level
+`expect` to diagram, so a run that records every expect's values ("Expect
+Failure Diagrams") shares them too. The role is part of the
+canonicalized-module key, the typing key and the checked-module key: the same
+source is a different module when the developer owns it. Everything else in the
+package is resolved, checked, and lowered as in the developer's own packages,
+so code a tested root reaches into a dependency is compiled and linked the same
+way.
 
 ## Optimized Test Execution
 
