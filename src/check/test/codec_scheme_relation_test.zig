@@ -251,7 +251,9 @@ test "a local nothing calls relates an enclosing variable around an annotated fu
         \\main = nested_unused_encoder(5.U64)
     );
     defer rejected.deinit();
-    try rejected.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
+    // `y`'s declared encoder writes a `Log`, not the `U64`. `z` needs the
+    // `U64` to have `add` in `middle` itself and again in its one use.
+    try rejected.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method", "Missing Method" });
 }
 
 const inferred_input =
