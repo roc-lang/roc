@@ -242,3 +242,39 @@ test "a rejected use of a type two published definitions share leaves the other'
     defer importer.deinit();
     try importer.assertOneTypeError("Type Mismatch");
 }
+
+test "a derived method of a type declared in a function body is published before the body is checked" {
+    for ([_][]const u8{
+        \\A := [].{
+        \\    differs : U64 -> Bool
+        \\    differs = |n| {
+        \\        other = n + 1
+        \\        Flag := [Off, On(U64)].{ is_eq : _ }
+        \\        Flag.is_eq(Flag.On(n), Flag.On(other))
+        \\    }
+        \\}
+        ,
+        \\A := [].{
+        \\    differs : a -> Bool where [a.is_eq : a, a -> Bool]
+        \\    differs = |x| {
+        \\        other = x
+        \\        Holder := [Hold(a)].{ is_eq : _ }
+        \\        Holder.is_eq(Holder.Hold(x), Holder.Hold(other))
+        \\    }
+        \\}
+    }) |source| {
+        var a_env = try TestEnv.init("A", source);
+        defer a_env.deinit();
+        try a_env.assertNoErrors();
+        try testing.expect(a_env.published_early);
+
+        var b_env = try TestEnv.initWithImport("B",
+            \\import A
+            \\
+            \\x : Bool
+            \\x = A.differs(1.U64)
+        , "A", &a_env);
+        defer b_env.deinit();
+        try b_env.assertNoErrors();
+    }
+}
