@@ -3791,14 +3791,15 @@ pub const Program = struct {
         invariant("no module of the program declares Builtin.Hasher, which every program imports");
     }
 
-    /// The type a nominal method override is called at: `is_eq` compares
-    /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
-    /// and `to_inspect` renders one as a Str.
-    /// Whether a descriptor of `ty` holds a local-procedure override
-    /// (`NominalOverride.local`), reached through its structure and its
-    /// nominals' backings: only a body the override's declaring body
-    /// encloses can compose such a descriptor, so no static descriptor
-    /// describes `ty`.
+    /// Whether only a body can compose a descriptor of `root`, so no static
+    /// descriptor describes it. That holds when its structure, its
+    /// nominals' arguments or their backings reach a nominal type whose
+    /// override is a local procedure (`NominalOverride.local`), which only a
+    /// body the override's declaring body encloses can build, or a
+    /// procedure whose scheme takes a type without one committed layout: the
+    /// override's dictionary captures that type's descriptor, which the
+    /// body's inputs give. A phantom argument leaves its nominal's layout
+    /// committed but not the scheme of an override over it.
     pub fn composedInBody(self: *Program, root: TypeId) Allocator.Error!bool {
         if (self.composed_in_body.get(root)) |memo| return memo;
         var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
@@ -3827,7 +3828,14 @@ pub const Program = struct {
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .nominal => |nominal| {
                     for (try self.nominalOverrides(ty)) |maybe| {
-                        if (maybe) |override| if (override == .local) break :walk true;
+                        const override = maybe orelse continue;
+                        switch (override) {
+                            .local => break :walk true,
+                            .procedure => |procedure| for (procedure.bound) |bound| {
+                                if (!try self.converter().representationClosed(bound)) break :walk true;
+                                try pending.append(self.allocator, bound);
+                            },
+                        }
                     }
                     try pending.appendSlice(self.allocator, store.nominalArgs(nominal));
                     if (nominal.has_backing) try pending.append(self.allocator, try self.converter().backing(ty));
@@ -3838,6 +3846,9 @@ pub const Program = struct {
         return found;
     }
 
+    /// The type a nominal method override is called at: `is_eq` compares
+    /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
+    /// and `to_inspect` renders one as a Str.
     fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
         return switch (method_index) {
             0 => try self.store.intern(.{ .function = .{ .args = &.{ nominal_ty, nominal_ty }, .ret = try self.store.primitive(.bool), .effectful = false } }),
@@ -5123,20 +5134,25 @@ pub const Program = struct {
     /// closed type.
     pub const ConstantInstanceKey = struct { module: [32]u8, constant: u32, ty: TypeId };
 
-    /// The `constant_instance` root of some module of the program holding
-    /// the value of the polymorphic constant `site` names at the closed type
-    /// `ty` (design.md "Polymorphic Constants"), for a read whose instance
-    /// no checked edge names: a frame deriving its literal arguments from
-    /// its types, or a dictionary entry. Every root of one constant at one
-    /// type holds one value, so the read takes the first whose value this
-    /// program has, stored or evaluated by this program. A root of a module
-    /// whose evaluation comes after this program's (an app's root, read by
-    /// the platform's evaluation) has neither, and is taken only where every
-    /// root is such a one: code this program lowers can read an instance it
-    /// does not evaluate, which the constant's wrapper computes where it is
-    /// reached (`rootThunkEntry`). A sealed root is one of them: its type's
-    /// variables no use fixes take their one sealed type here, as they do in
-    /// the reading frame (design.md "Literal Arguments").
+    /// The `constant_instance` root holding the value of the polymorphic
+    /// constant `site` names at the closed type `ty` (design.md
+    /// "Polymorphic Constants"), for a read whose instance no checked edge
+    /// names: a frame deriving its literal arguments from its types, or a
+    /// dictionary entry. Every root of one constant at one type holds one
+    /// value, so the read takes one whose value this program has, stored or
+    /// evaluated by this program. A root of a module whose evaluation comes
+    /// after this program's (an app's root, read by the platform's
+    /// evaluation) has neither, and is taken only where every root is such
+    /// a one: code this program lowers can read an instance it does not
+    /// evaluate, which the constant's wrapper computes where it is reached
+    /// (`rootThunkEntry`). Among the roots it could take, the one chosen
+    /// depends only on the modules' checked identities, never on the order
+    /// the program lists them in (`precedesInstanceRoot`). A stored
+    /// function value names the instance by its constant and type, never by
+    /// this root (`stored_fn.Tag.constant_instance`). A sealed root is one
+    /// of them: its type's variables no use fixes take their one sealed
+    /// type here, as they do in the reading frame (design.md "Literal
+    /// Arguments").
     pub fn constantInstance(self: *Program, site: checked.LiteralSite, ty: TypeId) Allocator.Error!?RootSlotKey {
         std.debug.assert(site.kind == .constant_instance);
         if (self.constant_instances == null) {
@@ -5148,13 +5164,31 @@ pub const Program = struct {
                     if (argument.site.kind != .constant_instance) continue;
                     const root_ty = try self.converter().convert(view.index, root.checked_type, .{ .module = view.index, .vars = &.{}, .bound = &.{} });
                     const entry = try instances.getOrPut(self.allocator, .{ .module = argument.site.module.bytes, .constant = argument.site.node, .ty = root_ty });
-                    if (!entry.found_existing or (!self.hasRootValue(entry.value_ptr.*) and self.hasRootValue(.{ .module = view.index, .root = root.id })))
-                        entry.value_ptr.* = .{ .module = view.index, .root = root.id };
+                    const candidate: RootSlotKey = .{ .module = view.index, .root = root.id };
+                    if (!entry.found_existing or self.precedesInstanceRoot(candidate, entry.value_ptr.*, argument.site.module.bytes))
+                        entry.value_ptr.* = candidate;
                 }
             }
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether compile-time root `candidate` takes precedence over `held`
+    /// as the instance root of a constant declared in module
+    /// `constant_module` (`constantInstance`): a root whose value this
+    /// program has first, then the roots of the constant's own module, then
+    /// those of the module with the least checked key. Roots of one module
+    /// keep their own order.
+    fn precedesInstanceRoot(self: *const Program, candidate: RootSlotKey, held: RootSlotKey, constant_module: [32]u8) bool {
+        const candidate_has_value = self.hasRootValue(candidate);
+        if (candidate_has_value != self.hasRootValue(held)) return candidate_has_value;
+        const candidate_key = self.module(candidate.module).key.bytes;
+        const held_key = self.module(held.module).key.bytes;
+        if (std.mem.eql(u8, &candidate_key, &held_key)) return false;
+        if (std.mem.eql(u8, &held_key, &constant_module)) return false;
+        if (std.mem.eql(u8, &candidate_key, &constant_module)) return true;
+        return std.mem.order(u8, &candidate_key, &held_key) == .lt;
     }
 
     /// Whether this program has the value of compile-time root `key`: the
@@ -6130,6 +6164,9 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     if (input.timing) |timing| step_started = timing.lap(step_started, .export_needs);
     if (base.dev_diagnostics.isSet(.perf_map)) try recordPerfNames(program);
 
+    // Each module's defaulted fields, read the first time one of its default
+    // workers is named.
+    var defaulted_fields = std.AutoHashMapUnmanaged(ModuleIndex, std.AutoHashMapUnmanaged(can.CIR.Expr.Idx, can.default_omissions.DefaultedField)).empty;
     for (program.workers.items) |worker| {
         // A template's worker carries its procedure's source name.
         const name: []const u8 = switch (worker.key) {
@@ -6138,18 +6175,35 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             },
             .template => |key| blk: {
                 const view = program.module(key.module);
-                const template = view.view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
                 const names = view.nameStore();
-                const export_name = names.procBase(template.proc_base).export_name.get() orelse break :blk switch (key.binding) {
+                const source_name = view.view.checked_procedure_templates.sourceName(names, key.template) orelse break :blk switch (key.binding) {
                     .generic => "boxy.template",
                     .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "boxy.template{s}", .{item.nameSuffix()}),
                 };
                 break :blk switch (key.binding) {
-                    .generic => names.exportNameText(export_name),
-                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(export_name), item.nameSuffix() }),
+                    .generic => names.exportNameText(source_name),
+                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(source_name), item.nameSuffix() }),
                 };
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
+            // A lambda's worker carries its nested procedure site's source name.
+            .lambda => |key| blk: {
+                const site_index = (try program.nestedProcSite(key.module, key.expr)) orelse
+                    invariant("a lambda or closure has no nested procedure site");
+                const view = program.module(key.module);
+                const site = view.view.nested_proc_sites.sites.items()[site_index];
+                break :blk view.nameStore().exportNameText(site.source_name.get() orelse invariant("a checked nested procedure site had no source name"));
+            },
+            // A default's worker is named for the field whose default it
+            // evaluates: `<type>.<field>.default`.
+            .default => |key| blk: {
+                const env = program.module(key.module).bodies().env;
+                const entry = try defaulted_fields.getOrPut(program.arena.allocator(), key.module);
+                if (!entry.found_existing) entry.value_ptr.* = try can.default_omissions.defaultedFields(program.arena.allocator(), env);
+                const field = entry.value_ptr.get(@fromBackingInt(@backingInt(key.expr))) orelse
+                    invariant("a default worker's expression belonged to no nominal declaration's field");
+                break :blk try std.fmt.allocPrint(program.arena.allocator(), "{s}.{s}.default", .{ env.common.idents.getText(field.type_name), env.common.idents.getText(field.field_name) });
+            },
+            inline .adapter, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
         };
         try program.result.store.setProcDebugName(worker.proc, name);
     }
