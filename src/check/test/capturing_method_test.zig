@@ -291,3 +291,81 @@ test "a value of a function-body type may leave its block" {
         \\main = make(1).value()
     );
 }
+
+/// Expect exactly the reports `titles` names, in order.
+fn expectTitles(source: []const u8, titles: []const []const u8) TestEnv.TestEnvError!void {
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertTypeErrorTitles(titles);
+}
+
+test "an enclosing value a method uses only inside a rejected expression is reported" {
+    try expectTitles(
+        \\make = |n| {
+        \\    Counter := [Counter].{
+        \\        value = |_| n.foo
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value()
+        \\}
+    , &.{ "Type Mismatch", capture_title });
+}
+
+test "an enclosing value a local function uses only inside a rejected expression is reported at the method" {
+    try expectTitles(
+        \\make = |n| {
+        \\    shift = |_| n.foo
+        \\    Counter := [Counter].{
+        \\        value = |_| shift(1)
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value()
+        \\}
+    , &.{ "Type Mismatch", capture_title });
+}
+
+test "a rejected expression reading only names the method binds captures nothing" {
+    try expectTitles(
+        \\make = |n| {
+        \\    Counter := [Counter].{
+        \\        value = |_, pair| {
+        \\            (left, right) = pair
+        \\            match left {
+        \\                other => (other + 1.U64).foo + (right + 1.U64).bar
+        \\            }
+        \\        }
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value((1.U64, 2.U64))
+        \\}
+    , &.{ "Type Mismatch", "Type Mismatch" });
+}
+
+test "a method calling a rejected local function that captures nothing is not a capture" {
+    try expectTitles(
+        \\make = |n| {
+        \\    broken = |_| 1.U64.foo
+        \\    Counter := [Counter].{
+        \\        value = |_| broken(1)
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value()
+        \\}
+    , &.{"Type Mismatch"});
+}
+
+test "a declaration with no implementation is no value a method captures, directly or through a local function" {
+    try expectTitles(
+        \\make = |n| {
+        \\    d : U64
+        \\    shift = |x| x + d
+        \\    Counter := [Counter].{
+        \\        value = |_| shift(1)
+        \\        direct = |_| d
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value() + Counter.Counter.direct()
+        \\}
+    , &.{ "Declaration Has No Value", "Reference Has No Value", "Reference Has No Value" });
+}

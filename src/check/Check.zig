@@ -38,6 +38,7 @@ const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
 const DependencyGraph = can.DependencyGraph;
 const PatternRefutability = can.PatternRefutability;
+const TreeForm = can.NodeStore.TreeForm;
 const Allocator = std.mem.Allocator;
 const Ident = base.Ident;
 const Region = base.Region;
@@ -7218,6 +7219,8 @@ fn dispatchLineageParent(self: *const Self, fn_var: Var) ?Var {
 const LocalMethod = struct {
     expr: CIR.Expr.Idx,
     name: Ident.Idx,
+    /// Whether its declaration or right-hand side is a checked error.
+    rejected: bool,
 };
 
 /// Collect the methods of the types declared in function bodies. An
@@ -7226,10 +7229,13 @@ const LocalMethod = struct {
 /// other local binding.
 fn collectLocalMethods(self: *Self, methods: *std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod)) Allocator.Error!void {
     for (self.cir.method_defs.entries.items()) |entry| {
-        if (self.cir.store.nodes.get(entry.value.type_node_idx).tag != .statement_decl) continue;
-        if ((try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
-        const decl = self.cir.store.statementView(@fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)))).s_decl.decode();
-        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent() });
+        if (self.cir.store.sourceNode(entry.value.type_node_idx).tag != .statement_decl) continue;
+        const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(@backingInt(entry.value.type_node_idx)));
+        const decl = self.cir.store.statementFieldsIn(.source, statement, .s_decl);
+        const rejected = self.cir.store.statementKind(statement) == .s_runtime_error or
+            self.cir.store.exprKind(decl.expr) == .e_runtime_error;
+        if (!rejected and (try self.localProcedureTargetPattern(self.cir, entry.value)) == null) continue;
+        try methods.put(self.gpa, decl.pattern, .{ .expr = decl.expr, .name = entry.key.methodIdent(), .rejected = rejected });
     }
 }
 
@@ -7397,8 +7403,13 @@ fn declareAnnotatedNameScheme(self: *Self, name: CIR.Pattern.Idx, annotation: CI
 /// crashes. A reference to another method relies on that method alone, which
 /// this check judges on its own. A method is an associated binding that is a
 /// local procedure; any other associated binding is a value of its body. Every
-/// associated binding whose right-hand side is a checked error binds a
-/// rejected method, so its name binds nothing either.
+/// associated binding whose declaration or right-hand side is a checked error
+/// binds a rejected method, so its name binds nothing either.
+///
+/// What a method refers to is what its source says (`TreeForm.source`): a
+/// reference inside an expression checking rejected is a capture like any
+/// other, and the closure's capture list, which canonicalization wrote, holds
+/// it whether or not a checked expression still reads it.
 fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     if (!try self.moduleDeclaresLocalMethods()) return;
 
@@ -7419,7 +7430,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     var captures = LocalFunctionCaptures{ .checker = self, .methods = &methods };
     defer captures.deinit();
     for (methods.values()) |method| {
-        if (self.cir.store.exprKind(method.expr) == .e_runtime_error) continue;
+        if (method.rejected) continue;
         try captures.collectOuterRefs(method.expr);
     }
     try captures.settle();
@@ -7429,7 +7440,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     var reported: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty;
     defer reported.deinit(self.gpa);
     for (methods.keys(), methods.values()) |pattern, method| {
-        if (self.cir.store.exprKind(method.expr) == .e_runtime_error) {
+        if (method.rejected) {
             try self.markErroneousValuePattern(pattern);
             continue;
         }
@@ -7437,7 +7448,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
         // Each name the method refers to is reported once, at its first use.
         reported.clearRetainingCapacity();
         for (scope.order.items) |expr| {
-            const referenced = self.localLookupPattern(expr) orelse continue;
+            const referenced = self.sourceLookupPattern(expr) orelse continue;
             if (!captures.isOuterRef(&scope, referenced)) continue;
             const captured = captures.valueReachedBy(referenced) orelse continue;
             if ((try reported.getOrPut(self.gpa, referenced)).found_existing) continue;
@@ -7448,6 +7459,7 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
                 .region = self.cir.store.getExprRegion(expr),
             } });
         }
+        self.debugAssertMethodCapturesReported(&scope, &captures, &reported);
         if (reported.count() == 0) continue;
         const diagnostic_idx = try self.cir.addDiagnostic(.{ .erroneous_value_expr = .{
             .region = self.cir.store.getExprRegion(method.expr),
@@ -7458,10 +7470,42 @@ fn rejectCapturingMethods(self: *Self) Allocator.Error!void {
     }
 }
 
+/// Debug-only invariant check: every value of an enclosing function body that
+/// a closure of a method's right-hand side lists as a capture was reported.
+/// Post-check lowering reads those lists, and canonicalization adds a binding
+/// to one only for a lookup it keeps in the closure's body.
+fn debugAssertMethodCapturesReported(
+    self: *const Self,
+    scope: *const LexicalScope,
+    captures: *const LocalFunctionCaptures,
+    reported: *const collections.DenseMapUnmanaged(CIR.Pattern.Idx, void),
+) void {
+    if (builtin.mode != .debug) return;
+    for (scope.order.items) |expr| {
+        if (self.cir.store.exprKindIn(.source, expr) != .e_closure) continue;
+        const span = self.cir.store.exprFieldsIn(.source, expr, .e_closure).captures;
+        for (self.cir.store.sliceCaptures(span)) |capture_idx| {
+            const pattern = self.cir.store.getCapture(capture_idx).pattern_idx;
+            if (!captures.isOuterRef(scope, pattern) or captures.valueReachedBy(pattern) == null) continue;
+            if (reported.contains(pattern)) continue;
+            base.invariant("type checker invariant violated: a method's closure captures '{s}', which its body never refers to", .{
+                if (self.getPatternIdent(pattern)) |ident| self.cir.getIdentStoreConst().getText(ident) else "_",
+            });
+        }
+    }
+}
+
 /// The binding a local lookup reads, or null for any other expression.
 fn localLookupPattern(self: *const Self, expr: CIR.Expr.Idx) ?CIR.Pattern.Idx {
     if (self.exprNodeTag(expr) != .expr_var) return null;
     return self.cir.store.exprView(expr).e_lookup_local.get(.pattern_idx);
+}
+
+/// The binding a local lookup written in source reads, whether or not
+/// checking rejected the lookup, or null for any other expression.
+fn sourceLookupPattern(self: *const Self, expr: CIR.Expr.Idx) ?CIR.Pattern.Idx {
+    if (self.cir.store.exprKindIn(.source, expr) != .e_lookup_local) return null;
+    return self.cir.store.exprFieldsIn(.source, expr, .e_lookup_local).pattern_idx;
 }
 
 /// An expression's node tag, read without decoding the expression.
@@ -7488,7 +7532,8 @@ fn exprIsFunctionDef(self: *const Self, expr: CIR.Expr.Idx) bool {
 /// binding whose right-hand side is a lambda, a closure, or another local name
 /// is function-like: it reaches whatever the names its right-hand side refers
 /// to from outside it reach. Every other local binding, and every parameter or
-/// pattern binder, is a value. Top-level names and methods reach nothing.
+/// pattern binder, is a value. Top-level names, methods and declarations with no
+/// implementation (`ModuleEnv.bodyless_local_defs`) reach nothing.
 const LocalFunctionCaptures = struct {
     checker: *Self,
     methods: *const std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod),
@@ -7517,13 +7562,14 @@ const LocalFunctionCaptures = struct {
     fn isOuterRef(self: *const LocalFunctionCaptures, scope: *const LexicalScope, pattern: CIR.Pattern.Idx) bool {
         if (scope.patterns.contains(pattern)) return false;
         if (self.checker.patternIsTopLevel(pattern)) return false;
+        if (self.checker.bodyless_local_ptrns.contains(pattern)) return false;
         return !self.methods.contains(pattern);
     }
 
-    /// The right-hand side of a function-like local binding.
+    /// The right-hand side of a function-like local binding, as written.
     fn functionLikeExpr(self: *LocalFunctionCaptures, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
-        const expr = (try self.checker.localDeclExprForPattern(pattern)) orelse return null;
-        const data_kind = self.checker.cir.store.exprKind(expr);
+        const expr = (try self.checker.localDeclExprForPatternIn(.source, pattern)) orelse return null;
+        const data_kind = self.checker.cir.store.exprKindIn(.source, expr);
         return if (data_kind == .e_lambda or data_kind == .e_closure or data_kind == .e_lookup_local) expr else null;
     }
 
@@ -7541,7 +7587,7 @@ const LocalFunctionCaptures = struct {
         const gpa = self.checker.gpa;
         try self.checker.collectLexicalScope(root, &self.scope);
         for (self.scope.order.items) |expr| {
-            const referenced = self.checker.localLookupPattern(expr) orelse continue;
+            const referenced = self.checker.sourceLookupPattern(expr) orelse continue;
             if (!self.isOuterRef(&self.scope, referenced)) continue;
             if (owner) |function| {
                 const link = try collections.nextBiasedId(self.ref_links.items.len);
@@ -7594,8 +7640,8 @@ const LocalFunctionCaptures = struct {
     }
 };
 
-/// The expressions of one expression's lexical subtree, in pre-order, and the
-/// patterns bound inside it.
+/// The expressions of one expression's lexical subtree as written in source,
+/// in pre-order, and the patterns bound inside it.
 const LexicalScope = struct {
     patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
     order: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
@@ -7622,7 +7668,7 @@ fn collectLexicalScope(self: *Self, root: CIR.Expr.Idx, scope: *LexicalScope) Al
     while (stack.pop()) |expr| {
         try scope.order.append(self.gpa, expr);
         const start = stack.items.len;
-        try self.visitExprChildren(expr, LexicalScopePusher{ .checker = self, .stack = stack, .scope = scope });
+        try self.visitExprChildrenIn(.source, expr, LexicalScopePusher{ .checker = self, .stack = stack, .scope = scope });
         std.mem.reverse(CIR.Expr.Idx, stack.items[start..]);
     }
 }
@@ -7643,6 +7689,7 @@ const LexicalScopePusher = struct {
     fn reassignTarget(_: LexicalScopePusher, _: CIR.Pattern.Idx) Allocator.Error!void {}
 };
 
+/// Collect `root` and every pattern nested in it, as written in source.
 fn collectPatternSubtree(
     self: *Self,
     root: CIR.Pattern.Idx,
@@ -7653,7 +7700,7 @@ fn collectPatternSubtree(
     try pending.append(self.gpa, root);
     while (pending.pop()) |pattern| {
         try out.put(self.gpa, pattern, {});
-        try self.pushCirSubpatterns(pending, pattern);
+        try self.pushCirPatternChildren(pending, self.cir.store.getSourcePattern(pattern));
     }
 }
 
@@ -8259,21 +8306,29 @@ fn moduleDeclaresLocalMethodNamed(self: *Self, name: Ident.Idx) Allocator.Error!
     return false;
 }
 
-/// The right-hand side of the local declaration binding `pattern`.
+/// The right-hand side of the local declaration binding `pattern`, or null
+/// when no declaration binds it, a rejected one included.
 fn localDeclExprForPattern(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
-    const statement = (try self.localDeclForPattern(pattern)) orelse return null;
-    return self.cir.store.statementView(statement).s_decl.get(.expr);
+    return self.localDeclExprForPatternIn(.checked, pattern);
 }
 
-/// The `s_decl` statement binding `pattern`.
+/// `localDeclExprForPattern` in the tree's `form`: as written in source, a
+/// rejected declaration still has its right-hand side.
+fn localDeclExprForPatternIn(self: *Self, comptime form: TreeForm, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Expr.Idx {
+    const statement = (try self.localDeclForPattern(pattern)) orelse return null;
+    if (self.cir.store.statementKindIn(form, statement) != .s_decl) return null;
+    return self.cir.store.statementFieldsIn(form, statement, .s_decl).expr;
+}
+
+/// The statement written as a declaration binding `pattern`.
 fn localDeclForPattern(self: *Self, pattern: CIR.Pattern.Idx) Allocator.Error!?CIR.Statement.Idx {
     if (!self.local_decls_indexed) {
         var raw_node: u32 = CIR.Node.first_idx;
         const node_count: u32 = @intCast(self.cir.store.nodes.len());
         while (raw_node < node_count) : (raw_node += 1) {
-            if (self.cir.store.nodes.get(@fromBackingInt(@intCast(raw_node))).tag != .statement_decl) continue;
+            if (self.cir.store.sourceNode(@fromBackingInt(@intCast(raw_node))).tag != .statement_decl) continue;
             const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(raw_node));
-            try self.local_decl_by_pattern.put(self.gpa, self.cir.store.statementView(statement).s_decl.get(.pattern), statement);
+            try self.local_decl_by_pattern.put(self.gpa, self.cir.store.statementFieldsIn(.source, statement, .s_decl).pattern, statement);
         }
         self.local_decls_indexed = true;
     }
@@ -8998,38 +9053,43 @@ fn markHoistInvalidatedExprChildren(
 /// expression, each pattern it binds, and the pattern a reassignment writes.
 /// A `return`'s lambda encloses the statement, so it is not a child.
 fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visitor: anytype) Allocator.Error!void {
-    switch (self.cir.store.statementKind(statement)) {
+    return self.visitStatementChildrenIn(.checked, statement, visitor);
+}
+
+/// `visitStatementChildren` in the tree's `form`.
+fn visitStatementChildrenIn(self: *const Self, comptime form: TreeForm, statement: CIR.Statement.Idx, visitor: anytype) Allocator.Error!void {
+    switch (self.cir.store.statementKindIn(form, statement)) {
         .s_decl => {
-            const decl = self.cir.store.statementView(statement).s_decl.decode();
+            const decl = self.cir.store.statementFieldsIn(form, statement, .s_decl);
             try visitor.boundPattern(decl.pattern);
             try visitor.expr(decl.expr);
         },
         .s_var => {
-            const var_ = self.cir.store.statementView(statement).s_var.decode();
+            const var_ = self.cir.store.statementFieldsIn(form, statement, .s_var);
             try visitor.boundPattern(var_.pattern_idx);
             try visitor.expr(var_.expr);
         },
         .s_reassign => {
-            const reassign = self.cir.store.statementView(statement).s_reassign.decode();
+            const reassign = self.cir.store.statementFieldsIn(form, statement, .s_reassign);
             try visitor.reassignTarget(reassign.pattern_idx);
             try visitor.expr(reassign.expr);
         },
-        .s_var_uninitialized => try visitor.boundPattern(self.cir.store.statementView(statement).s_var_uninitialized.get(.pattern_idx)),
-        .s_dbg => try visitor.expr(self.cir.store.statementView(statement).s_dbg.get(.expr)),
-        .s_expr => try visitor.expr(self.cir.store.statementView(statement).s_expr.get(.expr)),
-        .s_expect => try visitor.expr(self.cir.store.statementView(statement).s_expect.get(.body)),
+        .s_var_uninitialized => try visitor.boundPattern(self.cir.store.statementFieldsIn(form, statement, .s_var_uninitialized).pattern_idx),
+        .s_dbg => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_dbg).expr),
+        .s_expr => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_expr).expr),
+        .s_expect => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_expect).body),
         .s_for => {
-            const for_ = self.cir.store.statementView(statement).s_for.decode();
+            const for_ = self.cir.store.statementFieldsIn(form, statement, .s_for);
             try visitor.boundPattern(for_.patt);
             try visitor.expr(for_.expr);
             try visitor.expr(for_.body);
         },
         inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
-            const while_ = @field(self.cir.store.statementView(statement), @tagName(kind)).decode();
+            const while_ = self.cir.store.statementFieldsIn(form, statement, kind);
             try visitor.expr(while_.cond);
             try visitor.expr(while_.body);
         },
-        .s_return => try visitor.expr(self.cir.store.statementView(statement).s_return.get(.expr)),
+        .s_return => try visitor.expr(self.cir.store.statementFieldsIn(form, statement, .s_return).expr),
         .s_crash,
         .s_break,
         .s_import,
@@ -9039,7 +9099,7 @@ fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visit
         .s_type_anno,
         .s_type_var_alias,
         => {},
-        .s_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.statementView(statement).s_runtime_error.get(.evaluated))) |child| try visitor.expr(child),
+        .s_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.statementFieldsIn(form, statement, .s_runtime_error).evaluated)) |child| try visitor.expr(child),
     }
 }
 
@@ -9047,12 +9107,17 @@ fn visitStatementChildren(self: *const Self, statement: CIR.Statement.Idx, visit
 /// expression and each pattern it binds. A `return`'s lambda encloses the
 /// expression, so it is not a child.
 fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Allocator.Error!void {
-    switch (self.cir.store.exprKind(expr)) {
-        .e_str => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_str.get(.span))) |child| try visitor.expr(child),
-        .e_list => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_list.get(.elems))) |child| try visitor.expr(child),
-        .e_tuple => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_tuple.get(.elems))) |child| try visitor.expr(child),
+    return self.visitExprChildrenIn(.checked, expr, visitor);
+}
+
+/// `visitExprChildren` in the tree's `form`.
+fn visitExprChildrenIn(self: *const Self, comptime form: TreeForm, expr: CIR.Expr.Idx, visitor: anytype) Allocator.Error!void {
+    switch (self.cir.store.exprKindIn(form, expr)) {
+        .e_str => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_str).span)) |child| try visitor.expr(child),
+        .e_list => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_list).elems)) |child| try visitor.expr(child),
+        .e_tuple => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_tuple).elems)) |child| try visitor.expr(child),
         .e_match => {
-            const match = self.cir.store.exprView(expr).e_match.decode();
+            const match = self.cir.store.exprFieldsIn(form, expr, .e_match);
             try visitor.expr(match.cond);
             for (self.cir.store.sliceMatchBranches(match.branches)) |branch_idx| {
                 const branch = self.cir.store.getMatchBranch(branch_idx);
@@ -9064,7 +9129,7 @@ fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Al
             }
         },
         .e_if => {
-            const if_ = self.cir.store.exprView(expr).e_if.decode();
+            const if_ = self.cir.store.exprFieldsIn(form, expr, .e_if);
             for (self.cir.store.sliceIfBranches(if_.branches)) |branch_idx| {
                 const branch = self.cir.store.getIfBranch(branch_idx);
                 try visitor.expr(branch.cond);
@@ -9073,78 +9138,78 @@ fn visitExprChildren(self: *const Self, expr: CIR.Expr.Idx, visitor: anytype) Al
             try visitor.expr(if_.final_else);
         },
         .e_call => {
-            const call = self.cir.store.exprView(expr).e_call.decode();
+            const call = self.cir.store.exprFieldsIn(form, expr, .e_call);
             try visitor.expr(call.func);
             for (self.cir.store.sliceExpr(call.args)) |child| try visitor.expr(child);
         },
         .e_record => {
-            const record = self.cir.store.exprView(expr).e_record.decode();
+            const record = self.cir.store.exprFieldsIn(form, expr, .e_record);
             for (self.cir.store.sliceRecordFields(record.fields)) |field_idx| {
                 try visitor.expr(self.cir.store.getRecordField(field_idx).value);
             }
             if (record.ext) |ext| try visitor.expr(ext);
         },
         .e_block => {
-            const block = self.cir.store.exprView(expr).e_block.decode();
-            for (self.cir.store.sliceStatements(block.stmts)) |statement| try self.visitStatementChildren(statement, visitor);
+            const block = self.cir.store.exprFieldsIn(form, expr, .e_block);
+            for (self.cir.store.sliceStatements(block.stmts)) |statement| try self.visitStatementChildrenIn(form, statement, visitor);
             try visitor.expr(block.final_expr);
         },
-        .e_tag => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_tag.get(.args))) |child| try visitor.expr(child),
-        .e_nominal => try visitor.expr(self.cir.store.exprView(expr).e_nominal.get(.backing_expr)),
-        .e_nominal_external => try visitor.expr(self.cir.store.exprView(expr).e_nominal_external.get(.backing_expr)),
-        .e_closure => try visitor.expr(self.cir.store.exprView(expr).e_closure.get(.lambda_idx)),
+        .e_tag => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_tag).args)) |child| try visitor.expr(child),
+        .e_nominal => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_nominal).backing_expr),
+        .e_nominal_external => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_nominal_external).backing_expr),
+        .e_closure => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_closure).lambda_idx),
         .e_lambda => {
-            const lambda = self.cir.store.exprView(expr).e_lambda.decode();
+            const lambda = self.cir.store.exprFieldsIn(form, expr, .e_lambda);
             for (self.cir.store.slicePatterns(lambda.args)) |arg| try visitor.boundPattern(arg);
             try visitor.expr(lambda.body);
         },
         .e_binop => {
-            const binop = self.cir.store.exprView(expr).e_binop.decode();
+            const binop = self.cir.store.exprFieldsIn(form, expr, .e_binop);
             try visitor.expr(binop.lhs);
             try visitor.expr(binop.rhs);
         },
-        .e_unary_minus => try visitor.expr(self.cir.store.exprView(expr).e_unary_minus.get(.expr)),
-        .e_field_access => try visitor.expr(self.cir.store.exprView(expr).e_field_access.get(.receiver)),
+        .e_unary_minus => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_unary_minus).expr),
+        .e_field_access => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_field_access).receiver),
         inline .e_method_call, .e_dispatch_call => |kind| {
-            const call = @field(self.cir.store.exprView(expr), @tagName(kind)).decode();
+            const call = self.cir.store.exprFieldsIn(form, expr, kind);
             try visitor.expr(call.receiver);
             for (self.cir.store.sliceExpr(call.args)) |child| try visitor.expr(child);
         },
         .e_interpolation => {
-            const interpolation = self.cir.store.exprView(expr).e_interpolation.decode();
+            const interpolation = self.cir.store.exprFieldsIn(form, expr, .e_interpolation);
             try visitor.expr(interpolation.first);
             for (self.cir.store.sliceExpr(interpolation.parts)) |child| try visitor.expr(child);
         },
         .e_structural_eq => {
-            const eq = self.cir.store.exprView(expr).e_structural_eq.decode();
+            const eq = self.cir.store.exprFieldsIn(form, expr, .e_structural_eq);
             try visitor.expr(eq.lhs);
             try visitor.expr(eq.rhs);
         },
         .e_structural_hash => {
-            const hash = self.cir.store.exprView(expr).e_structural_hash.decode();
+            const hash = self.cir.store.exprFieldsIn(form, expr, .e_structural_hash);
             try visitor.expr(hash.value);
             try visitor.expr(hash.hasher);
         },
         .e_method_eq => {
-            const eq = self.cir.store.exprView(expr).e_method_eq.decode();
+            const eq = self.cir.store.exprFieldsIn(form, expr, .e_method_eq);
             try visitor.expr(eq.lhs);
             try visitor.expr(eq.rhs);
         },
-        .e_type_method_call => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_type_method_call.get(.args))) |child| try visitor.expr(child),
-        .e_type_dispatch_call => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_type_dispatch_call.get(.args))) |child| try visitor.expr(child),
-        .e_tuple_access => try visitor.expr(self.cir.store.exprView(expr).e_tuple_access.get(.tuple)),
-        .e_dbg => try visitor.expr(self.cir.store.exprView(expr).e_dbg.get(.expr)),
-        .e_expect_err => try visitor.expr(self.cir.store.exprView(expr).e_expect_err.get(.expr)),
-        .e_expect => try visitor.expr(self.cir.store.exprView(expr).e_expect.get(.body)),
-        .e_return => try visitor.expr(self.cir.store.exprView(expr).e_return.get(.expr)),
+        .e_type_method_call => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_type_method_call).args)) |child| try visitor.expr(child),
+        .e_type_dispatch_call => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_type_dispatch_call).args)) |child| try visitor.expr(child),
+        .e_tuple_access => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_tuple_access).tuple),
+        .e_dbg => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_dbg).expr),
+        .e_expect_err => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_expect_err).expr),
+        .e_expect => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_expect).body),
+        .e_return => try visitor.expr(self.cir.store.exprFieldsIn(form, expr, .e_return).expr),
         .e_for => {
-            const for_ = self.cir.store.exprView(expr).e_for.decode();
+            const for_ = self.cir.store.exprFieldsIn(form, expr, .e_for);
             try visitor.boundPattern(for_.patt);
             try visitor.expr(for_.expr);
             try visitor.expr(for_.body);
         },
-        .e_run_low_level => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_run_low_level.get(.args))) |child| try visitor.expr(child),
-        .e_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.exprView(expr).e_runtime_error.get(.evaluated))) |child| try visitor.expr(child),
+        .e_run_low_level => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_run_low_level).args)) |child| try visitor.expr(child),
+        .e_runtime_error => for (self.cir.store.sliceExpr(self.cir.store.exprFieldsIn(form, expr, .e_runtime_error).evaluated)) |child| try visitor.expr(child),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -49104,12 +49169,16 @@ fn poisonErroneousValueUses(self: *Self) Allocator.Error!void {
     // problems has no occurrence to retire.
     const occurrences_may_be_poisoned = self.problems.problems.items.len != 0;
     for (self.value_lookup_tracking.items) |entry| {
-        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) continue;
-
         const pattern_var = ModuleEnv.varFrom(entry.pattern_idx);
-        if (!self.erroneous_value_patterns.contains(entry.pattern_idx) and
-            self.types.resolveVar(pattern_var).desc.content != .err)
-        {
+        const binds_nothing = self.erroneous_value_patterns.contains(entry.pattern_idx) or
+            self.types.resolveVar(pattern_var).desc.content == .err;
+        if (self.cir.store.exprKind(entry.expr_idx) == .e_runtime_error) {
+            // A use retired for its own occurrence no longer reads the
+            // binder, whose other uses are retired here.
+            if (binds_nothing) try self.retired_use_binders.put(self.gpa, entry.pattern_idx, {});
+            continue;
+        }
+        if (!binds_nothing) {
             if (occurrences_may_be_poisoned) try self.retireErroneousLookupOccurrence(entry.expr_idx);
             continue;
         }
