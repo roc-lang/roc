@@ -4224,9 +4224,11 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///   passes it, or a borrowed binding that borrows through it, to a position
 ///   that is itself one of these. Dismantle analysis may give that call an
 ///   owned variant that takes the read or forwards the unit to one that
-///   does, and that variant takes the unit the merged borrow can hold. This
-///   demands the merged borrow only where it outlives the other reads of its
-///   operand (`OperandPlaces.takesUnit`): the callee may consume its
+///   does, and that variant takes the unit the merged borrow can hold. No
+///   borrow in that chain is a component of its lender's allocation
+///   (`Solver.component_borrow`), whose unit nobody can take from the lender.
+///   This demands the merged borrow only where it outlives the other reads of
+///   its operand (`OperandPlaces.takesUnit`): the callee may consume its
 ///   parameter on some paths and only a part of it, so owning a value whose
 ///   operand is needed afterwards anyway would pay more than the callee's own
 ///   retain;
@@ -4269,14 +4271,17 @@ fn demandConsumedMergedBorrows(
             try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
         }
     }
+    // What a callee's owned variant could take a unit from: the work above,
+    // and below everything whose unit a demanded binding can hold.
+    var arguments = try work.clone(allocator);
+    defer arguments.deinit(allocator);
     for (0..solver.demand.len) |index| {
         if (!solver.demand[index]) continue;
         try appendDefSources(solver, @intCast(index), &work);
+        if (!solver.component_borrow.isSet(index)) try appendDefSources(solver, @intCast(index), &arguments);
     }
     var lent = std.ArrayList(u32).empty;
     defer lent.deinit(allocator);
-    var arguments = std.ArrayList(u32).empty;
-    defer arguments.deinit(allocator);
     var passed = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
     defer passed.deinit(allocator);
     var places: OperandPlaces = .{ .solver = solver, .merged_borrows = merged_borrows, .merged_defs = merged_defs };
@@ -4288,26 +4293,25 @@ fn demandConsumedMergedBorrows(
         while (work.pop()) |source| {
             if (visited.isSet(source)) continue;
             visited.set(source);
-            if (paramIsBorrowed(solver, source)) {
-                try graph.appendVariantArguments(solver, source, &arguments);
-                continue;
-            }
             if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
             try appendDefSources(solver, source, &work);
             if (merged_borrows.isSet(source)) {
                 solver.demand[source] = true;
                 try demanded.append(allocator, source);
+                try appendDefSources(solver, source, &arguments);
                 continue;
             }
             try lent.append(allocator, source);
         }
 
-        // A borrowed parameter reached above is consumed by its procedure, so
-        // an owned variant can take the unit of the argument at that position:
-        // walk what each such argument borrows through, and so on through any
-        // number of procedures that only forward it.
+        // A borrowed parameter whose unit a consumed value could hold is
+        // consumed by its procedure, so an owned variant can take the unit of
+        // the argument at that position: walk what each such argument borrows
+        // through, and so on through any number of procedures that only
+        // forward it. Nothing takes a unit through a component borrow: an item
+        // of a list is retained where it is consumed whoever owns the list.
         while (arguments.pop()) |source| {
-            if (visited.isSet(source) or passed.isSet(source)) continue;
+            if (passed.isSet(source)) continue;
             passed.set(source);
             if (paramIsBorrowed(solver, source)) {
                 try graph.appendVariantArguments(solver, source, &arguments);
@@ -4318,8 +4322,9 @@ fn demandConsumedMergedBorrows(
                 try asked.append(allocator, places.ask(source));
                 continue;
             }
+            if (solver.component_borrow.isSet(source)) continue;
             try appendDefSources(solver, source, &arguments);
-            try lent.append(allocator, source);
+            if (!visited.isSet(source)) try lent.append(allocator, source);
         }
         if (asked.items.len == 0) break;
 
@@ -4332,6 +4337,7 @@ fn demandConsumedMergedBorrows(
             solver.demand[merged_borrow.local] = true;
             try demanded.append(allocator, merged_borrow.local);
             try appendDefSources(solver, merged_borrow.local, &work);
+            try appendDefSources(solver, merged_borrow.local, &arguments);
         }
         asked.clearRetainingCapacity();
     }

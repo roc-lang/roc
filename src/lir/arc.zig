@@ -10041,6 +10041,72 @@ test "RC wrapper forwarded to a position that only reads it borrows its operand"
     try testing.expectEqual(@as(usize, 0), f.countRc(wrapped, .incref) + f.countRc(wrapped, .decref) + f.countRc(items, .incref) + f.countRc(items, .decref));
 }
 
+test "RC wrapper around a list borrows when only the list's items are consumed" {
+    // The item is consumed by a procedure that receives the item, or by one
+    // that receives the list and reads the item out of it.
+    for ([_]bool{ false, true }) |callee_reads_item| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const item_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = .i64 },
+        });
+        const items_layout = try f.layouts.insertList(item_layout);
+        const wrapped_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = items_layout },
+            .{ .index = 1, .layout = .i64 },
+        });
+        // take(item): field = item.0; changed = mutate(field); ret changed
+        const taken = try f.local(item_layout);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        var take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        )), f.list_i64);
+        if (callee_reads_item) {
+            // take_first(items): index = 0; item = items[index]; first = take(item); ret first
+            const items = try f.local(items_layout);
+            const index = try f.local(.i64);
+            const item = try f.local(item_layout);
+            const first = try f.local(f.list_i64);
+            const call = try f.store.addCFStmt(.{ .assign_call = .{
+                .proc = take,
+                .target = first,
+                .args = try f.span(&.{item}),
+                .next = try f.ret(first),
+            } }, .test_fixture);
+            take = try f.addProc(&.{items}, try f.assignI64(index, 0, try f.assignListGet(item, items, index, call)), f.list_i64);
+        }
+
+        // wrap(rows): zero = 0; wrapped = { rows, zero }; read = wrapped.0; result = take(read or read[zero]); ret result
+        const rows = try f.local(items_layout);
+        const zero = try f.local(.i64);
+        const wrapped = try f.local(wrapped_layout);
+        const read = try f.local(items_layout);
+        const row = try f.local(item_layout);
+        const result = try f.local(f.list_i64);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = take,
+            .target = result,
+            .args = try f.span(&.{if (callee_reads_item) read else row}),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const read_row = if (callee_reads_item) call else try f.assignListGet(row, read, zero, call);
+        const wrap = try f.addProc(&.{rows}, try f.assignI64(zero, 0, try f.assignStruct(wrapped, &.{ rows, zero }, try f.assignRefField(read, wrapped, 0, read_row))), f.list_i64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // The wrapper outlives every other read of `rows`, but owning it would
+        // not free the item, which stays in the list's allocation.
+        try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(wrap).rc_borrowed_params);
+        for ([_]LIR.LocalId{ rows, wrapped }) |local| {
+            try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref) + f.countRc(local, .decref));
+        }
+    }
+}
+
 test "RC exported field-take convention preserves a borrowed result lender" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -10486,14 +10552,17 @@ const ArcTest = struct {
     fn readFirstElement(self: *ArcTest, list: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const index = try self.local(.i64);
         const elem = try self.local(.i64);
-        const get = try self.store.addCFStmt(.{ .assign_low_level = .{
-            .target = elem,
+        return try self.assignI64(index, 0, try self.assignListGet(elem, list, index, next));
+    }
+
+    fn assignListGet(self: *ArcTest, target: LIR.LocalId, list: LIR.LocalId, index: LIR.LocalId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
+        return try self.store.addCFStmt(.{ .assign_low_level = .{
+            .target = target,
             .op = .list_get_unsafe,
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
             .args = try self.span(&.{ list, index }),
             .next = next,
         } }, .test_fixture);
-        return try self.assignI64(index, 0, get);
     }
 
     fn assignI64(self: *ArcTest, target: LIR.LocalId, value: i64, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {

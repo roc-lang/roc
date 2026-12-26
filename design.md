@@ -30920,7 +30920,10 @@ rules, when:
   variant that does (see "Mode Specialization"), and that variant takes the
   unit its argument holds. So a list wrapped in a record is appended to in
   place however many procedures only pass the record along before one of
-  them appends. This rule applies only where some use of the merged borrow
+  them appends. None of the borrows this rule follows is an item of a list or
+  the payload of a box: those stay in their lender's allocation, so whoever
+  consumes one retains it whether its lender is owned or not, and a loop that
+  passes each item of a list on borrows the list. This rule applies only where some use of the merged borrow
   is the last read of its operand's place (a binding, and the fields and
   payloads read out of it to reach the operand). There the place's unit is
   free, and a borrow would keep the place's container live past its own last
