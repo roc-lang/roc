@@ -399,7 +399,32 @@ pub const LinkError = error{
     OutOfMemory,
     InvalidArguments,
     LLVMNotAvailable,
+    /// The output's path has a folder LLD cannot write into (`percentFolder`).
+    PercentInOutputFolder,
 };
+
+/// The folder in the path of an output of LLD, or of an LLVM import library,
+/// that keeps it from being written: the last one with a `%` in its name, or
+/// null when none has one.
+///
+/// LLVM writes such an output to a temporary file beside it. To name that
+/// file, it replaces every `%` in the whole path with a random digit, so a
+/// `%` in a folder's name leads to a folder that does not exist.
+pub fn percentFolder(output_path: []const u8) ?[]const u8 {
+    const folder = std.fs.path.dirname(output_path) orelse return null;
+    var end = (std.mem.findScalarLast(u8, folder, '%') orelse return null) + 1;
+    while (end < folder.len and !std.fs.path.isSep(folder[end])) end += 1;
+    return folder[0..end];
+}
+
+test "percentFolder finds the last folder with a percent sign, never the file" {
+    try std.testing.expectEqual(@as(?[]const u8, null), percentFolder("app"));
+    try std.testing.expectEqual(@as(?[]const u8, null), percentFolder("a%b"));
+    try std.testing.expectEqual(@as(?[]const u8, null), percentFolder("out/a%b"));
+    try std.testing.expectEqualStrings("p%c", percentFolder("p%c/app").?);
+    try std.testing.expectEqualStrings("/home/h%2Fx", percentFolder("/home/h%2Fx/.cache/roc/app").?);
+    try std.testing.expectEqualStrings("/a%b/c%d", percentFolder("/a%b/c%d/e/app").?);
+}
 
 /// The text LLD's frontends put before the name of a symbol nothing defines.
 const undefined_symbol_marker = "undefined symbol: ";
@@ -1221,6 +1246,8 @@ pub fn run(ctx: *CliCtx, config: LinkConfig) LinkError!embedded_lld.Outcome {
         return LinkError.LLVMNotAvailable;
     }
 
+    if (percentFolder(config.output_path) != null) return LinkError.PercentInOutputFolder;
+
     const arguments_start = now(ctx.io.std_io);
     const args = try buildLinkArgs(ctx, config);
     if (config.timing) |timing| timing.arguments_ns += @intCast(now(ctx.io.std_io) - arguments_start);
@@ -1291,6 +1318,7 @@ pub fn linkWasmObjectsRelocatable(
     options: RelocatableWasmOptions,
 ) LinkError!void {
     if (comptime !llvm_available) return LinkError.LLVMNotAvailable;
+    if (percentFolder(output_path) != null) return LinkError.PercentInOutputFolder;
 
     var args = std.array_list.Managed([]const u8).initCapacity(ctx.arena, input_paths.len + 7) catch
         return LinkError.OutOfMemory;

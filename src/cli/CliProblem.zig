@@ -124,6 +124,9 @@ pub const ReportedError =
         WasmOutputWriteFailed,
     };
 
+/// The setting that chose the folder a program is linked into
+pub const OutputFolderChoice = enum { output, cache, install };
+
 /// Structured CLI errors with context for helpful error messages
 pub const CliProblem = union(enum) {
     // Command Line Problems
@@ -279,6 +282,13 @@ pub const CliProblem = union(enum) {
     linker_failed: struct {
         err: ReportedError,
         target: []const u8,
+    },
+
+    /// The linker cannot write into a folder with a `%` in its name
+    /// (`linker.percentFolder`)
+    percent_in_output_folder: struct {
+        folder: []const u8,
+        chosen_by: OutputFolderChoice,
     },
 
     /// The link needed symbols in the compiler's own namespace that nothing
@@ -513,6 +523,7 @@ pub const CliProblem = union(enum) {
             .compilation_failed,
             .unreported_error,
             .linker_failed,
+            .percent_in_output_folder,
             .undefined_compiler_symbols,
             .missing_host_symbols,
             .provided_value_too_large,
@@ -591,6 +602,7 @@ pub const CliProblem = union(enum) {
             .compilation_failed => |info| try createCompilationFailedReport(allocator, info),
             .unreported_error => |info| try createUnreportedErrorReport(allocator, info),
             .linker_failed => |info| try createLinkerFailedReport(allocator, info),
+            .percent_in_output_folder => |info| try createPercentInOutputFolderReport(allocator, info.folder, info.chosen_by),
             .undefined_compiler_symbols => |info| try createUndefinedCompilerSymbolsReport(allocator, info),
             .missing_host_symbols => |info| try createMissingHostSymbolsReport(allocator, info),
             .provided_value_too_large => |info| try createProvidedValueTooLargeReport(allocator, info),
@@ -1417,6 +1429,32 @@ fn createLinkerFailedReport(allocator: Allocator, info: anytype) Allocator.Error
     return createErrorNameReport(allocator, "Linker Failed", "The linker failed while building for target {s}.", .{info.target}, .fatal, @errorName(info.err));
 }
 
+fn createPercentInOutputFolderReport(allocator: Allocator, folder: []const u8, chosen_by: OutputFolderChoice) Allocator.Error!Report {
+    var report = try Report.initWithPath(allocator, "Percent Sign in Folder Name", "I can't link a program into ", folder, " because the linker can't write into a folder with a % in its name.", .fatal, .build);
+    errdefer report.deinit();
+
+    switch (chosen_by) {
+        .output => {
+            try report.document.addText("Use ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" to build into a folder whose path has no %. If you need this folder, run roc from inside it and give ");
+            try report.document.addAnnotated("--output", .emphasized);
+            try report.document.addText(" only a file name.");
+        },
+        .cache => {
+            try report.document.addText("Roc links programs in its cache folder. Set the ");
+            try report.document.addAnnotated("ROC_CACHE_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+        .install => {
+            try report.document.addText("Set the ");
+            try report.document.addAnnotated("ROC_INSTALL_DIR", .emphasized);
+            try report.document.addText(" environment variable to a folder whose path has no %.");
+        },
+    }
+    return report;
+}
+
 fn createObjectCompilationFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     return createPathErrorNameReport(allocator, "Object Compilation Failed", "Failed to compile object file for ", info.path, ".", .runtime_error, @errorName(info.err));
 }
@@ -1907,6 +1945,21 @@ test "severity returns correct values" {
         Severity.runtime_error,
         (CliProblem{ .file_read_failed = .{ .path = "", .err = error.OutOfMemory } }).severity(),
     );
+}
+
+test "percent_in_output_folder names the setting that chose the folder" {
+    const allocator = std.testing.allocator;
+    const settings = [_]struct { OutputFolderChoice, []const u8 }{
+        .{ .output, "--output" },
+        .{ .cache, "ROC_CACHE_DIR" },
+        .{ .install, "ROC_INSTALL_DIR" },
+    };
+    for (settings) |setting| {
+        const rendered = try renderPlainForTest(.{ .percent_in_output_folder = .{ .folder = "p%c", .chosen_by = setting[0] } });
+        defer allocator.free(rendered);
+        try std.testing.expect(std.mem.find(u8, rendered, "p%c") != null);
+        try std.testing.expect(std.mem.find(u8, rendered, setting[1]) != null);
+    }
 }
 
 fn renderPlainForTest(problem: CliProblem) (Allocator.Error || error{WriteFailed})![]u8 {

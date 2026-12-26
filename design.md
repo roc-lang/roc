@@ -1239,6 +1239,9 @@ build leaves the last installed binary intact and reports failure. No
 build-wide lock is held through linking. Scratch object ownership remains
 independent of the public binary name.
 
+Static archives are installed the same way. roc opens the private file itself
+and has LLVM stream the archive into it.
+
 ### Deterministic Dev Images
 
 A build's executable binary is a function of its source, command line, and
@@ -37885,6 +37888,16 @@ Build output preparation distinguishes a missing destination file from a missing
 parent directory. Missing parents are file-write errors that name the requested
 output path and explain the missing directory, before compilation or linking.
 User-selected output directories are not created implicitly.
+
+LLD cannot write into a directory with a `%` in its name. It writes a temporary
+file beside its output, and LLVM names that file by replacing every `%` in the
+whole path with a random digit, directory names included. No path LLD writes
+may therefore have a `%` in a directory name (`linker.percentFolder`). A build
+whose output LLVM writes reports such an output directory before it compiles; a
+link in a scratch directory reports the cache directory instead of running.
+Outputs roc writes itself, which are archives and fast dev links, have no such
+limit, and neither does a `%` in the output's own file name or in a parent of
+the working directory that a relative output path does not name.
 
 The `check`, `build`, `run`, and `test` command family resolves its final process
 status only after completing all requested independent work. Any check-phase
