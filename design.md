@@ -819,10 +819,9 @@ spelled; a unit image reads the pool form back
 (`UnitImage.poolDigestOfName`), and the backend asserts at compile time that
 its prefix is `lir.Program`'s.
 
-Debug information shows a procedure by its source name and states its
-`roc__p{hash}` symbol as the linkage name ("Procedure Source Names"), so
-tools that read debug info show Roc names while the symbol stays the one
-cached code links under.
+Debug information shows a procedure by its source name alone ("Procedure
+Source Names"), while the `roc__p{hash}` symbol stays the one cached code links
+under. The symbol table is what connects a procedure's address to its symbol.
 
 A symbol's scope says whether its name means the same thing in every program,
 which decides whether code referring to it can be cached and linked into
@@ -916,15 +915,17 @@ top-level `expect`, a destructuring top-level definition, or a REPL expression
 has no enclosing name, and its name is the part after the dot alone. Every
 consumer reads these names; none derives one.
 
-Both native backends put the name in debug information as the subprogram's
-name, with the procedure's symbol as its linkage name; a procedure with no
-source name is shown by its symbol alone. The LLVM backend reads the name from
-the LIR store. The dev backend lifts a procedure's code into an excerpt that
-outlives the LIR it came from, so the excerpt carries the name beside the
-procedure's location (`CodeExcerpt.Excerpt.name`), through unit pieces and
-their cache encoding and through composition, to the DWARF subprogram entry
-(`Dwarf.ProcEntry`). The first placement of an identity supplies the name and
-location its code reports, as it supplies the code.
+Both native backends put the name in debug information as the subprogram's name
+(`DW_AT_name`); a procedure with no source name is named by its symbol. A
+subprogram never has a linkage name (`DW_AT_linkage_name`): tools that find one,
+GDB and `addr2line` among them, show it in place of the name, and a content hash
+demangles to nothing. The LLVM backend reads the name from the LIR store. The
+dev backend lifts a procedure's code into an excerpt that outlives the LIR it
+came from, so the excerpt carries the name beside the procedure's location
+(`CodeExcerpt.Excerpt.name`), through unit pieces and their cache encoding and
+through composition, to the DWARF subprogram entry (`Dwarf.ProcEntry`). The
+first placement of an identity supplies the name and location its code reports,
+as it supplies the code.
 
 A procedure's source location (`LirStore.procLoc`) is where its function is
 defined: the lambda it was written as, or, for a function that is not a source

@@ -1429,7 +1429,6 @@ pub const MonoLlvmCodeGen = struct {
     fn beginGeneratedFunctionDebugInfo(
         self: *MonoLlvmCodeGen,
         name: LlvmBuilder.Metadata.String,
-        linkage_name: LlvmBuilder.Metadata.String,
         loc: SourceLoc,
     ) Error!void {
         const builder, const wip = try self.builderAndWip();
@@ -1440,7 +1439,7 @@ pub const MonoLlvmCodeGen = struct {
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, loc.file),
             name,
-            linkage_name,
+            null,
             line,
             line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -1466,9 +1465,13 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         if (builder.strip) return;
         const name = builder.metadataString(symbol_name) catch return error.OutOfMemory;
-        try self.beginGeneratedFunctionDebugInfo(name, name, self.store.procLoc(entry_proc));
+        try self.beginGeneratedFunctionDebugInfo(name, self.store.procLoc(entry_proc));
     }
 
+    /// The name debug info gives a procedure's subprogram: its source name,
+    /// or its symbol when it has none. A subprogram has no linkage name,
+    /// because debuggers show one in place of the name (design.md "Procedure
+    /// Source Names").
     fn procDebugName(
         self: *MonoLlvmCodeGen,
         builder: *LlvmBuilder,
@@ -1478,15 +1481,6 @@ pub const MonoLlvmCodeGen = struct {
         if (self.store.procDebugName(proc_id)) |name| {
             return builder.metadataString(name) catch return error.OutOfMemory;
         }
-        return try self.procSymbolDebugName(builder, proc_id, proc);
-    }
-
-    fn procSymbolDebugName(
-        self: *MonoLlvmCodeGen,
-        builder: *LlvmBuilder,
-        proc_id: LirProcSpecId,
-        proc: LirProcSpec,
-    ) Error!LlvmBuilder.Metadata.String {
         return switch (self.proc_symbol_mode) {
             .local_index => builder.metadataStringFmt("roc_proc_{d}", .{@backingInt(proc_id)}) catch return error.OutOfMemory,
             .lir_symbol => builder.metadataStringFmt("{s}{s}", .{ lir.ProcIdentity.symbol_name_prefix, &proc.identity.symbolHex() }) catch return error.OutOfMemory,
@@ -2424,7 +2418,7 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) {
             const name = builder.metadataString(driver.function.name(builder).slice(builder).?) catch return error.OutOfMemory;
-            try self.beginGeneratedFunctionDebugInfo(name, name, .none);
+            try self.beginGeneratedFunctionDebugInfo(name, .none);
         }
         const ptr_ty = try self.ptrType();
         const pending_ptr = self.tail_pending_ptr.?;
@@ -2808,7 +2802,6 @@ pub const MonoLlvmCodeGen = struct {
         self.wip = &wip;
         if (!builder.strip) try self.beginGeneratedFunctionDebugInfo(
             try self.procDebugName(builder, proc_id, proc),
-            try self.procSymbolDebugName(builder, proc_id, proc),
             self.store.procLoc(proc_id),
         );
         const entry = wip.block(0, "entry") catch return error.OutOfMemory;
@@ -3018,16 +3011,11 @@ pub const MonoLlvmCodeGen = struct {
         if (!builder.strip) {
             const proc_loc = self.store.procLoc(proc_id);
             const file = try self.debugFileFor(builder, proc_loc.file);
-            // The debug name is the procedure's source name and the linkage
-            // name is its symbol, so a debugger shows the Roc function and
-            // still finds the code. A compiler-generated procedure has only
-            // its symbol.
             const name_str = try self.procDebugName(builder, proc_id, proc);
-            const linkage_name_str = try self.procSymbolDebugName(builder, proc_id, proc);
             const subprogram = builder.debugSubprogram(
                 file,
                 name_str,
-                linkage_name_str,
+                null,
                 proc_loc.line,
                 proc_loc.line,
                 builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -5210,18 +5198,15 @@ pub const MonoLlvmCodeGen = struct {
 
         const builder = self.builder orelse return error.CompilationFailed;
         const scope = self.store.inlineScope(id);
-        const linkage_name = linkage: {
-            var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-            break :linkage builder.metadataString(scope.source_identity.writeSymbolName(&symbol_name)) catch return error.OutOfMemory;
-        };
-        const name = if (scope.source_name.isNone())
-            linkage_name
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = builder.metadataString(if (scope.source_name.isNone())
+            scope.source_identity.writeSymbolName(&symbol_name)
         else
-            builder.metadataString(self.store.getString(scope.source_name)) catch return error.OutOfMemory;
+            self.store.getString(scope.source_name)) catch return error.OutOfMemory;
         const subprogram = builder.debugSubprogram(
             try self.debugFileFor(builder, scope.source_loc.file),
             name,
-            linkage_name,
+            null,
             scope.source_loc.line,
             scope.source_loc.line,
             builder.debugSubroutineType(null) catch return error.OutOfMemory,
@@ -17135,17 +17120,13 @@ test "issue 12943: debug info names a procedure by its source name on every plat
     defer ir.deinit();
     try builder.print(&ir.writer);
 
-    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-    _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
     var generated_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
     _ = store.getProcSpec(generated).identity.writeSymbolName(&generated_symbol);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "!DISubprogram(name: \"App.answer\"") != null);
+    // A procedure with no source name is shown by its symbol.
     var expected: std.Io.Writer.Allocating = .init(allocator);
     defer expected.deinit();
-    try expected.writer.print("name: \"App.answer\", linkageName: \"{s}\"", .{named_symbol});
-    try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
-    // A procedure with no source name is shown by its symbol.
-    expected.clearRetainingCapacity();
-    try expected.writer.print("name: \"{s}\", linkageName: \"{s}\"", .{ generated_symbol, generated_symbol });
+    try expected.writer.print("!DISubprogram(name: \"{s}\"", .{generated_symbol});
     try std.testing.expect(std.mem.find(u8, ir.written(), expected.written()) != null);
 }
 
@@ -17355,6 +17336,78 @@ fn printedMetadataDef(ir: []const u8, id: []const u8) ?[]const u8 {
     const needle = std.fmt.bufPrint(&needle_buf, "\n{s} = ", .{id}) catch return null;
     const def = ir[(std.mem.find(u8, ir, needle) orelse return null) + 1 ..];
     return def[0 .. std.mem.findScalar(u8, def, '\n') orelse def.len];
+}
+
+// repro for https://github.com/roc-lang/roc/issues/14423
+//
+// GDB and addr2line show a subprogram's linkage name in place of its source
+// name, so a procedure with a source name is described by that name alone,
+// whether it is a function of its own or inlined into another.
+test "issue 14423: a subprogram with a source name has no linkage name" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const inlined_scope = try store.addInlineScope(.{
+        .source_identity = lir.LIR.ProcIdentity.forTest(2),
+        .copies_site_code = false,
+        .source_name = try store.insertString("inlined"),
+        .source_loc = .{ .file = .some(0), .line = 20, .column = 1 },
+        .call_site = .{ .file = .some(0), .line = 9, .column = 5 },
+        .parent = .none,
+    });
+    const arg = try store.addLocal(.{ .layout_idx = .i64 });
+    const sum = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+    const body = try store.addLowLevelStmt(sum, .num_int_add_wrap, &.{ arg, arg }, ret, .{
+        .loc = .{ .file = .some(0), .line = 21, .column = 2 },
+        .region = Base.Region.zero(),
+        .inline_scope = inlined_scope,
+        .kind = .source,
+    });
+    const proc = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{arg}),
+        .frame_locals = try store.addLocalSpan(&.{sum}),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .{ .file = .some(0), .line = 8, .column = 1 });
+    try store.setProcDebugName(proc, "outer");
+
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(gpa, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    codegen.emit_debug_info = true;
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try codegen.printEntrypointModule("issue_14423", &.{.{
+        .symbol_name = "roc_main",
+        .proc = proc,
+        .arg_layouts = &.{.i64},
+        .ret_layout = .i64,
+    }}, &ir.writer);
+
+    for ([_][]const u8{ "outer", "inlined" }) |name| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "name: \"{s}\"", .{name});
+        var found: usize = 0;
+        var lines = std.mem.splitScalar(u8, ir.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "!DISubprogram(") == null) continue;
+            if (std.mem.find(u8, line, key) == null) continue;
+            found += 1;
+            // LLVM emits no DW_AT_linkage_name for an empty linkage name.
+            const linkage_key = "linkageName: \"";
+            const at = std.mem.find(u8, line, linkage_key) orelse continue;
+            const value = line[at + linkage_key.len ..];
+            try std.testing.expectEqualStrings("", value[0 .. std.mem.findScalar(u8, value, '"') orelse value.len]);
+        }
+        try std.testing.expect(found > 0);
+    }
 }
 
 test "issue 13125: generated functions that call procs have debug subprograms" {

@@ -75,16 +75,15 @@ test "issue 13608: a function's DWARF decl_line is the line it is defined on" {
 
             for (expected) |want| {
                 var found = false;
-                for (store.getProcSpecs(), 0..) |spec, index| {
+                for (0..store.getProcSpecs().len) |index| {
                     const id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
                     const debug_name = store.procDebugName(id) orelse continue;
                     if (!endsWithName(debug_name, want.name)) continue;
-                    var symbol_buffer: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
-                    const symbol = spec.identity.writeSymbolName(&symbol_buffer);
-                    // The subprogram DIE: name, linkage name, low_pc, high_pc,
-                    // decl_file, decl_line.
+                    // The subprogram DIE: abbreviation code (2, for one with a
+                    // source location), name, low_pc, high_pc, decl_file,
+                    // decl_line.
                     var entry_buffer: [256]u8 = undefined;
-                    const entry = std.fmt.bufPrint(&entry_buffer, "{s}\x00{s}\x00", .{ debug_name, symbol }) catch return error.Internal;
+                    const entry = std.fmt.bufPrint(&entry_buffer, "\x02{s}\x00", .{debug_name}) catch return error.Internal;
                     const entry_start = std.mem.find(u8, object, entry) orelse continue;
                     var pos = entry_start + entry.len + 8 + 8;
                     _ = readUleb(object, &pos);

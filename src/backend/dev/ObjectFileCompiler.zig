@@ -830,7 +830,6 @@ fn compileWithCodeGen(
                 }) catch return CompilationError.OutOfMemory;
                 dwarf_procs.append(allocator, .{
                     .name = if (excerpt.name.len != 0) excerpt.name else symbol_name,
-                    .linkage_name = if (excerpt.name.len != 0) symbol_name else null,
                     .code_start = start,
                     .code_size = excerpt.code.len,
                     .loc = excerpt.loc,
@@ -1787,7 +1786,6 @@ fn composeWithCodeGen(
             }) catch return CompilationError.OutOfMemory;
             dwarf_procs.append(allocator, .{
                 .name = if (excerpt.name.len != 0) excerpt.name else symbol_name,
-                .linkage_name = if (excerpt.name.len != 0) symbol_name else null,
                 .code_start = start,
                 .code_size = excerpt.code.len,
                 .loc = excerpt.loc,
@@ -2015,7 +2013,6 @@ test "ObjectFileCompiler native emission skips static initializers and captures 
 
 test "issue 12943: a procedure's source name survives unit pieces and composition" {
     const allocator = std.testing.allocator;
-    var named_symbol: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
     const encoded = encoded: {
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -2036,7 +2033,6 @@ test "issue 12943: a procedure's source name survives unit pieces and compositio
             .ret_layout = .i64,
         }, .none);
         try store.setProcDebugName(named, "App.answer");
-        _ = store.getProcSpec(named).identity.writeSymbolName(&named_symbol);
 
         var compiler = ObjectFileCompiler.init(allocator);
         var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
@@ -2053,10 +2049,64 @@ test "issue 12943: a procedure's source name survives unit pieces and compositio
     var composed = try compiler.composeObject(&.{&pieces}, .x64linux, .{ .roots = null });
     defer composed.deinit();
 
-    // The subprogram entry: source name, then the symbol as linkage name.
-    var entry_buffer: [16 + lir.ProcIdentity.symbol_name_len]u8 = undefined;
-    const entry = try std.fmt.bufPrint(&entry_buffer, "App.answer\x00{s}\x00", .{named_symbol});
-    try std.testing.expect(std.mem.find(u8, composed.object_bytes, entry) != null);
+    const debug_info = try ObjectWriter.elfSectionData(composed.object_bytes, ".debug_info");
+    try std.testing.expect(std.mem.find(u8, debug_info, "App.answer\x00") != null);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/14423
+//
+// GDB and addr2line show a subprogram's linkage name in place of its source
+// name, so a procedure with a source name is described by that name alone. The
+// symbol table is what connects its code to its `roc__p{hash}` symbol.
+test "issue 14423: debug info describes a named procedure without its hash symbol" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    try store.setSourceFiles(&.{.{ .name = "main", .qualified_name = "main", .module_identity = @splat(0) }});
+    const result_local = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    // One procedure with a source location and one without.
+    const names = [_][]const u8{ "outer", "helper" };
+    const locs = [_]@import("base").SourceLoc{ .{ .file = .some(0), .line = 8, .column = 1 }, .none };
+    var symbols: [names.len][lir.ProcIdentity.symbol_name_len]u8 = undefined;
+    for (names, locs, &symbols, 1..) |name, loc, *symbol, identity| {
+        const proc = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = lir.LIR.ProcIdentity.forTest(@intCast(identity)),
+            .args = lir.LIR.LocalSpan.empty(),
+            .body = .some(body),
+            .ret_layout = .i64,
+        }, loc);
+        try store.setProcDebugName(proc, name);
+        _ = store.getProcSpec(proc).identity.writeSymbolName(symbol);
+    }
+
+    // An object emitted directly, and one composed from unit pieces.
+    var every_procedure = ObjectFileCompiler.initForExcerpts(allocator);
+    var direct = try every_procedure.compileToObjectFile(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
+    defer direct.deinit();
+    var compiler = ObjectFileCompiler.init(allocator);
+    var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), .x64linux);
+    defer pieces.deinit();
+    var composed = try compiler.composeObject(&.{&pieces}, .x64linux, .{ .roots = null });
+    defer composed.deinit();
+
+    for ([_][]const u8{ direct.object_bytes, composed.object_bytes }) |object| {
+        const debug_info = try ObjectWriter.elfSectionData(object, ".debug_info");
+        const symbol_names = try ObjectWriter.elfSectionData(object, ".strtab");
+        for (names, &symbols) |name, *symbol| {
+            try std.testing.expect(std.mem.find(u8, debug_info, name) != null);
+            try std.testing.expect(std.mem.find(u8, symbol_names, symbol) != null);
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, debug_info, symbol));
+        }
+    }
 }
 
 test "ObjectFileCompiler runtime static-root excerpts own only reachable canonical data" {
