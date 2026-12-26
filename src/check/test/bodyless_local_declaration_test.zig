@@ -130,3 +130,16 @@ test "a local annotation-only declaration of an undeclared type still reports th
         \\}
     , &.{ unused, read });
 }
+
+test "a local annotation-only declaration may name the enclosing function's type variable" {
+    try expectTitles(
+        \\f : a, a -> Bool where [a.is_eq : a, a -> Bool]
+        \\f = |x, y| {
+        \\    n = x
+        \\    d : a
+        \\    n == y
+        \\}
+        \\
+        \\r = (f(1.U64, 1), f("a", "b"))
+    , &.{ "Unused Variable", unused });
+}

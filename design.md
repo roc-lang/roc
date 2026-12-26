@@ -2176,20 +2176,25 @@ checker recovery. The recovery rules:
   (`hoist_roots.Body.valueless_binding`, output as a `hoisted_validation`
   root): the root evaluates the right-hand side for its effects up to where
   it crashes and archives nothing, so its result is unit-valued like any
-  validation root's, and no erroneous type is lowered. The binding's own
-  constant root has no concrete type and is never requested; nothing reads
-  it. Its `dbg` and other effects therefore run exactly once, at compile
-  time, in every lowering mode, and a crash with a message is reported as a
-  compile-time crash. The constant root's entry wrapper holds none of the
-  right-hand side's instantiation edges (Literal Arguments): the
-  valueless-binding root's wrapper holds them at that root's closed
-  instance, so a polymorphic constant the right-hand side reads is a root
-  there, never forwarded to the constant wrapper's scheme, which no caller
-  instantiates. A value whose annotation is erroneous is unannotated
-  here, because the annotation declares no type: its right-hand side is the
-  runtime error and every use is erroneous at the use, so it binds nothing
-  the same way, and no instance of it is ever evaluated at the annotation's
-  erroneous type. Any other annotated value keeps its annotated type, is
+  validation root's, and no erroneous type is lowered. The binding's own root
+  is marked where it is published (`CompileTimeRootCompletion.valueless`) and
+  is never requested; nothing reads it. The right-hand side's `dbg` and other
+  effects therefore run exactly once, at compile time, in every lowering mode,
+  and a crash with a message is reported as a compile-time crash. Both roots'
+  entry wrappers hold the one right-hand side, and only the valueless-binding
+  root's runs, with no dictionary parameters, so the right-hand side's method
+  evidence never names a parameter of the binding's scheme: in
+  `handlers = { on_click: send, on_key: nope }` with `send = |x| x.dispatch()`
+  and `nope` undeclared, the requirement of the read of `send` resolves as one
+  no use fixes. The binding's own entry wrapper also holds none of the right-hand
+  side's instantiation edges (Literal Arguments): the valueless-binding root's
+  wrapper holds them at that root's closed instance, so a polymorphic constant
+  the right-hand side reads is a root there, never forwarded to the binding
+  wrapper's scheme, which no caller instantiates. A value whose annotation is
+  erroneous is unannotated here, because the annotation declares no type: its
+  right-hand side is the runtime error and every use is erroneous at the use,
+  so it binds nothing the same way, and no instance of it is ever evaluated at
+  the annotation's erroneous type. Any other annotated value keeps its annotated type, is
   evaluated as its own constant root, and its uses read the stored crash. An
   effectful value is rejected as effectful and is never evaluated at
   compile time. A crashing destructure has no name of its own; its pattern
@@ -3917,7 +3922,12 @@ before it live. Procedure arguments, which the prologue writes, and locals in
 deferred string-match captures, which the backend materializes outside the
 statements that access them, keep their activation lifetime. So does a
 dynamic local's slot, which holds an address the backend sets outside the
-statements that access the local.
+statements that access the local, and so does a dynamic local's metadata:
+its descriptor, and an open row's field positions and rest descriptor. Every
+access of the dynamic local reads its metadata, which the statement does not
+name as an operand. `lir.DynMetadata` is the one inventory of those reads,
+and every backend that reuses storage by LIR liveness keeps the storage of
+each local it lists for the whole procedure, sharing it with no other value.
 
 The operands of a `str_from_parts` concatenation are copied into one array per
 procedure, sized for the procedure's largest concatenation, which the value
@@ -9608,12 +9618,22 @@ A non-exhaustive destructure in an unguarded runtime position is itself a strict
 compile-time demand when its right-hand side is top-level-equivalent. This demand
 does not depend on whether the pattern contains a binder or whether any binder is
 later referenced. The checker records the complete checked source pattern and
-right-hand side as a deferred validation candidate, together with the prospective
-maximal expression root that can own its evaluation. The candidate retains a
-dedicated validation candidate until request eligibility establishes that the
-published expression owner or a live-binder extraction will run. This prevents a
-non-concrete or otherwise rejected prospective owner from losing the validation,
-while a kept owner prevents the right-hand side from evaluating twice.
+right-hand side as a deferred validation candidate, which selects a validation
+root of its own. Only request eligibility establishes which roots run, so
+checked publication decides whether that root is needed: it is dropped exactly
+when a requested root evaluates the destructure already, either by extracting a
+binder of the same pattern or because the root's expression holds the
+destructure. A validation therefore survives when every root around it is
+rejected or not concrete, and its right-hand side is evaluated once when one of
+them runs.
+
+Publication reads which roots hold a destructure from what checking recorded;
+it walks no expression to find out. Checking numbers the validations in the
+order it records them, each once its right-hand side is checked, so the
+validations inside one expression are contiguous, and each selected root
+carries that range (`SelectedHoistedRoot.validations`). An expression that
+holds a lambda is not a root of a runtime body, so a root evaluates every
+validation in its range without waiting on a call.
 
 A validation-only root does not survive pruning when its right-hand side
 needs evidence an enclosing function supplies: its type reaches a quantified
@@ -9654,11 +9674,13 @@ Empirical validation decides only the sites that compile-time evaluation alone
 reaches.
 
 One site can be evaluated by more than one root. Every pattern root of a
-top-level destructure matches the shared right-hand side against the complete
-pattern, so a site the first of them replaces is evaluated by each: checked
-publication names all of them in the site's `compile_time_replaced_by_roots`
-policy, the first being the root that replaces the site's source occurrence,
-and any of them may decide it. Every instance root of a polymorphic constant
+destructure matches the shared right-hand side against the complete pattern,
+so a site the first of them replaces is evaluated by each. Roots also nest: a
+root whose expression holds another root's destructure evaluates its sites
+again. Checked publication names every root whose claimed tree holds the site in
+the site's `compile_time_replaced_by_roots` policy (`SiteEvaluators`), the
+first being the root that replaces the site's source occurrence, and any of
+them may decide it. Every instance root of a polymorphic constant
 runs the constant's body. (A function's sites are checked as runtime code, so
 checking reports a missing case there statically, and a root reaching it
 crashes.) The first failure reports the site's diagnostic; it stays pending,
@@ -10958,8 +10980,15 @@ A literal whose type is `Str`, whether the checker proved it (a `str` checked
 expression over its segments and values) or a generalized literal
 instantiated at `Str`, never calls the assembler. Its non-empty segments and
 its values are written once by the `str_from_parts` low-level op: the builtin
-sums the lengths, allocates one small or heap string, and copies each part in,
-borrowing every part. An empty segment writes nothing, so it is not a part
+sums the lengths and copies each part into one string. It consumes the first
+part and borrows the others. When nothing else holds the first part's
+allocation, the others are appended to it, growing it by the same geometric
+step as `Str.concat`, so `$out = "${$out}, ${item}"` is linear; otherwise one
+small or heap string of exactly the total length is allocated. A first part
+that lives on after the literal could never be appended to, so ARC selects
+`str_from_parts_borrowed` for it, which borrows every part and needs no
+reference count traffic. An empty segment
+writes nothing, so it is not a part
 (`CheckedBodyStoreView.isEmptyStrSegment`); a literal that is one part is
 that part. The op takes any number of parts and every backend marshals them
 through a stack array sized by the call.
@@ -18028,8 +18057,9 @@ Sharing is safe because the type store keeps a frozen class's meaning fixed
 while uses relate to it (Shared Ground Types, below). A type error in one use
 poisons that use's own occurrences and never the instance other uses share.
 Builds with runtime safety check
-the mechanism against what it replaces: every replay first relates a fresh
-copy of the method's scheme to the edge's callable in a discarded probe and requires
+the mechanism against what it replaces: every replay first instantiates the
+method's scheme with the `Instantiator`, as selecting the target afresh does,
+relates that instance to the edge's callable in a discarded probe and requires
 the result to equal the frozen instance exactly, expanding transparent aliases
 at every depth (including row extensions) and comparing each record or tag
 union row as its fields or tags sorted by name, however many extensions store
@@ -20307,8 +20337,8 @@ Other solved-graph mutations:
   its rank never changes, and every write aimed at one of its variables
   detaches that variable first; none of this changes a type any use observes,
   and it ends when module checking does.
-  `freezeTypeGraph` and the runtime-safety check `copySchemeForReplayCheck`
-  write descriptors only of the fresh classes they themselves create.
+  `freezeTypeGraph` writes descriptors only of the fresh classes it itself
+  creates.
 - `resumeStaticDispatchDrain` settling a use (`finishUseSettling`)—rule: a
   use's relations settle as one unit (Pending Dispatch Requirements In Type
   Schemes, above). It changes only the order in which queued relations are
@@ -21433,8 +21463,11 @@ body: a store per local would be a stack access in the entry block, which
 LLVM's WebAssembly register stackifier handles quadratically in that block's
 uses of the frame register, and an address held from the prologue to a distant
 use is what LLVM's register allocator handles quadratically in a large body.
-The dev backend adjusts the stack pointer after its fixed frame and keeps the
-region base in a frame slot; the wasm backend bumps the shadow stack; the
+The dev backend lowers the stack pointer after its fixed frame and places the
+locals downward from it, also one run per descriptor: a descriptor's size is a
+multiple of its alignment, so it aligns a run's first address once and reaches
+each further local by subtracting the size, storing every address in its
+local's frame slot. The wasm backend bumps the shadow stack; the
 interpreter allocates a buffer per activation.
 
 Boxy lowering gives a call fresh result storage, separate from its arguments
@@ -21463,6 +21496,24 @@ padding. Record updates already visit fields in memory order and clear gaps
 during that traversal. Neither operation clears bytes it then fills from a
 field value, and both preserve initialized padding without additional layout
 metadata.
+
+The Boxy runtime builds the common shapes without a call. An operand whose
+component descriptor is not a recursion box is moved by a byte copy. When that
+holds for every operand, each is at most 32 bytes, at most 16
+bytes are left to clear, and a tag has at most one payload, construction is
+loads and stores in the entry point itself. A record in structural order that
+is given all its fields has unwritten bytes only after its last one, since its
+fields are sorted by descending alignment; a record in declared order takes
+this path only when its fields leave no unwritten bytes. Every other record
+and tag takes the general path, and both paths write the same bytes. Only a
+component's own descriptor says whether its slot is a recursion box: a record
+off every size cycle can share its committed layout with a payload on one.
+
+The native dev backend assembles a struct, a tag union, or a call result
+returned by pointer in the target local's own frame slot. The stack plan can
+give the target the slot of an operand whose last use is that statement, so
+the backend compares the byte ranges of the slots and assembles in a fresh
+slot when any operand occupies part of the target's.
 
 The LIR statements a generic body uses on dynamic values all name the
 descriptor explicitly as an operand:
@@ -27304,9 +27355,51 @@ plain source `for` loop binds nothing from it and simply continues with `rest`.
 
 `.boxy` lowering emits the same loop from the checked plan: it dispatches the
 plan's `iter` call once and its `next` call each round, as the plan resolves
-them, and matches the step's tag. It recognizes no iterator producer and no
-`next` implementation. The call producing the loop's iterator receives the
+them, and matches the step's tag. The call producing the loop's iterator receives the
 loop's step slot when it is a direct call ("Loop Step Slots").
+
+A `.boxy` loop whose iterator is built in the loop itself, from a source and
+adapters over it, runs as a counter or index loop that builds and calls no
+step function (`body.zig` `iteratorChain`, `forChainStart`). The chain is
+read from the checker's `IteratorProducer` stamps alone: the checker stamps a
+procedure target whose definition is one of a fixed set of Builtin
+definitions (`BuiltinLowLevel.zig` `iterator_producer_names`, matched
+only in the Builtin module, as compiler intrinsics are). The plan's `iter`
+dispatch stamped `list_iter`, `list_iter_rev` or `str_iter_utf8` makes the
+iterable the source; one stamped `range_iter` makes it a range source when
+the iterable is a call stamped `range_exclusive_to` or `range_inclusive_to`,
+which `lower..<upper` and `lower..=upper` over a builtin integer type are;
+and one stamped `iter_identity` makes the iterable expression the chain. In
+that chain, each dispatch call of a value result whose target is stamped
+`map`, `keep_if`, `drop_if`, `with_index`, `take_first` or `drop_first` is an
+adapter over its receiver, `iter_identity` passes its receiver through, and a
+`list_iter`, `list_iter_rev`, `str_iter_utf8` or `range_iter` call is the
+source, as for the `iter` dispatch. A chain whose source is anything else (an
+iterator value from elsewhere, a range value from elsewhere, or a producer
+this lowering does not run itself, such as `custom`, `concat` or `step_by`),
+or one with an operand that diverges, or a loop whose iterable or iterator
+type is erroneous, takes the protocol loop above. No
+producer is recognized by a name or a type shape.
+
+The loop evaluates the chain's operands in chain order before it starts,
+exactly when the producer calls would evaluate them, and carries the chain's
+state in one tuple: a list source's index (a reversed one's remaining
+count), a string source's byte index, a range source's next value (and, for
+an inclusive range, whether it has yielded its upper bound, so a range up to
+its type's largest value ends instead of wrapping), a `with_index` counter, a
+`take_first` remaining count and a `drop_first` pending count;
+join-parameter scalarization gives each its own local. Each iteration is the
+composition of the producers' steps: every `take_first` at its count ends the
+loop before the source steps, the source yields its item (`list_get_unsafe`
+or `str_get_utf8_byte_unsafe` by index, or the range's value while it is
+below its upper bound, or at most it when inclusive, stepping by one as
+`range_iter_standard` does), and the adapters run innermost first: `map`
+calls its transform, `keep_if` and `drop_if` call their predicate and
+continue the loop with the state the inner producers advanced to when they
+skip, `with_index` pairs the item with a counter that advances only when its
+item is yielded, `take_first` counts the item down, and `drop_first` skips
+while its count is pending. The observable behavior, including the order of
+the chain's function calls and which items they see, is the protocol's.
 
 No `for` node exists after Monotype IR.
 
@@ -30932,7 +31025,11 @@ before solving and never weakened:
 - low-level ops: each concrete operation's `RcEffect` is its signature; it is
   explicit static data on the op, never inferred. An ARC-only borrowed-result
   variant is likewise an explicit operation and signature, selected only by
-  the ARC rule above.
+  the ARC rule above. So is an ARC-only live-arguments variant
+  (`LowLevel.arcLiveArgsVariant`), which borrows every argument the source
+  operation consumes. Emission selects it when each of those arguments would
+  need a retain before the operation: the operation could then take none of
+  them over, and would only copy what it was given and release it.
 
 ### Interprocedural Solving
 
@@ -31934,6 +32031,18 @@ For a low-level operation, ownership-transferring positions are exactly
 operand supplies a stored unit to the result, and emission may move its existing
 unit instead of retaining it. That entry unit is therefore spent on this path,
 just like an aggregate operand; it cannot also be promised back to the caller.
+Moving a refcounted component read out of a parameter, a record field or a tag
+payload at any depth, spends the parameter's entry unit on that path too: the
+component's unit leaves with it, so the container cannot be handed back whole.
+Several components may move on one path, and a component may move from a
+container that itself moves, since each adds a retain rather than a second
+transfer of the entry unit. Only the path that moves the component is spent, so
+a function that takes a list out of its record argument, updates it, and
+rebuilds the record on success restitutes the untouched record on failure.
+When every outcome's paths move a component, as when a function takes a field
+before it knows its outcome, no outcome could hand the container back whole that
+way; the components are then retained instead of moved, and every outcome
+restitutes the container, unless a path spends the container itself.
 Same-value bindings preserve this transfer identity: a pure alias, a list
 reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
 view, whose owned unit retains through the match source, so moving the capture
@@ -31977,16 +32086,24 @@ result variants. A work item or visited key containing the complete remaining
 parameter mask is forbidden, because independent branches can otherwise
 materialize every subset of sixteen parameters.
 
-Every write to the returned local first kills the current discriminant witness;
-only an `assign_tag` or a `dyn.tag` with an immediate discriminant to that
-exact binding establishes a replacement. A fixed tag row has the same
+A procedure may return through several locals: each `ret` names the one its
+path constructed, as a tag built in one arm and a nested construct's join
+parameter in another do. The witness is the returned local last constructed on
+the path together with its discriminant, so it stays one finite control state
+however many locals the procedure returns. A `ret`, or a jump to one, has a
+witness only when the witness names the local it returns. A descriptor-backed
+result has one storage local, so every `ret` of such a procedure names it.
+
+Every write to the witnessed local first kills the current witness; only an
+`assign_tag` or a `dyn.tag` with an immediate discriminant to a returned local
+establishes a replacement. A fixed tag row has the same
 label-ordered discriminants at every instantiation, even if a payload needs a
 descriptor. Lowering emits those indices directly; when the row itself is
 open, a table-supplied index proves no outcome. Thus an
 alias, `set_local`, call result, store, or other rebind between tag construction
 and return rejects the capability rather than reusing stale tag information.
 The initial join rule carries a known witness only across a jump whose body is
-the exact `ret` of that returned local; any other join-carried witness is
+the exact `ret` of the witnessed local; any other join-carried witness is
 unsupported. The capability is rejected as a whole, rather than weakened or
 guessed, when any normal return lacks a current witness; a returned
 discriminant is not covered; the procedure or an invoked ownership operation
@@ -32141,8 +32258,17 @@ second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
 requires the field-read binding's only operand read to be that direct call,
-and the read to stand for no reread (Field Takes From Dying Aggregates).
-Dismantle analysis records `(call statement, argument position) -> (root,
+the read to stand for no reread (Field Takes From Dying Aggregates), and the
+binding to have exactly one definition, because a binding that another path
+defines can reach the call holding a value that is not the field's.
+While solving a container, a receipt ends the field's observations at the
+edges that restore it, so a read before the call can be the field's last. That
+holds only if the receipt's own read takes the field. When it does not, for
+example because another read between it and the call observes the field, the
+receipt's read retains, the call has nothing to return to the container, and
+the container is solved again without that receipt. A round only declines more
+receipts, representatives or views, so this terminates. Dismantle analysis
+records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
 aggregate resource is still present as a residual shell, a restituting edge
@@ -34566,6 +34692,8 @@ Which loops get a slot:
   function value, and a call whose type table reads the caller's own table
   inputs get none; the loop's step closure is then a heap allocation, as is
   every inner iterator of an adapter chain.
+- A loop that runs its iterator chain itself ("Iterator `for`") steps no
+  closure and needs none.
 
 Every Builtin producer and adapter builds its result as a record literal of
 the nominal, its step closure a lambda that is the value of a block

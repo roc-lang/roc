@@ -8172,8 +8172,9 @@ fn appendCompileTimeExhaustivenessProblem(
             };
         }
         // More than one root can evaluate one site: each instance root of a
-        // polymorphic constant runs the constant's body, and each pattern
-        // root of a destructure runs its right-hand side and pattern. The
+        // polymorphic constant runs the constant's body, each pattern root
+        // of a destructure runs its right-hand side and pattern, and a root
+        // may hold another root's destructure. The
         // first failure reports the site; the diagnostic stays pending, marked
         // reported, so each later root's identical failure matches it
         // without reporting it again. `finishPendingExhaustiveness` drops it.
