@@ -29667,3 +29667,226 @@ test "dev list_append_unsafe in a loop until the capacity is used" {
     const root_proc = try addNoArgProc(&store, join, .u64);
     try ListOpRoot.expectProcResult(&store, layouts, root_proc, exit.expected);
 }
+
+/// Seeds the inline Hasher tests start from: zero, all ones, the wyhash
+/// constants' neighbourhood, and a few arbitrary words.
+const inline_hasher_test_seeds = [_]u64{ 0, 1, std.math.maxInt(u64), 0xa0761d6478bd642f, 0x8000_0000_0000_0000, 0x0123_4567_89ab_cdef };
+
+/// Values for the inline Hasher tests: every byte position holds a distinct
+/// nonzero byte in some value, and each width's sign and range edges appear.
+const inline_hasher_test_values = [_]u64{
+    0,                     1,                     0x7f,                  0x80,
+    0xff,                  0x7fff,                0x8000,                0xffff,
+    0x7fff_ffff,           0x8000_0000,           0xffff_ffff,           0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000, std.math.maxInt(u64),  0x0102_0304_0506_0708, 0xf1e2_d3c4_b5a6_9788,
+    0xdead_beef_cafe_f00d, 0x0000_00ff_0000_0000,
+};
+
+const inline_hasher_scalar_ops = [_]struct { op: lir.LowLevel, layout_idx: layout.Idx }{
+    .{ .op = .hasher_write_bool, .layout_idx = .bool },
+    .{ .op = .hasher_write_u8, .layout_idx = .u8 },
+    .{ .op = .hasher_write_i8, .layout_idx = .i8 },
+    .{ .op = .hasher_write_u16, .layout_idx = .u16 },
+    .{ .op = .hasher_write_i16, .layout_idx = .i16 },
+    .{ .op = .hasher_write_u32, .layout_idx = .u32 },
+    .{ .op = .hasher_write_i32, .layout_idx = .i32 },
+    .{ .op = .hasher_write_u64, .layout_idx = .u64 },
+    .{ .op = .hasher_write_i64, .layout_idx = .i64 },
+};
+
+/// The value a literal of `layout_idx` holds when built from `bits`.
+fn inlineHasherTestValue(layout_idx: layout.Idx, bits: u64) u64 {
+    return switch (layout_idx) {
+        .bool => bits & 1,
+        .u8, .i8 => bits & 0xff,
+        .u16, .i16 => bits & 0xffff,
+        .u32, .i32 => bits & 0xffff_ffff,
+        else => bits,
+    };
+}
+
+/// A literal of the integer `layout_idx` holding `value`, sign-extended for
+/// signed layouts the way the frontend writes them.
+fn inlineHasherTestLiteral(r: *ListOpRoot, layout_idx: layout.Idx, value: u64) Allocator.Error!LocalId {
+    const signed: i64 = switch (layout_idx) {
+        .i8 => @as(i8, @bitCast(@as(u8, @truncate(value)))),
+        .i16 => @as(i16, @bitCast(@as(u16, @truncate(value)))),
+        .i32 => @as(i32, @bitCast(@as(u32, @truncate(value)))),
+        else => @bitCast(value),
+    };
+    return r.int(layout_idx, signed);
+}
+
+test "dev inline hasher scalar writes match the builtin for every width" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for (inline_hasher_scalar_ops) |entry| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+
+        const domain = @backingInt(lir.hasherDomain(entry.op));
+        const width = lir.hasherU64Width(entry.op);
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values) |bits| {
+                const value = inlineHasherTestValue(entry.layout_idx, bits);
+                const value_local = try inlineHasherTestLiteral(&r, entry.layout_idx, value);
+                const hashed = try r.low(.u64, entry.op, &.{ seed_local, value_local });
+                try r.check(hashed, builtins.hash.hasher_write_u64(seed, domain, value, width));
+            }
+        }
+        try r.expectRun();
+    }
+}
+
+test "dev inline hasher 128-bit writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    for ([_]lir.LowLevel{ .hasher_write_u128, .hasher_write_i128 }) |op| {
+        const value_layout: layout.Idx = if (op == .hasher_write_u128) .u128 else .i128;
+        const domain = @backingInt(lir.hasherDomain(op));
+        for (inline_hasher_test_seeds) |seed| {
+            const seed_local = try r.int(.u64, @bitCast(seed));
+            for (inline_hasher_test_values, 0..) |low, i| {
+                const high = inline_hasher_test_values[(i * 7 + 3) % inline_hasher_test_values.len];
+                const value = @as(u128, high) << 64 | low;
+                const lit = try r.literal(value_layout, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = value_layout }) });
+                const hashed = try r.low(.u64, op, &.{ seed_local, lit });
+                try r.check(hashed, builtins.hash.hasher_write_u128(seed, domain, low, high));
+            }
+        }
+    }
+    try r.expectRun();
+}
+
+test "dev inline hasher finish and chained writes match the builtin" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const hash = builtins.hash;
+    const u64_domain = @backingInt(hash.HasherDomain.u64);
+    for (inline_hasher_test_seeds) |seed| {
+        const seed_local = try r.int(.u64, @bitCast(seed));
+        try r.check(try r.low(.u64, .hasher_finish, &.{seed_local}), hash.hasher_finish(seed));
+
+        // The state is also the value written.
+        const self_written = try r.low(.u64, .hasher_write_u64, &.{ seed_local, seed_local });
+        try r.check(self_written, hash.hasher_write_u64(seed, u64_domain, seed, 8));
+
+        // Each result feeds the next write, as a record's hash does.
+        var state = seed_local;
+        var expected = seed;
+        for (inline_hasher_test_values[0..6], 0..) |bits, i| {
+            const entry = inline_hasher_scalar_ops[(i * 5) % inline_hasher_scalar_ops.len];
+            const value = inlineHasherTestValue(entry.layout_idx, bits);
+            state = try r.low(.u64, entry.op, &.{ state, try inlineHasherTestLiteral(&r, entry.layout_idx, value) });
+            expected = hash.hasher_write_u64(expected, @backingInt(lir.hasherDomain(entry.op)), value, lir.hasherU64Width(entry.op));
+        }
+        try r.check(try r.low(.u64, .hasher_finish, &.{state}), hash.hasher_finish(expected));
+    }
+    try r.expectRun();
+}
+
+test "dev inline list_map_can_reuse on unique, shared, sliced, empty and static lists" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+
+    var unique = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 4)});
+    unique = try r.low(list_layout, .list_append_unsafe, &.{ unique, try r.int(.i64, 11) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.incref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 0);
+    try r.decref(unique, list_layout);
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{unique}), 1);
+    try r.decref(unique, list_layout);
+
+    // A seamless slice of a unique allocation cannot be reused.
+    const exact = try r.list(list_layout, &.{ try r.int(.i64, 1), try r.int(.i64, 2), try r.int(.i64, 3) });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{exact}), 1);
+    const range_layout = try r.layouts.putCaptureStruct(&.{ .u64, .u64 });
+    const range = try r.record(range_layout, &.{ try r.int(.u64, 2), try r.int(.u64, 1) });
+    const slice = try r.low(list_layout, .list_sublist, &.{ exact, range });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{slice}), 0);
+    try r.decref(slice, list_layout);
+
+    // Lists with no allocation: `RocList.refcount` reports them unique.
+    const empty_literal = try r.list(list_layout, &.{});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{empty_literal}), 1);
+    const zero_capacity = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 0)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{zero_capacity}), 1);
+    try r.decref(zero_capacity, list_layout);
+    const unit_list = try r.layouts.insertLayout(layout.Layout.list(.zst));
+    const units = try r.literal(unit_list, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView("", 0, 0),
+        .len = 3,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{units}), 1);
+
+    // Static data's count is never 1.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "static bytes";
+    const static_bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{static_bytes}), 0);
+
+    try r.expectRun();
+}
+
+test "dev inline hasher and list_map_can_reuse low-levels call no builtin and compile for every target" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const seed = try r.int(.u64, 0x1234);
+    var state = try r.low(.u64, .hasher_write_u32, &.{ seed, try r.int(.u32, 7) });
+    state = try r.low(.u64, .hasher_write_i64, &.{ state, try r.int(.i64, -7) });
+    const wide = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = 1 << 70, .layout_idx = .u128 }) });
+    state = try r.low(.u64, .hasher_write_u128, &.{ state, wide });
+    try r.check(try r.low(.u64, .hasher_finish, &.{state}), 0);
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+    const l = try r.list(list_layout, &.{try r.int(.i64, 1)});
+    try r.check(try r.low(.u8, .list_map_can_reuse, &.{l}), 0);
+    try r.decref(l, list_layout);
+    // F64 writes still normalize through their builtin, so the check below
+    // can see calls.
+    const float_state = try r.low(.u64, .hasher_write_f64, &.{ seed, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
+    try r.check(float_state, 0);
+
+    try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_f64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u64)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_write_u128)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.hasherOp(.hasher_finish)));
+    try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_map_can_reuse)));
+    try r.expectCompilesForAllTargets();
+}
