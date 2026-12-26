@@ -9942,7 +9942,10 @@ type-rooted call or associated lookup through a type variable alias such as
 `Outer : a` among them, wherever the alias is declared), and reference to a
 local type declaration records the candidate depths it crosses, and the
 greatest fixpoint over references between candidates removes every candidate
-that reaches a contextual one. A reference to a local type declaration makes
+that reaches a contextual one. A candidate whose scheme shares a variable with
+an enclosing scope that quantifies it with a requirement is contextual too
+("Enclosing Variables Of A Nested Scheme"). A reference to a local type
+declaration makes
 the candidates it crosses contextual, from the shallowest of the variables,
 when the declaration has a context ("Body-Local Type Context" below); its
 methods are checked after many references to it, so each reference records
