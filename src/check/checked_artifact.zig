@@ -1989,7 +1989,12 @@ const CompileTimeRequestScheduler = struct {
         const start = self.beginFacts();
         const template = self.procedure_templates.get(@fromBackingInt(template_index));
         for (self.procedure_templates.templateLiteralArgumentDemand(&template)) |root| try self.addRootFact(root);
-        const refs = template.resolved_value_refs;
+        try self.readValueRefFacts(template.resolved_value_refs);
+        return self.endFacts(start);
+    }
+
+    /// What each resolved ref of the span `refs` names.
+    fn readValueRefFacts(self: *CompileTimeRequestScheduler, refs: ResolvedValueRefTableRef) Allocator.Error!void {
         const end = refs.start + refs.len;
         if (end > self.resolved_value_refs.template_refs.items().len) {
             checkedArtifactInvariant("compile-time request dependency ref span was outside the checked table", .{});
@@ -2002,7 +2007,6 @@ const CompileTimeRequestScheduler = struct {
             const callee = (try self.readResolvedRefFacts(self.resolved_value_refs.ref(@fromBackingInt(@intCast(raw))))) orelse continue;
             try self.addTemplateFact(callee);
         }
-        return self.endFacts(start);
     }
 
     /// The facts of the scheme a literal argument root's edge instantiates.
@@ -2024,6 +2028,16 @@ const CompileTimeRequestScheduler = struct {
             },
             .requirement => |requirement| try self.addTemplateFact(self.procedure_templates.templateRef(self.artifact_key.digest(), requirement.template)),
             .canonical => |template| try self.addTemplateFact(self.procedure_templates.templateRef(self.artifact_key.digest(), template)),
+            // A construction's omission instantiates the default's scheme:
+            // read the default's own refs when this module declares it. A
+            // default another module declares reads only that module's
+            // values, which complete before this module's roots.
+            .omission => |omission| {
+                const default = self.procedure_templates.omissionDefault(omission);
+                if (default.artifact.eql(self.artifact_key.digest())) {
+                    try self.readValueRefFacts(self.procedure_templates.defaultScheme(default.expr_node).value_refs);
+                }
+            },
         }
     }
 
@@ -14771,6 +14785,15 @@ const TemplateIteratorRefs = struct {
     default_iterator_refs: artifact_serialize.Span = .{},
     default_scheme_uses: artifact_serialize.Span = .{},
     default_scope_sites: artifact_serialize.Span = .{},
+    /// One entry per defaulted-field expression, in collection order: the
+    /// scheme its omission sites instantiate, and where its refs end within
+    /// the defaults' spans.
+    default_roots: []DefaultRootRefs = &.{},
+    /// Record constructions omitting a defaulted field, grouped per
+    /// template, then the defaults' (`default_omission_sites`).
+    omission_site_spans: []artifact_serialize.Span = &.{},
+    omission_sites: []CollectedOmissionSite = &.{},
+    default_omission_sites: artifact_serialize.Span = .{},
 
     fn deinit(self: *TemplateIteratorRefs, allocator: Allocator) void {
         allocator.free(self.spans);
@@ -14784,8 +14807,42 @@ const TemplateIteratorRefs = struct {
         allocator.free(self.scheme_use_scopes);
         allocator.free(self.scope_site_spans);
         allocator.free(self.scope_sites);
+        allocator.free(self.default_roots);
+        allocator.free(self.omission_site_spans);
+        allocator.free(self.omission_sites);
         self.* = .{};
     }
+};
+
+/// One defaulted-field expression's scheme (design.md "Defaulted Fields"):
+/// every construction site that omits the field relates the expression's
+/// checked type to the field's type, so that type's variables (the fresh
+/// copies of the declaration's parameters it mentions) are quantified by the
+/// default, exactly as a template's are by its function type. Its plan refs
+/// end at `plan_end` and its iterator plan refs at `iterator_end`, counted
+/// from the start of the defaults' spans; each begins where the previous
+/// entry's ends.
+const DefaultRootRefs = struct {
+    expr: CIR.Expr.Idx,
+    scheme_root: CheckedTypeId,
+    plan_end: u32,
+    iterator_end: u32,
+    /// Where its value refs end within `default_value_refs`.
+    value_ref_end: u32,
+    /// Where its generalized nested-procedure construction sites end within
+    /// `default_scope_sites`.
+    scope_site_end: u32,
+    /// Where its omission sites end within `default_omission_sites`.
+    omission_end: u32,
+};
+
+/// A record construction that omits a defaulted field
+/// (`ModuleEnv.record_omitted_defaults`, by index), in the scope it is in:
+/// an edge instantiating the default's scheme (design.md "Defaulted
+/// Fields").
+const CollectedOmissionSite = struct {
+    omission: u32,
+    scope: DispatchScope,
 };
 
 /// Nested functions that own a callable-derived dispatch scope, keyed by
@@ -14960,6 +15017,8 @@ fn sealCheckedProcedureTemplateRefs(
     defer collector.deinit();
     var inert = try skippableInertExprs(allocator, bodies.index(), static_dispatch_plans, .{ &local_schemes, &nested_function_uses, &callable_derived_schemes });
     defer inert.deinit(allocator);
+    // A construction that omits a defaulted field is an edge.
+    for (bodies.recordOmittedDefaults()) |omitted| clearInertAncestors(bodies.index(), &inert, @backingInt(omitted.expr));
     collector.inert = &inert;
 
     // Flatten each template's collected refs into the two shared per-table pools,
@@ -14996,6 +15055,10 @@ fn sealCheckedProcedureTemplateRefs(
     errdefer allocator.free(scheme_use_spans);
     const scope_site_spans = try allocator.alloc(artifact_serialize.Span, templates.templates.items().len);
     errdefer allocator.free(scope_site_spans);
+    var omission_site_pool = std.ArrayList(CollectedOmissionSite).empty;
+    errdefer omission_site_pool.deinit(allocator);
+    const omission_site_spans = try allocator.alloc(artifact_serialize.Span, templates.templates.items().len);
+    errdefer allocator.free(omission_site_spans);
 
     for (templates.templates.items(), 0..) |*template, template_index| {
         collector.clear();
@@ -15121,6 +15184,7 @@ fn sealCheckedProcedureTemplateRefs(
         iterator_spans[template_index] = try artifact_serialize.appendSpan(artifact_serialize.Span, static_dispatch.IteratorForPlanId, &iterator_ref_pool, allocator, collector.iterator_refs.items);
         scheme_use_spans[template_index] = try artifact_serialize.appendSpan(artifact_serialize.Span, CollectedSchemeUseSite, &scheme_use_pool, allocator, collector.scheme_use_sites.items);
         scope_site_spans[template_index] = try artifact_serialize.appendSpan(artifact_serialize.Span, CollectedScopeConstructionSite, &scope_site_pool, allocator, collector.scope_sites.items);
+        omission_site_spans[template_index] = try artifact_serialize.appendSpan(artifact_serialize.Span, CollectedOmissionSite, &omission_site_pool, allocator, collector.omission_sites.items);
         try value_ref_scope_pool.appendSlice(allocator, collector.value_ref_scopes.items);
         try dispatch_ref_scope_pool.appendSlice(allocator, collector.dispatch_ref_scopes.items);
         try iterator_scope_pool.appendSlice(allocator, collector.iterator_ref_scopes.items);
@@ -15139,11 +15203,25 @@ fn sealCheckedProcedureTemplateRefs(
     var default_iterator_refs: artifact_serialize.Span = .{};
     var default_scheme_uses: artifact_serialize.Span = .{};
     var default_scope_sites: artifact_serialize.Span = .{};
+    var default_omission_sites: artifact_serialize.Span = .{};
+    const default_roots = try allocator.alloc(DefaultRootRefs, default_exprs.len);
+    errdefer allocator.free(default_roots);
     {
         collector.clear();
-        for (default_exprs) |default| {
+        for (default_exprs, default_roots) |default, *root| {
             try collector.collectExpr(default);
+            root.* = .{
+                .expr = default,
+                .scheme_root = checked_types.rootForSourceVar(module, module.exprType(default)) orelse
+                    checkedArtifactInvariant("a defaulted field expression's type root was not published", .{}),
+                .plan_end = @intCast(collector.dispatch_refs.items.len),
+                .iterator_end = @intCast(collector.iterator_refs.items.len),
+                .value_ref_end = @intCast(collector.value_refs.items.len),
+                .scope_site_end = @intCast(collector.scope_sites.items.len),
+                .omission_end = @intCast(collector.omission_sites.items.len),
+            };
         }
+        default_omission_sites = try artifact_serialize.appendSpan(artifact_serialize.Span, CollectedOmissionSite, &omission_site_pool, allocator, collector.omission_sites.items);
         default_plan_refs = try artifact_serialize.appendSpan(artifact_serialize.Span, static_dispatch.StaticDispatchPlanId, &dispatch_ref_pool, allocator, collector.dispatch_refs.items);
         default_value_refs = try artifact_serialize.appendSpan(artifact_serialize.Span, ResolvedValueRefId, &value_ref_pool, allocator, collector.value_refs.items);
         default_iterator_refs = try artifact_serialize.appendSpan(artifact_serialize.Span, static_dispatch.IteratorForPlanId, &iterator_ref_pool, allocator, collector.iterator_refs.items);
@@ -15191,6 +15269,10 @@ fn sealCheckedProcedureTemplateRefs(
         .default_iterator_refs = default_iterator_refs,
         .default_scheme_uses = default_scheme_uses,
         .default_scope_sites = default_scope_sites,
+        .default_roots = default_roots,
+        .omission_site_spans = omission_site_spans,
+        .omission_sites = try omission_site_pool.toOwnedSlice(allocator),
+        .default_omission_sites = default_omission_sites,
     };
 }
 
@@ -19493,6 +19575,7 @@ const CheckedTemplateRefCollector = struct {
     scheme_use_sites: std.ArrayList(CollectedSchemeUseSite),
     scheme_use_scopes: std.ArrayList(DispatchScope),
     scope_sites: std.ArrayList(CollectedScopeConstructionSite),
+    omission_sites: std.ArrayList(CollectedOmissionSite),
     specialization_relations: std.ArrayList(SpecializationInterfaceRelation),
     specialization_types: std.ArrayList(CheckedTypeId),
     template_root_expr: ?CIR.Expr.Idx = null,
@@ -19538,6 +19621,7 @@ const CheckedTemplateRefCollector = struct {
             .scheme_use_sites = .empty,
             .scheme_use_scopes = .empty,
             .scope_sites = .empty,
+            .omission_sites = .empty,
             .specialization_relations = .empty,
             .specialization_types = .empty,
             .scopes = .empty,
@@ -19563,6 +19647,7 @@ const CheckedTemplateRefCollector = struct {
         self.scheme_use_sites.deinit(self.allocator);
         self.scheme_use_scopes.deinit(self.allocator);
         self.scope_sites.deinit(self.allocator);
+        self.omission_sites.deinit(self.allocator);
         self.specialization_relations.deinit(self.allocator);
         self.specialization_types.deinit(self.allocator);
         self.scopes.deinit(self.allocator);
@@ -19580,6 +19665,7 @@ const CheckedTemplateRefCollector = struct {
         self.scheme_use_sites.clearRetainingCapacity();
         self.scheme_use_scopes.clearRetainingCapacity();
         self.scope_sites.clearRetainingCapacity();
+        self.omission_sites.clearRetainingCapacity();
         self.specialization_relations.clearRetainingCapacity();
         self.specialization_types.clearRetainingCapacity();
         self.template_root_expr = null;
@@ -19789,6 +19875,19 @@ const CheckedTemplateRefCollector = struct {
             );
         }
         const raw = @backingInt(expr_id);
+        // Each field a construction omits materializes its default there:
+        // an edge instantiating the default's scheme.
+        if (data == .record or data == .empty_record) {
+            const all = bodies.recordOmittedDefaults();
+            const omitted = bodies.recordOmittedDefaultsOf(expr_id);
+            if (omitted.len != 0) {
+                const first: u32 = @intCast(omitted.ptr - all.ptr);
+                for (0..omitted.len) |offset| try self.omission_sites.append(self.allocator, .{
+                    .omission = first + @as(u32, @intCast(offset)),
+                    .scope = self.currentScope(),
+                });
+            }
+        }
         switch (data) {
             .lookup_local, .lookup_external, .lookup_required => {
                 if (bodies.resolvedRef(expr_id)) |ref_id| try self.appendValueRef(ref_id);
@@ -20568,6 +20667,16 @@ pub const CheckedProcedureTemplateTable = struct {
     /// The literal arguments of each procedure or local-function use, by
     /// use expression, ascending.
     literal_use_edges: collections.SafeList(LiteralEdgeEntry) = .{},
+    /// The literal arguments of each record construction's omission of a
+    /// defaulted field, by its index in the module's
+    /// `record_omitted_defaults`, ascending.
+    literal_omission_edges: collections.SafeList(LiteralEdgeEntry) = .{},
+    /// The scheme of each defaulted-field expression this module declares
+    /// (design.md "Defaulted Fields"), by expression node, ascending.
+    default_schemes: collections.SafeList(DefaultScheme) = .{},
+    /// The default each omission materializes and its instance of the
+    /// default's scheme, indexed by omission.
+    omission_defaults: collections.SafeList(OmissionDefault) = .{},
     /// Base lookups of pattern extraction and validation roots, by root id.
     literal_pattern_base_edges: collections.SafeList(LiteralEdgeEntry) = .{},
     /// Relation semantics of each
@@ -20601,6 +20710,9 @@ pub const CheckedProcedureTemplateTable = struct {
         literal_edge_args_pool: SerializedSlice(LiteralArgSource) = .{},
         literal_node_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         literal_use_edges: SerializedSlice(LiteralEdgeEntry) = .{},
+        literal_omission_edges: SerializedSlice(LiteralEdgeEntry) = .{},
+        default_schemes: SerializedSlice(DefaultScheme) = .{},
+        omission_defaults: SerializedSlice(OmissionDefault) = .{},
         literal_pattern_base_edges: SerializedSlice(LiteralEdgeEntry) = .{},
         dispatch_relation_kinds: SerializedSlice(DispatchRelationKind) = .{},
         dispatch_scopes: SerializedSlice(DispatchRefScope) = .{},
@@ -21037,12 +21149,45 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.literal_argument_demand_pool.items()[template.literal_argument_demand.start .. template.literal_argument_demand.start + template.literal_argument_demand.len];
     }
 
+    /// The scheme of the defaulted-field expression at `expr_node`.
+    pub fn defaultScheme(self: *const CheckedProcedureTemplateTable, expr_node: u32) *const DefaultScheme {
+        return &self.default_schemes.items()[self.defaultSchemeIndex(expr_node)];
+    }
+
+    /// The index in `default_schemes` of the defaulted-field expression at
+    /// `expr_node`.
+    pub fn defaultSchemeIndex(self: *const CheckedProcedureTemplateTable, expr_node: u32) u32 {
+        const index = std.sort.binarySearch(DefaultScheme, self.default_schemes.items(), expr_node, struct {
+            fn order(target: u32, item: DefaultScheme) std.math.Order {
+                return std.math.order(target, item.expr_node);
+            }
+        }.order) orelse checkedArtifactInvariant("a defaulted field expression has no published scheme", .{});
+        return @intCast(index);
+    }
+
+    /// The default omission `omission` of this module materializes, at the
+    /// instance the omission gives it.
+    pub fn omissionDefault(self: *const CheckedProcedureTemplateTable, omission: u32) OmissionDefault {
+        return self.omission_defaults.items()[omission];
+    }
+
+    /// A defaulted-field expression's quantified variables.
+    pub fn defaultSchemeVars(self: *const CheckedProcedureTemplateTable, scheme: *const DefaultScheme) []const CheckedTypeId {
+        return self.scheme_vars_pool.items()[scheme.scheme_vars.start..][0..scheme.scheme_vars.len];
+    }
+
+    /// A defaulted-field expression's literal requirements.
+    pub fn defaultLiteralRequirements(self: *const CheckedProcedureTemplateTable, scheme: *const DefaultScheme) []const LiteralRequirement {
+        return self.literal_requirements_pool.items()[scheme.literal_requirements.start..][0..scheme.literal_requirements.len];
+    }
+
     /// The literal arguments of `edge`, one per literal requirement of the scheme it
     /// instantiates, in literal requirement order; empty when the scheme has none.
     pub fn literalEdgeArgs(self: *const CheckedProcedureTemplateTable, edge: LiteralEdge) []const LiteralArgSource {
         const entries: []const LiteralEdgeEntry, const key: u32 = switch (edge) {
             .node => |id| .{ self.literal_node_edges.items(), @backingInt(id) },
             .use => |expr| .{ self.literal_use_edges.items(), @backingInt(expr) },
+            .omission => |omission| .{ self.literal_omission_edges.items(), omission },
             .pattern_base => |root| .{ self.literal_pattern_base_edges.items(), @backingInt(root) },
             // The invocation's frame derives its literal arguments from its
             // types, as the platform's call does.
@@ -23691,9 +23836,9 @@ const EnclosingIdentityIndex = struct {
 };
 
 /// One scheme context a collected span attributes to a dispatch site: the
-/// enclosing template's checked function root (null for a defaulted-field
-/// expression, which no template quantifies) and the generalized-local scope
-/// that owns the reference.
+/// enclosing scheme's root (a template's checked function root, or a
+/// defaulted-field expression's own type; null for a site in no scheme) and
+/// the generalized-local scope that owns the reference.
 const EnclosingDispatchSite = struct {
     template_root: ?CheckedTypeId,
     scope: DispatchScope,
@@ -24010,16 +24155,26 @@ fn specializeResolvedStaticDispatchPlanCallables(
         );
     }
     // Defaulted-field expressions (design.md "Defaulted Fields") are lowered
-    // standalone at every omitting construction site: no template quantifies
-    // their variables, only a generalized local function inside one.
-    try appendEnclosingDispatchSites(
-        &chains,
-        plans,
-        template_refs,
-        null,
-        template_refs.default_plan_refs,
-        template_refs.default_iterator_refs,
-    );
+    // at every omitting construction site, which relates the expression's
+    // type to the field's: the default's own type is the scheme around its
+    // sites, and a generalized local function inside it adds its scope.
+    var plan_start: u32 = 0;
+    var iterator_start: u32 = 0;
+    for (template_refs.default_roots) |root| {
+        try appendEnclosingDispatchSites(
+            &chains,
+            plans,
+            template_refs,
+            root.scheme_root,
+            .{ .start = template_refs.default_plan_refs.start + plan_start, .len = root.plan_end - plan_start },
+            .{ .start = template_refs.default_iterator_refs.start + iterator_start, .len = root.iterator_end - iterator_start },
+        );
+        plan_start = root.plan_end;
+        iterator_start = root.iterator_end;
+    }
+    if (plan_start != template_refs.default_plan_refs.len or iterator_start != template_refs.default_iterator_refs.len) {
+        checkedArtifactInvariant("defaulted field roots did not cover their collected refs", .{});
+    }
 
     const evidence_closure = try allocator.alloc(DirectEvidenceClosure, plans.evidence_nodes.items().len);
     defer allocator.free(evidence_closure);
@@ -24375,9 +24530,9 @@ fn typeRootForIdentity(
     return slot.value_ptr.*;
 }
 
-/// Whether the scheme `key` names (a template's own, or a generalized local
-/// scope's) or one enclosing it quantifies the variable whose identity origin
-/// is `origin`.
+/// Whether the scheme `key` names (a template's own, a defaulted-field
+/// expression's, or a generalized local scope's) or one enclosing it
+/// quantifies the variable whose identity origin is `origin`.
 fn literalRequirementVariableIsBound(
     store: *const CheckedTypeStore,
     templates: *const CheckedProcedureTemplateTable,
@@ -24398,7 +24553,414 @@ fn literalRequirementVariableIsBound(
             if (store.identityOrigin(bound) == origin) return true;
         }
     }
+    if (key.default) |ordinal| {
+        for (templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal])) |bound| {
+            if (store.identityOrigin(bound) == origin) return true;
+        }
+    }
     return false;
+}
+
+/// The importers `publishLiteralArgumentRoots` reads other modules' types
+/// through, by artifact key.
+const Projectors = std.AutoHashMapUnmanaged([32]u8, *CheckedTypeStoreImportProjector);
+
+/// The one importer in `importers` of the module `imported`, whose artifact
+/// is `artifact`.
+fn importerOf(
+    allocator: Allocator,
+    importers: *Projectors,
+    store: *CheckedTypeStore,
+    names: *canonical.CanonicalNameStore,
+    artifact: canonical.ArtifactRef,
+    imported: *const ImportedModuleView,
+) Allocator.Error!*CheckedTypeStoreImportProjector {
+    if (importers.get(artifact.bytes)) |importer| return importer;
+    const created = try allocator.create(CheckedTypeStoreImportProjector);
+    errdefer allocator.destroy(created);
+    created.* = CheckedTypeStoreImportProjector.init(allocator, store, names, imported);
+    try importers.put(allocator, artifact.bytes, created);
+    return created;
+}
+
+/// The omissions of defaulted fields `publishLiteralArgumentRoots` publishes
+/// for one module (design.md "Defaulted Fields"). `defaults`, `views` and
+/// `substs` are indexed by omission.
+const Omissions = struct {
+    defaults: []OmissionDefault,
+    /// The module declaring each omission's default; null for this one.
+    views: []?*const ImportedModuleView,
+    /// The types each collected omission gives its default's scheme
+    /// variables, held by the collector's `composed_substs`.
+    substs: []([]const CheckedTypeId),
+    collected: std.DynamicBitSetUnmanaged,
+    /// The templates whose evaluation materializes each of this module's
+    /// defaults, by the default's index in `default_schemes`.
+    holders: []std.ArrayListUnmanaged(u32),
+    /// The other defaults of this module each of its defaults materializes,
+    /// both by index in `default_schemes`.
+    nested: []std.ArrayListUnmanaged(u32),
+
+    fn init(allocator: Allocator, omission_count: usize, default_count: usize) Allocator.Error!Omissions {
+        const defaults = try allocator.alloc(OmissionDefault, omission_count);
+        errdefer allocator.free(defaults);
+        const views = try allocator.alloc(?*const ImportedModuleView, omission_count);
+        errdefer allocator.free(views);
+        const substs = try allocator.alloc([]const CheckedTypeId, omission_count);
+        errdefer allocator.free(substs);
+        @memset(substs, &.{});
+        var collected = try std.DynamicBitSetUnmanaged.initEmpty(allocator, omission_count);
+        errdefer collected.deinit(allocator);
+        const holders = try allocator.alloc(std.ArrayListUnmanaged(u32), default_count);
+        errdefer allocator.free(holders);
+        @memset(holders, .empty);
+        const nested = try allocator.alloc(std.ArrayListUnmanaged(u32), default_count);
+        @memset(nested, .empty);
+        return .{ .defaults = defaults, .views = views, .substs = substs, .collected = collected, .holders = holders, .nested = nested };
+    }
+
+    fn deinit(self: *Omissions, allocator: Allocator) void {
+        allocator.free(self.defaults);
+        allocator.free(self.views);
+        allocator.free(self.substs);
+        self.collected.deinit(allocator);
+        for (self.holders) |*list| list.deinit(allocator);
+        allocator.free(self.holders);
+        for (self.nested) |*list| list.deinit(allocator);
+        allocator.free(self.nested);
+    }
+
+    /// Give each default the holders of every default that materializes it:
+    /// evaluating a template that materializes the enclosing default
+    /// materializes the nested one too.
+    fn closeHolders(self: *Omissions, allocator: Allocator) Allocator.Error!void {
+        for (self.nested) |list| {
+            if (list.items.len != 0) break;
+        } else return;
+        const Holding = struct { default: u32, template: u32 };
+        var seen: std.AutoHashMapUnmanaged(Holding, void) = .empty;
+        defer seen.deinit(allocator);
+        var pending: std.ArrayListUnmanaged(Holding) = .empty;
+        defer pending.deinit(allocator);
+        for (self.holders, 0..) |holders, default| for (holders.items) |template| {
+            const holding: Holding = .{ .default = @intCast(default), .template = template };
+            try seen.put(allocator, holding, {});
+            try pending.append(allocator, holding);
+        };
+        while (pending.pop()) |holding| for (self.nested[holding.default].items) |default| {
+            const nested: Holding = .{ .default = default, .template = holding.template };
+            if ((try seen.getOrPut(allocator, nested)).found_existing) continue;
+            try self.holders[default].append(allocator, holding.template);
+            try pending.append(allocator, nested);
+        };
+    }
+
+    fn takeDefaults(self: *Omissions) []OmissionDefault {
+        defer self.defaults = &.{};
+        return self.defaults;
+    }
+
+    /// Record that the scheme `scope` names holds `omission`: its instance
+    /// of the default's scheme, and its edge where that scheme can have a
+    /// literal requirement. Templates are collected in ascending order.
+    fn collect(
+        self: *Omissions,
+        allocator: Allocator,
+        collector: anytype,
+        bodies: *const CheckedBodies,
+        store: *CheckedTypeStore,
+        names: *canonical.CanonicalNameStore,
+        projectors: *Projectors,
+        templates: *const CheckedProcedureTemplateTable,
+        scope_states: anytype,
+        omission: u32,
+        scope: anytype,
+    ) Allocator.Error!void {
+        const default = self.defaults[omission];
+        const view = self.views[omission];
+        const table = if (view) |imported| imported.checked_procedure_templates else templates;
+        const ordinal = table.defaultSchemeIndex(default.expr_node);
+        const scheme = &table.default_schemes.items()[ordinal];
+        const vars = table.defaultSchemeVars(scheme);
+        if (view == null) {
+            if (scope.template) |template| {
+                const holders = &self.holders[ordinal];
+                if (holders.getLastOrNull() != template) try holders.append(allocator, template);
+            }
+            // A default materializing itself adds no holder.
+            if (scope.default) |enclosing| if (enclosing != ordinal) try self.nested[enclosing].append(allocator, ordinal);
+        }
+        const omitted = bodies.recordOmittedDefaults()[omission];
+        if (vars.len != 0 and !self.collected.isSet(omission)) {
+            const field_ty = try constructionFieldType(allocator, store, bodies.exprType(omitted.expr), bodies.recordOmittedDefault(omitted).field_name) orelse
+                checkedArtifactInvariant("a construction omitting a defaulted field has no such field in its type", .{});
+            const subst = if (view) |imported| instance: {
+                const importer = try importerOf(allocator, projectors, store, names, default.artifact, imported);
+                const formal = try importer.project(scheme.ty);
+                const formals = try allocator.alloc(CheckedTypeId, vars.len);
+                defer allocator.free(formals);
+                for (vars, formals) |variable, *out| out.* = try importer.project(variable);
+                break :instance try defaultInstanceSubstitution(allocator, store, names, formal, field_ty, formals);
+            } else try defaultInstanceSubstitution(allocator, store, names, scheme.ty, field_ty, vars);
+            {
+                errdefer allocator.free(subst);
+                try collector.composed_substs.append(allocator, subst);
+            }
+            self.substs[omission] = subst;
+        }
+        self.collected.set(omission);
+        // Another module's scheme has the literal requirements it was
+        // published with. This module's schemes hold their own literals'
+        // here, and only a scheme with variables gains any from its edges.
+        const can_require = if (view != null)
+            scheme.literal_requirements.len != 0
+        else
+            vars.len != 0 or scope_states.contains(.{ .default = ordinal });
+        if (!can_require) return;
+        try collector.add(.{
+            .key = .{ .omission = omission },
+            .callee = .{ .default = .{ .artifact = default.artifact, .expr_node = default.expr_node } },
+            .subst = self.substs[omission],
+            .scope = scope,
+            .owner_expr = omitted.expr,
+        });
+    }
+};
+
+/// The type of field `label` of a record construction whose type is `ty`:
+/// through aliases, the record's extension, and a nominal the construction
+/// is lifted to, whose backing is instantiated at the nominal's arguments;
+/// null when the record has no such field.
+fn constructionFieldType(allocator: Allocator, store: *CheckedTypeStore, ty: CheckedTypeId, label: canonical.RecordFieldLabelId) Allocator.Error!?CheckedTypeId {
+    var current = ty;
+    while (true) switch (store.payload(current)) {
+        .alias => |alias| current = alias.backing,
+        .nominal => |nominal| current = try store.ensureInstantiatedNominalBackingRootForPayload(allocator, nominal) orelse return null,
+        .record => |record| {
+            for (0..record.fields.len()) |index| {
+                const field = record.fields.get(index);
+                if (field.name == label) return field.ty;
+            }
+            current = record.ext;
+        },
+        .pending, .err, .flex, .rigid, .tuple, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return null,
+    };
+}
+
+/// The fields of the record type `ty` (through aliases and its extension
+/// chain), appended to `out`; returns the row's final extension.
+fn flattenCheckedRecord(allocator: Allocator, store: *const CheckedTypeStore, ty: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedRecordField)) Allocator.Error!CheckedTypeId {
+    var current = ty;
+    while (true) switch (store.payload(current)) {
+        .alias => |alias| current = alias.backing,
+        .record => |record| {
+            for (0..record.fields.len()) |index| try out.append(allocator, record.fields.get(index));
+            current = record.ext;
+        },
+        .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return current,
+    };
+}
+
+/// The tags of the tag union type `ty` (through aliases and its extension
+/// chain), appended to `out`; returns the row's final extension.
+fn flattenCheckedTagUnion(allocator: Allocator, store: *const CheckedTypeStore, ty: CheckedTypeId, out: *std.ArrayListUnmanaged(CheckedTag)) Allocator.Error!CheckedTypeId {
+    var current = ty;
+    while (true) switch (store.payload(current)) {
+        .alias => |alias| current = alias.backing,
+        .tag_union => |tag_union| {
+            for (0..tag_union.tags.len()) |index| try out.append(allocator, tag_union.tags.get(index));
+            current = tag_union.ext;
+        },
+        .pending, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .record, .empty_tag_union, .field_kind => return current,
+    };
+}
+
+/// A copy of `tags` that owns each tag's arguments too, for a payload the
+/// store takes over.
+fn dupeCheckedTags(allocator: Allocator, tags: []const CheckedTag) Allocator.Error![]const CheckedTag {
+    const owned = try allocator.alloc(CheckedTag, tags.len);
+    for (owned, tags) |*copy, tag| copy.* = .{ .name = tag.name };
+    errdefer freeOwned(allocator, @as([]const CheckedTag, owned));
+    for (owned, tags) |*copy, tag| copy.args = try allocator.dupe(CheckedTypeId, tag.args);
+    return owned;
+}
+
+/// The instance a construction that omits a defaulted field gives the
+/// default's scheme variables `vars` (design.md "Defaulted Fields"). The
+/// default's type `formal` is its field's type at fresh copies of the
+/// declaration's parameters, and `actual` is the field's type at the
+/// construction, the same field type at the construction's arguments: each
+/// variable's image is the type at its position in `actual`. Where `actual`
+/// is erroneous, every variable below that position takes the error.
+fn defaultInstanceSubstitution(
+    allocator: Allocator,
+    store: *CheckedTypeStore,
+    names: *const canonical.CanonicalNameStore,
+    formal: CheckedTypeId,
+    actual: CheckedTypeId,
+    vars: []const CheckedTypeId,
+) Allocator.Error![]CheckedTypeId {
+    const images = try allocator.alloc(?CheckedTypeId, vars.len);
+    defer allocator.free(images);
+    @memset(images, null);
+    const Pair = struct { formal: CheckedTypeId, actual: CheckedTypeId };
+    var pending: std.ArrayListUnmanaged(Pair) = .empty;
+    defer pending.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+    defer visited.deinit(allocator);
+    var formal_fields: std.ArrayListUnmanaged(CheckedRecordField) = .empty;
+    defer formal_fields.deinit(allocator);
+    var actual_fields: std.ArrayListUnmanaged(CheckedRecordField) = .empty;
+    defer actual_fields.deinit(allocator);
+    var formal_tags: std.ArrayListUnmanaged(CheckedTag) = .empty;
+    defer formal_tags.deinit(allocator);
+    var actual_tags: std.ArrayListUnmanaged(CheckedTag) = .empty;
+    defer actual_tags.deinit(allocator);
+    try pending.append(allocator, .{ .formal = formal, .actual = actual });
+    while (pending.pop()) |pair| {
+        if ((try visited.getOrPut(allocator, pair)).found_existing) continue;
+        const formal_payload = store.payload(pair.formal);
+        switch (formal_payload) {
+            .flex, .rigid => {
+                const origin = store.identityOrigin(pair.formal);
+                for (vars, images) |variable, *image| {
+                    if (store.identityOrigin(variable) != origin) continue;
+                    if (image.* == null) image.* = pair.actual;
+                    break;
+                }
+                continue;
+            },
+            .pending => checkedArtifactInvariant("a defaulted field expression's type is pending", .{}),
+            .err, .empty_record, .empty_tag_union, .field_kind => continue,
+            .alias, .record, .tuple, .nominal, .function, .tag_union => {},
+        }
+        var actual_payload = store.payload(pair.actual);
+        // An alias on one side only is its backing.
+        if (formal_payload != .alias) while (actual_payload == .alias) {
+            const backing = actual_payload.alias.backing;
+            actual_payload = store.payload(backing);
+        };
+        if (actual_payload == .err) {
+            // Every position below an erroneous one is erroneous.
+            switch (formal_payload) {
+                .alias => |alias| {
+                    for (alias.args) |arg| try pending.append(allocator, .{ .formal = arg, .actual = pair.actual });
+                    try pending.append(allocator, .{ .formal = alias.backing, .actual = pair.actual });
+                },
+                .nominal => |nominal| for (nominal.args) |arg| try pending.append(allocator, .{ .formal = arg, .actual = pair.actual }),
+                .tuple => |items| for (items) |item| try pending.append(allocator, .{ .formal = item, .actual = pair.actual }),
+                .function => |function| {
+                    for (function.args) |arg| try pending.append(allocator, .{ .formal = arg, .actual = pair.actual });
+                    try pending.append(allocator, .{ .formal = function.ret, .actual = pair.actual });
+                },
+                .record => |record| {
+                    for (0..record.fields.len()) |index| try pending.append(allocator, .{ .formal = record.fields.get(index).ty, .actual = pair.actual });
+                    try pending.append(allocator, .{ .formal = record.ext, .actual = pair.actual });
+                },
+                .tag_union => |tag_union| {
+                    for (0..tag_union.tags.len()) |index| for (tag_union.tags.get(index).args) |arg| try pending.append(allocator, .{ .formal = arg, .actual = pair.actual });
+                    try pending.append(allocator, .{ .formal = tag_union.ext, .actual = pair.actual });
+                },
+                .pending, .err, .flex, .rigid, .empty_record, .empty_tag_union, .field_kind => unreachable, // handled above
+            }
+            continue;
+        }
+        switch (formal_payload) {
+            // The same alias on both sides pairs its arguments; any other
+            // pairing is the alias's backing against the actual.
+            .alias => |alias| if (actual_payload == .alias and actual_payload.alias.name == alias.name and actual_payload.alias.origin_module == alias.origin_module) {
+                const actual_alias = actual_payload.alias;
+                if (alias.args.len != actual_alias.args.len) checkedArtifactInvariant("a default's type and its field's type differ in an alias's arity", .{});
+                for (alias.args, actual_alias.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                try pending.append(allocator, .{ .formal = alias.backing, .actual = actual_alias.backing });
+            } else {
+                try pending.append(allocator, .{ .formal = alias.backing, .actual = pair.actual });
+            },
+            .nominal => |nominal| {
+                if (actual_payload != .nominal) checkedArtifactInvariant("a default's type and its field's type differ in shape (nominal)", .{});
+                const actual_nominal = actual_payload.nominal;
+                if (nominal.args.len != actual_nominal.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a nominal's arity", .{});
+                for (nominal.args, actual_nominal.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+            },
+            .tuple => |items| {
+                if (actual_payload != .tuple) checkedArtifactInvariant("a default's type and its field's type differ in shape (tuple)", .{});
+                const actual_items = actual_payload.tuple;
+                if (items.len != actual_items.len) checkedArtifactInvariant("a default's type and its field's type differ in a tuple's arity", .{});
+                for (items, actual_items) |item, actual_item| try pending.append(allocator, .{ .formal = item, .actual = actual_item });
+            },
+            .function => |function| {
+                if (actual_payload != .function) checkedArtifactInvariant("a default's type and its field's type differ in shape (function)", .{});
+                const actual_function = actual_payload.function;
+                if (function.args.len != actual_function.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a function's arity", .{});
+                for (function.args, actual_function.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                try pending.append(allocator, .{ .formal = function.ret, .actual = actual_function.ret });
+            },
+            .record => {
+                formal_fields.clearRetainingCapacity();
+                actual_fields.clearRetainingCapacity();
+                const formal_ext = try flattenCheckedRecord(allocator, store, pair.formal, &formal_fields);
+                const actual_ext = try flattenCheckedRecord(allocator, store, pair.actual, &actual_fields);
+                std.sort.pdq(CheckedRecordField, formal_fields.items, names, checkedRecordFieldLabelLessThan);
+                std.sort.pdq(CheckedRecordField, actual_fields.items, names, checkedRecordFieldLabelLessThan);
+                var listed: usize = 0;
+                var unlisted: usize = 0;
+                for (actual_fields.items) |field| {
+                    if (listed < formal_fields.items.len and formal_fields.items[listed].name == field.name) {
+                        try pending.append(allocator, .{ .formal = formal_fields.items[listed].ty, .actual = field.ty });
+                        listed += 1;
+                    } else {
+                        actual_fields.items[unlisted] = field;
+                        unlisted += 1;
+                    }
+                }
+                if (listed != formal_fields.items.len) checkedArtifactInvariant("a default's type has a record field its field's type lacks", .{});
+                actual_fields.shrinkRetainingCapacity(unlisted);
+                // The formal row's tail stands for the actual's fields the
+                // formal does not list, in label order, then the actual's
+                // tail.
+                const residual = if (actual_fields.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .record = .{
+                    .fields = try dupeOwned(allocator, @as([]const CheckedRecordField, actual_fields.items)),
+                    .ext = actual_ext,
+                } });
+                try pending.append(allocator, .{ .formal = formal_ext, .actual = residual });
+            },
+            .tag_union => {
+                formal_tags.clearRetainingCapacity();
+                actual_tags.clearRetainingCapacity();
+                const formal_ext = try flattenCheckedTagUnion(allocator, store, pair.formal, &formal_tags);
+                const actual_ext = try flattenCheckedTagUnion(allocator, store, pair.actual, &actual_tags);
+                std.sort.pdq(CheckedTag, formal_tags.items, names, checkedTagBuildLabelLessThan);
+                std.sort.pdq(CheckedTag, actual_tags.items, names, checkedTagBuildLabelLessThan);
+                var listed: usize = 0;
+                var unlisted: usize = 0;
+                for (actual_tags.items) |actual_tag| {
+                    if (listed < formal_tags.items.len and formal_tags.items[listed].name == actual_tag.name) {
+                        const args = formal_tags.items[listed].args;
+                        if (args.len != actual_tag.args.len) checkedArtifactInvariant("a default's type and its field's type differ in a tag's arity", .{});
+                        for (args, actual_tag.args) |arg, actual_arg| try pending.append(allocator, .{ .formal = arg, .actual = actual_arg });
+                        listed += 1;
+                    } else {
+                        actual_tags.items[unlisted] = actual_tag;
+                        unlisted += 1;
+                    }
+                }
+                if (listed != formal_tags.items.len) checkedArtifactInvariant("a default's type has a tag its field's type lacks", .{});
+                actual_tags.shrinkRetainingCapacity(unlisted);
+                // The formal row's tail stands for the actual's tags the
+                // formal does not list, in label order, then the actual's
+                // tail.
+                const residual = if (actual_tags.items.len == 0) actual_ext else try store.appendSyntheticPayloadRoot(allocator, .{ .tag_union = .{
+                    .tags = try dupeCheckedTags(allocator, actual_tags.items),
+                    .ext = actual_ext,
+                } });
+                try pending.append(allocator, .{ .formal = formal_ext, .actual = residual });
+            },
+            .pending, .err, .flex, .rigid, .empty_record, .empty_tag_union, .field_kind => unreachable, // handled above
+        }
+    }
+    const out = try allocator.alloc(CheckedTypeId, vars.len);
+    for (images, out) |image, *slot| slot.* = image orelse checkedArtifactInvariant("a default's type variable has no position in its field's type", .{});
+    return out;
 }
 
 /// How the variables of a literal requirement's type stand at the edge that
@@ -24417,8 +24979,8 @@ const LiteralRequirementInstance = enum {
 };
 
 /// Classify the identity variables of `ty`, the type an edge in the scheme
-/// `key` names (null inside a defaulted field expression, which no scheme
-/// encloses) instantiates a literal requirement at. `ty` reaches a variable.
+/// `key` names (null for an edge no scheme encloses) instantiates a literal
+/// requirement at. `ty` reaches a variable.
 fn literalRequirementInstance(
     store: *const CheckedTypeStore,
     orderer: *CheckedIdentityOrderer,
@@ -24632,24 +25194,26 @@ fn publishLiteralArgumentRoots(
     const template_count = templates.templates.items().len;
     const scopes = templates.dispatch_scopes.items();
 
-    // Where an edge or a literal sits: the template whose body holds it and
-    // its innermost generalized local scope (`scope == null` at the
-    // template's root). The schemes around it quantify the variables its
-    // instantiations leave open. A scope inside a defaulted field
-    // expression has no template.
-    const ScopeKey = struct { template: ?u32, scope: ?u32 };
+    // Where an edge or a literal sits: the template or the defaulted field
+    // expression whose body holds it, and its innermost generalized local
+    // scope (`scope == null` at the body's root). The schemes around it
+    // quantify the variables its instantiations leave open.
+    const ScopeKey = struct { template: ?u32, scope: ?u32, default: ?u32 = null };
     // A scheme whose literal requirements are collected: a template's own,
-    // or a generalized local scope's. A scope's requirements are one list
-    // whichever template's body reaches it: a hoisted root's entry wrapper
-    // reaches the scopes of the template it was hoisted from, and lowering
-    // reads the scope's one `literal_requirements` in both.
+    // a defaulted field expression's own, or a generalized local scope's. A
+    // scope's requirements are one list whichever template's body reaches
+    // it: a hoisted root's entry wrapper reaches the scopes of the template
+    // it was hoisted from, and lowering reads the scope's one
+    // `literal_requirements` in both.
     const SchemeKey = union(enum) {
         template: u32,
         scope: u32,
+        default: u32,
 
         fn of(key: ScopeKey) @This() {
             if (key.scope) |scope| return .{ .scope = scope };
-            return .{ .template = key.template orelse checkedArtifactInvariant("a scheme key names neither a template nor a scope", .{}) };
+            if (key.default) |ordinal| return .{ .default = ordinal };
+            return .{ .template = key.template orelse checkedArtifactInvariant("a scheme key names no template, default or scope", .{}) };
         }
     };
     const ObligationKey = struct { site: LiteralSite, ty: [32]u8 };
@@ -24675,6 +25239,48 @@ fn publishLiteralArgumentRoots(
         scope_states.deinit(allocator);
     }
 
+    const default_roots = template_iterator_refs.default_roots;
+    const defaultScopeKey = struct {
+        fn get(ordinal: u32, scope: DispatchScope) ScopeKey {
+            return switch (scope) {
+                .root => .{ .template = null, .scope = null, .default = ordinal },
+                .generalized => |id| .{ .template = null, .scope = @backingInt(id), .default = ordinal },
+            };
+        }
+    }.get;
+
+    // Each defaulted-field expression's scheme (design.md "Defaulted
+    // Fields"): the variables its type mentions, which every omission of
+    // its field instantiates.
+    {
+        var schemes = try std.ArrayListUnmanaged(DefaultScheme).initCapacity(allocator, default_roots.len);
+        defer schemes.deinit(allocator);
+        var vars_pool = std.ArrayListUnmanaged(CheckedTypeId).empty;
+        defer vars_pool.deinit(allocator);
+        try vars_pool.appendSlice(allocator, templates.scheme_vars_pool.items());
+        var ref_start: u32 = 0;
+        for (default_roots) |root| {
+            const vars: []const CheckedTypeId = if (try store.rootContainsIdentityVariables(root.scheme_root)) try identity_orderer.identityRoots(root.scheme_root) else &.{};
+            const start: u32 = @intCast(vars_pool.items.len);
+            try vars_pool.appendSlice(allocator, vars);
+            if (schemes.items.len != 0 and schemes.items[schemes.items.len - 1].expr_node >= @backingInt(root.expr))
+                checkedArtifactInvariant("defaulted field expressions were not collected in ascending order", .{});
+            schemes.appendAssumeCapacity(.{
+                .expr_node = @backingInt(root.expr),
+                .ty = root.scheme_root,
+                .scheme_vars = .{ .start = start, .len = @intCast(vars.len) },
+                .value_refs = .{
+                    .start = template_iterator_refs.default_value_refs.start + ref_start,
+                    .len = root.value_ref_end - ref_start,
+                },
+            });
+            ref_start = root.value_ref_end;
+        }
+        templates.scheme_vars_pool.deinit(allocator);
+        templates.scheme_vars_pool = .fromOwnedSlice(try vars_pool.toOwnedSlice(allocator));
+        templates.default_schemes.deinit(allocator);
+        templates.default_schemes = .fromOwnedSlice(try schemes.toOwnedSlice(allocator));
+    }
     const scopeKeyOf = struct {
         fn get(template: ?u32, scope: DispatchScope) ScopeKey {
             return switch (scope) {
@@ -24697,40 +25303,69 @@ fn publishLiteralArgumentRoots(
         }
     }.get;
 
-    // Own sites: each open literal conversion plan is an literal requirement of the
-    // innermost scheme around it.
+    // Own sites: each open literal conversion plan is a literal requirement
+    // of the innermost scheme around it, a template's or a defaulted-field
+    // expression's. Any other plan is no own site and needs no scope key.
+    const isOwnSite = struct {
+        fn get(table: *const static_dispatch.StaticDispatchPlanTable, plan_id: static_dispatch.StaticDispatchPlanId) bool {
+            const plan = table.plans.items()[@backingInt(plan_id)];
+            if (literalKindOfPlan(table, plan) == null) return false;
+            return switch (plan.resolution) {
+                .evidence_dependent, .direct_parametric => true,
+                .direct_closed, .checked_error, .@"unreachable", .structural => false,
+                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
+            };
+        }
+    }.get;
+    const OwnSite = struct { plan: static_dispatch.StaticDispatchPlanId, key: ScopeKey };
+    var own_sites = std.ArrayListUnmanaged(OwnSite).empty;
+    defer own_sites.deinit(allocator);
     for (templates.templates.items(), 0..) |template, template_index| {
         const start = template.static_dispatch_plans.start;
         for (plans.template_refs.items()[start..][0..template.static_dispatch_plans.len], 0..) |plan_id, i| {
-            const plan = plans.plans.items()[@backingInt(plan_id)];
-            const kind = literalKindOfPlan(plans, plan) orelse continue;
-            switch (plan.resolution) {
-                .evidence_dependent, .direct_parametric => {},
-                .direct_closed, .checked_error, .@"unreachable", .structural => continue,
-                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
-            }
-            const key = SchemeKey.of(scopeKeyOf(@intCast(template_index), template_iterator_refs.plan_scopes[start + i]));
-            const entry = try scope_states.getOrPut(allocator, key);
-            if (!entry.found_existing) entry.value_ptr.* = .{};
-            const site: LiteralSite = .{ .module = owner_artifact, .node = plan.node, .kind = kind };
-            // The literal requirement's type is the converted value's: the literal's
-            // own for a numeral or a quote, the assembler's for an
-            // interpolation.
-            const ty = switch (kind) {
-                .interpolation => blk: {
-                    const expr: CIR.Expr.Idx = @fromBackingInt(@intCast(plan.node));
-                    if (bodies.exprDataKind(expr) != .interpolation) checkedArtifactInvariant("a literal conversion plan's expression is not a literal", .{});
-                    break :blk bodies.interpolationAssemblerType(expr);
-                },
-                .numeral, .quote => bodies.literalConversion(plan.node).ty,
-                .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
-            };
-            const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
-            const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
-            if (slot.found_existing) continue;
-            slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
-            try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
+            if (!isOwnSite(plans, plan_id)) continue;
+            try own_sites.append(allocator, .{ .plan = plan_id, .key = scopeKeyOf(@intCast(template_index), template_iterator_refs.plan_scopes[start + i]) });
         }
+    }
+    {
+        const span = template_iterator_refs.default_plan_refs;
+        var plan_start: u32 = 0;
+        for (default_roots, 0..) |root, ordinal| {
+            for (plan_start..root.plan_end) |i| {
+                const plan_id = plans.template_refs.items()[span.start + i];
+                if (!isOwnSite(plans, plan_id)) continue;
+                try own_sites.append(allocator, .{
+                    .plan = plan_id,
+                    .key = defaultScopeKey(@intCast(ordinal), template_iterator_refs.plan_scopes[span.start + i]),
+                });
+            }
+            plan_start = root.plan_end;
+        }
+    }
+    for (own_sites.items) |own_site| {
+        const plan = plans.plans.items()[@backingInt(own_site.plan)];
+        const kind = literalKindOfPlan(plans, plan).?;
+        const key = SchemeKey.of(own_site.key);
+        const entry = try scope_states.getOrPut(allocator, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const site: LiteralSite = .{ .module = owner_artifact, .node = plan.node, .kind = kind };
+        // The literal requirement's type is the converted value's: the literal's
+        // own for a numeral or a quote, the assembler's for an
+        // interpolation.
+        const ty = switch (kind) {
+            .interpolation => blk: {
+                const expr: CIR.Expr.Idx = @fromBackingInt(@intCast(plan.node));
+                if (bodies.exprDataKind(expr) != .interpolation) checkedArtifactInvariant("a literal conversion plan's expression is not a literal", .{});
+                break :blk bodies.interpolationAssemblerType(expr);
+            },
+            .numeral, .quote => bodies.literalConversion(plan.node).ty,
+            .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
+        };
+        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
+        if (slot.found_existing) continue;
+        slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
+        try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
     }
     // Each polymorphic constant's own value is a literal requirement of its
     // entry wrapper's scheme (design.md "Polymorphic Constants"): every use
@@ -24807,32 +25442,24 @@ fn publishLiteralArgumentRoots(
             .owner_expr = root.expr.get() orelse checkedArtifactInvariant("a polymorphic constant's root has no expression", .{}),
         });
     }
-    {
-        const span = template_iterator_refs.default_plan_refs;
-        for (plans.template_refs.items()[span.start..][0..span.len]) |plan_id| {
-            const plan = plans.plans.items()[@backingInt(plan_id)];
-            if (literalKindOfPlan(plans, plan) == null) continue;
-            switch (plan.resolution) {
-                .evidence_dependent, .direct_parametric => checkedArtifactInvariant("a defaulted field expression's literal has no scheme to carry its obligation", .{}),
-                .direct_closed, .checked_error, .@"unreachable", .structural => {},
-                .direct_pending => checkedArtifactInvariant("a literal conversion plan was left pending at literal argument publication", .{}),
-            }
-        }
-    }
 
     // The edges: every instantiation of a scheme inside this module.
+    // A defaulted-field expression a construction's omission instantiates:
+    // the default at `expr_node` of the module `artifact`.
+    const DefaultCallee = struct { artifact: canonical.ArtifactRef, expr_node: u32 };
     const CalleeRef = union(enum) {
         template: canonical.ProcedureTemplateRef,
         scope: DispatchScopeId,
         /// A generalized local of another module: a method of a type that
         /// module declares in a function body.
         imported_scope: struct { artifact: canonical.ArtifactRef, id: DispatchScopeId },
+        default: DefaultCallee,
     };
     const EdgeRec = struct {
         key: LiteralEdge,
         callee: CalleeRef,
         subst: []const CheckedTypeId,
-        /// The scope the edge is in; null inside a defaulted field expression.
+        /// The scheme the edge is in; null for an edge no scheme encloses.
         scope: ?ScopeKey,
         owner_expr: CIR.Expr.Idx,
     };
@@ -25402,23 +26029,91 @@ fn publishLiteralArgumentRoots(
             try collector.scopeSite(site, .{ .template = t, .scope = if (parent) |p| @backingInt(p) else null });
         }
     }
+    // Each defaulted-field expression's edges are in its own scheme.
     {
-        const span = template_iterator_refs.default_plan_refs;
-        for (plans.template_refs.items()[span.start..][0..span.len]) |plan_id| {
-            const plan = plans.plans.items()[@backingInt(plan_id)];
-            switch (plan.resolution) {
-                .direct_closed, .direct_parametric => |direct| try collector.nodes(direct.evidence, null, @fromBackingInt(@intCast(plan.node))),
-                .evidence_dependent, .checked_error, .@"unreachable", .structural, .direct_pending => {},
+        const plan_span = template_iterator_refs.default_plan_refs;
+        const ref_span = template_iterator_refs.default_value_refs;
+        const site_span = template_iterator_refs.default_scope_sites;
+        var plan_start: u32 = 0;
+        var ref_start: u32 = 0;
+        var site_start: u32 = 0;
+        for (default_roots, 0..) |root, raw_ordinal| {
+            const ordinal: u32 = @intCast(raw_ordinal);
+            for (plan_start..root.plan_end) |i| {
+                const plan = plans.plans.items()[@backingInt(plans.template_refs.items()[plan_span.start + i])];
+                const scope = defaultScopeKey(ordinal, template_iterator_refs.plan_scopes[plan_span.start + i]);
+                switch (plan.resolution) {
+                    .direct_closed, .direct_parametric => |direct| try collector.nodes(direct.evidence, scope, @fromBackingInt(@intCast(plan.node))),
+                    .structural => if (plan.generated_codec_derivation.get()) |id| {
+                        try collector.derivationNodes(id);
+                        while (collector.stack.pop()) |node_id| try collector.nodes(node_id, scope, @fromBackingInt(@intCast(plan.node)));
+                    },
+                    .evidence_dependent, .checked_error, .@"unreachable", .direct_pending => {},
+                }
+            }
+            for (ref_start..root.value_ref_end) |i| {
+                const scope = defaultScopeKey(ordinal, template_iterator_refs.value_ref_scopes[ref_span.start + i]);
+                try collector.valueRef(resolved_value_refs.get(resolved_value_refs.template_refs.items()[ref_span.start + i]), scope);
+            }
+            for (template_iterator_refs.scope_sites[site_span.start..][site_start..root.scope_site_end]) |site| {
+                const parent = scopes[@backingInt(site.scope)].parent.get();
+                try collector.scopeSite(site, defaultScopeKey(ordinal, if (parent) |p| .{ .generalized = p } else .root));
+            }
+            plan_start = root.plan_end;
+            ref_start = root.value_ref_end;
+            site_start = root.scope_site_end;
+        }
+    }
+
+    // The importer of each module whose types an edge's callee mentions, by
+    // artifact key: a type or name several edges import is imported once.
+    var projectors = Projectors.empty;
+    defer {
+        var it = projectors.valueIterator();
+        while (it.next()) |projector| {
+            projector.*.deinit();
+            allocator.destroy(projector.*);
+        }
+        projectors.deinit(allocator);
+    }
+
+    // Each construction's omission of a defaulted field instantiates the
+    // default's scheme at the field's type there (design.md "Defaulted
+    // Fields").
+    const omitted_defaults = module.moduleEnvConst().record_omitted_defaults.items();
+    var omissions = try Omissions.init(allocator, omitted_defaults.len, default_roots.len);
+    defer omissions.deinit(allocator);
+    if (omitted_defaults.len != 0) {
+        const module_env = module.moduleEnvConst();
+        // The checked view of each module identity a default can come from.
+        // Where several lists hold one identity, the direct imports' view
+        // is the one used, then the available modules'.
+        var views_by_identity = std.AutoHashMapUnmanaged([32]u8, *const ImportedModuleView).empty;
+        defer views_by_identity.deinit(allocator);
+        for (import_views.relations) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
+        for (import_views.available) |*view| try views_by_identity.put(allocator, view.module_identity.stable_hash, view);
+        for (import_views.direct) |*import_artifact| try views_by_identity.put(allocator, import_artifact.view.module_identity.stable_hash, &import_artifact.view);
+        const self_identity = module_env.selfModuleIdentity();
+        for (omitted_defaults, omissions.views, omissions.defaults) |omitted, *view, *default| {
+            view.* = if (omitted.origin_module == self_identity) null else views_by_identity.get(module_env.moduleIdentityHash(omitted.origin_module).*) orelse
+                checkedArtifactInvariant("an omitted default's declaring module has no checked view", .{});
+            default.* = .{
+                .artifact = if (view.*) |imported| imported.key.digest() else owner_artifact,
+                .expr_node = omitted.default_expr_node,
+            };
+        }
+        for (template_iterator_refs.omission_site_spans, 0..) |span, template_index| {
+            for (template_iterator_refs.omission_sites[span.start..][0..span.len]) |site| {
+                try omissions.collect(allocator, &collector, bodies, store, names, &projectors, templates, &scope_states, site.omission, scopeKeyOf(@intCast(template_index), site.scope));
             }
         }
-        const refs = template_iterator_refs.default_value_refs;
-        for (resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]) |ref_id| {
-            try collector.valueRef(resolved_value_refs.get(ref_id), null);
-        }
-        const sites = template_iterator_refs.default_scope_sites;
-        for (template_iterator_refs.scope_sites[sites.start..][0..sites.len]) |site| {
-            const parent = scopes[@backingInt(site.scope)].parent.get();
-            try collector.scopeSite(site, if (parent) |p| .{ .template = null, .scope = @backingInt(p) } else null);
+        const span = template_iterator_refs.default_omission_sites;
+        var site_start: u32 = 0;
+        for (default_roots, 0..) |root, ordinal| {
+            for (template_iterator_refs.omission_sites[span.start..][site_start..root.omission_end]) |site| {
+                try omissions.collect(allocator, &collector, bodies, store, names, &projectors, templates, &scope_states, site.omission, defaultScopeKey(@intCast(ordinal), site.scope));
+            }
+            site_start = root.omission_end;
         }
     }
 
@@ -25498,15 +26193,6 @@ fn publishLiteralArgumentRoots(
     var root_index = std.AutoHashMapUnmanaged(ObligationKey, u32).empty;
     defer root_index.deinit(allocator);
 
-    var projectors = std.AutoHashMapUnmanaged([32]u8, *CheckedTypeStoreImportProjector).empty;
-    defer {
-        var it = projectors.valueIterator();
-        while (it.next()) |projector| {
-            projector.*.deinit();
-            allocator.destroy(projector.*);
-        }
-        projectors.deinit(allocator);
-    }
     // The callee scheme of an edge: its literal requirements (a live list for this
     // module's schemes) and its quantified variables, in the scheme's
     // module.
@@ -25548,6 +26234,28 @@ fn publishLiteralArgumentRoots(
                         .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
                         .vars = templates_.scheme_vars_pool.items()[scope.scheme_vars.start..][0..scope.scheme_vars.len],
                         .artifact = null,
+                    };
+                },
+                .default => |default| {
+                    if (default.artifact.eql(owner)) {
+                        const ordinal = templates_.defaultSchemeIndex(default.expr_node);
+                        const scheme = &templates_.default_schemes.items()[ordinal];
+                        const key: SchemeKey = .{ .default = ordinal };
+                        return .{
+                            .key = key,
+                            .obligations = if (states.getPtr(key)) |state| state.list.items else &.{},
+                            .vars = templates_.defaultSchemeVars(scheme),
+                            .artifact = null,
+                        };
+                    }
+                    const view = views.viewForKey(default.artifact) orelse return null;
+                    const table = view.checked_procedure_templates;
+                    const scheme = table.defaultScheme(default.expr_node);
+                    return .{
+                        .key = null,
+                        .obligations = table.defaultLiteralRequirements(scheme),
+                        .vars = table.defaultSchemeVars(scheme),
+                        .artifact = default.artifact,
                     };
                 },
                 .imported_scope => |imported| {
@@ -25594,6 +26302,7 @@ fn publishLiteralArgumentRoots(
         const key: SchemeKey = switch (edge.callee) {
             .template => |tref| if (tref.artifact.eql(owner_artifact)) .{ .template = @backingInt(tref.template) } else continue,
             .scope => |id| .{ .scope = @backingInt(id) },
+            .default => |default| if (default.artifact.eql(owner_artifact)) .{ .default = templates.defaultSchemeIndex(default.expr_node) } else continue,
             .imported_scope => continue,
         };
         const entry = try callers.getOrPut(allocator, key);
@@ -25644,14 +26353,8 @@ fn publishLiteralArgumentRoots(
             if (callee.vars.len != 0 and edge.subst.len == 0) continue;
             var projector: ?*CheckedTypeStoreImportProjector = null;
             if (callee.artifact) |artifact| {
-                const slot = try projectors.getOrPut(allocator, artifact.bytes);
-                if (!slot.found_existing) {
-                    const imported = import_views.viewForKey(artifact) orelse checkedArtifactInvariant("a literal obligation's artifact is not available", .{});
-                    const created = try allocator.create(CheckedTypeStoreImportProjector);
-                    created.* = CheckedTypeStoreImportProjector.init(allocator, store, names, imported);
-                    slot.value_ptr.* = created;
-                }
-                projector = slot.value_ptr.*;
+                projector = projectors.get(artifact.bytes) orelse try importerOf(allocator, &projectors, store, names, artifact, import_views.viewForKey(artifact) orelse
+                    checkedArtifactInvariant("a literal obligation's artifact is not available", .{}));
             }
             formals.clearRetainingCapacity();
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
@@ -25676,6 +26379,11 @@ fn publishLiteralArgumentRoots(
                 if (around.template) |template_index| {
                     const enclosing = templates.templates.items()[template_index];
                     const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
+                    try formals.appendSlice(allocator, vars);
+                    try actuals.appendSlice(allocator, vars);
+                }
+                if (around.default) |ordinal| {
+                    const vars = templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal]);
                     try formals.appendSlice(allocator, vars);
                     try actuals.appendSlice(allocator, vars);
                 }
@@ -25760,13 +26468,14 @@ fn publishLiteralArgumentRoots(
                                 .pattern_base => |root| @backingInt(root),
                                 .requirement => |requirement| requirement.requires_idx,
                                 .canonical => |template| @backingInt(template),
+                                .omission => |omission| omission,
                             };
                             std.debug.print("literal-args: root {d}: literal expr {d} ({s}) at type root {d}{s}, edge {s} {d} (owner expr {d}), callee obligation {d}\n", .{ new_roots.items.len - 1, obligation.site.node, @tagName(obligation.site.kind), @backingInt(ty), if (sealed) " (sealed)" else "", @tagName(edge.key), edge_id, @backingInt(edge.owner_expr), j });
                         }
                     }
                     try args.append(allocator, .{ .root = slot.value_ptr.* });
                 } else {
-                    const scope_key = SchemeKey.of(edge.scope orelse checkedArtifactInvariant("a defaulted field expression instantiates a literal obligation at an open type", .{}));
+                    const scope_key = SchemeKey.of(edge.scope orelse checkedArtifactInvariant("an edge no scheme encloses instantiates a literal obligation at an open type", .{}));
                     const state = try scope_states.getOrPut(allocator, scope_key);
                     if (!state.found_existing) state.value_ptr.* = .{};
                     const slot = try state.value_ptr.index.getOrPut(allocator, key);
@@ -25805,6 +26514,11 @@ fn publishLiteralArgumentRoots(
             if (scope_states.getPtr(.{ .scope = @intCast(scope_index) })) |state| try pool.appendSlice(allocator, state.list.items);
             scope.literal_requirements = .{ .start = start, .len = @intCast(pool.items.len - start) };
         }
+        for (templates.default_schemes.items(), 0..) |*scheme, ordinal| {
+            const start: u32 = @intCast(pool.items.len);
+            if (scope_states.getPtr(.{ .default = @intCast(ordinal) })) |state| try pool.appendSlice(allocator, state.list.items);
+            scheme.literal_requirements = .{ .start = start, .len = @intCast(pool.items.len - start) };
+        }
         templates.literal_requirements_pool.deinit(allocator);
         templates.literal_requirements_pool = .fromOwnedSlice(try pool.toOwnedSlice(allocator));
         // A requested root's entry wrapper is called with no arguments, so
@@ -25827,6 +26541,7 @@ fn publishLiteralArgumentRoots(
                         .pattern_base => |root| @backingInt(root),
                         .requirement => |requirement| requirement.requires_idx,
                         .canonical => |wrapper| @backingInt(wrapper),
+                        .omission => |omission| omission,
                     };
                     std.debug.print("literal-args: template {d} obligation {d}: literal expr {d} ({s}) at type root {d}, edge {s} {d}, callee obligation {d}\n", .{ template_index, index, obligation.site.node, @tagName(obligation.site.kind), @backingInt(obligation.ty), @tagName(obligation.edge), edge_id, obligation.callee_requirement });
                 }
@@ -25901,6 +26616,9 @@ fn publishLiteralArgumentRoots(
         errdefer node_edges.deinit(allocator);
         var use_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer use_edges.deinit(allocator);
+        var omission_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
+        errdefer omission_edges.deinit(allocator);
+        try omissions.closeHolders(allocator);
         var pattern_edges = std.ArrayListUnmanaged(LiteralEdgeEntry).empty;
         errdefer pattern_edges.deinit(allocator);
         var demand = try allocator.alloc(std.ArrayListUnmanaged(ComptimeRootId), template_count);
@@ -25925,12 +26643,16 @@ fn publishLiteralArgumentRoots(
                 if (arg == .root) {
                     const id: ComptimeRootId = @fromBackingInt(@intCast(@as(u32, @intCast(first_root + arg.root))));
                     for (holders.items) |template_index| try demand[template_index].append(allocator, id);
+                    if (edge.scope) |scope| if (scope.default) |default| {
+                        for (omissions.holders[default].items) |template_index| try demand[template_index].append(allocator, id);
+                    };
                 }
             }
             const entry: LiteralEdgeEntry = .{
                 .key = switch (edge.key) {
                     .node => |id| @backingInt(id),
                     .use => |expr| @backingInt(expr),
+                    .omission => |omission| omission,
                     .pattern_base => |root| @backingInt(root),
                     .literal => checkedArtifactInvariant("a literal obligation's own literal is no edge", .{}),
                     .requirement, .canonical => unreachable, // the loop skips requirement and canonical edges above
@@ -25940,12 +26662,16 @@ fn publishLiteralArgumentRoots(
             switch (edge.key) {
                 .node => try node_edges.append(allocator, entry),
                 .use => try use_edges.append(allocator, entry),
+                .omission => try omission_edges.append(allocator, entry),
                 .pattern_base => try pattern_edges.append(allocator, entry),
                 .literal, .requirement, .canonical => unreachable, // the entry's key switch above rejects these keys
             }
         }
         std.sort.pdq(LiteralEdgeEntry, node_edges.items, {}, literalEdgeEntryLessThan);
         std.sort.pdq(LiteralEdgeEntry, use_edges.items, {}, literalEdgeEntryLessThan);
+        std.sort.pdq(LiteralEdgeEntry, omission_edges.items, {}, literalEdgeEntryLessThan);
+        templates.literal_omission_edges.deinit(allocator);
+        templates.literal_omission_edges = .fromOwnedSlice(try omission_edges.toOwnedSlice(allocator));
         std.sort.pdq(LiteralEdgeEntry, pattern_edges.items, {}, literalEdgeEntryLessThan);
         templates.literal_edge_args_pool.deinit(allocator);
         templates.literal_edge_args_pool = .fromOwnedSlice(try pool.toOwnedSlice(allocator));
@@ -25970,6 +26696,17 @@ fn publishLiteralArgumentRoots(
         templates.literal_argument_demand_pool.deinit(allocator);
         templates.literal_argument_demand_pool = .fromOwnedSlice(try demand_pool.toOwnedSlice(allocator));
     }
+
+    // Each omission's instance of its default's scheme, which lowering reads
+    // back to enter the default's frame.
+    for (omissions.defaults, omissions.substs) |*default, subst| {
+        if (subst.len == 0) continue;
+        const range = try plans.site_substitutions.appendSlice(allocator, subst);
+        default.subst_start = @intCast(@backingInt(range.start));
+        default.subst_len = @intCast(subst.len);
+    }
+    templates.omission_defaults.deinit(allocator);
+    templates.omission_defaults = .fromOwnedSlice(omissions.takeDefaults());
 
     // Each destructured use's substitution of its declaration's lookup, which
     // its edge instantiates and lowering reads back. Appended last: the edges
@@ -28369,6 +29106,11 @@ pub const LiteralEdge = union(enum(u8)) {
     /// edge is held by no template, and its frame takes its types from that
     /// rule and its literal arguments from its types.
     canonical: canonical.CheckedProcedureTemplateId,
+    /// A record construction's omission of a defaulted field, by its index
+    /// in the module's `record_omitted_defaults`: it instantiates the
+    /// default's scheme at the field's type there (design.md "Defaulted
+    /// Fields").
+    omission: u32,
 
     /// Only the base lookup itself belongs to the pattern root. References
     /// within a non-lookup RHS are ordinary uses in a weak binding.
@@ -28386,7 +29128,7 @@ pub const LiteralEdge = union(enum(u8)) {
         return switch (self) {
             .use => |expr| expr,
             .pattern_base => |id| roots.root(id).rootExpr(),
-            .node, .literal, .canonical, .requirement => checkedArtifactInvariant("expected a literal use edge", .{}),
+            .node, .literal, .canonical, .requirement, .omission => checkedArtifactInvariant("expected a literal use edge", .{}),
         };
     }
 };
@@ -28437,6 +29179,36 @@ pub const LiteralArgSource = union(enum(u8)) {
     /// generalized local function that nothing calls. No value reaches the
     /// conversion, so nothing reads the argument.
     unbound,
+};
+
+/// A defaulted-field expression's scheme (design.md "Defaulted Fields"):
+/// the expression is checked once, at a fresh copy of its field's type, and
+/// every construction that omits the field instantiates that type at the
+/// field's type there. Its variables are those the expression's type
+/// mentions; its literal requirements are those of any scheme
+/// (design.md "Literal Arguments").
+pub const DefaultScheme = struct {
+    expr_node: u32,
+    /// The expression's own type, over `scheme_vars`.
+    ty: CheckedTypeId,
+    scheme_vars: artifact_serialize.Span = .{},
+    literal_requirements: artifact_serialize.Span = .{},
+    /// Its resolved value refs, a range of
+    /// `ResolvedValueRefTable.template_refs`.
+    value_refs: ResolvedValueRefTableRef = .{},
+};
+
+/// The default a record construction's omission of a field materializes:
+/// the artifact of the module declaring it, whose
+/// `CheckedProcedureTemplateTable.defaultScheme` names it by `expr_node`,
+/// and the types the omission gives the scheme's variables
+/// (`DefaultScheme.scheme_vars`), a range of
+/// `StaticDispatchPlanTable.site_substitutions`.
+pub const OmissionDefault = struct {
+    artifact: canonical.ArtifactRef,
+    expr_node: u32,
+    subst_start: u32 = 0,
+    subst_len: u32 = 0,
 };
 
 /// The literal arguments of one edge, in the instantiated scheme's
@@ -36785,7 +37557,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 234);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 237);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -43214,8 +43986,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xC1, 0xF8, 0xF7, 0x2C, 0xD0, 0x33, 0x2C, 0x40, 0xAA, 0x74, 0x54, 0x27, 0x11, 0x4F, 0x28, 0xFA,
-        0xB6, 0xA9, 0x40, 0x94, 0x77, 0x60, 0xC2, 0x3C, 0x5B, 0x4B, 0xC8, 0x61, 0x5F, 0x78, 0xFE, 0xD6,
+        0xB3, 0xD4, 0xC1, 0x2D, 0xA5, 0xE2, 0xDA, 0x89, 0x76, 0xF3, 0x1D, 0xE6, 0x41, 0x1B, 0x4F, 0x04,
+        0xD1, 0x51, 0xF8, 0x64, 0x21, 0x9B, 0xBF, 0xAB, 0x06, 0xF8, 0xBD, 0x75, 0x6B, 0x24, 0xAB, 0xC4,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
@@ -44046,7 +44818,7 @@ test "a literal requirement's instantiation is closed exactly when every variabl
         .dispatch_scopes = .fromBorrowedSlice(&scopes),
     };
 
-    const Key = struct { template: ?u32, scope: ?u32 };
+    const Key = struct { template: ?u32, scope: ?u32, default: ?u32 = null };
     const in_scope: ?Key = .{ .template = null, .scope = 0 };
     const no_scheme: ?Key = null;
 
