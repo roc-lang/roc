@@ -689,6 +689,7 @@ pub fn VariantPair(comptime Operand: type) type {
 /// nextCandidate(Entries, *Lookup) ?u32         // the next right entry whose key may be it
 /// keyOperands(Entries, lhs_index, rhs_index) OperandPair   // the right key, then the left
 /// valueOperands(Entries, lhs_index, rhs_index) OperandPair
+/// checkStack()   // inline: run where a walk calls itself, before anything else in the frame
 /// Pending   // a stack of `EqEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// eqPending(lhs, rhs) WalkError!bool   // `eqPending` with an empty `Pending`
 /// ```
@@ -745,6 +746,7 @@ pub fn EqEval(comptime Ctx: type) type {
 
         /// Compare in native frames, at most `levels` of them below this one.
         fn eqWithin(ctx: Ctx, levels: u32, lhs: Operand, rhs: Operand) Error!bool {
+            ctx.checkStack();
             if (levels == 0) return ctx.eqPending(lhs, rhs);
             var pair: Pair = .{ .lhs = lhs, .rhs = rhs };
             next: while (true) {
@@ -996,6 +998,7 @@ pub fn HashVariant(comptime Operand: type) type {
 /// entryCount(Entries) u64
 /// entryOperand(Entries, index) Operand     // the key and value as a tuple
 /// finish(Hasher) u64
+/// checkStack()   // inline: run where a walk calls itself, before anything else in the frame
 /// Pending   // a stack of `HashEval(Ctx).Frame`: push(Frame), last() ?*Frame, drop()
 /// hashPending(value, hasher) WalkError!Hasher   // `hashPending` with an empty `Pending`
 /// ```
@@ -1043,6 +1046,7 @@ pub fn HashEval(comptime Ctx: type) type {
 
         /// Hash in native frames, at most `levels` of them below this one.
         fn hashWithin(ctx: Ctx, levels: u32, root: Operand, initial: Hasher) Error!Hasher {
+            ctx.checkStack();
             if (levels == 0) return ctx.hashPending(root, initial);
             var value = root;
             var hasher = initial;

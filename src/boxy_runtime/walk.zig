@@ -577,6 +577,10 @@ const EqCtx = struct {
     pub const Pending = PendingFrames(Eval.Frame);
     const Pair = structural.OperandPair(Value);
 
+    pub inline fn checkStack(_: EqCtx) void {
+        builtins.stack_guard.check();
+    }
+
     /// Inline, so that comparing a run of simple values stays in one loop.
     pub inline fn eqLeaf(self: EqCtx, lhs: Value, rhs: Value) ?bool {
         return switch (lhs.desc.kind) {
@@ -806,6 +810,10 @@ const HashCtx = struct {
 
     const Eval = structural.HashEval(HashCtx);
     pub const Pending = PendingFrames(Eval.Frame);
+
+    pub inline fn checkStack(_: HashCtx) void {
+        builtins.stack_guard.check();
+    }
 
     /// Inline, so that hashing a run of simple values stays in one loop.
     pub inline fn hashLeaf(self: HashCtx, value: Value, hasher: u64) ?u64 {
