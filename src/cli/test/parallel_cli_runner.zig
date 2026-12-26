@@ -881,6 +881,7 @@ const CustomCase = enum {
     issue_12592_inference_reuse_current_tests,
     issue_14420_echo_slow_nonblocking_stdout,
     issue_14420_echo_full_stdout,
+    issue_14420_echo_releases_strings,
 };
 
 const Skip = union(enum) {
@@ -900,6 +901,9 @@ const wasm_composed_link_skip: Skip = if (builtin.os.tag == .linux) .never else 
 
 /// `/dev/full`, whose every write fails with `ENOSPC`.
 const dev_full_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "requires /dev/full" };
+
+/// `ulimit -v`, which limits how much memory a program can map.
+const address_space_limit_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "requires ulimit -v" };
 
 /// The roc binary under test is also built with this runner's
 /// `-Ddev-diagnostics`, so `build_options.dev_diagnostics` says whether it
@@ -1215,6 +1219,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12592_inference_reuse_current_tests,
         .issue_14420_echo_slow_nonblocking_stdout,
         .issue_14420_echo_full_stdout,
+        .issue_14420_echo_releases_strings,
         => .host_only,
     };
 }
@@ -1903,6 +1908,7 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! waits for a full non-blocking stdout and loses nothing (interpreter)", .backend = .interpreter, .skip = .{ .windows = "requires POSIX non-blocking pipes" }, .body = .{ .custom = .issue_14420_echo_slow_nonblocking_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (dev)", .backend = .dev, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (speed)", .backend = .speed, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .issue_14420_echo_releases_strings } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
@@ -8739,6 +8745,7 @@ fn runCustomCase(
         .issue_12592_inference_reuse_current_tests => customIssue12592(io, allocator, &env, &timer, timeout_ms),
         .issue_14420_echo_slow_nonblocking_stdout => customIssue14420EchoSlowNonblockingStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
         .issue_14420_echo_full_stdout => customIssue14420EchoFullStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
+        .issue_14420_echo_releases_strings => customIssue14420EchoReleasesStrings(io, allocator, &env, &timer, timeout_ms),
     };
 
     if (result) |failure| {
@@ -13548,6 +13555,27 @@ fn customIssue14420EchoFullStdout(io: std.Io, allocator: Allocator, env: *const 
         .args = &.{},
         .exit = .{ .code = 1 },
         .contains = &.{.{ .stream = .stderr, .text = "echo!: stdout write failed: " }},
+    });
+}
+
+/// `echo!` takes ownership of its string and releases it, so a program that
+/// echoes 100 MB of separately allocated strings runs in 32 MB.
+fn customIssue14420EchoReleasesStrings(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "many_large_echoes" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", out_arg },
+        .roc_file = "test/echo/issue_14420_many_large_echoes.roc",
+        .exit = .success,
+    })) |failure| return failure;
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "ulimit -v 32768 && exec \"$0\" > /dev/null", output_path,
+    }, env.dirs.work_dir, .{
+        .args = &.{},
+        .exit = .success,
+        .stderr_exact = "",
     });
 }
 
