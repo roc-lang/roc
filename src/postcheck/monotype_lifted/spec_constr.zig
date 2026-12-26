@@ -1264,12 +1264,16 @@ const LoopExitSelection = struct {
 };
 
 /// A function currently being inlined, with the number of known-constructor
-/// nodes carried by the call's arguments and captures. A same-function call
-/// nested inside its own inlining may re-enter only when its known-constructor
-/// arguments are strictly smaller, which is what lets an adapter's step inline
-/// `Iter.next` on its own inner iterator (one adapter layer smaller) while
-/// still terminating: the measure strictly decreases and the base iterator's
-/// step calls no further `next`.
+/// nodes carried by the call's arguments and captures and the source function
+/// each argument is known to be. A same-function call nested inside its own
+/// inlining may re-enter when it passes a different known function, which is
+/// what lets a record encoder's field writer inline the writer of a record in
+/// that field, or when its known-constructor arguments are strictly smaller,
+/// which is what lets an adapter's step inline `Iter.next` on its own inner
+/// iterator (one adapter layer smaller). Inlining still terminates: a program
+/// has finitely many source functions, so an endless chain of frames would
+/// repeat one choice of known functions endlessly, and the measure strictly
+/// decreases between any two frames that agree on it.
 const InlineFrame = struct {
     fn_id: Ast.FnId,
     /// The source call this frame inlines, in the enclosing frame's body: a
@@ -1279,6 +1283,19 @@ const InlineFrame = struct {
     /// recursive re-entry may proceed only when both frames have exact sizes
     /// and the new measure is strictly smaller.
     known_size: ?usize,
+    /// The source function each argument is known to be, one entry per
+    /// argument, or empty when none is known to be a function.
+    arg_fns: []const ?Ast.FnId = &.{},
+
+    /// Whether a nested inlining of this frame's function repeats it: no
+    /// argument known to be a function in both is a different one.
+    fn repeatedBy(self: InlineFrame, arg_fns: []const ?Ast.FnId) bool {
+        if (self.arg_fns.len == 0 or arg_fns.len == 0) return true;
+        for (self.arg_fns, arg_fns) |active, nested| {
+            if (active != null and nested != null and active.? != nested.?) return false;
+        }
+        return true;
+    }
 };
 
 const ConstructorSize = union(enum) {
@@ -10688,6 +10705,7 @@ const Cloner = struct {
         source_expr: Ast.ExprId = undefined,
         needs_typed_boundary: bool = false,
         exact_call_size: ?usize = null,
+        arg_fns: []const ?Ast.FnId = &.{},
         source_args: []const Ast.TypedLocal = &.{},
         args: []const Ast.ExprId = &.{},
         source_captures: []const Ast.TypedLocal = &.{},
@@ -10749,8 +10767,9 @@ const Cloner = struct {
                 for (callable.captures) |capture| callable_call_size = callable_call_size.plus(try self.knownConstructorSize(capture.value));
                 callable_call_size = callable_call_size.plus(try self.argsKnownConstructorSize(task.args_span));
                 task.exact_call_size = callable_call_size.exactValue();
+                task.arg_fns = try self.knownArgFns(task.args_span);
                 for (self.inline_stack.items) |active| {
-                    if (active.fn_id != callable.fn_id) continue;
+                    if (active.fn_id != callable.fn_id or !active.repeatedBy(task.arg_fns)) continue;
                     const current_size = task.exact_call_size orelse return residualCallableCall(frame, task);
                     const active_size = active.known_size orelse return residualCallableCall(frame, task);
                     if (current_size == 0 or current_size >= active_size) return residualCallableCall(frame, task);
@@ -10832,6 +10851,7 @@ const Cloner = struct {
         try self.inline_stack.append(self.pass.allocator, .{
             .fn_id = callable.fn_id,
             .known_size = task.exact_call_size,
+            .arg_fns = task.arg_fns,
             .call_expr = task.original_expr,
         });
         // The callee's capture slots are bound only now, once every argument
@@ -10864,6 +10884,7 @@ const Cloner = struct {
         source_expr: Ast.ExprId = undefined,
         needs_typed_boundary: bool = false,
         exact_call_size: ?usize = null,
+        arg_fns: []const ?Ast.FnId = &.{},
         source_args: []const Ast.TypedLocal = &.{},
         args: []const Ast.ExprId = &.{},
         captures: []const Ast.TypedLocal = &.{},
@@ -10918,8 +10939,9 @@ const Cloner = struct {
                 if (task.needs_typed_boundary) return plainDirectCall(frame, task);
                 const direct_call_size = (try self.argsKnownConstructorSize(task.args_span)).plus(try self.captureOperandsKnownConstructorSize(task.captures_span));
                 task.exact_call_size = direct_call_size.exactValue();
+                task.arg_fns = try self.knownArgFns(task.args_span);
                 for (self.inline_stack.items) |active| {
-                    if (active.fn_id != callee) continue;
+                    if (active.fn_id != callee or !active.repeatedBy(task.arg_fns)) continue;
                     const current_size = task.exact_call_size orelse return plainDirectCall(frame, task);
                     const active_size = active.known_size orelse return plainDirectCall(frame, task);
                     if (current_size == 0 or current_size >= active_size) return plainDirectCall(frame, task);
@@ -11012,6 +11034,7 @@ const Cloner = struct {
         try self.inline_stack.append(self.pass.allocator, .{
             .fn_id = callee,
             .known_size = task.exact_call_size,
+            .arg_fns = task.arg_fns,
             .call_expr = task.original_expr,
         });
         for (task.captures, task.prepared_captures) |capture, capture_value| {
@@ -13452,6 +13475,38 @@ const Cloner = struct {
             if (try self.peekKnownValue(arg)) |value| total = total.plus(try self.knownConstructorSize(value));
         }
         return total;
+    }
+
+    /// The source function each argument of a call is known to be, one entry
+    /// per argument, or empty when none is known to be a function.
+    fn knownArgFns(self: *Cloner, span: Ast.Span(Ast.ExprId)) Allocator.Error![]const ?Ast.FnId {
+        const args = self.pass.program.exprSpan(span);
+        var fns: []?Ast.FnId = &.{};
+        for (0..args.len) |index| {
+            const fn_id = try self.knownSourceFn(GuardedList.at(args, index)) orelse continue;
+            if (fns.len == 0) {
+                fns = try self.arena.allocator().alloc(?Ast.FnId, args.len);
+                @memset(fns, null);
+            }
+            fns[index] = fn_id;
+        }
+        return fns;
+    }
+
+    /// The source function `expr_id` is known to be. A function this pass
+    /// made is not one: those have no bound until the pass ends.
+    fn knownSourceFn(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!?Ast.FnId {
+        const fn_id = switch (self.pass.program.getExpr(expr_id).data) {
+            .fn_ref => |fn_ref| fn_ref.fn_id,
+            else => blk: {
+                const value = try self.peekKnownValue(expr_id) orelse return null;
+                break :blk switch (structuralValue(value)) {
+                    .callable => |callable| callable.fn_id,
+                    .expr, .runtime_anchor, .static_data_candidate, .tag, .record, .tuple, .nominal => return null,
+                };
+            },
+        };
+        return if (@backingInt(fn_id) < self.pass.plans.len) fn_id else null;
     }
 
     fn captureOperandsKnownConstructorSize(self: *Cloner, span: Ast.Span(Ast.CaptureOperand)) Allocator.Error!ConstructorSize {

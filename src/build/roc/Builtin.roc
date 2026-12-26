@@ -827,13 +827,10 @@ Builtin :: [].{
 			write_record_field : JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
 			write_record_field = |state, field, write_value| {
 				output = Json.append_json_string(state.output, state.needs_comma, field, True)
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
+				match write_value(JsonEncodeState.{ output }) {
+					Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+					Err(err) => Err(err)
+				}
 			}
 
 			write_dict_entry : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
@@ -844,14 +841,14 @@ Builtin :: [].{
 					state.output
 				}
 
-				keyed = write_key(JsonEncodeState.{ output: with_comma })?
-				encoded = write_value(JsonEncodeState.{ output: u8_append(keyed.output, 58) })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
+				match write_key(JsonEncodeState.{ output: with_comma }) {
+					Ok(keyed) =>
+						match write_value(JsonEncodeState.{ output: u8_append(keyed.output, 58) }) {
+							Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+							Err(err) => Err(err)
+						}
+					Err(err) => Err(err)
+				}
 			}
 
 			write_sequence_item : JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
@@ -862,13 +859,10 @@ Builtin :: [].{
 					state.output
 				}
 
-				encoded = write_value(JsonEncodeState.{ output })?
-				Ok(
-					JsonContainerEncodeState.{
-						output: encoded.output,
-						needs_comma: True,
-					},
-				)
+				match write_value(JsonEncodeState.{ output }) {
+					Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+					Err(err) => Err(err)
+				}
 			}
 
 			append_json_string_bytes : List(U8), Str -> List(U8)
@@ -878,20 +872,19 @@ Builtin :: [].{
 				var $index = 0
 
 				while $index < len {
-					$out = u8_append($out, str_get_utf8_byte_unsafe(value, $index))
+					$out = u8_list_append_unsafe($out, str_get_utf8_byte_unsafe(value, $index))
 					$index = $index + 1
 				}
 
 				$out
 			}
 
-			append_json_quoted_string : List(U8), Str -> List(U8)
-			append_json_quoted_string = |out, value| Json.append_json_string(out, False, value, False)
-
 			## Append `value` as a quoted JSON string, after a comma when
-			## `after_comma` and with a colon behind it when `before_colon`. One
-			## reservation covers every byte that needs no escape, so an object
-			## key costs one capacity check rather than one for each part.
+			## `after_comma` and with a colon behind it when `before_colon`.
+			##
+			## `$out` always has room for the rest of `value` with nothing
+			## escaped, the closing quote and the colon, so only an escape checks
+			## the capacity again.
 			append_json_string : List(U8), Bool, Str, Bool -> List(U8)
 			append_json_string = |out, after_comma, value, before_colon| {
 				len = Str.count_utf8_bytes(value)
@@ -899,75 +892,58 @@ Builtin :: [].{
 				var $index = 0
 
 				if after_comma {
-					$out = u8_append($out, 44)
+					$out = u8_list_append_unsafe($out, 44)
 				}
 
-				$out = u8_append($out, 34)
+				$out = u8_list_append_unsafe($out, 34)
 
 				while $index < len {
 					byte = str_get_utf8_byte_unsafe(value, $index)
 
 					$out = if byte >= 32 and byte != 34 and byte != 92 {
-						u8_append($out, byte)
+						u8_list_append_unsafe($out, byte)
 					} else {
-						Json.append_json_escaped_byte($out, byte)
+						# The longest escape is six bytes, in place of the one
+						# byte `len - $index` counts for it.
+						Json.append_json_escape(u8_list_reserve_for_append($out, len - $index + 7), byte)
 					}
 
 					$index = $index + 1
 				}
 
-				$out = u8_append($out, 34)
+				$out = u8_list_append_unsafe($out, 34)
 
 				if before_colon {
-					u8_append($out, 58)
+					u8_list_append_unsafe($out, 58)
 				} else {
 					$out
 				}
 			}
 
 			## Append the escape for a byte JSON strings cannot hold as it is: a
-			## quote, a backslash or a control character.
-			append_json_escaped_byte : List(U8), U8 -> List(U8)
-			append_json_escaped_byte = |bytes, byte|
-				if byte == 34 {
-					u8_append(u8_append(bytes, 92), 34)
-				} else if byte == 92 {
-					u8_append(u8_append(bytes, 92), 92)
+			## quote, a backslash or a control character. `out` must have room
+			## for six more bytes.
+			append_json_escape : List(U8), U8 -> List(U8)
+			append_json_escape = |out, byte| {
+				escaped = u8_list_append_unsafe(out, 92)
+
+				if byte == 34 or byte == 92 {
+					u8_list_append_unsafe(escaped, byte)
 				} else if byte == 8 {
-					u8_append(u8_append(bytes, 92), 98)
+					u8_list_append_unsafe(escaped, 98)
 				} else if byte == 9 {
-					u8_append(u8_append(bytes, 92), 116)
+					u8_list_append_unsafe(escaped, 116)
 				} else if byte == 10 {
-					u8_append(u8_append(bytes, 92), 110)
+					u8_list_append_unsafe(escaped, 110)
 				} else if byte == 12 {
-					u8_append(u8_append(bytes, 92), 102)
+					u8_list_append_unsafe(escaped, 102)
 				} else if byte == 13 {
-					u8_append(u8_append(bytes, 92), 114)
+					u8_list_append_unsafe(escaped, 114)
 				} else {
-					Json.append_json_unicode_escape(bytes, byte)
+					unicode = u8_list_append_unsafe(u8_list_append_unsafe(u8_list_append_unsafe(escaped, 117), 48), 48)
+					high = u8_list_append_unsafe(unicode, Json.hex_digit_byte(byte / 16))
+					u8_list_append_unsafe(high, Json.hex_digit_byte(byte % 16))
 				}
-
-			append_json_unicode_escape : List(U8), U8 -> List(U8)
-			append_json_unicode_escape = |bytes, byte| {
-				high = byte / 16
-				low = byte % 16
-
-				u8_append(
-					u8_append(
-						u8_append(
-							u8_append(
-								u8_append(
-									u8_append(bytes, 92),
-									117,
-								),
-								48,
-							),
-							48,
-						),
-						Json.hex_digit_byte(high),
-					),
-					Json.hex_digit_byte(low),
-				)
 			}
 
 			hex_digit_byte : U8 -> U8
@@ -1862,14 +1838,17 @@ Builtin :: [].{
 								tag,
 								|payload_state|
 									if count == 1 {
-										finished = write_payloads(
+										match write_payloads(
 											JsonContainerEncodeState.{ output: payload_state.output, needs_comma: False },
-											|item_state, write_value| {
-												encoded = write_value(JsonEncodeState.{ output: item_state.output })?
-												Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
-											},
-										)?
-										Ok(JsonEncodeState.{ output: finished.output })
+											|item_state, write_value|
+												match write_value(JsonEncodeState.{ output: item_state.output }) {
+													Ok(encoded) => Ok(JsonContainerEncodeState.{ output: encoded.output, needs_comma: True })
+													Err(err) => Err(err)
+												},
+										) {
+											Ok(finished) => Ok(JsonEncodeState.{ output: finished.output })
+											Err(err) => Err(err)
+										}
 									} else {
 										JsonEncoding.encode_tuple(payload_state, count, write_payloads)
 									},
@@ -1880,15 +1859,21 @@ Builtin :: [].{
 			encode_record : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_record = |state, _, write_fields| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_fields(started, Json.write_record_field)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+
+				match write_fields(started, Json.write_record_field) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_tuple : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_tuple = |state, _, write_items| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 91), needs_comma: False }
-				finished = write_items(started, Json.write_sequence_item)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 93) })
+
+				match write_items(started, Json.write_sequence_item) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 93) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_list : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
@@ -1899,15 +1884,18 @@ Builtin :: [].{
 			encode_dict : JsonEncodeState, U64, (JsonContainerEncodeState, (JsonContainerEncodeState, (JsonEncodeState -> Try(JsonEncodeState, err)), (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonContainerEncodeState, err)) -> Try(JsonEncodeState, err)
 			encode_dict = |state, _, write_entries| {
 				started = JsonContainerEncodeState.{ output: u8_append(state.output, 123), needs_comma: False }
-				finished = write_entries(started, Json.write_dict_entry)?
-				Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+
+				match write_entries(started, Json.write_dict_entry) {
+					Ok(finished) => Ok(JsonEncodeState.{ output: u8_append(finished.output, 125) })
+					Err(err) => Err(err)
+				}
 			}
 
 			encode_str : Str, JsonEncodeState -> Try(JsonEncodeState, _never_fails)
 			encode_str = |value, state|
 				Ok(
 					JsonEncodeState.{
-						output: Json.append_json_quoted_string(state.output, value),
+						output: Json.append_json_string(state.output, False, value, False),
 					},
 				)
 
