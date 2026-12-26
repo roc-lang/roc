@@ -19896,6 +19896,78 @@ test "RC a consuming operation keeps a list that its other operand borrows from 
     }
 }
 
+test "RC outcome restitution refines a call past the release of a partly taken container" {
+    // `match f(list, held.1) { Ok(_) => ..., Err(_) => list }`, after `held.0`
+    // was taken. The call reads `held` last, so ARC releases the field `held`
+    // still owns between the call and its refining switch: a record reads
+    // that field, and a tag union first dispatches on its discriminant.
+    for ([_]bool{ false, true }) |held_in_tag| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const zst = try f.layouts.ensureZstLayout();
+        const try_list = try f.layouts.putTagUnion(&.{ zst, f.list_str });
+
+        const param = try f.local(f.list_str);
+        const lent_param = try f.local(.str);
+        const choose_success = try f.local(.i64);
+        const changed = try f.local(f.list_str);
+        const callee_result = try f.local(try_list);
+        const success_tag = try f.assignTag(callee_result, 1, changed, try f.ret(callee_result));
+        const mutate = try f.assignLowLevel(changed, &.{param}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), success_tag);
+        const failure_tag = try f.assignTag(callee_result, 0, null, try f.ret(callee_result));
+        const choose = try f.switchStmt(choose_success, mutate, failure_tag, null);
+        const callee = try f.addProc(&.{ param, lent_param, choose_success }, try f.expectStmt(lent_param, choose), try_list);
+
+        const list = try f.local(f.list_str);
+        const caller_choose = try f.local(.i64);
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const pair = try f.local(f.pair_str);
+        const taken = try f.local(.str);
+        const lent = try f.local(.str);
+        const sink = try f.local(.i64);
+        const result = try f.local(try_list);
+        const discriminant = try f.local(.u8);
+        const output = try f.local(.i64);
+        const success_body = try f.assignI64(output, 1, try f.ret(output));
+        const failure_body = try f.expectStmt(list, try f.assignI64(output, 0, try f.ret(output)));
+        const refine = try f.switchStmt(discriminant, success_body, failure_body, null);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try f.span(&.{ list, lent, caller_choose }),
+            .next = try f.assignDiscriminant(discriminant, result, refine),
+        } }, .test_fixture);
+
+        const fields = if (held_in_tag) try f.local(f.pair_str) else pair;
+        const read_lent = try f.assignRefField(lent, fields, 1, call);
+        const take = try f.assignRefField(taken, fields, 0, try f.assignCall(sink, &.{taken}, read_lent));
+        const held = if (held_in_tag) held: {
+            const tag_layout = try f.layouts.putTagUnion(&.{ zst, f.pair_str });
+            const held = try f.local(tag_layout);
+            const held_discriminant = try f.local(.u8);
+            const view = try f.store.addCFStmt(.{ .assign_ref = .{
+                .target = fields,
+                .op = .tagPayloadStruct(held, 1, 1),
+                .next = take,
+            } }, .test_fixture);
+            const other = try f.assignI64(output, 2, try f.ret(output));
+            const dispatch = try f.switchStmt(held_discriminant, view, other, null);
+            break :held try f.assignTag(held, 1, pair, try f.assignDiscriminant(held_discriminant, held, dispatch));
+        } else take;
+        const make_pair = try f.assignFreshStr(first, try f.assignFreshStr(second, try f.assignStruct(pair, &.{ first, second }, held)));
+        _ = try f.addProc(&.{caller_choose}, try f.assignList(list, &.{}, make_pair), .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        // Insertion certifies every procedure it rewrites.
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+        // The call demands the restituting variant, and neither the list nor
+        // a field of the container is retained.
+        try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+        for ([_]LIR.LocalId{ list, taken, lent }) |local| try testing.expectEqual(@as(usize, 0), f.countRc(local, .incref));
+    }
+}
+
 test "RC outcome restitution refuses an arm whose outcomes disagree on returning the argument" {
     // `match f(list) { Skip => list, _ => ... }`, where `_` covers one outcome
     // that hands the list back and one that consumed it. The arm cannot tell
