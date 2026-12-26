@@ -210,6 +210,7 @@ comptime {
         std.testing.refAllDecls(coff_patch_link);
         std.testing.refAllDecls(run_image_link);
         std.testing.refAllDecls(@import("patch_fanout.zig"));
+        std.testing.refAllDecls(@import("debug_link.zig"));
         std.testing.refAllDecls(@import("link_output.zig"));
         std.testing.refAllDecls(patch_link);
         std.testing.refAllDecls(wasm_link);

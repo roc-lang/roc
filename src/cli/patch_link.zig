@@ -17,9 +17,9 @@
 //! branch that cannot reach its import takes the import's veneer. A
 //! reference an image resolved between two of its atoms is fixed again
 //! only when dropping unreached atoms changed what its field encodes
-//! (`UnitImage.RefKind.moved`). Debug information and symbols are appended
-//! after the segments, with the host's own, under a rebuilt section header
-//! table.
+//! (`UnitImage.RefKind.moved`). Symbols and the debug information of the
+//! code the link places (`debug_link.zig`) are appended after the segments,
+//! with the host's own, under a rebuilt section header table.
 //!
 //! The output file is written through a shared mapping of the file, whose
 //! blocks are allocated before any write so running out of room is reported
@@ -39,6 +39,7 @@ const fanout = @import("patch_fanout.zig");
 const link_output = @import("link_output.zig");
 const jump_window = @import("jump_window.zig");
 const eh_frame_link = @import("eh_frame_link.zig");
+const debug_link = @import("debug_link.zig");
 
 const Allocator = std.mem.Allocator;
 const UnitImage = backend.dev.UnitImage;
@@ -324,17 +325,16 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
 
     // The file tail: debug sections, symbols, section names, headers.
     var tail_at = rw_offset + rw_file_size;
-    const debug_regions = [_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line };
+    for (order.items) |index| places[index].debug_kept = .plan(images.items[index].view, reached_atoms[index]);
     const debug_host_index = [_]u32{ host.header.debug_abbrev_index, host.header.debug_info_index, host.header.debug_line_index };
     var debug_offsets: [3]u64 = undefined;
     var debug_sizes: [3]u64 = undefined;
-    for (debug_regions, debug_host_index, 0..) |region, host_index, slot| {
+    for (debug_host_index, 0..) |host_index, slot| {
         debug_offsets[slot] = tail_at;
         var size: u64 = if (host_index != 0) host.section(host_index).size else 0;
         for (order.items) |index| {
-            const fragment = images.items[index].view.regionBytes(region);
             places[index].debug[slot] = size;
-            size += fragment.len;
+            size += places[index].debug_kept.sizes[slot];
         }
         debug_sizes[slot] = size;
         tail_at += size;
@@ -525,9 +525,6 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             try fanout.addCopies(gpa, &copy_list, view.block()[first..end], context.fileOffsetOf(place.block) + place.atoms[first_atom].get().?);
         }
         if (view.data().len != 0) try fanout.addCopies(gpa, &copy_list, view.data(), context.fileOffsetOf(place.data));
-        for ([_]UnitImage.Region{ .debug_abbrev, .debug_info, .debug_line }, 0..) |region, slot| {
-            try fanout.addCopies(gpa, &copy_list, view.regionBytes(region), debug_offsets[slot] + place.debug[slot]);
-        }
         try fanout.addCopies(gpa, &copy_list, view.strings(), strtab_offset + place.strings);
         try fanout.addRanges(gpa, &symbol_ranges, index, view.symbols().len);
         try fanout.addRanges(gpa, &site_ranges, index, view.sitesOutsideEhFrame().len);
@@ -550,6 +547,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     for (copy_batches) |batch| try copies.append(gpa, .{ .context = &context, .work = .{ .copies = batch } });
     for (symbol_ranges.items) |range| try copies.append(gpa, .{ .context = &context, .work = .{ .symbols = range } });
     if (arm64) for (order.items) |index| try copies.append(gpa, .{ .context = &context, .work = .{ .veneers = index } });
+    for (order.items) |index| {
+        if (!places[index].debug_kept.isEmpty()) try copies.append(gpa, .{ .context = &context, .work = .{ .debug = index } });
+    }
     var patches: std.ArrayList(Task) = .empty;
     defer patches.deinit(gpa);
     for (site_ranges.items) |range| try patches.append(gpa, .{ .context = &context, .work = .{ .sites = range } });
@@ -718,6 +718,8 @@ const Place = struct {
     /// Offsets of the image's fragments in the output debug sections:
     /// abbrev, info, line.
     debug: [3]u64 = .{ 0, 0, 0 },
+    /// What the link keeps of the image's debug information.
+    debug_kept: debug_link.ImageDebug = .{},
     first_symbol: u64 = 0,
     /// Offset of the image's names in the output string table.
     strings: u64 = 0,
@@ -739,6 +741,11 @@ const Place = struct {
     /// the compacted block.
     fn shift(self: Place, view: UnitImage.View, atom: u32) u64 {
         return view.atoms()[atom] - self.atoms[atom].get().?;
+    }
+
+    /// The address of the block's atom `atom`, which is reached.
+    pub fn atomAddress(self: Place, atom: u32) u64 {
+        return self.block + self.atoms[atom].get().?;
     }
 
     /// The address of symbol `symbol_index` of the image placed here; a
@@ -819,7 +826,7 @@ const Context = struct {
 
     /// The output bytes of `region` of the image placed at `place`.
     fn regionOut(self: *const Context, place: Place, view: UnitImage.View, region: UnitImage.Region) []u8 {
-        const len = view.regionBytes(region).len;
+        const len = if (region.isAllocated()) view.regionBytes(region).len else place.debug_kept.sizes[debug_link.slotOf(region)];
         if (len == 0) return &.{};
         return switch (region) {
             .block => self.out[@intCast(self.fileOffsetOf(place.block))..][0..@intCast(place.block_size)],
@@ -844,6 +851,8 @@ const Task = struct {
         sites: Range,
         /// The veneers of one placed image.
         veneers: u32,
+        /// The debug information of one placed image.
+        debug: u32,
         /// A range of atoms whose resolved references are fixed.
         refs: Range,
     },
@@ -858,6 +867,7 @@ const Task = struct {
             .symbols => |range| self.writeSymbols(range),
             .sites => |range| self.applySites(range),
             .veneers => |image| self.writeVeneers(image),
+            .debug => |image| self.writeDebug(image),
             .refs => |range| self.applyRefs(range),
         }
         return opaque_task;
@@ -877,6 +887,18 @@ const Task = struct {
             }
         }
         self.bytes = context.resolved[image].len * jump_window.veneer_size;
+    }
+
+    fn writeDebug(self: *Task, image: u32) void {
+        const context = self.context;
+        const place = context.places[image];
+        const view = context.images[image].view;
+        var out: [debug_link.regions.len][]u8 = undefined;
+        for (debug_link.regions, &out) |region, *bytes| {
+            bytes.* = context.regionOut(place, view, region);
+            self.bytes += bytes.len;
+        }
+        place.debug_kept.write(view, context.reached_atoms[image], out, place);
     }
 
     fn writeSymbols(self: *Task, range: Range) void {
@@ -924,6 +946,7 @@ const Task = struct {
         for (view.sitesOutsideEhFrame()[range.first..][0..range.count]) |site| {
             if (view.siteAtom(site)) |atom| if (!atoms_reached[atom]) continue;
             const region: UnitImage.Region = @fromBackingInt(site.region);
+            if (!region.isAllocated() and place.debug_kept.isEmpty()) continue;
             const kind: UnitImage.SiteKind = @fromBackingInt(site.kind);
             // A field in the block sits where its atom moved to.
             const offset: u64 = if (site.atom.get()) |atom| site.offset - place.shift(view, atom) else site.offset;
@@ -934,14 +957,7 @@ const Task = struct {
             const target: i64 = if (imported)
                 @intCast(addresses[site.target])
             else if (site.target_region == @backingInt(UnitImage.Region.block)) block: {
-                // Only a debug field can name an atom the link left out (a
-                // reached atom's edges reach every atom its fields name, and
-                // writable data's are roots): it gets the DWARF tombstone.
-                if (!atoms_reached[site.target]) {
-                    std.debug.assert(!region.isAllocated());
-                    @memset(field, 0);
-                    continue;
-                }
+                std.debug.assert(atoms_reached[site.target]); // a reached atom's edges reach every atom its fields name, and debug pieces name their own
                 break :block @as(i64, @intCast(place.block)) - @as(i64, @intCast(place.shift(view, site.target)));
             } else @intCast(place.base(@fromBackingInt(site.target_region)));
             var value = target + site.addend;

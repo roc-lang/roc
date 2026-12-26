@@ -5,16 +5,24 @@
 //! and the LIR store's source file table. Address fields are emitted as
 //! zeroes plus a relocation against the text section, so the per-format
 //! object writers can encode them natively.
+//!
+//! Every procedure has a line sequence and a subprogram entry of its own,
+//! each naming the procedure's address once. They are the pieces
+//! (`UnitImage.DebugPieces`) a link of unit images keeps or leaves out with
+//! the procedure's code (design.md "Debug Information Of Linked Units").
 
 const std = @import("std");
 const base = @import("base");
 const Allocator = std.mem.Allocator;
 
 const LineEntry = @import("LirCodeGen.zig").LineEntry;
+const UnitImage = @import("UnitImage.zig");
 
 /// One field inside a debug section that must be relocated to another object
 /// section plus an explicit addend.
 pub const Reloc = @import("object/mod.zig").DebugReloc;
+
+const Piece = UnitImage.DebugPieces.Piece;
 
 /// One subprogram entry for `.debug_info`.
 pub const ProcEntry = struct {
@@ -29,13 +37,23 @@ pub const ProcEntry = struct {
     loc: base.SourceLoc,
 };
 
-/// The serialized DWARF sections plus the relocations they need.
+/// The serialized DWARF sections plus the relocations they need, and where
+/// each procedure's part of them is.
 pub const Sections = struct {
     debug_line: []u8,
     debug_abbrev: []u8,
     debug_info: []u8,
     line_relocs: []Reloc,
     info_relocs: []Reloc,
+    line_pieces: []Piece,
+    info_pieces: []Piece,
+    /// The offset in `debug_info` of the compile unit's `DW_AT_low_pc`.
+    unit_range: u32,
+
+    /// How a unit image divides the sections by procedure.
+    pub fn pieces(self: *const Sections) UnitImage.DebugPieces {
+        return .{ .line = self.line_pieces, .info = self.info_pieces, .unit_range = self.unit_range };
+    }
 
     pub fn deinit(self: *Sections, gpa: Allocator) void {
         gpa.free(self.debug_line);
@@ -43,6 +61,8 @@ pub const Sections = struct {
         gpa.free(self.debug_info);
         gpa.free(self.line_relocs);
         gpa.free(self.info_relocs);
+        gpa.free(self.line_pieces);
+        gpa.free(self.info_pieces);
     }
 };
 
@@ -75,7 +95,8 @@ const DW_LANG_Roc = 0x0049;
 
 /// Serializes the three DWARF sections. `source_files` supplies the file
 /// table (entries match `SourceLoc.file` indices), `line_entries` must be in
-/// ascending code-offset order, and `code_size` is the total text size.
+/// ascending code-offset order, `procs` in ascending order of their code,
+/// which holds every line entry, and `code_size` is the total text size.
 pub fn build(
     gpa: Allocator,
     producer: []const u8,
@@ -88,21 +109,35 @@ pub fn build(
     errdefer line_relocs.deinit(gpa);
     var info_relocs: std.ArrayList(Reloc) = .empty;
     errdefer info_relocs.deinit(gpa);
+    var line_pieces: std.ArrayList(Piece) = .empty;
+    errdefer line_pieces.deinit(gpa);
+    var info_pieces: std.ArrayList(Piece) = .empty;
+    errdefer info_pieces.deinit(gpa);
+    var unit_range: u32 = undefined;
 
-    const debug_line = try buildLineSection(gpa, source_files, line_entries, code_size, &line_relocs);
+    const debug_line = try buildLineSection(gpa, source_files, line_entries, procs, &line_relocs, &line_pieces);
     errdefer gpa.free(debug_line);
     const debug_abbrev = try buildAbbrevSection(gpa);
     errdefer gpa.free(debug_abbrev);
     const cu_name = if (source_files.len > 0) source_files[0] else "roc";
-    const debug_info = try buildInfoSection(gpa, producer, cu_name, procs, code_size, &info_relocs);
+    const debug_info = try buildInfoSection(gpa, producer, cu_name, procs, code_size, &info_relocs, &info_pieces, &unit_range);
     errdefer gpa.free(debug_info);
+    const owned_line_relocs = try line_relocs.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_line_relocs);
+    const owned_info_relocs = try info_relocs.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_info_relocs);
+    const owned_line_pieces = try line_pieces.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_line_pieces);
 
     return .{
         .debug_line = debug_line,
         .debug_abbrev = debug_abbrev,
         .debug_info = debug_info,
-        .line_relocs = try line_relocs.toOwnedSlice(gpa),
-        .info_relocs = try info_relocs.toOwnedSlice(gpa),
+        .line_relocs = owned_line_relocs,
+        .info_relocs = owned_info_relocs,
+        .line_pieces = owned_line_pieces,
+        .info_pieces = try info_pieces.toOwnedSlice(gpa),
+        .unit_range = unit_range,
     };
 }
 
@@ -144,8 +179,9 @@ fn buildLineSection(
     gpa: Allocator,
     source_files: []const []const u8,
     line_entries: []const LineEntry,
-    code_size: u64,
+    procs: []const ProcEntry,
     relocs: *std.ArrayList(Reloc),
+    pieces: *std.ArrayList(Piece),
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -175,60 +211,101 @@ fn buildLineSection(
     const header_len: u32 = @intCast(buf.items.len - header_start);
     std.mem.writeInt(u32, buf.items[header_length_at..][0..4], header_len, .little);
 
-    // Line program: one sequence covering the whole text section.
-    try buf.append(gpa, 0); // extended opcode
-    try appendUleb(&buf, gpa, 9);
-    try buf.append(gpa, DW_LNE_set_address);
-    try relocs.append(gpa, .{
-        .section_offset = @intCast(buf.items.len),
-        .target = .text,
-        .width = .eight,
-        .addend = 0,
-    });
-    try appendInt(&buf, gpa, u64, 0);
-
-    var address: u64 = 0;
-    var file: u64 = 1;
-    var line: i64 = 1;
-    var column: u64 = 0;
-    for (line_entries) |entry| {
-        const entry_file: u64 = @as(u64, entry.loc.fileIndex()) + 1;
-        if (entry_file != file) {
-            try buf.append(gpa, DW_LNS_set_file);
-            try appendUleb(&buf, gpa, entry_file);
-            file = entry_file;
-        }
-        if (entry.loc.column != column) {
-            try buf.append(gpa, DW_LNS_set_column);
-            try appendUleb(&buf, gpa, entry.loc.column);
-            column = entry.loc.column;
-        }
-        const line_delta = @as(i64, entry.loc.line) - line;
-        if (line_delta != 0) {
-            try buf.append(gpa, DW_LNS_advance_line);
-            try appendSleb(&buf, gpa, line_delta);
-            line = entry.loc.line;
-        }
-        const pc_delta = @as(u64, entry.offset) - address;
-        if (pc_delta != 0) {
-            try buf.append(gpa, DW_LNS_advance_pc);
-            try appendUleb(&buf, gpa, pc_delta);
-            address = entry.offset;
-        }
-        try buf.append(gpa, DW_LNS_copy);
+    // Line program: one sequence per procedure with a source position.
+    var entry_at: usize = 0;
+    for (procs) |proc| {
+        const first = entry_at;
+        const code_end = proc.code_start + proc.code_size;
+        while (entry_at < line_entries.len and line_entries[entry_at].offset < code_end) entry_at += 1;
+        const entries = line_entries[first..entry_at];
+        std.debug.assert(entries.len == 0 or entries[0].offset >= proc.code_start); // every line entry is in a procedure's code
+        if (entries.len == 0 and !proc.loc.hasLocation()) continue;
+        try appendSequence(&buf, gpa, proc, entries, relocs, pieces);
     }
-
-    if (code_size > address) {
-        try buf.append(gpa, DW_LNS_advance_pc);
-        try appendUleb(&buf, gpa, code_size - address);
-    }
-    try buf.append(gpa, 0); // extended opcode
-    try appendUleb(&buf, gpa, 1);
-    try buf.append(gpa, DW_LNE_end_sequence);
+    std.debug.assert(entry_at == line_entries.len); // every line entry is in a procedure's code
 
     const unit_len: u32 = @intCast(buf.items.len - 4);
     std.mem.writeInt(u32, buf.items[0..4], unit_len, .little);
     return buf.toOwnedSlice(gpa);
+}
+
+/// The registers a line sequence's rows change, as each sequence starts.
+const LineState = struct {
+    address: u64,
+    file: u64 = 1,
+    line: i64 = 1,
+    column: u64 = 0,
+
+    /// Append a row placing `loc` at code offset `offset`.
+    fn row(self: *LineState, buf: *std.ArrayList(u8), gpa: Allocator, offset: u64, loc: base.SourceLoc) Allocator.Error!void {
+        const file: u64 = @as(u64, loc.fileIndex()) + 1;
+        if (file != self.file) {
+            try buf.append(gpa, DW_LNS_set_file);
+            try appendUleb(buf, gpa, file);
+            self.file = file;
+        }
+        if (loc.column != self.column) {
+            try buf.append(gpa, DW_LNS_set_column);
+            try appendUleb(buf, gpa, loc.column);
+            self.column = loc.column;
+        }
+        const line_delta = @as(i64, loc.line) - self.line;
+        if (line_delta != 0) {
+            try buf.append(gpa, DW_LNS_advance_line);
+            try appendSleb(buf, gpa, line_delta);
+            self.line = loc.line;
+        }
+        try self.advance(buf, gpa, offset);
+        try buf.append(gpa, DW_LNS_copy);
+    }
+
+    fn advance(self: *LineState, buf: *std.ArrayList(u8), gpa: Allocator, offset: u64) Allocator.Error!void {
+        if (offset == self.address) return;
+        try buf.append(gpa, DW_LNS_advance_pc);
+        try appendUleb(buf, gpa, offset - self.address);
+        self.address = offset;
+    }
+};
+
+/// Append the line sequence of `proc`, whose code holds `entries`. It covers
+/// the procedure's whole code: what precedes the first statement is at the
+/// procedure's own location.
+fn appendSequence(
+    buf: *std.ArrayList(u8),
+    gpa: Allocator,
+    proc: ProcEntry,
+    entries: []const LineEntry,
+    relocs: *std.ArrayList(Reloc),
+    pieces: *std.ArrayList(Piece),
+) Allocator.Error!void {
+    const start = buf.items.len;
+    try buf.append(gpa, 0); // extended opcode
+    try appendUleb(buf, gpa, 9);
+    try buf.append(gpa, DW_LNE_set_address);
+    const address_field = buf.items.len;
+    try relocs.append(gpa, .{
+        .section_offset = @intCast(address_field),
+        .target = .text,
+        .width = .eight,
+        .addend = proc.code_start,
+    });
+    try appendInt(buf, gpa, u64, 0);
+
+    var state: LineState = .{ .address = proc.code_start };
+    if (entries.len == 0 or entries[0].offset != proc.code_start) {
+        try state.row(buf, gpa, proc.code_start, if (proc.loc.hasLocation()) proc.loc else entries[0].loc);
+    }
+    for (entries) |entry| try state.row(buf, gpa, entry.offset, entry.loc);
+    try state.advance(buf, gpa, proc.code_start + proc.code_size);
+    try buf.append(gpa, 0); // extended opcode
+    try appendUleb(buf, gpa, 1);
+    try buf.append(gpa, DW_LNE_end_sequence);
+    try pieces.append(gpa, .{
+        .offset = @intCast(start),
+        .size = @intCast(buf.items.len - start),
+        .address_field = @intCast(address_field - start),
+        .code_offset = @intCast(proc.code_start),
+    });
 }
 
 fn buildAbbrevSection(gpa: Allocator) Allocator.Error![]u8 {
@@ -299,6 +376,8 @@ fn buildInfoSection(
     procs: []const ProcEntry,
     code_size: u64,
     relocs: *std.ArrayList(Reloc),
+    pieces: *std.ArrayList(Piece),
+    unit_range: *u32,
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -321,6 +400,7 @@ fn buildInfoSection(
     try appendInt(&buf, gpa, u16, DW_LANG_Roc);
     try buf.appendSlice(gpa, cu_name);
     try buf.append(gpa, 0);
+    unit_range.* = @intCast(buf.items.len);
     try relocs.append(gpa, .{
         .section_offset = @intCast(buf.items.len),
         .target = .text,
@@ -338,6 +418,7 @@ fn buildInfoSection(
     try appendInt(&buf, gpa, u32, 0); // stmt_list
 
     for (procs) |proc| {
+        const start = buf.items.len;
         try appendUleb(&buf, gpa, subprogramAbbrev(proc.loc.hasLocation(), proc.linkage_name != null));
         try buf.appendSlice(gpa, proc.name);
         try buf.append(gpa, 0);
@@ -345,8 +426,9 @@ fn buildInfoSection(
             try buf.appendSlice(gpa, linkage_name);
             try buf.append(gpa, 0);
         }
+        const address_field = buf.items.len;
         try relocs.append(gpa, .{
-            .section_offset = @intCast(buf.items.len),
+            .section_offset = @intCast(address_field),
             .target = .text,
             .width = .eight,
             .addend = proc.code_start,
@@ -357,6 +439,12 @@ fn buildInfoSection(
             try appendUleb(&buf, gpa, @as(u64, proc.loc.fileIndex()) + 1);
             try appendUleb(&buf, gpa, proc.loc.line);
         }
+        try pieces.append(gpa, .{
+            .offset = @intCast(start),
+            .size = @intCast(buf.items.len - start),
+            .address_field = @intCast(address_field - start),
+            .code_offset = @intCast(proc.code_start),
+        });
     }
 
     try appendUleb(&buf, gpa, 0); // children terminator
@@ -407,6 +495,58 @@ test "DWARF sections expose every linker-owned reference" {
         sections.debug_info.len - 4,
         std.mem.readInt(u32, sections.debug_info[0..4], .little),
     );
+}
+
+test "each procedure has a line sequence and a subprogram of its own" {
+    const gpa = std.testing.allocator;
+    const files = [_][]const u8{ "main", "Other" };
+    const entries = [_]LineEntry{
+        .{ .offset = 4, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.zero() },
+        .{ .offset = 40, .loc = .{ .file = .some(1), .line = 9, .column = 2 }, .region = base.Region.zero() },
+    };
+    const procs = [_]ProcEntry{
+        // A prologue, then a statement.
+        .{ .name = "a", .code_start = 0, .code_size = 16, .loc = .{ .file = .some(0), .line = 2, .column = 5 } },
+        // Code no source position describes.
+        .{ .name = "helper", .code_start = 16, .code_size = 24, .loc = .none },
+        // A statement at the procedure's start.
+        .{ .name = "b", .code_start = 40, .code_size = 8, .loc = .{ .file = .some(1), .line = 8, .column = 1 } },
+    };
+    var sections = try build(gpa, "roc test", &files, &entries, &procs, 48);
+    defer sections.deinit(gpa);
+
+    // set_address, then rows, then end_sequence: every sequence states each
+    // register it needs, as the registers start over with it.
+    const a = [_]u8{ 0, 9, DW_LNE_set_address } ++ @as([8]u8, @splat(0)) ++ [_]u8{
+        DW_LNS_set_column, 5,                   DW_LNS_advance_line, 1,  DW_LNS_copy,
+        DW_LNS_set_column, 1,                   DW_LNS_advance_line, 1,  DW_LNS_advance_pc,
+        4,                 DW_LNS_copy,         DW_LNS_advance_pc,   12, 0,
+        1,                 DW_LNE_end_sequence,
+    };
+    const b = [_]u8{ 0, 9, DW_LNE_set_address } ++ @as([8]u8, @splat(0)) ++ [_]u8{
+        DW_LNS_set_file,     2, DW_LNS_set_column, 2,
+        DW_LNS_advance_line, 8, DW_LNS_copy,       DW_LNS_advance_pc,
+        8,                   0, 1,                 DW_LNE_end_sequence,
+    };
+    try std.testing.expectEqual(@as(usize, 2), sections.line_pieces.len);
+    for (sections.line_pieces, [_][]const u8{ &a, &b }, [_]u32{ 0, 40 }, sections.line_relocs) |piece, bytes, code_offset, reloc| {
+        try std.testing.expectEqualSlices(u8, bytes, sections.debug_line[piece.offset..][0..piece.size]);
+        try std.testing.expectEqual(code_offset, piece.code_offset);
+        try std.testing.expectEqual(piece.offset + piece.address_field, reloc.section_offset);
+        try std.testing.expectEqual(@as(u64, code_offset), reloc.addend);
+    }
+    // The pieces end the line section, and the null entry ending the unit's
+    // children follows them in the info section.
+    try std.testing.expectEqual(sections.debug_line.len, sections.line_pieces[1].offset + sections.line_pieces[1].size);
+    try std.testing.expectEqual(@as(usize, 3), sections.info_pieces.len);
+    for (sections.info_pieces, procs) |piece, proc| {
+        try std.testing.expectEqual(proc.code_start, piece.code_offset);
+        try std.testing.expectEqualStrings(proc.name, std.mem.sliceTo(sections.debug_info[piece.offset + 1 ..], 0));
+        // The procedure's size follows its address, as the unit's does.
+        try std.testing.expectEqual(proc.code_size, std.mem.readInt(u64, sections.debug_info[piece.offset + piece.address_field + 8 ..][0..8], .little));
+    }
+    try std.testing.expectEqual(sections.debug_info.len - 1, sections.info_pieces[2].offset + sections.info_pieces[2].size);
+    try std.testing.expectEqual(@as(u64, 48), std.mem.readInt(u64, sections.debug_info[sections.unit_range + 8 ..][0..8], .little));
 }
 
 test "DWARF subprograms without a source location omit their declaration" {

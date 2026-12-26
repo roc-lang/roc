@@ -45,7 +45,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RBXU".*;
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 11;
+pub const format_version: u32 = 12;
 /// Alignment of the code block inside an image, and of every region the
 /// linker places.
 pub const page_size: u32 = 4096;
@@ -193,6 +193,23 @@ pub const Site = extern struct {
     /// A `Region`, or `import_target`.
     target_region: u8,
     reserved: u8 = 0,
+};
+
+/// One procedure's line sequence in the line region, or its subprogram entry
+/// in the info region (`View.debugPieces`). A link that divides the block by
+/// atom keeps a piece exactly when it places the piece's atom, and fills the
+/// piece's one address as it copies it.
+pub const DebugPiece = extern struct {
+    /// Offset of the piece in its region.
+    offset: u32,
+    size: u32,
+    /// Offset in the piece of its 8-byte address field. In a subprogram
+    /// entry, the 8-byte size of the procedure's code follows it.
+    address_field: u32,
+    /// The block atom holding the procedure's code.
+    atom: u32,
+    /// Offset in the atom of the procedure's first instruction.
+    atom_offset: u32,
 };
 
 /// How a reference the image resolved inside its block encodes its target.
@@ -380,6 +397,15 @@ const Header = extern struct {
     /// The call frame information's sites, which end the sites
     /// (`View.ehFrameSites`).
     eh_frame_site_count: u32,
+    /// The debug information's pieces (`DebugPiece`), the line region's then
+    /// the info region's, each ascending and contiguous.
+    debug_pieces_offset: u32,
+    debug_line_piece_count: u32,
+    debug_info_piece_count: u32,
+    /// The offset in the info region of the compile unit's address, which
+    /// the 8-byte size of its code follows; 0 when the debug information is
+    /// not divided into pieces.
+    debug_unit_range: u32,
     /// BLAKE3 of the image's bytes with this field zeroed: what places the
     /// image in a link and identifies its content, whatever compiler or key
     /// produced it.
@@ -435,6 +461,9 @@ pub const View = struct {
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
         try checkRange(bytes.len, header.ref_starts_offset, ref_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
+        const debug_piece_count = std.math.add(u32, header.debug_line_piece_count, header.debug_info_piece_count) catch return error.InvalidImage;
+        try checkRange(bytes.len, header.debug_pieces_offset, debug_piece_count, @sizeOf(DebugPiece));
+        if (header.debug_unit_range == 0 and debug_piece_count != 0) return error.InvalidImage;
         if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
         if (header.eh_frame_site_count > header.site_count - header.import_site_count) return error.InvalidImage;
@@ -444,7 +473,8 @@ pub const View = struct {
             header.atoms_offset % @alignOf(u32) != 0 or header.symbol_atoms_offset % @alignOf(OptionalAtom) != 0 or
             header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
             header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
-            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
+            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0 or
+            header.debug_pieces_offset % @alignOf(DebugPiece) != 0) return error.InvalidImage;
     }
 
     pub fn block(self: View) []const u8 {
@@ -524,6 +554,19 @@ pub const View = struct {
     }
     pub fn debugAbbrev(self: View) []const u8 {
         return self.bytes[self.header.debug_abbrev_offset..][0..self.header.debug_abbrev_size];
+    }
+    /// Whether the debug information is divided by procedure
+    /// (`BuildOptions.debug_pieces`).
+    pub fn debugDivided(self: View) bool {
+        return self.header.debug_unit_range != 0;
+    }
+    /// The pieces of the line region or the info region.
+    pub fn debugPieces(self: View, region: enum { line, info }) []const DebugPiece {
+        const all = table(DebugPiece, self.bytes, self.header.debug_pieces_offset, self.header.debug_line_piece_count + self.header.debug_info_piece_count);
+        return switch (region) {
+            .line => all[0..self.header.debug_line_piece_count],
+            .info => all[self.header.debug_line_piece_count..],
+        };
     }
     /// The function table entries of a COFF image, empty for any other.
     pub fn pdata(self: View) []const u8 {
@@ -694,6 +737,31 @@ pub const BuildOptions = struct {
     /// The names of the stored constants' images the object references and
     /// does not define, sorted: each becomes an import marked `import_pool`.
     pool_names: []const []const u8 = &.{},
+    /// How the first object's kept debug information divides by procedure.
+    /// Without it, a link takes or leaves the debug sections whole.
+    debug_pieces: ?DebugPieces = null,
+};
+
+/// The parts of one object's debug sections that describe one procedure
+/// each. What precedes the first piece of a section and what follows the
+/// last describe the unit.
+pub const DebugPieces = struct {
+    /// The procedures' line sequences in the line section.
+    line: []const Piece,
+    /// The procedures' subprogram entries in the info section.
+    info: []const Piece,
+    /// The offset in the info section of the compile unit's address, which
+    /// the 8-byte size of its code follows.
+    unit_range: u32,
+
+    /// A `DebugPiece` before its procedure's atom is known.
+    pub const Piece = struct {
+        offset: u32,
+        size: u32,
+        address_field: u32,
+        /// Offset in the object's text of the procedure's first instruction.
+        code_offset: u32,
+    };
 };
 
 /// The atoms of a block built from one object: the text's symbols start
@@ -1011,6 +1079,11 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
             const symbol = object.symbols[reloc.symbol];
             const resolution = try resolutions.of(@intCast(object_index), reloc.symbol);
             const target = resolution.target;
+            // The code addresses in divided debug information are its
+            // pieces' and its unit's, which a link fills as it copies them.
+            if (options.debug_pieces != null and !site_place.region.isAllocated()) {
+                if (target) |local| if (local.region == .block) continue;
+            }
             switch (reloc.kind) {
                 .got_load_page21, .got_load_pageoff12 => {
                     // The site reads the slot; what the slot holds is what
@@ -1166,6 +1239,16 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         atom.* = if (symbol.region == @backingInt(Region.block)) .some(atom_list.of(symbol.value)) else .none;
     }
 
+    // The debug information's pieces, each in its procedure's atom.
+    var debug_pieces: []DebugPiece = &.{};
+    if (options.debug_pieces) |divided| {
+        if (parsed.len != 1) return error.InvalidObject;
+        const text_place = places[0][parsed[0].text_section orelse return error.InvalidObject] orelse return error.InvalidObject;
+        debug_pieces = try arena.alloc(DebugPiece, divided.line.len + divided.info.len);
+        for (debug_pieces[0..divided.line.len], divided.line) |*piece, source| piece.* = debugPiece(source, text_place.offset, atom_list);
+        for (debug_pieces[divided.line.len..], divided.info) |*piece, source| piece.* = debugPiece(source, text_place.offset, atom_list);
+    }
+
     // Exports in name order.
     std.mem.sort(u32, exported.items, Exports{ .symbols = symbol_records.items, .strings = &strings }, Exports.lessThan);
 
@@ -1195,6 +1278,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     const ref_starts_offset = layout.reserve(ref_starts.len * @sizeOf(u32), 8);
     const refs_offset = layout.reserve(refs.len * @sizeOf(Ref), 8);
     const data_atoms_offset = layout.reserve(sites.data_atom_list.starts.len * @sizeOf(u32), 8);
+    const debug_pieces_offset = layout.reserve(debug_pieces.len * @sizeOf(DebugPiece), 8);
     const total = std.mem.alignForward(u64, layout.end, 16);
     if (total > limit) return error.ImageTooLarge;
 
@@ -1250,6 +1334,10 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
         .data_atom_count = @intCast(sites.data_atom_list.starts.len),
         .total_size = @intCast(total),
         .eh_frame_site_count = @intCast(eh_frame_site_count),
+        .debug_pieces_offset = debug_pieces_offset,
+        .debug_line_piece_count = if (options.debug_pieces) |divided| @intCast(divided.line.len) else 0,
+        .debug_info_piece_count = if (options.debug_pieces) |divided| @intCast(divided.info.len) else 0,
+        .debug_unit_range = if (options.debug_pieces) |divided| divided.unit_range else 0,
         .digest = @splat(0),
     };
     @memcpy(out[0..@sizeOf(Header)], std.mem.asBytes(&header));
@@ -1293,6 +1381,7 @@ pub fn buildObjects(allocator: Allocator, parsed: []const Object, options: Build
     @memcpy(out[ref_starts_offset..][0 .. ref_starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(ref_starts));
     @memcpy(out[refs_offset..][0 .. refs.len * @sizeOf(Ref)], std.mem.sliceAsBytes(refs));
     @memcpy(out[data_atoms_offset..][0 .. sites.data_atom_list.starts.len * @sizeOf(u32)], std.mem.sliceAsBytes(sites.data_atom_list.starts));
+    @memcpy(out[debug_pieces_offset..][0 .. debug_pieces.len * @sizeOf(DebugPiece)], std.mem.sliceAsBytes(debug_pieces));
     var content_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(out, &content_digest, .{});
     @memcpy(out[@offsetOf(Header, "digest")..][0..32], &content_digest);
@@ -1464,6 +1553,18 @@ const RefEntry = struct {
         return a.ref.offset < b.ref.offset;
     }
 };
+
+fn debugPiece(source: DebugPieces.Piece, text_offset: u64, atoms: Atoms) DebugPiece {
+    const code = text_offset + source.code_offset;
+    const atom = atoms.of(code);
+    return .{
+        .offset = source.offset,
+        .size = source.size,
+        .address_field = source.address_field,
+        .atom = atom,
+        .atom_offset = @intCast(code - atoms.starts[atom]),
+    };
+}
 
 fn placeDebug(place: *?Place, size: *u64, region: Region, section_size: u64) void {
     place.* = .{ .region = region, .offset = size.* };

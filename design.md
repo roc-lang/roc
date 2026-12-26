@@ -38688,8 +38688,8 @@ and the alignment its image offsets had), resolves imports
 (app region first, then host), fills the output on the compilation's worker
 threads, writes the provide windows, program
 headers, build id (a hash of the host's and the images' content digests),
-symbol table, debug fragments and section headers, and gives the file its
-name. A fixup writes into the referring site, never into the referent, and
+symbol table, debug information (Debug Information Of Linked Units) and
+section headers, and gives the file its name. A fixup writes into the referring site, never into the referent, and
 every region an image owns is disjoint from every other image's, so the
 workers never write the same bytes. The workers write into a shared mapping
 of the file, except on Windows and on a Linux filesystem that cannot
@@ -38750,7 +38750,7 @@ address order, then the app's unwind information, which a COFF image keeps
 as regions of its own; and `.rocrelo`, the base relocation directory,
 holding the host's blocks and one entry for every absolute word the app
 holds, so the binary keeps its dynamic base. The host's debug sections,
-which LLD places last, move after the app with the images' fragments
+which LLD places last, move after the app with the images' debug information
 appended, and the symbol table follows with the app's symbols appended and
 the host's entries renumbered for the inserted sections. Every address in
 the link is image relative: a 32-bit image-relative field (`rva32`) takes
@@ -38874,6 +38874,30 @@ object, the machine-code shim and the interpreter shim. Zig's self-hosted
 backend omits `.eh_frame` from a stripped object, so those objects never use
 it. The interpreter's hosted-call trampoline is assembly, and states its
 frame with CFI directives, or SEH directives on Windows.
+
+## Debug Information Of Linked Units
+
+The dev backend describes a unit's code with one DWARF compile unit
+(`backend/dev/Dwarf.zig`). Each procedure has a subprogram entry and, when it
+has a source position, a line sequence of its own, from
+`DW_LNE_set_address` to `DW_LNE_end_sequence`. A sequence covers the
+procedure's whole code: the code before the first statement is at the
+procedure's own location. Every address in the unit but the unit's own is
+therefore the start of one procedure, and nothing depends on how far one
+procedure lies from another.
+
+That matters because a link of unit images leaves out the procedures the
+program does not reach, and an ELF link moves the others together. So an
+image records, for each sequence and each subprogram entry, its bytes, its
+address field and the atom holding its procedure's code
+(`UnitImage.DebugPiece`), instead of a patch site per address. A link
+(`cli/debug_link.zig`) keeps the pieces of the atoms it places, packs them,
+and fills each address as it copies the piece. It then gives the compile unit
+the range from the first kept procedure to the last, and the compile unit and
+the line program their new lengths. An image with no kept procedure contributes no debug information, so
+every unit, subprogram and sequence in the output describes code that is
+there, and none is at address 0. The three native fast dev links share this
+code and differ only in where they place an atom.
 
 ## Watch Mode For Check And Test
 
