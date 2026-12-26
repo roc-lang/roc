@@ -41,6 +41,8 @@ const StaticStringData = @import("StaticStringData.zig");
 const UnitPieces = @import("UnitPieces.zig");
 const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
+const eh_frame_mod = @import("object/eh_frame.zig");
+const arm_exidx = @import("object/arm_exidx.zig");
 const TargetUsize = @import("base").target.TargetUsize;
 
 /// Information about an entrypoint to compile
@@ -105,6 +107,10 @@ pub const ComposeOptions = struct {
     /// identical. `ROC_DEV_UNIT_IMAGE_ROUNDTRIP` turns this on for every
     /// unit image a diagnostics-enabled compiler builds.
     check_unit_image: bool = false,
+    /// On arm32 and aarch64, the direct branch reach to place branch islands
+    /// for (`BranchIslands.State.reach_limit`), when not the target's own.
+    /// Tests lower it, so that a small program needs islands.
+    branch_reach_limit: ?usize = null,
 };
 
 /// The code references a composition patched in place, as offsets in its
@@ -136,6 +142,9 @@ pub const CompilationError = error{
     CodeGenerationFailed,
     ObjectGenerationFailed,
     UnsupportedTarget,
+    /// A jump inside one procedure does not reach its target. Only arm32
+    /// reports it (design.md "arm32 Limits").
+    CodeTooLarge,
 };
 
 /// Object file compiler that generates object files from LIR.
@@ -312,7 +321,7 @@ pub const ObjectFileCompiler = struct {
     /// instantiation for the requested target. Works for both native and
     /// cross-compilation—the caller just passes the desired target.
     ///
-    /// Returns CompilationError.UnsupportedTarget for arm32 and wasm32 targets.
+    /// Returns CompilationError.UnsupportedTarget for wasm32 targets.
     pub fn compileToObjectFile(
         self: *ObjectFileCompiler,
         lir_store: *const LirStore,
@@ -348,7 +357,7 @@ pub const ObjectFileCompiler = struct {
         const exports = try UnitExports.keep(self.allocator, lir_store, target, static_data_exports);
         defer exports.keeper.release();
         switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
-            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compilePiecesWithCodeGen(
+            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows, .arm32_aapcs_vfp => |abi| return compilePiecesWithCodeGen(
                 LirCodeGenMod.LirCodeGen(abi),
                 self.allocator,
                 lir_store,
@@ -377,7 +386,7 @@ pub const ObjectFileCompiler = struct {
         options: ComposeOptions,
     ) CompilationError!CompilationResult {
         switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
-            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.timing, self.post_check_executor),
+            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows, .arm32_aapcs_vfp => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.timing, self.post_check_executor),
         }
     }
 
@@ -586,7 +595,7 @@ fn compileWithCodeGen(
     }
     var native_metrics: NativeProcCompiler.Metrics = .{};
     var native_timing = ObjectFileCompiler.Timing.nativeTiming(timing);
-    var retained = NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
+    var retained = try NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
         .target = target,
         .executor = executor,
         .reuse_same_program = reuse_same_program,
@@ -594,7 +603,7 @@ fn compileWithCodeGen(
         .timing = if (native_timing) |*native| native else null,
         .static_helpers = static_rc_helpers,
         .constant_exports = static_data_exports,
-    }) catch return CompilationError.OutOfMemory;
+    });
     ObjectFileCompiler.Timing.addNative(timing, native_timing);
     // Excerpt data remains borrowed by the destination until object encoding
     // and optional excerpt capture have finished.
@@ -882,12 +891,12 @@ fn compileWithCodeGen(
     // Generate entrypoint wrappers
     const entrypoint_instructions_started_ns = if (timing) |timings| timings.start() else 0;
     for (entrypoints) |entrypoint| {
-        const export_info = final.generateEntrypointWrapper(
+        const export_info = try final.generateEntrypointWrapper(
             entrypoint.symbol_name,
             entrypoint.proc,
             entrypoint.arg_layouts,
             entrypoint.ret_layout,
-        ) catch return CompilationError.OutOfMemory;
+        );
 
         appendDefinition(allocator, &final.codegen.symbols, &symbols, .{
             .name = entrypoint.symbol_name,
@@ -1013,7 +1022,7 @@ fn encodeObject(
     dwarf_procs: []const Dwarf.ProcEntry,
     timing: ?*ObjectFileCompiler.Timing,
 ) CompilationError![]const u8 {
-    var dwarf_sections = try buildDwarf(allocator, lir_store, codegen, code, dwarf_procs, timing);
+    var dwarf_sections = try buildDwarf(allocator, lir_store, target, codegen, code, dwarf_procs, timing);
     defer dwarf_sections.deinit(allocator);
 
     const object_encoding_started_ns = if (timing) |timings| timings.start() else 0;
@@ -1052,6 +1061,7 @@ fn encodeObject(
 fn buildDwarf(
     allocator: Allocator,
     lir_store: *const LirStore,
+    target: RocTarget,
     codegen: anytype,
     code: []const u8,
     dwarf_procs: []const Dwarf.ProcEntry,
@@ -1068,6 +1078,10 @@ fn buildDwarf(
     const dwarf_sections = Dwarf.build(
         allocator,
         "roc dev",
+        switch (TargetUsize.fromPtrBitWidth(target.ptrBitWidth())) {
+            .u32 => .four,
+            .u64 => .eight,
+        },
         source_file_names,
         codegen.getLineEntries(),
         dwarf_procs,
@@ -1095,7 +1109,7 @@ fn buildCompositionImage(
     patched: *const PatchedRefs,
     timing: ?*ObjectFileCompiler.Timing,
 ) CompilationError![]align(UnitImage.alignment.toByteUnits()) u8 {
-    var dwarf_sections = try buildDwarf(allocator, lir_store, codegen, code, dwarf_procs, timing);
+    var dwarf_sections = try buildDwarf(allocator, lir_store, target, codegen, code, dwarf_procs, timing);
     defer dwarf_sections.deinit(allocator);
     const image_started = ObjectFileCompiler.Timing.startDetail(timing);
     defer _ = ObjectFileCompiler.Timing.lapDetail(timing, image_started, "unit_image_ns");
@@ -1476,7 +1490,7 @@ fn compilePiecesWithCodeGen(
     }
     var native_metrics: NativeProcCompiler.Metrics = .{};
     var native_timing = ObjectFileCompiler.Timing.nativeTiming(timing);
-    var retained = NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
+    var retained = try NativeProcCompiler.run(CodeGen, allocator, &codegen, demand.items, .{
         .target = target,
         .executor = executor,
         .metrics_out = &native_metrics,
@@ -1484,7 +1498,7 @@ fn compilePiecesWithCodeGen(
         .static_helpers = static_rc_helpers,
         .constant_exports = static_data_exports,
         .export_payload = borrowed,
-    }) catch return CompilationError.OutOfMemory;
+    });
     ObjectFileCompiler.Timing.addNative(timing, native_timing);
     defer retained.deinit();
     if (timing) |timings| timings.snapshot_value.native_emission.add(native_metrics);
@@ -1494,7 +1508,7 @@ fn compilePiecesWithCodeGen(
     const entrypoint_instructions_started_ns = if (timing) |timings| timings.start() else 0;
     if (internal_entrypoints) codegen.generation_mode = .shim_execution;
     for (entrypoints) |entrypoint| {
-        _ = codegen.generateEntrypointWrapper(entrypoint.symbol_name, entrypoint.proc, entrypoint.arg_layouts, entrypoint.ret_layout) catch return CompilationError.OutOfMemory;
+        _ = try codegen.generateEntrypointWrapper(entrypoint.symbol_name, entrypoint.proc, entrypoint.arg_layouts, entrypoint.ret_layout);
     }
     codegen.generation_mode = .object_file;
     if (timing) |timings| timings.finish(entrypoint_instructions_started_ns, .entrypoint_instructions);
@@ -1680,6 +1694,10 @@ fn composeWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = options.enable_default_platform_runtime;
+    if (options.branch_reach_limit) |limit| switch (comptime CodeGen.code_abi.isa()) {
+        .arm32, .aarch64 => final.codegen.branches.reach_limit = limit,
+        .x86_64 => invariant("x86_64 code has no branch islands to lower the reach of", .{}),
+    };
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
     var helper_keys = CodeExcerpt.HelperKeys.init(allocator);
@@ -1846,6 +1864,7 @@ fn composeWithCodeGen(
         .message_pool_run, .branch_island => {},
     };
     final.finishImage() catch return CompilationError.OutOfMemory;
+    if (options.unit_image) final.appendExternStubEdges(allocator, &patched_refs.edges) catch return CompilationError.OutOfMemory;
     const code = final.getGeneratedCode();
     const relocations = final.getRelocations();
     var resolved = try resolveObjectSymbols(allocator, &final.codegen.symbols, symbols.items, relocations);
@@ -1911,7 +1930,7 @@ fn crossCompileDispatch(
     reuse_same_program: ?*const NativeProcCompiler.Retained,
 ) CompilationError!CompilationResult {
     switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
-        inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return compileWithCodeGen(
+        inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows, .arm32_aapcs_vfp => |abi| return compileWithCodeGen(
             LirCodeGenMod.LirCodeGen(abi),
             allocator,
             lir_store,
@@ -2066,13 +2085,15 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
     // The native target joins the fixed ones only where native LIR codegen exists.
     const native_targets = if (LirCodeGenMod.host_lir_codegen_available) .{comptime RocTarget.detectNative()} else .{};
     inline for (.{ RocTarget.x64linux, RocTarget.arm64linux } ++ native_targets) |target| {
+        // Layouts at the target's width, as composeWithCodeGen builds them.
+        const target_usize = comptime TargetUsize.fromPtrBitWidth(target.ptrBitWidth());
         var result = producer: {
             var arena = collections.SingleThreadArena.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
             var store = LirStore.init(a);
             defer store.deinit();
-            var layouts = try layout.Store.init(a, .u64);
+            var layouts = try layout.Store.init(a, target_usize);
             defer layouts.deinit();
             const local = try store.addLocal(.{ .layout_idx = .str });
             const ret = try store.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
@@ -2088,10 +2109,18 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
                 .body = .some(body),
                 .ret_layout = .str,
             }, .none);
-            const descriptor = try a.alloc(u8, 24);
+            const descriptor = try a.alloc(u8, 3 * target_usize.size());
             @memset(descriptor, 0);
-            std.mem.writeInt(u64, descriptor[8..16], text.len << 1, .little);
-            std.mem.writeInt(u64, descriptor[16..24], text.len, .little);
+            switch (target_usize) {
+                .u32 => {
+                    std.mem.writeInt(u32, descriptor[4..8], text.len << 1, .little);
+                    std.mem.writeInt(u32, descriptor[8..12], text.len, .little);
+                },
+                .u64 => {
+                    std.mem.writeInt(u64, descriptor[8..16], text.len << 1, .little);
+                    std.mem.writeInt(u64, descriptor[16..24], text.len, .little);
+                },
+            }
             const backing = try a.alloc(u8, 16 + text.len);
             @memset(backing[0..16], 0);
             @memcpy(backing[16..], text);
@@ -2161,7 +2190,7 @@ test "ObjectFileCompiler runtime static-root excerpts own only reachable canonic
         defer allocator.free(files);
         for (files, owned.source_files) |*file, module_identity| file.* = .{ .name = "module", .qualified_name = "module", .module_identity = module_identity };
         try store.setSourceFiles(files);
-        var layouts = try layout.Store.init(allocator, .u64);
+        var layouts = try layout.Store.init(allocator, target_usize);
         defer layouts.deinit();
         const CG = LirCodeGenMod.LirCodeGen(abiOf(target));
         var receiver = try CG.init(allocator, &store, &layouts, .{}, .default);
@@ -2273,6 +2302,7 @@ test "every procedure and refcount helper in a unit image has call frame informa
                         try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
                         try std.testing.expectEqual(eh_frame.Rule.same, entry.regs[isa.returnAddressColumn()]);
                     },
+                    .arm32 => unreachable, // arm32 has no unit images
                 }
             },
         };
@@ -2284,5 +2314,243 @@ test "every procedure and refcount helper in a unit image has call frame informa
             }
         }.lessThan);
         for (starts.items[0 .. starts.items.len - 1], starts.items[1..]) |a, b| try std.testing.expect(a[1] <= b[0]);
+    }
+}
+
+test "a unit image records the branch from a call of a linked symbol to its island stub" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    // Each procedure calls the linked crash function, and together they are
+    // several times longer than the lowered reach.
+    const crash = try store.addCFStmt(.runtime_error, .test_fixture);
+    for (0..400) |index| _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(@intCast(index + 1)),
+        .args = .empty(),
+        .body = .some(crash),
+        .ret_layout = .i64,
+    }, .none);
+
+    for ([_]RocTarget{ .arm64linux, .arm64mac, .arm64win }) |target| {
+        var compiler = ObjectFileCompiler.init(allocator);
+        var pieces = try compiler.compileToPieces(&store, &layouts, &.{}, &.{}, store.getProcSpecs(), target);
+        defer pieces.deinit();
+        const reach = 4096;
+        var composed = try compiler.composeObject(&.{&pieces}, target, .{
+            .global_procs = true,
+            .unit_image = true,
+            .check_unit_image = true,
+            .branch_reach_limit = reach,
+        });
+        defer composed.deinit();
+        const view = try UnitImage.View.init(composed.image);
+        const text = view.block()[0..view.header.text_size];
+        try std.testing.expect(text.len > 4 * reach);
+
+        // A link that drops an atom moves the ones after it, so a branch to
+        // another atom has to be among its atom's references.
+        var between_atoms: usize = 0;
+        var unrecorded: usize = 0;
+        for (view.atoms(), 0..) |_, index| {
+            const range = view.atomRange(@intCast(index));
+            var offset = range.start;
+            while (offset < @min(range.end, text.len)) : (offset += 4) {
+                const instruction = std.mem.readInt(u32, text[offset..][0..4], .little);
+                if (instruction & 0xfc000000 != 0x94000000) continue; // not a BL
+                const words: i26 = @bitCast(@as(u26, @truncate(instruction)));
+                const branch_target = @as(i64, offset) + @as(i64, words) * 4;
+                if (branch_target >= range.start and branch_target < range.end) continue;
+                between_atoms += 1;
+                for (view.atomRefs(@intCast(index))) |ref| {
+                    if (ref.offset != offset) continue;
+                    try std.testing.expectEqual(UnitImage.RefKind.branch26, @as(UnitImage.RefKind, @fromBackingInt(ref.kind)));
+                    try std.testing.expectEqual(branch_target, @as(i64, view.atoms()[ref.target]) + ref.addend);
+                    try std.testing.expect(std.mem.findScalar(u32, view.atomEdges(@intCast(index)), ref.target) != null);
+                    break;
+                } else unrecorded += 1;
+            }
+        }
+        try std.testing.expect(between_atoms > 100);
+        try std.testing.expectEqual(0, unrecorded);
+    }
+}
+
+test "every function in an arm32 object has call frame information" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u32);
+    defer layouts.deinit();
+    // Dropping a list of strings takes a helper that drops each element.
+    const list_str = try layouts.insertList(.str);
+    const list = try store.addLocal(.{ .layout_idx = list_str });
+    const result = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const answer = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const drop = try store.addCFStmt(.{ .decref = .{
+        .value = list,
+        .rc = try store.addRcHelperRef(lir.LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = list_str })),
+        .next = answer,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{list}),
+        .body = .some(drop),
+        .ret_layout = .i64,
+    }, .none);
+    const entrypoints = [_]Entrypoint{.{ .symbol_name = "roc__main", .proc = proc, .arg_layouts = &.{list_str}, .ret_layout = .i64 }};
+
+    var compiler = ObjectFileCompiler.init(allocator);
+    var pieces = try compiler.compileToPieces(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+    defer pieces.deinit();
+    // The entrypoint reaches every function, so the object keeps them all.
+    var functions: usize = 0;
+    for (pieces.set.excerpts) |excerpt| switch (excerpt.kind) {
+        .proc, .rc_helper, .entrypoint => functions += 1,
+        .message_pool_run, .branch_island => {},
+    };
+    try std.testing.expect(functions >= 3);
+
+    var built = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+    defer built.deinit();
+    const Elf = std.elf.Elf32;
+    const object = built.object_bytes;
+    const ehdr = std.mem.bytesToValue(Elf.Ehdr, object[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, object[ehdr.shoff..][0 .. ehdr.shnum * @sizeOf(Elf.Shdr)]);
+    const names = object[sections[ehdr.shstrndx].offset..];
+    var found: [2]?[]const u8 = @splat(null);
+    for ([_][]const u8{ ".eh_frame", ".rel.eh_frame" }, &found) |wanted, *contents| {
+        for (sections) |section| {
+            if (std.mem.eql(u8, std.mem.sliceTo(names[section.name..], 0), wanted)) contents.* = object[section.offset..][0..section.size];
+        }
+    }
+    const records = found[0].?;
+    const relocs = std.mem.bytesAsSlice(Elf.Rel, found[1].?);
+
+    // One FDE per function, none overlapping another, each with the one
+    // relocation that places it.
+    try std.testing.expectEqual(functions, relocs.len);
+    var fdes: usize = 0;
+    var covered: u64 = 0;
+    var it: eh_frame_mod.Iterator = .{ .bytes = records };
+    while (try it.next()) |record| switch (record.kind) {
+        .cie => {},
+        .fde => |fde| {
+            const reloc = for (relocs) |reloc| {
+                if (reloc.offset == fde.pc_begin.offset) break reloc;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqual(3, reloc.info.type); // R_ARM_REL32
+            // REL keeps the function's offset in the field itself.
+            const start = std.mem.readInt(u32, records[fde.pc_begin.offset..][0..4], .little);
+            try std.testing.expect(start >= covered);
+            covered = start + fde.pc_range;
+            const entry = try eh_frame_mod.rowAt(records, fde, 0);
+            try std.testing.expectEqual(@as(u64, eh_frame_mod.Isa.arm32.sp()), entry.cfa_reg);
+            try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
+            try std.testing.expectEqual(eh_frame_mod.Rule.same, entry.regs[eh_frame_mod.Isa.arm32.returnAddressColumn()]);
+            // Once the prologue's sixth instruction has set fp, the entry sp
+            // and the return address are the words stored above it.
+            const based = try eh_frame_mod.rowAt(records, fde, 6 * 4);
+            try std.testing.expectEqual(@as(u64, eh_frame_mod.Isa.arm32.fp()), based.cfa_reg);
+            try std.testing.expectEqual(@as(i64, 8), based.cfa_offset);
+            try std.testing.expect(based.cfa_stored);
+            try std.testing.expectEqual(
+                eh_frame_mod.Rule{ .at_reg = .{ .reg = eh_frame_mod.Isa.arm32.fp(), .offset = 4 } },
+                based.regs[eh_frame_mod.Isa.arm32.returnAddressColumn()],
+            );
+            fdes += 1;
+        },
+    };
+    try std.testing.expectEqual(functions, fdes);
+}
+
+/// Check that an unwinder finds the way out of every function an arm32
+/// object defines: an index entry at its first byte that names a handling
+/// table entry.
+fn expectArm32FunctionsUnwind(object_bytes: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    const Elf = std.elf.Elf32;
+    const header = std.mem.bytesToValue(Elf.Ehdr, object_bytes[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, object_bytes[header.shoff..][0 .. header.shnum * @sizeOf(Elf.Shdr)]);
+    var index: []const u8 = &.{};
+    var symbols: []const u8 = &.{};
+    for (sections) |section| {
+        if (@backingInt(section.type) == 0x70000001) index = object_bytes[section.offset..][0..section.size]; // SHT_ARM_EXIDX
+        if (section.type == .SYMTAB) symbols = object_bytes[section.offset..][0..section.size];
+    }
+    var functions: usize = 0;
+    for (std.mem.bytesAsSlice(Elf.Sym, symbols)) |symbol| {
+        if (symbol.info.type != .FUNC or symbol.shndx == 0) continue;
+        functions += 1;
+        var found = false;
+        for (std.mem.bytesAsSlice([2]u32, index)) |entry| {
+            if (entry[0] == symbol.value and entry[1] != arm_exidx.cant_unwind) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(functions != 0);
+}
+
+test "an arm32 program builds, whole or composed from pieces, and so does one holding a vector" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u32);
+    defer layouts.deinit();
+    const result_local = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const answer = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = lir.LIR.LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(&.{result_local}),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .none);
+    // Takes a vector and returns it.
+    const vector_local = try store.addLocal(.{ .layout_idx = .u8x16 });
+    const vector_ret = try store.addCFStmt(.{ .ret = .{ .value = vector_local } }, .test_fixture);
+    const identity = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(2),
+        .args = try store.addLocalSpan(&.{vector_local}),
+        .frame_locals = try store.addLocalSpan(&.{vector_local}),
+        .body = .some(vector_ret),
+        .ret_layout = .u8x16,
+    }, .none);
+
+    for ([_]Entrypoint{
+        .{ .symbol_name = "roc__main", .proc = answer, .arg_layouts = &.{}, .ret_layout = .i64 },
+        .{ .symbol_name = "roc__main", .proc = identity, .arg_layouts = &.{.u8x16}, .ret_layout = .u8x16 },
+    }) |entrypoint| {
+        const entrypoints = [_]Entrypoint{entrypoint};
+
+        // The whole-program compile keeps only what the entrypoint reaches.
+        var compiler = ObjectFileCompiler.init(allocator);
+        var built = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+        defer built.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, built.object_bytes, "\x7fELF"));
+        try expectArm32FunctionsUnwind(built.object_bytes);
+
+        // The unit's pieces hold both procedures; composition keeps the
+        // entrypoint's.
+        var pieces = try compiler.compileToPieces(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+        defer pieces.deinit();
+        var composed = try compiler.composeObject(&.{&pieces}, .arm32musl, .{ .roots = &.{} });
+        defer composed.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, composed.object_bytes, "\x7fELF"));
+        try expectArm32FunctionsUnwind(composed.object_bytes);
     }
 }

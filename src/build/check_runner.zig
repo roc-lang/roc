@@ -125,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "check-test-asset-coverage-inner")) return CheckTestAssetCoverageStep.run(ctx);
     if (std.mem.eql(u8, args[1], "remove-dir-tree")) return RemoveDirTreeStep.run(ctx);
     if (std.mem.eql(u8, args[1], "fix-archive-padding")) return FixArchivePaddingStep.run(ctx);
+    if (std.mem.eql(u8, args[1], "import-unwind-personality")) return ImportUnwindPersonalityStep.run(ctx);
     if (std.mem.eql(u8, args[1], "print-build-success")) return PrintBuildSuccessStep.run(ctx);
     if (std.mem.eql(u8, args[1], "coverage-unsupported")) {
         std.debug.print("Parser coverage is enabled only on Linux ARM64. Current platform: {s}\n", .{@tagName(builtin.os.tag)});
@@ -1084,6 +1085,75 @@ const FixArchivePaddingStep = struct {
         }
         if (offset != bytes.items.len) return error.InvalidArchivePadding;
         try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = ctx.args[1], .data = bytes.items });
+    }
+};
+
+/// Turns the EHABI32 personality routines an arm32 object defines into weak
+/// imports (see `runtimeObjectBin` in build.zig).
+const ImportUnwindPersonalityStep = struct {
+    const Elf32 = std.elf.Elf32;
+    const routines = [_][]const u8{ "__aeabi_unwind_cpp_pr0", "__aeabi_unwind_cpp_pr1", "__aeabi_unwind_cpp_pr2" };
+
+    pub fn run(ctx: Context) !void {
+        if (ctx.args.len != 2) return error.ExpectedInputAndOutput;
+        const object = try std.Io.Dir.cwd().readFileAlloc(ctx.io, ctx.args[0], ctx.allocator, .unlimited);
+        // A compiler-rt that stops defining them needs no edit, and one that
+        // renames them needs another.
+        if (try importRoutines(object) != routines.len) return error.UnexpectedPersonalityRoutines;
+        try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = ctx.args[1], .data = object });
+    }
+
+    /// Edit the symbol table of `object` and return how many definitions
+    /// became imports.
+    fn importRoutines(object: []u8) !usize {
+        if (object.len < @sizeOf(Elf32.Ehdr) or !std.mem.eql(u8, object[0..4], std.elf.MAGIC)) return error.NotElf;
+        if (object[std.elf.EI.CLASS] != @backingInt(std.elf.CLASS.@"32")) return error.NotElf32;
+        if (object[std.elf.EI.DATA] != @backingInt(std.elf.DATA.@"2LSB")) return error.NotLittleEndian;
+        var imported: usize = 0;
+        for (0..try field(object, Elf32.Ehdr, "shnum", 0)) |section| {
+            const header = try sectionHeader(object, section);
+            if (try field(object, Elf32.Shdr, "type", header) != @backingInt(std.elf.SHT.SYMTAB)) continue;
+            const names = try field(object, Elf32.Shdr, "offset", try sectionHeader(object, try field(object, Elf32.Shdr, "link", header)));
+            const start: usize = try field(object, Elf32.Shdr, "offset", header);
+            const count = try field(object, Elf32.Shdr, "size", header) / @sizeOf(Elf32.Sym);
+            for (0..count) |index| {
+                const at = start + index * @sizeOf(Elf32.Sym);
+                if (try field(object, Elf32.Sym, "shndx", at) == std.elf.SHN_UNDEF) continue;
+                const name_at = @as(usize, names) + try field(object, Elf32.Sym, "name", at);
+                if (name_at >= object.len) return error.TruncatedObject;
+                const name = std.mem.sliceTo(object[name_at..], 0);
+                for (routines) |routine| {
+                    if (std.mem.eql(u8, name, routine)) break;
+                } else continue;
+                // Default visibility too: a hidden import cannot resolve to
+                // the shared libgcc's routine.
+                const import: Elf32.Sym = .{
+                    .name = 0,
+                    .value = 0,
+                    .size = 0,
+                    .info = .{ .type = .NOTYPE, .bind = .WEAK },
+                    .other = .{ .visibility = .DEFAULT },
+                    .shndx = std.elf.SHN_UNDEF,
+                };
+                // Everything after the name.
+                const name_size = @sizeOf(@FieldType(Elf32.Sym, "name"));
+                @memcpy(object[at + name_size ..][0 .. @sizeOf(Elf32.Sym) - name_size], std.mem.asBytes(&import)[name_size..]);
+                imported += 1;
+            }
+        }
+        return imported;
+    }
+
+    fn sectionHeader(object: []const u8, index: usize) !usize {
+        return try field(object, Elf32.Ehdr, "shoff", 0) + index * @sizeOf(Elf32.Shdr);
+    }
+
+    /// Field `name` of the `Record` at `offset`, as an integer of its size.
+    fn field(object: []const u8, comptime Record: type, comptime name: []const u8, offset: usize) !@Int(.unsigned, @bitSizeOf(@FieldType(Record, name))) {
+        const Int = @Int(.unsigned, @bitSizeOf(@FieldType(Record, name)));
+        const at = offset + @offsetOf(Record, name);
+        if (at + @sizeOf(Int) > object.len) return error.TruncatedObject;
+        return std.mem.readInt(Int, object[at..][0..@sizeOf(Int)], .little);
     }
 };
 

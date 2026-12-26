@@ -58,6 +58,8 @@ pub const platform_main_source =
 ++ "\n        x64v1win: { inputs: " ++ msvc_runtime.executable_inputs ++ " }," ++ "\n        x64v1mingw: { inputs: " ++ mingw_runtime.executable_inputs ++ " },\n" ++
     "        arm64v1win: { inputs: " ++ msvc_runtime.executable_inputs ++ " }," ++ "\n        arm64v1mingw: { inputs: " ++ mingw_runtime.executable_inputs ++ " },\n" ++
     \\        x64v1openbsd: { inputs: [app] },
+    \\        arm32musl: { inputs: [app] },
+    \\        arm32linux: { inputs: [app] },
     \\    }
     \\
     \\import Echo

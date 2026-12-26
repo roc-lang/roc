@@ -13,6 +13,13 @@
 //! Usage: wasm_pic_check <path to .a or .o>
 
 const std = @import("std");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 const ar_magic = "!<arch>\n";
 const wasm_magic = "\x00asm";

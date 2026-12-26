@@ -17,6 +17,41 @@ var report_len: usize = 0;
 var alloc_count: usize = 0;
 var dealloc_count: usize = 0;
 
+/// An allocation's address and the alignment it was made with.
+const LiveAllocation = struct { ptr: usize, alignment: usize };
+/// Every live allocation. A deallocation must name one exactly: freeing
+/// another address, or with another alignment, would corrupt the heap without
+/// always crashing, so such a free is reported and not made.
+var live_allocations: [256]LiveAllocation = undefined;
+var live_count: usize = 0;
+
+fn trackAllocation(ptr: *anyopaque, alignment: usize) void {
+    if (live_count == live_allocations.len) {
+        writeStderr("too many live allocations to track\n");
+        std.process.abort();
+    }
+    live_allocations[live_count] = .{ .ptr = @intFromPtr(ptr), .alignment = alignment };
+    live_count += 1;
+}
+
+/// Stop tracking the allocation at `ptr`, and say whether it is one with
+/// `alignment` that may be freed. A bad free is recorded as a failure.
+fn untrackAllocation(ptr: *anyopaque, alignment: usize) bool {
+    for (live_allocations[0..live_count], 0..) |live, index| {
+        if (live.ptr == @intFromPtr(ptr)) {
+            if (live.alignment != alignment) {
+                fail("freed with alignment {} an allocation made with {}", .{ alignment, live.alignment });
+                return false;
+            }
+            live_allocations[index] = live_allocations[live_count - 1];
+            live_count -= 1;
+            return true;
+        }
+    }
+    fail("freed an address that was never allocated", .{});
+    return false;
+}
+
 fn fail(comptime fmt: []const u8, args: anytype) void {
     if (failure_count == 0) {
         const text = std.fmt.bufPrint(&report, "FAIL type-catalog ZigGlue: " ++ fmt, args) catch "FAIL type-catalog ZigGlue: report overflow";
@@ -44,19 +79,23 @@ fn allocationFailed() noreturn {
 
 fn allocRaw(length: usize, alignment: usize) *anyopaque {
     const ptr = host_alloc.alloc(backing, length, alignment) orelse allocationFailed();
+    trackAllocation(ptr, alignment);
     alloc_count += 1;
     return ptr;
 }
 
 fn deallocRaw(ptr: ?*anyopaque, alignment: usize) void {
     const p = ptr orelse return;
+    if (!untrackAllocation(p, alignment)) return;
     host_alloc.dealloc(backing, p, alignment);
     dealloc_count += 1;
 }
 
 fn reallocRaw(ptr: ?*anyopaque, length: usize, alignment: usize) *anyopaque {
     const old = ptr orelse return allocRaw(length, alignment);
+    if (!untrackAllocation(old, alignment)) return allocRaw(length, alignment);
     const answer = host_alloc.realloc(backing, old, length, alignment) orelse allocationFailed();
+    trackAllocation(answer, alignment);
     alloc_count += 1;
     dealloc_count += 1;
     return answer;
@@ -171,6 +210,19 @@ fn runContract() void {
     if (abi.roc_dec(dec).num != dec.num) fail("Dec identity mismatch", .{});
     if (abi.roc_i128(-123456789) != -123456789) fail("I128 identity mismatch", .{});
     if (abi.roc_u128(123456789) != 123456789) fail("U128 identity mismatch", .{});
+
+    // 128-bit values are 16-aligned: releasing the list and the box must free
+    // the allocations Roc made, at the alignment Roc made them with.
+    const deallocs_before_wide = dealloc_count;
+    const wide_list = abi.roc_wide_list(-1);
+    if (!std.mem.eql(i128, wide_list.items(), &.{ -1, 2, -3 })) fail("I128 list mismatch", .{});
+    wide_list.decref(&roc_host);
+    const wide_box = abi.roc_wide_box(-7);
+    if (wide_box.* != -7) fail("I128 box mismatch", .{});
+    abi.RocBoxSpineRelease(*i128, i128).release(wide_box, &roc_host);
+    if (dealloc_count != deallocs_before_wide + 2) fail("I128 list and box were not freed", .{});
+    const wide_record = abi.roc_wide_record();
+    if (wide_record.byte != 7 or wide_record.wide != -5 or wide_record.count != 9) fail("wide record mismatch", .{});
 
     const stepped = abi.roc_multi_payload();
     if (stepped._0 != 22) fail("multi-payload first payload mismatch", .{});

@@ -37,6 +37,8 @@ pub const suites = [_]Suite{
     .{ .suffix = "backend-llvm", .coverage = .minici },
     .{ .suffix = "rc-conformance", .coverage = .minici },
     .{ .suffix = "cli-runner-unit", .coverage = .minici },
+    .{ .suffix = "relocatable-loader", .coverage = .minici },
+    .{ .suffix = "strategy-differential-runner-unit", .coverage = .minici },
     .{ .suffix = "http-header-decoder-platform", .coverage = .minici },
     .{ .suffix = "json-decoder-platform", .coverage = .minici },
     .{ .suffix = "machine-code-boundary-link", .coverage = .minici },

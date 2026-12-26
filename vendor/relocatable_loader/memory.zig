@@ -66,6 +66,15 @@ pub const Mapping = struct {
                 _ = win32.FlushInstructionCache(win32.GetCurrentProcess(), self.base, exec_len);
             },
             else => {
+                // 32-bit Arm does not keep instruction fetch coherent with
+                // the stores that wrote the code: make them visible first,
+                // as the dev backend's `instruction_cache.flush` does.
+                if (builtin.cpu.arch == .arm) {
+                    if (builtin.os.tag != .linux) @compileError("relocatable loader: instruction-cache synchronization is not implemented for this OS");
+                    const start = @intFromPtr(self.base);
+                    const result = std.os.linux.syscall3(.cacheflush, start, start + exec_len, 0);
+                    if (std.os.linux.errno(result) != .SUCCESS) return error.MappingFailed;
+                }
                 const prot: std.posix.PROT = .{ .READ = true, .EXEC = true };
                 if (std.c.mprotect(@ptrCast(self.base), exec_len, prot) != 0) return error.MappingFailed;
             },

@@ -173,7 +173,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         }
     }
     const unwind_info_offset = std.mem.alignForward(u64, eh_frame_size, 4);
-    const unwind_info_size = UnwindInfo.size(host_unwind, app_fdes);
+    const unwind_info_size = UnwindInfo.size(host_unwind, @intCast(app_fdes));
     const text_end = TextEnd.of(exe, tables, unwind_info_offset + unwind_info_size) orelse return error.ProgramTooLarge;
 
     // Layout: the app's text after the host's segments, its data after

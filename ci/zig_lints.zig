@@ -553,12 +553,13 @@ fn isIsaSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
 
 /// A `switch (isa)` statement after which only one instruction set runs on:
 /// one arm for a single instruction set is an empty block, and every other
-/// arm ends in `return`.
+/// arm ends in `return` or is an arm no build reaches (`isUnreachedArm`).
 fn isTailSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     var empty_arms: usize = 0;
     for ((tree.fullSwitch(node) orelse unreachable).ast.cases) |case_node| {
         const case = tree.fullSwitchCase(case_node) orelse unreachable;
         const target = case.ast.target_expr;
+        if (isUnreachedArm(tree, target)) continue;
         var buffer: [2]std.zig.Ast.Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, target);
         if (statements != null and statements.?.len == 0) {
@@ -573,8 +574,9 @@ fn isTailSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     return empty_arms == 1;
 }
 
-/// `comptime switch (isa) { ... }` whose arms are all `false` but one, as
-/// an `if` condition: its body runs for that one instruction set.
+/// `comptime switch (isa) { ... }` whose arms are all `false` or unreached
+/// (`isUnreachedArm`) but one, as an `if` condition: its body runs for that
+/// one instruction set.
 fn comptimeIsaCondition(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     if (tree.nodeTag(node) != .@"comptime") return false;
     const switch_node = tree.nodeData(node).node;
@@ -583,9 +585,19 @@ fn comptimeIsaCondition(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) 
     for ((tree.fullSwitch(switch_node) orelse unreachable).ast.cases) |case_node| {
         const target = (tree.fullSwitchCase(case_node) orelse unreachable).ast.target_expr;
         const is_false = tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "false");
-        if (!is_false) non_false_arms += 1;
+        if (!is_false and !isUnreachedArm(tree, target)) non_false_arms += 1;
     }
     return non_false_arms == 1;
+}
+
+/// An arm no build reaches: `@compileError(...)` for an instruction set the
+/// code does not support yet, or `unreachable` for one that an earlier
+/// `return` already handles.
+fn isUnreachedArm(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
+    const tag = tree.nodeTag(node);
+    if (tag == .unreachable_literal) return true;
+    const is_builtin_call = tag == .builtin_call_two or tag == .builtin_call_two_comma or tag == .builtin_call or tag == .builtin_call_comma;
+    return is_builtin_call and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@compileError");
 }
 
 /// Checks if a line (after the //) is a horizontal line separator comment.
@@ -1058,11 +1070,30 @@ test "raw .w64 lint allows only code for one instruction set" {
         \\        .aarch64 => {},
         \\    }
         \\    switch (isa) {
+        \\        .arm32 => @compileError("not yet"),
         \\        .x86_64 => return self.emit(.w32),
         \\        .aarch64 => {},
         \\    }
         \\    self.emit(.w64);
         \\    if (comptime switch (isa) {
+        \\        .arm32 => @compileError("not yet"),
+        \\        .x86_64 => is_windows,
+        \\        .aarch64 => false,
+        \\    }) self.emit(.w64);
+        \\}
+        \\fn loweredEarlier(self: *Self) void {
+        \\    switch (isa) {
+        \\        .arm32 => return self.lowerNeon(),
+        \\        .x86_64, .aarch64 => {},
+        \\    }
+        \\    switch (isa) {
+        \\        .arm32 => unreachable,
+        \\        .x86_64 => return self.emit(.w32),
+        \\        .aarch64 => {},
+        \\    }
+        \\    self.emit(.w64);
+        \\    if (comptime switch (isa) {
+        \\        .arm32 => unreachable,
         \\        .x86_64 => is_windows,
         \\        .aarch64 => false,
         \\    }) self.emit(.w64);

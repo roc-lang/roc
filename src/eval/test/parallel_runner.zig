@@ -62,6 +62,13 @@ const check = @import("check");
 const lir = @import("lir");
 const roc_target = @import("roc_target");
 const static_data = @import("static_data");
+const shim_io = @import("shim_io");
+
+/// Lets a 32-bit Arm runner ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 /// When true (set via `zig build run-coverage-eval`), the runner:
 /// - Only builds/runs the interpreter backend (dev/wasm are DCE'd)
@@ -237,7 +244,7 @@ const BackendDetail = struct {
     value: ?[]const u8 = null,
     duration_ns: u64 = 0,
 
-    const Status = enum { pass, fail, wrong_value, timeout, skip, not_implemented, not_run };
+    const Status = enum { pass, fail, wrong_value, timeout, skip, unavailable, not_run };
 };
 
 const NUM_BACKENDS = 4; // interpreter, dev, wasm, llvm
@@ -251,9 +258,9 @@ const BACKEND_TIMEOUT_REPORT_GRACE_MS: u64 = 5_000;
 const FORKED_BACKEND_KILL_GRACE_MS: i64 = 5_000;
 const FORKED_BACKEND_KILL_POLL_NS: u64 = 10 * std.time.ns_per_ms;
 const LLVM_EVAL_LOCK_POLL_NS: u64 = 10 * std.time.ns_per_ms;
-const DEV_BACKEND_IMPLEMENTED = eval.backendAvailable(.dev);
-const WASM_BACKEND_IMPLEMENTED = true;
-const LLVM_BACKEND_IMPLEMENTED = eval.backendAvailable(.llvm);
+const DEV_BACKEND_AVAILABLE = eval.backendAvailable(.dev);
+const WASM_BACKEND_AVAILABLE = eval.backendAvailable(.wasm);
+const LLVM_BACKEND_AVAILABLE = eval.backendAvailable(.llvm);
 
 /// Set from `cli.verbose` in `main` after arg parsing. Read by `onTestStarted`,
 /// which is registered as a comptime Pool callback and can't take a closure.
@@ -761,7 +768,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, tc: TestCase, timeout
                 };
             },
             .allocations_at_most => |expected| blk: {
-                const wasm_lowering: helpers.WasmLowering = if (tc.skip.wasm or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
+                const wasm_lowering: helpers.WasmLowering = if (tc.skip.wasm or !WASM_BACKEND_AVAILABLE) .skip else .lower;
                 var compiled = helpers.compileProgramWithWasm(allocator, io, tc.source_kind, tc.source, tc.imports, allocationLowerOptions(expected, tc.specialization_strategy), wasm_lowering) catch {
                     return .{
                         .status = .fail,
@@ -866,12 +873,12 @@ fn shouldSkipLlvm(test_skip: bool) bool {
     return test_skip or !include_llvm_backend;
 }
 
-fn backendImplemented(index: usize) bool {
+fn backendIndexAvailable(index: usize) bool {
     return switch (index) {
         0 => true,
-        1 => DEV_BACKEND_IMPLEMENTED,
-        2 => WASM_BACKEND_IMPLEMENTED,
-        3 => LLVM_BACKEND_IMPLEMENTED,
+        1 => DEV_BACKEND_AVAILABLE,
+        2 => WASM_BACKEND_AVAILABLE,
+        3 => LLVM_BACKEND_AVAILABLE,
         else => unreachable, // initBackendRows passes indices below NUM_BACKENDS, which is 4
     };
 }
@@ -879,8 +886,8 @@ fn backendImplemented(index: usize) bool {
 fn initBackendRows(skips: [NUM_BACKENDS]bool) [NUM_BACKENDS]BackendDetail {
     var backends: [NUM_BACKENDS]BackendDetail = undefined;
     for (&backends, 0..) |*backend, i| {
-        backend.* = if (!backendImplemented(i))
-            .{ .status = .not_implemented }
+        backend.* = if (!backendIndexAvailable(i))
+            .{ .status = .unavailable }
         else if (skips[i])
             .{ .status = .skip }
         else
@@ -1169,7 +1176,7 @@ fn runAllocationTest(
         [NUM_BACKENDS]bool{ skip.interpreter, true, true, true }
     else
         [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, true };
-    const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
+    const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_AVAILABLE) .skip else .lower;
     var compiled = try helpers.compileProgramWithWasm(allocator, io, source_kind, src, imports, allocationLowerOptions(expected, specialization_strategy), wasm_lowering);
     defer compiled.deinit(allocator);
 
@@ -1192,16 +1199,16 @@ fn runAllocationTest(
     var first_message: ?[]const u8 = null;
 
     for (0..NUM_BACKENDS) |i| {
-        if (i == 1 and !DEV_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
+        if (i == 1 and !DEV_BACKEND_AVAILABLE) {
+            backends[i] = .{ .status = .unavailable };
             continue;
         }
-        if (i == 2 and !WASM_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
+        if (i == 2 and !WASM_BACKEND_AVAILABLE) {
+            backends[i] = .{ .status = .unavailable };
             continue;
         }
-        if (i == 3 and !LLVM_BACKEND_IMPLEMENTED) {
-            backends[i] = .{ .status = .not_implemented };
+        if (i == 3 and !LLVM_BACKEND_AVAILABLE) {
+            backends[i] = .{ .status = .unavailable };
             continue;
         }
         if (skips[i]) {
@@ -1306,7 +1313,7 @@ fn runInspectTest(
     else
         [NUM_BACKENDS]bool{ skip.interpreter, skip.dev, skip.wasm, shouldSkipLlvm(skip.llvm) };
     // Only the wasm backend reads the 32-bit lowering.
-    const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_IMPLEMENTED) .skip else .lower;
+    const wasm_lowering: helpers.WasmLowering = if (skips[2] or !WASM_BACKEND_AVAILABLE) .skip else .lower;
     var compiled = try helpers.compileInspectedProgramWithOptions(allocator, io, source_kind, src, imports, .{ .specialization_strategy = specialization_strategy, .wasm = wasm_lowering });
     defer compiled.deinit(allocator);
 
@@ -1976,16 +1983,16 @@ fn retryFailedForAttribution(
             // point retrying. (When Phase-1 set has_backend_details=true,
             // these rows are already populated correctly; when it didn't,
             // the placeholder is .fail and we'd otherwise spuriously retry.)
-            if (bi == 1 and !DEV_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
+            if (bi == 1 and !DEV_BACKEND_AVAILABLE) {
+                attributed[bi] = .{ .status = .unavailable };
                 continue;
             }
-            if (bi == 2 and !WASM_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
+            if (bi == 2 and !WASM_BACKEND_AVAILABLE) {
+                attributed[bi] = .{ .status = .unavailable };
                 continue;
             }
-            if (bi == 3 and !LLVM_BACKEND_IMPLEMENTED) {
-                attributed[bi] = .{ .status = .not_implemented };
+            if (bi == 3 and !LLVM_BACKEND_AVAILABLE) {
+                attributed[bi] = .{ .status = .unavailable };
                 continue;
             }
             if (bi == LLVM_BACKEND_INDEX and !include_llvm_backend) {
@@ -1994,8 +2001,8 @@ fn retryFailedForAttribution(
             }
             // Skip backends that already passed cleanly in Phase 1.
             if (r.has_backend_details and attributed[bi].status == .pass) continue;
-            // Skip backends marked NOT_IMPLEMENTED / SKIP up front.
-            if (attributed[bi].status == .not_implemented or attributed[bi].status == .skip) continue;
+            // Skip backends marked UNAVAILABLE / SKIP up front.
+            if (attributed[bi].status == .unavailable or attributed[bi].status == .skip) continue;
 
             const outcome = Pool.spawnSingleWorker(
                 io,
@@ -2168,6 +2175,7 @@ fn printHelp() void {
         \\  --filter <PATTERN>    Run only tests whose name or source contains PATTERN.
         \\  --test-filter        Alias for --filter; accepts a value or =value.
         \\  --threads <N>         Max concurrent child processes (default: number of CPU cores).
+        \\  --partition <K>/<N>   Run only the K-th of N interleaved parts of the selected tests.
         \\  --verbose             Print PASS and SKIP results (default: only FAIL/CRASH).
         \\  --timeout <MS>        Hang timeout in ms for parse/interp/dev/wasm.
         \\                        Default: 240000.
@@ -2283,7 +2291,7 @@ fn writeFailureDetail(r: TestResult) void {
                 std.debug.print("\n", .{});
             },
             .skip => std.debug.print("        {s}:{s}SKIP\n", .{ name, padding(name.len) }),
-            .not_implemented => std.debug.print("        {s}:{s}NOT_IMPLEMENTED\n", .{ name, padding(name.len) }),
+            .unavailable => std.debug.print("        {s}:{s}UNAVAILABLE\n", .{ name, padding(name.len) }),
             .not_run => std.debug.print("        {s}:{s}NOT_RUN\n", .{ name, padding(name.len) }),
         }
     }
@@ -2334,7 +2342,7 @@ fn backendStatsStatus(status: BackendDetail.Status) []const u8 {
         .pass => "pass",
         .fail, .wrong_value => "fail",
         .timeout => "timeout",
-        .skip, .not_implemented, .not_run => "skip",
+        .skip, .unavailable, .not_run => "skip",
     };
 }
 
@@ -2664,6 +2672,15 @@ pub fn main(init: std.process.Init) RunnerError!void {
             if (tc.opt_in or tc.isIgnored()) continue;
             try filtered_buf.append(gpa, tc);
         }
+    }
+    if (cli.partition) |partition| {
+        var kept: usize = 0;
+        for (filtered_buf.items, 0..) |tc, position| {
+            if (!partition.includes(position)) continue;
+            filtered_buf.items[kept] = tc;
+            kept += 1;
+        }
+        filtered_buf.shrinkRetainingCapacity(kept);
     }
     trace_worker.stamp("filter pass");
 

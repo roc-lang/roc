@@ -19,6 +19,7 @@ platform ""
         x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
         arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
         arm64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        arm32musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a"], output: Exe },
         wasm32: {
             inputs: ["host.wasm", app],
             output: Shared,

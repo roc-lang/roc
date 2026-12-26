@@ -6,6 +6,8 @@ const build_options = @import("build_options");
 const target = @import("roc_target");
 const modules = @import("modules.zig");
 const zig_test_suites = @import("zig_test_suites.zig");
+const arm32_eval = @import("arm32_eval.zig");
+const arm32_unit = @import("arm32_unit.zig");
 
 const out_dir = "zig-out/minici";
 const raw_dir = out_dir ++ "/raw";
@@ -80,6 +82,10 @@ pub const Job = struct {
     /// compiles its own outputs: the canary measures it without restricting
     /// it (see `CommandResult.own_configuration`).
     build_args: []const []const u8 = &.{},
+    /// A `-jN` cap for a job whose own compile (see `build_args`) needs most
+    /// of a CI runner's memory. Null runs the job at the run phases' usual
+    /// width (see `runPhaseJobs`).
+    build_jobs: ?usize = null,
 };
 
 /// A group of CI jobs that together run each MiniCI job exactly once per host
@@ -161,7 +167,9 @@ pub const Shard = struct {
 /// strategy differential runs every eval program under two lowering strategies
 /// and two backends, which alone takes most of a 120-minute job on the slowest
 /// host, so it is the last job in `jobs` and each host runs it as a shard of
-/// its own. The
+/// its own. The arm32 jobs run on Linux x86_64 only (see `arm32_jobs`): one
+/// shard for those that build arm32 code and run it under qemu, one for the
+/// Zig unit tests run there, and one for each part of the eval corpus. The
 /// "MiniCI shards cover" test proves that, for each host, the shards run every
 /// job of the host's `coverage` lane exactly once. The nightly hosts split the
 /// secondary lane like macOS, and each of their shards takes at most about
@@ -171,7 +179,12 @@ pub const shards = [_]Shard{
     .{ .name = "linux-core", .host = .linux, .lane = .primary, .selection = .{ .before = "run-test-eval" } },
     .{ .name = "linux-eval", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-eval", .to = "run-test-eval" } },
     .{ .name = "linux-simd", .host = .linux, .lane = .primary, .selection = .{ .from = "run-test-simd-differential", .to = "run-test-eval-host-effects" } },
-    .{ .name = "linux-harness", .host = .linux, .lane = .primary, .selection = .{ .after = "run-test-eval-host-effects", .before = strategy_differential_job } },
+    .{ .name = "linux-harness", .host = .linux, .lane = .primary, .selection = .{ .after = "run-test-eval-host-effects", .before = first_arm32_job } },
+    .{ .name = "linux-arm32", .host = .linux, .lane = .primary, .selection = .{ .from = first_arm32_job, .before = arm32_unit.small_step } },
+    .{ .name = "linux-arm32-unit", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_unit.small_step, .before = arm32_eval.part_steps[0] } },
+    .{ .name = "linux-arm32-eval-1", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[0], .to = arm32_eval.part_steps[0] } },
+    .{ .name = "linux-arm32-eval-2", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[1], .to = arm32_eval.part_steps[1] } },
+    .{ .name = "linux-arm32-eval-3", .host = .linux, .lane = .primary, .selection = .{ .from = arm32_eval.part_steps[2], .to = last_arm32_job } },
     .{ .name = "linux-strategy", .host = .linux, .lane = .primary, .selection = .{ .from = strategy_differential_job } },
     .{ .name = "macos-core", .host = .macos, .lane = .secondary, .selection = .{ .before = "run-test-eval" } },
     .{ .name = "macos-eval", .host = .macos, .lane = .secondary, .selection = .{ .from = "run-test-eval", .to = "run-test-eval" } },
@@ -288,6 +301,76 @@ const strategy_differential_job = "run-test-strategy-differential";
 /// The only host the Linux x86-64 codegen checks run on.
 const host_is_linux_x86_64 = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+/// Why this host skips the arm32 jobs. Most run arm32 executables under
+/// qemu-arm-static, which emulates Linux only on a Linux host. The nightly
+/// cross-compilation workflow builds arm32 programs on the other hosts.
+const arm32_skip_reason: ?[]const u8 = if (builtin.os.tag == .linux) null else "the arm32 jobs need a Linux host (they run arm32 executables under qemu-arm-static)\n";
+const arm32_fast_skip_reason = "skipped by --minici-fast (arm32 cross-target jobs)\n";
+
+/// The first and last arm32 jobs, which the `linux-arm32-*` shards split
+/// between them (see `shards`).
+const first_arm32_job = "run-check-arm32-linked";
+const last_arm32_job = arm32_eval.part_steps[arm32_eval.parts - 1];
+
+/// The jobs that build arm32 executables and run them under qemu-arm-static
+/// on the arm32 CPU floor (Cortex-A9: ARMv7-A with VFPv3-D32 and NEON and no
+/// integer divide, so an instruction above the floor raises SIGILL). Their
+/// result does not depend on the host that built them, so they run on Linux
+/// x86_64 only, in shards of their own.
+const arm32_jobs = [_]Job{
+    .{ .name = first_arm32_job, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-check-arm32-linked-kept", .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    // These two build without running (see build.zig).
+    .{ .name = "run-test-cli-platforms-arm32musl", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-test-cli-platforms-arm32linux", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    .{ .name = "run-test-cli-glue-arm32", .kind = .harness, .placement = .primary_host, .skip_reason = arm32_skip_reason, .fast_skip_reason = arm32_fast_skip_reason },
+    // Its int app's reference output comes from the x64musl build run natively.
+    .{
+        .name = "run-check-arm32-programs",
+        .placement = .primary_host,
+        .skip_reason = if (host_is_linux_x86_64) null else "needs a Linux x86-64 host (see ci/check_arm32_programs.sh)\n",
+        .fast_skip_reason = arm32_fast_skip_reason,
+    },
+} ++ arm32_unit_jobs ++ arm32_eval_jobs;
+
+/// What configures the build for arm32 Linux.
+const arm32_build_args = [_][]const u8{ "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a+vfp3+neon" };
+
+/// The Zig unit tests run under qemu (see src/build/arm32_unit.zig). Each job
+/// compiles its own test binaries for arm32 Linux. One large binary takes up
+/// to 14 GB to compile, so a job that builds one compiles little beside it.
+const arm32_unit_jobs = arm32_unit_jobs: {
+    var list: [1 + arm32_unit.large_steps.len]Job = undefined;
+    for (&list, 0..) |*job, index| job.* = .{
+        .name = if (index == 0) arm32_unit.small_step else arm32_unit.large_steps[index - 1].name,
+        .placement = .primary_host,
+        .build_args = &arm32_build_args,
+        .build_jobs = if (index == 0) null else 2,
+        .skip_reason = arm32_skip_reason,
+        .fast_skip_reason = arm32_fast_skip_reason,
+    };
+    break :arm32_unit_jobs list;
+};
+
+/// One job per part of the eval corpus run under qemu (see
+/// src/build/arm32_eval.zig). Each builds its own runner for arm32 Linux,
+/// optimized so the corpus finishes in time under emulation. Compiling it
+/// peaks at about 21 GB, which a 16 GB CI runner finishes only with the swap
+/// file the shard action adds, so little else may compile beside it.
+const arm32_eval_jobs = arm32_eval_jobs: {
+    var list: [arm32_eval.parts]Job = undefined;
+    for (&list, arm32_eval.part_steps) |*job, step| job.* = .{
+        .name = step,
+        .kind = .harness,
+        .placement = .primary_host,
+        .build_args = &(arm32_build_args ++ [_][]const u8{"-Doptimize=ReleaseSafe"}),
+        .build_jobs = 2,
+        .skip_reason = arm32_skip_reason,
+        .fast_skip_reason = arm32_fast_skip_reason,
+    };
+    break :arm32_eval_jobs list;
+};
+
 const jobs = [_]Job{
     // `build.zig` keeps build work behind `build-ci`, and MiniCI checks it: a
     // job that runs a compile step it does not list in `expected_compiles`
@@ -311,6 +394,15 @@ const jobs = [_]Job{
     .{ .name = "run-check-panic", .placement = .source },
     .{ .name = "run-check-unreachable-rationale", .placement = .source },
     .{ .name = "run-check-cli-global-stdio", .placement = .source },
+    // Assembles its entries with the build's own `zig cc`, so the expected
+    // bytes are the same from every host.
+    .{ .name = "run-check-arm32-encoding-oracle", .placement = .source },
+    // Builds its object from the source tree and links it with the build's
+    // own `zig cc`, so the result is the same from every host.
+    .{ .name = "run-check-arm32-link-smoke", .placement = .source },
+    // Links an empty C program for a cross target with the build's own Zig,
+    // so the result is the same from every host.
+    .{ .name = "run-check-zig-libc-runtime-relative-cache", .placement = .source },
     .{ .name = "run-check-test-wiring" },
     .{ .name = "run-check-builtin-format", .placement = .primary_host },
     .{ .name = "run-check-glue-abi", .fast_skip_reason = "skipped by --minici-fast (requires cross-target ABI locks and wasm32)\n" },
@@ -404,6 +496,7 @@ const jobs = [_]Job{
     .{ .name = "run-test-dylib" },
     .{ .name = "run-test-archive", .fast_skip_reason = "skipped by --minici-fast (builds wasm32 archives)\n" },
     .{ .name = "run-coverage-parser", .fast_skip_reason = "skipped by --minici-fast (kcov coverage check)\n" },
+} ++ arm32_jobs ++ [_]Job{
     // Last, so that the `*-strategy` shards select it alone (see `shards`).
     .{ .name = strategy_differential_job, .kind = .harness, .fast_skip_reason = "skipped by --minici-fast (full cross-strategy differential)\n" },
 };
@@ -2503,7 +2596,7 @@ const workflows = [_]Workflow{
     // those hosts with no workflow edit.
     .{ .path = ".github/workflows/ci_zig.yml", .runs = .{ .shards_of = &.{ .linux_arm, .macos_intel, .windows_2022 } } },
     // The build and shard steps both sharded files run.
-    .{ .path = ".github/actions/minici-build/action.yml", .runs = .no_shards },
+    .{ .path = pack_action_path, .runs = .no_shards },
     .{ .path = ".github/actions/minici-shard/action.yml", .runs = .no_shards },
     // The Nix dev shell leg that `.github/workflows/ci_zig_nix.yml` runs. It
     // builds what MiniCI runs inside the dev shell; the tests themselves run
@@ -2688,6 +2781,36 @@ fn workflowProblems(allocator: std.mem.Allocator, text: []const u8, runs: Workfl
     return problems.toOwnedSlice(allocator);
 }
 
+const pack_action_path = ".github/actions/minici-build/action.yml";
+
+/// How many shards that restore a build artifact the host with the most has.
+/// `minici-build` packs one slot for each.
+fn packSlotsNeeded() usize {
+    var most: usize = 0;
+    for (std.enums.values(Host)) |host| {
+        var count: usize = 0;
+        for (shards) |shard| count += @intFromBool(shard.host == host and shard.lane.needsBuildCi());
+        most = @max(most, count);
+    }
+    return most;
+}
+
+/// Whether `text`, the `minici-build` action, packs exactly slots 0 to
+/// `needed` - 1, in order, each as one of `needed` slots.
+fn packsEverySlot(allocator: std.mem.Allocator, text: []const u8, needed: usize) !bool {
+    var next: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "with: { slot: ")) continue;
+        const expected = try std.fmt.allocPrint(allocator, "with: {{ slot: {d}, slots: {d} }}", .{ next, needed });
+        defer allocator.free(expected);
+        if (!std.mem.eql(u8, line, expected)) return false;
+        next += 1;
+    }
+    return next == needed;
+}
+
 fn containsHost(hosts: []const Host, host: Host) bool {
     for (hosts) |candidate| {
         if (candidate == host) return true;
@@ -2706,6 +2829,11 @@ fn verifyWorkflows(allocator: std.mem.Allocator, io: std.Io) !void {
         const problems = try workflowProblems(allocator, text, workflow.runs);
         for (problems) |problem| std.debug.print("MiniCI workflow error in `{s}`: {s}\n", .{ workflow.path, problem });
         if (problems.len != 0) {
+            failed = true;
+            continue;
+        }
+        if (std.mem.eql(u8, workflow.path, pack_action_path) and !try packsEverySlot(allocator, text, packSlotsNeeded())) {
+            std.debug.print("MiniCI workflow error in `{s}`: it must pack slots 0 to {d}, each with `slots: {d}`, one per shard of the host with the most\n", .{ workflow.path, packSlotsNeeded() - 1, packSlotsNeeded() });
             failed = true;
             continue;
         }
@@ -2842,7 +2970,7 @@ pub fn main(init: std.process.Init) !void {
         else
             null;
         const job_build_args = try std.mem.concat(allocator, []const u8, &.{ build_args, job.build_args });
-        const argv = try buildCommand(allocator, zig_exe, job_build_args, parsed_args.fast, job.name, runPhaseJobs(init.environ_map), stats_path, job.args);
+        const argv = try buildCommand(allocator, zig_exe, job_build_args, parsed_args.fast, job.name, job.build_jobs orelse runPhaseJobs(init.environ_map), stats_path, job.args);
         const progress = Progress{ .current = job_index + 2, .total = total_phases };
         printRunStart(progress, job.name);
         const skip_reason = try jobSkipReason(allocator, job_index, selected_jobs, lane, parsed_args.fast);
@@ -2895,6 +3023,10 @@ pub fn main(init: std.process.Init) !void {
 
 test "the suite inventory's own tests run with MiniCI's" {
     std.testing.refAllDecls(zig_test_suites);
+}
+
+test "the arm32 unit test list's own tests run with MiniCI's" {
+    std.testing.refAllDecls(arm32_unit);
 }
 
 test "the shard artifact selection's tests run with MiniCI's" {
@@ -3158,6 +3290,15 @@ test "MiniCI source lane holds only checks and needs no build" {
     for (jobs) |job| {
         if (job.placement == .source) try std.testing.expect(isCheckJob(job.name));
     }
+}
+
+test "packsEverySlot wants one slot per shard, each with the right total" {
+    const allocator = std.testing.allocator;
+    const two = "  with: { slot: 0, slots: 2 }\n  with: { slot: 1, slots: 2 }\n";
+    try std.testing.expect(try packsEverySlot(allocator, two, 2));
+    try std.testing.expect(!try packsEverySlot(allocator, two, 3));
+    try std.testing.expect(!try packsEverySlot(allocator, two, 1));
+    try std.testing.expect(!try packsEverySlot(allocator, "  with: { slot: 0, slots: 2 }\n", 2));
 }
 
 test "parseMiniArgs selects a CI shard by name" {
@@ -4208,7 +4349,13 @@ test "appendCacheReuseSummary keeps a job's own configuration out of the reuse t
 test "only a job with build options of its own is exempt from the cache-reuse canary" {
     // Every job listed here compiles a configuration `build-ci` does not build.
     // Adding one is a decision to compile in a shard, so it is made here.
-    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" };
+    // The arm32 unit tests and eval parts need binaries for another target.
+    const arm32_unit_steps = [_][]const u8{arm32_unit.small_step} ++ comptime large_steps: {
+        var names: [arm32_unit.large_steps.len][]const u8 = undefined;
+        for (&names, arm32_unit.large_steps) |*name, step| name.* = step.name;
+        break :large_steps names;
+    };
+    const exempt = [_][]const u8{ "run-check-machine-code-shim-archive", "run-test-builtin-unit" } ++ arm32_unit_steps ++ arm32_eval.part_steps;
     var with_build_args: usize = 0;
     for (jobs) |job| {
         if (job.build_args.len == 0) continue;

@@ -1019,6 +1019,9 @@ fn selectHoistedRoots(
 pub const CompileTimeFinalizer = struct {
     pub const Error = Allocator.Error || std.Thread.SpawnError || error{
         RuntimeError,
+        /// The evaluated code is larger than its calls reach. Only an arm32
+        /// host reports it (design.md "arm32 Limits").
+        CodeTooLarge,
         /// The embedder abandoned the compilation (see `Options.cancel_request`
         /// in compile-time finalization).
         Canceled,

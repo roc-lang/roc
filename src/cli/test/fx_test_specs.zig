@@ -366,6 +366,11 @@ pub const io_spec_tests = [_]TestSpec{
         .io_spec = "1>Hello Alice!|1>Hey Bob!",
         .description = "Pattern matching on string literals",
     },
+    .{
+        .roc_file = "test/fx/string_pattern_captures.roc",
+        .io_spec = "1>L/R|1>-a-longer-left-part-/-right-|1>miss",
+        .description = "String patterns with captures, from small and heap sources",
+    },
 
     // Basic output tests
     .{
@@ -399,6 +404,18 @@ pub const io_spec_tests = [_]TestSpec{
         .roc_file = "test/fx/str_interp_valid.roc",
         .io_spec = "1>Hello, World!",
         .description = "String interpolation",
+    },
+
+    .{
+        .roc_file = "test/fx/abi_call_shapes.roc",
+        .io_spec = "1>i32_i64: 35000000003 -35000000003|1>three_i32_i64: 4000000000321|1>two_i32_triple: 54321|1>f64_f32_f64: 336.5|1>f32_f64_f32: 335.5|1>nine_f64: 285|1>triple_from: 7 14 21|1>quad_from: 1.5 3 4.5 6|1>f64 round trip: -4613937818241073152 -1.5",
+        .description = "Hosted calls whose C signatures are the call shapes a native backend must place exactly (register pairs, stack spill, split records, float back-fill, hidden result pointer, four-float aggregate result)",
+    },
+
+    .{
+        .roc_file = "test/fx/stack_alignment.roc",
+        .io_spec = "1>1.0 True|1>2.0 True.|1>3.0 True..|1>4.0 True...|1>5.0 True 1!|1>6.0 True 2!!",
+        .description = "A Dec record result comes back through a hidden result pointer at every call depth; only on arm32 does the host check that its slot is 16-aligned",
     },
 
     // Host-interop layout: a nominal record with an unnamed padding field and a

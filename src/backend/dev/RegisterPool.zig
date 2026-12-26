@@ -1,5 +1,5 @@
-//! Temporary-register and code-buffer accessors shared by the x86_64 and
-//! aarch64 `CodeGen` types.
+//! Temporary-register and code-buffer accessors shared by the x86_64, aarch64
+//! and arm32 `CodeGen` types.
 //!
 //! LirCodeGen keeps every semantic local in its authoritative stable-location
 //! table; the masks these functions manage only cover bounded, short-lived

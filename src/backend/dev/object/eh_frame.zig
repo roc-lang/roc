@@ -26,12 +26,15 @@ const Allocator = std.mem.Allocator;
 pub const Isa = enum {
     x86_64,
     aarch64,
+    /// 32-bit ARM, whose DWARF register numbers are the A32 ones.
+    arm32,
 
     /// The DWARF register number of the stack pointer.
     pub fn sp(self: Isa) u8 {
         return switch (self) {
             .x86_64 => 7,
             .aarch64 => 31,
+            .arm32 => 13,
         };
     }
 
@@ -40,22 +43,27 @@ pub const Isa = enum {
         return switch (self) {
             .x86_64 => 6,
             .aarch64 => 29,
+            .arm32 => 11,
         };
     }
 
     /// The DWARF column of the return address: the instruction pointer on
-    /// x86_64, the link register on AArch64.
+    /// x86_64, the link register on AArch64 and arm32.
     pub fn returnAddressColumn(self: Isa) u8 {
         return switch (self) {
             .x86_64 => 16,
             .aarch64 => 30,
+            .arm32 => 14,
         };
     }
 
-    /// The CIE's data alignment factor: every saved-register offset this
-    /// backend describes is a multiple of 8.
-    pub fn dataAlign(_: Isa) i64 {
-        return -8;
+    /// The CIE's data alignment factor: minus the word, since every
+    /// saved-register offset this backend describes is a multiple of it.
+    pub fn dataAlign(self: Isa) i64 {
+        return switch (self) {
+            .x86_64, .aarch64 => -8,
+            .arm32 => -4,
+        };
     }
 };
 
@@ -67,18 +75,46 @@ pub const Rule = union(enum) {
     at_cfa: i32,
     /// Held in this other register (a DWARF register number).
     reg: u8,
+    /// Saved in memory at an offset from this frame's value of a register,
+    /// for a place at no fixed distance from the CFA.
+    at_reg: RegisterOffset,
 
     fn eql(a: Rule, b: Rule) bool {
         return switch (a) {
             .same => b == .same,
             .at_cfa => |offset| b == .at_cfa and b.at_cfa == offset,
             .reg => |reg| b == .reg and b.reg == reg,
+            .at_reg => |place| b == .at_reg and b.at_reg.reg == place.reg and b.at_reg.offset == place.offset,
         };
     }
 };
 
-/// The register the CFA is computed from.
-pub const CfaBase = enum(u8) { sp, fp };
+/// A byte offset from a register's value.
+pub const RegisterOffset = struct {
+    /// DWARF register number, below 32.
+    reg: u8,
+    offset: i32,
+};
+
+/// What the CFA is computed from.
+pub const CfaBase = union(enum) {
+    sp,
+    fp,
+    /// This other register (a DWARF register number).
+    reg: u8,
+    /// The word in memory at this place. The CFA is that word itself, so
+    /// `FrameState.cfa_offset` is 0.
+    stored: RegisterOffset,
+
+    fn eql(a: CfaBase, b: CfaBase) bool {
+        return switch (a) {
+            .sp => b == .sp,
+            .fp => b == .fp,
+            .reg => |reg| b == .reg and b.reg == reg,
+            .stored => |place| b == .stored and b.stored.reg == place.reg and b.stored.offset == place.offset,
+        };
+    }
+};
 
 /// The frame state at one instruction boundary of a function.
 pub const FrameState = struct {
@@ -98,12 +134,12 @@ pub const FrameState = struct {
     pub fn entry(isa: Isa) FrameState {
         return switch (isa) {
             .x86_64 => .{ .cfa_base = .sp, .cfa_offset = 8, .fp = .same, .ra = .{ .at_cfa = -8 }, .callee_saved = false },
-            .aarch64 => .{ .cfa_base = .sp, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false },
+            .aarch64, .arm32 => .{ .cfa_base = .sp, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false },
         };
     }
 
     pub fn eql(a: FrameState, b: FrameState) bool {
-        return a.cfa_base == b.cfa_base and a.cfa_offset == b.cfa_offset and a.fp.eql(b.fp) and a.ra.eql(b.ra) and a.callee_saved == b.callee_saved;
+        return a.cfa_base.eql(b.cfa_base) and a.cfa_offset == b.cfa_offset and a.fp.eql(b.fp) and a.ra.eql(b.ra) and a.callee_saved == b.callee_saved;
     }
 };
 
@@ -118,8 +154,8 @@ pub const FrameMark = struct {
 pub const SavedRegister = struct {
     /// DWARF register number.
     reg: u8,
-    /// Byte offset of the slot from the CFA.
-    cfa_offset: i32,
+    /// Where the slot is.
+    place: Rule,
 };
 
 /// The callee-saved registers a dev-backend function stores, and where.
@@ -143,7 +179,8 @@ pub const SavedRegisters = struct {
     /// x86_64 System V, fixed slots below the frame pointer, whose CFA is the
     /// frame pointer plus 16; on AArch64, register pairs above the frame
     /// pointer at the bottom of a `frame_size`-byte frame, both registers of
-    /// a pair whenever either is used.
+    /// a pair whenever either is used; on arm32, fixed slots below the frame
+    /// pointer, which is at no fixed distance from the CFA.
     pub fn of(isa: Isa, callee_saved_mask: u32, frame_size: u32) SavedRegisters {
         var out: SavedRegisters = .{};
         switch (isa) {
@@ -157,7 +194,7 @@ pub const SavedRegisters = struct {
                 };
                 for (slots) |slot| {
                     if (callee_saved_mask & (@as(u32, 1) << slot.hw) == 0) continue;
-                    out.append(.{ .reg = slot.dwarf, .cfa_offset = slot.rbp_offset - 16 });
+                    out.append(.{ .reg = slot.dwarf, .place = .{ .at_cfa = slot.rbp_offset - 16 } });
                 }
             },
             .aarch64 => {
@@ -168,8 +205,17 @@ pub const SavedRegisters = struct {
                     if (callee_saved_mask & pair_mask == 0) continue;
                     const fp_offset: i32 = 16 + 16 * @as(i32, pair);
                     const cfa_offset = fp_offset - @as(i32, @intCast(frame_size));
-                    out.append(.{ .reg = first, .cfa_offset = cfa_offset });
-                    out.append(.{ .reg = first + 1, .cfa_offset = cfa_offset + 8 });
+                    out.append(.{ .reg = first, .place = .{ .at_cfa = cfa_offset } });
+                    out.append(.{ .reg = first + 1, .place = .{ .at_cfa = cfa_offset + 8 } });
+                }
+            },
+            .arm32 => {
+                // r4 to r10, r4 in the highest slot.
+                var reg: u5 = 4;
+                while (reg <= 10) : (reg += 1) {
+                    if (callee_saved_mask & (@as(u32, 1) << reg) == 0) continue;
+                    const fp_offset = -4 * (@as(i32, reg) - 3);
+                    out.append(.{ .reg = reg, .place = .{ .at_reg = .{ .reg = isa.fp(), .offset = fp_offset } } });
                 }
             },
         }
@@ -212,8 +258,8 @@ pub fn compactArm64(encoding: u32) ReadError!Compact {
             var offset: i32 = -24;
             for ([_]u8{ 19, 21, 23, 25, 27, 72, 74, 76, 78 }, [_]u32{ 0x1, 0x2, 0x4, 0x8, 0x10, 0x100, 0x200, 0x400, 0x800 }) |first, bit| {
                 if (pairs & bit == 0) continue;
-                saved.append(.{ .reg = first, .cfa_offset = offset });
-                saved.append(.{ .reg = first + 1, .cfa_offset = offset - 8 });
+                saved.append(.{ .reg = first, .place = .{ .at_cfa = offset } });
+                saved.append(.{ .reg = first + 1, .place = .{ .at_cfa = offset - 8 } });
                 offset -= 16;
             }
             return .{
@@ -233,8 +279,8 @@ pub fn compactArm64(encoding: u32) ReadError!Compact {
     }
 }
 
-/// The x86_64 System V callee-saved slots are fixed regardless of the frame
-/// size; only AArch64's depend on it.
+/// The x86_64 System V and arm32 callee-saved slots are fixed regardless of
+/// the frame size; only AArch64's depend on it.
 pub fn usesFrameSize(isa: Isa) bool {
     return isa == .aarch64;
 }
@@ -483,13 +529,20 @@ pub const Encoder = struct {
 
     fn writeTransition(self: *const Encoder, bytes: Bytes, from: ?FrameState, to: FrameState, saved: SavedRegisters) void {
         const isa = self.isa;
-        const base_reg: u8 = switch (to.cfa_base) {
-            .sp => isa.sp(),
-            .fp => isa.fp(),
-        };
-        const base_changed = from == null or from.?.cfa_base != to.cfa_base;
+        const base_changed = from == null or !from.?.cfa_base.eql(to.cfa_base);
         const offset_changed = from == null or from.?.cfa_offset != to.cfa_offset;
-        if (base_changed or offset_changed) {
+        if (base_changed or offset_changed) cfa: {
+            const base_reg: u8 = switch (to.cfa_base) {
+                .sp => isa.sp(),
+                .fp => isa.fp(),
+                .reg => |reg| reg,
+                .stored => |place| {
+                    std.debug.assert(to.cfa_offset == 0);
+                    bytes.byte(cfaOp(.def_cfa_expression));
+                    writeExpression(bytes, place, .word_at);
+                    break :cfa;
+                },
+            };
             if (to.cfa_offset >= 0) {
                 if (base_changed) {
                     bytes.byte(cfaOp(.def_cfa));
@@ -499,7 +552,7 @@ pub const Encoder = struct {
                 }
                 bytes.uleb(@intCast(to.cfa_offset));
             } else {
-                std.debug.assert(@rem(to.cfa_offset, 8) == 0);
+                std.debug.assert(@rem(to.cfa_offset, isa.dataAlign()) == 0);
                 bytes.byte(cfaOp(.def_cfa_sf));
                 bytes.uleb(base_reg);
                 bytes.sleb(@divExact(@as(i64, to.cfa_offset), isa.dataAlign()));
@@ -512,7 +565,7 @@ pub const Encoder = struct {
         const saved_from = if (from) |f| f.callee_saved else false;
         if (saved_from != to.callee_saved) {
             for (saved.slice()) |reg| {
-                writeRule(bytes, isa, reg.reg, if (to.callee_saved) .{ .at_cfa = reg.cfa_offset } else .same, false);
+                writeRule(bytes, isa, reg.reg, if (to.callee_saved) reg.place else .same, false);
             }
         }
     }
@@ -525,7 +578,8 @@ const fde_fixed_bound = 4 + 4 + 16 + 1 + record_align;
 
 /// The bytes one row of an FDE takes at most: an advance, then a
 /// transition naming the CFA and every register a rule names. A rule takes
-/// an opcode and two LEB128 operands of at most 10 bytes each.
+/// an opcode and two LEB128 operands of at most 10 bytes each, or less when
+/// it holds an expression (`writeExpression`).
 fn transitionBound(saved: SavedRegisters) usize {
     const rule_bound = 1 + 10 + 10;
     return 5 + (3 + saved.slice().len) * rule_bound;
@@ -603,7 +657,40 @@ fn writeRule(bytes: Bytes, isa: Isa, reg: u8, rule: Rule, initial: bool) void {
             bytes.uleb(reg);
             bytes.uleb(holder);
         },
+        .at_reg => |place| {
+            bytes.byte(cfaOp(.expression));
+            bytes.uleb(reg);
+            writeExpression(bytes, place, .address);
+        },
     }
+}
+
+/// The DWARF operations that push a register's value plus an offset,
+/// `DW_OP_breg0` to `DW_OP_breg31`.
+const DW_OP_breg0: u8 = 0x70;
+/// Replaces an address with the word stored there.
+const DW_OP_deref: u8 = 0x06;
+
+/// What an expression gives for a place in memory.
+const ExpressionValue = enum {
+    /// The place's address.
+    address,
+    /// The word stored there.
+    word_at,
+};
+
+/// Write a DWARF expression, with its length, that gives `value` for `place`.
+fn writeExpression(bytes: Bytes, place: RegisterOffset, value: ExpressionValue) void {
+    std.debug.assert(place.reg < 32);
+    const length_at = bytes.list.items.len;
+    bytes.byte(0);
+    bytes.byte(DW_OP_breg0 + place.reg);
+    bytes.sleb(place.offset);
+    switch (value) {
+        .address => {},
+        .word_at => bytes.byte(DW_OP_deref),
+    }
+    bytes.list.items[length_at] = @intCast(bytes.list.items.len - length_at - 1);
 }
 
 fn writeAdvance(bytes: Bytes, delta: u32) void {
@@ -1204,11 +1291,14 @@ fn movePointer(bytes: []u8, ptr: Pointer, delta: i64) ReadError!void {
 pub const Row = struct {
     cfa_reg: u64,
     cfa_offset: i64,
+    /// Whether the CFA is the word stored at `cfa_reg` + `cfa_offset`
+    /// (`CfaBase.stored`) rather than that address.
+    cfa_stored: bool,
     /// Rules by DWARF register number, for numbers below 33.
     regs: [33]Rule,
 
     fn init() Row {
-        return .{ .cfa_reg = 0, .cfa_offset = 0, .regs = @splat(.same) };
+        return .{ .cfa_reg = 0, .cfa_offset = 0, .cfa_stored = false, .regs = @splat(.same) };
     }
 };
 
@@ -1251,12 +1341,16 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                 },
                 .restore_extended => {
                     const reg = try reader.uleb();
-                    setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[reg] else .same) else .same);
+                    setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[@intCast(reg)] else .same) else .same);
                 },
                 .undefined, .same_value => setRule(row, try reader.uleb(), .same),
                 .register => {
                     const reg = try reader.uleb();
                     setRule(row, reg, .{ .reg = @intCast(try reader.uleb()) });
+                },
+                .expression => {
+                    const reg = try reader.uleb();
+                    setRule(row, reg, .{ .at_reg = try readExpression(&reader, .address) });
                 },
                 .remember_state => {
                     if (depth == stack.len) return error.UnsupportedEhFrame;
@@ -1271,16 +1365,35 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                 .def_cfa => {
                     row.cfa_reg = try reader.uleb();
                     row.cfa_offset = @intCast(try reader.uleb());
+                    row.cfa_stored = false;
                 },
                 .def_cfa_sf => {
                     row.cfa_reg = try reader.uleb();
                     row.cfa_offset = try reader.sleb() * cie.data_align;
+                    row.cfa_stored = false;
                 },
-                .def_cfa_register => row.cfa_reg = try reader.uleb(),
-                .def_cfa_offset => row.cfa_offset = @intCast(try reader.uleb()),
-                .def_cfa_offset_sf => row.cfa_offset = try reader.sleb() * cie.data_align,
+                // These change one part of a register and offset, which a CFA
+                // from an expression has not got.
+                .def_cfa_register => {
+                    if (row.cfa_stored) return error.InvalidEhFrame;
+                    row.cfa_reg = try reader.uleb();
+                },
+                .def_cfa_offset => {
+                    if (row.cfa_stored) return error.InvalidEhFrame;
+                    row.cfa_offset = @intCast(try reader.uleb());
+                },
+                .def_cfa_offset_sf => {
+                    if (row.cfa_stored) return error.InvalidEhFrame;
+                    row.cfa_offset = try reader.sleb() * cie.data_align;
+                },
+                .def_cfa_expression => {
+                    const place = try readExpression(&reader, .word_at);
+                    row.cfa_reg = place.reg;
+                    row.cfa_offset = place.offset;
+                    row.cfa_stored = true;
+                },
                 .GNU_args_size => _ = try reader.uleb(),
-                .def_cfa_expression, .expression, .val_offset, .val_offset_sf, .val_expression, _ => return error.UnsupportedEhFrame,
+                .val_offset, .val_offset_sf, .val_expression, _ => return error.UnsupportedEhFrame,
             },
         }
         if (advance) |delta| {
@@ -1288,6 +1401,22 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
             location.* += delta;
         }
     }
+}
+
+/// Read the place in an expression `writeExpression` writes for `value`; any
+/// other is `UnsupportedEhFrame`.
+fn readExpression(reader: *Reader, value: ExpressionValue) ReadError!RegisterOffset {
+    const length = try reader.uleb();
+    const start = reader.at;
+    const op = try reader.byte();
+    if (op < DW_OP_breg0 or op >= DW_OP_breg0 + 32) return error.UnsupportedEhFrame;
+    const offset = std.math.cast(i32, try reader.sleb()) orelse return error.UnsupportedEhFrame;
+    switch (value) {
+        .address => {},
+        .word_at => if (try reader.byte() != DW_OP_deref) return error.UnsupportedEhFrame,
+    }
+    if (reader.at - start != length) return error.UnsupportedEhFrame;
+    return .{ .reg = op - DW_OP_breg0, .offset = offset };
 }
 
 fn setRule(row: *Row, reg: u64, rule: Rule) void {
@@ -1358,6 +1487,63 @@ test "x86_64 frame rows follow the marks at every instruction" {
     const after = try rowAt(encoder.out.items, fde, 50);
     try testing.expectEqual(@as(u64, 6), after.cfa_reg);
     try testing.expectEqual(Rule{ .at_cfa = -24 }, after.regs[3]);
+}
+
+test "arm32 rows give a CFA on any register or stored in memory, and registers saved relative to one" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    // The frame: the entry sp, the caller's fp and the return address are
+    // stored from fp up, and r4 and r10 are saved below it.
+    const framed: FrameState = .{
+        .cfa_base = .{ .stored = .{ .reg = 11, .offset = 8 } },
+        .cfa_offset = 0,
+        .fp = .{ .at_reg = .{ .reg = 11, .offset = 0 } },
+        .ra = .{ .at_reg = .{ .reg = 11, .offset = 4 } },
+        .callee_saved = true,
+    };
+    // A tail call: the caller's fp and the return address are two words
+    // above sp, then are popped while r12 is the callee's entry sp.
+    const moving: FrameState = .{
+        .cfa_base = .{ .reg = 0 },
+        .cfa_offset = 0,
+        .fp = .{ .at_reg = .{ .reg = 13, .offset = 4 } },
+        .ra = .{ .at_reg = .{ .reg = 13, .offset = 8 } },
+        .callee_saved = false,
+    };
+    const popped: FrameState = .{ .cfa_base = .{ .reg = 12 }, .cfa_offset = -200, .fp = .same, .ra = .same, .callee_saved = false };
+    const marks = [_]FrameMark{
+        .{ .offset = 4, .state = framed },
+        .{ .offset = 8, .state = moving },
+        .{ .offset = 12, .state = popped },
+        .{ .offset = 16, .state = FrameState.entry(.arm32) },
+    };
+    const functions = [_]Function{.{ .start = 0, .end = 20, .marks = &marks, .saved = SavedRegisters.of(.arm32, 1 << 4 | 1 << 10, 0) }};
+    var encoder: Encoder = .{ .isa = .arm32 };
+    defer encoder.deinit(gpa);
+    _ = try testFunctions(&encoder, gpa, arena_state.allocator(), &functions);
+    for ([_][]const u8{
+        &.{ 0x0f, 3, 0x7b, 8, 0x06 }, // DW_CFA_def_cfa_expression, 3 bytes: DW_OP_breg11 8, DW_OP_deref
+        &.{ 0x10, 4, 2, 0x7b, 0x7c }, // DW_CFA_expression r4, 2 bytes: DW_OP_breg11 -4
+        &.{ 0x10, 10, 2, 0x7b, 0x64 }, // DW_CFA_expression r10, 2 bytes: DW_OP_breg11 -28
+        &.{ 0x10, 14, 2, 0x7d, 8 }, // DW_CFA_expression r14, 2 bytes: DW_OP_breg13 8
+    }) |instruction| try testing.expect(std.mem.find(u8, encoder.out.items, instruction) != null);
+
+    var it: Iterator = .{ .bytes = encoder.out.items };
+    _ = (try it.next()).?; // CIE
+    const fde = (try it.next()).?.kind.fde;
+    const Want = struct { offset: u64, cfa_reg: u64, cfa_offset: i64, cfa_stored: bool, fp: Rule, lr: Rule, r4: Rule, r10: Rule };
+    for ([_]Want{
+        .{ .offset = 0, .cfa_reg = 13, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r10 = .same },
+        .{ .offset = 4, .cfa_reg = 11, .cfa_offset = 8, .cfa_stored = true, .fp = framed.fp, .lr = framed.ra, .r4 = .{ .at_reg = .{ .reg = 11, .offset = -4 } }, .r10 = .{ .at_reg = .{ .reg = 11, .offset = -28 } } },
+        .{ .offset = 8, .cfa_reg = 0, .cfa_offset = 0, .cfa_stored = false, .fp = moving.fp, .lr = moving.ra, .r4 = .same, .r10 = .same },
+        .{ .offset = 12, .cfa_reg = 12, .cfa_offset = -200, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r10 = .same },
+        .{ .offset = 16, .cfa_reg = 13, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r10 = .same },
+    }) |want| {
+        const row = try rowAt(encoder.out.items, fde, want.offset);
+        try testing.expectEqual(want, Want{ .offset = want.offset, .cfa_reg = row.cfa_reg, .cfa_offset = row.cfa_offset, .cfa_stored = row.cfa_stored, .fp = row.regs[11], .lr = row.regs[14], .r4 = row.regs[4], .r10 = row.regs[10] });
+    }
 }
 
 test "a function nested in another's range splits it into fragments" {

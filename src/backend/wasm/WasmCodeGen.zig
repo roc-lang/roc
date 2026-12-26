@@ -19964,6 +19964,7 @@ const SublistHost = struct {
 /// The outcome of the inline wasm sublist on the same source, for a list of
 /// `element` items.
 fn wasmSublistOutcome(case: SublistCase, element: layout.Idx) (ListWindowLengthError || HostedSymbolError)!SublistOutcome {
+    if (comptime !bytebox_instantiates_test_modules) return error.SkipZigTest;
     const bytebox = @import("bytebox");
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -20102,7 +20103,17 @@ test "issue 13020: inline wasm borrowed sublists of refcounted items match the b
     }
 }
 
-/// Every way building, running and checking a list window fixture can fail.
+/// Whether bytebox can instantiate these tests' modules in this process.
+/// bytebox reserves a module's whole linear memory up front, and these modules
+/// declare no memory maximum, so that is wasm32's full 4 GiB, which a 32-bit
+/// process cannot hold. bytebox runs the same check on table limits, and the
+/// encoder writes every table with no maximum. Either way bytebox reports
+/// `Uninstantiable64BitLimitsOn32BitArch`. The wasm these tests check does not
+/// depend on the host, so 64-bit hosts cover it.
+const bytebox_instantiates_test_modules = @sizeOf(usize) >= 8;
+
+/// Every way building, running and checking a list window fixture can fail,
+/// or be skipped where bytebox cannot instantiate it.
 const ListWindowLengthError = Allocator.Error ||
     WasmModule.EncodeError ||
     @import("bytebox").MalformedError ||
@@ -20111,7 +20122,7 @@ const ListWindowLengthError = Allocator.Error ||
     @import("bytebox").UninstantiableError ||
     @import("bytebox").ExportError ||
     @import("bytebox").TrapError ||
-    error{TestExpectedEqual};
+    error{ TestExpectedEqual, SkipZigTest };
 
 /// Every way building, running and checking a split or copy fixture can fail.
 const WasmFixtureError = ListWindowLengthError || WasmModule.ParseError || error{TestUnexpectedResult};
@@ -20121,6 +20132,7 @@ fn expectSublistWindowLength(element: layout.Idx, start: u64, len: u64, expected
 }
 
 fn expectListWindowLength(element: layout.Idx, start: u64, len: u64, expected: i32, operation: enum { sublist, drop_at }) ListWindowLengthError!void {
+    if (comptime !bytebox_instantiates_test_modules) return error.SkipZigTest;
     const bytebox = @import("bytebox");
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -20208,6 +20220,7 @@ fn measureBody(entry: []const u8, param_count: u32) BodyMeasure {
 
 /// Instantiate an encoded module whose stack starts at the top of memory.
 fn instantiateForTest(allocator: Allocator, arena: Allocator, bytes: []const u8) WasmFixtureError!*@import("bytebox").ModuleInstance {
+    if (comptime !bytebox_instantiates_test_modules) return error.SkipZigTest;
     const bytebox = @import("bytebox");
     var definition = try bytebox.createModuleDefinition(arena, .{});
     try definition.decode(bytes);

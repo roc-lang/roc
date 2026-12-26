@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const invariant = @import("base").invariant;
+const arm_exidx = @import("object/arm_exidx.zig");
 const Allocator = std.mem.Allocator;
 
 const stack_probe_page_size: u32 = 0x1000;
@@ -33,11 +34,13 @@ pub const FrameMarks = struct {
 };
 
 /// The frame state of a function's body once its prologue has run: the
-/// CFA is the frame pointer plus `cfa_offset`, the caller's frame pointer
-/// and the return address sit at the frame's base, and the callee-saved
-/// registers are in their slots. On x86_64 the CFA is always 16 bytes above
-/// the frame pointer; on AArch64 the frame pointer is the frame's bottom, so
-/// it is the frame's size below the CFA.
+/// caller's frame pointer and the return address sit at the frame's base,
+/// and the callee-saved registers are in their slots. On x86_64 the CFA is
+/// always 16 bytes above the frame pointer; on AArch64 the frame pointer is
+/// the frame's bottom, so it is the frame's size below the CFA. On arm32 the
+/// prologue realigns the stack pointer, so only the copy it stores 8 bytes
+/// above the frame pointer gives the CFA, and the registers' places are
+/// counted from the frame pointer.
 pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
     return switch (isa) {
         .x86_64 => .{ .cfa_base = .fp, .cfa_offset = 16, .fp = .{ .at_cfa = -16 }, .ra = .{ .at_cfa = -8 }, .callee_saved = true },
@@ -48,6 +51,13 @@ pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
             .ra = .{ .at_cfa = 8 - @as(i32, @intCast(frame_size)) },
             .callee_saved = true,
         },
+        .arm32 => .{
+            .cfa_base = .{ .stored = .{ .reg = isa.fp(), .offset = 8 } },
+            .cfa_offset = 0,
+            .fp = .{ .at_reg = .{ .reg = isa.fp(), .offset = 0 } },
+            .ra = .{ .at_reg = .{ .reg = isa.fp(), .offset = 4 } },
+            .callee_saved = true,
+        },
     };
 }
 
@@ -55,7 +65,7 @@ pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
 /// plus `cfa_offset`: the frame pointer and the callee-saved registers hold
 /// the caller's values again, and the return address is where the call
 /// left it (above the stack pointer on x86_64, in the link register on
-/// AArch64) unless `ra` says otherwise.
+/// AArch64 and arm32) unless `ra` says otherwise.
 pub fn unframedState(isa: eh_frame.Isa, cfa_offset: i32) FrameState {
     var state = FrameState.entry(isa);
     state.cfa_offset = cfa_offset;
@@ -102,7 +112,7 @@ pub const FramePointerPolicy = enum {
 /// // 3. Prepend prologue to body
 /// ```
 ///
-/// Callers: compileProcSpec, x86_64/CodeGen, aarch64/CodeGen
+/// Callers: compileProcSpec, x86_64/CodeGen, aarch64/CodeGen, arm32/CodeGen
 pub fn DeferredFrameBuilder(comptime EmitType: type) type {
     const machine_abi = EmitType.code_abi;
     const isa = machine_abi.isa();
@@ -113,6 +123,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
     // Architecture-specific callee-saved register definitions
     const CalleeSavedInfo = switch (isa) {
+        .arm32 => Arm32CalleeSavedInfo(GeneralReg),
         .x86_64 => X86_64CalleeSavedInfo(is_windows, GeneralReg),
         .aarch64 => Aarch64CalleeSavedInfo(GeneralReg),
     };
@@ -123,6 +134,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// Bitmask of callee-saved registers that need to be saved/restored.
         /// On x86_64: bits correspond to GeneralReg enum values
         /// On aarch64: bits correspond to GeneralReg enum values
+        /// On arm32: bits correspond to GeneralReg encodings (`listBit`)
         callee_saved_mask: u32 = 0,
 
         /// Stack space needed for local variables (in bytes).
@@ -160,6 +172,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         const eh_isa: eh_frame.Isa = switch (isa) {
             .x86_64 => .x86_64,
             .aarch64 => .aarch64,
+            .arm32 => .arm32,
         };
 
         /// Record each frame state this builder's sequences leave in `list`.
@@ -200,7 +213,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// path preserves the incoming value before this prologue overwrites it.
         pub fn setCallerStackArgBaseReg(self: *Self, reg: GeneralReg) void {
             switch (isa) {
-                .x86_64 => {
+                .x86_64, .arm32 => {
                     invariant("{s}", .{"caller stack-argument base register is only meaningful on aarch64"});
                 },
                 .aarch64 => {},
@@ -231,6 +244,9 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
 
             switch (isa) {
+                .arm32 => {
+                    return self.emitPrologueArm32(emit);
+                },
                 .x86_64 => {
                     return self.emitPrologueX86_64(emit);
                 },
@@ -248,6 +264,9 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
 
             switch (isa) {
+                .arm32 => {
+                    return self.emitEpilogueArm32(emit);
+                },
                 .x86_64 => {
                     return self.emitEpilogueX86_64(emit);
                 },
@@ -264,6 +283,11 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             if (self.callee_pop == 0) return emit.ret();
             const pop: i32 = @intCast(self.callee_pop);
             switch (isa) {
+                .arm32 => {
+                    try emitSpIncrementArm32(emit, self.callee_pop);
+                    try self.mark(emit, unframedState(eh_isa, -pop));
+                    try emit.ret();
+                },
                 .x86_64 => {
                     if (std.math.cast(u16, self.callee_pop)) |pop_bytes| {
                         try emit.retImm16(pop_bytes);
@@ -302,6 +326,9 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// that frame-replacing calls reach before the body's own epilogue.
         pub fn emitRestoreCalleeSaved(self: *const Self, emit: *EmitType) Allocator.Error!void {
             switch (isa) {
+                .arm32 => {
+                    return self.emitRestoreCalleeSavedArm32(emit);
+                },
                 .x86_64 => {
                     return self.emitRestoreCalleeSavedX86_64(emit);
                 },
@@ -313,7 +340,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
         pub fn emitTailCallExitAarch64(self: *Self, emit: *EmitType, delta_reg: GeneralReg, target_reg: GeneralReg) Allocator.Error!void {
             switch (isa) {
-                .x86_64 => @compileError("emitTailCallExitAarch64 is only meaningful on aarch64"),
+                .x86_64, .arm32 => @compileError("emitTailCallExitAarch64 is only meaningful on aarch64"),
                 .aarch64 => {},
             }
             if (self.actual_stack_alloc == 0) {
@@ -627,6 +654,91 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
             }
         }
 
+        // ==================== arm32 Implementation ====================
+        //
+        //   mov ip, sp; bic sp, ip, #15      ; AAPCS32 leaves sp 8-aligned
+        //   sub sp, sp, #8; str ip, [sp]     ; the entry sp, at [fp, #8]
+        //   push {fp, lr}; mov fp, sp        ; fp is 16-aligned
+        //   sub sp, sp, #alloc               ; callee-saved area, then locals
+        //   str r4-r10 (used) at [fp, #-4k]  ; fixed slots, as on x86_64
+        // and the epilogue restores them, then
+        // `mov sp, fp; pop {fp, lr}; ldr sp, [sp]; bx lr`.
+        // Roc lays out Dec, I128, U128 and vectors 16-aligned, and code
+        // outside Roc may rely on that for a slot Roc passes it, so every
+        // frame is 16-aligned and locals are fp-relative. The incoming stack
+        // arguments start at the entry sp, which the realignment puts at a
+        // distance from fp known only at run time, so they are read through
+        // the saved copy (`CC.ENTRY_SP_SLOT`).
+
+        fn emitPrologueArm32(self: *Self, emit: *EmitType) Allocator.Error!i32 {
+            try self.emitRealignArm32(emit);
+            // fp and lr keep the caller's values through the push.
+            try emit.push(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
+            try emit.movRegReg(.fp, .sp);
+            var state = framedState(eh_isa, 0);
+            state.callee_saved = false;
+            try self.mark(emit, state);
+            self.actual_stack_alloc = CC.alignStackSize(self.stack_size + @as(u32, @intCast(CalleeSavedInfo.AREA_SIZE)));
+            try emitSpDecrementArm32(emit, self.actual_stack_alloc, self.needsStackProbe(self.actual_stack_alloc));
+            try self.emitSaveCalleeSavedArm32(emit);
+            try self.mark(emit, framedState(eh_isa, 0));
+            // Locals sit at negative offsets from fp, below the callee-saved
+            // area, as on x86_64.
+            return 0;
+        }
+
+        fn emitEpilogueArm32(self: *Self, emit: *EmitType) Allocator.Error!void {
+            try self.emitRestoreCalleeSavedArm32(emit);
+            try self.emitLeaveFrameArm32(emit);
+            try self.emitReturn(emit);
+            try self.mark(emit, framedState(eh_isa, 0));
+        }
+
+        /// Move sp down to a 16-byte boundary and save the entry sp just
+        /// below it, so the `{fp, lr}` pushed next leaves sp, and fp, 16-aligned.
+        /// From the realignment until fp is set, ip holds the entry sp.
+        fn emitRealignArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            try emit.movRegReg(.ip, .sp);
+            try emit.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+            var realigned = unframedState(eh_isa, 0);
+            realigned.cfa_base = .{ .reg = @backingInt(GeneralReg.ip) };
+            try self.mark(emit, realigned);
+            try emit.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+            try emit.strRegMem(.ip, .sp, 0);
+        }
+
+        /// Restore fp and lr and set sp back to its value at entry.
+        pub fn emitLeaveFrameArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {},
+                .aarch64, .x86_64 => @compileError("emitLeaveFrameArm32 leaves an arm32 frame"),
+            }
+            try emit.movRegReg(.sp, .fp);
+            try emit.pop(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
+            // The entry sp is the word sp points at.
+            var popped = unframedState(eh_isa, 0);
+            popped.cfa_base = .{ .stored = .{ .reg = eh_isa.sp(), .offset = 0 } };
+            try self.mark(emit, popped);
+            try emit.ldrRegMem(.sp, .sp, 0);
+            try self.mark(emit, unframedState(eh_isa, 0));
+        }
+
+        fn emitSaveCalleeSavedArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            for (CalleeSavedInfo.SLOTS) |slot| {
+                if ((self.callee_saved_mask & slot.reg.listBit()) != 0) {
+                    try emit.strRegMem(slot.reg, .fp, slot.offset);
+                }
+            }
+        }
+
+        fn emitRestoreCalleeSavedArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            for (CalleeSavedInfo.SLOTS) |slot| {
+                if ((self.callee_saved_mask & slot.reg.listBit()) != 0) {
+                    try emit.ldrRegMem(slot.reg, .fp, slot.offset);
+                }
+            }
+        }
+
         fn isPairUsed(self: *const Self, pair: [2]GeneralReg) bool {
             const mask1 = @as(u32, 1) << @backingInt(pair[0]);
             const mask2 = @as(u32, 1) << @backingInt(pair[1]);
@@ -635,14 +747,14 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
         /// Callee-saved register slots (for direct access if needed)
         pub const CALLEE_SAVED_SLOTS = switch (isa) {
-            .x86_64 => CalleeSavedInfo.SLOTS,
-            .aarch64 => @compileError("CALLEE_SAVED_SLOTS only available on x86_64"),
+            .x86_64, .arm32 => CalleeSavedInfo.SLOTS,
+            .aarch64 => @compileError("CALLEE_SAVED_SLOTS only available on x86_64 and arm32"),
         };
 
         /// Callee-saved register pairs (for direct access if needed)
         pub const CALLEE_SAVED_PAIRS = switch (isa) {
             .aarch64 => CalleeSavedInfo.PAIRS,
-            .x86_64 => @compileError("CALLEE_SAVED_PAIRS only available on aarch64"),
+            .x86_64, .arm32 => @compileError("CALLEE_SAVED_PAIRS only available on aarch64"),
         };
 
         /// Size of the callee-saved area when all registers are saved
@@ -678,6 +790,65 @@ fn X86_64CalleeSavedInfo(comptime is_windows: bool, comptime GeneralReg: type) t
     };
 }
 
+/// arm32 callee-saved register information: r4-r10 at fixed slots below fp;
+/// fp (r11) and lr are saved by the prologue's push.
+fn Arm32CalleeSavedInfo(comptime GeneralReg: type) type {
+    return struct {
+        pub const SLOTS = [_]struct { reg: GeneralReg, offset: i32 }{
+            .{ .reg = .r4, .offset = -4 },
+            .{ .reg = .r5, .offset = -8 },
+            .{ .reg = .r6, .offset = -12 },
+            .{ .reg = .r7, .offset = -16 },
+            .{ .reg = .r8, .offset = -20 },
+            .{ .reg = .r9, .offset = -24 },
+            .{ .reg = .r10, .offset = -28 },
+        };
+
+        /// Size of callee-saved area (all registers)
+        pub const AREA_SIZE: i32 = 28;
+    };
+}
+
+/// sp += bytes on arm32, through r12 when `bytes` is not an A32 modified
+/// immediate. r12 is the intra-procedure-call scratch, free in a prologue and
+/// an epilogue.
+fn emitSpIncrementArm32(emit: anytype, bytes: u32) Allocator.Error!void {
+    if (arm32.ModImm.encode(bytes)) |imm| {
+        try emit.addRegRegModImm(.sp, .sp, imm);
+    } else {
+        try emit.movRegImm32(.ip, bytes);
+        try emit.addRegRegReg(.sp, .sp, .ip);
+    }
+}
+
+/// sp -= alloc on arm32, touching every page on the way when `probe`:
+///   r12 = alloc
+/// loop:
+///   sub sp, sp, #4096; str r12, [sp]
+///   sub r12, r12, #4096; cmp r12, #4096; bhi loop
+///   sub sp, sp, r12; str r12, [sp]
+fn emitSpDecrementArm32(emit: anytype, alloc: u32, probe: bool) Allocator.Error!void {
+    if (alloc == 0) return;
+    if (probe) {
+        std.debug.assert(alloc >= stack_probe_page_size);
+        const page = arm32.ModImm.of(stack_probe_page_size);
+        try emit.movRegImm32(.ip, alloc);
+        const loop_start = emit.buf.items.len;
+        try emit.subRegRegModImm(.sp, .sp, page);
+        try emit.strRegMem(.ip, .sp, 0);
+        try emit.subRegRegModImm(.ip, .ip, page);
+        try emit.cmpRegModImm(.ip, page);
+        try emit.bcond(.hi, @intCast(@as(i64, @intCast(loop_start)) - @as(i64, @intCast(emit.buf.items.len))));
+        try emit.subRegRegReg(.sp, .sp, .ip);
+        try emit.strRegMem(.ip, .sp, 0);
+    } else if (arm32.ModImm.encode(alloc)) |imm| {
+        try emit.subRegRegModImm(.sp, .sp, imm);
+    } else {
+        try emit.movRegImm32(.ip, alloc);
+        try emit.subRegRegReg(.sp, .sp, .ip);
+    }
+}
+
 /// aarch64 callee-saved register information
 fn Aarch64CalleeSavedInfo(comptime GeneralReg: type) type {
     return struct {
@@ -697,6 +868,7 @@ fn Aarch64CalleeSavedInfo(comptime GeneralReg: type) type {
 
 const x86_64 = @import("x86_64/mod.zig");
 const aarch64 = @import("aarch64/mod.zig");
+const arm32 = @import("arm32/mod.zig");
 
 // DeferredFrameBuilder tests (mask-based pattern)
 
@@ -870,4 +1042,232 @@ test "DeferredFrameBuilder Windows x86_64 no red zone" {
     // Windows requires stack allocation BEFORE mov saves
     // Verify we generated code
     try std.testing.expect(emit.buf.items.len > 15);
+}
+
+test "DeferredFrameBuilder arm32 saves used callee-saved registers at fixed fp slots" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    frame.setStackSize(16);
+    frame.setCalleeSavedMask(Emit.GeneralReg.r4.listBit() | Emit.GeneralReg.r9.listBit());
+    try std.testing.expectEqual(@as(i32, 0), try frame.emitPrologue(&emit));
+    try frame.emitEpilogue(&emit);
+
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
+    try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.movRegReg(.fp, .sp);
+    // 16 bytes of locals and the 28-byte callee-saved area, 8-aligned.
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(48));
+    try want.strRegMem(.r4, .fp, -4);
+    try want.strRegMem(.r9, .fp, -24);
+    try want.ldrRegMem(.r4, .fp, -4);
+    try want.ldrRegMem(.r9, .fp, -24);
+    try want.movRegReg(.sp, .fp);
+    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
+    try want.ret();
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "arm32 unwind tables read each callee-saved register from the slot the prologue stores it in" {
+    const Builder = DeferredFrameBuilder(arm32.LinuxEmit);
+    var saved: u32 = 0;
+    for (Builder.CALLEE_SAVED_SLOTS) |slot| {
+        saved |= slot.reg.listBit();
+        try std.testing.expectEqual(-slot.offset, @as(i32, @intCast(arm_exidx.savedSlotBelowFp(@intCast(@backingInt(slot.reg))))));
+    }
+    try std.testing.expectEqual(arm_exidx.saved_register_mask, saved);
+}
+
+test "DeferredFrameBuilder arm32 forms a frame size that is not a modified immediate in r12" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    // 1000 + 28, 8-aligned, is 0x408, bits 3 and 10: the 8-bit field holding
+    // both starts at bit 3, an odd rotation.
+    frame.setStackSize(1000);
+    _ = try frame.emitPrologue(&emit);
+
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
+    try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.movRegReg(.fp, .sp);
+    try std.testing.expectEqual(@as(?arm32.ModImm, null), arm32.ModImm.encode(0x408));
+    try want.movRegImm32(.ip, 0x408);
+    try want.subRegRegReg(.sp, .sp, .ip);
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "DeferredFrameBuilder arm32 probes every page of a frame of a page or more" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    frame.setStackSize(0x2000);
+    _ = try frame.emitPrologue(&emit);
+
+    const alloc: u32 = 0x2000 + 32; // the callee-saved area, 8-aligned
+    const page = arm32.ModImm.of(0x1000);
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
+    try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.movRegReg(.fp, .sp);
+    try want.movRegImm32(.ip, alloc);
+    try want.subRegRegModImm(.sp, .sp, page);
+    try want.strRegMem(.ip, .sp, 0);
+    try want.subRegRegModImm(.ip, .ip, page);
+    try want.cmpRegModImm(.ip, page);
+    // Back to the first `sub sp`, four instructions earlier.
+    try want.bcond(.hi, -16);
+    try want.subRegRegReg(.sp, .sp, .ip);
+    try want.strRegMem(.ip, .sp, 0);
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "DeferredFrameBuilder arm32 removes its argument block before returning" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    frame.setCalleePop(24);
+    try frame.emitEpilogue(&emit);
+
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.sp, .fp);
+    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
+    try want.addRegRegModImm(.sp, .sp, arm32.ModImm.of(24));
+    try want.ret();
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "DeferredFrameBuilder arm32 removes an argument block that is not a modified immediate through r12" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    // 0x404, bits 2 and 10, is too wide for one 8-bit field.
+    frame.setCalleePop(0x404);
+    try frame.emitEpilogue(&emit);
+
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.sp, .fp);
+    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
+    try std.testing.expectEqual(@as(?arm32.ModImm, null), arm32.ModImm.encode(0x404));
+    try want.movRegImm32(.ip, 0x404);
+    try want.addRegRegReg(.sp, .sp, .ip);
+    try want.ret();
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "DeferredFrameBuilder arm32 marks give the caller's registers at every instruction" {
+    const gpa = std.testing.allocator;
+    const Emit = arm32.LinuxEmit;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    var emit = Emit.init(gpa);
+    defer emit.deinit();
+    var marks: FrameMarks = .{};
+    defer marks.deinit(gpa);
+    var frame = DeferredFrameBuilder(Emit).init();
+    frame.setStackSize(16);
+    frame.setCalleeSavedMask(Emit.GeneralReg.r4.listBit() | Emit.GeneralReg.r9.listBit());
+    frame.setCalleePop(24);
+    frame.setMarks(&marks, gpa);
+    _ = try frame.emitPrologue(&emit);
+    try frame.emitEpilogue(&emit);
+    // Code after the epilogue, such as a later block's, still has the frame.
+    try emit.ret();
+
+    var encoder: eh_frame.Encoder = .{ .isa = .arm32 };
+    defer encoder.deinit(gpa);
+    const functions = [_]eh_frame.Function{.{
+        .start = 0,
+        .end = @intCast(emit.buf.items.len),
+        .marks = marks.list.items,
+        .saved = .of(.arm32, frame.callee_saved_mask, frame.actual_stack_alloc),
+    }};
+    try eh_frame.encodeFunctions(gpa, arena_state.allocator(), &encoder, &functions, {}, struct {
+        fn site(_: void, _: u32, _: u32) Allocator.Error!void {}
+    }.site);
+    var records: eh_frame.Iterator = .{ .bytes = encoder.out.items };
+    _ = (try records.next()).?; // the CIE
+    const fde = (try records.next()).?.kind.fde;
+
+    const sp = 13;
+    const ip = 12;
+    const fp = 11;
+    const lr = 14;
+    const Rule = eh_frame.Rule;
+    const Want = struct { cfa_reg: u64, cfa_offset: i64, cfa_stored: bool, fp: Rule, lr: Rule, r4: Rule, r9: Rule };
+    const entry: Want = .{ .cfa_reg = sp, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const realigned: Want = .{ .cfa_reg = ip, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const saved_fp: Rule = .{ .at_reg = .{ .reg = fp, .offset = 0 } };
+    const saved_lr: Rule = .{ .at_reg = .{ .reg = fp, .offset = 4 } };
+    const based: Want = .{ .cfa_reg = fp, .cfa_offset = 8, .cfa_stored = true, .fp = saved_fp, .lr = saved_lr, .r4 = .same, .r9 = .same };
+    const framed: Want = .{
+        .cfa_reg = fp,
+        .cfa_offset = 8,
+        .cfa_stored = true,
+        .fp = saved_fp,
+        .lr = saved_lr,
+        .r4 = .{ .at_reg = .{ .reg = fp, .offset = -4 } },
+        .r9 = .{ .at_reg = .{ .reg = fp, .offset = -24 } },
+    };
+    const popped: Want = .{ .cfa_reg = sp, .cfa_offset = 0, .cfa_stored = true, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const block_removed: Want = .{ .cfa_reg = sp, .cfa_offset = -24, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const want = [_]Want{
+        entry, // mov ip, sp
+        entry, // bic sp, ip, #15
+        realigned, // sub sp, sp, #8
+        realigned, // str ip, [sp]
+        realigned, // push {fp, lr}
+        realigned, // mov fp, sp
+        based, // sub sp, sp, #48
+        based, // str r4, [fp, #-4]
+        based, // str r9, [fp, #-24]
+        framed, // ldr r4, [fp, #-4]
+        framed, // ldr r9, [fp, #-24]
+        framed, // mov sp, fp
+        framed, // pop {fp, lr}
+        popped, // ldr sp, [sp]
+        entry, // add sp, sp, #24
+        block_removed, // bx lr
+        framed, // the block after the epilogue
+    };
+    try std.testing.expectEqual(want.len * 4, emit.buf.items.len);
+    for (want, 0..) |expected, index| {
+        const row = try eh_frame.rowAt(encoder.out.items, fde, index * 4);
+        const actual: Want = .{ .cfa_reg = row.cfa_reg, .cfa_offset = row.cfa_offset, .cfa_stored = row.cfa_stored, .fp = row.regs[fp], .lr = row.regs[lr], .r4 = row.regs[4], .r9 = row.regs[9] };
+        try std.testing.expectEqual(expected, actual);
+    }
 }

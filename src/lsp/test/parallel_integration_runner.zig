@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const shim_io = @import("shim_io");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 
@@ -15,6 +16,7 @@ const test_env = integration.integration_env;
 /// Standard library options for the LSP integration runner.
 pub const std_options: std.Options = .{
     .logFn = log,
+    .page_size_max = shim_io.page_size_max,
 };
 
 const timeout_result_grace_ms: u64 = 5_000;
@@ -449,6 +451,7 @@ pub fn main(init: std.process.Init) RunnerMainError!void {
         printUsage();
         return err;
     };
+    args.rejectPartition();
 
     if (args.help_requested) {
         printUsage();

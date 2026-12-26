@@ -702,6 +702,23 @@ fn expectNativeLayout(comptime T: type) error{TestExpectedEqual}!void {
     try std.testing.expectEqual(@as(u32, @alignOf(T)), native.alignment);
 }
 
+/// The bytes an erased callable reserves before its captures for a
+/// hot-reload session, in code whose pointers are `width` wide: the
+/// `builtins.erased_callable.HotReloadCaptureHeader` laid out at that
+/// width, rounded up to the capture alignment.
+/// `builtins.erased_callable.hot_reload_capture_prefix_size` is the
+/// native width's value.
+pub fn hotReloadCapturePrefixSize(width: PointerWidth) u32 {
+    const erased_callable = builtins.erased_callable;
+    return std.mem.alignForward(u32, externLayout(erased_callable.HotReloadCaptureHeader, width).size, erased_callable.capture_alignment);
+}
+
+test "the hot-reload capture prefix holds three pointers at either width" {
+    try std.testing.expectEqual(builtins.erased_callable.hot_reload_capture_prefix_size, hotReloadCapturePrefixSize(.native));
+    try std.testing.expectEqual(@as(u32, 16), hotReloadCapturePrefixSize(.u32));
+    try std.testing.expectEqual(@as(u32, 32), hotReloadCapturePrefixSize(.u64));
+}
+
 test "descriptor layouts match the native extern layout" {
     try expectNativeLayout(TypeDesc);
     try expectNativeLayout(Field);

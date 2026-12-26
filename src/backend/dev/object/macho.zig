@@ -346,6 +346,7 @@ pub const MachOWriter = struct {
         std.debug.assert(self.arch == switch (kind) {
             .x86_call_rel32 => Architecture.x86_64,
             .aarch64_call26 => Architecture.aarch64,
+            .arm32_call => invariant("Mach-O invariant violated: arm32 call relocation, but arm32 code is written only as ELF", .{}),
         });
         try self.text_relocs.append(self.allocator, .{
             .offset = offset,
@@ -356,6 +357,7 @@ pub const MachOWriter = struct {
             .reloc_type = switch (kind) {
                 .x86_call_rel32 => MachO.X86_64_RELOC_BRANCH,
                 .aarch64_call26 => MachO.ARM64_RELOC_BRANCH26,
+                .arm32_call => invariant("Mach-O invariant violated: arm32 call relocation, but arm32 code is written only as ELF", .{}),
             },
         });
     }
@@ -407,6 +409,7 @@ pub const MachOWriter = struct {
                 .length = @as(u2, 3),
                 .reloc_type = self.arch.unsignedRelocType(),
             },
+            .arm32_movw_prel, .arm32_movt_prel => invariant("Mach-O invariant violated: arm32 data relocation, but arm32 code is written only as ELF", .{}),
         };
         try self.text_relocs.append(self.allocator, .{
             .offset = offset,
@@ -445,12 +448,12 @@ pub const MachOWriter = struct {
     }
 
     /// `__eh_frame` follows the debug sections, 8-byte aligned.
-    fn ehFrameAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
+    fn ehFrameAddr(text_len: usize, rodata_len: u64, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
         const debug_end = rodataAddr(text_len) + rodata_len + debug_line_len + debug_abbrev_len + debug_info_len;
         return std.mem.alignForward(u64, debug_end, eh_frame_alignment);
     }
 
-    fn zeroFillAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize, eh_frame_len: usize) u64 {
+    fn zeroFillAddr(text_len: usize, rodata_len: u64, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize, eh_frame_len: usize) u64 {
         const eh_frame_end = ehFrameAddr(text_len, rodata_len, debug_line_len, debug_abbrev_len, debug_info_len) + eh_frame_len;
         return std.mem.alignForward(u64, eh_frame_end, section_alignment);
     }
@@ -1163,7 +1166,7 @@ test "DWARF references between debug sections are section-relative" {
 test "issue 13145: an image relocates the same debug offsets from the writer as from the written object" {
     const allocator = std.testing.allocator;
     const Dwarf = @import("../Dwarf.zig");
-    var dwarf = try Dwarf.build(allocator, "roc test", &.{"main"}, &.{}, &.{}, 4);
+    var dwarf = try Dwarf.build(allocator, "roc test", .eight, &.{"main"}, &.{}, &.{}, 4);
     defer dwarf.deinit(allocator);
     var writer = try MachOWriter.init(allocator, .aarch64);
     defer writer.deinit();

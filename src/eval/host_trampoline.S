@@ -4,16 +4,18 @@
  * It is shipped as an assembly source so the real assembler emits it ahead of time: inline
  * assembly cannot encode SSE memory operands, and Zig drops a non-root module's file-scope
  * global assembly from the object. The control block arrives in the C-ABI first integer
- * argument register (x0 / rdi). `Call`'s extern layout fixes the byte offsets (8 bytes per
- * field): target@0 gp@8 sse@16 stack@24 stack_size@32 sret@40 res_gp@48 res_sse@56.
+ * argument register (x0 / rdi / r0). `Call`'s extern layout fixes the byte offsets: on the
+ * 64-bit hosts each field takes 8 bytes (target@0 gp@8 sse@16 stack@24 stack_size@32
+ * sret@40 res_gp@48 res_sse@56), and on 32-bit Arm 4 bytes (target@0 gp@4 sse@8 stack@12
+ * stack_size@16 sret@20 res_gp@24 res_sse@28).
  *
  * The symbol is the C name of the Zig `extern`: underscore-prefixed on Mach-O and bare
  * elsewhere, so an archive defines exactly the one name its object format's C code reaches.
  *
- * Unwinders walk through the trampoline by its unwind entry: DWARF call frame information
- * (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows. After its
- * prologue the frame register holds the canonical frame address's base, so the stack
- * pointer may move freely below it. */
+ * Unwinders walk through the 64-bit trampolines by their unwind entry: DWARF call frame
+ * information (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows.
+ * After its prologue the frame register holds the canonical frame address's base, so the
+ * stack pointer may move freely below it. The 32-bit Arm trampoline has no unwind entry. */
 
 #if defined(__APPLE__)
 #define TRAMPOLINE _rocCallTrampoline
@@ -216,5 +218,56 @@ TRAMPOLINE:
 	ret
 	.cfi_endproc
 #endif
+
+#elif defined(__arm__)
+
+/* AAPCS32, hard float. The integer image holds one 8-byte entry per register; r0-r3 take
+ * the low word of entries 0-3. The float image is s0-s15 in order (d0-d7), as the
+ * classifier numbers float pieces by their first S register. An indirect result's pointer
+ * is already in the integer image's first entry, so the sret field is unused here. The
+ * result image receives r0 and r1 in the low words of its first two entries, and d0-d3. */
+
+	.syntax unified
+	.arm
+	.global rocCallTrampoline
+	.type rocCallTrampoline, %function
+	.p2align 2
+rocCallTrampoline:
+	/* r4 and r5 are callee-saved scratch (r5 holds the stack size); r11 points at the saved
+	 * r11 and lr. */
+	push {r4, r5, r11, lr}
+	add r11, sp, #8
+	mov r4, r0
+	ldr r5, [r4, #16]
+	cmp r5, #0
+	beq 2f
+	/* The stack image's size is a multiple of 16, so sp stays 8-byte aligned. */
+	sub sp, sp, r5
+	ldr r1, [r4, #12]
+	mov r2, #0
+1:
+	ldr r3, [r1, r2]
+	str r3, [sp, r2]
+	add r2, r2, #4
+	cmp r2, r5
+	blo 1b
+2:
+	ldr r1, [r4, #8]
+	vldmia r1, {d0-d7}
+	ldr r1, [r4, #4]
+	ldr r0, [r1, #0]
+	ldr r2, [r1, #16]
+	ldr r3, [r1, #24]
+	ldr r1, [r1, #8]
+	ldr r12, [r4, #0]
+	blx r12
+	ldr r2, [r4, #24]
+	str r0, [r2, #0]
+	str r1, [r2, #8]
+	ldr r2, [r4, #28]
+	vstmia r2, {d0-d3}
+	sub sp, r11, #8
+	pop {r4, r5, r11, pc}
+	.size rocCallTrampoline, . - rocCallTrampoline
 
 #endif

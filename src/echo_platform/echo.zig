@@ -15,6 +15,7 @@ const reporting = @import("reporting");
 const runner = @import("runner.zig");
 
 const WasmFilesystem = @import("WasmFilesystem.zig");
+const shim_io = @import("shim_io");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = runner.Diagnostics;
@@ -30,6 +31,7 @@ pub const roc_compressed_builtins = @import("compressed_builtins");
 pub const std_options: std.Options = .{
     .log_level = .warn,
     .logFn = logFn,
+    .page_size_max = shim_io.page_size_max,
 };
 
 fn logFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime format: []const u8, args: anytype) void {

@@ -245,7 +245,7 @@ pub fn devCapturePrefix(roots: CheckedLirRoots, opt: OptLevel, target: RocTarget
         },
         .linked_output, .test_plan => {},
     }
-    return if (backend.dev.isa.isaOfOrNull(target) != null) @import("builtins").erased_callable.hot_reload_capture_prefix_size else 0;
+    return if (backend.dev.isa.isaOfOrNull(target) != null) backend.dev.hotReloadCapturePrefix(target) else 0;
 }
 
 /// The lowering of the module objects compile-time evaluation links against

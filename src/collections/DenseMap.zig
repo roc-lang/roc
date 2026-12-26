@@ -969,7 +969,7 @@ test "DenseMap holds an allocator, a chunk-pointer array and its base, the place
     // Compiler passes keep many maps in one frame, and Debug builds copy them
     // often, so every word here costs stack in every such frame.
     const lists = 2 * @sizeOf(std.ArrayList(usize));
-    const words = 5 * @sizeOf(usize);
+    const words = 4 * @sizeOf(usize) + 2 * @sizeOf(u32);
     try std.testing.expectEqual(@sizeOf(Allocator) + lists + words, @sizeOf(DenseMap(u32, u32)));
 }
 

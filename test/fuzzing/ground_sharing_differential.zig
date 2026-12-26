@@ -29,6 +29,7 @@ const compile = @import("compile");
 const eval = @import("eval");
 const parse = @import("parse");
 const reporting = @import("reporting");
+const shim_io = @import("shim_io");
 const types = @import("types");
 const BuildWrapperGenerator = @import("BuildWrapperGenerator.zig");
 const CompileConfig = @import("CompileConfig.zig");
@@ -43,6 +44,12 @@ const CoreCtx = compile.CoreCtx;
 const ModuleEnv = can.ModuleEnv;
 const Report = reporting.Report;
 const SExprTree = base.SExprTree;
+
+/// Lets a 32-bit Arm build ask the kernel its page size (see
+/// `shim_io.page_size_max`).
+pub const std_options: std.Options = .{
+    .page_size_max = shim_io.page_size_max,
+};
 
 /// Lets this program turn sharing off (`types.ground_sharing`).
 pub const roc_switchable_ground_sharing = true;

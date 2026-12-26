@@ -14,6 +14,7 @@ const lir = @import("lir");
 const static_data = @import("static_data");
 const Value = @import("value.zig").Value;
 const frozen_graph = @import("frozen_graph.zig");
+const TargetUsize = base.target.TargetUsize;
 const Allocator = std.mem.Allocator;
 const Program = lir.Program;
 const ConstImageView = @import("check").ConstStore.ConstImageView;
@@ -73,6 +74,7 @@ pub fn freezeRootIntoSlot(
     var builder = Builder{
         .graph = .{ .allocator = arena.allocator(), .output = allocator, .program = program, .slot = slot },
         .callables = callables,
+        .source_width = TargetUsize.native,
     };
     defer builder.graph.deinit();
     const root_symbol = try builder.graph.addNode(
@@ -205,7 +207,7 @@ pub fn imageRoot(
     // An in-process evaluation runs at the host's pointer width; the image
     // is written at the 64-bit layout whatever that width is.
     if (std.debug.runtime_safety and graph.program.layouts.targetUsize().size() != word_size) invariant("an image's source evaluation is not at the host's width");
-    var builder = ImageBuilder{ .graph = graph.*, .callables = .{} };
+    var builder = ImageBuilder{ .graph = graph.*, .callables = .{}, .source_width = TargetUsize.native };
     defer graph.* = builder.graph;
     defer builder.jobs.deinit(builder.graph.allocator);
     const dest = try builder.graph.root(builder.graph.size(root.ret_layout), builder.graph.alignment(root.ret_layout));
@@ -214,11 +216,12 @@ pub fn imageRoot(
     return try builder.graph.finish();
 }
 
-/// Write `value`, in memory at the host's width, as part `plan` at
-/// `layout_idx` of an image `graph` is building, at `dest`: the copying pass
-/// `imageRoot` runs over a root's parts.
-pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layout.Idx, value: Value, dest: Destination) Error!void {
-    var builder = ImageBuilder{ .graph = graph.*, .callables = .{} };
+/// Write `value` as part `plan` at `layout_idx` of an image `graph` is
+/// building, at `dest`: the copying pass `imageRoot` runs over a root's
+/// parts. `value` is in memory at `source_width`: the host's width for a
+/// value an evaluation left, the 64-bit layout for a stored image.
+pub fn imagePart(graph: *ImageGraph, plan: Program.ConstPlanId, layout_idx: layout.Idx, value: Value, source_width: TargetUsize, dest: Destination) Error!void {
+    var builder = ImageBuilder{ .graph = graph.*, .callables = .{}, .source_width = source_width };
     defer graph.* = builder.graph;
     defer builder.jobs.deinit(builder.graph.allocator);
     try builder.enqueue(plan, layout_idx, value, dest, .value);
@@ -274,7 +277,7 @@ const StoredShapeWriter = struct {
 
     fn visit(self: *StoredShapeWriter, job: StoredShapeJob) Error!void {
         if (job.source.plan == job.stored.plan and job.source.ret_layout == job.stored.ret_layout) {
-            return imagePart(self.graph, job.stored.plan, job.stored.ret_layout, job.value, job.dest);
+            return imagePart(self.graph, job.stored.plan, job.stored.ret_layout, job.value, TargetUsize.native, job.dest);
         }
         // A stored zero-sized part, such as a union narrowed to one tag
         // without payloads, has no bytes to write.
@@ -352,7 +355,7 @@ const StoredShapeWriter = struct {
             // scalar or string part keeps its layout.
             .scalar, .str => {
                 if (job.source.ret_layout != job.stored.ret_layout) invariant("a stored scalar or string was evaluated at another layout");
-                try imagePart(self.graph, job.stored.plan, job.stored.ret_layout, job.value, job.dest);
+                try imagePart(self.graph, job.stored.plan, job.stored.ret_layout, job.value, TargetUsize.native, job.dest);
             },
             .zst => {},
             .pending, .layout_only => invariant("an incomplete const plan reached a stored image"),
@@ -582,7 +585,25 @@ fn BuilderOf(comptime GraphT: type) type {
         const Self = @This();
         graph: GraphT,
         callables: CallableResolver,
+        /// The width of the memory the source value is in: the host's for a
+        /// value an evaluation left, the 64-bit layout for a stored image
+        /// being copied. Each part is read at this width and written at the
+        /// graph's.
+        source_width: TargetUsize,
         jobs: std.ArrayList(Job) = .empty,
+
+        /// The word at `source`, at the source's width.
+        fn sourceWord(self: *const Self, source: Value) u64 {
+            return switch (self.source_width) {
+                .u32 => std.mem.readInt(u32, source.readBytes(4)[0..4], .little),
+                .u64 => std.mem.readInt(u64, source.readBytes(8)[0..8], .little),
+            };
+        }
+
+        /// The pointer word at `source`, an address in this host's memory.
+        fn sourceAddress(self: *const Self, source: Value) usize {
+            return @intCast(self.sourceWord(source));
+        }
 
         /// Visit a value once the values enqueued before it are visited. A
         /// scalar reserves nothing, so it is copied at once.
@@ -601,10 +622,10 @@ fn BuilderOf(comptime GraphT: type) type {
                     try self.visit(job);
                     continue;
                 }
-                // An item's size where it was evaluated and where it is
-                // written: they differ for an image written from a 32-bit
-                // evaluation.
-                const source_size = self.graph.program.layouts.layoutSize(self.graph.program.layouts.getLayout(job.layout_idx));
+                // An item's size where it was read and where it is written:
+                // they differ only when a 32-bit evaluation is written to an
+                // image.
+                const source_size = self.graph.program.layouts.sizeAt(self.graph.program.layouts.getLayout(job.layout_idx), self.source_width);
                 const dest_size = self.graph.size(job.layout_idx);
                 for (0..job.count) |index| {
                     var item = job;
@@ -617,7 +638,7 @@ fn BuilderOf(comptime GraphT: type) type {
         }
 
         fn boxed(self: *Self, job: Job, child_plan: Program.ConstPlanId, child_layout: layout.Idx) Allocator.Error!void {
-            const address = job.source.read(usize);
+            const address = self.sourceAddress(job.source);
             if (address == 0) invariant("nonzero-sized boxed root value had a null payload");
             const child_value = Value{ .ptr = @ptrFromInt(address) };
             const result = try self.graph.reserveAllocation(.{
@@ -723,64 +744,83 @@ fn BuilderOf(comptime GraphT: type) type {
         }
 
         fn string(self: *Self, job: Job) Allocator.Error!void {
-            const str = job.source.read(builtins.str.RocStr);
-            const slice = str.asSlice();
+            const RocStr = builtins.str.RocStr;
+            const source_word: u32 = self.source_width.size();
             // The descriptor keeps the capacity the string was evaluated with;
             // the allocation holds the bytes alone. A string held inline has no
             // capacity of its own beyond its bytes, and a seamless slice's is its
             // window, so either is inline again whenever its bytes fit the
             // destination's descriptor.
-            const capacity = if (str.isSmallStr()) slice.len else str.getCapacity();
-            const descriptor_size = builtins.str.RocStr.word_count * self.graph.word();
-            if (capacity < descriptor_size) {
+            const source_descriptor = job.source.readBytes(RocStr.word_count * source_word);
+            const flag_byte = source_descriptor[RocStr.targetFlagByteOffset(source_word)];
+            const decoded: struct { slice: []const u8, capacity: u64 } = if (flag_byte & RocStr.small_str_flag != 0) small: {
+                const inline_bytes = source_descriptor[0..RocStr.smallStrLenFromFlagByte(flag_byte)];
+                break :small .{ .slice = inline_bytes, .capacity = inline_bytes.len };
+            } else big: {
+                const bytes_word = self.sourceAddress(job.source.offset(RocStr.targetFieldOffset(.bytes, source_word)));
+                const capacity_word = self.sourceWord(job.source.offset(RocStr.targetFieldOffset(.capacity_or_alloc_ptr, source_word)));
+                const length: usize = @intCast(self.sourceWord(job.source.offset(RocStr.targetFieldOffset(.length, source_word))));
+                break :big .{
+                    .slice = if (bytes_word == 0) "" else @as([*]const u8, @ptrFromInt(bytes_word))[0..length],
+                    .capacity = if (capacity_word & builtins.list.SEAMLESS_SLICE_TAG != 0) length else RocStr.decodeCapacityForWidth(capacity_word),
+                };
+            };
+            const descriptor_size = RocStr.word_count * self.graph.word();
+            if (decoded.capacity < descriptor_size) {
                 const descriptor = self.graph.bytes(job.dest, descriptor_size);
-                @memcpy(descriptor[0..slice.len], slice);
-                descriptor[descriptor_size - 1] = builtins.str.RocStr.smallStrFlagByte(slice.len);
-                if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(if (str.isSmallStr()) @intFromPtr(job.source.ptr) else @intFromPtr(slice.ptr), job.dest, slice.len);
+                @memcpy(descriptor[0..decoded.slice.len], decoded.slice);
+                descriptor[descriptor_size - 1] = RocStr.smallStrFlagByte(decoded.slice.len);
+                if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(if (flag_byte & RocStr.small_str_flag != 0) @intFromPtr(job.source.ptr) else @intFromPtr(decoded.slice.ptr), job.dest, decoded.slice.len);
                 return;
             }
             const result = try self.graph.reserveAllocation(.{
-                .address = @intFromPtr(slice.ptr),
+                .address = @intFromPtr(decoded.slice.ptr),
                 .plan = job.plan,
                 .layout_idx = job.layout_idx,
-                .extent = .of(.string, slice.len),
-            }, slice.len, 1, false, null);
-            if (result.fresh) @memcpy(self.graph.bytes(result.dest, slice.len), slice);
-            if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(slice.ptr), result.dest, slice.len);
+                .extent = .of(.string, decoded.slice.len),
+            }, decoded.slice.len, 1, false, null);
+            if (result.fresh) @memcpy(self.graph.bytes(result.dest, decoded.slice.len), decoded.slice);
+            if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(decoded.slice.ptr), result.dest, decoded.slice.len);
             try self.graph.relocate(job.dest, result.dest);
             // `RocStr`'s words: bytes, capacity, length.
-            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), builtins.str.RocStr.encodeCapacityForWidth(capacity));
-            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), slice.len);
+            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), RocStr.encodeCapacityForWidth(decoded.capacity));
+            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), decoded.slice.len);
         }
 
         fn list(self: *Self, job: Job, element: Program.ConstPlanId) Allocator.Error!void {
             const physical = self.graph.program.layouts.getLayout(job.layout_idx);
             if (physical.tag != .list and physical.tag != .list_of_zst) invariant("list export plan had non-list layout");
-            const list_value = job.source.read(builtins.list.RocList);
+            const RocList = builtins.list.RocList;
+            const source_word: u32 = self.source_width.size();
+            const bytes_word = self.sourceAddress(job.source.offset(RocList.targetFieldOffset(.bytes, source_word)));
+            const length: usize = @intCast(self.sourceWord(job.source.offset(RocList.targetFieldOffset(.length, source_word))));
+            const capacity_word = self.sourceWord(job.source.offset(RocList.targetFieldOffset(.capacity_or_alloc_ptr, source_word)));
             // `RocList`'s words: bytes, length, capacity.
-            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), list_value.len());
+            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), length);
             // The descriptor keeps the capacity the list was evaluated with; the
             // allocation holds the items alone. A list of zero-sized items holds
-            // no allocation, so its capacity is a count alone.
-            const capacity = list_value.getCapacity();
-            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), builtins.list.RocList.encodeCapacityForWidth(capacity));
+            // no allocation, so its capacity is a count alone. A seamless
+            // slice's capacity is its window.
+            const capacity = if (capacity_word & builtins.list.SEAMLESS_SLICE_TAG != 0) length else RocList.decodeCapacityForWidth(capacity_word);
+            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), RocList.encodeCapacityForWidth(capacity));
             if (physical.tag == .list_of_zst or capacity == 0) return;
-            const ptr = list_value.bytes orelse invariant("a native list with capacity had a null pointer");
+            if (bytes_word == 0) invariant("a native list with capacity had a null pointer");
+            const ptr: [*]u8 = @ptrFromInt(bytes_word);
             const element_layout = physical.getIdx();
             const element_size = self.graph.size(element_layout);
             const result = try self.graph.reserveAllocation(.{
                 .address = @intFromPtr(ptr),
                 .plan = element,
                 .layout_idx = element_layout,
-                .extent = .of(.list, list_value.len()),
-            }, element_size * list_value.len(), self.graph.alignment(element_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(element_layout)), list_value.len());
+                .extent = .of(.list, length),
+            }, element_size * length, self.graph.alignment(element_layout), self.graph.program.layouts.layoutContainsRefcounted(self.graph.program.layouts.getLayout(element_layout)), length);
             try self.graph.relocate(job.dest, result.dest);
             if (!result.fresh) return;
-            if (@hasDecl(GraphT, "is_image") and element_size == 1 and self.isScalarPlan(element)) try self.graph.copyFile(@intFromPtr(ptr), result.dest, list_value.len());
+            if (@hasDecl(GraphT, "is_image") and element_size == 1 and self.isScalarPlan(element)) try self.graph.copyFile(@intFromPtr(ptr), result.dest, length);
             // A list of scalars holds no pointer and nothing to visit: its items
             // are one run of bytes.
-            if (self.isScalarPlan(element)) return self.scalars(element_layout, .{ .ptr = ptr }, result.dest, list_value.len());
-            try self.jobs.append(self.graph.allocator, .{ .plan = element, .layout_idx = element_layout, .source = .{ .ptr = ptr }, .dest = result.dest, .storage = .value, .count = list_value.len() });
+            if (self.isScalarPlan(element)) return self.scalars(element_layout, .{ .ptr = ptr }, result.dest, length);
+            try self.jobs.append(self.graph.allocator, .{ .plan = element, .layout_idx = element_layout, .source = .{ .ptr = ptr }, .dest = result.dest, .storage = .value, .count = length });
         }
 
         fn children(self: *Self, plans: []const Program.ConstPlanId, idx: layout.Idx, source: Value, dest: Destination, tag_payload: bool) Allocator.Error!void {
@@ -791,7 +831,7 @@ fn BuilderOf(comptime GraphT: type) type {
             const layouts = &self.graph.program.layouts;
             for (plans, 0..) |plan, original_index| {
                 const child_layout = layouts.getStructFieldLayoutByOriginalIndex(physical.getStruct().idx, @intCast(original_index));
-                const source_offset = layouts.getStructFieldOffsetByOriginalIndex(physical.getStruct().idx, @intCast(original_index));
+                const source_offset = layouts.getStructFieldOffsetByOriginalIndexAt(physical.getStruct().idx, @intCast(original_index), self.source_width);
                 const dest_offset = layouts.getStructFieldOffsetByOriginalIndexAt(physical.getStruct().idx, @intCast(original_index), self.graph.width());
                 try self.enqueue(plan, child_layout, source.offset(source_offset), dest.offsetBy(dest_offset), .value);
             }
@@ -802,7 +842,7 @@ fn BuilderOf(comptime GraphT: type) type {
             if (physical.tag == .zst) return 0;
             if (physical.tag != .tag_union) invariant("native tag export had non-tag layout");
             const data = self.graph.program.layouts.getTagUnionData(physical.getTagUnion().idx);
-            const discriminant = data.readDiscriminant(job.source.ptr, self.graph.program.layouts.targetUsize());
+            const discriminant = data.readDiscriminant(job.source.ptr, self.source_width);
             data.writeDiscriminant(self.graph.bytes(job.dest, self.graph.size(job.layout_idx)).ptr, discriminant, self.graph.width());
             return @intCast(discriminant);
         }
@@ -822,8 +862,9 @@ fn BuilderOf(comptime GraphT: type) type {
             if (physical.tag == .struct_) {
                 for (slots) |slot| {
                     const child_layout = self.graph.program.layouts.getStructFieldLayoutByOriginalIndex(physical.getStruct().idx, slot.slot);
-                    const offset = self.graph.program.layouts.getStructFieldOffsetByOriginalIndex(physical.getStruct().idx, slot.slot);
-                    try self.enqueue(slot.plan, child_layout, source.offset(offset), dest.offsetBy(offset), slot.storage);
+                    const source_offset = self.graph.program.layouts.getStructFieldOffsetByOriginalIndexAt(physical.getStruct().idx, slot.slot, self.source_width);
+                    const dest_offset = self.graph.program.layouts.getStructFieldOffsetByOriginalIndexAt(physical.getStruct().idx, slot.slot, self.graph.width());
+                    try self.enqueue(slot.plan, child_layout, source.offset(source_offset), dest.offsetBy(dest_offset), slot.storage);
                 }
             } else if (slots.len == 1) {
                 try self.enqueue(slots[0].plan, idx, source, dest, slots[0].storage);
@@ -831,7 +872,7 @@ fn BuilderOf(comptime GraphT: type) type {
         }
 
         fn erased(self: *Self, job: Job, set_id: Program.ErasedFnsId) Error!void {
-            const address = job.source.read(usize);
+            const address = self.sourceAddress(job.source);
             if (address == 0) invariant("native erased callable had a null payload");
             const resolved = try self.callables.resolve(self.callables.context, @ptrFromInt(address));
             const set = self.graph.program.erased_fns.items[@backingInt(set_id)];

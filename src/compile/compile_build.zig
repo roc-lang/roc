@@ -601,6 +601,13 @@ pub const BuildEnv = struct {
         self.target = target;
     }
 
+    /// `roc build` knows its strategy only once the platform's target is
+    /// selected, which needs discovery first, so it sets it here.
+    pub fn setSpecializationStrategy(self: *BuildEnv, strategy: base.SpecializationStrategy) void {
+        std.debug.assert(self.coordinator == null);
+        self.specialization_strategy = strategy;
+    }
+
     pub fn setValidateTargetFilesForSelectedTarget(self: *BuildEnv, enabled: bool) void {
         self.validate_target_files_for_selected_target = enabled;
     }

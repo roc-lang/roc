@@ -47,7 +47,8 @@ pub const Error = error{OutOfMemory};
 /// The entry a run calls on the evaluation stack.
 pub const Entry = *const fn (context: *anyopaque) callconv(.c) void;
 
-const switches_stack_pointer = builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64;
+/// Whether `Posix.switchStackImpl` has a version for this CPU.
+const switches_stack_pointer = builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .arm;
 
 const os_kind: enum { posix, windows, unsupported } = if ((builtin.os.tag == .linux or builtin.os.tag == .macos) and switches_stack_pointer)
     .posix
@@ -203,8 +204,22 @@ const Posix = struct {
                 \\ldp x29, x30, [sp], #32
                 \\ret
             );
+        } else if (comptime builtin.cpu.arch == .arm) {
+            // R5 is saved only to keep the push an even number of words, as
+            // LLVM's prologues do; nothing here uses it. R11 points at the
+            // saved R11 and LR, the frame record LLVM builds, so a backtrace
+            // continues across the switch.
+            asm volatile (
+                \\push {r4, r5, r11, lr}
+                \\add r11, sp, #8
+                \\mov r4, sp
+                \\mov sp, r2
+                \\blx r1
+                \\mov sp, r4
+                \\pop {r4, r5, r11, pc}
+            );
         } else {
-            @compileError("the evaluation stack switch supports only x86_64 and aarch64");
+            @compileError("the evaluation stack switch supports only x86_64, aarch64 and arm");
         }
     }
 };

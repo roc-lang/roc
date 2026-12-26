@@ -154,6 +154,7 @@ test {
     std.testing.refAllDecls(SmallBlockAllocator);
     std.testing.refAllDecls(cpu_count);
     std.testing.refAllDecls(dev_diagnostics);
+    std.testing.refAllDecls(process_memory);
     std.testing.refAllDecls(TypeDigestHasher);
     std.testing.refAllDecls(recursive_digest);
     std.testing.refAllDecls(@import("sha256.zig"));

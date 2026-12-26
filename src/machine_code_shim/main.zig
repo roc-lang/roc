@@ -16,6 +16,12 @@ const ipc = @import("ipc");
 const sljmp = @import("sljmp");
 const shim_host_abi = @import("shim_host_abi");
 const shim_io = @import("shim_io");
+/// The shim's own compiler-rt helpers, which the build supplies on Linux x86
+/// and arm (`shimNeedsPrivateCompilerRt` in build.zig).
+const private_compiler_rt = if (builtin.os.tag == .linux and (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
+    @import("private_compiler_rt")
+else
+    struct {};
 
 /// This archive runs inside user programs; compiler profiling must not add
 /// Tracy client dependencies to its sealed symbol contract.
@@ -23,17 +29,7 @@ pub const roc_disable_tracy = true;
 /// The platform host this shim is linked into defines the runtime symbols.
 pub const roc_host_role: builtins.host_abi.HostRole = .platform;
 
-/// Freestanding Linux has no TLS startup, including the TLS used by Zig's
-/// default panic handler. Its fatal errors use the existing host crash ABI.
-pub const panic = std.debug.FullPanic(if (builtin.os.tag == .linux and !builtin.link_libc)
-    panicThroughHost
-else
-    std.debug.defaultPanic);
-
-fn panicThroughHost(message: []const u8, _: ?usize) noreturn {
-    builtins.host_abi.extern_host.roc_crashed(message.ptr, message.len);
-    @trap();
-}
+pub const panic = shim_host_abi.panic;
 
 /// Route std.debug.print / std.debug.panic through the minimal shim_io vtable so
 /// the shim archive does not pull in `std.Io.Threaded`.
@@ -428,11 +424,13 @@ fn loadDevProgram(
         const shim_function_addr = resolveShimFunction(name);
         const encoding = try record.relocationKind();
         const data_kind: ?@FieldType(@FieldType(backend.Relocation, "linked_data"), "kind") = switch (encoding) {
-            .linked_function_x86_call_rel32, .linked_function_aarch64_call26 => null,
+            .linked_function_x86_call_rel32, .linked_function_aarch64_call26, .linked_function_arm32_call => null,
             .linked_data_abs64 => .abs64,
             .linked_data_rel32 => .rel32,
             .linked_data_page21 => .page21,
             .linked_data_pageoff12 => .pageoff12,
+            .linked_data_arm32_movw_prel => .arm32_movw_prel,
+            .linked_data_arm32_movt_prel => .arm32_movt_prel,
         };
         if (data_kind) |kind| {
             if (shim_function_addr) |target_addr| {
@@ -453,7 +451,14 @@ fn loadDevProgram(
                     .kind = switch (encoding) {
                         .linked_function_x86_call_rel32 => .x86_call_rel32,
                         .linked_function_aarch64_call26 => .aarch64_call26,
-                        .linked_data_abs64, .linked_data_rel32, .linked_data_page21, .linked_data_pageoff12 => unreachable, // data encodings were handled above
+                        .linked_function_arm32_call => .arm32_call,
+                        .linked_data_abs64,
+                        .linked_data_rel32,
+                        .linked_data_page21,
+                        .linked_data_pageoff12,
+                        .linked_data_arm32_movw_prel,
+                        .linked_data_arm32_movt_prel,
+                        => unreachable, // data encodings were handled above
                     },
                 },
             };
@@ -702,18 +707,18 @@ fn protectDataPages(
     try ipc.platform.protectMappedMemory(view.data.ptr, protected_len, protection);
 }
 
-const HostArch = enum { x86, x86_64, aarch64, other };
+const HostArch = enum { x86, x86_64, aarch64, arm32, other };
 
 fn hostArch() HostArch {
     return switch (builtin.cpu.arch) {
         .x86 => .x86,
         .x86_64 => .x86_64,
         .aarch64, .aarch64_be => .aarch64,
+        .arm => .arm32,
         .alpha,
         .amdgcn,
         .arc,
         .arceb,
-        .arm,
         .armeb,
         .avr,
         .bpfeb,
@@ -796,7 +801,21 @@ fn resolveShimFunction(name: []const u8) ?usize {
     if (resolveRuntimeSymbol(name)) |address| return address;
     if (resolveHostedSymbol(name)) |address| return address;
     if (resolvePackageSymbol(name)) |address| return address;
+    if (resolveAeabiSymbol(name)) |address| return address;
     return resolveSystemSymbol(name);
+}
+
+/// An `__aeabi_*` function arm32 dev code divides and converts 64-bit
+/// integers with (`native_runtime_libcalls.arm_eabi_routines`), bound to the
+/// shim's private compiler-rt rather than to a name the platform host would
+/// have to supply. Only an arm32 Linux shim runs code that calls them.
+fn resolveAeabiSymbol(name: []const u8) ?usize {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .arm)) return null;
+    for (builtins.native_runtime_libcalls.arm_eabi_routines) |routine| {
+        if (std.mem.eql(u8, name, routine)) return private_compiler_rt.resolve(routine) orelse
+            invariant("machine-code shim invariant violated: the private compiler-rt does not define {s}", .{routine});
+    }
+    return null;
 }
 
 /// A function of the system libraries the support image's builtins call,
@@ -886,6 +905,9 @@ const x86_64_jump_stub_size = 13;
 /// Bytes emitted for one host jump stub on aarch64 (four `movk`/`movz x16`
 /// instructions followed by `br x16`).
 const aarch64_jump_stub_size = 20;
+/// Bytes emitted for one host jump stub on arm32 (`ldr pc, [pc, #-4]`
+/// followed by the target address).
+const arm32_jump_stub_size = 8;
 
 comptime {
     // `RunImage` reserves `max_jump_stub_size` bytes per stub in the shared image;
@@ -894,12 +916,14 @@ comptime {
     // (owned here) and the reservation (owned by `RunImage`).
     std.debug.assert(x86_64_jump_stub_size <= RunImage.max_jump_stub_size);
     std.debug.assert(aarch64_jump_stub_size <= RunImage.max_jump_stub_size);
+    std.debug.assert(arm32_jump_stub_size <= RunImage.max_jump_stub_size);
 }
 
 fn jumpStubSize() JumpStubError!usize {
     return switch (hostArch()) {
         .x86_64 => x86_64_jump_stub_size,
         .aarch64 => aarch64_jump_stub_size,
+        .arm32 => arm32_jump_stub_size,
         .x86, .other => error.UnsupportedPlatform,
     };
 }
@@ -923,6 +947,14 @@ fn writeJumpStub(buf: []u8, target_addr: usize) JumpStubError!void {
             std.mem.writeInt(u32, buf[8..][0..4], movkX16(@truncate(addr >> 32), 32), .little);
             std.mem.writeInt(u32, buf[12..][0..4], movkX16(@truncate(addr >> 48), 48), .little);
             std.mem.writeInt(u32, buf[16..][0..4], 0xD61F_0200, .little); // br x16
+        },
+        .arm32 => {
+            if (buf.len < arm32_jump_stub_size) return error.InvalidDevRunImage;
+            // pc reads as the load's address + 8, so `ldr pc, [pc, #-4]`
+            // loads the word after it, and a load into pc may switch to
+            // Thumb code.
+            std.mem.writeInt(u32, buf[0..][0..4], 0xE51F_F004, .little);
+            std.mem.writeInt(u32, buf[4..][0..4], @intCast(target_addr), .little);
         },
         .x86, .other => return error.UnsupportedPlatform,
     }
@@ -1250,7 +1282,7 @@ fn shimDefaultMain(argc: usize, argv: [*][*:0]const u8) callconv(.c) usize {
     stack_probe.retain();
     if (!builtin.is_test and builtin.os.tag == .linux and
         (builtin.cpu.arch == .x86 or builtin.cpu.arch.isArm()))
-        @import("private_compiler_rt").retain();
+        private_compiler_rt.retain();
     const ops = shim_host_abi.getOps();
     const app_args = if (argc > 1) argv[1..argc] else argv[0..0];
     var cli_args_list = shim_host_abi.buildDefaultRunCliArgs(app_args, allocator()) catch {
@@ -1268,6 +1300,7 @@ test "loaded dev program borrows direct shared image metadata" {
     const code: []const u8 = switch (hostArch()) {
         .x86_64 => &[_]u8{0xC3},
         .aarch64 => &[_]u8{ 0xC0, 0x03, 0x5F, 0xD6 },
+        .arm32 => &[_]u8{ 0x1E, 0xFF, 0x2F, 0xE1 }, // bx lr
         .x86, .other => return error.SkipZigTest,
     };
 
@@ -1303,6 +1336,39 @@ test "loaded dev program borrows direct shared image metadata" {
     try std.testing.expect(program.code.ptr == view.code.ptr);
     try std.testing.expectEqual(@as(u32, 0), program.entrypoints[0].ordinal);
     try std.testing.expectEqual(@as(u64, 0), program.entrypoints[0].code_offset);
+}
+
+test "a jump stub jumps to its target" {
+    const stub_size = jumpStubSize() catch return error.SkipZigTest;
+    const Target = struct {
+        fn answer() callconv(.c) u32 {
+            return 42;
+        }
+    };
+    var executable = try backend.ExecutableMemory.initWritable(stub_size, stub_size, 0);
+    defer executable.deinit();
+    try writeJumpStub(executable.memory[0..stub_size], @intFromPtr(&Target.answer));
+    try executable.finishWrite();
+
+    const stub: *const fn () callconv(.c) u32 = @ptrCast(@alignCast(executable.codePtr()));
+    try std.testing.expectEqual(@as(u32, 42), stub());
+}
+
+test "an arm32 shim binds the __aeabi functions arm32 code divides and converts with" {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .arm)) return error.SkipZigTest;
+    for (builtins.native_runtime_libcalls.arm_eabi_routines) |routine| {
+        try std.testing.expect(resolveShimFunction(routine) != null);
+    }
+    // The quotient comes back in r0 and the remainder in r1: as a C
+    // function, one 64-bit result with the quotient in its low word.
+    const uidivmod: *const fn (u32, u32) callconv(.c) u64 = @ptrFromInt(resolveShimFunction("__aeabi_uidivmod").?);
+    const result = uidivmod(47, 5);
+    try std.testing.expectEqual(@as(u32, 9), @as(u32, @truncate(result)));
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @truncate(result >> 32)));
+    // A conversion returns its F64 in r0:r1 (the base procedure call
+    // standard), not in d0: read it as the 64-bit integer C returns there.
+    const l2d: *const fn (i64) callconv(.c) u64 = @ptrFromInt(resolveShimFunction("__aeabi_l2d").?);
+    try std.testing.expectEqual(@as(f64, -4294967296.0), @as(f64, @bitCast(l2d(-(1 << 32)))));
 }
 
 test "data relocations patch data pointers" {

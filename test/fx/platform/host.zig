@@ -51,6 +51,8 @@ pub const std_options: std.Options = .{
     // which isn't available when the host static archive is linked into a roc-compiled
     // program. Disabling stack tracing avoids pulling that code in.
     .allow_stack_tracing = false,
+    .queryPageSize = shim_io.queryPageSize,
+    .page_size_max = shim_io.page_size_max,
 };
 
 /// Override the default panic handler to avoid secondary crashes in stack trace generation
@@ -737,15 +739,15 @@ fn hostedBuilderPrintValue(builder: BuilderArgs) callconv(.c) void {
     hostedStdoutLine(line3);
 }
 
-/// Hosted function: Host.get_greeting! (index 5 - sorted alphabetically)
-/// This tests hosted effects on opaque types with data (not just []).
-/// Takes Host { name: Str } as first argument, returns Str
-const HostRecord = extern struct { name: RocStr };
-
-fn hostedHostGetGreeting(host: HostRecord) callconv(.c) RocStr {
+/// Hosted function: Host.get_greeting!, which tests hosted effects on opaque
+/// types with data (not just []). Its argument is `Host := { name : Str }`, a
+/// struct holding a struct that starts at r1 on arm32, which host_greeting.c
+/// receives (Zig passes such an argument off the C ABI on arm32) and hands on
+/// here as the flat `Str`.
+fn hostedHostGreeting(name: RocStr) callconv(.c) RocStr {
     const ops = g_roc_ops.?;
-    const name_slice = host.name.asSlice();
-    defer host.name.decref(ops);
+    const name_slice = name.asSlice();
+    defer name.decref(ops);
 
     // Create the result string: "Hello, <name>!"
     var buf: [256]u8 = undefined;
@@ -789,8 +791,20 @@ fn hostedPaddedCheckSlot(slot: PaddedSlotArgs) callconv(.c) RocStr {
 }
 
 /// Hosted function: Padded.check_spaced!—`Spaced(U64)`, whose padding takes the
-/// size of a U64 with alignment one: first@0, _pad@4, second@12.
-const PaddedSpacedArgs = extern struct { first: u32, _pad: [2]u32, second: u32 };
+/// size of a U64 with alignment one: first@0, _pad0@4, _pad1@8, second@12.
+/// The padding is two `u32` fields, not a `[2]u32`: Zig 0.17.1 gives an extern
+/// struct with a field wider than 4 bytes 8-byte alignment in the arm32 C ABI,
+/// so it would read this argument from r2 instead of r1.
+const PaddedSpacedArgs = extern struct { first: u32, _pad0: u32, _pad1: u32, second: u32 };
+
+comptime {
+    // Lock in the byte offsets this test asserts against the Roc layout.
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "first") == 0);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "_pad0") == 4);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "_pad1") == 8);
+    std.debug.assert(@offsetOf(PaddedSpacedArgs, "second") == 12);
+    std.debug.assert(@sizeOf(PaddedSpacedArgs) == 16);
+}
 
 fn hostedPaddedCheckSpaced(spaced: PaddedSpacedArgs) callconv(.c) RocStr {
     const ops = g_roc_ops.?;
@@ -815,6 +829,79 @@ const PaddedMixedArgs = extern struct { z: f32, held: ?[*]u8 };
 
 fn hostedPaddedCheckMixed(mixed: PaddedMixedArgs) callconv(.c) PaddedMixedArgs {
     return .{ .z = mixed.z * 2, .held = mixed.held };
+}
+
+// Hosted functions for the call-shape battery (test/fx/abi_call_shapes.roc):
+// each C signature is one argument or result placement a native backend's
+// call lowering must get exactly right. Each folds its arguments with distinct
+// weights, so an argument read from the wrong place changes the result.
+
+/// `Abi.Triple`: three I32s in declared order.
+const AbiTriple = extern struct { a: i32, b: i32, c: i32 };
+
+fn hostedAbiI32I64(a: i32, b: i64) callconv(.c) i64 {
+    return b * 7 + a;
+}
+
+fn hostedAbiThreeI32I64(a: i32, b: i32, c: i32, d: i64) callconv(.c) i64 {
+    return @as(i64, a) + @as(i64, b) * 10 + @as(i64, c) * 100 + d * 1000;
+}
+
+fn hostedAbiTwoI32Triple(x: i32, y: i32, t: AbiTriple) callconv(.c) i64 {
+    return @as(i64, x) + @as(i64, y) * 10 + @as(i64, t.a) * 100 + @as(i64, t.b) * 1000 + @as(i64, t.c) * 10000;
+}
+
+fn hostedAbiF64F32F64(a: f64, b: f32, c: f64) callconv(.c) f64 {
+    return a + @as(f64, b) * 10 + c * 100;
+}
+
+fn hostedAbiF32F64F32(a: f32, b: f64, c: f32) callconv(.c) f64 {
+    return @as(f64, a) + b * 10 + @as(f64, c) * 100;
+}
+
+fn hostedAbiNineF64(a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) callconv(.c) f64 {
+    return a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5 + a6 * 6 + a7 * 7 + a8 * 8 + a9 * 9;
+}
+
+fn hostedAbiTripleFrom(n: i32) callconv(.c) AbiTriple {
+    return .{ .a = n, .b = n * 2, .c = n * 3 };
+}
+
+/// `Abi.Quad`: four F32s in declared order.
+const AbiQuad = extern struct { a: f32, b: f32, c: f32, d: f32 };
+
+fn hostedAbiQuadFrom(x: f32) callconv(.c) AbiQuad {
+    return .{ .a = x, .b = x * 2, .c = x * 3, .d = x * 4 };
+}
+
+fn hostedAbiF64Bits(x: f64) callconv(.c) i64 {
+    return @bitCast(x);
+}
+
+fn hostedAbiF64FromBits(bits: i64) callconv(.c) f64 {
+    return @bitCast(bits);
+}
+
+// Hosted function for the stack alignment test (test/fx/stack_alignment.roc):
+// a 16-aligned record result, which on arm32 reports whether Roc's result slot
+// is 16-aligned.
+
+/// Roc lays out a record holding a Dec 16-aligned on every target.
+const AbiWideSlot = extern struct { value: i128 align(16), aligned: bool };
+const dec_one = builtins.dec.RocDec.one_point_zero_i128;
+
+/// AAPCS32 passes the hidden result pointer in r0, as a first argument, so
+/// on arm32 the host takes it as one to see where Roc's result slot is. It
+/// writes through an 8-aligned pointer, so a misaligned slot is reported
+/// instead of faulting.
+const hostedAbiWideSlot = if (builtin.cpu.arch == .arm) hostedAbiWideSlotArm32 else hostedAbiWideSlotByValue;
+
+fn hostedAbiWideSlotArm32(result: *align(8) AbiWideSlot, n: i32) callconv(.c) void {
+    result.* = .{ .value = @as(i128, n) * dec_one, .aligned = @intFromPtr(result) % 16 == 0 };
+}
+
+fn hostedAbiWideSlotByValue(n: i32) callconv(.c) AbiWideSlot {
+    return .{ .value = @as(i128, n) * dec_one, .aligned = true };
 }
 
 const BoxedHostDropCounts = struct {
@@ -1193,7 +1280,14 @@ fn hostedHostCallBoxed(boxed: ?[*]u8, value: i64) callconv(.c) i64 {
     return consumeBoxedI64ToI64(g_roc_ops.?, boxed, value);
 }
 
-const TryU64Result = extern struct {
+/// Roc's `Try(U64, [HostErr(Str)])`. Roc puts the tag right after the
+/// largest payload, so on a 32-bit target the tag sits at 12, inside the 16
+/// bytes the payload union rounds up to there. That target spells the payload
+/// as bytes, as the Zig glue does for a 32-bit tag union.
+const TryU64Result = if (@sizeOf(usize) == 4) extern struct {
+    payload: [12]u8 align(8),
+    tag: u8,
+} else extern struct {
     payload: extern union {
         err: RocStr,
         ok: u64,
@@ -1201,11 +1295,29 @@ const TryU64Result = extern struct {
     tag: u8,
 };
 
+comptime {
+    // Lock in the size and tag offset of Roc's layout for each pointer width.
+    std.debug.assert(@sizeOf(TryU64Result) == if (@sizeOf(usize) == 4) 16 else 32);
+    std.debug.assert(@offsetOf(TryU64Result, "tag") == if (@sizeOf(usize) == 4) 12 else 24);
+}
+
+/// The `Ok(value)` of a `TryU64Result`.
+fn tryU64Ok(value: u64) TryU64Result {
+    var result: TryU64Result = .{ .payload = undefined, .tag = 1 };
+    const ok: *u64 = @ptrCast(&result.payload);
+    ok.* = value;
+    return result;
+}
+
 fn assertLiveHandle(handle: ?[*]u8) *u64 {
     const ops = g_roc_ops.?;
     const host: *HostEnv = @ptrCast(@alignCast(ops.env));
     const ptr = handle orelse ops.crash("null handle");
-    const base = host_alloc.basePtr(@ptrCast(ptr - @sizeOf(usize)), @alignOf(u64));
+    // For a `Box(U64)`, `allocateWithRefcount` both aligns its `roc_alloc`
+    // allocation to and puts the data this far past the allocation's start:
+    // the larger of the pointer width and the payload's alignment.
+    const allocation_alignment = @max(@sizeOf(usize), @alignOf(u64));
+    const base = host_alloc.basePtr(@ptrCast(ptr - allocation_alignment), allocation_alignment);
     for (host.roc_allocations.items) |alloc| {
         if (alloc.ptr == base) return @ptrCast(@alignCast(ptr));
     }
@@ -1221,13 +1333,13 @@ fn hostedHostHandleNew(value: u64) callconv(.c) ?[*]u8 {
 fn hostedHostHandlePoll(handle: ?[*]u8) callconv(.c) TryU64Result {
     const value = assertLiveHandle(handle).*;
     builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
-    return .{ .payload = .{ .ok = value }, .tag = 1 };
+    return tryU64Ok(value);
 }
 
 fn hostedHostHandleReadExactly(handle: ?[*]u8, count: u64, timeout_nanos: u64) callconv(.c) TryU64Result {
     const value = assertLiveHandle(handle).*;
     builtins.utils.decrefDataPtrC(handle, @alignOf(u64), false, g_roc_ops.?);
-    return .{ .payload = .{ .ok = value + count + timeout_nanos }, .tag = 1 };
+    return tryU64Ok(value + count + timeout_nanos);
 }
 
 const TryUnitResult = extern struct {
@@ -1422,7 +1534,9 @@ noinline fn unwindToRocMainCaller(buf: []u8) []const u8 {
 }
 
 const unwinder = struct {
-    const available = builtin.os.tag == .linux or builtin.os.tag == .macos;
+    // On 32-bit Arm the process's unwinder reads the Arm EHABI's tables, which
+    // no Roc code has, so the platform links none there.
+    const available = (builtin.os.tag == .linux and !builtin.cpu.arch.isArm()) or builtin.os.tag == .macos;
 
     const _URC_NO_REASON: c_int = 0;
     const _URC_NORMAL_STOP: c_int = 4;
@@ -1487,6 +1601,17 @@ fn hostedHostSumStrBytes(list: RocList) callconv(.c) u64 {
 // The platform's hosted functions, exported under their header symbols, plus
 // the fixed runtime symbols every symbol-ABI host defines.
 comptime {
+    @export(&hostedAbiF32F64F32, .{ .name = "roc_abi_f32_f64_f32", .visibility = .hidden });
+    @export(&hostedAbiF64Bits, .{ .name = "roc_abi_f64_bits", .visibility = .hidden });
+    @export(&hostedAbiF64F32F64, .{ .name = "roc_abi_f64_f32_f64", .visibility = .hidden });
+    @export(&hostedAbiF64FromBits, .{ .name = "roc_abi_f64_from_bits", .visibility = .hidden });
+    @export(&hostedAbiI32I64, .{ .name = "roc_abi_i32_i64", .visibility = .hidden });
+    @export(&hostedAbiNineF64, .{ .name = "roc_abi_nine_f64", .visibility = .hidden });
+    @export(&hostedAbiQuadFrom, .{ .name = "roc_abi_quad_from", .visibility = .hidden });
+    @export(&hostedAbiThreeI32I64, .{ .name = "roc_abi_three_i32_i64", .visibility = .hidden });
+    @export(&hostedAbiTripleFrom, .{ .name = "roc_abi_triple_from", .visibility = .hidden });
+    @export(&hostedAbiTwoI32Triple, .{ .name = "roc_abi_two_i32_triple", .visibility = .hidden });
+    @export(&hostedAbiWideSlot, .{ .name = "roc_abi_wide_slot", .visibility = .hidden });
     @export(&hostedBuilderPrintValue, .{ .name = "roc_builder_print_value", .visibility = .hidden });
     @export(&hostedHostBoxedAdd, .{ .name = "roc_host_boxed_add", .visibility = .hidden });
     @export(&hostedHostBoxedDropReport, .{ .name = "roc_host_boxed_drop_report", .visibility = .hidden });
@@ -1495,7 +1620,7 @@ comptime {
     @export(&hostedHostBoxedWithBoxedCapture, .{ .name = "roc_host_boxed_with_boxed_capture", .visibility = .hidden });
     @export(&hostedHostCallBoxed, .{ .name = "roc_host_call_boxed", .visibility = .hidden });
     @export(&hostedHostCallBoxedTransition, .{ .name = "roc_host_call_boxed_transition", .visibility = .hidden });
-    @export(&hostedHostGetGreeting, .{ .name = "roc_host_get_greeting", .visibility = .hidden });
+    @export(&hostedHostGreeting, .{ .name = "roc_fx_host_greeting", .visibility = .hidden });
     @export(&hostedHostReleaseStoredBoxed, .{ .name = "roc_host_release_stored_boxed", .visibility = .hidden });
     @export(&hostedHostReleaseBoxedIterOrStream, .{ .name = "roc_host_release_boxed_iter", .visibility = .hidden });
     @export(&hostedHostReleaseBoxedIterOrStream, .{ .name = "roc_host_release_boxed_stream", .visibility = .hidden });

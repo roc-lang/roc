@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const base = @import("base");
 const backend = @import("backend");
+const eval_mod = @import("mod.zig");
 const object_image = @import("object_image.zig");
 const builtins = @import("builtins");
 const can = @import("can");
@@ -2023,6 +2024,8 @@ const BoxyLinkedImages = struct {
             .capture_code_locations = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            // Only arm32 reports it (design.md "arm32 Limits").
+            error.CodeTooLarge => return error.CodeTooLarge,
             else => finalizationInvariantFmt("a cached Boxy module's pieces would not compose: {s}", .{@errorName(err)}),
         };
         defer composed.deinit();
@@ -5952,7 +5955,7 @@ fn reportLiteralRootExpectFailure(
 
 /// Compile-time evaluation runs natively only where this compiler has a
 /// native code generator for its own host and can execute what it emits; on
-/// any other host (freestanding, wasm32, 32-bit ARM or x86) the interpreter
+/// any other host (freestanding, wasm32 or 32-bit x86) the interpreter
 /// evaluates at the host's width, and a target of another width receives the
 /// completed values re-encoded at its own layouts.
 pub fn compilerHostMustUseInterpreterForCtfe() bool {
@@ -7126,7 +7129,7 @@ const DevProgram = struct {
         };
     }
 
-    fn compileProcedures(allocator: Allocator, codegen: *backend.HostLirCodeGen, demand: []const lir.LIR.LirProcSpecId, static_helpers: []const @import("layout").RcHelperKey, options: Options) Allocator.Error!NativeProcCompiler.Retained {
+    fn compileProcedures(allocator: Allocator, codegen: *backend.HostLirCodeGen, demand: []const lir.LIR.LirProcSpecId, static_helpers: []const @import("layout").RcHelperKey, options: Options) (Allocator.Error || error{CodeTooLarge})!NativeProcCompiler.Retained {
         var metrics: NativeProcCompiler.Metrics = .{};
         const artifacts = try NativeProcCompiler.run(backend.HostLirCodeGen, allocator, codegen, demand, .{
             .target = backend.dev.LirCodeGenMod.host_lir_codegen_target,
@@ -9500,7 +9503,7 @@ test "shared frozen erased callables execute on interpreter dev and LLVM" {
         defer dev_result.deinit(allocator);
         try std.testing.expect(dev_result.results[0].outcome.passed);
     }
-    if (comptime builtin.os.tag != .freestanding) {
+    if (comptime eval_mod.backendAvailable(.llvm)) {
         const llvm_batch = try Inspected.llvmEvalBoolRootModules(allocator, &.{module}, .speed, .{});
         defer allocator.free(llvm_batch.expect_counts);
         defer Inspected.deinitBoolRootEvalResults(allocator, llvm_batch.results);
@@ -9536,6 +9539,7 @@ test "shared frozen erased callables execute on interpreter dev and LLVM" {
     const InspectedRun = @import("inspected_run.zig");
     inline for (.{ InspectedRun.Backend.interpreter, .dev, .llvm }) |kind| {
         if (comptime kind == .dev and !backend.host_lir_codegen_available) continue;
+        if (comptime kind == .llvm and !eval_mod.backendAvailable(.llvm)) continue;
         if (comptime kind != .interpreter and builtin.os.tag == .freestanding) continue;
         const result = try InspectedRun.run(allocator, kind, .{ .store = &program.store, .layouts = &program.layouts, .erased_capture_prefix = program.erased_capture_prefix, .main_proc = inspected_root, .static_data = inspected_exports, .static_data_value_count = 2 }, if (kind == .interpreter) .reject else {});
         defer result.deinit(allocator);
@@ -9551,6 +9555,7 @@ test "inspected runners consume frozen string slots on every backend" {
     const allocator = std.testing.allocator;
     inline for (.{ InspectedRun.Backend.interpreter, .dev, .wasm, .llvm }) |kind| {
         if (comptime kind == .dev and !backend.host_lir_codegen_available) continue;
+        if (comptime kind == .llvm and !eval_mod.backendAvailable(.llvm)) continue;
         if (comptime kind != .interpreter and builtin.os.tag == .freestanding) continue;
         const width: base.target.TargetUsize = if (kind == .wasm) .u32 else .native;
         var program = try LirProgram.Result.init(allocator, width);
@@ -9581,7 +9586,7 @@ test "inspected runners consume frozen string slots on every backend" {
 // call. Each operand is derived from the root's argument, which only exists
 // when the root runs, so the remainder cannot be folded away before then.
 test "LLVM test roots run a float remainder in process" {
-    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    if (comptime !eval_mod.backendAvailable(.llvm)) return error.SkipZigTest;
     const Inspected = @import("inspected.zig");
     const allocator = std.testing.allocator;
     var program = try LirProgram.Result.init(allocator, .native);

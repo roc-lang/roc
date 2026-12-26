@@ -77,12 +77,12 @@ type_repr_to_c = |type_table, record_name_dups, duplicate_tag_names, preferred_n
 		RocU16 => "uint16_t"
 		RocU32 => "uint32_t"
 		RocU64 => "uint64_t"
-		RocU128 => "unsigned __int128"
+		RocU128 => "RocU128"
 		RocI8 => "int8_t"
 		RocI16 => "int16_t"
 		RocI32 => "int32_t"
 		RocI64 => "int64_t"
-		RocI128 => "__int128"
+		RocI128 => "RocI128"
 		RocF32 => "float"
 		RocF64 => "double"
 		RocDec => "RocDec"
@@ -360,6 +360,7 @@ runtime_type_names_c = [
 	"RocErasedCallableFn",
 	"RocErasedCallableOnDrop",
 	"RocErasedCallablePayload",
+	"RocI128",
 	"RocI16x8",
 	"RocI32x4",
 	"RocI64x2",
@@ -368,6 +369,7 @@ runtime_type_names_c = [
 	"RocOpaqueList",
 	"RocOps",
 	"RocStr",
+	"RocU128",
 	"RocU16x8",
 	"RocU32x4",
 	"RocU64x2",
@@ -1051,7 +1053,7 @@ generate_c_header = |hosted_functions, type_table, provides_list, duplicate_name
 	header_guard_top
 		.concat(includes_section)
 		.concat(extern_c_start)
-		.concat(core_types_section)
+		.concat(core_types_section(type_table.uses_vectors()))
 		.concat(type_decls)
 		.concat(type_aliases)
 		.concat(hosted_fn_infrastructure)
@@ -1793,10 +1795,14 @@ header_guard_bottom : Str
 header_guard_bottom =
 	"#endif /* ROC_PLATFORM_ABI_H */\n"
 
-core_types_section : Str
-core_types_section = {
-	roc_dec_def = "typedef struct {\n    __int128 num;\n} RocDec;\n\nROC_STATIC_ASSERT(sizeof(RocDec) == 16, \"RocDec must be sixteen bytes\");\nROC_STATIC_ASSERT(ROC_ALIGNOF(RocDec) == 16, \"RocDec must be 16-byte aligned\");\n\n"
-	roc_vector_defs = "#if defined(_MSC_VER) && defined(_M_X64)\n#include <intrin.h>\ntypedef __m128i RocU8x16;\ntypedef __m128i RocI8x16;\ntypedef __m128i RocU16x8;\ntypedef __m128i RocI16x8;\ntypedef __m128i RocU32x4;\ntypedef __m128i RocI32x4;\ntypedef __m128i RocU64x2;\ntypedef __m128i RocI64x2;\n#elif defined(_M_ARM64)\n#include <arm64_neon.h>\ntypedef uint8x16_t RocU8x16;\ntypedef int8x16_t RocI8x16;\ntypedef uint16x8_t RocU16x8;\ntypedef int16x8_t RocI16x8;\ntypedef uint32x4_t RocU32x4;\ntypedef int32x4_t RocI32x4;\ntypedef uint64x2_t RocU64x2;\ntypedef int64x2_t RocI64x2;\n#elif defined(__aarch64__)\n#include <arm_neon.h>\ntypedef uint8x16_t RocU8x16;\ntypedef int8x16_t RocI8x16;\ntypedef uint16x8_t RocU16x8;\ntypedef int16x8_t RocI16x8;\ntypedef uint32x4_t RocU32x4;\ntypedef int32x4_t RocI32x4;\ntypedef uint64x2_t RocU64x2;\ntypedef int64x2_t RocI64x2;\n#elif defined(__wasm_simd128__)\n#include <wasm_simd128.h>\ntypedef v128_t RocU8x16;\ntypedef v128_t RocI8x16;\ntypedef v128_t RocU16x8;\ntypedef v128_t RocI16x8;\ntypedef v128_t RocU32x4;\ntypedef v128_t RocI32x4;\ntypedef v128_t RocU64x2;\ntypedef v128_t RocI64x2;\n#else\ntypedef uint8_t RocU8x16 __attribute__((vector_size(16)));\ntypedef int8_t RocI8x16 __attribute__((vector_size(16)));\ntypedef uint16_t RocU16x8 __attribute__((vector_size(16)));\ntypedef int16_t RocI16x8 __attribute__((vector_size(16)));\ntypedef uint32_t RocU32x4 __attribute__((vector_size(16)));\ntypedef int32_t RocI32x4 __attribute__((vector_size(16)));\ntypedef uint64_t RocU64x2 __attribute__((vector_size(16)));\ntypedef int64_t RocI64x2 __attribute__((vector_size(16)));\n#endif\n\n#define ROC_ASSERT_VECTOR(T) ROC_STATIC_ASSERT(sizeof(T) == 16, #T \" size mismatch\"); ROC_STATIC_ASSERT(ROC_ALIGNOF(T) == 16, #T \" alignment mismatch\")\nROC_ASSERT_VECTOR(RocU8x16);\nROC_ASSERT_VECTOR(RocI8x16);\nROC_ASSERT_VECTOR(RocU16x8);\nROC_ASSERT_VECTOR(RocI16x8);\nROC_ASSERT_VECTOR(RocU32x4);\nROC_ASSERT_VECTOR(RocI32x4);\nROC_ASSERT_VECTOR(RocU64x2);\nROC_ASSERT_VECTOR(RocI64x2);\n#undef ROC_ASSERT_VECTOR\n\n"
+## The header's core Roc types. On 32-bit Arm without NEON, which has no vector
+## types, the vector declarations are left out unless `uses_vectors`, so a C
+## host for a platform without vectors still compiles there.
+core_types_section : Bool -> Str
+core_types_section = |uses_vectors| {
+	roc_int128_def = "/* Roc lays out I128, U128 and Dec 16-aligned on every target. On 32-bit\n * Arm, where C has no 128-bit integer, each is two little-endian 64-bit\n * halves, 16-aligned, which AAPCS32 passes as Roc does. Elsewhere Roc\n * passes them as the target's 128-bit integer, which a struct would not\n * match. */\n#if defined(__SIZEOF_INT128__)\ntypedef __int128 RocI128;\ntypedef unsigned __int128 RocU128;\n#elif defined(__arm__) && !defined(__ARMEB__)\ntypedef struct {\n    ROC_ALIGNAS(16) uint64_t lo;\n    int64_t hi;\n} RocI128;\n\ntypedef struct {\n    ROC_ALIGNAS(16) uint64_t lo;\n    uint64_t hi;\n} RocU128;\n#else\n#error \"Roc's I128 and U128 need the compiler's __int128 on this target\"\n#endif\n\nROC_STATIC_ASSERT(sizeof(RocI128) == 16 && ROC_ALIGNOF(RocI128) == 16, \"RocI128 must be sixteen bytes, 16-byte aligned\");\nROC_STATIC_ASSERT(sizeof(RocU128) == 16 && ROC_ALIGNOF(RocU128) == 16, \"RocU128 must be sixteen bytes, 16-byte aligned\");\n\n"
+	roc_dec_def = "typedef struct {\n    RocI128 num;\n} RocDec;\n\nROC_STATIC_ASSERT(sizeof(RocDec) == 16, \"RocDec must be sixteen bytes\");\nROC_STATIC_ASSERT(ROC_ALIGNOF(RocDec) == 16, \"RocDec must be 16-byte aligned\");\n\n"
+	roc_vector_defs = "#if defined(_MSC_VER) && defined(_M_X64)\n#include <intrin.h>\ntypedef __m128i RocU8x16;\ntypedef __m128i RocI8x16;\ntypedef __m128i RocU16x8;\ntypedef __m128i RocI16x8;\ntypedef __m128i RocU32x4;\ntypedef __m128i RocI32x4;\ntypedef __m128i RocU64x2;\ntypedef __m128i RocI64x2;\n#elif defined(_M_ARM64)\n#include <arm64_neon.h>\ntypedef uint8x16_t RocU8x16;\ntypedef int8x16_t RocI8x16;\ntypedef uint16x8_t RocU16x8;\ntypedef int16x8_t RocI16x8;\ntypedef uint32x4_t RocU32x4;\ntypedef int32x4_t RocI32x4;\ntypedef uint64x2_t RocU64x2;\ntypedef int64x2_t RocI64x2;\n#elif defined(__aarch64__)\n#include <arm_neon.h>\ntypedef uint8x16_t RocU8x16;\ntypedef int8x16_t RocI8x16;\ntypedef uint16x8_t RocU16x8;\ntypedef int16x8_t RocI16x8;\ntypedef uint32x4_t RocU32x4;\ntypedef int32x4_t RocI32x4;\ntypedef uint64x2_t RocU64x2;\ntypedef int64x2_t RocI64x2;\n#elif defined(__arm__) && defined(__ARM_NEON)\n#include <arm_neon.h>\n/* NEON types are 8-aligned on 32-bit Arm; Roc lays out vectors 16-aligned. */\ntypedef uint8x16_t RocU8x16 __attribute__((aligned(16)));\ntypedef int8x16_t RocI8x16 __attribute__((aligned(16)));\ntypedef uint16x8_t RocU16x8 __attribute__((aligned(16)));\ntypedef int16x8_t RocI16x8 __attribute__((aligned(16)));\ntypedef uint32x4_t RocU32x4 __attribute__((aligned(16)));\ntypedef int32x4_t RocI32x4 __attribute__((aligned(16)));\ntypedef uint64x2_t RocU64x2 __attribute__((aligned(16)));\ntypedef int64x2_t RocI64x2 __attribute__((aligned(16)));\n#elif defined(__arm__)\n#error \"Roc on 32-bit Arm needs NEON for its vector types\"\n#elif defined(__wasm_simd128__)\n#include <wasm_simd128.h>\ntypedef v128_t RocU8x16;\ntypedef v128_t RocI8x16;\ntypedef v128_t RocU16x8;\ntypedef v128_t RocI16x8;\ntypedef v128_t RocU32x4;\ntypedef v128_t RocI32x4;\ntypedef v128_t RocU64x2;\ntypedef v128_t RocI64x2;\n#else\ntypedef uint8_t RocU8x16 __attribute__((vector_size(16)));\ntypedef int8_t RocI8x16 __attribute__((vector_size(16)));\ntypedef uint16_t RocU16x8 __attribute__((vector_size(16)));\ntypedef int16_t RocI16x8 __attribute__((vector_size(16)));\ntypedef uint32_t RocU32x4 __attribute__((vector_size(16)));\ntypedef int32_t RocI32x4 __attribute__((vector_size(16)));\ntypedef uint64_t RocU64x2 __attribute__((vector_size(16)));\ntypedef int64_t RocI64x2 __attribute__((vector_size(16)));\n#endif\n\n#define ROC_ASSERT_VECTOR(T) ROC_STATIC_ASSERT(sizeof(T) == 16, #T \" size mismatch\"); ROC_STATIC_ASSERT(ROC_ALIGNOF(T) == 16, #T \" alignment mismatch\")\nROC_ASSERT_VECTOR(RocU8x16);\nROC_ASSERT_VECTOR(RocI8x16);\nROC_ASSERT_VECTOR(RocU16x8);\nROC_ASSERT_VECTOR(RocI16x8);\nROC_ASSERT_VECTOR(RocU32x4);\nROC_ASSERT_VECTOR(RocI32x4);\nROC_ASSERT_VECTOR(RocU64x2);\nROC_ASSERT_VECTOR(RocI64x2);\n#undef ROC_ASSERT_VECTOR\n\n"
 	roc_vector_defs_clang_x64 = RocName.replace_all(roc_vector_defs, "#if defined(_MSC_VER) && defined(_M_X64)", "#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)")
 	roc_vector_defs_portable = RocName.replace_all(roc_vector_defs_clang_x64, "#elif defined(_M_ARM64)", "#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)")
 
@@ -1822,7 +1828,14 @@ core_types_section = {
 			.concat("static inline RocErasedCallablePayload* roc_erased_callable_payload_ptr(RocErasedCallable callable) {\n    return (RocErasedCallablePayload*)callable;\n}\n")
 			.concat("static inline uint8_t* roc_erased_callable_capture_ptr(RocErasedCallable callable) {\n    return callable == 0 ? 0 : callable + ROC_ERASED_CALLABLE_CAPTURE_OFFSET;\n}\n\n")
 
-	section("Core Roc Types", "${roc_dec_def}${roc_vector_defs_portable}${roc_str_def}${roc_list_def}${roc_box_def}${erased_callable_def}")
+	vector_defs =
+		if uses_vectors {
+			roc_vector_defs_portable
+		} else {
+			"#if !defined(__arm__) || defined(__ARM_NEON)\n${roc_vector_defs_portable}#endif\n\n"
+		}
+
+	section("Core Roc Types", "${roc_int128_def}${roc_dec_def}${vector_defs}${roc_str_def}${roc_list_def}${roc_box_def}${erased_callable_def}")
 }
 
 hosted_fn_infrastructure : Str
