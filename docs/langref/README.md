@@ -208,6 +208,14 @@ If you're looking for a beginner tutorial, check out [roc-lang.org/tutorial](htt
     - [Memory management](platforms#memory-management)
     - [Program start](platforms#program-start)
 
+### Tools
+
+- [The REPL](repl)
+  - [Commands](repl#commands)
+  - [Root Modules](repl#root-modules)
+  - [Running Effects](repl#running-effects)
+  - [Tests in the REPL](repl#tests-in-the-repl)
+
 ### Advanced
 
 - [Boxes](boxes)
