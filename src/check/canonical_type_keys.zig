@@ -1775,6 +1775,61 @@ test "type writer resets checker digest modes between requests" {
     }
 }
 
+test "dispatch state keys kept while changes are logged are those of a fresh walk" {
+    const allocator = std.testing.allocator;
+    var env = try ModuleEnv.init(allocator, "");
+    defer env.deinit();
+    const label = try env.insertIdent(Ident.for_text("a"));
+
+    var store = try TypeStore.initCapacity(allocator, 32, 16);
+    defer store.deinit();
+    const element = try store.fresh();
+    const other = try store.fresh();
+    const tail = try store.fresh();
+    const row = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = label, .presence = .required(element) }}),
+        .ext = tail,
+    } } });
+    const pair = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ row, other }) } } });
+    const outer = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ pair, row }) } } });
+
+    var writer = TypeWriter.init(allocator, &store, &env);
+    defer writer.deinit();
+    _ = store.beginClassLog();
+    defer store.endClassLog();
+
+    const Expect = struct {
+        fn fresh(w: *TypeWriter, types_store: *const TypeStore, module: *const ModuleEnv, vars: []const Var) !void {
+            for (vars) |var_| {
+                try std.testing.expectEqual(try dispatchStateKey(std.testing.allocator, types_store, module, var_), try w.dispatchStateKey(var_));
+            }
+        }
+    };
+    const all = [_]Var{ outer, pair, row, element };
+    try Expect.fresh(&writer, &store, &env, &all);
+    // Keys already known are not worked out again.
+    const work = writer.state_digester.engine.work;
+    _ = try writer.dispatchStateKey(pair);
+    try std.testing.expectEqual(work, writer.state_digester.engine.work);
+
+    // Two variables become one.
+    try store.union_(element, other, .{ .content = .{ .flex = types.Flex.init() }, .rank = types.Rank.outermost });
+    try Expect.fresh(&writer, &store, &env, &all);
+    // The row's open tail gains a field, then closes.
+    const closing = try store.fresh();
+    const wider = try env.insertIdent(Ident.for_text("b"));
+    try store.setVarContent(tail, .{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = wider, .presence = .required(other) }}),
+        .ext = closing,
+    } } });
+    try Expect.fresh(&writer, &store, &env, &all);
+    try store.setVarContent(closing, .{ .structure = .empty_record });
+    try Expect.fresh(&writer, &store, &env, &all);
+    // The variable comes to hold the pair around it.
+    try store.setVarContent(element, .{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ pair, pair }) } } });
+    try Expect.fresh(&writer, &store, &env, &all);
+}
+
 test "scheme identity enumeration reuses scratch and recovers from every allocation failure" {
     const gpa = std.testing.allocator;
     // Zig 0.17 SafeAllocator can grow a buffer in place depending on its
