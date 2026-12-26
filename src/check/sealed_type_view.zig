@@ -287,6 +287,14 @@ pub const SealedTypeView = struct {
         return self.facts(var_).identity_variables;
     }
 
+    /// Whether `var_`'s checked type reaches neither a flex or rigid variable
+    /// nor an uncommitted tag tail, so it is one type wherever it occurs.
+    /// `var_` is its class's checked representative.
+    pub fn isClosed(self: SealedTypeView, var_: Var) bool {
+        const var_facts = self.facts(var_);
+        return !var_facts.identity_variables and !var_facts.uncommitted_tag_tail;
+    }
+
     /// What a scheme rooted at `var_`, its class's checked representative,
     /// holds when its type reaches no flex or rigid variable: whether it
     /// reaches an uncommitted tag tail. Null for a type that reaches a
@@ -996,12 +1004,14 @@ const ReachWalker = struct {
 const ViewTestError = @import("test/TestEnv.zig").TestEnvError || error{CorruptArtifact};
 
 fn expectViewRendersPublishedTypes(source: []const u8) ViewTestError!void {
-    return expectViewRendersPublishedTypesAfterErrors(source, &.{});
+    _ = try expectViewRendersPublishedTypesAfterErrors(source, &.{});
 }
 
 /// `expectViewRendersPublishedTypes` for a source whose checking reports
-/// exactly the type problems titled `expected_type_errors`, in order.
-fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!void {
+/// exactly the type problems titled `expected_type_errors`, in order. Returns
+/// how many of the types reach an uncommitted tag tail and no variable while
+/// a closed type has the same key.
+fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_errors: []const []const u8) ViewTestError!usize {
     const TestEnv = @import("test/TestEnv.zig");
     const compiled_builtins = @import("compiled_builtins");
     const CheckedModuleArtifact = checked_artifact.CheckedModuleArtifact;
@@ -1045,19 +1055,70 @@ fn expectViewRendersPublishedTypesAfterErrors(source: []const u8, expected_type_
     defer publication.deinit(allocator);
 
     const view = publication.store.sealedView(module.moduleEnvConst());
+    const types_view = publication.store.view();
     var rendered: usize = 0;
+    var tails_beside_closed: usize = 0;
+    var tail_and_closed: ?[2]CheckedTypeId = null;
     for (view.var_facts, 0..) |facts, raw| {
         if (!facts.reached) continue;
         const var_: Var = @fromBackingInt(@intCast(raw));
         if (view.representative(var_) != var_) continue;
         try expectRenders(view, var_);
-        // The published identity-variable fact agrees with a walk of the
-        // rendered types.
+        // The published facts agree with a walk of the rendered types.
         const id = type_ids.fromVar(var_);
-        try std.testing.expectEqual(try publication.store.view().walkIdentityVariablesForTest(id), try publication.store.rootContainsIdentityVariables(id));
+        const reaches_variable = try types_view.rootHasIdentityVariables(id);
+        const closed = try types_view.rootIsClosed(id);
+        try std.testing.expectEqual(try types_view.walkIdentityVariablesForTest(id), reaches_variable);
+        try std.testing.expectEqual(try types_view.walkClosedForTest(id), closed);
+        // A closed type shares one closed id; any other type is its own.
+        const canonical_id = try types_view.canonicalId(id);
+        if (closed) {
+            try std.testing.expect(try types_view.rootIsClosed(canonical_id));
+            try std.testing.expect(try types_view.sameType(id, canonical_id));
+        } else {
+            try std.testing.expectEqual(id, canonical_id);
+            if (!reaches_variable) {
+                const keyed = (try types_view.rootForKey(try types_view.rootKey(id))).?;
+                if (try types_view.rootIsClosed(keyed)) {
+                    try std.testing.expect(!try types_view.sameType(id, keyed));
+                    if (tails_beside_closed == 0) tail_and_closed = .{ id, keyed };
+                    tails_beside_closed += 1;
+                }
+            }
+        }
         rendered += 1;
     }
     try std.testing.expect(rendered != 0);
+    if (tail_and_closed) |pair| try expectSynthesizedTypesKeepTails(allocator, &publication.store, pair[0], pair[1]);
+    return tails_beside_closed;
+}
+
+/// A synthesized type is closed exactly when no type it reaches ends in an
+/// uncommitted tag tail, settled at once or after the last reserved root is
+/// filled.
+fn expectSynthesizedTypesKeepTails(allocator: Allocator, store: *CheckedTypeStore, tail: CheckedTypeId, closed: CheckedTypeId) ViewTestError!void {
+    const over_tail = try store.appendSyntheticPayloadRoot(allocator, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ closed, tail }) });
+    const over_closed = try store.appendSyntheticPayloadRoot(allocator, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ closed, closed }) });
+    // `first` and `second` form a cycle that reaches the tail; `third` waits
+    // and reaches only the closed type.
+    const first = try store.reserveSyntheticTypeRoot(allocator);
+    const second = try store.reserveSyntheticTypeRoot(allocator);
+    const third = try store.reserveSyntheticTypeRoot(allocator);
+    const last = try store.reserveSyntheticTypeRoot(allocator);
+    try store.fillSyntheticTypeRoot(allocator, first, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ second, last }) });
+    try store.fillSyntheticTypeRoot(allocator, second, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ first, tail }) });
+    try store.fillSyntheticTypeRoot(allocator, third, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ last, closed }) });
+    try store.fillSyntheticTypeRoot(allocator, last, .{ .tuple = try allocator.dupe(CheckedTypeId, &.{ closed, closed }) });
+    const view = store.view();
+    for ([_]CheckedTypeId{ over_tail, first, second }) |id| {
+        try std.testing.expect(!try view.rootIsClosed(id));
+        try std.testing.expect(!try view.rootHasIdentityVariables(id));
+        try std.testing.expect(!try view.walkClosedForTest(id));
+    }
+    for ([_]CheckedTypeId{ over_closed, third, last }) |id| {
+        try std.testing.expect(try view.rootIsClosed(id));
+        try std.testing.expect(try view.walkClosedForTest(id));
+    }
 }
 
 fn expectChild(view: SealedTypeView, child: CheckedTypeId) error{ TestUnexpectedResult, TestExpectedEqual }!void {
@@ -1097,6 +1158,28 @@ fn expectRenders(view: SealedTypeView, var_: Var) error{ TestUnexpectedResult, T
             try std.testing.expect(view.payloadTag(type_ids.asVar(tag_union.ext)) != .tag_union);
         },
     }
+}
+
+test "a type ending in an uncommitted tag tail is apart from the closed type of its key" {
+    const tails_beside_closed = try expectViewRendersPublishedTypesAfterErrors(
+        \\first = |c| match c {
+        \\    Red => 1.U64
+        \\    Blue => 2.U64
+        \\}
+        \\
+        \\second = |c| match c {
+        \\    Red => 1.U64
+        \\    Blue => 2.U64
+        \\}
+        \\
+        \\written : [Red, Blue] -> U64
+        \\written = |c| match c {
+        \\    Red => 1.U64
+        \\    Blue => 2.U64
+        \\}
+    , &.{});
+    // The parameter and the function type of `first` and of `second`.
+    try std.testing.expect(tails_beside_closed >= 4);
 }
 
 test "sealed type view renders published types: open and closed records" {
@@ -1264,17 +1347,17 @@ test "sealed type view renders published types: a row variable ending both a rec
     // Variables"). Checking rejects the second row's tail where it is
     // written, so publication never reaches it as both kinds of row tail: in
     // one annotation, in one a caller then uses, and in an alias declaration.
-    try expectViewRendersPublishedTypesAfterErrors(
+    _ = try expectViewRendersPublishedTypesAfterErrors(
         \\f : {..v}, [A, ..v] -> Str
         \\f = |_, _| ""
     , &.{"Type Mismatch"});
-    try expectViewRendersPublishedTypesAfterErrors(
+    _ = try expectViewRendersPublishedTypesAfterErrors(
         \\f : {..v} -> [A, ..v]
         \\f = |_| A
         \\
         \\g = |r| f(r)
     , &.{"Type Mismatch"});
-    try expectViewRendersPublishedTypesAfterErrors(
+    _ = try expectViewRendersPublishedTypesAfterErrors(
         \\T(v) : ({..v}, [A, ..v])
         \\
         \\f : T(v) -> Str
@@ -1286,7 +1369,7 @@ test "sealed type view publishes a nominal whose backing applies a number type t
     // Number types take no type arguments. Checking rejects the application,
     // and publication accepts the rejected declaration and the value that
     // uses it.
-    try expectViewRendersPublishedTypesAfterErrors(
+    _ = try expectViewRendersPublishedTypesAfterErrors(
         \\Foo := [Val(I64(U8))]
         \\
         \\foo : Foo
@@ -1298,7 +1381,7 @@ test "sealed type view publishes a nominal whose backing applies a requires for-
     // A `requires` for-clause alias takes no type arguments. Checking
     // rejects the application, and publication accepts the rejected
     // declaration and the value that uses it.
-    try expectViewRendersPublishedTypesAfterErrors(
+    _ = try expectViewRendersPublishedTypesAfterErrors(
         \\platform ""
         \\    requires { [Model : m] for main : U8 }
         \\    exposes []
