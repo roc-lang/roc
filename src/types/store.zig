@@ -2403,17 +2403,31 @@ pub const Store = struct {
         return self.settled_descs.contains(desc_idx);
     }
 
-    /// Record the class of each of `vars` as reaching no function type. The
-    /// caller guarantees that every class reachable from these classes is
-    /// among them or already recorded.
-    pub fn markFunctionFree(self: *Self, vars: []const Var) Allocator.Error!void {
+    /// Record the class at `desc_idx` as reaching no function type, and return
+    /// whether it was not recorded yet. By the time the caller is done
+    /// recording, every class reachable from a recorded one is recorded too.
+    pub fn markFunctionFree(self: *Self, desc_idx: DescStore.Idx) Allocator.Error!bool {
         self.debugAssertUnsealed();
-        for (vars) |var_| try self.function_free_descs.descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
+        if (self.function_free_descs.descs.contains(desc_idx)) return false;
+        try self.function_free_descs.descs.insert(self.gpa, desc_idx);
+        return true;
+    }
+
+    /// Where the next record goes, for `forgetFunctionFreeSince`.
+    pub fn functionFreeCount(self: *const Self) usize {
+        return self.function_free_descs.descs.list.items.len;
+    }
+
+    /// Take back every record made since `functionFreeCount` gave `count`.
+    /// The caller has changed no type in between.
+    pub fn forgetFunctionFreeSince(self: *Self, count: usize) void {
+        const recorded = &self.function_free_descs.descs;
+        while (recorded.list.items.len > count) recorded.bits.unset(recorded.list.pop().?);
     }
 
     /// Take a variable whose class was recorded as function-free until its
     /// content changed, or null when no such class is left. The caller scans
-    /// it, then records what it reached (`markFunctionFree`) or, if it holds a
+    /// it, recording what it reaches (`markFunctionFree`), or, if it holds a
     /// function, forgets every record (`forgetFunctionFree`).
     pub fn takeUnprovenFunctionFree(self: *Self) ?Var {
         return self.function_free_descs.unproven.pop();
@@ -7723,7 +7737,8 @@ test "function-free records are kept apart from settled ones, and a changed one 
     // A flex merged into a recorded class keeps its content, and the merged
     // class stays recorded. The two kinds of record are independent.
     const recorded = try store.freshFromContent(.{ .structure = .empty_record });
-    try store.markFunctionFree(&.{recorded});
+    try std.testing.expect(try store.markFunctionFree(store.resolveVar(recorded).desc_idx));
+    try std.testing.expect(!try store.markFunctionFree(store.resolveVar(recorded).desc_idx));
     try std.testing.expect(!store.isSettled(recorded));
     const joining = try store.fresh();
     try store.union_(joining, recorded, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
@@ -7737,7 +7752,7 @@ test "function-free records are kept apart from settled ones, and a changed one 
     const recorded_flex = try store.fresh();
     const settled = try store.freshFromContent(.{ .structure = .empty_record });
     try store.markSettled(&.{settled});
-    try store.markFunctionFree(&.{recorded_flex});
+    _ = try store.markFunctionFree(store.resolveVar(recorded_flex).desc_idx);
     const structure = try store.freshFromContent(.{ .structure = .empty_record });
     try store.union_(recorded_flex, structure, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
     try std.testing.expect(!store.isFunctionFree(recorded_flex));
@@ -7752,8 +7767,14 @@ test "function-free records are kept apart from settled ones, and a changed one 
     try std.testing.expect(!store.isFunctionFree(recorded));
     try std.testing.expect(store.sameClass(store.takeUnprovenFunctionFree().?, recorded));
 
+    // Records can be taken back, which leaves the earlier ones.
+    const count = store.functionFreeCount();
+    try std.testing.expect(try store.markFunctionFree(store.resolveVar(settled).desc_idx));
+    store.forgetFunctionFreeSince(count);
+    try std.testing.expect(!store.isFunctionFree(settled));
+
     // A discarded probe forgets every record.
-    try store.markFunctionFree(&.{settled});
+    _ = try store.markFunctionFree(store.resolveVar(settled).desc_idx);
     const mark = store.beginProbe();
     store.endProbeNo(&mark);
     try std.testing.expect(!store.isFunctionFree(settled));

@@ -1145,8 +1145,8 @@ hoist_frames: std.ArrayListUnmanaged(HoistFrame) = .empty,
 hoist_expr_candidates: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// Last answer from `exprTypeHoldsFunction`.
 hoist_function_holding_memo: ?struct { expr: CIR.Expr.Idx, holds: bool } = null,
-/// Stacks reused by every `varHoldsFunction` scan.
-held_function_scan_scratch: HeldFunctionScan.Eval.Scratch = .{},
+/// The types a `varHoldsFunction` scan has yet to visit.
+function_scan_pending: std.ArrayListUnmanaged(Var) = .empty,
 /// Compile-time-known local dependencies and strict destructure validations
 /// waiting for the maximal enclosing root that can own their evaluation.
 hoist_deferred_roots: std.ArrayListUnmanaged(HoistDeferredRoot) = .empty,
@@ -2308,7 +2308,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .hoist_frames = .frame_stack,
     .hoist_expr_candidates = .frame_partitioned,
     .hoist_function_holding_memo = .keyed,
-    .held_function_scan_scratch = .scratch,
+    .function_scan_pending = .scratch,
     .hoist_deferred_roots = .frame_partitioned,
     .hoist_binding_candidates = .lexical,
     .hoist_binding_scope_patterns = .lexical,
@@ -20017,96 +20017,82 @@ fn storedNominalBacking(self: *const Self, nominal: types_mod.NominalType) Store
 /// their parts' types, so this keeps the scans of a whole body linear in its
 /// nesting depth.
 fn varHoldsFunction(self: *Self, var_: Var) Allocator.Error!bool {
-    const resolved = self.types.resolveVar(var_);
-    switch (resolved.desc.content) {
-        .err, .flex, .rigid, .field_presence => return false,
-        .structure => |flat| switch (flat) {
-            .fn_pure, .fn_effectful, .fn_unbound => return true,
-            .empty_record, .empty_tag_union => return false,
-            .record, .tuple, .tag_union, .nominal_type => {},
-        },
-        .alias => {},
+    const resolved = self.types.resolveVarWord(var_);
+    switch (resolved.word.kind) {
+        .err, .flex, .rigid, .field_presence, .empty_record, .empty_tag_union => return false,
+        .fn_pure, .fn_effectful, .fn_unbound => return true,
+        .record, .tuple, .tag_union, .nominal_type, .alias => {},
     }
-    while (self.types.takeUnprovenFunctionFree()) |changed| {
-        if (!try self.scanForFunction(changed)) continue;
-        // Any recorded class may reach the one that now holds a function.
-        self.types.forgetFunctionFree();
-    }
-    return try self.scanForFunction(var_);
+    const pending = &self.function_scan_pending;
+    pending.clearRetainingCapacity();
+    while (self.types.takeUnprovenFunctionFree()) |changed| try pending.append(self.gpa, changed);
+    // Any recorded class may reach a changed one that now holds a function.
+    if (try self.pendingHoldsFunction()) self.types.forgetFunctionFree();
+    pending.clearRetainingCapacity();
+    try pending.append(self.gpa, resolved.var_);
+    return try self.pendingHoldsFunction();
 }
 
-/// Scan `var_` for a function, stopping at classes recorded to hold none, and
-/// record every class it reached when it finds none.
-fn scanForFunction(self: *Self, var_: Var) Allocator.Error!bool {
-    if (self.types.isFunctionFree(var_)) return false;
-    var walked = self.reach_sets.acquire();
-    defer self.reach_sets.release(&walked);
-    var scan = HeldFunctionScan{ .check = self, .visited = &walked };
-    const holds = try HeldFunctionScan.Eval.runWith(self.gpa, &self.held_function_scan_scratch, &scan, var_);
-    if (!holds) {
-        var visited = walked.keyIterator();
-        while (visited.next()) |reached| try self.types.markFunctionFree(&.{reached.*});
-    }
-    return holds;
-}
-
-const HeldFunctionScan = struct {
-    check: *Self,
-    visited: *collections.EpochBitSet(Var, .insertion),
-
-    const Eval = collections.AnyAll.Evaluation(Var, HeldFunctionScan);
-
-    pub fn enter(scan: *HeldFunctionScan, items: Eval.Items, var_: Var) Allocator.Error!Eval.Expansion {
-        const self = scan.check;
-        const resolved = self.types.resolveVar(var_);
-        if (scan.visited.contains(resolved.var_)) return .{ .value = false };
-        if (self.types.isFunctionFree(resolved.var_)) return .{ .value = false };
-        try scan.visited.insert(resolved.var_);
+/// Whether any type in `function_scan_pending` holds a function, stopping at
+/// classes recorded to hold none. Every class is recorded as the scan reaches
+/// it, which is also what keeps it from being walked twice; a scan that finds
+/// a function takes back what it recorded.
+fn pendingHoldsFunction(self: *Self) Allocator.Error!bool {
+    const pending = &self.function_scan_pending;
+    const types = self.types;
+    const recorded_before = types.functionFreeCount();
+    errdefer types.forgetFunctionFree();
+    while (pending.pop()) |var_| {
+        const class = types.resolveVarWord(var_);
+        if (!try types.markFunctionFree(class.desc_idx)) continue;
         if (builtin.is_test) self.test_comparison_walk_visits += 1;
-
-        switch (resolved.desc.content) {
-            .err,
-            .flex,
-            .rigid,
-            .field_presence,
-            => return .{ .value = false },
-            .alias => |alias| {
-                for (self.types.sliceAliasArgs(alias)) |arg| try items.add(arg);
-                try items.add(self.types.getAliasBackingVar(alias));
+        const holds = switch (class.word.kind) {
+            .err, .flex, .rigid, .field_presence, .empty_record, .empty_tag_union => false,
+            .fn_pure, .fn_effectful, .fn_unbound => true,
+            .alias => alias: {
+                const alias = types.aliasAt(class.desc_idx);
+                try pending.appendSlice(self.gpa, types.sliceAliasArgs(alias));
+                try pending.append(self.gpa, types.getAliasBackingVar(alias));
+                break :alias false;
             },
-            .structure => |flat| switch (flat) {
-                .empty_record,
-                .empty_tag_union,
-                => return .{ .value = false },
-                .fn_pure, .fn_effectful, .fn_unbound => return .{ .value = true },
-                .record => |record| {
-                    const fields = self.types.getRecordFieldsSlice(record.fields);
-                    for (fields.items(.presence)) |presence| try items.add(presence.typeVar());
-                    try items.add(record.ext);
-                },
-                .tuple => |tuple| for (self.types.sliceVars(tuple.elems)) |elem| try items.add(elem),
-                .tag_union => |tag_union| {
-                    const tags = self.types.getTagsSlice(tag_union.tags);
-                    for (tags.items(.args)) |tag_args| {
-                        for (self.types.sliceVars(tag_args)) |arg| try items.add(arg);
-                    }
-                    try items.add(tag_union.ext);
-                },
-                .nominal_type => |nominal| {
-                    for (self.types.sliceNominalArgs(nominal)) |arg| try items.add(arg);
-                    switch (self.storedNominalBacking(nominal)) {
-                        .args_only, .invalid => {},
-                        .intrinsic_callable => return .{ .value = true },
-                        .template => |template| try items.add(template),
-                    }
-                },
+            .record => record: {
+                const record = types.recordAt(class.desc_idx);
+                for (types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                    try pending.append(self.gpa, presence.typeVar());
+                }
+                try pending.append(self.gpa, record.ext);
+                break :record false;
             },
+            .tuple => tuple: {
+                try pending.appendSlice(self.gpa, types.sliceVars(types.tupleAt(class.desc_idx).elems));
+                break :tuple false;
+            },
+            .tag_union => tags: {
+                const tag_union = types.tagUnionAt(class.desc_idx);
+                for (types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                    try pending.appendSlice(self.gpa, types.sliceVars(args));
+                }
+                try pending.append(self.gpa, tag_union.ext);
+                break :tags false;
+            },
+            .nominal_type => nominal: {
+                const nominal = types.nominalAt(class.desc_idx);
+                try pending.appendSlice(self.gpa, types.sliceNominalArgs(nominal));
+                switch (self.storedNominalBacking(nominal)) {
+                    .args_only, .invalid => {},
+                    .intrinsic_callable => break :nominal true,
+                    .template => |template| try pending.append(self.gpa, template),
+                }
+                break :nominal false;
+            },
+        };
+        if (holds) {
+            types.forgetFunctionFreeSince(recorded_before);
+            return true;
         }
-        return .{ .group = .any };
     }
-
-    pub fn exit(_: *HeldFunctionScan, _: Var, _: ?bool) Allocator.Error!void {}
-};
+    return false;
+}
 
 /// One type as a hoisted-root concreteness question asks about it. The
 /// purpose and the graph it is reached in both change what makes it
