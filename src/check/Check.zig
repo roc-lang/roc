@@ -7138,7 +7138,8 @@ fn exprIsFunctionDef(self: *const Self, expr: CIR.Expr.Idx) bool {
 /// binding whose right-hand side is a lambda, a closure, or another local name
 /// is function-like: it reaches whatever the names its right-hand side refers
 /// to from outside it reach. Every other local binding, and every parameter or
-/// pattern binder, is a value. Top-level names and methods reach nothing.
+/// pattern binder, is a value. Top-level names, methods and declarations with no
+/// implementation (`ModuleEnv.bodyless_local_defs`) reach nothing.
 const LocalFunctionCaptures = struct {
     checker: *Self,
     methods: *const std.AutoArrayHashMapUnmanaged(CIR.Pattern.Idx, LocalMethod),
@@ -7167,6 +7168,7 @@ const LocalFunctionCaptures = struct {
     fn isOuterRef(self: *const LocalFunctionCaptures, scope: *const LexicalScope, pattern: CIR.Pattern.Idx) bool {
         if (scope.patterns.contains(pattern)) return false;
         if (self.checker.patternIsTopLevel(pattern)) return false;
+        if (self.checker.bodyless_local_ptrns.contains(pattern)) return false;
         return !self.methods.contains(pattern);
     }
 

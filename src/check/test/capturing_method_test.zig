@@ -286,3 +286,18 @@ test "a method calling a rejected local function that captures nothing is not a 
         \\}
     , &.{"Type Mismatch"});
 }
+
+test "a declaration with no implementation is no value a method captures, directly or through a local function" {
+    try expectTitles(
+        \\make = |n| {
+        \\    d : U64
+        \\    shift = |x| x + d
+        \\    Counter := [Counter].{
+        \\        value = |_| shift(1)
+        \\        direct = |_| d
+        \\    }
+        \\    _ = n + 1.U64
+        \\    Counter.Counter.value() + Counter.Counter.direct()
+        \\}
+    , &.{ "Declaration Has No Value", "Reference Has No Value", "Reference Has No Value" });
+}

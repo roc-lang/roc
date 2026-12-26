@@ -9957,7 +9957,9 @@ that capture nothing; a reference to any other name bound in an enclosing
 function body, or to a local function whose body reaches one (directly or
 through further local functions), is a capture. Enclosing type variables are
 not values: a method naming one is an unpromoted local procedure with no
-runtime captures. Ordinary local functions and closures may still capture.
+runtime captures. A declaration with no implementation
+(`ModuleEnv.bodyless_local_defs`) names no value either, so a reference to one
+is no capture. Ordinary local functions and closures may still capture.
 
 Checking enforces the rule once solving settles (`rejectCapturingMethods`,
 before promotion is decided): it walks each method's right-hand side as
