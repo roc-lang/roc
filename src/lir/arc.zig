@@ -3972,6 +3972,13 @@ const Inserter = struct {
                     if (borrowed_variant != null) {
                         step.low_level_selection = selected_op;
                     }
+                    if (assign.op.arcLiveArgsVariant()) |live_args_op| {
+                        // No unit moves into the operation, so it borrows.
+                        if (transfer.preserve_consumed_args == selected_effect.consume_args) {
+                            step.low_level_selection = live_args_op;
+                            step.preserve_consumed_args = 0;
+                        }
+                    }
                     const singles = [_]LIR.LocalId{assign.target};
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, assign.args, assign.next);
                 },
@@ -15677,6 +15684,61 @@ const AddressedLists = struct {
     }
 };
 
+test "RC atomicity: an interpolated literal's first part shares nothing with a host-visible second part" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const joined = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // first = fresh; second = fresh; joined = "${first}${second}";
+    // expect joined; expect first; host(second); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{second}, finish);
+    const after = try f.expectStmt(joined, try f.expectStmt(first, call));
+    const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = joined,
+        .op = .str_from_parts,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+        .args = try f.span(&.{ first, second }),
+        .next = after,
+    } }, .test_fixture);
+    const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+    _ = try f.addProc(&.{}, body, .i64);
+
+    // Certification derives visibility again from the emitted program, where
+    // the literal borrows its first part, which lives on.
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try testing.expectEqual(LIR.LowLevel.str_from_parts_borrowed, f.reachableLowLevelAssign(joined).op);
+    try f.expectRcAtomicity(first, .single_thread);
+    try f.expectRcAtomicity(joined, .single_thread);
+}
+
+test "RC atomicity: a string made from a host-visible one is not host-visible" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const inspected = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // text = fresh; inspected = Str.inspect(text); expect inspected;
+    // host(text); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{text}, finish);
+    const inspect = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = inspected,
+        .op = .str_inspect,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_inspect.rcEffect()),
+        .args = try f.span(&.{text}),
+        .next = try f.expectStmt(inspected, call),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignFreshStr(text, inspect), .i64);
+
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try f.expectRcAtomicity(inspected, .single_thread);
+}
+
 test "RC atomicity: a value loaded through an address is what was stored there" {
     inline for (.{ .slot, .cell, .caller_struct }) |memory| {
         var f = try ArcTest.init(testing.allocator);
@@ -21310,6 +21372,34 @@ test "RC outcome restitution follows an exact result through a terminal join" {
     const variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
     try testing.expectEqual(@as(u64, 1), try f.uniqueArgsInProc(variant, changed));
     try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+}
+
+test "RC interpolated literal borrows a first part still in use and consumes a dying one" {
+    for ([_]bool{ false, true }) |used_after| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const joined = try f.local(.str);
+        const result = try f.local(.i64);
+        const finish = try f.assignI64(result, 1, try f.ret(result));
+        const after = try f.expectStmt(joined, if (used_after) try f.expectStmt(first, finish) else finish);
+        const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = joined,
+            .op = .str_from_parts,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+            .args = try f.span(&.{ first, second }),
+            .next = after,
+        } }, .test_fixture);
+        const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+        _ = try f.addProc(&.{}, body, .i64);
+        _ = try insert(&f.store, &f.layouts, .{});
+
+        const selected: LIR.LowLevel = if (used_after) .str_from_parts_borrowed else .str_from_parts;
+        try testing.expectEqual(selected, f.reachableLowLevelAssign(joined).op);
+        try testing.expectEqual(@as(usize, 0), f.countRc(first, .incref));
+        try testing.expectEqual(@as(usize, if (used_after) 1 else 0), f.countRc(first, .decref));
+    }
 }
 
 test "RC outcome restitution follows results returned through a terminal join and through another local" {
