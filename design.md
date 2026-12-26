@@ -28803,9 +28803,9 @@ its own type and layout, constructing the capture record boxes it, and a read
 of the slot opens the box.
 
 Recursive boxing, the boxing of capture slots, list backing representation,
-transparent named-type backing, and zero-sized representations are layout-lowering responsibilities
-for ordinary concrete constructors, field reads, tag payload reads, calls, and
-patterns. They are not modeled as conversion nodes. If the language exposes a
+transparent named-type backing, and zero-sized representations are
+layout-lowering responsibilities for ordinary concrete constructors, field
+reads, tag payload reads, calls, and patterns. They are not modeled as conversion nodes. If the language exposes a
 real runtime operation such as allocating or reading an explicit `Box`, that
 operation must enter Lambda Mono as a named concrete expression or low-level
 operation whose meaning is defined by its producer stage, not as an

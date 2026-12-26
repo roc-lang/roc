@@ -28,9 +28,9 @@ const Idx = layout_mod.Idx;
 /// A copy of a part costs its bytes and a refcount update for each refcounted
 /// pointer in it, and optimized code often removes the bytes but not the
 /// updates, so a part with few bytes and many pointers is large too.
-pub const large_part_size = 1024;
+const large_part_size = 1024;
 /// The number of refcounted pointers above which a part is large.
-pub const large_part_pointers = 8;
+const large_part_pointers = 8;
 
 /// The size, on a target with 8-byte pointers, of the smallest value that can
 /// hold two large parts: ones that are nothing but pointers. Every value this
