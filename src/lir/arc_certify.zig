@@ -7229,9 +7229,11 @@ const Certifier = struct {
 
     /// The read-slot row of position `index` of a call, which must say where
     /// its argument's slots lie in the callee's parameter, or null when the
-    /// position has no row.
+    /// position has no row or its argument holds nothing refcounted, and so no
+    /// unit the row could name.
     fn requireReadSlots(self: *Certifier, direct_call: ?*const DirectCall, index: usize) CertifyError!?ReadSlots {
         const call = direct_call orelse return null;
+        if (!self.isRc(GuardedList.at(self.store.getLocalSpan(call.args), index))) return null;
         const param_reads = self.sigs.paramReadSlots(call.proc, index) orelse return null;
         const slots = arc_read_slots.ParamSlots.of(self.store, self.layouts, call, index) orelse
             return self.fail("call does not say where the slots of its argument at position {d} lie", .{index});

@@ -33399,9 +33399,10 @@ dynamic product parameter holds each slot of its argument
 slot when its type is closed in the parameter, and is held whole by the
 field's one slot when it is open; every other field, and an open argument's
 own rest, is held by the parameter's rest. A read of a parameter slot reads
-every argument slot it holds. A call that records nothing for a dynamic
-parameter reads every slot there. A pass that moves or drops a call's
-arguments moves or drops their records with them
+every argument slot it holds. An argument with no refcounted slot has no unit
+to place, so its call records nothing for it. A call that records nothing for
+any other argument of a dynamic parameter reads every slot there. A pass that
+moves or drops a call's arguments moves or drops their records with them
 (`LirStore.movePositionGroups`).
 
 Dismantling may still turn borrowed positions owned while it solves
