@@ -9020,7 +9020,13 @@ back-references are the only bytes whose value depends on where a subtree is
 walked, so every nested subtree whose encoding writes neither is encoded as a
 `child_key` reference to that subtree's own key. A key requested for a root
 hashes that root's own encoding, and error-sensitive dispatch-state keys,
-which name each erroneous root, compose only error-free subtrees. A
+which name each erroneous root, compose only error-free subtrees. A subtree
+with identity variables is referred to by its key and where the enclosing walk
+already defined those variables: child index and distance for each one, or a
+single distance when all of them lie at the same one, as a repeated reference
+to one subtree has it (`child_key_run`). A function over two values of one type
+is therefore keyed at a cost that does not depend on how many variables the type
+holds. A
 synthesized function type over composable children is keyed exactly as a
 source function node with those children, so the two share one key. This is
 part of the key's definition, not a cache.
@@ -17402,9 +17408,13 @@ component's method can be the only thing that fixes a type parameter.
 Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
 of which asks about everything inside it. What one level learns is kept for the
 next, so the whole costs what the levels change rather than `d` walks of the
-value. While a boundary or the module's end is deciding rows, the type store
-logs every class a write changes (`TypeStore.beginClassLog`), and each fact
-below is brought up to date from the log before it is used:
+value. The type store logs every class a write changes
+(`TypeStore.beginClassLog`) while a boundary or the module's end is deciding
+rows, and from the point where a definition's dispatches derive from one another
+more than `nested_dispatch_log_depth` deep until that definition is checked
+(`logNestedDispatch`), which covers values the operator compares directly, such
+as nested lists. Each fact below is brought up to date from the log before it is
+used:
 
 - what the boundary's bindings reach, and which classes escaped to an enclosing
   scope (`OpenRowBoundary`), extended from the changed classes;
@@ -17415,7 +17425,13 @@ below is brought up to date from the log before it is used:
 - the keys and measures the recursive dispatch rules compare (Pending Dispatch
   Requirements In Type Schemes). Each is a function of a class's own content and its children's,
   so a changed class that computes to the same key or measure leaves everything
-  built on it standing, and one that does not discards them all.
+  built on it standing, and one that does not discards them all. While those
+  dispatches are logged, an edge is not compared with its ancestors at all when
+  its receiver is smaller than each of theirs (`smallestLineageReceiver`), or
+  when no edge has its state (`dispatchStateRecorded`);
+- which classes reach only quantified variables, so that resolving a frozen
+  scheme's relation can lower no enclosing variable through them
+  (`collectFrozenRelationEnclosingVars`).
 
 An occurrence that leaves its class is not described by the log, and discards
 every such fact. Nothing is read or added while a probe is open, because the
