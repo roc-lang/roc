@@ -30640,7 +30640,8 @@ generates constraints per statement:
   solved through its borrowed-result variant (`list_sublist`, which
   `List.drop_last` and its relatives become) checks its list only as the
   consuming form, so its list is a checked consume exactly when its result is
-  demanded; the masks are solved again after every round of demands. A procedure's
+  demanded; the masks are solved again before every round that weighs these
+  borrows. A procedure's
   `checked_params` is the least fixpoint of its parameters whose unit reaches,
   through pure same-value aliases, a checked operand of its body or a checked
   argument position of a direct callee; an external procedure's mask is the
@@ -30833,7 +30834,14 @@ rules, when:
 
 A demand can flip a parameter to owned and so make another procedure's
 return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows
+before it decides which returns borrow. A demanded dead-lender aggregate
+anchors itself, which can leave a loop's join parameter with an anchor bound
+inside its own join and so make the parameter owned. A component borrow
+demanded across a uniqueness-checked consume leaves its lender's place, which
+can lead to further dead-lender demands. All of these, and the demand of each
+join parameter they leave owned, settle in the same fixpoint, so every value
+written into an owned join parameter supplies a unit and none still borrows
+from the parameter's previous value. A join parameter's demand flows
 only through the values that jumps write into it: each written value supplies
 the unit, as an owned join parameter's incoming values always have. A
 parameter the join binds directly, by an operation such as a copy of a
