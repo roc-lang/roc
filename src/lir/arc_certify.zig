@@ -7294,9 +7294,7 @@ const Certifier = struct {
         }
         if (state.claimsOf(container).isEmpty()) return;
         const required = try self.requiredClaims(container) orelse return;
-        if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
-            self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe)) return;
+        if (try self.storedUnitsHeldElsewhere(state, container)) return;
         const units: u32 = @intCast(@max(state.balanceOf(container), 1));
         var slot = first;
         while (slot < first + count) : (slot += 1) {
@@ -7581,11 +7579,24 @@ const Certifier = struct {
             .ptr,
             => false,
         };
-        if (!taken) return true;
-        if (state.balanceOf(container) == 1 and state.conditionalConditionOf(container) == null and
-            self.values.items[container].payload_source != no_value and
-            try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe)) return true;
-        return false;
+        return !taken or try self.storedUnitsHeldElsewhere(state, container);
+    }
+
+    /// Whether `container`'s stored units stay readable once its own units
+    /// have given them up, because something else holds them: the value it
+    /// was read out of, the values it borrows from, or its procedure's caller.
+    /// A borrowed product whose fields are raised one by one
+    /// (`supplyContainerUnit`) holds such units of its own.
+    fn storedUnitsHeldElsewhere(self: *Certifier, state: *State, container: ValueId) Allocator.Error!bool {
+        const balance = state.balanceOf(container);
+        if (balance < 1 or state.conditionalConditionOf(container) != null) return false;
+        const info = self.values.items[container];
+        if (info.payload_source != no_value) {
+            return balance == 1 and try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe);
+        }
+        if (info.always_live) return true;
+        for (info.lenders) |lender| if (!try self.valueIsLive(state, lender)) return false;
+        return info.lenders.len != 0;
     }
 
     fn validateResidualShellFields(

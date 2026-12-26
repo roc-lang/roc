@@ -12889,6 +12889,70 @@ test "RC dying argument releases the fields its owning callee never reads before
     try testing.expectEqual(@as(usize, 1), releases);
 }
 
+/// `owns(t)` consumes the first two lists of its triple and never reads the
+/// third. Passes it a triple its caller borrows, from a list when `from_list`
+/// and otherwise from its own caller, and checks that only the two lists it
+/// reads are retained for it, and nothing else is.
+fn expectBorrowedTripleRaisesReadFields(from_list: bool) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const triple_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = f.list_i64 },
+    });
+
+    const param = try f.local(triple_layout);
+    const first = try f.local(f.list_i64);
+    const second = try f.local(f.list_i64);
+    const elem = try f.local(.i64);
+    const owned_pair = try f.local(f.pair_list);
+    const first_appended = try f.local(f.list_i64);
+    const second_appended = try f.local(f.list_i64);
+    const build = try f.assignStruct(owned_pair, &.{ first_appended, second_appended }, try f.ret(owned_pair));
+    const append_second = try f.assignLowLevel(second_appended, &.{ second, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), build);
+    const append_first = try f.assignLowLevel(first_appended, &.{ first, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), append_second);
+    const read_second = try f.assignRefField(second, param, 1, try f.assignI64(elem, 5, append_first));
+    const owns = try f.addProc(&.{param}, try f.assignRefField(first, param, 0, read_second), f.pair_list);
+
+    const list = try f.local(try f.layouts.insertList(triple_layout));
+    const index = try f.local(.i64);
+    const triple = try f.local(triple_layout);
+    const result = try f.local(f.pair_list);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = owns,
+        .args = try f.span(&.{triple}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    if (from_list) {
+        const get = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = triple,
+            .op = .list_get_unsafe,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+            .args = try f.span(&.{ list, index }),
+            .next = call,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{list}, try f.assignI64(index, 0, get), f.pair_list);
+    } else {
+        _ = try f.addProc(&.{triple}, call, f.pair_list);
+    }
+    // The ownership certifier runs inside `run`: the second list is read out
+    // of the triple after the first one was raised.
+    try f.run();
+
+    try testing.expectEqual(@as(usize, 0), f.countRc(triple, .incref));
+    if (from_list) try testing.expectEqual(@as(usize, 2), f.countIncrefs());
+}
+
+test "RC a borrowed list item raises each field its owning callee reads" {
+    try expectBorrowedTripleRaisesReadFields(true);
+}
+
+test "RC a parameter raises each field its owning callee reads" {
+    try expectBorrowedTripleRaisesReadFields(false);
+}
+
 test "RC field takes apply to a record rebuilt on every loop iteration" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

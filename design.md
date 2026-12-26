@@ -33055,8 +33055,15 @@ second unit missing exactly the masked fields. The receiver consumes the
 intact unit (an intact surplus unit consumed whole), and the second unit is
 the container's residual, released field by field at its death like any other
 dismantled unit. A supply retain is valid only as a retain of one unit, on a
-struct field of a container that is not conditional, and a refill only of
-slots the dismantling unit has claimed.
+struct field of a container that is not conditional. A retain of slots the
+dismantling unit still holds gives the container a further unit of only those
+slots.
+
+A borrowed container starts with no unit of its own, so its first supply
+retain gives it one missing every other slot. Whatever it borrows from still
+holds those slots, so they stay readable: a read of any field of a container
+something else keeps live needs none of the container's own units. Taking a
+field out of it still does.
 
 A field can also die while its container lives on with no whole use at all.
 `{ list, tag } = make(n)` binds `list` as a borrowed read of the record, and
