@@ -277,7 +277,7 @@ NO CHANGE
 			(e-record
 				(fields
 					(field (name "count")
-						(e-dispatch-call (method "plus") (constraint-fn-var 273)
+						(e-dispatch-call (method "plus") (constraint-fn-var 280)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "count"))))

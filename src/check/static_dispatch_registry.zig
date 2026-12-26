@@ -76,6 +76,10 @@ pub const ProcedureTemplateLookup = struct {
 pub const PromotedProcedureTemplateEntry = struct {
     pattern: CIR.Pattern.Idx,
     template: canonical.ProcedureTemplateRef,
+    /// The procedure's source name, `<enclosing>.<binder>` (design.md
+    /// "Procedure Source Names"), which checking records once it has found
+    /// the procedure declaring it.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 fn templateEntryOrder(e: ProcedureTemplateLookupEntry, key: CIR.Def.Idx) std.math.Order {

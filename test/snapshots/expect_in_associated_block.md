@@ -293,9 +293,9 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "count_of") (constraint-fn-var 310)
+				(e-dispatch-call (method "count_of") (constraint-fn-var 319)
 					(receiver
-						(e-dispatch-call (method "bump") (constraint-fn-var 309)
+						(e-dispatch-call (method "bump") (constraint-fn-var 318)
 							(receiver
 								(e-nominal (nominal "Counter")
 									(e-record
@@ -314,9 +314,9 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-dispatch-call (method "to_num") (constraint-fn-var 316)
+				(e-dispatch-call (method "to_num") (constraint-fn-var 325)
 					(receiver
-						(e-dispatch-call (method "toggle") (constraint-fn-var 315)
+						(e-dispatch-call (method "toggle") (constraint-fn-var 324)
 							(receiver
 								(e-nominal (nominal "expect_in_associated_block.Counter.Flag")
 									(e-tag (name "Off"))))
