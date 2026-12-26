@@ -81,7 +81,7 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
     const values: []const TypeId, const composed = switch (worker.key) {
         .lambda, .adapter => .{ worker.capture_types, false },
         .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
-        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .{ &.{}, true },
         .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
     };
     // A procedure whose calls pass its table captures none.
@@ -1008,6 +1008,11 @@ const MetadataReader = struct {
                 _ = try self.word();
                 return;
             },
+            .inspect_use => {
+                try self.module();
+                _ = try self.word();
+                return;
+            },
             .structural => {
                 try self.module();
                 _ = try self.tag(@FieldType(lower.WorkerKey, "structural"));
@@ -1134,7 +1139,7 @@ const ImportedMetadata = struct {
 fn isFunctionValueWorker(key: lower.WorkerKey) bool {
     return switch (key) {
         .template, .default, .root, .static_data, .inline_literal, .convert => false,
-        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => true,
+        .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use, .codec => true,
     };
 }
 
@@ -1282,6 +1287,9 @@ const Tag = enum(u8) {
     /// the module and template, then one byte naming the item type
     /// (`lower.ListIntItem`).
     template_list_int,
+    /// Inspection's use of a method (`lower.WorkerKey.inspect_use`): the
+    /// module, then the method's entry in its method registry.
+    inspect_use,
     /// A polymorphic constant's instance: the constant's module, its
     /// compile-time root there, and the instance's type. It names the
     /// constant rather than an instance root, which can lie in any module
@@ -1636,6 +1644,10 @@ const Encoder = struct {
                 try self.module(input.module());
                 try self.word(input.word());
             },
+            .inspect_use => {
+                try self.module(input.module());
+                try self.word(input.word());
+            },
             .structural, .crash_dictionary => {
                 try self.module(input.module());
                 try self.bytes.append(self.allocator, input.byte());
@@ -1760,6 +1772,11 @@ const Encoder = struct {
                 try self.module(self.store_module orelse record.module);
                 try self.module(binding.module);
                 try self.word(@backingInt(binding.template));
+            },
+            .inspect_use => |use| {
+                try self.tag(.inspect_use);
+                try self.module(use.module);
+                try self.word(use.entry);
             },
             .codec => |index| {
                 try self.tag(.codec);
@@ -2104,6 +2121,10 @@ const Decoder = struct {
                 const binding_template: checked.CallableEvalTemplateId = @fromBackingInt(self.word());
                 return try program.callableEvalEntryWorker(module_index, .{ .module = binding_module, .template = binding_template });
             },
+            .inspect_use => {
+                const module_index = self.module();
+                return try program.inspectUseWorker(.{ .module = module_index, .entry = self.word() });
+            },
             .codec => {
                 const module_index = self.module();
                 const kind: Codec.PieceKind = @fromBackingInt(@intCast(self.byte()));
@@ -2385,6 +2406,21 @@ test "Debug builds check function unit metadata for both callable eval entry mod
         try std.testing.expectError(error.InvalidMetadata, invalid.worker());
         bytes[offset] = original;
     }
+}
+
+test "Debug builds check function unit metadata for an inspection use's module reference" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
+    var bytes = [_]u8{ @backingInt(Tag.inspect_use), 1, 0, 0, 0, 23, 0, 0, 0 };
+    var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try reader.worker();
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    for (0..bytes.len) |len| {
+        var truncated = MetadataReader{ .bytes = bytes[0..len], .modules = 2 };
+        try std.testing.expectError(error.InvalidMetadata, truncated.worker());
+    }
+    bytes[1] = 2;
+    var invalid = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try std.testing.expectError(error.InvalidMetadata, invalid.worker());
 }
 
 test "function unit metadata reads its callables, and Debug builds reject truncated records and invalid type and module references" {

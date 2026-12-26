@@ -236,6 +236,7 @@ const ContentDigester = struct {
                 if (node.generated_codec_derivation.get()) |nested| try self.appendNestedCodec(@backingInt(nested));
                 switch (node.nested) {
                     .from_callable => {},
+                    .recursive => |repeated| try self.tasks.append(self.allocator, .{ .evidence = @backingInt(repeated) }),
                     .resolved, .through_alias => |span| try self.tasks.append(self.allocator, .{ .refs = span }),
                 }
             },
@@ -342,6 +343,7 @@ const ContentDigester = struct {
         self.writeU8(@backingInt(std.meta.activeTag(node.nested)));
         switch (node.nested) {
             .from_callable => {},
+            .recursive => |repeated| try self.children.append(self.allocator, .{ .evidence = @backingInt(repeated) }),
             .resolved, .through_alias => |span| try self.children.append(self.allocator, .{ .refs = span }),
         }
     }
@@ -667,6 +669,7 @@ const Comparer = struct {
                     for (left_subst, right_subst) |at, bt| try self.typesPair(at, bt);
                     switch (a.nested) {
                         .from_callable => {},
+                        .recursive => |repeated| try self.work.append(self.allocator, .{ .kind = .evidence, .left = @backingInt(repeated), .right = @backingInt(b.nested.recursive) }),
                         .resolved => |span| if (!try self.refs(span, b.nested.resolved)) return false,
                         .through_alias => |span| if (!try self.refs(span, b.nested.through_alias)) return false,
                     }

@@ -3003,6 +3003,17 @@ pub fn replaceTypeAnnoWithRuntimeError(
     store.nodes.set(node_idx, node);
 }
 
+/// The tag of an expression that constructs one without a payload.
+pub fn payloadFreeTag(store: *const NodeStore, expr_idx: CIR.Expr.Idx) ?base.Ident.Idx {
+    const kind = store.exprKind(expr_idx);
+    if (kind == .e_zero_argument_tag) return store.exprView(expr_idx).e_zero_argument_tag.get(.name);
+    if (kind == .e_tag) {
+        const tag = store.exprView(expr_idx).e_tag.decode();
+        if (tag.args.span.len == 0) return tag.name;
+    }
+    return null;
+}
+
 /// Replaces an existing expression with an explicit structural equality node.
 /// This is used when the checker has already decided that equality is structural
 /// rather than an attached method dispatch.

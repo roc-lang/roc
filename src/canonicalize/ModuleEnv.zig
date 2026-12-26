@@ -705,10 +705,11 @@ pub const SchemeUseRecord = extern struct {
         /// The edge shares the definition's vars, so its record has no copy
         /// pairs but still names the exact scheme root used by checking.
         shared_value_use,
-        /// A fully concrete recursive dispatch reuses an ancestor's selected
-        /// method instance. `slot_data` identifies this constraint, and
-        /// `scheme_root` names the reused instance; no fresh pairs are minted.
-        /// Its requirements are determined by the target's callable paths.
+        /// A recursive dispatch restates the obligation of the dispatch it was
+        /// derived from, and reuses that ancestor's selected method instance.
+        /// `slot_data` identifies this constraint, and `scheme_root` names the
+        /// raw fn `Var` of the ancestor's constraint, whose `dispatch_target`
+        /// record holds the evidence of both; no fresh pairs are minted.
         recursive_dispatch_target,
         /// Producer-authored provenance for a reference to a definition in an
         /// on-stack recursive binding group. This record carries no evidence
@@ -844,6 +845,23 @@ pub const GeneratedCodecRecurrence = extern struct {
     constraint_fn_var: u32,
     /// The `source_constraint_fn_var` of the derivation it recurs (`Var`).
     derivation_source_fn_var: u32,
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
+/// One component comparison of a derived `is_eq` or `to_hash`: the dispatch
+/// checking resolved for it, exactly as if the program compared or hashed the
+/// component itself (design.md "Derived Comparison Evidence").
+pub const StructuralComponent = extern struct {
+    /// The raw constraint function variable of the derived relation (`Var`).
+    parent_fn_var: u32,
+    /// The raw constraint function variable of the component's own relation,
+    /// whose first argument is the component (`Var`).
+    child_fn_var: u32,
+    /// Which method both relations are of (`Method`).
+    method: u32,
+
+    pub const Method = enum(u32) { is_eq, to_hash };
 
     pub const SafeList = collections.SafeList(@This());
 };
@@ -1199,10 +1217,12 @@ pub const CheckingDependency = struct {
 
 /// One dispatch relation that remains part of a binding's scheme across
 /// checked-module boundaries: a generated-codec relation, which every later
-/// specialization revalidates, or a relation of a function-body binding's
-/// scheme whose callable reaches a variable the scheme quantifies but its type
-/// does not, which evidence reads that variable through (design.md "Scheme
-/// Relations Through Unrooted Variables"). `scheme_root` preserves alias
+/// specialization revalidates, or a relation whose callable reaches a variable
+/// the scheme quantifies but its type does not, which evidence reads that
+/// variable through. A function-body binding holds the latter for its own
+/// relations (design.md "Scheme Relations Through Unrooted Variables"), and a
+/// definition for those of the definitions it generalizes with (design.md
+/// "Requirements Of A Recursive Group"). `scheme_root` preserves alias
 /// identity when a cached checked environment is rechecked, and
 /// `constraint_index` names the exact `StaticDispatchConstraint` in this
 /// environment's serialized `TypeStore`; import copying therefore preserves
@@ -1469,6 +1489,10 @@ generated_codec_calls: GeneratedCodecCall.SafeList,
 generated_codec_renamings: GeneratedCodecRenaming.SafeList,
 /// Generated codec relations that resolve to a derivation they recur.
 generated_codec_recurrences: GeneratedCodecRecurrence.SafeList,
+/// The component comparisons of derived `is_eq`s and `to_hash`es whose
+/// evidence a type alone may not determine, in the order checking derived
+/// them.
+structural_components: StructuralComponent.SafeList,
 /// Static-dispatch obligations explicitly rejected by checking. Publication
 /// consumes these records instead of inferring rejection from erroneous types.
 rejected_static_dispatches: RejectedStaticDispatch.SafeList,
@@ -1904,6 +1928,7 @@ pub fn initWithSourceDigest(
         .generated_codec_calls = try GeneratedCodecCall.SafeList.initCapacity(gpa, 16),
         .generated_codec_renamings = try GeneratedCodecRenaming.SafeList.initCapacity(gpa, 4),
         .generated_codec_recurrences = try GeneratedCodecRecurrence.SafeList.initCapacity(gpa, 0),
+        .structural_components = try StructuralComponent.SafeList.initCapacity(gpa, 0),
         .rejected_static_dispatches = try RejectedStaticDispatch.SafeList.initCapacity(gpa, 4),
         .record_omitted_defaults = try RecordOmittedDefault.SafeList.initCapacity(gpa, 4),
         .inspect_override_instances = try InspectOverrideInstance.SafeList.initCapacity(gpa, 0),
@@ -1974,6 +1999,7 @@ pub fn deinit(self: *Self) void {
     self.generated_codec_calls.deinit(self.gpa);
     self.generated_codec_renamings.deinit(self.gpa);
     self.generated_codec_recurrences.deinit(self.gpa);
+    self.structural_components.deinit(self.gpa);
     self.rejected_static_dispatches.deinit(self.gpa);
     self.record_omitted_defaults.deinit(self.gpa);
     self.inspect_override_instances.deinit(self.gpa);
@@ -4636,6 +4662,7 @@ pub const Serialized = extern struct {
     generated_codec_calls: GeneratedCodecCall.SafeList.Serialized,
     generated_codec_renamings: GeneratedCodecRenaming.SafeList.Serialized,
     generated_codec_recurrences: GeneratedCodecRecurrence.SafeList.Serialized,
+    structural_components: StructuralComponent.SafeList.Serialized,
     rejected_static_dispatches: RejectedStaticDispatch.SafeList.Serialized,
     record_omitted_defaults: RecordOmittedDefault.SafeList.Serialized,
     inspect_override_instances: InspectOverrideInstance.SafeList.Serialized,
@@ -4782,6 +4809,7 @@ pub const Serialized = extern struct {
         try self.generated_codec_calls.serialize(&env.generated_codec_calls, allocator, writer);
         try self.generated_codec_renamings.serialize(&env.generated_codec_renamings, allocator, writer);
         try self.generated_codec_recurrences.serialize(&env.generated_codec_recurrences, allocator, writer);
+        try self.structural_components.serialize(&env.structural_components, allocator, writer);
         try self.rejected_static_dispatches.serialize(&env.rejected_static_dispatches, allocator, writer);
         try self.record_omitted_defaults.serialize(&env.record_omitted_defaults, allocator, writer);
         try self.inspect_override_instances.serialize(&env.inspect_override_instances, allocator, writer);
@@ -4907,6 +4935,7 @@ pub const Serialized = extern struct {
             .generated_codec_calls = self.generated_codec_calls.deserializeInto(base_addr),
             .generated_codec_renamings = self.generated_codec_renamings.deserializeInto(base_addr),
             .generated_codec_recurrences = self.generated_codec_recurrences.deserializeInto(base_addr),
+            .structural_components = self.structural_components.deserializeInto(base_addr),
             .rejected_static_dispatches = self.rejected_static_dispatches.deserializeInto(base_addr),
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
@@ -5262,6 +5291,10 @@ pub fn visitSealHolders(self: *Self, visitor: anytype) void {
         visitor.rawVar(&recurrence.constraint_fn_var);
         visitor.rawVar(&recurrence.derivation_source_fn_var);
     }
+    for (self.structural_components.items()) |*component| {
+        visitor.rawVar(&component.parent_fn_var);
+        visitor.rawVar(&component.child_fn_var);
+    }
     for (self.rejected_static_dispatches.items()) |*rejected| visitor.rawVar(&rejected.constraint_fn_var);
     for (self.inspect_override_instances.items()) |*instance| visitor.rawVar(&instance.callable_var);
     for (self.row_coerced_results.items()) |*result| visitor.rawVar(&result.wide_var);
@@ -5441,6 +5474,23 @@ pub fn recordSchemeUse(
     });
 }
 
+/// The substitution of the scheme use at `record_index`.
+pub fn schemeUsePairs(self: *const Self, record_index: u32) []const SchemeUsePair {
+    const record = self.scheme_uses.items()[record_index];
+    return self.scheme_use_pairs.items()[record.pairs_start..][0..record.pairs_len];
+}
+
+/// Give the scheme use at `record_index` the substitution `pairs`.
+pub fn replaceSchemeUsePairs(self: *Self, record_index: u32, pairs: []const SchemeUsePair) std.mem.Allocator.Error!void {
+    const pairs_start: u32 = @intCast(self.scheme_use_pairs.items().len);
+    for (pairs) |pair| {
+        _ = try self.scheme_use_pairs.append(self.gpa, pair);
+    }
+    const record = &self.scheme_uses.items()[record_index];
+    record.pairs_start = pairs_start;
+    record.pairs_len = @intCast(pairs.len);
+}
+
 /// Record one successfully checked generated codec derivation and its exact
 /// internal method callables.
 pub fn recordGeneratedCodecDerivation(
@@ -5546,6 +5596,20 @@ pub fn recordInspectOverrideInstance(self: *Self, def_idx: CIR.Def.Idx, callable
         .def_idx = @backingInt(def_idx),
         .callable_var = @backingInt(callable_var),
     });
+}
+
+/// The operand the comparison or hash with the callable `fn_var` compares or
+/// hashes: its first argument.
+pub fn comparedOperandVar(self: *const Self, fn_var: TypeVar) TypeVar {
+    const func = self.types.resolveThroughAliases(fn_var).desc.content.unwrapFunc() orelse
+        base.invariant("a comparison's relation was not a function", .{});
+    return self.types.sliceVars(func.args)[0];
+}
+
+/// The component a derived comparison or hash compares or hashes in
+/// `component`.
+pub fn structuralComponentVar(self: *const Self, component: StructuralComponent) TypeVar {
+    return self.comparedOperandVar(@fromBackingInt(@intCast(component.child_fn_var)));
 }
 
 /// The use inspection makes of the `to_inspect` method `def_idx`, or null

@@ -469,7 +469,9 @@ pub const Constants = struct {
     /// inside its expression.
     /// 225: each module lists the declarations in its function bodies that
     /// have no implementation, separately from its definitions.
-    pub const CACHE_VERSION = 225;
+    /// 226: each module records the component comparisons of its derived
+    /// `is_eq`s and `to_hash`es whose evidence a type alone may not determine.
+    pub const CACHE_VERSION = 226;
 };
 
 /// Configuration for the Roc cache system.

@@ -427,7 +427,10 @@ pub const WorkerKey = union(enum) {
     /// `target` instantiated at the types `bound` (a tuple type of them):
     /// an erased worker with no arguments producing the literal's converted
     /// value (design.md "Literal Arguments"), for an instantiation checking
-    /// recorded no edge for.
+    /// recorded no edge for. A thunk whose value's type mentions a variable of
+    /// the body composing it is generic over the target's scheme: `bound` is
+    /// the scheme's own variables, and it captures their descriptors
+    /// (`literalThunkWorker`).
     literal_thunk: struct { target: WorkerId, bound: TypeId, literal_requirement: u32 },
     /// The thunk of literal argument root `root` of `module` in the
     /// compile-time program evaluating it: an erased worker with no
@@ -474,6 +477,11 @@ pub const WorkerKey = union(enum) {
     /// dictionary or descriptor holds this entry, so composing one never
     /// evaluates the binding's root (design.md "Procedure Aliases").
     callable_eval_entry: CallableEvalBinding,
+    /// The erased entry of inspection's use of an inspect override that takes
+    /// dictionaries or literal arguments: a `T -> Str` over the variables of
+    /// the owner `T`, calling the method with what checking's evidence for
+    /// that use supplies (design.md "Inspect Overrides").
+    inspect_use: InspectUse,
     /// The static row conversion of `module` from the closed type `from` to
     /// the closed type `to`, whose rows widen `from`'s along the coercion's
     /// reach (design.md "Sealed Result Rows"). Each module converting a pair
@@ -914,14 +922,14 @@ pub const LocalScheme = struct {
     }
 };
 
-/// A nominal method override: its dictionary entry, the types the method's
-/// scheme variables take, and the requirements its dictionaries resolve.
 /// A nominal's method override, as its descriptor's `Methods` record holds
 /// it.
 pub const NominalOverride = union(enum) {
     /// A procedure's dictionary entry, its scheme taking `bound` and its
     /// requirements `dicts`; `target` is the procedure's own worker, whose
-    /// literal requirements the entry's literal arguments are derived for.
+    /// literal requirements the entry's literal arguments are derived for. A
+    /// `to_inspect` that takes dictionaries or literal arguments is called by
+    /// its `WorkerKey.inspect_use`, which is then both `entry` and `target`.
     procedure: struct { entry: WorkerId, target: WorkerId, bound: []const TypeId, dicts: []const DictRequirement },
     /// A method declared in a function body that checking left a local
     /// procedure of the body (it names the body's type variables): its
@@ -933,6 +941,10 @@ pub const NominalOverride = union(enum) {
 /// A callable-eval binding of module `module`: a function-valued top-level
 /// binding whose compile-time root evaluates its callable.
 pub const CallableEvalBinding = struct { module: ModuleIndex, template: checked.CallableEvalTemplateId };
+
+/// Inspection's use of the `to_inspect` method that entry `entry` of module
+/// `module`'s method registry holds (`MethodRegistry.inspectOverrideAt`).
+pub const InspectUse = struct { module: ModuleIndex, entry: u32 };
 
 /// A dispatch requirement resolved from its dispatcher's type: the method
 /// named `method` (of module `module`'s names) on `dispatcher`, at the
@@ -961,10 +973,10 @@ pub const RequirementResolution = union(enum) {
     /// whose own requirements remain, and the erased entry calling the
     /// wrapper's value (`WorkerKey.callable_eval_entry`).
     callable_eval: struct { wrapper: WorkerId, entry: WorkerId },
-    /// A derived codec or map, which checking selects with its plan at the
-    /// dispatch it serves: a requirement resolved from a type alone only
-    /// names it.
-    derived: static_dispatch.StructuralKind,
+    /// A method only the evidence of the dispatch it serves supplies: a
+    /// derived codec or map, whose plan checking records there, or a method a
+    /// local procedure implements, which its declaring body instantiates.
+    evidence_only,
 };
 
 /// A method target instantiated at a requirement's callable: the types its
@@ -1372,7 +1384,7 @@ pub const Program = struct {
                         .template => |owner| owner.module == outer_key.module and owner.template == outer_key.template,
                         .default => false,
                     },
-                    .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+                    .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
                 };
                 if (own_template) {
                     hasher.update(&[_]u8{0});
@@ -1389,6 +1401,11 @@ pub const Program = struct {
                 hasher.update(&self.worker(target).identityBytes(self));
             },
             .default => |default| return self.defaultIdentity(default.module, self.defaultOrdinal(default.module, default.expr)),
+            .inspect_use => |use| {
+                hasher.update("inspect_use");
+                hasher.update(&self.modules.linkName(use.module));
+                hashWord(&hasher, use.entry);
+            },
             .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker no module's object exports has no content identity"),
         }
         return .{ .bytes = hasher.finalResult() };
@@ -1535,7 +1552,7 @@ pub const Program = struct {
     /// defines for other objects, named by content identity.
     pub fn exportableKind(key: WorkerKey) bool {
         return switch (key) {
-            .template, .lambda, .method_entry, .default => true,
+            .template, .lambda, .method_entry, .default, .inspect_use => true,
             .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
         };
     }
@@ -1574,7 +1591,7 @@ pub const Program = struct {
             .convert => "boxy.convert",
             .callable_eval_entry => "boxy.callable_eval_entry",
             .root_restore => "boxy.root_restore",
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal, .root_slot => invariant("a worker a module's object defines has no generated identity"),
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal, .root_slot => invariant("a worker a module's object defines has no generated identity"),
         };
         if (self.moduleUnit() == null) return LIR.ProcIdentity.programLocal(role, raw);
         var hasher = base.TypeDigestHasher.init();
@@ -1618,7 +1635,7 @@ pub const Program = struct {
             // The value it restores, by content: the code restoring one
             // stored value at one type is the same wherever it is lowered.
             .root_restore => |value| try self.hashRootValue(&hasher, value.module, value.root),
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal, .root_slot => unreachable, // rejected above
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal, .root_slot => unreachable, // rejected above
         }
         try self.hashTypes(&hasher, signature);
         return .{ .bytes = hasher.finalResult() };
@@ -2293,7 +2310,7 @@ pub const Program = struct {
         const target = self.worker(id).*;
         const key = switch (target.key) {
             .template => |key| key,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return null,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return null,
         };
         const template_key: TemplateKey = .{ .module = key.module, .template = key.template };
         if (self.list_item_slots.get(template_key)) |known| return known;
@@ -2358,7 +2375,7 @@ pub const Program = struct {
         const target = self.worker(callee).*;
         const key = switch (target.key) {
             .template => |key| key,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return callee,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return callee,
         };
         switch (key.binding) {
             .generic => {},
@@ -2648,7 +2665,7 @@ pub const Program = struct {
                 .generic => _ = try self.templateWorker(template.module, template.template),
                 .list_int => |item| _ = try self.listIntTemplateWorker(template.module, template.template, item),
             },
-            .adapter, .default, .lambda, .method_entry, .literal_thunk, .root_slot, .root_restore, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .callable_eval_entry, .convert => {},
+            .adapter, .default, .lambda, .method_entry, .literal_thunk, .root_slot, .root_restore, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .callable_eval_entry, .inspect_use, .convert => {},
         }
     }
 
@@ -2790,7 +2807,7 @@ pub const Program = struct {
                 if (template.reuse == .none) return id;
                 template.reuse = .none;
             },
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return id,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return id,
         }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
@@ -2804,7 +2821,7 @@ pub const Program = struct {
         return switch (callee_worker.key) {
             .lambda => callee_worker.direct,
             .template => !callee_worker.imported,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => false,
         };
     }
 
@@ -2824,7 +2841,7 @@ pub const Program = struct {
                 lambda.reuse = reuse;
             },
             .template => |*template| template.reuse = reuse,
-            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a reuse variant was asked of a worker that is no local procedure"),
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a reuse variant was asked of a worker that is no local procedure"),
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
@@ -2872,7 +2889,7 @@ pub const Program = struct {
         var key = original.key;
         switch (key) {
             .template => |*template| template.reuse = .slot,
-            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return null,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => return null,
         }
         if (self.worker_ids.get(key)) |existing| return existing;
         const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
@@ -3720,9 +3737,11 @@ pub const Program = struct {
                 const method = names.lookupMethodName(method_name) orelse continue;
                 const key: static_dispatch.MethodKey = .{ .owner = owner, .method = method };
                 // Inspection calls only an eligible `to_inspect`.
-                const target = if (std.mem.eql(u8, method_name, "to_inspect"))
-                    (registry.inspectOverride(key) orelse continue).target
-                else switch (registry.lookup(key) orelse continue) {
+                const inspection = if (std.mem.eql(u8, method_name, "to_inspect"))
+                    registry.inspectOverride(key) orelse continue
+                else
+                    null;
+                const target = if (inspection) |use| use.target else switch (registry.lookup(key) orelse continue) {
                     // A type whose method checking rejected compares and
                     // hashes as checked-error code.
                     .rejected => {
@@ -3758,6 +3777,14 @@ pub const Program = struct {
                 };
                 const worker_id = try self.templateRefWorker(template);
                 const target_worker = self.worker(worker_id).*;
+                // Checking recorded the evidence of inspection's use, which
+                // the method's dictionaries and literal arguments come from.
+                if (inspection) |use| if (self.inspectedThroughUse(worker_id)) {
+                    const entry = try self.inspectUseWorker(.{ .module = nominal.decl.module, .entry = use.entry });
+                    const instance = try self.instantiateTarget(entry, try self.entryFormal(entry), try self.overrideInterface(method_index, nominal_ty));
+                    slot.* = .{ .procedure = .{ .entry = entry, .target = entry, .bound = instance.bound, .dicts = instance.requirements } };
+                    continue;
+                };
                 const formal = try self.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
                 const instance = try self.instantiateTarget(worker_id, formal, try self.overrideInterface(method_index, nominal_ty));
                 slot.* = .{ .procedure = .{ .entry = try self.methodEntryWorker(worker_id), .target = worker_id, .bound = instance.bound, .dicts = instance.requirements } };
@@ -3854,7 +3881,7 @@ pub const Program = struct {
     /// The type a nominal method override is called at: `is_eq` compares
     /// two values to a Bool, `to_hash` feeds one into the Builtin hasher,
     /// and `to_inspect` renders one as a Str.
-    fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
+    pub fn overrideInterface(self: *Program, method_index: usize, nominal_ty: TypeId) Allocator.Error!TypeId {
         return switch (method_index) {
             0 => try self.store.intern(.{ .function = .{ .args = &.{ nominal_ty, nominal_ty }, .ret = try self.store.primitive(.bool), .effectful = false } }),
             1 => blk: {
@@ -3874,7 +3901,7 @@ pub const Program = struct {
         if (requirements.len == 0) return .{ .bound = bound, .requirements = requirements };
         const key = switch (target_worker.key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.module(key.module).view.checked_procedure_templates;
         const params = poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params);
@@ -3995,7 +4022,7 @@ pub const Program = struct {
                 // The wrapper's value is the method: the wrapper takes the
                 // instantiation relating the entry's type to the callable.
                 .callable_eval => |eval| try self.enter(requirement, eval.wrapper, eval.entry, try self.program.instantiateTarget(eval.wrapper, try self.program.entryFormal(eval.entry), requirement.callable)),
-                .structural, .crash, .scope_variable, .derived => try self.addComplete(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
+                .structural, .crash, .scope_variable, .evidence_only => try self.addComplete(.{ .requirement = requirement, .kind = .{ .resolved = resolution } }),
             }
         }
 
@@ -4086,7 +4113,7 @@ pub const Program = struct {
         if (target_worker.dictionary_params.len == 0) return;
         const key = switch (target_worker.key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.module(key.module).view.checked_procedure_templates;
         const all_params = poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params);
@@ -4143,7 +4170,7 @@ pub const Program = struct {
                 const callable = try self.converter().convert(module_index, param.callable_ty, env);
                 const method_target = switch (try self.resolveRequirement(.{ .module = module_index, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
                     .target => |method_target| method_target,
-                    .structural, .crash, .scope_variable, .derived, .callable_eval => continue,
+                    .structural, .crash, .scope_variable, .evidence_only, .callable_eval => continue,
                 };
                 // The method's own type at the requirement's callable: its
                 // variables the callable determines take those types, the
@@ -4329,7 +4356,7 @@ pub const Program = struct {
                         const entry = try self.callableEvalEntryWorker(requirement.module, self.callableEvalBinding(binding));
                         return .{ .callable_eval = .{ .wrapper = self.callableEvalWrapperId(self.callableEvalBinding(binding)), .entry = entry } };
                     },
-                    .local_proc => invariant("a method a local procedure implements belongs to a type declared in a function body, which no type-resolved requirement outside that body names"),
+                    .local_proc => return .evidence_only,
                 },
             };
         }
@@ -4356,7 +4383,7 @@ pub const Program = struct {
     fn structuralResolution(kind: static_dispatch.StructuralKind, dispatcher: TypeId) RequirementResolution {
         return switch (kind) {
             .equality, .hash => .{ .structural = .{ .method = structuralMethodOf(kind), .over = dispatcher } },
-            .parser, .encoder, .map, .map_effectful => .{ .derived = kind },
+            .parser, .encoder, .map, .map_effectful => .evidence_only,
         };
     }
 
@@ -4646,7 +4673,7 @@ pub const Program = struct {
             const scoped = self.worker(current).*;
             const outer: ?WorkerId = switch (scoped.key) {
                 .lambda => |lambda| lambda.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => null,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => null,
             };
             const own = if (outer) |o| scoped.literal_scopes.len != self.worker(o).literal_scopes.len else scoped.literal_scopes.len != 0;
             if (own) try owners.append(allocator, current);
@@ -4702,31 +4729,83 @@ pub const Program = struct {
         return id;
     }
 
+    /// An erased worker that the object of module `module_index` defines
+    /// under `identity`.
+    fn addImportedErasedWorker(self: *Program, key: WorkerKey, module_index: ModuleIndex, scheme_vars: []const checked.CheckedTypeId, params: []const TypeId, ret: TypeId, identity: LIR.ProcIdentity) Allocator.Error!WorkerId {
+        const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
+        const proc = try self.addImportedProc(identity, module_index, .erased_record);
+        try self.workers.append(self.allocator, .{
+            .key = key,
+            .proc = proc,
+            .module = module_index,
+            .scheme_vars = scheme_vars,
+            .dictionary_params = &.{},
+            .params = params,
+            .ret = ret,
+            .imported = true,
+            .lowered = true,
+            .queued = true,
+        });
+        try self.worker_ids.put(self.allocator, key, id);
+        return id;
+    }
+
+    /// Whether inspection calls the `to_inspect` method `method` through its
+    /// use's entry (`WorkerKey.inspect_use`): the method takes a dictionary or
+    /// a literal argument, which only the use's evidence names.
+    fn inspectedThroughUse(self: *Program, method: WorkerId) bool {
+        const target = self.worker(method);
+        return target.dictionary_params.len != 0 or target.literal_params != 0;
+    }
+
+    /// The erased entry of inspection's use `use`, a `T -> Str` over the
+    /// owner's type variables and the literals they leave open
+    /// (`WorkerKey.inspect_use`).
+    pub fn inspectUseWorker(self: *Program, use: InspectUse) Allocator.Error!WorkerId {
+        const key: WorkerKey = .{ .inspect_use = use };
+        if (self.worker_ids.get(key)) |existing| return existing;
+        const view = self.module(use.module).view;
+        const override = inspectOverrideOf(view, use);
+        const callable_ty = override.callable_ty;
+        const arena = self.arena.allocator();
+        const scheme_vars = try self.converter().typeVariables(arena, use.module, callable_ty);
+        const bound = try arena.alloc(TypeId, scheme_vars.len);
+        for (bound, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+        const function = switch (self.store.get(try self.converter().convert(use.module, callable_ty, .{ .module = use.module, .vars = scheme_vars, .bound = bound }))) {
+            .function => |function| function,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("inspection's use of a method is no function"),
+        };
+        const params = try arena.dupe(TypeId, self.store.span(function.args));
+        const identity = try self.workerIdentity(key);
+        // The use reads its module's evidence and literal roots, so that
+        // module's object defines the entry, and any other unit imports it.
+        const id = if (self.ownsModule(use.module))
+            try self.addErasedWorkerWithIdentity(key, use.module, scheme_vars, params, function.ret, identity, LIR.EmissionUnit.module(@backingInt(use.module)))
+        else
+            try self.addImportedErasedWorker(key, use.module, scheme_vars, params, function.ret, identity);
+        // The use's own scope holds the literals the owner's type arguments
+        // leave open (design.md "Literal Arguments").
+        const literal_requirements = poolSlice(checked.LiteralRequirement, view.checked_procedure_templates.literal_requirements_pool.items(), override.literal_requirements);
+        const entry = self.worker(id);
+        entry.literal_params = @intCast(literal_requirements.len);
+        entry.literal_scopes = try arena.dupe([]const checked.LiteralRequirement, &.{literal_requirements});
+        return id;
+    }
+
+    /// The override whose use by inspection `use` names, in its module `view`.
+    pub fn inspectOverrideOf(view: checked.ImportedModuleView, use: InspectUse) static_dispatch.InspectOverride {
+        return view.method_registry.inspectOverrideAt(use.entry) orelse
+            invariant("inspection's use of a method names a registry entry that holds no override");
+    }
+
     /// The dictionary entry of template worker `target`.
     pub fn methodEntryWorker(self: *Program, target: WorkerId) Allocator.Error!WorkerId {
         const key: WorkerKey = .{ .method_entry = target };
         if (self.worker_ids.get(key)) |existing| return existing;
         const target_worker = self.worker(target).*;
         const identity = try self.workerIdentity(key);
-        if (target_worker.imported) {
-            // The entry of an imported template is its object's.
-            const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
-            const proc = try self.addImportedProc(identity, target_worker.module, .erased_record);
-            try self.workers.append(self.allocator, .{
-                .key = key,
-                .proc = proc,
-                .module = target_worker.module,
-                .scheme_vars = target_worker.scheme_vars,
-                .dictionary_params = &.{},
-                .params = target_worker.params,
-                .ret = target_worker.ret,
-                .imported = true,
-                .lowered = true,
-                .queued = true,
-            });
-            try self.worker_ids.put(self.allocator, key, id);
-            return id;
-        }
+        // The entry of an imported template is its object's.
+        if (target_worker.imported) return try self.addImportedErasedWorker(key, target_worker.module, target_worker.scheme_vars, target_worker.params, target_worker.ret, identity);
         // The entry is its target module's own, emitted with the target, so
         // it shares that module's emission unit and its call demands the
         // target's ownership variants as any call inside the module does.
@@ -4747,26 +4826,37 @@ pub const Program = struct {
             const target_worker = self.worker(target).*;
             if (target_worker.literal_scopes.len != 0 and literal_requirement < target_worker.literal_scopes[0].len) {
                 const requirement = target_worker.literal_scopes[0][literal_requirement];
-                // A polymorphic constant's instance is never computed where
-                // it is read: it is the compile-time root of the constant at
-                // the instance's closed type.
+                // A polymorphic constant's instance is the compile-time root
+                // of the constant at the instance's closed type. An instance
+                // only inspection reaches has no root, and its thunk
+                // computes the constant (design.md "Polymorphic Constants").
                 if (requirement.site.kind == .constant_instance) {
                     const ty = try self.converter().convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
-                    const instance = try self.constantInstance(requirement.site, ty) orelse
+                    if (try self.constantInstance(requirement.site, ty)) |instance| return try self.rootThunkEntry(instance.module, instance.root, ty);
+                    if (@import("builtin").mode == .debug and !self.openInspectionReads(requirement.site)) {
                         invariant("a polymorphic constant is read at a closed instance no compile-time root evaluates");
-                    return try self.rootThunkEntry(instance.module, instance.root, ty);
+                    }
                 }
             }
         }
-        const bound_ty = try self.store.intern(.{ .tuple = bound });
-        const key: WorkerKey = .{ .literal_thunk = .{ .target = target, .bound = bound_ty, .literal_requirement = literal_requirement } };
-        if (self.worker_ids.get(key)) |existing| return existing;
         const target_worker = self.worker(target).*;
         if (bound.len != target_worker.scheme_vars.len) invariant("a literal thunk's types differ from its target's scheme");
         if (target_worker.literal_scopes.len == 0 or literal_requirement >= target_worker.literal_scopes[0].len) invariant("a literal thunk names an literal_requirement its target's scope does not have");
-        const ty = target_worker.literal_scopes[0][literal_requirement].ty;
-        const ret = try self.converter().convert(target_worker.module, ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
-        return try self.addErasedWorker(key, target_worker.module, &.{}, &.{}, ret, "boxy.literal_thunk");
+        const requirement = target_worker.literal_scopes[0][literal_requirement];
+        const types_in = self.converter();
+        const ret_at_bound = try types_in.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = bound });
+        // A literal's conversion is its type's, so it has none at a variable.
+        if (requirement.site.kind != .constant_instance and self.store.get(ret_at_bound) == .variable) invariant("a literal thunk converts its literal at a type variable");
+        const generic = !try types_in.representationClosed(ret_at_bound);
+        const thunk_bound: []const TypeId = if (generic) blk: {
+            const variables = try self.arena.allocator().alloc(TypeId, bound.len);
+            for (variables, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+            break :blk variables;
+        } else bound;
+        const key: WorkerKey = .{ .literal_thunk = .{ .target = target, .bound = try self.store.intern(.{ .tuple = thunk_bound }), .literal_requirement = literal_requirement } };
+        if (self.worker_ids.get(key)) |existing| return existing;
+        const ret = if (generic) try types_in.convert(target_worker.module, requirement.ty, .{ .module = target_worker.module, .vars = target_worker.scheme_vars, .bound = thunk_bound }) else ret_at_bound;
+        return try self.addErasedWorker(key, target_worker.module, if (generic) target_worker.scheme_vars else &.{}, &.{}, ret, "boxy.literal_thunk");
     }
 
     /// The entry of the immortal callable of `literal_argument` root `root`
@@ -4868,7 +4958,7 @@ pub const Program = struct {
             .root_slot => self.programLocalIdentity(role, @backingInt(id)),
             .root_restore => invariant("a root restore thunk names its identity by its value's type (`rootValueWorker`)"),
             .adapter, .structural, .structural_map, .crash_dictionary, .literal_thunk, .codec, .convert, .callable_eval_entry => try self.generatedWorkerIdentity(key, module_index, @backingInt(id), &.{}),
-            .template, .lambda, .default, .method_entry, .root, .static_data, .inline_literal => invariant("a worker a module's object defines is no generated erased worker"),
+            .template, .lambda, .default, .method_entry, .inspect_use, .root, .static_data, .inline_literal => invariant("a worker a module's object defines is no generated erased worker"),
         };
         return try self.addErasedWorkerWithIdentity(key, module_index, scheme_vars, params, ret, identity, .isolated);
     }
@@ -4920,7 +5010,7 @@ pub const Program = struct {
                 const owner = self.moduleByKey(required.artifact);
                 break :blk .{ .module = owner.index, .body = owner.view.top_level_procedure_bindings.bindings.items()[@backingInt(required.procedure_binding)].body };
             },
-            .hosted => |hosted| .{ .module = self.moduleByKey(.{ .bytes = hosted.template.artifact.bytes }).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
+            .hosted => |hosted| .{ .module = self.moduleByKey(hosted.template.artifact).index, .body = .{ .direct_template = .{ .proc_value = hosted.proc, .template = .{ .checked = hosted.template } } } },
         };
     }
 
@@ -4980,6 +5070,16 @@ pub const Program = struct {
             self.constant_instances = instances;
         }
         return self.constant_instances.?.get(.{ .module = site.module.bytes, .constant = site.node, .ty = ty });
+    }
+
+    /// Whether an inspection of some type can read an instance of the
+    /// polymorphic constant `site` names that no compile-time root holds
+    /// (`CheckedProcedureTemplateTable.inspectionLeavesInstanceOpen`).
+    fn openInspectionReads(self: *const Program, site: checked.LiteralSite) bool {
+        for (self.modules.views.items) |*reader| {
+            if (reader.view.checked_procedure_templates.inspectionLeavesInstanceOpen(reader.view.method_registry, site.module, site.constantRoot())) return true;
+        }
+        return false;
     }
 
     /// Whether compile-time root `candidate` takes precedence over `held`
@@ -5453,7 +5553,7 @@ pub const Program = struct {
                         continue;
                     }
                 },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => {},
             }
             const arena = self.arena.allocator();
             const bound = try arena.alloc(TypeId, target.scheme_vars.len);
@@ -5468,7 +5568,7 @@ pub const Program = struct {
                     @memcpy(bound[0..outer_bound.len], outer_bound);
                     @memcpy(bound[outer_bound.len..][0..target.own_bound.len], target.own_bound);
                 },
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => {},
             }
             const positions = try arena.create(types.VarPositions);
             positions.* = try types.VarPositions.init(arena, target.scheme_vars);
@@ -5513,12 +5613,16 @@ pub const Program = struct {
                 .dicts = Codec.pieceDictCount(self, piece),
             }),
             .adapter, .default => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .inspect_use => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len), .literals = target.literal_params }),
             .method_entry => |entry_target| self.inputLayout(entry_target),
             .structural, .structural_map => Tables.InputLayout.flat(.{ .descs = target.structural_descs }),
             // The entry's table is its binding's entry wrapper's
             // (`callableEvalEntryWorker`), which exists once the entry does.
             .callable_eval_entry => |binding| self.inputLayout(self.callableEvalWrapperId(binding)),
-            .literal_thunk, .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
+            // A thunk generic over its target's scheme takes the descriptors
+            // of that scheme's variables; any other has no variables.
+            .literal_thunk => Tables.InputLayout.flat(.{ .descs = @intCast(target.scheme_vars.len) }),
+            .root_slot, .root_restore, .root, .static_data, .inline_literal, .crash_dictionary, .convert => .{},
         };
     }
 
@@ -5642,6 +5746,7 @@ fn perfNameOf(program: *Program, a: Allocator, names: []?[]const u8, id: WorkerI
             const owner = program.module(binding.module);
             break :blk .{ .module = owner.nameStore().moduleNameText(owner.view.module_identity.module_name), .text = "callable_eval_entry", .number = @backingInt(binding.template) };
         },
+        .inspect_use => |use| .{ .module = module_name, .text = "inspect_use", .number = use.entry },
         .root => |index| .{ .text = "root", .number = index },
         .static_data => |index| .{ .text = "static_data", .number = index },
         .inline_literal => |key| .{ .module = module_name, .text = "inline_literal", .number = @backingInt(key.expr) },
@@ -6010,7 +6115,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
                     invariant("a default worker's expression belonged to no nominal declaration's field");
                 break :blk try std.fmt.allocPrint(program.arena.allocator(), "{s}.{s}.default", .{ env.common.idents.getText(field.type_name), env.common.idents.getText(field.field_name) });
             },
-            inline .adapter, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
+            inline .adapter, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => |_, kind| "boxy." ++ @tagName(kind),
         };
         try program.result.store.setProcDebugName(worker.proc, name);
     }
@@ -6033,9 +6138,10 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
 /// Queue every worker a library unit's module defines for other objects:
 /// each template and its dictionary entry (a template is a function value
 /// wherever another module names it, and a method wherever one dispatches
-/// to it), and each `??` default expression (design.md "Per-Module
-/// Output"). Finish this closure and publish its exports before lowering
-/// command roots, whose private helpers are not an interface for importers.
+/// to it), each `??` default expression, and the entry of inspection's use
+/// of each override that takes evidence (design.md "Per-Module Output").
+/// Finish this closure and publish its exports before lowering command roots,
+/// whose private helpers are not an interface for importers.
 fn seedUnitWorkers(program: *Program) Allocator.Error!void {
     var stored_value_workers: std.ArrayList(WorkerId) = .empty;
     defer stored_value_workers.deinit(program.allocator);
@@ -6085,7 +6191,7 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
         }
         var seeded_local_procedures: collections.DenseMapUnmanaged(ExprId, void) = .empty;
         defer seeded_local_procedures.deinit(program.allocator);
-        for (view.view.method_registry.entries.items()) |entry| {
+        for (view.view.method_registry.entries.items(), 0..) |entry, entry_index| {
             const target = entry.target orelse continue;
             const template = switch (target.kind) {
                 .procedure => |procedure| procedure.template,
@@ -6098,6 +6204,10 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             const owner = program.moduleByKey(.{ .bytes = template.artifact.bytes });
             if (try templateRejected(program, owner, owner.view.checked_procedure_templates.get(template.template))) continue;
             const worker = try program.templateRefWorker(template);
+            // Every importer's descriptor of the owner names the entry of
+            // inspection's use.
+            if (view.view.method_registry.inspectOverrideAt(@intCast(entry_index)) != null and program.inspectedThroughUse(worker))
+                _ = try program.inspectUseWorker(.{ .module = view.index, .entry = @intCast(entry_index) });
             if (program.worker(worker).imported) continue;
             _ = try program.methodEntryWorker(worker);
         }
@@ -6246,6 +6356,8 @@ fn rootValueRestoredByReaders(root: checked.CompileTimeRoot) bool {
 /// - every worker a stored function value of a compile-time root names,
 ///   which a reader restoring the value names (`seedStoredValueWorkers`);
 /// - every default, which a construction omitting its field calls;
+/// - every entry of inspection's use of an override, which an importer's
+///   descriptor of the owner holds;
 /// - every lambda and dictionary entry that takes a type table: a function
 ///   value an importer's compile-time evaluation stored can be any of them,
 ///   and restoring it fills its table;
@@ -6372,7 +6484,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
     // the workers its recipe names.
     for (stored_value_workers) |id| try visit.worker(id);
     for (program.workers.items, 0..) |worker, index| switch (worker.key) {
-        .default => try visit.worker(@fromBackingInt(@intCast(index))),
+        .default, .inspect_use => try visit.worker(@fromBackingInt(@intCast(index))),
         .lambda, .method_entry => if (worker.needs != null) try visit.worker(@fromBackingInt(@intCast(index))),
         .template, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
     };
@@ -6391,7 +6503,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         if (worker.imported or !worker.lowered or !Program.exportableKind(worker.key)) continue;
         const template: collections.OptionalU32 = switch (worker.key) {
             .template => |key| .some(@backingInt(key.template)),
-            .lambda, .method_entry, .default, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .none,
+            .lambda, .method_entry, .default, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .inspect_use => .none,
         };
         program.result.boxy_exports.putAssumeCapacity(program.result.store.getProcSpecImmediate(worker.proc).identity, .{ .template = template, .visible = is_visible });
     }

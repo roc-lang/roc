@@ -615,6 +615,7 @@ pub const Walker = struct {
             switch (node.nested) {
                 .resolved => try self.walkEntries(module, plans.nestedEvidence(node)),
                 .through_alias => try self.walkEntries(module, plans.aliasScopeEvidence(node)),
+                .recursive => |repeated| try self.nodes.append(self.allocator, repeated),
                 .from_callable => {},
             }
         }

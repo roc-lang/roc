@@ -4231,6 +4231,100 @@ pub const InstGraph = struct {
         return self.find(left) == self.find(right);
     }
 
+    /// Whether two live nodes denote one type: they have the same structure
+    /// down to unresolved cells, each of which denotes only its own class.
+    /// Aliases are transparent, and nominal applications are the same when
+    /// their declarations and arguments are. Nothing is related.
+    pub fn sameType(self: *InstGraph, raw_left: NodeId, raw_right: NodeId) Allocator.Error!bool {
+        const Pair = struct { left: NodeId, right: NodeId };
+        var pending = std.ArrayList(Pair).empty;
+        defer pending.deinit(self.allocator);
+        // Pairs already found alike or being compared, which a recursive
+        // structural type reaches again.
+        var assumed = std.AutoHashMapUnmanaged(Pair, void).empty;
+        defer assumed.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .left = raw_left, .right = raw_right });
+        while (pending.pop()) |raw_pair| {
+            const pair: Pair = .{ .left = try self.aliasedNode(raw_pair.left), .right = try self.aliasedNode(raw_pair.right) };
+            if (pair.left == pair.right) continue;
+            const left = try self.rootContent(pair.left);
+            const right = try self.rootContent(pair.right);
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            switch (left) {
+                .redirect, .leaf => unreachable, // rootContent reads a class root and expands its leaf
+                .unresolved, .hole => return false,
+                .primitive => |primitive| if (primitive != right.primitive) return false,
+                .erased => |digest| if (!std.mem.eql(u8, &digest.bytes, &right.erased.bytes)) return false,
+                .empty_tag_union, .empty_record, .zst => {},
+                .list => |item| try pending.append(self.allocator, .{ .left = item, .right = right.list }),
+                .box => |item| try pending.append(self.allocator, .{ .left = item, .right = right.box }),
+                .tuple => |items| {
+                    if (items.len != right.tuple.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (items, right.tuple) |left_item, right_item| try pending.append(self.allocator, .{ .left = left_item, .right = right_item });
+                },
+                .func => |function| {
+                    if (function.args.len != right.func.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (function.args, right.func.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                    try pending.append(self.allocator, .{ .left = function.ret, .right = right.func.ret });
+                },
+                .named => |named| {
+                    const other = right.named;
+                    if (named.kind != other.kind or
+                        !sameTypeDef(named.def, other.def) or
+                        named.builtin_owner != other.builtin_owner or
+                        named.args.len != other.args.len) return false;
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    for (named.args, other.args) |left_arg, right_arg| try pending.append(self.allocator, .{ .left = left_arg, .right = right_arg });
+                },
+                .tag_union => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    // A flattened row's tags are sorted by label.
+                    const left_row = try self.flattenTagRow(pair.left);
+                    const right_row = try self.flattenTagRow(pair.right);
+                    if (left_row.tags.len != right_row.tags.len) return false;
+                    for (left_row.tags, right_row.tags) |left_tag, right_tag| {
+                        if (left_tag.name != right_tag.name or left_tag.payloads.len != right_tag.payloads.len) return false;
+                        for (left_tag.payloads, right_tag.payloads) |left_payload, right_payload| {
+                            try pending.append(self.allocator, .{ .left = left_payload, .right = right_payload });
+                        }
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+                .record => {
+                    if ((try assumed.getOrPut(self.allocator, pair)).found_existing) continue;
+                    const left_row = try self.flattenRecordRow(pair.left);
+                    const right_row = try self.flattenRecordRow(pair.right);
+                    if (left_row.fields.len != right_row.fields.len) return false;
+                    for (left_row.fields, 0..) |left_field, index| {
+                        const right_field = if (right_row.fields[index].name == left_field.name)
+                            right_row.fields[index]
+                        else for (right_row.fields) |field| {
+                            if (field.name == left_field.name) break field;
+                        } else return false;
+                        try pending.append(self.allocator, .{ .left = self.fieldValueNode(left_field), .right = self.fieldValueNode(right_field) });
+                    }
+                    try pending.append(self.allocator, .{ .left = left_row.ext, .right = right_row.ext });
+                },
+            }
+        }
+        return true;
+    }
+
+    /// The class root a node denotes once its alias wrappers are read
+    /// through.
+    fn aliasedNode(self: *InstGraph, raw_node: NodeId) Allocator.Error!NodeId {
+        var node = self.find(raw_node);
+        while (true) {
+            const node_content = try self.rootContent(node);
+            if (node_content != .named or node_content.named.kind != .alias) return node;
+            const backing = node_content.named.backing.get() orelse
+                Common.invariant("instantiation type comparison reached an alias without backing");
+            node = self.find(backing.node);
+        }
+    }
+
     fn relatedNamedInstanceRoot(self: *InstGraph, node: NodeId) NodeId {
         var root = node;
         while (self.related_named_instances.get(root)) |entry| {

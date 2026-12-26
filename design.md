@@ -1610,6 +1610,22 @@ Effect dependencies do not broaden signature reachability for literal defaulting
 they encode invoked effects, not additional parameters of the enclosing function.
 Existing instantiation substitutions take precedence over ordinary rank-based
 sharing, so the formula and its dispatch requirements use one copied graph.
+A formula can name variables of functions the definition refers to, which its
+own type and requirements do not reach. In
+
+```roc
+show = |items, v| if List.is_empty(items) Json.to_str({ v: v }) else count(items)
+
+count = |items| show(items, 41)
+```
+
+each formula names the callables the other one's body dispatches. An
+instantiation copies such a variable to keep the formula whole, and copies its
+dispatch constraints with it, but the use does not run them: whatever it does
+run, its scheme's type or requirements state. So a copy only the formula
+reaches registers no obligation of the use
+(`InstantiatedVarContext.states_dispatches`), and an undetermined variable is
+reported once, where the program leaves it undetermined.
 Independent definitions checked on demand suspend the forcing body's effect
 context; lexical callbacks establish their own body context.
 Literal-defaulting rounds drain both deferred and newly instantiated dispatch
@@ -7498,6 +7514,15 @@ definitions refer back to the binding, as a method `get` that a function
 `overlay` dispatches to and that calls `overlay` by name does. The pinned copies generalize with the binding, as
 the shared structure of an unannotated dispatch cycle does.
 
+A group that refers back to an enclosing one finishes first, but a variable
+its definitions share with the enclosing group generalizes only there. When an
+annotated definition's body holds such a variable in one of its slots, the
+scheme stays open past its own group's boundary: the boundary that generalizes
+the last of the slots relates the scheme's uses and publishes it
+(`PredeclaredSlots.open_at`), and a use made meanwhile is pinned at that
+boundary's rank. A slot judged earlier would look like one the scheme does not
+quantify, and its uses would all share one type.
+
 A rejected relation is a Type Mismatch at the use, naming the use's type
 and the definition's final one; the use becomes a runtime error and the
 definition keeps its scheme, as for any other rejected use. A body slot
@@ -8082,6 +8107,199 @@ requirement whose callable reaches only variables the type reaches is not
 recorded separately: evidence already finds them through the type.
 `test/cli/GeneralizedLocalReturnsEvidenceClosure.roc` pins the program above.
 
+A method of a type declared in a function body keeps its scheme past that
+boundary. Its name goes out of scope there, but its type need not: a value of
+the type can leave the body, and a codec left to the enclosing function's uses
+can name the type in a record. In
+
+```roc
+make = |_| {
+    Local := [L].{
+        encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)("l", state)
+    }
+    Local.L
+}
+
+text = Json.to_str(make({}))
+```
+
+`encoder_for` holds the relation that encodes a `Str` with any `encoding`, and
+the dispatch that selects it is resolved for `text`, after `make` generalized.
+The closing boundary therefore leaves the method its scheme with every
+requirement it holds (`TypeScheme.left_scope`), and each dispatch copies them as
+it copies a top-level method's.
+
+### Requirements Of A Recursive Group
+
+A reference to a definition that has not generalized shares the definition's
+own type variables (the ML binding-group rule, above). A reference to an
+annotated one instantiates its annotation instead, and shares every variable
+the annotation does not mention, as uses share an annotation's `_`. What the
+definition requires of the shared variables, the referring definition requires
+too, whatever its own type says. In
+
+```roc
+show = |n, v| if n == 0 Json.to_str({ v: v }) else count(n - 1)
+
+count = |n| show(n, 41)
+```
+
+`show` and `count` generalize together. `show`'s type is
+`U64, a -> Str`, and `show` holds the relation that encodes `{ v : a }`.
+`count`'s type is `U64 -> Str`, which reaches neither the relation nor `a`,
+yet a call of `count` runs `show` at some `a` and must supply both.
+
+The boundary that generalizes the definitions decides this
+(`Check.shareInFlightRequirements`). The checker records each reference made
+to a definition whose boundary has not run, whether the reference is written
+as a name or selected by a static dispatch: which definition refers, which it
+refers to, and where (`Check.in_flight_references`). A group nested in another
+group's traversal can refer back to it, so the finished group's references
+pass to the enclosing group, whose boundary generalizes both. Until then the
+finished group's schemes hold their requirements on the enclosing group's
+variables, even a scheme that quantifies nothing of its own. For each
+requirement that some definition holds, the boundary follows the references
+from its holders back to their users and gives each user one answer:
+
+- **Held.** The definition's type reaches the requirement's variables. A
+  requirement attached to such a variable is already part of the scheme; an
+  explicit relation, such as a structural codec's, joins it.
+- **Decided at each use.** The definition's type does not reach the
+  variables, and defaulting or row closing gives every one of them a type.
+  The requirement joins the scheme, which quantifies the variables, and each
+  use copies them and decides its own copy (Scheme Relations Through Unrooted
+  Variables). `count` above is one: every use of it encodes a `Dec`.
+- **Undetermined.** Nothing gives the variables a type, and the requirement
+  runs whether or not a value of the type exists: a codec, or a contract the
+  body dispatches. The reference that leaves them undetermined is then checked
+  as a use of a finished definition is, and reports what such a use reports.
+- **Vacuous.** The requirement dispatches only on a value of the undetermined
+  type, and no such value exists. Nothing is recorded.
+
+A reference to an annotated member can use it at other types than the group's
+own. In
+
+```roc
+encode : a, U64 -> Str where [a.Json.Encodable([])]
+encode = |x, n| encode_both(x, 7, n)
+
+encode_both = |x, y, n| if n == 0 Json.to_str({ x, y }) else encode("s", n - 1)
+```
+
+`encode` requires the codec of `{ x : a, y : b }`, where `b` is the type of its
+`7`. The use in `encode_both` replaces `a` with `Str` and shares `b`, so
+`encode_both` requires the codec of `{ x : Str, y : b }` as well, and the use's
+record pairs the two relations. That requirement then follows the references as
+any other does. Two that are the same relation of the same variables are one.
+A recursion passes each type variable through unchanged or replaces it with a
+type that has none (Polymorphic Recursion), so a relation carried around it
+again has fewer variables, and the propagation ends; one that would not get
+smaller belongs to a recursion that rule rejects, and is carried no further. A
+requirement attached to a shared variable `b` is a method of `b`, which has one
+type wherever the group uses `b`; a use whose types would change that type is a
+Type Mismatch, as an unsatisfiable predeclared use is.
+
+A reference from outside the group shares nothing. A static dispatch can select
+an annotated method before the method's group is checked, from a definition the
+group does not refer to, and a generated codec's call belongs to no definition.
+The boundary gives such a use its own copy of every requirement its record does
+not pair yet, as a use of the finished definition would have.
+
+A local function that contains such a reference needs the requirement too, and
+its boundary ran before the group's. When its own type carries the requirement
+its scheme states it. Otherwise the function depends on the type context of
+the definition around it, as one that names an enclosing type variable does, so
+it is never a promoted local procedure (`Check.LocalProcedureCandidate`), and
+its evidence comes from the enclosing scheme.
+
+A method of a type declared in a function body is the exception, because a
+dispatch outside the function can select it, where there is no enclosing scheme
+to ask. In
+
+```roc
+show = |n, v| {
+	Local := [L].{
+		encoder_for = |encoding| |_local, state| Str.encoder_for(encoding)(relay(0), state)
+	}
+	if n == 0 Json.to_str({ v: v }) else Json.to_str({ inner: Local.L, v: v })
+}
+
+relay = |n| show(n, 41)
+```
+
+the codec of `{ inner : Local, v : v }` is built by `show`'s callers, which know
+`v`, and `Local` names none of `show`'s type variables (Body-Local Type
+Context), so its encoder is one procedure wherever it is selected. The boundary
+answers for such a method as it does for a definition: the `0` that `relay`
+takes is on a variable the encoder's type does not reach, so it is decided at
+each use of the encoder. The local bindings around the type that its methods
+reach are answered for the same way, since they run wherever the methods do
+(`RequirementSharing.local_type_parts`). A relation such a method's own body
+makes over a variable it shares with the group, such as the codec of `{ y: y }`
+where `y` is what a member returned, was captured by the method's scheme at the
+method's own boundary, and is collected from that scheme as a definition's are
+from its own. The group's boundary is the first to quantify `y`, so it is what
+makes the method's relation a template for each use to instantiate. A type variable an annotation of the
+enclosing function introduces is the one thing they take from around them: the
+type depends on it, and lists it.
+
+A local binding with a type of its own is a step of the propagation between the
+definitions, because each use of it instantiates it separately. In
+
+```roc
+run = |n, v| {
+	again = |x| encode(x, n - 1)
+	"${again(v)} ${again("s")}"
+}
+```
+
+where `encode` is an annotated member that shares a hidden `b`, `again`
+quantifies the type of `x`, so the codec of `{ x : x, y : b }` is a requirement
+of `again`, and `run` requires the codec at each of the two types `again` is
+used at. The boundary therefore records references to such a binding as it
+records references to the definitions (`Check.in_flight_locals`), and each
+requirement stops at the innermost local function that quantifies one of its
+variables. That function states the requirement on its own scheme
+(`addLocalSharedRequirement`), and its uses carry it further out. A
+requirement that no local function around a reference quantifies passes
+straight to the definition. A name for a definition, `g = show`, is a step in
+the same way: its uses take the requirements it quantifies from `g` and every
+other one from the reference it names.
+
+A definition whose references are only mentions takes no requirement from
+them: `_ = show` binds nothing, and a local `g = show` refers to `show` only
+where `g` itself is looked up. Its evidence still states every requirement of
+`show`'s scheme, and no edge supplies the one for a codec that only a use can
+choose (`BindingSchemeCodecRequirement.requires_instantiation`). Nothing
+reached from the definition runs that codec, so the evidence is `unreachable`.
+The same is true of a mention of a finished definition.
+
+A finished group that refers back to an open one captured its own requirements
+while the variables it shares with the open group were still open. The open
+group's boundary quantifies them, so it retires the finished definitions' copies
+of attached relations as it retires its own, and makes their generated codec
+relations over those variables templates as it does its own
+(`retireFinishedMemberRequirements`), before it shares anything.
+
+A reference that takes a requirement from the scheme around it passes on
+evidence that each use of that scheme supplies. In
+
+```roc
+show = |n, v| if n == 0.U8 Json.to_str({ v: v }) else relay(0)
+
+relay = |n| show(n, 41)
+```
+
+`relay(0)` names nothing local and has a concrete type, yet the codec it needs
+is that of `show`'s own `{ v : a }`. The boundary records such references
+(`Check.scheme_supplied_references`), and an expression that evaluates one is
+never a compile-time root or a condition known at compile time
+(`finalizeContextualDispatches`).
+
+Every definition of the group takes the requirements in the order the boundary
+collected them, so evidence parameters do not depend on which reference was
+checked first.
+
 ### Value Bindings Generalize By Expression
 
 Adding an annotation may only make a binding's type less flexible, never more.
@@ -8409,6 +8627,11 @@ Inspection's call of a `to_inspect` override is a dispatch edge too, held by
 no template: checking records the override's instance at `T -> Str`
 (Inspect Overrides), and where `T` takes no type argument that instance is
 closed, so a polymorphic binding the override is bound to has a root there.
+Where `T` takes type arguments, the use is a scheme of its own over their
+variables: a literal requirement whose type names none of them has its root at
+the use, and any other is one of the use's own literal requirements
+(`MethodRegistryEntry.inspect_literal_requirements`), which the owner's
+descriptor supplies at the type arguments it describes.
 A use whose instance no edge names (a frame that derives its literal
 arguments from its types, a dictionary entry) reads the root of some module
 holding that constant at that closed type (`Program.constantInstance`,
@@ -8473,15 +8696,20 @@ it compares types (`InstGraph.specializationChoiceTypeViewForNode`), as the
 graph's relation freeze would give them; `items = match node { Leaf(_, x)
 => [x], Empty => [] }` reads `node` at `Leaf`'s `_` payload, which no
 instance of `items` fixes. A read that finds no instance is a compiler bug,
-with one exception:
-inspection's call of a `to_inspect` override whose owner takes type arguments
-(`T(a) -> Str`) computes the binding it is bound to in place
-(`InstanceRead.open_inspect_override`). Inspection reaches the owner at
-whatever arguments the inspected value has, in generic code too, where
-`Str.inspect` carries no requirement that could forward the instance to a
-caller, so no checked edge can name the instance at a closed type. The
-binding's body computes at the call the value an instance root at that type
-would store, and a `dbg` or `expect` in it runs there too.
+with one exception: an instance only inspection reaches is computed where it
+is read. Inspection calls a `to_inspect` override whose owner takes type
+arguments (`T(a) -> Str`) at whatever arguments the inspected value has, in
+generic code too, where `Str.inspect` carries no requirement that could
+forward an instance to a caller, so no checked edge can name at a closed type
+an instance the override leaves open in them: the binding the override is
+bound to, and every constant its body, or a function its body calls, reads at
+the owner's arguments (`empty` in `|g| g.items.concat(empty)`). Those are the
+constants among the uses' own literal requirements
+(`CheckedProcedureTemplateTable.inspectionLeavesInstanceOpen`). An edge or an
+owner without arguments can still give one of their instances a root, which
+every read at that type then restores. Otherwise the constant's body computes
+at the read the value an instance root at that type would store, and a `dbg`
+or `expect` in it runs there too.
 No global mutable state and no adapter or re-tagging wrapper exists. Each
 instance's stored functions are built at that closed instance, so their type
 descriptors are that instance's.
@@ -9887,7 +10115,9 @@ promotion while it already walks the body: each `s_decl` of a lambda or
 closure is a candidate, every local lookup, rigid-variable use (a
 type-rooted call or associated lookup through a type variable alias such as
 `Outer : a` among them, wherever the alias is declared), and reference to a
-local type declaration records the candidate depths it crosses, and the
+local type declaration records the candidate depths it crosses, the enclosing
+group's boundary records each candidate that needs a requirement only the
+enclosing definition states (Requirements Of A Recursive Group), and the
 greatest fixpoint over references between candidates removes every candidate
 that reaches a contextual one. A reference to a local type declaration makes
 the candidates it crosses contextual, from the shallowest of the variables,
@@ -9928,14 +10158,17 @@ procedure is the binding's own lambda or closure, or the local function its
 chain of local bindings reaches, as the method registry resolves it.
 
 Conditional diagnostics treat a dispatch as a reference to everything it
-selects. Only a module that declares a method in a function body can select a
-local procedure, so elsewhere a dispatch records nothing. In such a module, a
-receiver already of nominal type whose method binding is a local procedure
-records the promotion dependency a lookup of that procedure's binding would.
-Every other dispatch, including a lookup's instantiated scheme requirement,
-records a dispatch proof keyed by its constraint callable. Once targets and
-promotion settle, the proof is unavailable exactly when that dispatch, or a
-dispatch derived from it, selects an unpromoted local procedure. Derivation
+selects. Only a module that declares a method can select a local procedure or a
+method of the dispatch's own recursive group, so elsewhere a dispatch records
+nothing. In such a module, a dispatch, including a lookup's instantiated scheme
+requirement, records a dispatch proof keyed by its constraint callable, and one
+whose receiver is already of nominal type with a local procedure for its method
+also records the promotion dependency a lookup of that procedure's binding
+would. Once targets and promotion settle, the proof is unavailable exactly when
+that dispatch, or a dispatch derived from it, selects an unpromoted local
+procedure or takes a requirement from the scheme around it (Requirements Of A
+Recursive Group). A name of a definition whose group is still open records the
+same proof keyed by its expression. Derivation
 follows each selected target's parent, recorded derivation edges, and the
 component edges that link each component dispatch of a structural
 comparison or hash to that operation's constraint callable.
@@ -9974,7 +10207,8 @@ operands and then crashes; checking retires every lookup of its binding; and
 its declaration evaluates nothing, so lowering omits it from its block. A
 rejected method is never promoted, and checking treats it as
 its own local procedure, so no dispatch selecting it is available at compile
-time.
+time. A retired lookup reads nothing, so naming a rejected method does not keep
+a function that captures nothing from being promoted.
 
 A closure's capture list, which canonicalization writes, names a binding only
 for a reference the closure's body keeps in its source form: a runtime error
@@ -9996,6 +10230,34 @@ declaration-order-dependent runtime binders. The graph retains its declaration
 instance, instantiated type inputs, and callable representation. This rule
 does not apply to ordinary closures, whose invocation-specific values remain
 runtime captures even when their code is identical.
+
+### Names For Functions In Methods
+
+A value of a type declared in a function body can leave that body, so its
+methods, and the local functions they reach, run where the body's other
+bindings do not exist. A local binding whose right-hand side is itself a name
+(`again = helper`, or an associated `again = helper`) computes nothing: it has
+the type of what it names, generalized the same way, narrowed only by its own
+annotation. Such a chain of names that ends at a top-level binding, or at a
+local function that captures nothing, is no value of the body, and a method may
+read it (Methods Never Capture).
+
+Before any body is checked, `resolveNamesMethodsRead` makes each lookup of such
+a name, in a method or in a local function a method reaches, a lookup of what
+the chain ends at, and takes the name out of the captures of the closures there.
+Those functions then depend on no binding of the body, so promotion,
+compile-time evaluation and lowering see an ordinary reference to a procedure or
+a constant. The step reads canonical IR alone and is confined to modules that
+declare a method in a function body. A lookup written with a name whose chain
+has an annotation keeps the first annotated name (`annotated_name_uses`), and
+checking also relates the lookup's type to an instance of that annotation's
+scheme; the names before it in the chain have the same type. The type variables
+and local types the annotation names count as references by the function that
+reads the name. A lookup of an associated name through a type alias is resolved
+when checking resolves the alias. A chain that reaches a value of the body is
+left as written, and is reported as a capture. A right-hand side that is itself
+a name also stays as written: a method bound to one is dispatched to through the
+chain, as an exact procedure alias.
 
 ### Body-Local Type Context
 
@@ -10109,11 +10371,12 @@ declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
 (`lookupCheckedMethodTarget`); the target names its declaring module by
 checked digest (`LocalProcedureMethodTarget.module`), since a `module_idx`
-means nothing outside the checking environment that assigned it, and both
-backends build the procedure in that module, from the declaration context of the call instance of the declaring
-function whose dictionaries the caller is building, or of the instance a
-scheme handing the requirement on instantiates it at (Sealed Result Rows),
-while reading the
+means nothing outside the checking environment that assigned it. Publication
+reads the target's callable type and its scheme's literal requirements in that
+module, and both backends build the procedure in that module, from the
+declaration context of the call instance of the declaring function whose
+dictionaries the caller is building, or of the instance a scheme handing the
+requirement on instantiates it at (Sealed Result Rows), while reading the
 dispatch's evidence and substitution in the caller's view. Monotype resolves
 the target's view by that digest (`moduleForDigest`); Boxy lowers
 the procedure's value with its declaring module's view and switches back to
@@ -11697,6 +11960,120 @@ item type is the parts' type, so the caller's descriptor for the parts is
 the item descriptor that dictionary receives, and the iterator is
 constructed at `Iter`'s backing instantiated at that item type.
 
+### Recursive Dispatch Evidence
+
+Checking closes a dispatch that restates the obligation of a dispatch it was
+derived from: `go = |x, n| .. x.go(n - 1)` at one type needs `go` at that type
+again. The closed dispatch's scheme use names the one it repeats
+(`SchemeUseRecord.Slot.recursive_dispatch_target`), and its evidence node is
+`.recursive`, naming that dispatch's node, so the evidence graph has the cycle
+the program has. The repeated node is reserved when a recursive dispatch first
+names it and filled when its own evidence is resolved
+(`EvidencePass.repeatedNode`).
+
+What the repeated dispatch needs can be more than its type says: a derived
+codec's plan, or a method a local procedure implements. Where it is not
+(`EvidenceNode.determined_by_type`), sealing makes the recursive node
+`.from_callable`, and Boxy takes its method's dictionaries from their types,
+which gives a method one dictionary however many calls lead to it
+(`Program.dictionaryGraph`). Boxy reads any other recursive node as the node it
+repeats (`StaticDispatchPlanTable.evidenceSource`), and a method's dictionary
+that is needed while it is being built captures itself (`Body.nodeDictionary`).
+Methods that call one another reach a node along a number of paths that grows
+with the factorial of their number, so a body builds each node's dictionary
+once.
+Monotype specializes by type and ends the recursion there: it derives the
+evidence of a recursive node from its callable, which checking proved
+possible before closing the dispatch.
+
+### Derived Comparison Evidence
+
+A derived `is_eq` or `to_hash` compares or hashes a value's components. Where
+a component has a method of its own, that method can require more than its
+type says: `Foo(a) := [L(a)].{ is_eq = |x, y| Json.to_str(...) == ... }` needs
+an encoder for `a` in a format, with a number's defaulted type and a codec
+derivation chosen at one use. A component is therefore a dispatch like any
+other, exactly as if the program had written `x.component == y.component`:
+checking validates it, reports it when it is missing, and records its
+evidence, and no later stage selects its method again.
+
+- **Checking** leaves a comparison or hash of a record, tuple, or tag union a
+  dispatch while its type can still change. Once types settle, one with no
+  recorded component becomes the structural operation later stages decompose
+  (`Check.finalizeDerivedComparisonExprs`), as does an equality with a tag
+  that has no payload, which compares discriminants alone. One with components
+  stays a dispatch, whose plan carries their evidence.
+- **Components.** Checking gives each component of a derived comparison a
+  relation of its own and records it (`ModuleEnv.StructuralComponent`): the
+  derived relation, the component's relation, and the method both are of. The
+  components of a record, tuple, or tag union are its fields, items, and
+  payloads, through any nesting of such types. An application of a nominal with
+  a derived marker (`is_eq : _`) whose backing dispatches its components
+  (`derivedBackingDispatches`) is itself a relation, which holds the components
+  of its backing at the application's arguments. One comparison derives each
+  application once, and a repeat links to the relation the application already
+  has, so a recursive type's derivation is a cyclic graph as finite as the
+  type's applications.
+  A component whose type is a nominal without arguments is recorded only when
+  checking recorded an instantiation of its method, which it does for every
+  method of the module being checked and for an imported one whose scheme has
+  requirements. The type of such a component can leave its method's evidence
+  open: a method in a recursive group shares the group's requirements, and one
+  that is a local function or another name for a generic function has the
+  evidence of its declaration.
+- **Publication** gives each derived comparison with components a derivation
+  contract, of the same form a generated codec has
+  (`GeneratedCodecDerivation` with the kind `equality` or `hash`), whose calls
+  are its components. A call resolves to a method target with its nested
+  evidence (`.callable`), to a component's own contract (`.structural`), to
+  what the enclosing scheme's caller supplies (`.forwarded`), or to a rejected
+  dispatch (`.checked_error`). Contracts share the codecs' content identity,
+  forwarding, storage in compile-time values, and importing.
+- **Sealing.** Most components need nothing their types do not say: the
+  method registry gives a type's method, and the method's requirements derive
+  from the request. A method with no requirements has none to derive, whatever
+  other variables its scheme quantifies. `sealDerivations` drops every comparison call, and every
+  contract left with none, whose evidence its type determines, in one pass
+  over the graph of contracts and evidence nodes once every edge is final. An
+  evidence node records the same fact (`EvidenceNode.determined_by_type`). A
+  structural equality or hash resolution with no contract means precisely that
+  its operand's type determines every method it calls. An ordinary program
+  publishes no contract.
+
+A consumer derives a component from its type unless a contract it holds names
+the component, and then uses what the contract recorded.
+
+**Monotype** defers a derivation that has a contract until its operand's
+relations are produced, instantiates the contract once against the operand
+(`comparedComponents`), and looks up each component it reaches among the
+contract's by structural type identity (`InstGraph.sameType`, which relates
+nothing). A matched component calls the recorded target under the recorded
+evidence, or crashes where its dispatch was rejected. A forwarded component
+with a contract from its caller contributes that contract's components.
+Specializations are identified by the contract's content and its forwarded
+evidence, so the recursive calls of a recursive type's comparison share one.
+
+**Boxy** compares through descriptors, whose nominal types carry the methods
+that compare them. A body that compares under a contract gives the
+descriptor it compares with an override for each nominal type the contract
+names (`comparisonOverrides`), and a body that instantiates a scheme gives the
+descriptors it passes the overrides of the scheme's `is_eq` and `to_hash`
+evidence (`evidenceOverrides`), so a callee comparing a value of its type
+variable reaches the method its caller's evidence selected. The overrides of
+one contract in one scope are reserved before their methods are built, so a
+method that compares through the same contract captures the descriptor that
+holds it. One walk reads every contract a comparison reaches, each under the
+environment that names its types' variables, once (`overridesOf`).
+
+A descriptor also holds methods no dispatch in its scope can perform:
+`Set.len` composes the descriptor of `Set(item)`, whose `is_eq` compares
+items, with no evidence for comparing one. Where a type alone supplies such a
+method's requirement, the entry is complete. Where the requirement is one only
+a use's evidence names, a codec with its plan or a method a local procedure
+implements (`RequirementResolution.evidence_only`), the entry crashes when called
+(`StaticDescs.staticDictionaryGraph`, `Body.dictionaryOfGraph`): every
+comparison that checking accepted takes the method from its override.
+
 ### Structural Serialization Methods
 
 Parsing and encoding are ordinary static-dispatch methods. Roc does not expose a
@@ -12003,8 +12380,13 @@ returned value or in a codec requirement the enclosing function captured, and a
 later dispatch on the type selects the method. Its scheme therefore keeps its
 requirements for those uses to copy (`TypeScheme.left_scope`), so a use records
 the same evidence pairs whether it is checked inside the scope or after it.
-Such a scheme is no obligation of its own: its requirements were published when
-the scope closed, and finalization neither publishes nor reports them again.
+Such a scheme is no obligation of its own, so nothing left on it is reported.
+The requirements a closed scope publishes, its generated-codec relations and
+those that reach a variable only the scheme quantifies, are published from the
+scheme when checking ends: until then the boundary of a recursive group can add
+one to the method or take one away ("Requirements Of A Recursive Group"), and a
+boundary further out can quantify more of a codec relation's variables, which
+makes it a template.
 
 A generic local declaration binds its own composite evidence parameters. Its
 construction recipe records those entries as `from_scheme`, separately from
@@ -17277,8 +17659,8 @@ recursive call.
 
 The key is only as exact as the method instantiation that builds it, so a
 selected method instantiates the scheme its other uses do. Its predeclared
-scheme stands in until its group's boundary has published its own
-(`Check.standInSchemeVar`). Afterwards the requirements its body left on the
+scheme stands in until the last boundary that can give the method's own scheme
+a requirement has run (`Check.standInSchemeVar`). Afterwards the requirements its body left on the
 scheme name the scheme's own variables, and a copy of the predeclared scheme
 beside them would leave the state a requirement asks for unrelated to the state
 the method was called with.
@@ -17840,9 +18222,12 @@ declared in a function body that checking did not promote is a local procedure
 whose declaration context is enclosing type variables: inspection calls an
 override from rendering workers, specialized generic code, and erased
 descriptor slots, none of which hold that context, so such a method is not an
-inspect override. A top-level method bound to a computed callable (see
-"Procedure Aliases") has no such context: its stored value is restored
-wherever inspection calls it, so it is an override when its instance
+inspect override, and neither is one that requires such a method: a
+`to_inspect` bound to a top-level function that calls the owner's `label`, where
+`label` is a local procedure (`EvidencePass.retireBodyBoundInspectOverrides`
+decides this from the use's evidence). A top-level method bound to a computed
+callable (see "Procedure Aliases") has no such context: its stored value is
+restored wherever inspection calls it, so it is an override when its instance
 qualifies. `Wrap(a) -> Str` qualifies, and so do an unconstrained `a -> Str`, whose
 instance at `T -> Str` takes the owner, an unannotated method
 whose argument is a record its owner's backing matches (`|c| "N(${c.count.to_str()})"`
@@ -17863,7 +18248,10 @@ type variables and its result with `Str`, and satisfies every requirement the
 copy carries exactly as the dispatch pass does, repeating as satisfying one
 binds further variables—a numeral by a builtin number type that fits it, a
 quote or interpolation conversion by `Str` (an interpolation's parts by
-becoming `Str`), any other requirement by its receiver's method. A method
+becoming `Str`), any other requirement by its receiver's method. A generated
+codec relation that names one of the owner's type variables is a requirement on
+that variable, so the method is no override. A literal the instance copies
+takes its default once the instance is made, since no other use pins it. A method
 whose scheme is generalized keeps its own type; a method whose type is not
 generalized (a value computed by a call) is its own instance, so when it
 qualifies its argument and result become the owner and `Str`, and when it
@@ -17886,11 +18274,19 @@ the instance is `T -> Str`, and `inspect_evidence` is
 the use's evidence node, produced by the evidence pass. Monotype and Boxy
 lowering select the declaring view exactly as method dispatch does
 and consume that decision through `MethodRegistry.inspectOverride`; they
-never re-examine the method's type. Monotype requests the method at `T -> Str`.
-Boxy lowers the override's worker once and supplies its hidden descriptors
-and dictionaries from the use's evidence, as it does for a resolved
-dispatch. The use leaves the owner's type variables free, so each inspected
-value binds them in that substitution to its own type arguments.
+never re-examine the method's type. Monotype requests the method at `T -> Str`:
+it instantiates the use in a context of its own, relates it to the inspected
+type, and reads the use's evidence there, because a requirement on a variable
+the method's type does not reach has no other source.
+Boxy lowers the override's worker once. An override that takes dictionaries or
+literal arguments is called through an erased entry for inspection's use
+(`WorkerKey.inspect_use`): a `T -> Str` over the owner's type variables, whose
+body supplies the method's descriptors, dictionaries, and literal arguments from
+the use's evidence, as a resolved dispatch does. The owner's descriptor holds
+that entry over the descriptors of its own type arguments and the literals those
+leave open ("Literal Arguments"), so no requirement of the method is resolved
+from a type alone, which could not name a derived codec.
+Any other override needs only descriptors, which the inspected type determines.
 
 This is deliberately the simplest rule, adopted to see how it works in
 practice. Later versions may admit overrides with `where` clauses, with type
@@ -17923,7 +18319,11 @@ it unified with an enclosing-scope variable, which only rank adjustment
 proves—so the capture before generalization leaves such candidates owned by
 their root and `captureEscapedSchemeDispatchRequirements` decides them right
 after `generalize`: an escaped receiver is captured, a quantified one carries
-its own constraint into every instantiation. This is explicit producer data; no later
+its own constraint into every instantiation. A generated codec relation waits
+the same way while one of its inputs is at the boundary's own rank. In
+`f = |h| { g = |_| Json.to_str({ y: h(0) }); g({}) }` the codec's input is what
+`h` returns, which belongs to `f`, so `g`'s scheme takes the relation once
+adjustment proves it. This is explicit producer data; no later
 pass may recover ownership from reachability, creation order, rank shape, or
 source syntax. An explicit owner index lets each boundary consume only its own
 candidates instead of rescanning module-wide dispatch sites; the backing arena
@@ -18351,14 +18751,25 @@ defaulting, then drains grounded copied requirements together with local codec
 constraint production to quiescence. Capture transfers a settled local codec
 to the boundary's private queue instead of creating an evidence parameter;
 validation can create further owned requirements, so capture follows each drain.
-Each exact codec relation transfers once. After generalization, capture consumes
+Each exact codec relation transfers once. A codec or method selected while
+draining can state requirements on a literal its own body passes on, and copies
+that literal into the boundary's pool after the pool's literals took their
+defaults. The boundary gives those copies their defaults by the same rule, only
+over the pool entries added since the last round, and drains again until a
+drain adds no literal (`defaultLiteralsAtGeneralizationBoundaryMultiRoot`).
+After generalization, capture consumes
 the candidates rank adjustment decided. The boundary owner is otherwise
 quiescent, and no shape is revalidated just to freeze its final contract.
 If an outer receiver grounds only during module finalization, after its
 definition's group-local deferred queue is gone, the durable TypeScheme
 relation is explicitly re-enqueued and the ordinary plus instantiated dispatch
 worklists run to quiescence. Only their exact consumed/rejected record permits
-retirement; the receiver's concrete shape alone never does.
+retirement; the receiver's concrete shape alone never does. A codec validated
+there can select a method whose scheme states requirements on a literal its body
+passes on, and copies the literal after the module's literal defaulting ran. No
+use can pin such a copy, so the same loop gives the literals it created their
+defaults and drains what the defaults ground, until neither adds work
+(`finalizeGeneratedCodecConstraintsToQuiescence`).
 
 Selected method-target instantiation explicitly records which parent dispatch
 edge produced each copied child constraint—literal-conversion children copied
@@ -18853,7 +19264,10 @@ The kind rules:
   only classify a literal after the method signatures selected by all
   pre-boundary type evidence have propagated through the graph. Each defaulting
   round runs the same joint quiescence after its commits, with default-origin
-  diagnostics enabled for relations grounded by those commits. Still-flex
+  diagnostics enabled for relations grounded by those commits. A variable a
+  boundary leaves open can still be determined by the definition's uses, so a
+  codec that needs one waits for the scheme there, and only the finalization
+  rounds judge it undetermined. Still-flex
   receivers remain parked, so quiescence does not speculatively select or
   reject a method.
   A nested record pattern (`{ outer: { n } }`) is judged exactly as it is
@@ -21063,8 +21477,9 @@ at its scope's interface all the same.
 literal chain frames.
 
 A requirement resolved from its dispatcher's type rather than from checked
-evidence (callable-derived evidence, a nominal's override in a descriptor,
-and the requirements of the targets those select; design.md "Dictionaries")
+evidence (callable-derived evidence, a nominal's `is_eq` or `to_hash` override
+in a descriptor, and the requirements of the targets those select; design.md
+"Dictionaries")
 that lands on a scope variable takes the worker's dictionary for that
 variable by the same rule, adapted from the interface the worker's own
 requirement names to the requirement's callable
@@ -21510,7 +21925,9 @@ The closure has these seeds and propagation rules:
   descriptors from it.
 - **Propagation** (`StaticDescs.followDemand`) follows the walkers exactly. A
   nominal type with an override for the operation (its override scope's
-  callable where the scope names the type, otherwise its static override)
+  callable where the scope names the type, as the scope of a derived
+  comparison's contract names its components' types, otherwise its static
+  override)
   builds that one override callable and stops. A nominal type without one
   continues into its backing, except that inspection stops at an opaque type.
   Records, tuples (padding excluded), tag payloads, list items, box payloads,
@@ -21880,7 +22297,8 @@ context with the caller's frame or reconstructing it during restoration.
 Compiler-derived structural evidence (equality, hashing, inspection) is a
 callable over the dispatcher's descriptor: the dictionary for `[a.is_eq]` with
 a structural resolution is the runtime's descriptor-guided equality closed
-over `a`'s descriptor. Generated structural codec derivations are workers of
+over `a`'s descriptor, with the overrides of the resolution's contract when it
+has one (Derived Comparison Evidence). Generated structural codec derivations are workers of
 their own, lowered once per checked derivation with hidden descriptors for the
 derivation's type variables, and reached through dictionaries like any other
 target.
@@ -21962,7 +22380,10 @@ is filed per strategy only because of its stored images, Stored Images).
   a function's ("Platform-Required Values"), the edge instantiates the
   binding's entry wrapper, and `PlatformRequirementEdge.invokes` says
   which), a
-  generalized local function's use or construction; a use of a local
+  generalized local function's use or construction, where a dispatch that
+  selects a method declared in a function body is a use of that local function
+  keyed by its evidence node (a literal of such a method can have the enclosing
+  function's type, which only the edge can forward); a use of a local
   function whose scope quantifies only the enclosing scheme's variables
   instantiates nothing, and checking publishes its substitution with each
   variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
@@ -22205,7 +22626,12 @@ those types with dictionaries resolved from types
 (`Program.resolveRequirement`) and converts the literal there. Its frames
 compose their dictionaries at the first read too, so a derived codec or map
 requirement of a scope, which no conversion reads, is never resolved from a
-type.
+type. Generic code composes the descriptor of an open nominal type with the
+methods it carries, and a `to_inspect` among them can read a polymorphic
+constant at the type's own arguments (Polymorphic Constants). The thunk of a
+value whose type is open there is generic over the worker's scheme: it is one
+worker for every such composition, and captures a type table of the
+descriptors the scheme's variables take, as any other generic entry does.
 
 The types such an instantiation's scheme takes (`Program.instantiateTarget`)
 are first those its callable type relates, then those its own requirements
@@ -22909,7 +23335,8 @@ and Per-Module Output is the invariant that makes it possible:
   templates and the templates exposed procedure aliases forward to,
   registered methods, exposed constants' entry procedures, and the entry
   wrappers of callable bindings, each with its integer list workers), every
-  default, every lambda and dictionary entry that takes a type table (a function value an importer's compile-time evaluation stored
+  default, every entry of inspection's use of an inspect override (an
+  importer's descriptor of the owner holds it), every lambda and dictionary entry that takes a type table (a function value an importer's compile-time evaluation stored
   can be any of them, and restoring it fills its table), every worker a
   visible worker's needs list names, and the outcome-restitution variant a
   visible worker publishes, whose identity a call of the worker demands
@@ -26306,7 +26733,17 @@ generalized local alias lowers the alias's forwarded lookup in the alias's
 scope as the use instantiates it, and the procedure the lookup names (or the
 next alias) is used at the alias's type at that use. A local alias whose
 binding is not generalized is bound once where it is declared, at its one
-checked type, which its uses fix.
+checked type, which its uses fix, unless it is a method of a local type.
+
+A local method bound to a function by name is a scheme alias whether or not
+its binding generalizes (`ModuleIndex.Builder.indexDeclarations`), because a
+dispatch reaches it without reading the binding's value. Where its annotation
+mentions a type variable of the enclosing function (`conv : Local, t -> Str`),
+its scope's scheme holds that variable, and each dispatch substitutes it as it
+substitutes the alias's own. A dispatch can also be in another function or
+module than the alias, on a value of a type that left its declaring function.
+Such a type mentions no type variable of that function, so the alias's scope
+is entered with no enclosing frame (`enterAliasScope`).
 
 A method bound to an exact alias dispatches to the procedure the alias chain
 reaches, and the method target records the alias binding it was reached
@@ -26316,6 +26753,19 @@ callable (`from_callable`). The edge's node carries its substitution of the
 alias scope's variables. Monotype seeds the alias's scope with it and
 instantiates the forwarded lookup's own recorded substitution there, alias by
 alias along the chain, which composes the target's substitution exactly.
+A recursive dispatch that checking closed as a backedge (`go = loop`, where
+`loop` calls `x.go(..)`) instantiated no scheme, so its node names the
+procedure alone and the node whose evidence it repeats (Recursive Dispatch
+Evidence).
+
+A binding with a monomorphic annotation (`go : Top, U8 -> Str`, `go = loop`)
+instantiates nothing where the method is dispatched, so checking has no
+repeated obligation to close: the lookup's evidence names the method, and the
+method's alias names the lookup. A consumer that composes the alias's evidence
+closes that cycle itself, where the composition reaches the same alias at the
+same types: Monotype derives the repeated edge's evidence from its
+substitution (`BodyContext.repeatsAliasComposition`), and Boxy's dictionary
+captures itself (`Body.nodeDictionary`).
 
 The chain may leave the module that declares the method: `to_inspect =
 Other.render` forwards to another module's procedure, and that module's own
