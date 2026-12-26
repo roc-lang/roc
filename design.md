@@ -21419,8 +21419,11 @@ body: a store per local would be a stack access in the entry block, which
 LLVM's WebAssembly register stackifier handles quadratically in that block's
 uses of the frame register, and an address held from the prologue to a distant
 use is what LLVM's register allocator handles quadratically in a large body.
-The dev backend adjusts the stack pointer after its fixed frame and keeps the
-region base in a frame slot; the wasm backend bumps the shadow stack; the
+The dev backend lowers the stack pointer after its fixed frame and places the
+locals downward from it, also one run per descriptor: a descriptor's size is a
+multiple of its alignment, so it aligns a run's first address once and reaches
+each further local by subtracting the size, storing every address in its
+local's frame slot. The wasm backend bumps the shadow stack; the
 interpreter allocates a buffer per activation.
 
 Boxy lowering gives a call fresh result storage, separate from its arguments
@@ -21449,6 +21452,24 @@ padding. Record updates already visit fields in memory order and clear gaps
 during that traversal. Neither operation clears bytes it then fills from a
 field value, and both preserve initialized padding without additional layout
 metadata.
+
+The Boxy runtime builds the common shapes without a call. An operand whose
+component descriptor is not a recursion box is moved by a byte copy. When that
+holds for every operand, each is at most 32 bytes, at most 16
+bytes are left to clear, and a tag has at most one payload, construction is
+loads and stores in the entry point itself. A record in structural order that
+is given all its fields has unwritten bytes only after its last one, since its
+fields are sorted by descending alignment; a record in declared order takes
+this path only when its fields leave no unwritten bytes. Every other record
+and tag takes the general path, and both paths write the same bytes. Only a
+component's own descriptor says whether its slot is a recursion box: a record
+off every size cycle can share its committed layout with a payload on one.
+
+The native dev backend assembles a struct, a tag union, or a call result
+returned by pointer in the target local's own frame slot. The stack plan can
+give the target the slot of an operand whose last use is that statement, so
+the backend compares the byte ranges of the slots and assembles in a fresh
+slot when any operand occupies part of the target's.
 
 The LIR statements a generic body uses on dynamic values all name the
 descriptor explicitly as an operand:
@@ -27290,9 +27311,51 @@ plain source `for` loop binds nothing from it and simply continues with `rest`.
 
 `.boxy` lowering emits the same loop from the checked plan: it dispatches the
 plan's `iter` call once and its `next` call each round, as the plan resolves
-them, and matches the step's tag. It recognizes no iterator producer and no
-`next` implementation. The call producing the loop's iterator receives the
+them, and matches the step's tag. The call producing the loop's iterator receives the
 loop's step slot when it is a direct call ("Loop Step Slots").
+
+A `.boxy` loop whose iterator is built in the loop itself, from a source and
+adapters over it, runs as a counter or index loop that builds and calls no
+step function (`body.zig` `iteratorChain`, `forChainStart`). The chain is
+read from the checker's `IteratorProducer` stamps alone: the checker stamps a
+procedure target whose definition is one of a fixed set of Builtin
+definitions (`BuiltinLowLevel.zig` `iterator_producer_names`, matched
+only in the Builtin module, as compiler intrinsics are). The plan's `iter`
+dispatch stamped `list_iter`, `list_iter_rev` or `str_iter_utf8` makes the
+iterable the source; one stamped `range_iter` makes it a range source when
+the iterable is a call stamped `range_exclusive_to` or `range_inclusive_to`,
+which `lower..<upper` and `lower..=upper` over a builtin integer type are;
+and one stamped `iter_identity` makes the iterable expression the chain. In
+that chain, each dispatch call of a value result whose target is stamped
+`map`, `keep_if`, `drop_if`, `with_index`, `take_first` or `drop_first` is an
+adapter over its receiver, `iter_identity` passes its receiver through, and a
+`list_iter`, `list_iter_rev`, `str_iter_utf8` or `range_iter` call is the
+source, as for the `iter` dispatch. A chain whose source is anything else (an
+iterator value from elsewhere, a range value from elsewhere, or a producer
+this lowering does not run itself, such as `custom`, `concat` or `step_by`),
+or one with an operand that diverges, or a loop whose iterable or iterator
+type is erroneous, takes the protocol loop above. No
+producer is recognized by a name or a type shape.
+
+The loop evaluates the chain's operands in chain order before it starts,
+exactly when the producer calls would evaluate them, and carries the chain's
+state in one tuple: a list source's index (a reversed one's remaining
+count), a string source's byte index, a range source's next value (and, for
+an inclusive range, whether it has yielded its upper bound, so a range up to
+its type's largest value ends instead of wrapping), a `with_index` counter, a
+`take_first` remaining count and a `drop_first` pending count;
+join-parameter scalarization gives each its own local. Each iteration is the
+composition of the producers' steps: every `take_first` at its count ends the
+loop before the source steps, the source yields its item (`list_get_unsafe`
+or `str_get_utf8_byte_unsafe` by index, or the range's value while it is
+below its upper bound, or at most it when inclusive, stepping by one as
+`range_iter_standard` does), and the adapters run innermost first: `map`
+calls its transform, `keep_if` and `drop_if` call their predicate and
+continue the loop with the state the inner producers advanced to when they
+skip, `with_index` pairs the item with a counter that advances only when its
+item is yielded, `take_first` counts the item down, and `drop_first` skips
+while its count is pending. The observable behavior, including the order of
+the chain's function calls and which items they see, is the protocol's.
 
 No `for` node exists after Monotype IR.
 
@@ -34560,6 +34623,8 @@ Which loops get a slot:
   function value, and a call whose type table reads the caller's own table
   inputs get none; the loop's step closure is then a heap allocation, as is
   every inner iterator of an adapter chain.
+- A loop that runs its iterator chain itself ("Iterator `for`") steps no
+  closure and needs none.
 
 Every Builtin producer and adapter builds its result as a record literal of
 the nominal, its step closure a lambda that is the value of a block
