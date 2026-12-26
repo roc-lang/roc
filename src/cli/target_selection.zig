@@ -40,6 +40,9 @@ fn outputOs(target: RocTarget) OutputOs {
         .arm64v1glibc,
         .arm32linux,
         .arm32musl,
+        .arm32cortexm0plus,
+        .arm32cortexm33,
+        .riscv32hazard3,
         => .other,
     };
 }
@@ -345,6 +348,45 @@ test "explicit build target uses the target's declared output kind" {
     try std.testing.expectEqual(RocTarget.wasm32, selected.target);
     try std.testing.expectEqual(OutputKind.shared, selected.output);
     try std.testing.expectEqual(SelectionSource.explicit, selected.source);
+}
+
+test "explicit MCU archive targets use the .a extension" {
+    const config = TargetsConfig{
+        .inputs_dir = null,
+        .targets = &.{
+            .{ .target = .arm32cortexm0plus, .output = .archive, .items = &.{.app} },
+            .{ .target = .arm32cortexm33, .output = .archive, .items = &.{.app} },
+            .{ .target = .riscv32hazard3, .output = .archive, .items = &.{.app} },
+        },
+    };
+
+    for (config.targets) |link_spec| {
+        const target = link_spec.target;
+        const selected = try expectSelected(selectBuildTarget(config, target.toName(), .default));
+        try std.testing.expectEqual(target, selected.target);
+        try std.testing.expectEqual(OutputKind.archive, selected.output);
+        try std.testing.expectEqual(SelectionSource.explicit, selected.source);
+        const extension = defaultBuildOutputExtension(selected.output, selected.target);
+        try std.testing.expectEqualStrings(".a", extension);
+    }
+}
+
+test "explicit MCU executable targets have no extension" {
+    const config = TargetsConfig{
+        .inputs_dir = "targets",
+        .targets = &.{
+            .{ .target = .arm32cortexm0plus, .output = .exe, .items = &.{ .{ .file_path = "libhost.a" }, .app, .{ .file_path = "memory.ld" } } },
+            .{ .target = .arm32cortexm33, .output = .exe, .items = &.{ .{ .file_path = "libhost.a" }, .app, .{ .file_path = "memory.ld" } } },
+            .{ .target = .riscv32hazard3, .output = .exe, .items = &.{ .{ .file_path = "libhost.a" }, .app, .{ .file_path = "memory.ld" } } },
+        },
+    };
+
+    for (config.targets) |link_spec| {
+        const selected = try expectSelected(selectBuildTarget(config, link_spec.target.toName(), .default));
+        try std.testing.expectEqual(link_spec.target, selected.target);
+        try std.testing.expectEqual(OutputKind.exe, selected.output);
+        try std.testing.expectEqualStrings("", defaultBuildOutputExtension(selected.output, selected.target));
+    }
 }
 
 test "default build target selects wasm shared module" {

@@ -783,6 +783,7 @@ const CustomCase = enum {
     build_default_app_interpreter_args,
     build_interpreter_owns_intermediates,
     llvm_objects_leave_only_roc_symbols,
+    microcontroller_objects_leave_only_compiler_helpers,
     build_glibc_target_non_linux_error,
     build_windows_shared_library,
     boxy_test_outcomes,
@@ -1003,6 +1004,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .constant_pool_keeps_reached_constants_once,
         .undefined_provides_reported,
         .llvm_objects_leave_only_roc_symbols,
+        .microcontroller_objects_leave_only_compiler_helpers,
         => .cross_targets,
         .issue_12569_specialized_callables,
         .noop,
@@ -6744,6 +6746,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default-platform executable receives args (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_default_app_interpreter_args } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build writes intermediates only to its own scratch directory (interpreter)", .backend = .interpreter, .body = .{ .custom = .build_interpreter_owns_intermediates } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed and --opt=size objects call only private runtime routines and leave only roc_ symbols for every native target", .timeout_ms = 600_000, .body = .{ .custom = .llvm_objects_leave_only_roc_symbols } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=speed microcontroller objects leave only roc_ symbols and compiler helpers", .body = .{ .custom = .microcontroller_objects_leave_only_compiler_helpers } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build --opt=interpreter suggests the LLVM backend for a microcontroller target", .body = .{ .command = .{ .args = &.{ "build", "--opt=interpreter", "--no-cache", "--target=arm32cortexm0plus" }, .roc_file = "test/archive/mcu/app.roc", .file_path_mode = .relative, .exit = .failure, .contains = &.{.{ .stream = .stderr, .text = "roc build --opt=speed --target=arm32cortexm0plus" }}, .not_contains = &.{.{ .stream = .stderr, .text = "--opt=dev" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with file not found error", .body = .{ .command = .{ .args = &.{"build"}, .roc_file = "nonexistent_file.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "FileNotFound" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "not found" }, .{ .stream = .stderr, .text = "Failed" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build fails with invalid target error", .body = .{ .command = .{ .args = &.{ "build", "--target=invalid_target_name" }, .roc_file = "test/int/app.roc", .exit = .failure, .contains_any = &.{.{ .needles = &.{ .{ .stream = .stderr, .text = "Invalid target" }, .{ .stream = .stderr, .text = "invalid" } } }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build wasm32 shared module succeeds for list builtins", .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--no-cache" }, .roc_file = "test/wasm/list_builtin_static_lib_app.roc", .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "FunctionTypeMismatch" }, .{ .stream = .stderr, .text = "panic" } } } } },
@@ -8660,6 +8664,7 @@ fn runCustomCase(
         .build_default_app_interpreter_args => customBuildDefaultAppArgs(io, allocator, &env, &timer, timeout_ms, .interpreter, null),
         .build_interpreter_owns_intermediates => customBuildInterpreterOwnsIntermediates(io, allocator, &env, &timer, timeout_ms),
         .llvm_objects_leave_only_roc_symbols => customLlvmObjectsLeaveOnlyRocSymbols(io, allocator, &env, &timer, timeout_ms),
+        .microcontroller_objects_leave_only_compiler_helpers => customMicrocontrollerObjectsLeaveOnlyCompilerHelpers(io, allocator, &env, &timer, timeout_ms),
         .build_glibc_target_non_linux_error => customGlibcTargetNonLinux(io, allocator, &env, &timer, timeout_ms),
         .build_windows_shared_library => customWindowsSharedLibrary(io, allocator, &env, &timer, timeout_ms),
         .boxy_test_outcomes => customBoxyTestOutcomes(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
@@ -19101,6 +19106,61 @@ fn findKeptLlvmAppObject(io: std.Io, allocator: Allocator, cache_path: []const u
         found = try std.fs.path.join(allocator, &.{ cache_path, entry.path });
     }
     return found;
+}
+
+/// A microcontroller object leaves two kinds of symbol undefined: the `roc_*`
+/// ones, and the compiler's helper routines (`__aeabi_*`, `__atomic_*`,
+/// `__adddf3`, ...), whose names all start with the reserved prefix `__`. A C
+/// library routine such as `memcpy` must come from the object's own private
+/// runtime, because a microcontroller host has no C library to supply it.
+fn customMicrocontrollerObjectsLeaveOnlyCompilerHelpers(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_][]const u8{ "arm32cortexm0plus", "arm32cortexm33", "riscv32hazard3" }) |target| {
+        const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, target }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const out_arg = outputArg(allocator, output_path) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err});
+        const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{target}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate target arg: {}", .{err});
+
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            // The app's own platform needs a compiled host. This one needs no files.
+            .args = &.{ "build", "--opt=speed", "--no-cache", "--keep-temp", target_arg, out_arg, "--replace-dep", "./test/archive/mcu/platform/main.roc", "./test/archive/mcu/platform/archive_main.roc" },
+            .roc_file = "test/archive/mcu/app.roc",
+            .file_path_mode = .relative,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+        })) |failure| return failure;
+
+        const object_path = (findKeptLlvmAppObject(io, allocator, env.dirs.roc_cache_dir, target, .speed) catch |err|
+            return customInfraFailure(allocator, timer, "failed to search the compiler cache: {}", .{err})) orelse
+            return customFailure(allocator, timer, "{s}: expected exactly one kept LLVM app object in {s}", .{ target, env.dirs.roc_cache_dir });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, object_path, allocator, .unlimited) catch |err|
+            return customInfraFailure(allocator, timer, "failed to read {s}: {}", .{ object_path, err });
+        const undefined_names = object_symbols.undefinedInElf32(allocator, bytes) catch |err|
+            return customFailure(allocator, timer, "{s}: failed to read {s}: {}", .{ target, object_path, err });
+
+        var helpers: usize = 0;
+        for (undefined_names) |name| {
+            if (std.mem.startsWith(u8, name, "roc_")) continue;
+            if (!std.mem.startsWith(u8, name, "__")) {
+                return customFailure(allocator, timer, "{s}: {s} leaves {s} for its host to supply", .{ target, object_path, name });
+            }
+            helpers += 1;
+        }
+        // The program divides 64-bit integers, which no microcontroller target
+        // has an instruction for, so finding no helper means the symbol table
+        // was not read.
+        if (helpers == 0) {
+            return customFailure(allocator, timer, "{s}: {s} refers to no compiler helper routine", .{ target, object_path });
+        }
+    }
+
+    return null;
 }
 
 /// LLVM's code generator lowers some operations to calls (block copies and

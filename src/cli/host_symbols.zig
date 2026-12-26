@@ -49,7 +49,7 @@ pub const ScanResult = struct {
 
 /// Scan each host input's symbol tables and report which of `needed` none of
 /// them define. Inputs may be ar archives (ELF, Mach-O, COFF members), bare
-/// object files of those formats, or wasm objects/archives.
+/// object files of those formats, wasm objects/archives, or `.ld` linker scripts.
 pub fn scanHostInputs(
     arena: Allocator,
     io: std.Io,
@@ -304,27 +304,44 @@ fn scanObject(bytes: anytype, remaining: *std.StringHashMap(void)) bool {
 
 fn scanElfObject(bytes: anytype, remaining: *std.StringHashMap(void)) bool {
     const elf = std.elf;
-    if (bytes.len < @sizeOf(elf.Elf64_Ehdr)) return false;
-    const ehdr = std.mem.bytesAsValue(elf.Elf64_Ehdr, (checkedSlice(bytes, 0, @sizeOf(elf.Elf64_Ehdr)) orelse return false));
-    if (ehdr.e_ident[elf.EI_CLASS] != elf.ELFCLASS64 or ehdr.e_ident[elf.EI_DATA] != elf.ELFDATA2LSB) return false;
+    const ident = checkedSlice(bytes, 0, elf.EI_NIDENT) orelse return false;
+    if (ident[elf.EI_DATA] != elf.ELFDATA2LSB) return false;
+    if (ident[elf.EI_CLASS] == elf.ELFCLASS32) {
+        return scanElfSymbols(elf.Elf32_Ehdr, elf.Elf32_Shdr, elf.Elf32_Sym, bytes, remaining);
+    }
+    if (ident[elf.EI_CLASS] == elf.ELFCLASS64) {
+        return scanElfSymbols(elf.Elf64_Ehdr, elf.Elf64_Shdr, elf.Elf64_Sym, bytes, remaining);
+    }
+    return false;
+}
+
+fn scanElfSymbols(
+    comptime Ehdr: type,
+    comptime Shdr: type,
+    comptime Sym: type,
+    bytes: anytype,
+    remaining: *std.StringHashMap(void),
+) bool {
+    const elf = std.elf;
+    const ehdr = std.mem.bytesAsValue(Ehdr, (checkedSlice(bytes, 0, @sizeOf(Ehdr)) orelse return false));
 
     const shoff = std.math.cast(usize, ehdr.e_shoff) orelse return false;
     const shnum: usize = ehdr.e_shnum;
     const shentsize: usize = ehdr.e_shentsize;
-    if (shnum == 0 or shentsize < @sizeOf(elf.Elf64_Shdr)) return false; // extended section numbering is unsupported
+    if (shnum == 0 or shentsize < @sizeOf(Shdr)) return false; // extended section numbering is unsupported
     const section_bytes = checkedTableSize(shnum, shentsize) orelse return false;
     const sections = checkedSlice(bytes, shoff, section_bytes) orelse return false;
 
     var i: usize = 0;
     while (i < shnum) : (i += 1) {
         if (remaining.count() == 0) return true;
-        const shdr = std.mem.bytesAsValue(elf.Elf64_Shdr, sections[i * shentsize ..][0..@sizeOf(elf.Elf64_Shdr)]);
+        const shdr = std.mem.bytesAsValue(Shdr, sections[i * shentsize ..][0..@sizeOf(Shdr)]);
         if (shdr.sh_type != elf.SHT_SYMTAB) continue;
         countTable(bytes);
 
         const strtab_index: usize = shdr.sh_link;
         if (strtab_index >= shnum) return false;
-        const strtab_hdr = std.mem.bytesAsValue(elf.Elf64_Shdr, sections[strtab_index * shentsize ..][0..@sizeOf(elf.Elf64_Shdr)]);
+        const strtab_hdr = std.mem.bytesAsValue(Shdr, sections[strtab_index * shentsize ..][0..@sizeOf(Shdr)]);
         const strtab_off = std.math.cast(usize, strtab_hdr.sh_offset) orelse return false;
         const strtab_size = std.math.cast(usize, strtab_hdr.sh_size) orelse return false;
         const strtab = checkedSlice(bytes, strtab_off, strtab_size) orelse return false;
@@ -332,12 +349,12 @@ fn scanElfObject(bytes: anytype, remaining: *std.StringHashMap(void)) bool {
         const sym_off = std.math.cast(usize, shdr.sh_offset) orelse return false;
         const sym_size = std.math.cast(usize, shdr.sh_size) orelse return false;
         const symbols = checkedSlice(bytes, sym_off, sym_size) orelse return false;
-        const sym_count = symbols.len / @sizeOf(elf.Elf64_Sym);
+        const sym_count = symbols.len / @sizeOf(Sym);
 
         var s: usize = 0;
         while (s < sym_count) : (s += 1) {
             if (remaining.count() == 0) return true;
-            const sym = std.mem.bytesAsValue(elf.Elf64_Sym, symbols[s * @sizeOf(elf.Elf64_Sym) ..][0..@sizeOf(elf.Elf64_Sym)]);
+            const sym = std.mem.bytesAsValue(Sym, symbols[s * @sizeOf(Sym) ..][0..@sizeOf(Sym)]);
             if (sym.st_shndx == elf.SHN_UNDEF) continue;
             const binding = sym.st_info >> 4;
             if (binding != elf.STB_GLOBAL and binding != elf.STB_WEAK) continue;
@@ -346,6 +363,21 @@ fn scanElfObject(bytes: anytype, remaining: *std.StringHashMap(void)) bool {
             const name = std.mem.sliceTo(strtab[name_off..], 0);
             if (name.len > 0) defineSymbol(remaining, name);
         }
+    }
+    return true;
+}
+
+/// A linker script can define a symbol, so a symbol it mentions counts as defined.
+/// It can also name more inputs, which are not scanned, so the result is then not
+/// authoritative.
+fn scanLinkerScript(bytes: anytype, remaining: *std.StringHashMap(void)) bool {
+    const text = checkedSlice(bytes, 0, bytes.len) orelse return false;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n;,=(){}\"");
+    while (words.next()) |word| {
+        for ([_][]const u8{ "GROUP", "INCLUDE", "INPUT" }) |command| {
+            if (std.mem.eql(u8, word, command)) return false;
+        }
+        _ = remaining.remove(word);
     }
     return true;
 }
@@ -646,6 +678,62 @@ test "ELF scanner rejects overflowing and unsupported section ranges" {
     }
 }
 
+test "32-bit ELF objects are scanned" {
+    const elf = std.elf;
+    const sections_offset = @sizeOf(elf.Elf32_Ehdr);
+    const symbols_offset = sections_offset + 2 * @sizeOf(elf.Elf32_Shdr);
+    const names_offset = symbols_offset + 2 * @sizeOf(elf.Elf32_Sym);
+    const names = "\x00defined\x00undefined\x00";
+    var bytes: [names_offset + names.len]u8 = @splat(0);
+    const header = std.mem.bytesAsValue(elf.Elf32_Ehdr, bytes[0..sections_offset]);
+    @memcpy(header.e_ident[0..4], "\x7fELF");
+    header.e_ident[elf.EI_CLASS] = elf.ELFCLASS32;
+    header.e_ident[elf.EI_DATA] = elf.ELFDATA2LSB;
+    header.e_shoff = sections_offset;
+    header.e_shnum = 2;
+    header.e_shentsize = @sizeOf(elf.Elf32_Shdr);
+    const symtab = std.mem.bytesAsValue(elf.Elf32_Shdr, bytes[sections_offset..][0..@sizeOf(elf.Elf32_Shdr)]);
+    symtab.sh_type = elf.SHT_SYMTAB;
+    symtab.sh_link = 1;
+    symtab.sh_offset = symbols_offset;
+    symtab.sh_size = 2 * @sizeOf(elf.Elf32_Sym);
+    const strtab = std.mem.bytesAsValue(elf.Elf32_Shdr, bytes[sections_offset + @sizeOf(elf.Elf32_Shdr) ..][0..@sizeOf(elf.Elf32_Shdr)]);
+    strtab.sh_offset = names_offset;
+    strtab.sh_size = names.len;
+    const defined = std.mem.bytesAsValue(elf.Elf32_Sym, bytes[symbols_offset..][0..@sizeOf(elf.Elf32_Sym)]);
+    defined.st_name = 1;
+    defined.st_info = @as(u8, elf.STB_GLOBAL) << 4;
+    defined.st_shndx = 1;
+    const undefined_symbol = std.mem.bytesAsValue(elf.Elf32_Sym, bytes[symbols_offset + @sizeOf(elf.Elf32_Sym) ..][0..@sizeOf(elf.Elf32_Sym)]);
+    undefined_symbol.st_name = 9;
+    undefined_symbol.st_info = @as(u8, elf.STB_GLOBAL) << 4;
+    undefined_symbol.st_shndx = elf.SHN_UNDEF;
+    @memcpy(bytes[names_offset..], names);
+
+    var remaining = std.StringHashMap(void).init(std.testing.allocator);
+    defer remaining.deinit();
+    try remaining.put("defined", {});
+    try remaining.put("undefined", {});
+    try std.testing.expect(try scanInput(&bytes, &remaining));
+    try std.testing.expect(!remaining.contains("defined"));
+    try std.testing.expect(remaining.contains("undefined"));
+}
+
+test "linker scripts can define symbols and name inputs that are not scanned" {
+    var remaining = std.StringHashMap(void).init(std.testing.allocator);
+    defer remaining.deinit();
+    try remaining.put("roc_alloc", {});
+    try remaining.put("roc_dealloc", {});
+
+    const script: []const u8 = "ENTRY(_start)\nSECTIONS { .text : { *(.text .text.*) } }\nroc_alloc = pool_alloc;\n";
+    try std.testing.expect(scanLinkerScript(script, &remaining));
+    try std.testing.expect(!remaining.contains("roc_alloc"));
+    try std.testing.expect(remaining.contains("roc_dealloc"));
+
+    const with_input: []const u8 = "INPUT(more.o)\n";
+    try std.testing.expect(!scanLinkerScript(with_input, &remaining));
+}
+
 test "Mach-O scanner rejects malformed load commands and symbol ranges" {
     const macho = std.macho;
     const header_size = @sizeOf(macho.mach_header_64);
@@ -746,7 +834,11 @@ pub fn inspect(arena: Allocator, io: std.Io, paths: []const []const u8, needed: 
         defer storage.deinit();
         var source: FileSource = .{ .file = file, .io = io, .storage = &storage, .counters = &counters };
         const input: Input = .{ .source = &source, .offset = 0, .len = size };
-        if (!try inspectInput(input, &remaining, sink)) complete = false;
+        const inspected = if (std.mem.endsWith(u8, path, ".ld"))
+            scanLinkerScript(input, &remaining)
+        else
+            try inspectInput(input, &remaining, sink);
+        if (!inspected) complete = false;
         if (source.oom) return error.OutOfMemory;
         if (source.failed) complete = false;
         const after = file.stat(io) catch {

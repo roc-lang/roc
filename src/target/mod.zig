@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// CPU architecture categories used by Roc's target-selection logic.
-pub const CpuArchClass = enum { x86_64, aarch64, aarch64_be, arm, wasm32, other };
+pub const CpuArchClass = enum { x86_64, aarch64, aarch64_be, arm, thumb, riscv32, wasm32, other };
 
 /// Classifies a Zig CPU architecture into the categories Roc distinguishes.
 pub fn classifyCpuArch(arch: std.Target.Cpu.Arch) CpuArchClass {
@@ -16,6 +16,8 @@ pub fn classifyCpuArch(arch: std.Target.Cpu.Arch) CpuArchClass {
         .aarch64 => .aarch64,
         .aarch64_be => .aarch64_be,
         .arm => .arm,
+        .thumb => .thumb,
+        .riscv32 => .riscv32,
         .wasm32 => .wasm32,
         .alpha,
         .amdgcn,
@@ -52,7 +54,6 @@ pub fn classifyCpuArch(arch: std.Target.Cpu.Arch) CpuArchClass {
         .powerpc64,
         .powerpc64le,
         .propeller,
-        .riscv32,
         .riscv32be,
         .riscv64,
         .riscv64be,
@@ -64,7 +65,6 @@ pub fn classifyCpuArch(arch: std.Target.Cpu.Arch) CpuArchClass {
         .spirv32,
         .spirv64,
         .spork8,
-        .thumb,
         .thumbeb,
         .ve,
         .wasm64,
@@ -207,7 +207,7 @@ pub fn machoArchName(arch: std.Target.Cpu.Arch) MachoArchError![]const u8 {
     return switch (classifyCpuArch(arch)) {
         .aarch64 => "arm64",
         .x86_64 => "x86_64",
-        .aarch64_be, .arm, .wasm32, .other => error.UnsupportedMachoArch,
+        .aarch64_be, .arm, .thumb, .riscv32, .wasm32, .other => error.UnsupportedMachoArch,
     };
 }
 
@@ -238,7 +238,7 @@ pub fn glibcProgramInterpreter(arch: std.Target.Cpu.Arch) ?[]const u8 {
         .x86_64 => "/lib64/" ++ ld_so.glibc_x86_64,
         .aarch64 => "/lib/" ++ ld_so.glibc_aarch64,
         .arm => "/lib/" ++ ld_so.glibc_arm,
-        .aarch64_be, .wasm32, .other => null,
+        .aarch64_be, .thumb, .riscv32, .wasm32, .other => null,
     };
 }
 
@@ -352,6 +352,7 @@ const TargetFamily = enum {
     windows_mingw,
     bsd,
     elf,
+    mcu,
     wasm,
 
     /// What the family's targets build for, as shown to someone choosing one.
@@ -364,6 +365,7 @@ const TargetFamily = enum {
             .windows_mingw => "Windows (MinGW)",
             .bsd => "BSD",
             .elf => "Freestanding ELF",
+            .mcu => "Freestanding MCU",
             .wasm => "WebAssembly",
         };
     }
@@ -463,6 +465,11 @@ pub const RocTarget = enum {
     // arm32 targets
     arm32linux,
     arm32musl,
+    arm32cortexm0plus,
+    arm32cortexm33,
+
+    // riscv32 targets
+    riscv32hazard3,
 
     // WebAssembly
     wasm32,
@@ -554,7 +561,7 @@ pub const RocTarget = enum {
                 }
             },
             .wasm32 => return .wasm32,
-            .other => {
+            .thumb, .riscv32, .other => {
                 // Default fallback based on OS
                 switch (classifyOs(os)) {
                     .macos => return .x64mac,
@@ -631,6 +638,9 @@ pub const RocTarget = enum {
             .arm64glibc,
             .arm32linux,
             .arm32musl,
+            .arm32cortexm0plus,
+            .arm32cortexm33,
+            .riscv32hazard3,
             .wasm32,
             => self,
         };
@@ -683,7 +693,13 @@ pub const RocTarget = enum {
             .wasm32v1,
             => self,
 
-            .arm64mac, .arm32linux, .arm32musl => null,
+            .arm64mac,
+            .arm32linux,
+            .arm32musl,
+            .arm32cortexm0plus,
+            .arm32cortexm33,
+            .riscv32hazard3,
+            => null,
         };
     }
 
@@ -691,7 +707,7 @@ pub const RocTarget = enum {
     /// a native LLVM object for this target links, or null for a target that
     /// has none. Every CPU level of a target shares one runtime, compiled for
     /// the lowest of them. Wasm objects compose their compiler support when
-    /// they are sealed instead, and 32-bit native targets have no LLVM build.
+    /// they are sealed instead, and 32-bit Arm Linux has no LLVM build.
     ///
     /// Every target is listed rather than using `else`, so adding a target
     /// fails to compile until its runtime is declared here.
@@ -728,6 +744,9 @@ pub const RocTarget = enum {
             .arm64v1linux,
             .arm64v1musl,
             .arm64v1glibc,
+            .arm32cortexm0plus,
+            .arm32cortexm33,
+            .riscv32hazard3,
             => self.defaultCpuTarget(),
 
             .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
@@ -768,6 +787,7 @@ pub const RocTarget = enum {
             .arm32musl,
             => .linux_static,
             .x64elf, .x64v1elf => .elf,
+            .arm32cortexm0plus, .arm32cortexm33, .riscv32hazard3 => .mcu,
             .wasm32, .wasm32v1 => .wasm,
         };
     }
@@ -782,7 +802,7 @@ pub const RocTarget = enum {
             .x64netbsd, .x64v1netbsd => .netbsd,
             .x64musl, .x64glibc, .x64linux, .x64elf, .arm64musl, .arm64glibc, .arm64linux, .arm32musl, .arm32linux => .linux,
             .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .linux,
-            .wasm32, .wasm32v1 => .freestanding,
+            .wasm32, .wasm32v1, .arm32cortexm0plus, .arm32cortexm33, .riscv32hazard3 => .freestanding,
         };
     }
 
@@ -799,6 +819,8 @@ pub const RocTarget = enum {
 
             // arm32 targets
             .arm32linux, .arm32musl => .arm,
+            .arm32cortexm0plus, .arm32cortexm33 => .thumb,
+            .riscv32hazard3 => .riscv32,
 
             // WebAssembly
             .wasm32, .wasm32v1 => .wasm32,
@@ -837,6 +859,34 @@ pub const RocTarget = enum {
                 }
             else
                 .{},
+            .thumb => {
+                std.debug.assert(self == .arm32cortexm0plus or self == .arm32cortexm33);
+                const model = if (self == .arm32cortexm33)
+                    &std.Target.arm.cpu.cortex_m33
+                else
+                    &std.Target.arm.cpu.cortex_m0plus;
+                var features = model.features;
+                if (self == .arm32cortexm33) {
+                    features.addFeatureSet(std.Target.arm.featureSet(&.{ .dsp, .fp_armv8d16sp }));
+                }
+                return .{
+                    .codegen_model = .{ .explicit = model },
+                    .architecture_baseline_features = features,
+                };
+            },
+            .riscv32 => {
+                std.debug.assert(self == .riscv32hazard3);
+                const model = &std.Target.riscv.cpu.generic_rv32;
+                var features = model.features;
+                // The standard integer extensions shared by Hazard3 and LLVM.
+                features.addFeatureSet(std.Target.riscv.featureSet(&.{
+                    .m, .a, .c, .zicsr, .zifencei, .zba, .zbb, .zbs,
+                }));
+                return .{
+                    .codegen_model = .{ .explicit = model },
+                    .architecture_baseline_features = features,
+                };
+            },
             .arm, .other => .{},
         };
 
@@ -863,6 +913,7 @@ pub const RocTarget = enum {
                 // application profile Roc targets at Armv8.0-A.
                 .aarch64, .aarch64_be => baseline.addFeature(@backingInt(std.Target.aarch64.Feature.neon)),
                 .wasm32 => {},
+                .thumb, .riscv32 => unreachable, // the MCU cases returned their contracts above
                 .arm, .other => unreachable, // cpuContract gives arm and other architectures no baseline features
             }
             baseline.populateDependencies(arch.allFeaturesList());
@@ -905,6 +956,7 @@ pub const RocTarget = enum {
                 }
             },
             .wasm32 => contract.instruction_features.addFeature(@backingInt(std.Target.wasm.Feature.simd128)),
+            .thumb, .riscv32 => unreachable, // the MCU cases returned their contracts above
             .arm, .other => {},
         }
 
@@ -915,6 +967,11 @@ pub const RocTarget = enum {
     /// emit and runtime host detection must confirm.
     pub fn requiredRuntimeCpuFeatures(self: RocTarget) std.Target.Cpu.Feature.Set {
         return self.cpuContract().requiredRuntimeFeatures(self.toCpuArch());
+    }
+
+    /// The freestanding 32-bit MCU profiles, which only the LLVM backend builds.
+    pub fn isMicrocontroller(self: RocTarget) bool {
+        return self.family() == .mcu;
     }
 
     /// Build the single target query used for every LLVM compilation of Roc
@@ -929,6 +986,7 @@ pub const RocTarget = enum {
                 .linux_dynamic => .gnu,
                 .windows_msvc => .msvc,
                 .windows_mingw => .gnu,
+                .mcu => if (self.toCpuArch() == .thumb) .eabi else .none,
                 .macos, .bsd, .elf, .wasm => .none,
             },
         };
@@ -969,6 +1027,9 @@ pub const RocTarget = enum {
             // arm32 targets
             .arm32linux => "arm-unknown-linux-gnueabihf",
             .arm32musl => "arm-unknown-linux-musleabihf",
+            .arm32cortexm0plus => "thumbv6m-unknown-none-eabi",
+            .arm32cortexm33 => "thumbv8m.main-unknown-none-eabi",
+            .riscv32hazard3 => "riscv32-unknown-none-elf",
 
             // WebAssembly
             .wasm32, .wasm32v1 => "wasm32-unknown-unknown",
@@ -994,7 +1055,7 @@ pub const RocTarget = enum {
     pub fn isWindows(self: RocTarget) bool {
         return switch (self.family()) {
             .windows_msvc, .windows_mingw => true,
-            .macos, .bsd, .linux_dynamic, .linux_static, .elf, .wasm => false,
+            .macos, .bsd, .linux_dynamic, .linux_static, .elf, .mcu, .wasm => false,
         };
     }
 
@@ -1003,7 +1064,7 @@ pub const RocTarget = enum {
         return switch (self.family()) {
             .windows_msvc => .msvc,
             .windows_mingw => .mingw,
-            .macos, .bsd, .linux_dynamic, .linux_static, .elf, .wasm => null,
+            .macos, .bsd, .linux_dynamic, .linux_static, .elf, .mcu, .wasm => null,
         };
     }
 
@@ -1011,7 +1072,7 @@ pub const RocTarget = enum {
     pub fn ptrBitWidth(self: RocTarget) u16 {
         return switch (classifyCpuArch(self.toCpuArch())) {
             .x86_64, .aarch64, .aarch64_be => 64,
-            .arm, .wasm32 => 32,
+            .arm, .thumb, .riscv32, .wasm32 => 32,
             .other => 64, // Default to 64-bit
         };
     }
@@ -1045,7 +1106,7 @@ pub const RocTarget = enum {
     /// This is intentionally stricter than build compatibility: wasm32 can be
     /// built on any host, but the default `roc` command does not execute wasm artifacts directly.
     pub fn isExecutableOnHost(self: RocTarget) bool {
-        if (self.toCpuArch() == .wasm32) return false;
+        if (self.toCpuArch() == .wasm32 or self.isMicrocontroller()) return false;
 
         return self.matchesHostOsAndArch();
     }
@@ -1178,6 +1239,8 @@ test "every target Roc raises the CPU floor for has a v1 twin" {
     // macOS runs on, so there is nothing below it to be locked out of.
     for (std.enums.values(RocTarget)) |target| {
         if (target.cpuLevel() != .default) continue;
+        // These targets each name one microcontroller CPU contract.
+        if (target.isMicrocontroller()) continue;
 
         const query = target.llvmTargetQuery();
         const names_model = switch (query.cpu_model) {
@@ -1277,6 +1340,7 @@ test "the roster names every default-level target once, under its family" {
         "  x64mingw, arm64mingw                                    - Windows (MinGW)",
         "  x64freebsd, x64openbsd, x64netbsd                       - BSD",
         "  x64elf                                                  - Freestanding ELF",
+        "  arm32cortexm0plus, arm32cortexm33, riscv32hazard3       - Freestanding MCU",
         "  wasm32                                                  - WebAssembly",
     };
     for (expected, RocTarget.roster) |expected_line, line| {
@@ -1304,6 +1368,42 @@ test "arm32 and macOS arm64 have no v1 twin because Roc names no floor for them"
         );
         try std.testing.expect(query.cpu_features_add.isEmpty());
     }
+}
+
+test "cortex-m33 uses bare-metal Thumb and the base EABI" {
+    const target = RocTarget.arm32cortexm33;
+    const query = target.llvmTargetQuery();
+    try std.testing.expectEqualStrings("thumbv8m.main-unknown-none-eabi", target.toTriple());
+    try std.testing.expectEqual(std.Target.Cpu.Arch.thumb, query.cpu_arch.?);
+    try std.testing.expectEqual(std.Target.Os.Tag.freestanding, query.os_tag.?);
+    try std.testing.expectEqual(std.Target.Abi.eabi, query.abi.?);
+    try std.testing.expectEqual(&std.Target.arm.cpu.cortex_m33, query.cpu_model.explicit);
+    const fp = @backingInt(std.Target.arm.Feature.fp_armv8d16sp);
+    try std.testing.expect(query.cpu_features_add.isEnabled(fp));
+    try std.testing.expectEqual(@as(u16, 32), target.ptrBitWidth());
+    try std.testing.expect(!target.isExecutableOnHost());
+}
+
+test "cortex-m0+ uses armv6-M thumb and the base EABI" {
+    const target = RocTarget.arm32cortexm0plus;
+    const query = target.llvmTargetQuery();
+    try std.testing.expectEqualStrings("thumbv6m-unknown-none-eabi", target.toTriple());
+    try std.testing.expectEqual(std.Target.Abi.eabi, query.abi.?);
+    try std.testing.expectEqual(&std.Target.arm.cpu.cortex_m0plus, query.cpu_model.explicit);
+    try std.testing.expectEqual(@as(u16, 32), target.ptrBitWidth());
+    try std.testing.expect(!target.isExecutableOnHost());
+}
+
+test "hazard3 uses freestanding RV32 with integer and compressed instructions" {
+    const target = RocTarget.riscv32hazard3;
+    const features = target.llvmTargetFeatures();
+    try std.testing.expectEqualStrings("riscv32-unknown-none-elf", target.toTriple());
+    try std.testing.expectEqual(@as(u16, 32), target.ptrBitWidth());
+    try std.testing.expect(features.isEnabled(@backingInt(std.Target.riscv.Feature.m)));
+    try std.testing.expect(features.isEnabled(@backingInt(std.Target.riscv.Feature.a)));
+    try std.testing.expect(features.isEnabled(@backingInt(std.Target.riscv.Feature.c)));
+    try std.testing.expect(!features.isEnabled(@backingInt(std.Target.riscv.Feature.f)));
+    try std.testing.expect(!target.isExecutableOnHost());
 }
 
 test "wasm32 is not host executable" {
