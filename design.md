@@ -37110,8 +37110,7 @@ effects with a runtime error, as it does in a plain `expect`, but does not
 report "Effectful Expect": its place is the only mistake. Checking gives the
 body of a top-level `expect!` the same `Bool` requirement and the same `?`
 treatment as a top-level `expect`, but in an effectful context, and records it
-as a root of kind
-`test_expect_effectful`.
+as a root of kind `test_expect_effectful`.
 
 Publication records the positions of a module's `expect!` requests in
 `RootRequestTable.effectful_expect_orders` as it collects the module's other
