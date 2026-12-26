@@ -518,9 +518,12 @@ pub fn writeMethodType(self: *TypeWriter, method_var: Var, receiver: Var) error{
 
 /// Writes a type variable to the buffer WITHOUT the where clause.
 /// Use this for nested types (function arguments, record fields, etc.) where the
-/// where clause should only appear at the top level of the complete type.
-pub fn writeWithoutConstraints(self: *TypeWriter, var_: Var) error{ OutOfMemory, WriteFailed }!void {
+/// where clause should only appear at the top level of the complete type, and
+/// for a type named inside a sentence. The polarity walk starts at `polarity`,
+/// the polarity of the position `var_` occupies.
+pub fn writeWithoutConstraints(self: *TypeWriter, var_: Var, polarity: types_mod.Polarity) error{ OutOfMemory, WriteFailed }!void {
     self.reset();
+    self.polarity = polarity;
 
     var aw = collections_mod.managedWriter(&self.buf);
     try self.writeVar(&aw.writer, var_, var_);

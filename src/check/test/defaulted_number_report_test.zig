@@ -132,6 +132,34 @@ test "a row variable's note does not name the default type of a number its requi
     try expectReportOmits(source, "Type Mismatch", "b.foo : b, Dec -> _ret");
 }
 
+test "a row variable's note names it without its requirements" {
+    const record =
+        \\l = 2
+        \\
+        \\f = |{ a, ..r }| (a, r.foo(l), l.abs().plus(r))
+    ;
+    try expectReportShows(record, "Type Mismatch", "\n\n`b` stands for the rest of a record's fields, so it can only be a record type.");
+    const tag_union =
+        \\g : [A, ..v], v -> U8 where [v.is_eq : v, v -> Bool]
+        \\g = |_, _| 0
+        \\
+        \\h = g(A, 5)
+    ;
+    try expectReportShows(tag_union, "Type Mismatch", "    v where [v.is_eq : v, v -> Bool]\n");
+    try expectReportShows(tag_union, "Type Mismatch", "\n\n`v` stands for the rest of a tag union's tags, so it can only be a tag union type.");
+}
+
+test "a missing method hint names the type without its requirements" {
+    const source =
+        \\x = |h| { d: Box.box(2) }.to_hash(h)
+    ;
+    try expectReportShows(source, "Missing Method",
+        \\    Box(item)
+        \\      where [item.from_numeral : Numeral -> Try(item, [InvalidNumeral(Str)])]
+    );
+    try expectReportShows(source, "Missing Method", "For this to work, `Box(item)` would need to have a method named `to_hash` associated with it in its type's declaration.");
+}
+
 test "a loop pattern report does not name the default type of the list's items" {
     try expectReportShows(
         \\x = {

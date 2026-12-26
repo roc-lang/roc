@@ -14489,6 +14489,13 @@ solver. Filling newly allocated presentation nodes is diagnostic construction,
 not a solver-mutating rewrite. Rendered strings have stable owned storage:
 requesting another root cannot invalidate a string already borrowed by a report.
 
+A type in a code block is shown with its where clause. Two sentences name a type
+that a code block in the same report already shows, and name it without its
+where clause: the hint that a type would need to have a method, and the note that
+a type variable stands for the rest of a record's fields or of a tag union's
+tags. Both forms give a type's variables the same names, so the sentence and the
+code block agree.
+
 Constraint collection visits each receiver once per rendering and deduplicates
 exact callable identities before formatting. Equal displayed signatures are
 deduplicated without rescanning the accumulated list. These are presentation

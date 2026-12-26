@@ -3170,7 +3170,7 @@ pub const ReportBuilder = struct {
             try self.addDeriveBlockerExplanation(&report, data.dispatcher_snapshot, data.method_name, blocker);
             switch (blocker.kind) {
                 .missing_method => {
-                    const blocker_str = try report.addOwnedString(try self.getFormattedString(blocker.snapshot));
+                    const blocker_str = try report.addOwnedString(try self.getFormattedStringWithoutWhere(blocker.snapshot));
                     try report.document.addLineBreaks(2);
                     try D.renderSlice(&.{
                         D.bytes("Hint:").withAnnotation(.emphasized),
@@ -4675,7 +4675,7 @@ pub const ReportBuilder = struct {
             .flex, .rigid => {},
             .alias, .structure, .recursive, .err => return,
         }
-        const variable = try report.addOwnedString(try self.getFormattedString(refusal.variable));
+        const variable = try report.addOwnedString(try self.getFormattedStringWithoutWhere(refusal.variable));
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{
             D.bytes(variable).withAnnotation(.inline_code),
@@ -7734,6 +7734,12 @@ pub const ReportBuilder = struct {
     /// Request only the frozen type this diagnostic displays.
     fn getFormattedString(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
         return @constCast(self.snapshots.?).formatType(idx);
+    }
+
+    /// The type's text for the middle of a sentence, without the where clause
+    /// that a code block in the same report shows.
+    fn getFormattedStringWithoutWhere(self: *const Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
+        return @constCast(self.snapshots.?).formatTypeWithoutWhere(idx);
     }
 
     /// Returns the operator symbol for a given method ident, or null if not an operator method.

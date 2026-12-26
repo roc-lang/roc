@@ -360,9 +360,9 @@ pub const Store = struct {
     scratch_record_fields: base.Scratch(SnapshotRecordField),
     scratch_static_dispatch_constraints: base.Scratch(SnapshotStaticDispatchConstraint),
 
-    /// Formatted type strings, indexed by SnapshotContentIdx
-    formatted_strings: std.AutoHashMapUnmanaged(SnapshotContentIdx, []const u8),
-    formatted_log: std.ArrayList(SnapshotContentIdx) = .empty,
+    /// Formatted type strings, one for each requested form of a node.
+    formatted_strings: std.AutoHashMapUnmanaged(FormattedKey, []const u8),
+    formatted_log: std.ArrayList(FormattedKey) = .empty,
     node_formats: std.ArrayList(NodeFormat) = .empty,
     captures: std.ArrayList(Capture) = .empty,
     render_graphs: std.ArrayList(?*RenderGraph) = .empty,
@@ -377,6 +377,12 @@ pub const Store = struct {
     test_format_work: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
     const CaptureKey = struct { var_: Var, polarity: types.Polarity };
+
+    /// A node's text, with or without its where clause.
+    pub const FormattedKey = struct {
+        idx: SnapshotContentIdx,
+        where_clause: enum { shown, omitted },
+    };
 
     /// How a capture shows a class as an undetermined variable.
     pub const FlexView = struct {
@@ -404,7 +410,7 @@ pub const Store = struct {
             .scratch_record_fields = try base.Scratch(SnapshotRecordField).init(gpa),
             .scratch_static_dispatch_constraints = try base.Scratch(SnapshotStaticDispatchConstraint).init(gpa),
             .formatted_strings = blk: {
-                var map = std.AutoHashMapUnmanaged(SnapshotContentIdx, []const u8){};
+                var map = std.AutoHashMapUnmanaged(FormattedKey, []const u8){};
                 try map.ensureTotalCapacity(gpa, 32);
                 break :blk map;
             },
@@ -469,17 +475,31 @@ pub const Store = struct {
 
     /// Render only a requested node, from its immutable capture.
     pub fn formatType(self: *Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
-        if (self.formatted_strings.get(idx)) |text| return text;
-        const info = self.node_formats.items[@backingInt(idx)];
+        return self.formatNode(.{ .idx = idx, .where_clause = .shown });
+    }
+
+    /// `formatType` without the where clause, for a type named inside a
+    /// sentence. Its variables have the names `formatType` gives them.
+    pub fn formatTypeWithoutWhere(self: *Self, idx: SnapshotContentIdx) Allocator.Error![]const u8 {
+        return self.formatNode(.{ .idx = idx, .where_clause = .omitted });
+    }
+
+    fn formatNode(self: *Self, key: FormattedKey) Allocator.Error![]const u8 {
+        if (self.formatted_strings.get(key)) |text| return text;
+        const info = self.node_formats.items[@backingInt(key.idx)];
         const graph = try self.renderGraph(info.capture);
         const before = if (@import("builtin").is_test) graph.writer.test_work + graph.writer.test_constraint_comparisons else {};
-        graph.writer.writeIntoAtPolarity(&graph.writer.buf, graph.nodeVar(idx), .wrap, info.polarity) catch return error.OutOfMemory;
+        const node = graph.nodeVar(key.idx);
+        switch (key.where_clause) {
+            .shown => graph.writer.writeIntoAtPolarity(&graph.writer.buf, node, .wrap, info.polarity) catch return error.OutOfMemory,
+            .omitted => graph.writer.writeWithoutConstraints(node, info.polarity) catch return error.OutOfMemory,
+        }
         if (@import("builtin").is_test) self.test_format_work += graph.writer.test_work + graph.writer.test_constraint_comparisons - before;
         const text = try self.gpa.dupe(u8, graph.writer.get());
         errdefer self.gpa.free(text);
         try self.formatted_log.ensureUnusedCapacity(self.gpa, 1);
-        try self.formatted_strings.put(self.gpa, idx, text);
-        self.formatted_log.appendAssumeCapacity(idx);
+        try self.formatted_strings.put(self.gpa, key, text);
+        self.formatted_log.appendAssumeCapacity(key);
         return text;
     }
 
@@ -538,8 +558,8 @@ pub const Store = struct {
             }
         }
 
-        for (self.formatted_log.items[m.formatted_log_len..]) |idx| {
-            self.gpa.free(self.formatted_strings.fetchRemove(idx).?.value);
+        for (self.formatted_log.items[m.formatted_log_len..]) |key| {
+            self.gpa.free(self.formatted_strings.fetchRemove(key).?.value);
         }
         self.formatted_log.shrinkRetainingCapacity(m.formatted_log_len);
         for (self.render_graphs.items[m.captures_len..]) |graph| if (graph) |owned| owned.deinit();
@@ -1593,6 +1613,8 @@ test "diagnostic snapshots render frozen identities after poisoning and naming s
     try std.testing.expectEqual(@as(usize, 0), snapshots.formatted_strings.count());
     const first_text = try snapshots.formatType(captured);
     try std.testing.expectEqualStrings(expected, first_text);
+    const where_start = std.mem.find(u8, expected, " where [").?;
+    try std.testing.expectEqualStrings(expected[0..where_start], try snapshots.formatTypeWithoutWhere(captured));
 
     // Formatting a later, large capture cannot relocate an earlier string or
     // change which version of the solver graph that string describes.
