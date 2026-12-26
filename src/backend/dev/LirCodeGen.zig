@@ -28171,6 +28171,8 @@ const ListOpRoot = struct {
 
     const fold_factor: u64 = 1_000_003;
 
+    const RunError = Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual };
+
     const Step = union(enum) {
         literal: struct { target: LocalId, value: LIR.LiteralValue },
         low: struct { target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64 },
@@ -28298,11 +28300,11 @@ const ListOpRoot = struct {
 
     /// Compile the root for the machine running the tests, run it, and
     /// compare the folded result with the folded expectations.
-    fn expectRun(self: *ListOpRoot) !void {
+    fn expectRun(self: *ListOpRoot) RunError!void {
         try expectProcResult(self.store, self.layouts, try self.finish(), self.expected);
     }
 
-    fn expectProcResult(store: *LirStore, layouts: *layout.Store, root_proc: lir.LIR.LirProcSpecId, expected: u64) !void {
+    fn expectProcResult(store: *LirStore, layouts: *layout.Store, root_proc: lir.LIR.LirProcSpecId, expected: u64) RunError!void {
         const allocator = std.testing.allocator;
         var strings = try StaticStringData.build(allocator, store, host_lir_codegen_target);
         defer strings.deinit();
@@ -28326,7 +28328,7 @@ const ListOpRoot = struct {
 
     /// Compile the root in object-file mode for one target of each native
     /// architecture and report whether the code calls `function`.
-    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) !bool {
+    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) (Allocator.Error || error{TestExpectedEqual})!bool {
         const allocator = std.testing.allocator;
         _ = try self.finish();
         var found = [_]bool{ false, false };
@@ -28347,9 +28349,9 @@ const ListOpRoot = struct {
 
     /// Compile the root for every native target the dev backend supports, in
     /// every generation mode, without running it.
-    fn expectCompilesForAllTargets(self: *ListOpRoot) !void {
+    fn expectCompilesForAllTargets(self: *ListOpRoot) Allocator.Error!void {
         const allocator = std.testing.allocator;
-        const root_proc = try self.finish();
+        _ = try self.finish();
         inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.x64mac, RocTarget.arm64linux, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
             inline for (.{ GenerationMode.native_execution, GenerationMode.shim_execution, GenerationMode.object_file }) |mode| {
                 var strings = try StaticStringData.build(allocator, self.store, target);
@@ -28358,7 +28360,6 @@ const ListOpRoot = struct {
                 defer codegen.deinit();
                 codegen.generation_mode = mode;
                 try codegen.compileAllProcSpecs(self.store.getProcSpecs());
-                _ = root_proc;
             }
         }
     }
@@ -28367,7 +28368,7 @@ const ListOpRoot = struct {
 /// Appends `values` (literals of `elem_layout`) to a fresh list of
 /// `capacity`, then checks the length, every stored element (widened to U64
 /// with `to_u64`), and both uniqueness checks.
-fn checkScalarAppends(r: *ListOpRoot, elem_layout: layout.Idx, to_u64: ?lir.LowLevel, capacity: i64, values: []const i64) !void {
+fn checkScalarAppends(r: *ListOpRoot, elem_layout: layout.Idx, to_u64: ?lir.LowLevel, capacity: i64, values: []const i64) Allocator.Error!void {
     const list_layout = try r.layouts.insertLayout(layout.Layout.list(elem_layout));
     var current = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, capacity)});
     for (values, 0..) |value, i| {
