@@ -958,6 +958,41 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.addRegRegReg(.w64, dst, base, dst);
         }
 
+        /// LDXR Xt, [Xn]: 64-bit load-exclusive with no ordering semantics.
+        pub fn ldxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85F7C00, dst, base);
+        }
+
+        /// LDAXR Xt, [Xn]: 64-bit load-acquire exclusive.
+        pub fn ldaxr(self: *Self, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitLoadOrdered(0xC85FFC00, dst, base);
+        }
+
+        /// STXR Ws, Xt, [Xn]: 64-bit store-exclusive with no ordering
+        /// semantics. `status` receives 0 on success and 1 when the exclusive
+        /// monitor was lost; it must differ from `src` and `base`.
+        pub fn stxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC8007C00, status, src, base);
+        }
+
+        /// STLXR Ws, Xt, [Xn]: 64-bit store-release exclusive. `status` is
+        /// as for `stxr`.
+        pub fn stlxr(self: *Self, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emitStoreExclusive(0xC800FC00, status, src, base);
+        }
+
+        fn emitLoadOrdered(self: *Self, opcode: u32, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            try self.emit32(opcode | (@as(u32, base.enc()) << 5) | dst.enc());
+        }
+
+        fn emitStoreExclusive(self: *Self, opcode: u32, status: GeneralReg, src: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            std.debug.assert(status != src and status != base);
+            try self.emit32(opcode |
+                (@as(u32, status.enc()) << 16) |
+                (@as(u32, base.enc()) << 5) |
+                src.enc());
+        }
+
         /// LDR (load register) with unsigned offset
         pub fn ldrRegMemUoff(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg, uoffset: u12) Allocator.Error!void {
             // LDR <Xt>, [<Xn|SP>, #<pimm>]
@@ -1934,6 +1969,26 @@ test "mov reg, reg" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xE0, 0x03, 0x01, 0xAA }, asm_buf.buf.items);
 }
 
+test "exclusive loads and stores encode 64-bit accesses" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldxr x1, [x2] = 0xC85F7C41
+    try asm_buf.ldxr(.X1, .X2);
+    // stxr w3, x1, [x2] = 0xC8037C41
+    try asm_buf.stxr(.X3, .X1, .X2);
+    // ldaxr x1, [x2] = 0xC85FFC41
+    try asm_buf.ldaxr(.X1, .X2);
+    // stlxr w3, x1, [x2] = 0xC803FC41
+    try asm_buf.stlxr(.X3, .X1, .X2);
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        0x41, 0x7C, 0x5F, 0xC8,
+        0x41, 0x7C, 0x03, 0xC8,
+        0x41, 0xFC, 0x5F, 0xC8,
+        0x41, 0xFC, 0x03, 0xC8,
+    }, asm_buf.buf.items);
+}
+
 test "movz" {
     var asm_buf = LinuxEmit.init(std.testing.allocator);
     defer asm_buf.deinit();
@@ -2021,6 +2076,18 @@ test "packed integer scalar lane bridges" {
     // umov w10, v9.h[5]
     try asm_buf.extractVectorLaneUnsigned(.X10, .V9, 16, 5);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x2A, 0x3D, 0x16, 0x0E }, asm_buf.buf.items);
+}
+
+test "mul and umulh encode the low and high halves of a 64-bit product" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // mul x3, x4, x5 = 0x9B057C83; umulh x0, x1, x2 = 0x9BC27C20;
+    // umulh x26, x27, x28 = 0x9BDC7F7A
+    try asm_buf.mulRegRegReg(.w64, .X3, .X4, .X5);
+    try asm_buf.umulhRegRegReg(.X0, .X1, .X2);
+    try asm_buf.umulhRegRegReg(.X26, .X27, .X28);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x83, 0x7C, 0x05, 0x9B, 0x20, 0x7C, 0xC2, 0x9B, 0x7A, 0x7F, 0xDC, 0x9B }, asm_buf.buf.items);
 }
 
 test "ldar encodes acquire loads" {
