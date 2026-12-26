@@ -778,6 +778,7 @@ fn recordValueDecl(
 ///   already has, with every name its sub-pattern contains
 /// - a list rest after the first rest of its list, and a rest outside a list
 /// - an `as` whose inner pattern is malformed, in parentheses or not
+/// - a string pattern capture directly after another capture
 ///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
@@ -833,10 +834,20 @@ fn recordDestructuredValueNames(
             .tuple => |p| {
                 for (self.store.patternSlice(p.patterns)) |item| try pending.append(self.gpa, item);
             },
+            .string => |p| {
+                for (self.store.patternStringPartSlice(p.parts)) |part_idx| {
+                    switch (self.store.getPatternStringPart(part_idx)) {
+                        .text => {},
+                        .capture => |capture| {
+                            if (capture.unreachable_after_capture) continue;
+                            if (capture.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+                        },
+                    }
+                }
+            },
             // A `var` binder is rejected outside a block, where names are not
-            // referenced ahead of their declaration. Alternatives are rejected
-            // in a declaration pattern, and a string pattern cannot start a
-            // declaration, so neither binds a name here.
+            // referenced ahead of their declaration, and alternatives are
+            // rejected in a declaration pattern, so neither binds a name here.
             // A rest reaches this switch only outside a list, where it is rejected.
             .list_rest,
             .var_ident,
@@ -845,7 +856,6 @@ fn recordDestructuredValueNames(
             .frac,
             .typed_int,
             .typed_frac,
-            .string,
             .single_quote,
             .underscore,
             .malformed,
@@ -2071,11 +2081,14 @@ fn parsePatternString(self: *Parser) std.mem.Allocator.Error!AST.Pattern.Idx {
     const scratch_top = self.store.scratchTop(AST.PatternStringPart);
     errdefer self.store.clearScratchFrom(AST.PatternStringPart, scratch_top);
 
+    // Whether a capture has been parsed with no text after it yet.
+    var after_capture = false;
     while (true) {
         const tag = self.peek();
         if (tag == .StringPart) {
             const part_start = self.pos;
             self.advance();
+            if (self.tokenText(part_start).len != 0) after_capture = false;
             const part = try self.store.addPatternStringPart(.{ .text = .{
                 .token = part_start,
                 .region = .{ .start = part_start, .end = self.pos },
@@ -2118,7 +2131,9 @@ fn parsePatternString(self: *Parser) std.mem.Allocator.Error!AST.Pattern.Idx {
             const part = try self.store.addPatternStringPart(.{ .capture = .{
                 .name = name,
                 .region = .{ .start = hole_start, .end = self.pos },
+                .unreachable_after_capture = after_capture,
             } });
+            after_capture = true;
             try self.store.addScratch(AST.PatternStringPart, part);
         } else if (tag == .StringEnd) {
             self.advance();
