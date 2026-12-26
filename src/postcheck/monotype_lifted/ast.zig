@@ -1393,6 +1393,14 @@ pub const Program = struct {
         } else {
             writeIdentityBytes(hasher, "source");
         }
+        // A slot holding a pointer to its value is laid out and read as
+        // one, and the capture's type is the same either way.
+        const captures = self.typedLocalSpan(self.getFn(fn_id).captures);
+        for (0..captures.len) |index| {
+            if (!self.slotIsPointed(fn_id, GuardedList.at(captures, index).local)) continue;
+            writeIdentityBytes(hasher, "pointed-slot");
+            hasher.update(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(index))));
+        }
         return true;
     }
 
