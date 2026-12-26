@@ -25021,10 +25021,9 @@ test "ARC outcome refinement is found past the release of a partly taken contain
             const ret = try f.ret(result);
             const refine = try f.switchStmt(discriminant, ret, ret, null);
             const read = try f.assignDiscriminant(discriminant, result, refine);
-            const str_decref: LIR.RcHelper = .{ .op = .decref, .layout_idx = .str };
             const release = try f.store.addCFStmt(.{ .decref = .{
                 .value = field,
-                .rc = try f.store.addRcHelperRef(.{ .concrete = str_decref }),
+                .rc = try f.store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
                 .next = read,
             } }, .test_fixture);
             const start = switch (between) {
