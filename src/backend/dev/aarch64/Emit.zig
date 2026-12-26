@@ -1187,6 +1187,15 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.ldurRegMem(width, dst, scratch, 0);
         }
 
+        /// LDAR <Xt|Wt>, [<Xn|SP>]: load with acquire ordering. Takes no
+        /// offset, so `base` holds the exact address.
+        pub fn ldarRegMem(self: *Self, width: RegisterWidth, dst: GeneralReg, base: GeneralReg) Allocator.Error!void {
+            // size 001000 1 1 0 11111 1 11111 Rn Rt
+            const size: u32 = if (width == .w64) 0b11 else 0b10;
+            const inst: u32 = (size << 30) | 0x08DFFC00 | (@as(u32, base.enc()) << 5) | dst.enc();
+            try self.emit32(inst);
+        }
+
         /// STR with signed offset (i32)
         /// Handles arbitrary signed offsets by choosing appropriate encoding
         pub fn strRegMemSoff(self: *Self, width: RegisterWidth, src: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
@@ -2012,6 +2021,16 @@ test "packed integer scalar lane bridges" {
     // umov w10, v9.h[5]
     try asm_buf.extractVectorLaneUnsigned(.X10, .V9, 16, 5);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x2A, 0x3D, 0x16, 0x0E }, asm_buf.buf.items);
+}
+
+test "ldar encodes acquire loads" {
+    var asm_buf = LinuxEmit.init(std.testing.allocator);
+    defer asm_buf.deinit();
+
+    // ldar x0, [x1] = 0xC8DFFC20; ldar w2, [x3] = 0x88DFFC62
+    try asm_buf.ldarRegMem(.w64, .X0, .X1);
+    try asm_buf.ldarRegMem(.w32, .X2, .X3);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x20, 0xFC, 0xDF, 0xC8, 0x62, 0xFC, 0xDF, 0x88 }, asm_buf.buf.items);
 }
 
 test "signed-offset memory helpers use exact byte offsets" {
