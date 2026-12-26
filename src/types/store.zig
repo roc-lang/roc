@@ -189,9 +189,9 @@ const ClassObservers = struct {
         watched_itself: bool = false,
         /// The readers that track the class (`Store.trackClass`), by number.
         tracked_by: Readers = 0,
-        _unused: std.meta.Int(.unsigned, 6 - class_readers.len) = 0,
+        _unused: @Int(.unsigned, 6 - class_readers.len) = 0,
 
-        const Readers = std.meta.Int(.unsigned, class_readers.len);
+        const Readers = @Int(.unsigned, class_readers.len);
 
         inline fn any(self: Observed) bool {
             return @as(u8, @bitCast(self)) != 0;
