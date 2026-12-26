@@ -29696,24 +29696,24 @@ const inline_hasher_scalar_ops = [_]struct { op: lir.LowLevel, layout_idx: layou
 
 /// The value a literal of `layout_idx` holds when built from `bits`.
 fn inlineHasherTestValue(layout_idx: layout.Idx, bits: u64) u64 {
-    return switch (layout_idx) {
-        .bool => bits & 1,
-        .u8, .i8 => bits & 0xff,
-        .u16, .i16 => bits & 0xffff,
-        .u32, .i32 => bits & 0xffff_ffff,
-        else => bits,
-    };
+    if (layout_idx == .bool) return bits & 1;
+    if (layout_idx == .u8 or layout_idx == .i8) return bits & 0xff;
+    if (layout_idx == .u16 or layout_idx == .i16) return bits & 0xffff;
+    if (layout_idx == .u32 or layout_idx == .i32) return bits & 0xffff_ffff;
+    return bits;
 }
 
 /// A literal of the integer `layout_idx` holding `value`, sign-extended for
 /// signed layouts the way the frontend writes them.
 fn inlineHasherTestLiteral(r: *ListOpRoot, layout_idx: layout.Idx, value: u64) Allocator.Error!LocalId {
-    const signed: i64 = switch (layout_idx) {
-        .i8 => @as(i8, @bitCast(@as(u8, @truncate(value)))),
-        .i16 => @as(i16, @bitCast(@as(u16, @truncate(value)))),
-        .i32 => @as(i32, @bitCast(@as(u32, @truncate(value)))),
-        else => @bitCast(value),
-    };
+    const signed: i64 = if (layout_idx == .i8)
+        @as(i8, @bitCast(@as(u8, @truncate(value))))
+    else if (layout_idx == .i16)
+        @as(i16, @bitCast(@as(u16, @truncate(value))))
+    else if (layout_idx == .i32)
+        @as(i32, @bitCast(@as(u32, @truncate(value))))
+    else
+        @bitCast(value);
     return r.int(layout_idx, signed);
 }
 
