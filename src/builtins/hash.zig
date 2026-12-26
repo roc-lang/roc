@@ -19,8 +19,28 @@ fn read_bytes(comptime bytes: u8, data: []const u8) u64 {
     return mem.readInt(T, data[0..bytes], .little);
 }
 
-fn read_8bytes_swapped(data: []const u8) u64 {
-    return (read_bytes(4, data) << 32 | read_bytes(4, data[4..]));
+/// The bytes after the last whole block of an input in memory.
+const SliceTail = struct {
+    bytes: []const u8,
+
+    fn read(self: SliceTail, comptime offset: u5, comptime count: u8) u64 {
+        return read_bytes(count, self.bytes[offset..]);
+    }
+};
+
+/// The bytes after the last whole block of an input held in words, in
+/// little-endian order. Bytes past the input are zero.
+const WordTail = struct {
+    words: [4]u64,
+
+    fn read(self: WordTail, comptime offset: u5, comptime count: u8) u64 {
+        comptime std.debug.assert(offset % 8 + count <= 8);
+        return @as(@Int(.unsigned, 8 * count), @truncate(self.words[offset / 8] >> (8 * (offset % 8))));
+    }
+};
+
+fn read_8bytes_swapped(tail: anytype, comptime offset: u5) u64 {
+    return tail.read(offset, 4) << 32 | tail.read(offset + 4, 4);
 }
 
 fn mum(a: u64, b: u64) u64 {
@@ -53,16 +73,11 @@ const WyhashStateless = struct {
 
     fn round(self: *WyhashStateless, b: []const u8) void {
         std.debug.assert(b.len == 32);
+        self.roundWords(.{ read_bytes(8, b[0..]), read_bytes(8, b[8..]), read_bytes(8, b[16..]), read_bytes(8, b[24..]) });
+    }
 
-        self.seed = mix0(
-            read_bytes(8, b[0..]),
-            read_bytes(8, b[8..]),
-            self.seed,
-        ) ^ mix1(
-            read_bytes(8, b[16..]),
-            read_bytes(8, b[24..]),
-            self.seed,
-        );
+    fn roundWords(self: *WyhashStateless, words: [4]u64) void {
+        self.seed = mix0(words[0], words[1], self.seed) ^ mix1(words[2], words[3], self.seed);
     }
 
     pub fn update(self: *WyhashStateless, b: []const u8) void {
@@ -78,47 +93,49 @@ const WyhashStateless = struct {
 
     pub fn final(self: *WyhashStateless, b: []const u8) u64 {
         std.debug.assert(b.len < 32);
+        return self.finalTail(@intCast(b.len), SliceTail{ .bytes = b });
+    }
 
+    /// Mix in the last `rem_len` bytes, which `tail` reads.
+    inline fn finalTail(self: *WyhashStateless, rem_len: u5, tail: anytype) u64 {
         const seed = self.seed;
-        const rem_len = @as(u5, @intCast(b.len));
-        const rem_key = b[0..rem_len];
 
         self.seed = switch (rem_len) {
             0 => seed,
-            1 => mix0(read_bytes(1, rem_key), primes[4], seed),
-            2 => mix0(read_bytes(2, rem_key), primes[4], seed),
-            3 => mix0((read_bytes(2, rem_key) << 8) | read_bytes(1, rem_key[2..]), primes[4], seed),
-            4 => mix0(read_bytes(4, rem_key), primes[4], seed),
-            5 => mix0((read_bytes(4, rem_key) << 8) | read_bytes(1, rem_key[4..]), primes[4], seed),
-            6 => mix0((read_bytes(4, rem_key) << 16) | read_bytes(2, rem_key[4..]), primes[4], seed),
-            7 => mix0((read_bytes(4, rem_key) << 24) | (read_bytes(2, rem_key[4..]) << 8) | read_bytes(1, rem_key[6..]), primes[4], seed),
-            8 => mix0(read_8bytes_swapped(rem_key), primes[4], seed),
-            9 => mix0(read_8bytes_swapped(rem_key), read_bytes(1, rem_key[8..]), seed),
-            10 => mix0(read_8bytes_swapped(rem_key), read_bytes(2, rem_key[8..]), seed),
-            11 => mix0(read_8bytes_swapped(rem_key), (read_bytes(2, rem_key[8..]) << 8) | read_bytes(1, rem_key[10..]), seed),
-            12 => mix0(read_8bytes_swapped(rem_key), read_bytes(4, rem_key[8..]), seed),
-            13 => mix0(read_8bytes_swapped(rem_key), (read_bytes(4, rem_key[8..]) << 8) | read_bytes(1, rem_key[12..]), seed),
-            14 => mix0(read_8bytes_swapped(rem_key), (read_bytes(4, rem_key[8..]) << 16) | read_bytes(2, rem_key[12..]), seed),
-            15 => mix0(read_8bytes_swapped(rem_key), (read_bytes(4, rem_key[8..]) << 24) | (read_bytes(2, rem_key[12..]) << 8) | read_bytes(1, rem_key[14..]), seed),
-            16 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed),
-            17 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_bytes(1, rem_key[16..]), primes[4], seed),
-            18 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_bytes(2, rem_key[16..]), primes[4], seed),
-            19 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1((read_bytes(2, rem_key[16..]) << 8) | read_bytes(1, rem_key[18..]), primes[4], seed),
-            20 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_bytes(4, rem_key[16..]), primes[4], seed),
-            21 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1((read_bytes(4, rem_key[16..]) << 8) | read_bytes(1, rem_key[20..]), primes[4], seed),
-            22 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1((read_bytes(4, rem_key[16..]) << 16) | read_bytes(2, rem_key[20..]), primes[4], seed),
-            23 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1((read_bytes(4, rem_key[16..]) << 24) | (read_bytes(2, rem_key[20..]) << 8) | read_bytes(1, rem_key[22..]), primes[4], seed),
-            24 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), primes[4], seed),
-            25 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), read_bytes(1, rem_key[24..]), seed),
-            26 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), read_bytes(2, rem_key[24..]), seed),
-            27 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), (read_bytes(2, rem_key[24..]) << 8) | read_bytes(1, rem_key[26..]), seed),
-            28 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), read_bytes(4, rem_key[24..]), seed),
-            29 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), (read_bytes(4, rem_key[24..]) << 8) | read_bytes(1, rem_key[28..]), seed),
-            30 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), (read_bytes(4, rem_key[24..]) << 16) | read_bytes(2, rem_key[28..]), seed),
-            31 => mix0(read_8bytes_swapped(rem_key), read_8bytes_swapped(rem_key[8..]), seed) ^ mix1(read_8bytes_swapped(rem_key[16..]), (read_bytes(4, rem_key[24..]) << 24) | (read_bytes(2, rem_key[28..]) << 8) | read_bytes(1, rem_key[30..]), seed),
+            1 => mix0(tail.read(0, 1), primes[4], seed),
+            2 => mix0(tail.read(0, 2), primes[4], seed),
+            3 => mix0((tail.read(0, 2) << 8) | tail.read(2, 1), primes[4], seed),
+            4 => mix0(tail.read(0, 4), primes[4], seed),
+            5 => mix0((tail.read(0, 4) << 8) | tail.read(4, 1), primes[4], seed),
+            6 => mix0((tail.read(0, 4) << 16) | tail.read(4, 2), primes[4], seed),
+            7 => mix0((tail.read(0, 4) << 24) | (tail.read(4, 2) << 8) | tail.read(6, 1), primes[4], seed),
+            8 => mix0(read_8bytes_swapped(tail, 0), primes[4], seed),
+            9 => mix0(read_8bytes_swapped(tail, 0), tail.read(8, 1), seed),
+            10 => mix0(read_8bytes_swapped(tail, 0), tail.read(8, 2), seed),
+            11 => mix0(read_8bytes_swapped(tail, 0), (tail.read(8, 2) << 8) | tail.read(10, 1), seed),
+            12 => mix0(read_8bytes_swapped(tail, 0), tail.read(8, 4), seed),
+            13 => mix0(read_8bytes_swapped(tail, 0), (tail.read(8, 4) << 8) | tail.read(12, 1), seed),
+            14 => mix0(read_8bytes_swapped(tail, 0), (tail.read(8, 4) << 16) | tail.read(12, 2), seed),
+            15 => mix0(read_8bytes_swapped(tail, 0), (tail.read(8, 4) << 24) | (tail.read(12, 2) << 8) | tail.read(14, 1), seed),
+            16 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed),
+            17 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(tail.read(16, 1), primes[4], seed),
+            18 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(tail.read(16, 2), primes[4], seed),
+            19 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1((tail.read(16, 2) << 8) | tail.read(18, 1), primes[4], seed),
+            20 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(tail.read(16, 4), primes[4], seed),
+            21 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1((tail.read(16, 4) << 8) | tail.read(20, 1), primes[4], seed),
+            22 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1((tail.read(16, 4) << 16) | tail.read(20, 2), primes[4], seed),
+            23 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1((tail.read(16, 4) << 24) | (tail.read(20, 2) << 8) | tail.read(22, 1), primes[4], seed),
+            24 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), primes[4], seed),
+            25 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), tail.read(24, 1), seed),
+            26 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), tail.read(24, 2), seed),
+            27 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), (tail.read(24, 2) << 8) | tail.read(26, 1), seed),
+            28 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), tail.read(24, 4), seed),
+            29 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), (tail.read(24, 4) << 8) | tail.read(28, 1), seed),
+            30 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), (tail.read(24, 4) << 16) | tail.read(28, 2), seed),
+            31 => mix0(read_8bytes_swapped(tail, 0), read_8bytes_swapped(tail, 8), seed) ^ mix1(read_8bytes_swapped(tail, 16), (tail.read(24, 4) << 24) | (tail.read(28, 2) << 8) | tail.read(30, 1), seed),
         };
 
-        self.msg_len += b.len;
+        self.msg_len += rem_len;
         return mum(self.seed ^ self.msg_len, primes[4]);
     }
 
@@ -200,47 +217,84 @@ pub const HasherDomain = enum(u8) {
     finish = 0xff,
 };
 
-fn writeLe(comptime T: type, out: []u8, value: T) void {
-    std.mem.writeInt(T, out[0..@sizeOf(T)], value, .little);
+/// Bytes a value's domain byte and length take before the value.
+const hasher_frame_bytes = 1 + 8;
+
+/// Values up to this length are hashed with their frame in one block.
+const hasher_one_block_max = 32 - 1 - hasher_frame_bytes;
+
+/// The first block of a value of `len` bytes: its domain byte, its length and
+/// `value`, its first 23 bytes. The words are computed rather than written to
+/// a buffer, because a word that covers bytes of two recent stores cannot be
+/// read until both have left the store buffer.
+inline fn frameWords(domain: u8, len: u64, value: [3]u64) [4]u64 {
+    return .{
+        domain | len << 8,
+        len >> 56 | value[0] << 8,
+        value[0] >> 56 | value[1] << 8,
+        value[1] >> 56 | value[2] << 8,
+    };
 }
 
-/// Inputs up to this length (every scalar write) are framed in one stack
-/// buffer and hashed in a single pass.
-const hasher_feed_inline_max = 16;
+/// Hash a frame and the `len` bytes of `value`, at most
+/// `hasher_one_block_max` of them.
+inline fn hasherFeedWords(seed: u64, domain: u8, len: u5, value: [3]u64) u64 {
+    std.debug.assert(len <= hasher_one_block_max);
+    var state = WyhashStateless.init(seed);
+    return state.finalTail(len + hasher_frame_bytes, WordTail{ .words = frameWords(domain, len, value) });
+}
+
+/// The bytes of `bytes`, at most eight, in little-endian order.
+fn loadWord(bytes: []const u8) u64 {
+    const len = bytes.len;
+    std.debug.assert(len <= 8);
+    if (len == 8) return read_bytes(8, bytes);
+    if (len >= 4) {
+        const last = len - 4;
+        return read_bytes(4, bytes) | read_bytes(4, bytes[last..]) << @intCast(8 * last);
+    }
+    if (len == 0) return 0;
+    const middle = len / 2;
+    const last = len - 1;
+    return read_bytes(1, bytes) | read_bytes(1, bytes[middle..]) << @intCast(8 * middle) | read_bytes(1, bytes[last..]) << @intCast(8 * last);
+}
 
 fn hasherFeed(seed: u64, domain: u8, bytes: []const u8) u64 {
-    if (bytes.len <= hasher_feed_inline_max) {
-        var framed: [1 + 8 + hasher_feed_inline_max]u8 = undefined;
-        framed[0] = domain;
-        writeLe(u64, framed[1..9], @intCast(bytes.len));
-        @memcpy(framed[9..][0..bytes.len], bytes);
-        return Wyhash.hash(seed, framed[0 .. 9 + bytes.len]);
+    if (bytes.len <= hasher_one_block_max) {
+        var value: [3]u64 = @splat(0);
+        var rest = bytes;
+        for (&value) |*word| {
+            const count = @min(rest.len, 8);
+            word.* = loadWord(rest[0..count]);
+            rest = rest[count..];
+        }
+        return hasherFeedWords(seed, domain, @intCast(bytes.len), value);
     }
 
-    var len_buf: [8]u8 = undefined;
-    writeLe(u64, &len_buf, @intCast(bytes.len));
-
-    var wy = Wyhash.init(seed);
-    wy.update(&.{domain});
-    wy.update(&len_buf);
-    wy.update(bytes);
-    return wy.final();
+    const framed = 32 - hasher_frame_bytes;
+    var state = WyhashStateless.init(seed);
+    state.roundWords(frameWords(domain, bytes.len, .{ read_bytes(8, bytes), read_bytes(8, bytes[8..]), read_bytes(7, bytes[16..]) }));
+    state.msg_len = 32;
+    const rest = bytes[framed..];
+    const aligned_len = rest.len - rest.len % 32;
+    state.update(rest[0..aligned_len]);
+    return state.final(rest[aligned_len..]);
 }
 
 /// Mix an integer-width scalar into a builtin Hasher state.
 pub fn hasher_write_u64(seed: u64, domain: u8, value: u64, width: u8) callconv(.c) u64 {
-    std.debug.assert(width == 1 or width == 2 or width == 4 or width == 8);
-    var buf: [8]u8 = undefined;
-    writeLe(u64, &buf, value);
-    return hasherFeed(seed, domain, buf[0..width]);
+    return switch (width) {
+        1 => hasherFeedWords(seed, domain, 1, .{ @as(u8, @truncate(value)), 0, 0 }),
+        2 => hasherFeedWords(seed, domain, 2, .{ @as(u16, @truncate(value)), 0, 0 }),
+        4 => hasherFeedWords(seed, domain, 4, .{ @as(u32, @truncate(value)), 0, 0 }),
+        8 => hasherFeedWords(seed, domain, 8, .{ value, 0, 0 }),
+        else => unreachable, // scalars are 1, 2, 4 or 8 bytes wide
+    };
 }
 
 /// Mix a 128-bit scalar into a builtin Hasher state.
 pub fn hasher_write_u128(seed: u64, domain: u8, low: u64, high: u64) callconv(.c) u64 {
-    var buf: [16]u8 = undefined;
-    writeLe(u64, buf[0..8], low);
-    writeLe(u64, buf[8..16], high);
-    return hasherFeed(seed, domain, &buf);
+    return hasherFeedWords(seed, domain, 16, .{ low, high, 0 });
 }
 
 /// Mix F32 bits into a builtin Hasher state after normalizing both zero and NaN.
@@ -272,7 +326,7 @@ pub fn hasher_write_bytes(seed: u64, domain: u8, bytes: ?[*]const u8, length: us
 
 /// Finalize a builtin Hasher state into a hash value.
 pub fn hasher_finish(seed: u64) callconv(.c) u64 {
-    return hasherFeed(seed, @backingInt(HasherDomain.finish), &.{});
+    return hasherFeedWords(seed, @backingInt(HasherDomain.finish), 0, @splat(0));
 }
 
 test "float hashing collapses signed zero and every NaN representation" {
@@ -350,16 +404,25 @@ test "iterative non-divisible update" {
     }
 }
 
-test "hasherFeed frames short inputs the same as the streaming path" {
-    var bytes: [40]u8 = undefined;
+test "hashing a value hashes its domain, length and bytes" {
+    var bytes: [140]u8 = undefined;
     for (&bytes, 0..) |*byte, index| byte.* = @truncate(index *% 37 +% 11);
+    const seed = 0x1234_5678_9abc_def0;
     for (0..bytes.len + 1) |len| {
-        var len_buf: [8]u8 = undefined;
-        writeLe(u64, &len_buf, @intCast(len));
-        var wy = Wyhash.init(0x1234_5678_9abc_def0);
-        wy.update(&.{7});
-        wy.update(&len_buf);
-        wy.update(bytes[0..len]);
-        try std.testing.expectEqual(wy.final(), hasherFeed(0x1234_5678_9abc_def0, 7, bytes[0..len]));
+        var framed: [hasher_frame_bytes + bytes.len]u8 = undefined;
+        framed[0] = 7;
+        mem.writeInt(u64, framed[1..9], len, .little);
+        @memcpy(framed[hasher_frame_bytes..][0..len], bytes[0..len]);
+        const expected = Wyhash.hash(seed, framed[0 .. hasher_frame_bytes + len]);
+        try std.testing.expectEqual(expected, hasher_write_bytes(seed, 7, &bytes, len));
+
+        const low = mem.readInt(u64, bytes[0..8], .little);
+        switch (len) {
+            0 => try std.testing.expectEqual(hasher_write_bytes(seed, @backingInt(HasherDomain.finish), null, 0), hasher_finish(seed)),
+            // A narrow scalar's other bytes do not count.
+            1, 2, 4, 8 => try std.testing.expectEqual(expected, hasher_write_u64(seed, 7, low, @intCast(len))),
+            16 => try std.testing.expectEqual(expected, hasher_write_u128(seed, 7, low, mem.readInt(u64, bytes[8..16], .little))),
+            else => {},
+        }
     }
 }
