@@ -6818,7 +6818,7 @@ pub const Scratch = struct {
         while (self.visited_keys.items.len > keep_pairs) self.unindexLastVisitedPair();
     }
 
-    fn dropVisitedIndex(self: *Scratch) void {
+    noinline fn dropVisitedIndex(self: *Scratch) void {
         while (self.visited_keys.items.len != 0) self.unindexLastVisitedPair();
     }
 
