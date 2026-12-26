@@ -1150,8 +1150,34 @@ fn renderDiagnostics(ctx: *CliCtx, build_env: *BuildEnv) Allocator.Error!void {
     if (diag.errors > 0) {} else {}
 }
 
+/// Occupies the descriptor of every standard stream this process was started
+/// without. The next file opened would otherwise get that descriptor, and the
+/// output of the compiler or of the program it runs would be written into it.
+/// Each stream is opened for the direction it is not used in, so using it fails
+/// with `EBADF`, as it does for a closed stream. The programs `roc` starts
+/// inherit these descriptors.
+fn occupyClosedStandardStreams() void {
+    if (comptime builtin.os.tag == .windows) return;
+    for ([_]struct { fd: std.posix.fd_t, mode: std.posix.ACCMODE }{
+        .{ .fd = std.posix.STDIN_FILENO, .mode = .WRONLY },
+        .{ .fd = std.posix.STDOUT_FILENO, .mode = .RDONLY },
+        .{ .fd = std.posix.STDERR_FILENO, .mode = .RDONLY },
+    }) |stream| {
+        if (std.c.fcntl(stream.fd, std.c.F.GETFD) != -1) continue;
+        // Every lower descriptor is open, so this one is the lowest free one,
+        // which is the one `open` returns.
+        if (std.c.open("/dev/null", .{ .ACCMODE = stream.mode }) != stream.fd) {
+            std.debug.print("Could not open /dev/null in place of a closed standard stream\n", .{});
+            std.process.exit(1);
+        }
+    }
+}
+
 /// The CLI entrypoint for the Roc compiler.
 pub fn main(init: std.process.Init) Allocator.Error!void {
+    // Before anything opens a file.
+    occupyClosedStandardStreams();
+
     // Initialize the debug IO with a real allocator so std.Options.debug_io
     // can spawn processes, create directories, etc.
     debug_threaded_io_instance = .init(init.gpa, .{

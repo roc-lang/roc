@@ -881,6 +881,7 @@ const CustomCase = enum {
     issue_12592_inference_reuse_current_tests,
     issue_14420_echo_slow_nonblocking_stdout,
     issue_14420_echo_full_stdout,
+    issue_14420_echo_closed_stdout,
     issue_14420_echo_releases_strings,
 };
 
@@ -1219,6 +1220,7 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .issue_12592_inference_reuse_current_tests,
         .issue_14420_echo_slow_nonblocking_stdout,
         .issue_14420_echo_full_stdout,
+        .issue_14420_echo_closed_stdout,
         .issue_14420_echo_releases_strings,
         => .host_only,
     };
@@ -1908,6 +1910,9 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! waits for a full non-blocking stdout and loses nothing (interpreter)", .backend = .interpreter, .skip = .{ .windows = "requires POSIX non-blocking pipes" }, .body = .{ .custom = .issue_14420_echo_slow_nonblocking_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (dev)", .backend = .dev, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (speed)", .backend = .speed, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a stdout that was closed before roc started (dev)", .backend = .dev, .skip = .{ .windows = "closes stdout with a POSIX shell" }, .body = .{ .custom = .issue_14420_echo_closed_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a stdout that was closed before roc started (speed)", .backend = .speed, .skip = .{ .windows = "closes stdout with a POSIX shell" }, .body = .{ .custom = .issue_14420_echo_closed_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a stdout that was closed before roc started (interpreter)", .backend = .interpreter, .skip = .{ .windows = "closes stdout with a POSIX shell" }, .body = .{ .custom = .issue_14420_echo_closed_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! releases each string it writes (speed)", .backend = .speed, .skip = address_space_limit_skip, .body = .{ .custom = .issue_14420_echo_releases_strings } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
@@ -8744,7 +8749,8 @@ fn runCustomCase(
         .roc_test_skips_url_dependency_expects => customRocTestSkipsUrlDependencyExpects(io, allocator, &env, &timer, timeout_ms),
         .issue_12592_inference_reuse_current_tests => customIssue12592(io, allocator, &env, &timer, timeout_ms),
         .issue_14420_echo_slow_nonblocking_stdout => customIssue14420EchoSlowNonblockingStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
-        .issue_14420_echo_full_stdout => customIssue14420EchoFullStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
+        .issue_14420_echo_full_stdout => customIssue14420EchoFailedStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev, "> /dev/full", "echo!: stdout write failed: "),
+        .issue_14420_echo_closed_stdout => customIssue14420EchoFailedStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev, ">&-", "echo!: stdout write failed: error.NotOpenForWriting\n"),
         .issue_14420_echo_releases_strings => customIssue14420EchoReleasesStrings(io, allocator, &env, &timer, timeout_ms),
     };
 
@@ -13544,17 +13550,18 @@ fn customIssue14420EchoSlowNonblockingStdout(io: std.Io, allocator: Allocator, e
 
 /// Repro for https://github.com/roc-lang/roc/issues/14420: a stdout write that
 /// fails for good is reported on stderr and the program exits with code 1.
-fn customIssue14420EchoFullStdout(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, backend: OptMode) ?TestResult {
+/// `redirect` is the shell redirection that makes writes to stdout fail.
+fn customIssue14420EchoFailedStdout(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, backend: OptMode, comptime redirect: []const u8, message: []const u8) ?TestResult {
     const opt_arg = backendOptArg(allocator, backend) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
     const roc_file = absoluteFromProjectRoot(allocator, issue_14420_roc_file) catch |err|
         return customInfraFailure(allocator, timer, "failed to resolve app path: {}", .{err});
     return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
-        "/bin/sh", "-c", "exec \"$0\" \"$@\" > /dev/full", roc_binary_path, opt_arg, "--no-cache", roc_file,
+        "/bin/sh", "-c", "exec \"$0\" \"$@\" " ++ redirect, roc_binary_path, opt_arg, "--no-cache", roc_file,
     }, project_root_path, .{
         .args = &.{},
         .exit = .{ .code = 1 },
-        .contains = &.{.{ .stream = .stderr, .text = "echo!: stdout write failed: " }},
+        .contains = &.{.{ .stream = .stderr, .text = message }},
     });
 }
 
