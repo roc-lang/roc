@@ -8241,8 +8241,9 @@ The same is true of a mention of a finished definition.
 A finished group that refers back to an open one captured its own requirements
 while the variables it shares with the open group were still open. The open
 group's boundary quantifies them, so it retires the finished definitions' copies
-of attached relations as it retires its own (`retireFinishedMemberRequirements`)
-before it shares anything.
+of attached relations as it retires its own, and makes their generated codec
+relations over those variables templates as it does its own
+(`retireFinishedMemberRequirements`), before it shares anything.
 
 A reference that takes a requirement from the scheme around it passes on
 evidence that each use of that scheme supplies. In

@@ -54464,8 +54464,10 @@ fn schemeRootIsInsideLocal(self: *const Self, scheme_root: ?Var, pattern: CIR.Pa
 /// its relations on variables it shares with the boundary's own definitions
 /// while those were still open. The variables are quantified now, and each
 /// carries the relation it was captured from, so the captured copy is retired
-/// as the boundary's own are. `other_members` are the members `group_defs` does
-/// not contain.
+/// as the boundary's own are. A captured generated codec relation over them is
+/// a template from here on, as the boundary's own are
+/// (`activateSchemeDeferredCodecConstraints`). `other_members` are the members
+/// `group_defs` does not contain.
 fn retireFinishedMemberRequirements(
     self: *Self,
     other_members: []const InFlightTarget,
@@ -54483,11 +54485,13 @@ fn retireFinishedMemberRequirements(
         .local => {},
     };
     if (roots.items.len == 0) return;
+    const other_count = roots.items.len;
     for (group_defs) |def_idx| {
         const expr_var = ModuleEnv.varFrom(self.cir.store.getDef(def_idx).expr);
         try roots.append(self.gpa, .{ .owner = expr_var, .interface = expr_var });
     }
     try self.retireStructurallyPublishedTypeSchemeRequirements(roots.items, env);
+    try self.activateSchemeDeferredCodecConstraints(roots.items[0..other_count], env);
 }
 
 /// Carry a requirement of a reference's target to the definition the reference

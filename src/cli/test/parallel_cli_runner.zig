@@ -12890,6 +12890,7 @@ const recursive_group_requirements_stdout =
     \\mentioned 3
     \\{"v":5}
     \\{"v":3}
+    \\{"left":"s"} {"right":3}
     \\4
     \\{"v":"s"}
     \\{"v":3}
@@ -12956,6 +12957,7 @@ const recursive_method_evidence_stdout =
     \\pong ping
     \\{"a":1,"b":"x"} [1.5,"y"]
     \\{"a":1,"b":"x"} [1.5,"y"]
+    \\b{"p":1,"q":"x"}c{"p":1,"q":"x"}d{"p":1,"q":"x"} a[1.5,"y"]c[1.5,"y"]d[1.5,"y"]
     \\False False False, True True True
     \\
 ;

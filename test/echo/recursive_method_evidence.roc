@@ -49,6 +49,16 @@ Stepped(b) := { v : b }.{
 	go = |s, n| if (n > 5) "big" else encode_loop(s, n)
 }
 
+# Methods that all call one another, each of which can end the recursion by
+# encoding a payload
+Ring(p) := { v : p }.{
+	val = |r| r.v
+	a = |x, n| if (n == 0) "a".concat(Json.to_str(x.val())) else "".concat(x.b(n - 1)).concat(x.c(n - 1)).concat(x.d(n - 1))
+	b = |x, n| if (n == 0) "b".concat(Json.to_str(x.val())) else "".concat(x.a(n - 1)).concat(x.c(n - 1)).concat(x.d(n - 1))
+	c = |x, n| if (n == 0) "c".concat(Json.to_str(x.val())) else "".concat(x.a(n - 1)).concat(x.b(n - 1)).concat(x.d(n - 1))
+	d = |x, n| if (n == 0) "d".concat(Json.to_str(x.val())) else "".concat(x.a(n - 1)).concat(x.b(n - 1)).concat(x.c(n - 1))
+}
+
 # A local type's equality is a function that needs the type's other method
 same_key : a, a -> Bool where [a.key : a -> k, k.is_eq : k, k -> Bool]
 same_key = |x, y| x.key() == y.key()
@@ -74,6 +84,7 @@ main! = |_| {
 	echo!("${Game.({ v: 1 }).ping(3)} ${Game.({ v: 1 }).ping(2)}\n")
 	echo!("${Payload.({ v: { a: 1.U8, b: "x" } }).go(3)} ${Payload.({ v: (1.5.Dec, "y") }).go(2)}\n")
 	echo!("${Stepped.({ v: { a: 1.U8, b: "x" } }).go(3)} ${Stepped.({ v: (1.5.Dec, "y") }).go(2)}\n")
+	echo!("${Ring.({ v: { p: 1.U8, q: "x" } }).a(1)} ${Ring.({ v: (1.5.Dec, "y") }).b(1)}\n")
 	echo!("${local_equality(3.U8, 4)}, ${local_equality(4.5.Dec, 4.5)}\n")
 	Ok({})
 }

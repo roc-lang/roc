@@ -128,6 +128,19 @@ test "a method that takes turns with a function can compare a number they share"
     try test_env.assertNoErrors();
 }
 
+test "methods that call each other on a value can each encode a record of a type they share" {
+    var test_env = try TestEnv.init("Test",
+        \\Turn := [Turn].{
+        \\    left = |Turn.Turn, n, x| if n == 0 Json.to_str({ left: x }) else Turn.Turn.right(n - 1, x)
+        \\    right = |Turn.Turn, n, x| if n == 0 Json.to_str({ right: x }) else Turn.Turn.left(n - 1, x)
+        \\}
+        \\main = Turn.Turn.right(1.U64, "s")
+    );
+    defer test_env.deinit();
+
+    try test_env.assertNoErrors();
+}
+
 test "a local type's method calls back into the function that declares the type" {
     var test_env = try TestEnv.init("Test",
         \\show = |n, v| {

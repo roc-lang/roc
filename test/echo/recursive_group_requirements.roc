@@ -82,6 +82,12 @@ Hop := [Hop].{
 
 encode_hop = |n, v| if (n == 0) Json.to_str({ v: v }) else Hop.Hop.hop(n - 1)
 
+# Methods that call each other on a value, each encoding a type they share.
+Turn := [Turn].{
+	left = |Turn.Turn, n, x| if (n == 0) Json.to_str({ left: x }) else Turn.Turn.right(n - 1, x)
+	right = |Turn.Turn, n, x| if (n == 0) Json.to_str({ right: x }) else Turn.Turn.left(n - 1, x)
+}
+
 # A local function that shares its enclosing function's types.
 self_nested = |n, v| if (n == 0) v.to_str() else {
 	inner = |k, w| self_nested(k, w)
@@ -227,6 +233,7 @@ main! = |_| {
 	echo!("${mention(3.U64)}\n")
 	echo!("${encode_hop(1.U64, 3.U8)}\n")
 	echo!("${encode_hop(0.U64, 3.U8)}\n")
+	echo!("${Turn.Turn.right(1.U64, "s")} ${Turn.Turn.right(2.U64, 3.U8)}\n")
 	echo!("${self_nested(1.U64, 4.U8)}\n")
 	echo!("${encode_nested(1.U64, "s")}\n")
 	echo!("${encode_nested(0.U64, 3.U8)}\n")
