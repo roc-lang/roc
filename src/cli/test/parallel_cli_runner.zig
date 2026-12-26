@@ -8203,10 +8203,6 @@ fn runCommandCase(
     var env = buildCaseEnv(io, allocator) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to create test environment" };
     defer env.deinit(allocator);
-    for (command.env) |entry| {
-        env.env_map.put(entry.name, entry.value) catch
-            return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to set case environment variable" };
-    }
 
     var run_timer = harness.Timer.start() catch return .{ .status = .infra_error, .phase = .run, .duration_ns = timer.read(), .message = "no clock" };
     const child_timeout_ms = childCommandTimeoutMs(&timer, timeout_ms) orelse
@@ -8261,8 +8257,8 @@ fn runRocInEnv(
     });
 }
 
-/// Run a command case's `roc` invocation, in the directory it names if it
-/// names one.
+/// Run a command case's `roc` invocation with the environment variables it
+/// sets, in the directory it names if it names one.
 fn runCommandInEnv(
     io: std.Io,
     allocator: Allocator,
@@ -8270,10 +8266,14 @@ fn runCommandInEnv(
     command: CommandCase,
     timeout_ms: u64,
 ) CliRunnerError!std.process.RunResult {
+    var command_env = CaseEnv{ .dirs = env.dirs, .env_map = try env.env_map.clone(allocator) };
+    defer command_env.env_map.deinit();
+    for (command.env) |entry| try command_env.env_map.put(entry.name, entry.value);
+
     const cwd = command.cwd orelse
-        return runRocInEnv(io, allocator, env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, timeout_ms);
+        return runRocInEnv(io, allocator, &command_env, command.args, command.roc_file, command.file_path_mode, command.app_args, command.stdin, timeout_ms);
     const argv = try buildRocArgv(allocator, command.args, command.roc_file, command.file_path_mode, command.app_args);
-    return runRawInEnv(io, allocator, env, argv, try absoluteFromProjectRoot(allocator, cwd), command.stdin, timeout_ms);
+    return runRawInEnv(io, allocator, &command_env, argv, try absoluteFromProjectRoot(allocator, cwd), command.stdin, timeout_ms);
 }
 
 /// The fixture tree is read-only, and `roc build` and `roc docs` write their
@@ -12867,7 +12867,29 @@ fn customArm32CodePastLoweredReach(
             return customInfraFailure(allocator, timer, "failed to write the large module: {}", .{err});
         break :lowered text.items;
     };
-    return buildAndRunLargeArm32Module(io, allocator, env, timer, timeout_ms, source, &.{.{ .name = "ROC_ARM32_BRANCH_REACH_BYTES", .value = "262144" }}, std.fmt.comptimePrint("{d}", .{function_count}));
+    if (buildAndRunLargeArm32Module(io, allocator, env, timer, timeout_ms, source, &.{.{ .name = "ROC_ARM32_BRANCH_REACH_BYTES", .value = "262144" }}, std.fmt.comptimePrint("{d}", .{function_count}))) |failure| return failure;
+
+    // At the real reach the program needs no island, so its code differs.
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the large module's path: {}", .{err});
+    const lowered_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the lowered program's path: {}", .{err});
+    const real_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "large_real_reach" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the output path: {}", .{err});
+    const out_arg = outputArg(allocator, real_path) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the output argument: {}", .{err});
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=dev", "--no-cache", "--target=arm32musl", out_arg },
+        .roc_file = app_path,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return failure;
+    const lowered_exe = std.Io.Dir.cwd().readFileAlloc(io, lowered_path, allocator, .limited(64 * 1024 * 1024)) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read the lowered program: {}", .{err});
+    const real_exe = std.Io.Dir.cwd().readFileAlloc(io, real_path, allocator, .limited(64 * 1024 * 1024)) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read the program at the real reach: {}", .{err});
+    if (std.mem.eql(u8, lowered_exe, real_exe))
+        return customFailure(allocator, timer, "ROC_ARM32_BRANCH_REACH_BYTES did not change the program", .{});
+    return null;
 }
 
 fn writeFloatFunctions(allocator: Allocator, text: *std.ArrayList(u8), function_count: usize, line_count: usize) Allocator.Error!void {
