@@ -1171,8 +1171,13 @@ test "range prove reaches a fixpoint when a merge's bound drops out and reappear
     const len_b: NodeId = 1;
     try pass.nodes.append(testing.allocator, .{ .root = len_a, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
     try pass.nodes.append(testing.allocator, .{ .root = len_b, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = std.math.maxInt(i64) });
-    try pass.putLenRoot(len_a, list_a);
-    try pass.putLenRoot(len_b, list_b);
+    for ([_]LocalId{ list_a, list_b }, [_]NodeId{ len_a, len_b }) |list, len| {
+        const list_root: NodeId = @intCast(pass.nodes.items.len);
+        try pass.nodes.append(testing.allocator, .{ .root = list_root, .off_lo = 0, .off_hi = 0, .lo = 0, .hi = 0 });
+        try pass.global_env.put(list, .{ .node = list_root });
+        try pass.len_terms.put(list_root, len);
+        try pass.putLenRoot(len, list);
+    }
     const head: CFStmtId = @fromBackingInt(7);
 
     var state = MergeState{ .live = true, .captures = 2, .facts = .empty, .stable = .{}, .env = .empty, .entry_captures = 0, .entry_stable = .{} };
@@ -1267,6 +1272,52 @@ test "range prove persisted merge facts only weaken and admit endpoints once" {
             try testing.expect(std.meta.eql(fact.b, cursor_under_limit.b));
             try testing.expect(fact.c >= Pass.dropped_slack);
         }
+    }
+}
+
+test "range prove saves a fact under a local's name only while the local holds the value" {
+    const testing = std.testing;
+    var pass = Pass.init(testing.allocator);
+    defer pass.deinit();
+    // A seeded fact read the index and the list's length ahead of their
+    // definitions, which then bound both to other values.
+    const index: LocalId = @fromBackingInt(1);
+    const list: LocalId = @fromBackingInt(2);
+    const early_index: NodeId = 0;
+    const early_len: NodeId = 1;
+    const index_root: NodeId = 2;
+    const len_root: NodeId = 3;
+    const list_root: NodeId = 4;
+    const max_len = std.math.maxInt(i64);
+    for (0..5) |root| {
+        try pass.nodes.append(testing.allocator, .{ .root = @intCast(root), .off_lo = 0, .off_hi = 0, .lo = 0, .hi = max_len });
+    }
+    for ([_]NodeId{ early_index, index_root }) |root| try pass.putValueRoot(root, index);
+    for ([_]NodeId{ early_len, len_root }) |root| try pass.putLenRoot(root, list);
+    try pass.global_env.put(index, .{ .node = index_root });
+    try pass.global_env.put(list, .{ .node = list_root });
+    try pass.len_terms.put(list_root, len_root);
+
+    const facts = [_]Fact{
+        // Under the shared name this would say the index is below itself.
+        .{ .a = early_index, .b = index_root, .c = -1, .origin = .meet },
+        .{ .a = index_root, .b = early_len, .c = -1, .origin = .meet },
+        .{ .a = index_root, .b = len_root, .c = 0, .origin = .meet },
+    };
+    var saved: LoopFacts = .{};
+    defer saved.deinit(testing.allocator);
+    try saved.ensureCapacity(testing.allocator, loop_fact_cap);
+    try pass.stabilizeFacts(&saved, &facts, @fromBackingInt(7));
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expect(std.meta.eql(saved.items[0], StableFact{ .a = .{ .value_of = index }, .b = .{ .len_of = list }, .c = 0 }));
+
+    for ([_]NodeId{ early_index, early_len }) |root| {
+        try testing.expect(pass.stableBase(root) == null);
+        try testing.expect(pass.lenStable(.{ .root = root, .c = 0 }) == null);
+    }
+    for ([_]NodeId{ index_root, len_root }) |root| {
+        try testing.expect(pass.stableBase(root) != null);
+        try testing.expect(pass.lenStable(.{ .root = root, .c = 0 }) != null);
     }
 }
 
@@ -4066,7 +4117,7 @@ const Pass = struct {
             // operation gets a fresh root just as an unbound read does, and
             // facts about it must persist the same way.
             if (trackedIntMax(self.localLayout(local)) != null and self.rootOf(binding.node) == binding.node) {
-                if (self.getValueRoot(binding.node) == null) {
+                if (self.valueNameOf(binding.node) == null) {
                     try self.putValueRoot(binding.node, self.stableLocalOf(local));
                 }
             }
@@ -6397,13 +6448,30 @@ const Pass = struct {
         }
     }
 
+    /// The single-assignment list whose length `root` is, in round-stable
+    /// form, or null. A seeded fact can read a local ahead of its definition,
+    /// which then binds it to another value: the first root keeps the name
+    /// but no longer is what the local denotes, so a name counts only while
+    /// the local still holds the root.
+    fn lenNameOf(self: *const Pass, root: NodeId) ?LocalId {
+        const local = self.getLenRoot(root) orelse return null;
+        return if (self.measures(local, root)) local else null;
+    }
+
+    /// The single-assignment integer local whose value `root` is, in
+    /// round-stable form, or null; see `lenNameOf`.
+    fn valueNameOf(self: *const Pass, root: NodeId) ?LocalId {
+        const local = self.getValueRoot(root) orelse return null;
+        return if (self.holdsExactly(local, root)) local else null;
+    }
+
     /// Round-stable form of a bound root: a list-length term of a stable
     /// local, or a constant.
     fn stableBase(self: *const Pass, root: NodeId) ?StableBound {
-        if (self.getLenRoot(root)) |list_local| {
+        if (self.lenNameOf(root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = 0 };
         }
-        if (self.getValueRoot(root)) |scalar_local| {
+        if (self.valueNameOf(root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = 0 };
         }
         const node = self.nodes.items[root];
@@ -6416,10 +6484,10 @@ const Pass = struct {
     /// `stable_value(base) <= len + c`, where a constant base denotes zero
     /// (its value folded into `c`).
     fn lenStable(self: *const Pass, bound: MeetBound) ?struct { base: StableBase, c: i128 } {
-        if (self.getLenRoot(bound.root)) |list_local| {
+        if (self.lenNameOf(bound.root)) |list_local| {
             return .{ .base = .{ .len_of = list_local }, .c = bound.c };
         }
-        if (self.getValueRoot(bound.root)) |scalar_local| {
+        if (self.valueNameOf(bound.root)) |scalar_local| {
             return .{ .base = .{ .value_of = scalar_local }, .c = bound.c };
         }
         const node = self.nodes.items[bound.root];
@@ -6539,8 +6607,8 @@ const Pass = struct {
     /// local qualifies only when no path around the loop assigns it, so its
     /// value at entry is its value throughout the loop.
     fn stabilizeTermFor(self: *Pass, root: NodeId, loop_join: ?JoinPointId) ResourceError!?StableTerm {
-        if (self.getLenRoot(root)) |list_local| return .{ .len_of = list_local };
-        if (self.getValueRoot(root)) |scalar_local| return .{ .value_of = scalar_local };
+        if (self.lenNameOf(root)) |list_local| return .{ .len_of = list_local };
+        if (self.valueNameOf(root)) |scalar_local| return .{ .value_of = scalar_local };
         const node = self.nodes.items[root];
         if (node.lo == node.hi) return .{ .constant = try self.internStableConst(node.lo) };
         if (self.getPathValueRoot(root)) |local| {
