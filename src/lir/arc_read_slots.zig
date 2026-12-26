@@ -24,6 +24,7 @@ const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;
 const ProductFields = arc_dismantle.ProductFields;
 
+/// The payload of a direct call statement.
 pub const DirectCall = @FieldType(LIR.CFStmt, "assign_call");
 
 /// The ownership slot count of a parameter whose read slots are tracked: a

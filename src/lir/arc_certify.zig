@@ -14242,14 +14242,12 @@ test "certify moves a taken payload's own slots into a call after raising one of
     const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = 0b110 }};
     var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
     spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
-    certifyStore(f.allocator, &f.store, &f.layouts, .{
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try certifyStore(f.allocator, &f.store, &f.layouts, .{
         .sigs = &sigs,
         .read_slots = &rows,
         .read_slot_spans = &spans,
-    }, &.{}, &f.diag) catch |err| {
-        std.debug.print("certifier: {s}\n", .{f.diag.message()});
-        return err;
-    };
+    }, &.{}, &f.diag);
 }
 
 test "certify flags a caller that forgets the slots its owning callee never reads" {

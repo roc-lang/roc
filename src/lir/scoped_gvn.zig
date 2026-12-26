@@ -747,7 +747,18 @@ fn isRefcountedAggregate(store: *const LirStore, layouts: *const layout_mod.Stor
     const local_layout = layouts.getLayout(store.getLocal(local).layout_idx);
     return switch (local_layout.tag) {
         .struct_, .tag_union => layouts.layoutContainsRefcounted(local_layout),
-        else => false,
+        .scalar,
+        .box,
+        .box_of_zst,
+        .list,
+        .list_of_zst,
+        .closure,
+        .erased_callable,
+        .zst,
+        .ptr,
+        .hole,
+        .dynamic,
+        => false,
     };
 }
 
@@ -810,7 +821,35 @@ fn collectSurvivingAggregates(s: *Scratch, store: *const LirStore, layouts: *con
                     if (!isSsa(s, store, a.target) or outlivesProjections(s, a.target)) noteSurviving(&ctx, payload);
                 }
             },
-            else => BodyClone.forEachStmtRead(store, stmt, &ctx, noteSurviving),
+            .init_uninitialized,
+            .assign_literal,
+            .assign_call,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .switch_stmt,
+            .switch_initialized_payload,
+            .str_match,
+            .str_match_set,
+            .join,
+            .jump,
+            .ret,
+            .crash,
+            => BodyClone.forEachStmtRead(store, stmt, &ctx, noteSurviving),
         }
         if (ctx.failure) |err| return err;
     }
