@@ -7,11 +7,6 @@ Light := [Red, Blue].{
 	is_eq = |_, _| True
 }
 
-Tree := [Leaf, Node(Tree, Tree)].{
-	to_inspect : Tree -> Str
-	to_inspect = |_| "a tree"
-}
-
 light : Light
 light = Blue
 
@@ -114,5 +109,3 @@ looped = |ps, qs| {
 	$s
 }
 expect (looped([light], [Red, Blue]), looped([Blue], [light])) == ("a lightRed;a lightBlue;", "Bluea light;")
-
-# dictionaries of records with closed payload rows
