@@ -9721,6 +9721,9 @@ const CheckedTypeKeyAdapter = struct {
     field_sort_scratch: std.ArrayList(RecordFieldForKey) = .empty,
     tag_sort_scratch: std.ArrayList(TagForKey) = .empty,
     row_seen: collections.DenseMap(CheckedTypeId, void),
+    /// Whether a variable is described without the requirements it carries,
+    /// so a description covers a type's structure alone.
+    omit_identity_constraints: bool = false,
 
     const Sink = type_key_engine.Sink;
     const KeyTag = canonical_type_keys.KeyTag;
@@ -9898,6 +9901,7 @@ const CheckedTypeKeyAdapter = struct {
         try tag(sink, key_tag);
         try sink.boolean(variable.name != null);
         if (variable.name) |text| try sink.text(text);
+        if (self.omit_identity_constraints) return .identity;
         try sink.varint(@intCast(variable.constraints.len()));
         sink.constraint_count = @intCast(variable.constraints.len());
         var constraints = variable.constraints.iterator();
@@ -10091,6 +10095,15 @@ pub const CheckedIdentityOrderer = struct {
         self.adapter.deinit();
         self.scratch.deinit(self.allocator);
         self.order.deinit(self.allocator);
+    }
+
+    /// The identity variables `root` reaches through its structure alone, in
+    /// key order: a variable's requirements are not entered. The slice is
+    /// valid until the next call.
+    pub fn structuralIdentityRoots(self: *CheckedIdentityOrderer, root: CheckedTypeId) Allocator.Error![]const CheckedTypeId {
+        self.adapter.omit_identity_constraints = true;
+        defer self.adapter.omit_identity_constraints = false;
+        return try self.identityRoots(root);
     }
 
     /// The identity variables reachable from `root`, in key order. The slice
@@ -24341,29 +24354,47 @@ fn planConvertsInterpolationSegments(plans: *const static_dispatch.StaticDispatc
     return false;
 }
 
-/// What makes two literal requirements of one literal the same: the type's
-/// key, which names its variables only up to renaming, and the variables
-/// themselves. Instantiating an open type gives a new root every time, even
-/// around a recursive cycle that maps each variable back to itself.
-fn literalRequirementTypeIdentity(
-    store: *const CheckedTypeStore,
-    orderer: *CheckedIdentityOrderer,
-    ty: CheckedTypeId,
-) Allocator.Error![32]u8 {
-    const key = try store.view().rootKey(ty);
-    if (!try store.rootContainsIdentityVariables(ty)) return key.bytes;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&key.bytes);
-    for (try orderer.identityRoots(ty)) |variable| {
-        const origin: u32 = @backingInt(store.identityOrigin(variable));
-        hasher.update(std.mem.asBytes(&origin));
+/// What makes two literal requirements of one literal the same: the key of
+/// the type's structure, which names its variables only up to renaming, and
+/// the variables themselves. Instantiating an open type gives a new root every
+/// time, even around a recursive cycle that maps each variable back to itself.
+///
+/// The requirements a variable carries are no part of it. They belong to the
+/// variable, which the identity names, and a literal converts to the type its
+/// variables are given whatever they require. An outer value's variable
+/// carries a requirement for each nested function that uses the value, so
+/// reading them for each of those functions' literals would cost their square.
+const LiteralTypeIdentities = struct {
+    digester: CheckedTypeKeyDigester,
+
+    fn init(allocator: Allocator, names: *const canonical.CanonicalNameStore, store: *const CheckedTypeStore) LiteralTypeIdentities {
+        var digester = CheckedTypeKeyDigester.init(allocator, names, &store.view());
+        digester.adapter.omit_identity_constraints = true;
+        return .{ .digester = digester };
     }
-    return hasher.finalResult();
-}
+
+    fn deinit(self: *LiteralTypeIdentities) void {
+        self.digester.deinit();
+    }
+
+    fn of(self: *LiteralTypeIdentities, store: *const CheckedTypeStore, orderer: *CheckedIdentityOrderer, ty: CheckedTypeId) Allocator.Error![32]u8 {
+        // The store may have grown since the last call.
+        self.digester.adapter.view = store.view();
+        const info = try self.digester.keyInfo(ty);
+        if (!info.contains_identity_variables) return info.key.bytes;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&info.key.bytes);
+        for (try orderer.structuralIdentityRoots(ty)) |variable| {
+            const origin: u32 = @backingInt(store.identityOrigin(variable));
+            hasher.update(std.mem.asBytes(&origin));
+        }
+        return hasher.finalResult();
+    }
+};
 
 /// The root recorded for the literal requirement type identity `identity`,
 /// recording `ty` the first time the identity is seen. Two roots with one
-/// identity hold one type (`literalRequirementTypeIdentity`).
+/// identity hold one type (`LiteralTypeIdentities`).
 fn typeRootForIdentity(
     allocator: Allocator,
     type_roots: *std.AutoHashMapUnmanaged([32]u8, CheckedTypeId),
@@ -24426,6 +24457,12 @@ fn literalRequirementInstance(
     key: anytype,
     ty: CheckedTypeId,
 ) Allocator.Error!LiteralRequirementInstance {
+    // A quantified variable in the type's structure settles it, so the
+    // requirements of a variable shared by many functions are not read again
+    // for each of them.
+    if (key) |scheme| for (try orderer.structuralIdentityRoots(ty)) |variable| {
+        if (literalRequirementVariableIsBound(store, templates, scheme, store.identityOrigin(variable))) return .open;
+    };
     var any_quantified = false;
     var any_unbound = false;
     for (try orderer.identityRoots(ty)) |variable| {
@@ -24660,6 +24697,8 @@ fn publishLiteralArgumentRoots(
     var scope_states = std.AutoHashMapUnmanaged(SchemeKey, ScopeState).empty;
     var identity_orderer = CheckedIdentityOrderer.init(allocator, names, store);
     defer identity_orderer.deinit();
+    var type_identities = LiteralTypeIdentities.init(allocator, names, store);
+    defer type_identities.deinit();
     // The one root each literal requirement type identity is recorded at.
     // Requirements forwarded along a chain of edges then name a few roots
     // that each edge instantiates once, rather than one root per
@@ -24725,7 +24764,7 @@ fn publishLiteralArgumentRoots(
                 .numeral, .quote => bodies.literalConversion(plan.node).ty,
                 .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
             };
-            const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+            const identity = try type_identities.of(store, &identity_orderer, ty);
             const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
             if (slot.found_existing) continue;
             slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
@@ -24794,7 +24833,7 @@ fn publishLiteralArgumentRoots(
         const entry = try scope_states.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const site: LiteralSite = .{ .module = owner_artifact, .node = @backingInt(root.id), .kind = .constant_instance };
-        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const identity = try type_identities.of(store, &identity_orderer, ty);
         const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
         if (slot.found_existing) checkedArtifactInvariant("a polymorphic constant's own value was required twice", .{});
         slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
@@ -25702,7 +25741,7 @@ fn publishLiteralArgumentRoots(
                         null;
                     const closed = instance == null or instance.? == .decided;
                     const sealed_ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
-                    const identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
+                    const identity = try type_identities.of(store, &identity_orderer, sealed_ty);
                     edge_type.value_ptr.* = .{
                         .instance = instance,
                         .instantiated_is_flex = store.payloadTag(instantiated) == .flex,
