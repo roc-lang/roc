@@ -18478,7 +18478,7 @@ fn interfacePositions(context: *anyopaque, statement: CIR.Statement.Idx) std.mem
 fn interfaceNodeIsSettled(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
     const self: *const Self = @ptrCast(@alignCast(context));
     for (self.retired_binding_scheme_codec_requirements.items) |requirement| {
-        if (requirement.node_idx == @backingInt(node_idx)) return false;
+        if (requirement.published.node_idx == @backingInt(node_idx)) return false;
     }
     for ([_]Var{ ModuleEnv.varFrom(node_idx), declaredTypeOf(context, node_idx) }) |scheme_var| {
         const index = self.type_scheme_by_var.get(scheme_var) orelse continue;
