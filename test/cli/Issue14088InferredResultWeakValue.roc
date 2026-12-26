@@ -67,14 +67,14 @@ only_a : [A] -> U8
 only_a = |_| 1
 
 declared_and_inferred = |p| {
-	inner : {} -> [T([A, B], _)]
-	inner = |_| T(p, p)
-	n = only_a(p)
-	match inner({}) {
-		T(A, A) => 10.U8 + n
-		T(B, _) => 20
-		_ => 30
-	}
+    inner : {} -> [T([A, B], _)]
+    inner = |_| T(p, p)
+    n = only_a(p)
+    match inner({}) {
+        T(A, A) => 10.U8 + n
+        T(B, _) => 20
+        _ => 30
+    }
 }
 
 expect declared_and_inferred(A) == 11
