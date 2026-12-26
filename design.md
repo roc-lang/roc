@@ -10890,8 +10890,9 @@ different type than `|| {}`. `==` and `!=` are reported and retired exactly as
 the drain reports and retires a failed equality requirement; every other operator
 reports `problem.FunctionOperand`, which names the operator. `and` and `or`
 judge each operand on its own, as they relate each to `Bool` on its own. An
-operand that a later use makes a function keeps the ordinary path, as does an
-operator checked inside a probe, which reports nothing. Pinned in
+operand that a later use makes a function keeps the ordinary path, whose failed
+requirement is reported the same way (`ownFunctionOperand`), as does an operator
+checked inside a probe, which reports nothing. Pinned in
 `src/check/test/issue_14083_test.zig`.
 
 A where alias (`a.Sortable : where [...]`) is a source-level abbreviation for a

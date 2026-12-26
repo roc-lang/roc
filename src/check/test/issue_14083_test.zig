@@ -289,6 +289,13 @@ test "issue 14083: and and or judge each operand on its own" {
     }
 }
 
+test "issue 14083: an operand that a later use makes a function is reported the same way" {
+    inline for (.{ "+", "-", "*", "/", "//", "%", "<", ">", "<=", ">=", "..<", "..=" }) |op| {
+        try expectOnlyFunctionOperandError(op, "    h = |g| {\n        y = g " ++ op ++ " g\n        _ = g(1.U8)\n        y\n    }\n", "h");
+    }
+    try expectOnlyFunctionOperandError("-", "    h = |g| {\n        y = -g\n        _ = g(1.U8)\n        y\n    }\n", "h");
+}
+
 test "issue 14083: every unary operator rejects a function" {
     inline for (.{ "-", "!" }) |op| {
         try expectOnlyFunctionOperandError(op, "    f = |a| a\n", op ++ "f");

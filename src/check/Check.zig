@@ -73931,7 +73931,13 @@ fn reportConstraintErrorAt(
         .{ .context_variable = variable }
     else
         null;
-    const constraint_problem = switch (kind) {
+    const function_operand: ?problem.FunctionOperand = if (copied == null and self.varIsFunctionType(dispatcher_var))
+        self.ownFunctionOperand(constraint, snapshot)
+    else
+        null;
+    const constraint_problem = if (function_operand) |operand| problem.Problem{
+        .function_operand = operand,
+    } else switch (kind) {
         .missing_method, .derive_blocked => problem.Problem{
             .static_dispatch = .{
                 .dispatcher_does_not_impl_method = .{
@@ -73995,6 +74001,29 @@ fn reportConstraintErrorAt(
 
     try self.poisonConstraintFailure(dispatcher_var, constraint, env, explicit_error_expr);
     try self.markStaticDispatchRejected(constraint);
+}
+
+/// The report of an operator's own requirement whose receiver, of the type
+/// `function_snapshot` shows, is a function: the operator was checked before
+/// its operand was known to be one. Null for any other requirement.
+fn ownFunctionOperand(
+    self: *Self,
+    constraint: StaticDispatchConstraint,
+    function_snapshot: snapshot_mod.SnapshotContentIdx,
+) ?problem.FunctionOperand {
+    const expr_idx = constraintIntroExpr(constraint) orelse return null;
+    if (self.cir.store.exprKind(expr_idx) != .e_dispatch_call) return null;
+    const call = self.cir.store.exprView(expr_idx).e_dispatch_call.decode();
+    if (call.constraint_fn_var != constraint.fn_var) return null;
+    return .{
+        .operator = switch (call.surface_origin) {
+            .method_call => return null,
+            .binop => |op| .{ .binop = op },
+            .unary_minus => .negate,
+        },
+        .operand_region = self.cir.store.getExprRegion(call.receiver),
+        .operand_snapshot = function_snapshot,
+    };
 }
 
 /// A requirement fails once no matter how many deferred checks replay it (an
