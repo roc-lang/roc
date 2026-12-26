@@ -4122,9 +4122,9 @@ pub const Store = struct {
     /// The range holding `prefix`'s constraints followed by `suffix`. When the
     /// room reserved after `prefix` fits `suffix`, `prefix` grows in place;
     /// otherwise both are copied to the end of the list, and a list of at
-    /// least `min_constraint_room` constraints reserves as much room again
-    /// after itself, so a list built one append at a time is copied a
-    /// logarithmic number of times.
+    /// least `min_constraint_room` constraints reserves room after itself up to
+    /// the next power of two, so a list built one append at a time is copied
+    /// once each time it doubles.
     pub fn appendStaticDispatchConstraintsAfter(
         self: *Self,
         prefix: StaticDispatchConstraint.SafeList.Range,
@@ -4171,7 +4171,7 @@ pub const Store = struct {
             }
         }
         const total: usize = @as(usize, prefix.count) + suffix.len;
-        const room = if (total >= min_constraint_room) total else 0;
+        const room = if (total >= min_constraint_room) std.math.ceilPowerOfTwoAssert(usize, total + 1) - total else 0;
         try list.ensureUnusedCapacity(self.gpa, total + room);
         if (room != 0) try self.static_dispatch_constraint_room.ensureUnusedCapacity(self.gpa, 1);
         const new_start: u32 = @intCast(list.items().len);
