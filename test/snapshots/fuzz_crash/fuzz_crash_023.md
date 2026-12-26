@@ -274,6 +274,7 @@ DOES NOT EXIST - fuzz_crash_023.md:191:2:191:14
 TYPE MISMATCH - fuzz_crash_023.md:70:5:70:8
 TYPE MISMATCH - fuzz_crash_023.md:99:3:99:8
 TYPE MISMATCH - fuzz_crash_023.md:101:3:101:8
+TYPE MISMATCH - fuzz_crash_023.md:101:11:101:16
 TYPE MISMATCH - fuzz_crash_023.md:84:2:84:2
 TOO FEW ARGS - fuzz_crash_023.md:155:2:157:3
 TYPE MISMATCH - fuzz_crash_023.md:167:3:167:3
@@ -1125,6 +1126,32 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 			(reflow "This string literal is being used where a non-string type is needed."))
 		(document
 			(source-region (file "fuzz_crash_023.md") (start 101 3) (end 101 8) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
+			(line-break)
+			(reflow "Other code expects this to have the type:")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
+	(report
+		(severity runtime_error)
+		(title "Type Mismatch")
+		(region (start 101 11) (end 101 16))
+		(headline
+			(reflow "This string literal is being used where a non-string type is needed."))
+		(document
+			(source-region (file "fuzz_crash_023.md") (start 101 11) (end 101 16) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 200"))
 			(line-break)
 			(reflow "Other code expects this to have the type:")
 			(line-break)

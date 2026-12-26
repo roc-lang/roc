@@ -18,6 +18,7 @@ const NodeStore = @import("NodeStore.zig");
 const CIR = @import("CIR.zig");
 const HoistRoots = @import("hoist_roots.zig");
 const DependencyGraph = @import("DependencyGraph.zig");
+const ModuleInterface = @import("ModuleInterface.zig");
 
 const TypeWriter = types_mod.TypeWriter;
 const CompactWriter = collections.CompactWriter;
@@ -1140,8 +1141,15 @@ pub const CheckingDependency = struct {
     /// Producer-owned interface slot to current source node.
     references: collections.SafeList(u32) = .{},
     published: bool = false,
+    /// The types importers read. Builtin has none: it is complete before any
+    /// module that imports it is checked, so importers read its own store.
+    interface: ?*ModuleInterface = null,
 
     pub fn deinit(self: *CheckingDependency, allocator: Allocator) void {
+        if (self.interface) |interface| {
+            interface.deinit(allocator);
+            allocator.destroy(interface);
+        }
         self.owners.deinit(allocator);
         self.references.deinit(allocator);
     }
@@ -1151,16 +1159,32 @@ pub const CheckingDependency = struct {
         owners: collections.SafeList(base.ModuleIdentity.Hash).Serialized,
         references: collections.SafeList(u32).Serialized,
         published: u64,
+        interface: ModuleInterface.Serialized,
+        has_interface: u64,
 
         pub fn serialize(self: *@This(), value: *const CheckingDependency, allocator: Allocator, writer: *CompactWriter) Allocator.Error!void {
             self.digest = value.digest;
             self.published = @intFromBool(value.published);
             try self.owners.serialize(&value.owners, allocator, writer);
             try self.references.serialize(&value.references, allocator, writer);
+            self.has_interface = @intFromBool(value.interface != null);
+            if (value.interface) |interface| {
+                try self.interface.serialize(interface, allocator, writer);
+            } else {
+                self.interface = std.mem.zeroes(ModuleInterface.Serialized);
+            }
         }
 
-        pub fn deserializeInto(self: *const @This(), address: usize) CheckingDependency {
-            return .{ .digest = self.digest, .owners = self.owners.deserializeInto(address), .references = self.references.deserializeInto(address), .published = self.published != 0 };
+        pub fn deserializeInto(self: *const @This(), address: usize, gpa: Allocator, access: types_mod.LoadedAccess) Allocator.Error!CheckingDependency {
+            const interface = if (self.has_interface != 0) try gpa.create(ModuleInterface) else null;
+            if (interface) |loaded| loaded.* = self.interface.deserializeInto(address, gpa, access);
+            return .{
+                .digest = self.digest,
+                .owners = self.owners.deserializeInto(address),
+                .references = self.references.deserializeInto(address),
+                .published = self.published != 0,
+                .interface = interface,
+            };
         }
     };
 };
@@ -1322,6 +1346,9 @@ module_identity_displays: collections.SafeList(Ident.Idx),
 /// content identity has been computed (after import resolution, before
 /// type-checking).
 self_module_identity: collections.OptionalId(base.ModuleIdentity.Idx),
+/// The hash `self_module_identity` names. Kept outside the table, which this
+/// module's checking still adds to while importers read this.
+content_identity: base.ModuleIdentity.Hash = @splat(0),
 /// The digest of `common.source`, taken once where the source bytes were
 /// first in hand. Every identity and cache key that depends on the source
 /// text reads this instead of hashing the text: the content identity above,
@@ -4613,6 +4640,7 @@ pub const Serialized = extern struct {
         .owner_only_fields = &.{
             "qualified_module_name", // Workspace information, recorded by the coordinator.
             "staged_source_map", // Workspace information, recorded by the coordinator.
+            "content_identity", // The self entry of `module_identities`, read back from it.
             "loaded_entry", // The process-local mapping or buffer a loaded environment lives in.
         },
         .serialized_only_fields = &.{
@@ -4628,6 +4656,12 @@ pub const Serialized = extern struct {
             .{ .owner = "import_mapping", .serialized = "import_mapping_reserved" },
         },
     };
+
+    fn contentIdentity(self: *const Serialized, base_addr: usize) base.ModuleIdentity.Hash {
+        const own: @FieldType(Self, "self_module_identity") = @fromBackingInt(@intCast(self.self_module_identity_reserved));
+        const identities = self.module_identities.deserialize(base_addr);
+        return identities.getText(@backingInt(own.get() orelse return @splat(0)))[0..@sizeOf(base.ModuleIdentity.Hash)].*;
+    }
 
     comptime {
         collections.serde_validation.assertSerializedRelocatable(Serialized);
@@ -4827,6 +4861,7 @@ pub const Serialized = extern struct {
             .module_identities = self.module_identities.deserialize(base_addr),
             .module_identity_displays = self.module_identity_displays.deserializeInto(base_addr),
             .self_module_identity = @fromBackingInt(@intCast(self.self_module_identity_reserved)),
+            .content_identity = self.contentIdentity(base_addr),
             .source_digest = .{ .bytes = self.source_digest },
             .diagnostics = self.diagnostics,
             .store = self.store.deserializeInto(base_addr, gpa),
@@ -4835,7 +4870,7 @@ pub const Serialized = extern struct {
             .invoking_defs = self.invoking_defs.deserializeInto(base_addr),
             .callable_checking_facts = self.callable_checking_facts.deserializeInto(base_addr),
             .top_level_def_owners = self.top_level_def_owners.deserializeInto(base_addr),
-            .checking_dependency = self.checking_dependency.deserializeInto(base_addr),
+            .checking_dependency = try self.checking_dependency.deserializeInto(base_addr, gpa, access),
             .runtime_prepared = self.runtime_prepared,
             .idents = self.idents,
             .import_mapping = types_mod.import_mapping.ImportMapping.init(gpa),
@@ -4868,6 +4903,7 @@ pub const Serialized = extern struct {
             .record_omitted_defaults = self.record_omitted_defaults.deserializeInto(base_addr),
             .inspect_override_instances = self.inspect_override_instances.deserializeInto(base_addr),
         };
+        errdefer env.checking_dependency.deinit(gpa);
         if (access == .writable) try env.store.ensureScratch();
 
         env.debugAssertModuleBasename();
@@ -6249,7 +6285,7 @@ pub fn moduleIdentityDisplayText(self: *const Self, idx: base.ModuleIdentity.Idx
 
 /// This module's own deep content identity hash; null until finalized.
 pub fn contentIdentityHash(self: *const Self) ?*const base.ModuleIdentity.Hash {
-    return self.moduleIdentityHash(self.self_module_identity.get() orelse return null);
+    return if (self.self_module_identity == .none) null else &self.content_identity;
 }
 
 /// This module's own identity table entry. Panics if not yet finalized:
@@ -6268,7 +6304,17 @@ pub fn setContentIdentity(self: *Self, hash: base.ModuleIdentity.Hash) std.mem.A
         }
         return;
     }
-    self.self_module_identity = .some(try self.internModuleIdentity(&hash, self.display_module_name_idx));
+    const identity = try self.internModuleIdentity(&hash, self.display_module_name_idx);
+    self.content_identity = hash;
+    self.self_module_identity = .some(identity);
+}
+
+/// Replace the identity table with one whose entries name the same modules at
+/// the same indices, by their current hashes.
+pub fn rebindModuleIdentities(self: *Self, identities: base.SerialStringInterner) void {
+    self.module_identities.deinit(self.gpa);
+    self.module_identities = identities;
+    if (self.self_module_identity.get()) |own| self.content_identity = self.moduleIdentityHash(own).*;
 }
 
 /// Compute and record this module's deep content identity from its resolved

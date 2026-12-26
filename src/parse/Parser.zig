@@ -41,6 +41,9 @@ scratch_idents: base.Scratch(base.Ident.Idx),
 scratch_nodes: std.ArrayList(Node.Idx),
 /// Worklist of `recordDestructuredValueNames`, kept with its capacity.
 destructured_patterns: std.ArrayList(AST.Pattern.Idx),
+/// Field labels of the record pattern `recordDestructuredValueNames` is
+/// visiting, kept with its capacity.
+destructured_field_labels: collections.DenseMap(base.Ident.Idx, void),
 /// Worklist of `recordTypeDependenciesFromAnnoWorklist`, kept with its capacity.
 type_dependency_pending: std.ArrayList(TypeDependencyWalkItem),
 /// Text of the import path being interned, kept with its capacity.
@@ -104,7 +107,7 @@ const BracketMatches = struct {
                     if (any_open.pop()) |open| any[open] = matched(open, index);
                     if (curly_open.pop()) |open| same_kind[open] = matched(open, index);
                 },
-                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwGenerates, .KwHas, .KwHosted, .KwIf, .KwImplements, .KwImport, .KwImports, .KwIn, .KwInterface, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwWith, .KwBreak, .MalformedUnknownToken => {},
+                .EndOfFile, .Float, .StringStart, .StringEnd, .MultilineStringStart, .StringPart, .MalformedStringPart, .SingleQuote, .MalformedSingleQuote, .Int, .MalformedNumberBadSuffix, .MalformedNumberUnicodeSuffix, .MalformedNumberNoDigits, .MalformedNumberNoExponentDigits, .MalformedNumberMisplacedSeparator, .MalformedInvalidUnicodeEscapeSequence, .MalformedInvalidEscapeSequence, .UpperIdent, .LowerIdent, .MalformedUnicodeIdent, .Underscore, .DotInt, .NoSpaceDotInt, .DotLowerIdent, .NoSpaceDotLowerIdent, .DotQuestionLowerIdent, .NoSpaceDotQuestionLowerIdent, .DotUpperIdent, .NoSpaceDotUpperIdent, .MalformedDotUnicodeIdent, .MalformedNoSpaceDotUnicodeIdent, .MalformedDotQuestionUnicodeIdent, .MalformedNoSpaceDotQuestionUnicodeIdent, .NamedUnderscore, .MalformedNamedUnderscoreUnicode, .OpaqueName, .MalformedOpaqueNameUnicode, .MalformedOpaqueNameWithoutName, .OpenStringInterpolation, .CloseStringInterpolation, .OpPlus, .OpStar, .OpPizza, .OpAssign, .OpBinaryMinus, .OpUnaryMinus, .OpNotEquals, .OpBang, .OpAnd, .OpAmpersand, .OpQuestion, .OpDoubleQuestion, .OpOr, .OpBar, .OpDoubleSlash, .OpSlash, .OpPercent, .OpCaret, .OpGreaterThanOrEq, .OpGreaterThan, .OpLessThanOrEq, .OpBackArrow, .OpLessThan, .OpDoubleDotLessThan, .OpDoubleDotEquals, .OpEquals, .OpColonEqual, .OpDoubleColon, .NoSpaceOpQuestion, .Comma, .Dot, .DoubleDot, .TripleDot, .DotStar, .OpColon, .OpArrow, .OpFatArrow, .OpBackslash, .KwApp, .KwAs, .KwCrash, .KwDbg, .KwElse, .KwExpect, .KwExpectBang, .KwExposes, .KwExposing, .KwFor, .KwForBang, .KwHosted, .KwIf, .KwImport, .KwIn, .KwMatch, .KwModule, .KwPackage, .KwPackages, .KwPlatform, .KwProvides, .KwRequires, .KwReturn, .KwTargets, .KwVar, .KwWhere, .KwWhile, .KwBreak, .MalformedUnknownToken => {},
             }
         }
         return .{ .any = any, .same_kind = same_kind };
@@ -158,6 +161,7 @@ pub fn init(tokens: TokenizedBuffer, gpa: std.mem.Allocator) std.mem.Allocator.E
         .scratch_idents = scratch_idents,
         .scratch_nodes = .empty,
         .destructured_patterns = .empty,
+        .destructured_field_labels = .init(gpa),
         .type_dependency_pending = .empty,
         .import_path = .empty,
         .diagnostics = .empty,
@@ -172,6 +176,7 @@ pub fn deinit(parser: *Parser) void {
     parser.scratch_idents.deinit();
     parser.scratch_nodes.deinit(parser.gpa);
     parser.destructured_patterns.deinit(parser.gpa);
+    parser.destructured_field_labels.deinit();
     parser.type_dependency_pending.deinit(parser.gpa);
     parser.import_path.deinit(parser.gpa);
     parser.scope_pending_annos.deinit(parser.gpa);
@@ -196,6 +201,30 @@ pub fn expect(self: *Parser, expected: Token.Tag) error{ExpectedNotFound}!void {
         return error.ExpectedNotFound;
     }
     self.advance();
+}
+
+/// Whether the current token is the header keyword `keyword`: a `LowerIdent`
+/// spelled like it. Header keywords are ordinary names outside the header, so
+/// the tokenizer never gives them keyword tags; see `Token.header_keywords`.
+fn peekHeaderKeyword(self: *Parser, comptime keyword: Token.Tag) bool {
+    const text = comptime Token.keywordText(keyword) orelse @compileError(@tagName(keyword) ++ " is not a keyword token");
+    comptime std.debug.assert(Token.header_keywords.get(text) == keyword);
+    return self.peek() == .LowerIdent and std.mem.eql(u8, self.tokenText(self.pos), text);
+}
+
+/// Accept the current token as the header keyword `keyword`: retag it with
+/// the keyword's tag, so every later reader of the token buffer (the
+/// formatter, highlighting, diagnostics) sees it as that keyword, and advance.
+fn takeHeaderKeyword(self: *Parser, comptime keyword: Token.Tag) void {
+    std.debug.assert(self.peekHeaderKeyword(keyword));
+    self.tok_buf.tokens.items(.tag)[self.pos] = keyword;
+    self.advance();
+}
+
+/// Accept the header keyword `keyword` if it is the current token.
+fn expectHeaderKeyword(self: *Parser, comptime keyword: Token.Tag) error{ExpectedNotFound}!void {
+    if (!self.peekHeaderKeyword(keyword)) return error.ExpectedNotFound;
+    self.takeHeaderKeyword(keyword);
 }
 
 inline fn consumeComma(self: *Parser) bool {
@@ -742,6 +771,14 @@ fn recordValueDecl(
 /// the declaration declares, so that each resolves like a plainly named
 /// declaration when referenced ahead of it.
 ///
+/// Only names canonicalization binds are registered, because a reference to a
+/// registered name waits for its binder. Canonicalization reports and drops
+/// each of these, so none of them binds a name:
+/// - a record pattern field whose label an earlier field of the same pattern
+///   already has, with every name its sub-pattern contains
+/// - a list rest after the first rest of its list, and a rest outside a list
+/// - an `as` whose inner pattern is malformed, in parentheses or not
+///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
     self: *Parser,
@@ -756,12 +793,20 @@ fn recordDestructuredValueNames(
         switch (self.store.getPattern(pattern_idx)) {
             .ident => |p| try self.addDeclValueName(scope_idx, decl_idx, p.ident_tok),
             .as => |p| {
+                if (self.patternIsMalformed(p.pattern)) continue;
                 try self.addDeclValueName(scope_idx, decl_idx, p.name);
                 try pending.append(self.gpa, p.pattern);
             },
             .record => |p| {
+                const labels = &self.destructured_field_labels;
+                labels.clearRetainingCapacity();
                 for (self.store.patternRecordFieldSlice(p.fields)) |field_idx| {
                     const field = self.store.getPatternRecordField(field_idx);
+                    if (field.name) |name| {
+                        if (self.tok_buf.resolveIdentifier(name)) |label| {
+                            if ((try labels.getOrPut(label)).found_existing) continue;
+                        }
+                    }
                     if (field.value) |value| {
                         try pending.append(self.gpa, value);
                     } else if (field.name) |name| {
@@ -769,19 +814,31 @@ fn recordDestructuredValueNames(
                     }
                 }
             },
-            .list_rest => |p| {
-                if (p.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+            .list => |p| {
+                var has_rest = false;
+                for (self.store.patternSlice(p.patterns)) |item| {
+                    const item_pattern = self.store.getPattern(item);
+                    if (item_pattern != .list_rest) {
+                        try pending.append(self.gpa, item);
+                        continue;
+                    }
+                    if (has_rest) continue;
+                    has_rest = true;
+                    if (item_pattern.list_rest.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+                }
             },
             .tag => |p| {
                 for (self.store.patternSlice(p.args)) |arg| try pending.append(self.gpa, arg);
             },
-            inline .list, .tuple => |p| {
+            .tuple => |p| {
                 for (self.store.patternSlice(p.patterns)) |item| try pending.append(self.gpa, item);
             },
             // A `var` binder is rejected outside a block, where names are not
             // referenced ahead of their declaration. Alternatives are rejected
             // in a declaration pattern, and a string pattern cannot start a
             // declaration, so neither binds a name here.
+            // A rest reaches this switch only outside a list, where it is rejected.
+            .list_rest,
             .var_ident,
             .alternatives,
             .int,
@@ -795,6 +852,18 @@ fn recordDestructuredValueNames(
             => {},
         }
     }
+}
+
+/// Whether a pattern is malformed. Canonicalization reads a single pattern in
+/// parentheses, which parses as a tuple of one item, as that pattern.
+fn patternIsMalformed(self: *const Parser, root: AST.Pattern.Idx) bool {
+    var pattern = self.store.getPattern(root);
+    while (pattern == .tuple) {
+        const items = self.store.patternSlice(pattern.tuple.patterns);
+        if (items.len != 1) return false;
+        pattern = self.store.getPattern(items[0]);
+    }
+    return pattern == .malformed;
 }
 
 fn addDeclValueName(
@@ -1476,12 +1545,16 @@ fn parseImportStatementTokens(self: *Parser) std.mem.Allocator.Error!AST.Stateme
 }
 
 fn parseHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
-    const tag = self.peek();
-    if (tag == .KwApp) return self.parseAppHeaderTokens();
-    if (tag == .KwModule) return self.parseModuleHeaderTokens();
-    if (tag == .KwHosted) return self.parseHostedHeaderTokens();
-    if (tag == .KwPackage) return self.parsePackageHeaderTokens();
-    if (tag == .KwPlatform) return self.parsePlatformHeaderTokens();
+    // A header word that starts a definition or an annotation (`platform = "x"`,
+    // `module : Str`) names a value in a headerless file instead.
+    const next = self.peekNext();
+    if (next != .OpAssign and next != .OpColon) {
+        if (self.peekHeaderKeyword(.KwApp)) return self.parseAppHeaderTokens();
+        if (self.peekHeaderKeyword(.KwModule)) return self.parseModuleHeaderTokens();
+        if (self.peekHeaderKeyword(.KwHosted)) return self.parseHostedHeaderTokens();
+        if (self.peekHeaderKeyword(.KwPackage)) return self.parsePackageHeaderTokens();
+        if (self.peekHeaderKeyword(.KwPlatform)) return self.parsePlatformHeaderTokens();
+    }
     return try self.store.addHeader(.{ .type_module = .{
         .region = .{ .start = 0, .end = 0 },
     } });
@@ -1591,8 +1664,7 @@ fn parseOpenedRecordFieldCollectionTokens(
 
 fn parseModuleHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     const start = self.pos;
-    std.debug.assert(self.peek() == .KwModule);
-    self.advance();
+    self.takeHeaderKeyword(.KwModule);
     const exposed = switch (try self.parseExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
         .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
@@ -1605,8 +1677,7 @@ fn parseModuleHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx
 
 fn parseHostedHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     const start = self.pos;
-    std.debug.assert(self.peek() == .KwHosted);
-    self.advance();
+    self.takeHeaderKeyword(.KwHosted);
     const exposed = switch (try self.parseExposedCollectionTokens(.header_expected_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
         .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
@@ -1619,8 +1690,7 @@ fn parseHostedHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx
 
 fn parsePackageHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     const start = self.pos;
-    std.debug.assert(self.peek() == .KwPackage);
-    self.advance();
+    self.takeHeaderKeyword(.KwPackage);
 
     const exposed = switch (try self.parseExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
@@ -1689,13 +1759,13 @@ fn parseOpenedDependencyRecordTokens(
             break :blk .punned;
         } else blk: {
             self.advance();
-            is_platform = self.peek() == .KwPlatform;
+            is_platform = self.peekHeaderKeyword(.KwPlatform);
             const value = if (is_platform) platform_value: {
                 if (platform != null) {
                     self.store.clearScratchFrom(AST.RecordField, fields_scratch_top);
                     return .{ .malformed = try self.pushMalformedAt(AST.Header.Idx, .multiple_platforms, header_start, self.pos) };
                 }
-                self.advance();
+                self.takeHeaderKeyword(.KwPlatform);
                 if (self.peek() == .StringStart) break :platform_value try self.parseStringExprTokens();
                 if (self.peek() == .LowerIdent and std.mem.eql(u8, self.tokenText(self.pos), "glue")) {
                     const ident_tok = self.pos;
@@ -1854,8 +1924,7 @@ fn takeRocVersionField(
 
 fn parseAppHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     const start = self.pos;
-    std.debug.assert(self.peek() == .KwApp);
-    self.advance();
+    self.takeHeaderKeyword(.KwApp);
 
     const provided = switch (try self.parseExposedCollectionTokens(.expected_provides_open_square, .header_expected_close_square, .import_exposing_no_close)) {
         .ok => |ok| ok,
@@ -2092,7 +2161,7 @@ fn parseTargetFileTokens(self: *Parser) std.mem.Allocator.Error!AST.TargetFile.I
         }
         self.advance();
         return try self.store.addTargetFile(.{ .string_literal = content_tok }, .{ .start = start, .end = self.pos });
-    } else if (self.peek() == .LowerIdent or self.peek() == .KwApp) {
+    } else if (self.peek() == .LowerIdent) {
         self.advance();
         return try self.store.addTargetFile(.{ .special_ident = start }, .{ .start = start, .end = self.pos });
     } else {
@@ -2458,8 +2527,7 @@ fn parseSymbolMapCollectionTokens(
 
 fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.Idx {
     const start = self.pos;
-    std.debug.assert(self.peek() == .KwPlatform);
-    self.advance();
+    self.takeHeaderKeyword(.KwPlatform);
 
     self.expect(.StringStart) catch {
         return try self.pushMalformedAt(AST.Header.Idx, .expected_platform_name_start, start, self.pos);
@@ -2472,7 +2540,7 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
         return try self.pushMalformedAt(AST.Header.Idx, .expected_platform_name_end, start, self.pos);
     };
 
-    self.expect(.KwRequires) catch {
+    self.expectHeaderKeyword(.KwRequires) catch {
         return try self.pushMalformedAt(AST.Header.Idx, .expected_requires, start, self.pos);
     };
     const requires_entries = switch (try self.parseRequiresEntriesTokens()) {
@@ -2480,7 +2548,7 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
         .malformed => |tag| return try self.pushMalformedAt(AST.Header.Idx, tag, start, self.pos),
     };
 
-    self.expect(.KwExposes) catch {
+    self.expectHeaderKeyword(.KwExposes) catch {
         return try self.pushMalformedAt(AST.Header.Idx, .expected_exposes, start, self.pos);
     };
     const exposes = switch (try self.parseExposedCollectionTokens(.expected_exposes_open_square, .expected_exposes_close_square, .expected_exposes_close_square)) {
@@ -2488,7 +2556,7 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
         .malformed => |bad| return try self.pushMalformedAt(AST.Header.Idx, bad.tag, start, bad.pos),
     };
 
-    self.expect(.KwPackages) catch {
+    self.expectHeaderKeyword(.KwPackages) catch {
         return try self.pushMalformedAt(AST.Header.Idx, .expected_packages, start, self.pos);
     };
     const packages = try self.parseRecordFieldCollectionTokens(
@@ -2498,7 +2566,7 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
         .expected_packages_close_curly,
     );
 
-    self.expect(.KwProvides) catch {
+    self.expectHeaderKeyword(.KwProvides) catch {
         return try self.pushMalformedAt(AST.Header.Idx, .expected_provides, start, self.pos);
     };
     const provides = try self.parseSymbolMapCollectionTokens(
@@ -2507,8 +2575,8 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
     );
 
     var hosted: AST.SymbolMapEntry.Span = .{ .span = .{ .start = 0, .len = 0 } };
-    if (self.peek() == .KwHosted) {
-        self.advance();
+    if (self.peekHeaderKeyword(.KwHosted)) {
+        self.takeHeaderKeyword(.KwHosted);
         hosted = try self.parseSymbolMapCollectionTokens(
             .expected_hosted_open_curly,
             .expected_hosted_close_curly,
@@ -2516,8 +2584,8 @@ fn parsePlatformHeaderTokens(self: *Parser) std.mem.Allocator.Error!AST.Header.I
     }
 
     var targets: ?AST.TargetsSection.Idx = null;
-    if (self.peek() == .KwTargets) {
-        self.advance();
+    if (self.peekHeaderKeyword(.KwTargets)) {
+        self.takeHeaderKeyword(.KwTargets);
         targets = try self.parseTargetsSectionTokens();
     }
 
