@@ -60,6 +60,8 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
     // A zeroed RocList is the empty args list.
     var empty_args = [_]usize{ 0, 0, 0 };
     var exit_code: i8 = -1;
+    // The interpreter writes the whole result through `ret_ptr`.
+    try std.testing.expectEqual(@as(u32, @sizeOf(@TypeOf(exit_code))), program.layouts.layoutSize(program.layouts.getLayout(root.ret_layout)));
     _ = try interpreter.eval(.{
         .proc_id = root_id,
         .arg_layouts = &.{arg_layout},
