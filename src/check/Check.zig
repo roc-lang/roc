@@ -55537,6 +55537,13 @@ fn dischargeDeferredResultRelations(self: *Self, env: *Env) std.mem.Allocator.Er
     while (index < self.deferred_result_relations.items.len) : (index += 1) {
         var pending = self.deferred_result_relations.items[index];
         const resolved = self.types.resolveVar(pending.escaped);
+        // Several results can wait for one variable. A variable already
+        // rejected against one of them has its report, and no value of its
+        // type can deliver another.
+        if (resolved.desc.content == .err) {
+            try self.markErroneousValueExpr(self.resultValueExpr(pending.value_expr));
+            continue;
+        }
         if (resolved.desc.rank == .generalized) {
             base.invariant("a deferred result relation's variable generalized before the boundary owning it discharged the relation", .{});
         }

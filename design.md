@@ -15550,7 +15550,9 @@ delivering a result the annotation promised for every type for one type
 only, and is reported as the body not fitting the annotation. A rejection
 is reported at the body value and retires it, exactly as an immediate
 rejection does, after the relation is rolled back so the report shows the
-type the enclosing function determined. Only a relation to an ANNOTATED
+type the enclosing function determined. Several results can wait for one
+variable; once one of them rejects it, the others retire their values without
+another report. Only a relation to an ANNOTATED
 result waits (`Check.ResultTarget`); a relation that infers a result is
 what determines it, and relates the value's type as it stands. The body's
 coercion record names the annotated result itself as the wide type, since

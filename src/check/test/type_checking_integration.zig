@@ -13417,55 +13417,74 @@ test "issue 14088: a declared position of the type a hole was given still waits"
         \\only_a : [A] -> U8
         \\only_a = |_| 1
         \\outer = |p| {
-        \\    inner : {} -> (AB, _)
-        \\    inner = |_| (p, ab)
-        \\    (x, _) = inner({})
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, ab)
         \\    n = only_a(p)
-        \\    (match x {
-        \\        A => 10.U8
-        \\        B => 20
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
         \\    }, n)
         \\}
     ;
     try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
 }
 
-// One branch already gives the hole its whole type, so the other branch's
-// variable is verified against it once its own function has determined it.
-test "issue 14088: a hole one branch determines is what another branch is verified against" {
+// The same function with both positions declared.
+test "issue 14088: two declared positions of one type wait" {
     const source =
-        \\ab : [A, B]
+        \\AB : [A, B]
+        \\ab : AB
         \\ab = B
         \\only_a : [A] -> U8
         \\only_a = |_| 1
-        \\outer = |p, c| {
-        \\    inner : {} -> _
-        \\    inner = |_| if c ab else p
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, AB)]
+        \\    inner = |_| T(p, ab)
         \\    n = only_a(p)
-        \\    match inner({}) {
-        \\        A => n
-        \\        B => 20
-        \\    }
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
+        \\    }, n)
         \\}
     ;
-    try checkTypesModule(source, .{ .pass = .last_def }, "[A], Bool -> U8");
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
 }
 
-// Rejected side: the verification still runs.
-test "issue 14088: a branch that does not fit the type another branch gave a hole is rejected" {
+// Rejected side: the branches of an inferred payload share one type, as they do
+// without an annotation, so `p` is an `AB`.
+test "issue 14088: branches that fill one hole share its type" {
     const source =
-        \\ab : [A, B]
+        \\AB : [A, B]
+        \\ab : AB
         \\ab = B
-        \\only_c : [C] -> U8
-        \\only_c = |_| 1
-        \\outer = |p, c| {
-        \\    inner : {} -> _
-        \\    inner = |_| if c ab else p
-        \\    n = only_c(p)
-        \\    match inner({}) {
-        \\        A => n
-        \\        B => 20
-        \\    }
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p, q| {
+        \\    inner : {} -> [T(_)]
+        \\    inner = |_| if q T(ab) else T(p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A) => 10.U8
+        \\        T(B) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
+// Rejected side: two results wait for `p`, and the type its own function gives
+// it fits neither, which is one mistake and one report.
+test "issue 14088: two results waiting for one variable reject it once" {
+    const source =
+        \\only_a : List([A]) -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    first : {} -> List([A, B])
+        \\    first = |_| p
+        \\    second : {} -> List([A, B])
+        \\    second = |_| p
+        \\    n = only_a(p)
+        \\    (n, first({}), second({}))
         \\}
     ;
     try checkTypesModule(source, .fail, "Type Mismatch");
