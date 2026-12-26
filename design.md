@@ -29033,6 +29033,31 @@ edge after reading each byte a bounded number of times, however many arms the
 run has. Arms with captures keep their own tests, in arm order relative to the
 runs around them.
 
+A capture is a view of the matched string's bytes, and the LLVM backend binds
+it lazily: it records where the capture starts and ends, and stores a string
+value in the capture's local only where one is needed, so a capture whose
+bytes or length are read straight from that record never builds a value. A
+copy of an unstored capture is the same record under another local. Besides
+a statement that uses the value, these store it. A write to the matched
+string's local stores the captures cut from it, whose records still read its
+bytes. A statement that branches (a `switch`, a switch on an initialized
+payload, another string match) stores every unstored capture, and so do a
+`join` and a jump: a join has one body, shared by every jump that enters it
+and by a remainder that arrives at the body's statement without one, and
+that body reads from their locals the parameters and everything bound on the
+way there. A reference-counting statement on a capture stores it too, before
+any branch the statement makes: the count it changes belongs to the
+allocation the capture slices, which the matched string and its other
+captures hold as well, and the statements around it rely on the count each
+of them leaves, so the change is made where the statement stands. A capture
+of a string stored in place copies its bytes, and its local can be the
+matched string's own, as in a loop that hands the capture on as the next
+string to match. Such a capture is stored after the other captures of that
+match, which read the bytes it overwrites, and its own bytes move to the
+front of the target before the rest of the target is cleared. A capture
+stored in any other local leaves the bytes it reads where they are, so its
+target is cleared first and the bytes copied in.
+
 A backend may likewise read a `str_is_eq` operand as a literal when the LIR
 says it is one: the operand's local has exactly one definition, and that
 definition assigns a string literal or copies a local that holds one, so
