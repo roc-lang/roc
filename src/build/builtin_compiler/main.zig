@@ -233,6 +233,15 @@ const ModuleDep = struct {
     env: *const ModuleEnv,
 };
 
+/// Whether a report about the builtin source leaves it valid to compile.
+///
+/// The builtin types' names are the paths programs write. A name such as
+/// `Crypto.Sha256.Hasher` can end with another builtin type's name, so a nested
+/// type that shadows an outer one is accepted here.
+fn isAcceptedDiagnostic(diagnostic: CIR.Diagnostic) bool {
+    return diagnostic == .type_shadowed_warning;
+}
+
 fn compileModule(
     gpa: Allocator,
     io: std.Io,
@@ -324,12 +333,16 @@ fn compileModule(
     // Check for canonicalization errors
     const can_diagnostics = try module_env.getDiagnostics();
     defer gpa.free(can_diagnostics);
-    if (can_diagnostics.len > 0) {
+    const has_rejected_diagnostic = for (can_diagnostics) |diag| {
+        if (!isAcceptedDiagnostic(diag)) break true;
+    } else false;
+    if (has_rejected_diagnostic) {
         const stderr = stderrWriter(io);
         const palette = reporting.ColorUtils.getPaletteForConfig(reporting.ReportingConfig.initColorTerminal());
         const config = reporting.ReportingConfig.initColorTerminal();
 
         for (can_diagnostics) |diag| {
+            if (isAcceptedDiagnostic(diag)) continue;
             var report = module_env.diagnosticToReport(diag, gpa, source_path) catch |err| {
                 std.debug.print("Error creating canonicalization diagnostic report: {}\n", .{err});
                 continue;

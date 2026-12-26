@@ -469,7 +469,9 @@ pub const Constants = struct {
     /// inside its expression.
     /// 225: each module lists the declarations in its function bodies that
     /// have no implementation, separately from its definitions.
-    pub const CACHE_VERSION = 225;
+    /// 226: a deferred import reference can ask whether an alias shadows an
+    /// imported type, and records where that type's import is written.
+    pub const CACHE_VERSION = 226;
 };
 
 /// Configuration for the Roc cache system.

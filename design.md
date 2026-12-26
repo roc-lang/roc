@@ -4722,6 +4722,29 @@ including forward placeholders. Completing a placeholder fills its body without
 changing that kind. Scope aliases retain the same statement identity and need
 no scan or rebinding when its body becomes available.
 
+The parser's declaration index identifies a type declaration. A forward
+reference records the placeholder it prepares under the declaration's AST
+statement, registration fills exactly that placeholder, and two declarations
+are the same type only when they share a type path. A spelling never identifies
+a declaration, because unrelated types may share one: `I`, `B.I`, and `T.B.I`
+are three types.
+
+Scopes bind plain type names only. A plain name means the innermost visible
+declaration of that name, including one canonicalization has not reached yet, so
+a binding from an enclosing scope yields to an unreached declaration of an inner
+associated block. A nested type binds its plain name in its owner's block. The
+direct nested types of the module's main type also bind theirs at the top level,
+except where the module declares a top-level type of that name. A qualified name
+resolves its first segment as a plain name and follows the type path from there;
+it is never looked up as text. Which references precede a declaration therefore
+never changes which declaration a name means.
+
+The top-level binding of a main type's nested name is made when canonicalization
+reaches the nested type or first resolves a reference to it, so before that the
+plain name denotes nothing at the top level. The nested type is still declared
+inside the main type's block: a declaration outside that block does not shadow
+it.
+
 Source binding mutability comes only from an explicit `var` construct. CIR
 represents a mutable binder as `Pattern.var_assign` and an immutable binder as
 `Pattern.assign`; scope insertion, reassignment validation, checking, checked
@@ -4858,7 +4881,6 @@ const TypeBindingInput = union(enum) {
 
 const TypeBindingDecision = union(enum) {
     inserted,
-    inserted_shadowing_parent: Scope.TypeBinding,
     replaced_current_external: Scope.ExternalTypeBinding,
     idempotent_current,
     rejected_current_conflict: Scope.TypeBinding,
@@ -4873,12 +4895,22 @@ does not inspect source regions from `ModuleEnv`, and does not update import
 display mappings. `Can` maps the returned decision to diagnostics and performs
 the import-mapping side effects that are specific to external imports.
 
-Parent-scope shadowing must be computed by the same type-binding API. The
-function receives the scope slice and target index directly; it does not use an
-untyped callback or a callback without context. The parent walk chooses the
-nearest parent binding and returns that binding to the caller. This preserves
-regions for both local statements and external imports without reconstructing
-them at each call site.
+That API decides only what a binding does to its own scope. What a type
+declaration shadows in the enclosing scopes is decided in one place in `Can`,
+`shadowedType`, for types declared in associated blocks and in functions alike.
+A scope binds a name only once canonicalization reaches the declaration or a
+reference to it, so the scopes alone cannot answer: `shadowedType` takes the
+nearest of the enclosing bindings and the enclosing whole-scope declarations,
+which makes the answer independent of which declaration is written first. The
+declaration reports it once, when it is registered, with the shadowed
+declaration's or import's own region.
+
+An alias whose annotation resolves to the very type its name shadows, with its
+own parameters passed on unchanged, reports nothing: both names mean the same
+type, so the outer one is not hidden. This compares the declarations the two
+resolve to, not their spelling. When both are reached through imports, only the
+drain knows those declarations (with `import Color`, `Color` and `Color.Color`
+may be one type), so the deferred import worklist carries the question.
 
 The current-scope collision matrix is:
 
@@ -6216,6 +6248,9 @@ worklist is the complete record of what canonicalization deferred:
   ordinary external-definition identity in the module the mapping names;
 - the `map2` a record builder dispatches through when the builder's type comes
   from an import;
+- whether an alias for an imported type shadows the imported type of its own
+  name or only repeats it (the entry names the alias's annotation and the
+  shadowed type, and the drain reports the shadowing when they differ);
 - literal type suffixes, whose imported targets use the same qualified-name
   resolution as type annotations and retain the defining module identity when
   an exposed alias leads into another module. The suffix table records the
@@ -6259,8 +6294,8 @@ accessing node into the method call or field access.
 Diagnostics that only the imported module can settle—type or value not exposed,
 nested type not found under an exposed type, a use of a rejected or unresolvable
 import—are produced when the reference is drained. Source-local import
-diagnostics (module not imported, duplicate import, unused import, shadowing)
-stay in canonicalization.
+diagnostics (module not imported, duplicate import, unused import, and all
+other shadowing) stay in canonicalization.
 
 ### Resolution
 
