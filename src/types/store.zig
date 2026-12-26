@@ -8120,9 +8120,11 @@ test "rank notes hold each older live class a merge takes in, with its rank" {
 
     const notes = store.beginRankNotes();
     // A probe's merges are noted only if it is kept.
+    const unifier_running = store.enterUnifier();
     const mark = store.beginProbe();
     try store.unifierUnion(untouched, quantified, merged);
     store.endProbeNo(&mark);
+    store.leaveUnifier(unifier_running);
     try std.testing.expectEqual(notes.start, store.merged_ranks.items.len);
 
     // A variable made since is no enclosing scope's.
