@@ -2230,9 +2230,8 @@ pub const Interpreter = struct {
                 }
                 frame.setLocal(param, coerced);
             } else {
-                // A borrowed struct parameter's caller may have given away
-                // the slots its body never reads (design.md "Borrowed Read
-                // Slots"), so only the others hold live units.
+                // The slots of a product parameter its body never reads may
+                // hold no live unit (design.md "Borrowed Read Slots").
                 try self.setLocalCheckedWithResidualShell(&frame, null, param, coerced, false, self.store.paramUnreadSlots(proc_spec, i), .items);
             }
         }

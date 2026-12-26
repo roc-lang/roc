@@ -408,7 +408,7 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanStep.pre_release_extra` (`releaseTailCallerFrame`): owned state
     /// of a frame that a tail call replaces.
     tail_call_frame,
-    /// `ArcPlanStep.arg_releases`: the stored units of an argument moving
+    /// `ArcPlanStep.pre_release_extra`: the stored units of an argument moving
     /// into a call that its callee never reads and so does not receive.
     unread_arg_slots,
     /// The allocation a consuming dead-lender read takes its result out of:
