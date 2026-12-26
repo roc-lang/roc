@@ -879,6 +879,8 @@ const CustomCase = enum {
     glue_rust_tests,
     roc_test_skips_url_dependency_expects,
     issue_12592_inference_reuse_current_tests,
+    issue_14420_echo_slow_nonblocking_stdout,
+    issue_14420_echo_full_stdout,
 };
 
 const Skip = union(enum) {
@@ -895,6 +897,9 @@ const forced_ice_skip: Skip = if (builtin.mode == .debug) .never else .{ .always
 /// (`wasmFastLinkApplies` in src/cli/main.zig); elsewhere LLD links it, so a
 /// case checking what the composer reports runs only on Linux.
 const wasm_composed_link_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "the wasm dev build composes its output only on Linux hosts" };
+
+/// `/dev/full`, whose every write fails with `ENOSPC`.
+const dev_full_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "requires /dev/full" };
 
 /// The roc binary under test is also built with this runner's
 /// `-Ddev-diagnostics`, so `build_options.dev_diagnostics` says whether it
@@ -1208,6 +1213,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
+        .issue_14420_echo_slow_nonblocking_stdout,
+        .issue_14420_echo_full_stdout,
         => .host_only,
     };
 }
@@ -1891,6 +1898,11 @@ const issue_13911_shared_closures_in_nominal_stdout =
     "second at 6: [False, False, True]\n";
 
 const echo_cases = [_]CliCase{
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! waits for a full non-blocking stdout and loses nothing (dev)", .backend = .dev, .skip = .{ .windows = "requires POSIX non-blocking pipes" }, .body = .{ .custom = .issue_14420_echo_slow_nonblocking_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! waits for a full non-blocking stdout and loses nothing (speed)", .backend = .speed, .skip = .{ .windows = "requires POSIX non-blocking pipes" }, .body = .{ .custom = .issue_14420_echo_slow_nonblocking_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! waits for a full non-blocking stdout and loses nothing (interpreter)", .backend = .interpreter, .skip = .{ .windows = "requires POSIX non-blocking pipes" }, .body = .{ .custom = .issue_14420_echo_slow_nonblocking_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (dev)", .backend = .dev, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
+    .{ .id = 0, .suite = .echo, .name = "issue 14420: echo! reports a failed stdout write and exits with code 1 (speed)", .backend = .speed, .skip = dev_full_skip, .body = .{ .custom = .issue_14420_echo_full_stdout } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (size, --specialize=yes)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=size", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13911: closures in a nominal's backing extended in two places call their own bodies (speed, --specialize=yes)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed", "--specialize=yes" }, .roc_file = "test/echo/issue_13911_shared_closures_in_nominal.roc", .stdout_exact = issue_13911_shared_closures_in_nominal_stdout } } },
@@ -8725,6 +8737,8 @@ fn runCustomCase(
         .glue_rust_tests => customGlueRustTests(io, allocator, &env, &timer, timeout_ms),
         .roc_test_skips_url_dependency_expects => customRocTestSkipsUrlDependencyExpects(io, allocator, &env, &timer, timeout_ms),
         .issue_12592_inference_reuse_current_tests => customIssue12592(io, allocator, &env, &timer, timeout_ms),
+        .issue_14420_echo_slow_nonblocking_stdout => customIssue14420EchoSlowNonblockingStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
+        .issue_14420_echo_full_stdout => customIssue14420EchoFullStdout(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .dev),
     };
 
     if (result) |failure| {
@@ -13485,6 +13499,56 @@ fn customIssue12946NestedFunctionConstantsSharedCache(io: std.Io, allocator: All
         })) |failure| return failure;
     }
     return null;
+}
+
+const issue_14420_roc_file = "test/echo/issue_14420_large_echo.roc";
+
+/// Repro for https://github.com/roc-lang/roc/issues/14420: a write that would
+/// block waits until stdout can take more, so a program whose stdout is a
+/// non-blocking pipe with a slow reader delivers all of its output.
+fn customIssue14420EchoSlowNonblockingStdout(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, backend: OptMode) ?TestResult {
+    const opt_arg = backendOptArg(allocator, backend) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+    const argv = buildRocArgv(allocator, &.{ opt_arg, "--no-cache" }, issue_14420_roc_file, .absolute, &.{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate argv: {}", .{err});
+    const digits: [20_000][10]u8 = @splat("0123456789".*);
+    const expected_stdout = std.mem.concat(allocator, u8, &.{ std.mem.sliceAsBytes(&digits), "\nend\n" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate expected stdout: {}", .{err});
+    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before command started");
+    const result = util.runChildWithTimeout(io, allocator, argv, .{
+        .cwd = project_root_path,
+        .env_map = &env.env_map,
+        .stdout = .slow_nonblocking_pipe,
+        .timeout_ms = child_timeout_ms,
+    }) catch |err|
+        return customInfraFailure(allocator, timer, "run spawn error: {}", .{err});
+
+    if (checkCommandExpectation(allocator, result, .{
+        .args = &.{},
+        .exit = .any,
+        .stdout_exact = expected_stdout,
+        .stderr_exact = "",
+    })) |message| return failureFromRun(allocator, timer, result, message);
+    if (checkExitExpectation(allocator, result, .success)) |message|
+        return failureFromRun(allocator, timer, result, message);
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14420: a stdout write that
+/// fails for good is reported on stderr and the program exits with code 1.
+fn customIssue14420EchoFullStdout(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64, backend: OptMode) ?TestResult {
+    const opt_arg = backendOptArg(allocator, backend) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate opt arg: {}", .{err});
+    const roc_file = absoluteFromProjectRoot(allocator, issue_14420_roc_file) catch |err|
+        return customInfraFailure(allocator, timer, "failed to resolve app path: {}", .{err});
+    return runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "/bin/sh", "-c", "exec \"$0\" \"$@\" > /dev/full", roc_binary_path, opt_arg, "--no-cache", roc_file,
+    }, project_root_path, .{
+        .args = &.{},
+        .exit = .{ .code = 1 },
+        .contains = &.{.{ .stream = .stderr, .text = "echo!: stdout write failed: " }},
+    });
 }
 
 /// `roc test --specialize=no` reports the same outcomes for programs whose

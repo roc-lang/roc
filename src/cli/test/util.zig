@@ -189,6 +189,14 @@ pub const RocResult = struct {
     term: std.process.Child.Term,
 };
 
+/// What a child process gets as its stdout. The output is captured either way.
+pub const ChildStdout = enum {
+    pipe,
+    /// A pipe whose write end is non-blocking and whose reader starts late, so
+    /// a child that writes more than the pipe holds finds it full. POSIX only.
+    slow_nonblocking_pipe,
+};
+
 /// Options for running a child process from CLI integration tests.
 pub const ChildRunOptions = struct {
     cwd: ?[]const u8 = null,
@@ -196,8 +204,39 @@ pub const ChildRunOptions = struct {
     max_output_bytes: usize = 10 * 1024 * 1024,
     sample_stacks_on_timeout: bool = true,
     stdin: ?[]const u8 = null,
+    stdout: ChildStdout = .pipe,
     timeout_ms: u64 = default_child_timeout_ms,
 };
+
+/// How long the reader of a `slow_nonblocking_pipe` leaves the child's output
+/// unread after its first bytes arrive.
+const slow_reader_delay_ms = 1_000;
+
+/// Creates a pipe whose write end is non-blocking. Neither end is inherited
+/// by child processes except as a stream passed to one explicitly.
+fn nonblockingWritePipe() error{SystemResources}![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SystemResources;
+    errdefer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    for (fds) |fd| {
+        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == -1) return error.SystemResources;
+    }
+    const flags = std.c.fcntl(fds[1], std.c.F.GETFL);
+    if (flags == -1) return error.SystemResources;
+    const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(fds[1], std.c.F.SETFL, flags | nonblocking) == -1) return error.SystemResources;
+    return fds;
+}
+
+/// Waits until the child has written to `fd` or closed it, for at most
+/// `timeout_ms`, then leaves it unread for `slow_reader_delay_ms`.
+fn delaySlowReader(io: std.Io, fd: std.posix.fd_t, timeout_ms: u64) void {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&fds, std.math.lossyCast(i32, timeout_ms)) catch {};
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(slow_reader_delay_ms), .awake) catch {};
+}
 
 fn terminateChildGroup(job: windows_job.Handle, child_id: std.process.Child.Id) void {
     switch (builtin.os.tag) {
@@ -414,10 +453,24 @@ pub fn runChildWithTimeout(
     else {};
     defer if (comptime builtin.os.tag == .windows) windows_job.close(child_job);
 
+    const slow_pipe: ?[2]std.posix.fd_t = switch (options.stdout) {
+        .pipe => null,
+        .slow_nonblocking_pipe => if (comptime builtin.os.tag == .windows)
+            @panic("slow_nonblocking_pipe requires POSIX pipes")
+        else
+            try nonblockingWritePipe(),
+    };
+    var slow_pipe_owned = slow_pipe != null;
+    errdefer if (comptime builtin.os.tag != .windows) {
+        if (slow_pipe_owned) for (slow_pipe.?) |fd| {
+            _ = std.c.close(fd);
+        };
+    };
+
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = if (options.stdin == null) .ignore else .pipe,
-        .stdout = .pipe,
+        .stdout = if (slow_pipe) |fds| .{ .file = .{ .handle = fds[1], .flags = .{ .nonblocking = true } } } else .pipe,
         .stderr = .pipe,
         .cwd = if (options.cwd) |path| .{ .path = path } else .inherit,
         .environ_map = options.env_map,
@@ -480,6 +533,16 @@ pub fn runChildWithTimeout(
     });
     errdefer child.kill(io);
 
+    if (comptime builtin.os.tag != .windows) {
+        if (slow_pipe) |fds| {
+            // Only the child holds the write end from here on, so its exit
+            // ends the stream. `child` owns and closes the read end.
+            _ = std.c.close(fds[1]);
+            child.stdout = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+            slow_pipe_owned = false;
+        }
+    }
+
     if (comptime builtin.os.tag == .windows) {
         try windows_job.assign(child_job, child.id.?);
         try windows_job.resumeChild(&child);
@@ -519,6 +582,10 @@ pub fn runChildWithTimeout(
         child.stdin.?.writeStreamingAll(io, stdin_input) catch {};
         child.stdin.?.close(io);
         child.stdin = null;
+    }
+
+    if (comptime builtin.os.tag != .windows) {
+        if (options.stdout == .slow_nonblocking_pipe) delaySlowReader(io, child.stdout.?.handle, options.timeout_ms);
     }
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
