@@ -13256,7 +13256,16 @@ const Cloner = struct {
         // local the context does not have, so the call cannot stay residual
         // and must inline.
         if (self.callCapturesAreForeign(call.captures)) return .required;
-        return switch (try self.crossingProductivity(expr_id, callee, call)) {
+        const productivity = try self.crossingProductivity(expr_id, callee, call);
+        // A copy of a function on a call cycle unrolls the recursion once:
+        // the copy's recursive calls run the function, so the copy runs
+        // beside the body it copies. A build that holds one copy of every
+        // body keeps the call.
+        switch (self.pass.call_pattern_copies) {
+            .beside_original => {},
+            .replacing_original => if (productivity != .none and index.onCallCycle(callee)) return .residual,
+        }
+        return switch (productivity) {
             .none => .residual,
             .inline_required => .productive,
             // Outside a loop or callable worker, an argument-only crossing

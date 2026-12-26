@@ -13969,7 +13969,15 @@ leaves in order; the worker is then unreached and never lowered. Each
 redirected call targets a function the roots already reach, so a kept
 worker's function stays unreached and the step needs no iteration. Under this
 policy a worker never runs beside the body it copies, so making a worker does
-not split tag-independent statement runs into prefix functions.
+not split tag-independent statement runs into prefix functions. An inlined
+copy is held to the same policy where the answer is known before the copy is
+made: a function on a cycle of the call graph (`InlineCrossing.Index.onCallCycle`)
+is not inlined for a productive crossing under `.replacing_original`, because
+the copy's recursive calls run the function, so the copy would unroll the
+recursion once and stay beside the body it copies. The call stays a call, and
+a known argument it passes is left to the one worker the function admits.
+Inlines that are required rather than productive (wrappers, a callable
+worker's own construction, foreign captures) are unaffected.
 
 Analysis exhaustion is explicit. A bounded query returns `proven`,
 `disproven`, or `unknown_budget_exhausted`; only `proven` authorizes a rewrite.

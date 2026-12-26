@@ -279,6 +279,14 @@ pub const Index = struct {
         return self.wrapper[raw];
     }
 
+    /// Whether `fn_id` lies on a cycle of the call graph: its body can reach
+    /// a call to itself.
+    pub fn onCallCycle(self: *const Index, fn_id: Ast.FnId) bool {
+        const raw = @backingInt(fn_id);
+        if (raw >= self.on_cycle.len) Common.invariant("inline crossing was asked about a function created after it was indexed");
+        return self.on_cycle[raw];
+    }
+
     /// Whether loop `inner` of `fn_id`'s body is `outer` or lies inside it.
     fn loopWithin(self: *const Index, fn_id: Ast.FnId, inner: collections.OptionalU32, outer: Ast.ExprId) bool {
         var current = inner;
