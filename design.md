@@ -17922,36 +17922,77 @@ digest recorded at its selection does not show. So the edges a derivation
 selects grow with its distinct states and the requirements of each, never with
 the number of paths that reach a state. Seven unannotated methods that each call
 the other six on one value have seven states and 42 requirements, and 1,956
-paths through them. An edge whose counterpart was rejected, or whose types are
-only equal to another's up to renaming, selects its own target. When the two
-differ only where a variable is still unsolved, another relation may solve it
-and make them the same, so the edge may be held back (`holdDispatchSelection`)
-instead of selecting a target it could share.
+paths through them. An edge whose counterpart was rejected does not close on it.
 
-Holding an edge must not hide a type from the code checked next, because the
-order in which types become known can decide whether that code is accepted (Call
-Arguments Relate In Order, above). So an edge stays held only while selecting
-its target could teach the checker nothing: while its derivation has a selected
-edge of the same binding whose state is still the held one's with the variables
-renamed one for one, and wherever two paired variables have a requirement of the
-same name, those requirements have the same structure
-(`heldDispatchSelectionInforms`). That edge went through the same method and the
-same requirements beneath it and learned nothing about its own types, and the
-held one would do the same. An edge that does not meet this when it is processed
-selects its target at once. A later relation can solve the selected edge's types
-and not the held one's, so every drain ends by releasing the held edges that no
-longer meet it, one at a time, and processes each before looking for another: a
-drain leaves the types solved exactly as far as it would without holding. A call
-drains between its arguments and before its result relates to anything whenever
-an edge is held.
+Two paths can also reach one state over different variables. A call whose result
+type is still unknown makes a fresh unknown on every path, so states that agree
+in everything but their unknowns would each select a target, and every selection
+beneath them would be repeated for every path. What selecting a target teaches a
+state's own types depends on the state alone, so a derivation finds that out
+once per state, and gives the answer to every later edge with that state
+(`answerRepeatedSelection`). States are compared here by their shape: the exact
+binding, and the receiver and callable with their unknowns numbered in order of
+appearance. An unknown's requirements are not part of the shape: each is a
+relation of its own. An edge that repeats a target of its derivation waits until
+the scope that queued it has nothing else to process, since another relation may
+yet solve its types. If no edge with its state has been selected that way
+before, it is then selected as a unit: its requirements, and everything they
+select in turn, are processed before any other queued relation. Relations the edge did not derive wait until
+the unit ends (`setAsideUnitOutsiders`), so nothing from outside takes part in
+its answer. The answer is a quantified copy of the edge's callable as the unit
+left it. This is an order of processing, like settling a use's relations as one
+unit below, and it is not an order any program can depend on: those relations
+were all on the worklist together.
 
-The edges that still qualify wait until the boundary of the definition or inner
-lambda they belong to, since a call's later arguments and anything later in the
-body can solve a type too. There they are all released one at a time, the
-longest held first, each once the queue has nothing else to process and every
-unchecked method the definition dispatches to has been checked. A released edge
-that still differs selects its own target. The boundary releases every held edge
-before it defaults a literal or generalizes.
+A later edge with that state relates its callable to a fresh instance of the
+answer, which teaches it exactly the types that selecting its target would. When
+that makes it the same obligation as a selected edge, over the same variables,
+it closes on that edge. Otherwise it is held back: its types may still become
+the same as a selected edge's, and it has nothing more to teach the code checked
+next, which matters because the order in which types become known can decide
+whether that code is accepted (Call Arguments Relate In Order, above). When
+inference learns more about a held edge than its answer taught it, it is a new
+state (`heldDispatchStateChanged`). Every drain ends by releasing those, one at
+a time, and processes each before looking for another. A call drains between its
+arguments and before its result relates to anything whenever an edge is held.
+
+The other held edges wait for the boundary of the definition or inner lambda
+they belong to, since a call's later arguments, anything later in the body and a
+literal's default can all solve a type too. A boundary first has some of them
+select their targets (`selectPublishedDispatches`): the ones with an unknown in
+the type it publishes or in an enclosing scope, because generalizing publishes
+the requirements on those variables and must know them all. The rest stay held
+while literals take their defaults.
+
+A literal's default depends on which literals wait on which others
+(`runLiteralDefaultingRounds`), and a held edge has not derived the requirements
+that decide it. So an answer also records, for each unknown of its state,
+whether something beneath the edge made it a literal's type, and which other
+unknowns its requirements reach, directly or through what they derive. The
+rounds count both for every held edge, as if it had selected its target. For an
+answer to say this much, the literals that only the unit can see must have taken
+their defaults. The unit gives them those when it has nothing else to process
+(`defaultUnitLiterals`): the ones that neither an unknown of its state nor a
+pending relation of an enclosing scope reaches. Nothing learned later could
+decide them differently, so they get the defaults the boundary would give. When
+a literal beneath the edge must stay open and may still decide one of the
+unknowns, each edge with that state needs literals of its own and selects its
+target before the boundary defaults any.
+
+Once no literal is left to default, the edges still held are released one at a
+time, the longest held first, and the literals beneath each take their defaults
+before the next (`releaseHeldAfterDefaults`). When its state differs from its
+answer's only in unknowns that have no requirement and are not in the type the
+boundary publishes, such as the element type of a list that is always empty,
+those unknowns are made the same and it closes. Otherwise it selects its own
+target, as the new unit for its state. No edge is held once a boundary ends.
+
+An answer can depend on a relation that is still waiting, because that relation
+repeats an ancestor's state up to renaming. Edges with such an answer wait with
+it, and if inference finishes and rejects that relation, every use of the answer
+is rejected without a report of its own: the cause is the one already reported.
+A callable that holds an error, or a row that may still lift into a nominal type,
+has no copy, so an edge with that state selects its own target.
 
 An edge that closes this way has the other edge's own evidence, under the same
 substitution, unless that evidence leads back to it. Only the finished
@@ -20322,10 +20363,17 @@ Other solved-graph mutations:
   same variables, those of an edge its derivation already selected for the
   same exact binding reuses that edge's method instance through ordinary
   unification, whether or not it is an ancestor. States equal only up to
-  renaming and rejected edges do not qualify and select their own target, and
+  renaming and rejected edges do not qualify, and
   a lineage through a shared edge that repeats a state whose evidence its
   callable does not determine, or that grows a state twice, is rejected when
   inference finishes, exactly as if the state had been selected again for it.
+- `answerRepeatedSelection`—policy: Pending Dispatch Requirements In Type
+  Schemes (above). An edge whose state has the shape of one its derivation
+  already selected as a unit relates its callable, through a probe that is kept
+  only when it succeeds, to a fresh instance of what that unit left of the
+  selected edge's callable. An edge the relation contradicts selects its own
+  target, which reports the conflict. An answer whose unit left a row that may
+  still lift, or an error, is never related to anything.
 - structural-origin retirement (`retiredRequirementCallableUnified`,
   `unifyEquivalentGeneralizedCallables` committed probe)—policy: Pending
   Dispatch Requirements In Type Schemes (above). A copied requirement whose

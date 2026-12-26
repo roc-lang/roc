@@ -1409,11 +1409,36 @@ shared_dispatch_edges: std.ArrayListUnmanaged(SharedDispatchEdge) = .empty,
 shared_dispatch_heads: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 /// The selections `Env.held_selections` waits to make, by constraint callable.
 held_dispatch_states: std.AutoHashMapUnmanaged(Var, HeldDispatchState) = .empty,
-/// Which variable of one state stands for which of another while two states
-/// are compared (`dispatchStateRestates`).
-scratch_renamed_vars: std.AutoHashMapUnmanaged(Var, Var) = .empty,
-scratch_renaming_vars: std.AutoHashMapUnmanaged(Var, Var) = .empty,
-scratch_renamed_requirements: std.ArrayListUnmanaged(DispatchReplayPair) = .empty,
+/// What each repeated state of a derivation learned once everything beneath
+/// one selection of it was done (`DispatchAnswer`), as chains by the hash of
+/// the state's shape.
+dispatch_answers: std.ArrayListUnmanaged(DispatchAnswer) = .empty,
+dispatch_answer_heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+dispatch_answer_shapes: std.ArrayListUnmanaged(u8) = .empty,
+/// The open units, innermost last, the relations that wait for each to end,
+/// and the queue positions that ended units have already processed.
+selection_units: std.ArrayListUnmanaged(SelectionUnit) = .empty,
+unit_outsiders: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
+unit_done_ranges: std.ArrayListUnmanaged(QueueRange) = .empty,
+/// The relations that repeat a target of their derivation, each waiting for
+/// the scope that queued it, a unit, a settling use or a drain, to have
+/// nothing else to process.
+repeated_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
+/// The unknown parts of each answer's state, in the order its shape numbers
+/// them, and which of them reach which through requirements the unit left.
+dispatch_answer_unknowns: std.ArrayListUnmanaged(AnswerUnknown) = .empty,
+dispatch_answer_reaches: std.ArrayListUnmanaged(AnswerReach) = .empty,
+/// The unknown parts of each held state, in its answer's order.
+held_dispatch_unknowns: std.ArrayListUnmanaged(Var) = .empty,
+/// The still-open literals created in the open units, innermost last.
+unit_literals: std.ArrayListUnmanaged(Var) = .empty,
+/// What the held relations being looked at would require of their unknowns,
+/// by unknown (`indexHeldUnknowns`).
+held_literal_kinds: std.AutoHashMapUnmanaged(Var, StaticDispatchConstraint.LiteralKind) = .empty,
+held_reach_heads: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+held_reaches: std.ArrayListUnmanaged(HeldReach) = .empty,
+scratch_dispatch_unknowns: std.ArrayListUnmanaged(Var) = .empty,
+scratch_other_unknowns: std.ArrayListUnmanaged(Var) = .empty,
 /// The edges that closed on an ancestor.
 repeated_dispatch_edges: std.ArrayListUnmanaged(RepeatedDispatchEdge) = .empty,
 /// The edges that selected a binding their derivation had already selected
@@ -2342,9 +2367,22 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .shared_dispatch_edges = .keyed,
     .shared_dispatch_heads = .keyed,
     .held_dispatch_states = .keyed,
-    .scratch_renamed_vars = .scratch,
-    .scratch_renaming_vars = .scratch,
-    .scratch_renamed_requirements = .scratch,
+    .dispatch_answers = .keyed,
+    .dispatch_answer_heads = .keyed,
+    .dispatch_answer_shapes = .keyed,
+    .selection_units = .lexical,
+    .unit_outsiders = .lexical,
+    .unit_done_ranges = .lexical,
+    .repeated_selections = .lexical,
+    .dispatch_answer_unknowns = .keyed,
+    .dispatch_answer_reaches = .keyed,
+    .held_dispatch_unknowns = .keyed,
+    .unit_literals = .lexical,
+    .held_literal_kinds = .scratch,
+    .held_reach_heads = .scratch,
+    .held_reaches = .scratch,
+    .scratch_dispatch_unknowns = .scratch,
+    .scratch_other_unknowns = .scratch,
     .repeated_dispatch_edges = .keyed,
     .restated_target_edges = .keyed,
     .dispatch_replay_sources = .keyed,
@@ -3166,12 +3204,94 @@ const SharedDispatchEdge = struct {
     };
 };
 
-/// The selection a held relation has yet to make.
+/// A selection held back because its derivation already has an answer for its
+/// state.
 const HeldDispatchState = struct {
     receiver_var: Var,
-    target: DerivationTarget,
-    scheme_root: Var,
+    binding: DispatchReplayBinding,
+    answer: u32,
+    /// The hash of the state's shape once the answer was related to it. A
+    /// different shape means inference has learned more about this state.
+    shape_hash: u64,
+    /// Whether `Env.held_selections` has the relation now.
+    is_held: bool,
+    /// Whether it selects its target even if inference has learned nothing
+    /// more about its state.
+    is_forced: bool = false,
+    /// Its state's unknown parts, in `held_dispatch_unknowns`.
+    unknowns_start: u32,
 };
+
+/// An unknown part of an answer's state: the kind of literal whose type it
+/// is, if one beneath the answer's edge made it one.
+const AnswerUnknown = struct { literal: ?StaticDispatchConstraint.LiteralKind };
+
+/// The requirements on unknown `from`, or on what they reach in turn, mention
+/// unknown `to`.
+const AnswerReach = struct { from: u32, to: u32 };
+
+const HeldReach = struct { to: Var, next: collections.OptionalU32 };
+
+/// What selecting a target for one state of a derivation teaches about the
+/// state's own types. The first edge that repeats a target of its derivation at a
+/// state of this shape is selected as a unit (`SelectionUnit`), so what its
+/// callable holds when the unit ends depends on the state alone.
+const DispatchAnswer = struct {
+    root: u32,
+    shape_start: u32,
+    shape_len: u32,
+    next_same_hash: collections.OptionalU32,
+    /// The edge the unit selected, once it has.
+    edge: collections.OptionalU32 = .none,
+    /// A quantified copy of that edge's callable as the unit left it, or none
+    /// while the unit is open and when no copy can stand for the callable.
+    callable: collections.OptionalId(Var) = .none,
+    /// A relation beneath the edge that repeats an ancestor's state up to
+    /// renaming, if one was still waiting when the unit ended.
+    blocked_on: collections.OptionalId(Var) = .none,
+    /// The hash of the state's shape as the unit left it.
+    taught_hash: u64 = 0,
+    unknowns_start: u32 = 0,
+    unknowns_len: u32 = 0,
+    reaches_start: u32 = 0,
+    reaches_len: u32 = 0,
+    /// Whether a literal beneath the edge is still open and may yet decide one
+    /// of the unknowns, so each use needs literals of its own.
+    needs_own_literals: bool = false,
+};
+
+/// A selected edge whose requirements, and everything they select in turn,
+/// are processed before any other queued relation.
+const SelectionUnit = struct {
+    answer: u32,
+    edge: u32,
+    /// The queue position its relations start at, and the one to look at next.
+    first: usize,
+    next: usize,
+    /// The first of its `unit_done_ranges` that `next` has yet to reach.
+    next_done_range: usize,
+    outsiders_start: usize,
+    done_ranges_start: usize,
+    /// The next of the unit's own `repeated_selections`, and the first.
+    next_repeated: usize,
+    repeated_start: usize,
+    /// The state the unit is finding the answer for.
+    constraint: StaticDispatchConstraint,
+    receiver_var: Var,
+    binding: DispatchReplayBinding,
+    /// The first of `Env.held_selections` and of `unit_literals` that is the
+    /// unit's, and the first variable of the pool not yet looked at for one.
+    held_start: usize,
+    literals_start: usize,
+    next_pool_var: usize,
+    /// Where the records of its last defaults start, once it made some, and
+    /// whether the drain was already reporting defaulted receivers.
+    default_records_start: ?usize = null,
+    was_default_pass: bool,
+    blocked_on: collections.OptionalId(Var) = .none,
+};
+
+const QueueRange = struct { start: usize, end: usize };
 
 /// An edge that closed on its ancestor.
 const RepeatedDispatchEdge = struct { edge: u32, closed_on: u32 };
@@ -9427,9 +9547,8 @@ const Env = struct {
     /// Deferred static dispatch constraints - accumulated during type checking,
     /// then solved for at the end
     deferred_static_dispatch_constraints: DeferredConstraintCheck.SafeList,
-    /// The relations held back because the state of one of their selections
-    /// may yet match a selected one (`holdDispatchSelection`), the longest
-    /// held first. No pass has anything to do for one before a drain releases
+    /// The relations held back because their derivation already has an answer
+    /// for their state (`answerRepeatedSelection`), the longest held first. No pass has anything to do for one before a drain releases
     /// it, so they wait outside the queue.
     held_selections: std.ArrayListUnmanaged(DeferredConstraintCheck) = .empty,
     /// How many leading deferred entries the last pass over them retained
@@ -17829,6 +17948,7 @@ const SpeculationSite = enum {
     discarded_var_update,
     row_label_conflict,
     dispatch_replay_check,
+    dispatch_answer,
 };
 
 /// Per probe site, its discarded probes (index 0) and kept probes (index 1).
@@ -27668,14 +27788,10 @@ fn stepPendingTargets(self: *Self, state: *PendingTargetsActivity, env: *Env) st
     const top = state.top orelse self.currentFramePendingTargetsTop();
     state.top = top;
     if (self.pending_dispatch_targets.items.len <= top) {
-        if (resumed) try self.checkStaticDispatchConstraintsHolding(env, .await_targets);
-        while (self.pending_dispatch_targets.items.len <= top) {
+        if (resumed) try self.checkStaticDispatchConstraintsHolding(env, .keep);
+        if (self.pending_dispatch_targets.items.len <= top) {
             if (self.waitingDispatchUseTargetGroup()) |waiting_target_group| return ensureGroupStep(waiting_target_group, true);
-            // Nothing is left to check that could solve the types of the
-            // selections held back, so this pass makes them, and can record
-            // further targets.
-            if (env.held_selections.items.len == 0) return checkActivityDone(.none);
-            try self.checkStaticDispatchConstraintsHolding(env, .await_targets);
+            return checkActivityDone(.none);
         }
     }
     const target_def = self.pending_dispatch_targets.pop().?;
@@ -51278,6 +51394,8 @@ const LiteralDefaultUniverse = union(enum) {
     /// per-literal LITERAL DEFAULTED leak warning (see
     /// `boundaryWarningBeforeCommit`).
     boundary: struct { rank: Rank, pool_len: usize },
+    /// The literals of a selection unit that nothing outside it can decide.
+    unit,
 };
 
 /// Default every still-open literal in `universe`, independently of the order
@@ -51345,19 +51463,25 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
     // of each step. Safe despite cascade reentrancy: every buffer is cleared
     // before use and never read across the step-4 cascade.
 
+    var pool_len: usize = switch (universe) {
+        .boundary => |boundary| boundary.pool_len,
+        .finalize, .unit => 0,
+    };
     while (true) {
         // --- 1. Gather the still-open literal roots (deduped). ---
+        try self.indexHeldUnknowns(env.held_selections.items);
         self.literal_defaulting_open_roots.clearRetainingCapacity();
         self.literal_defaulting_seen_roots.clearRetainingCapacity();
         self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
+            .unit => unreachable, // a unit defaults its literals one round at a time (`defaultUnitLiterals`)
             .finalize => |finalize| {
                 for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
                     if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
-                    if (self.varLiteralKind(resolved.var_) == null) continue;
+                    if (self.openLiteralKind(resolved.var_) == null) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
                     try self.literal_defaulting_open_roots.append(self.gpa, resolved.var_);
@@ -51368,12 +51492,12 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                 // reallocated it) but scan only the snapshotted prefix: defaulting
                 // appends fresh default vars to this same pool entry, and those
                 // must not be rescanned.
-                for (env.var_pool.getVarsForRank(boundary.rank)[0..boundary.pool_len]) |pool_var| {
+                for (env.var_pool.getVarsForRank(boundary.rank)[0..pool_len]) |pool_var| {
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
                     if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
-                    if (self.varLiteralKind(resolved.var_) == null) continue;
+                    if (self.openLiteralKind(resolved.var_) == null) continue;
                     // A signature-reachable literal stays open (let-polymorphic) and
                     // generalizes—quotes and interpolations included (interpolations
                     // are publishable while open thanks to the checked-interpolation
@@ -51388,7 +51512,30 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                 }
             },
         }
-        if (self.literal_defaulting_open_roots.items.len == 0) return;
+        if (self.literal_defaulting_open_roots.items.len == 0) {
+            if (!try self.releaseHeldAfterDefaults(env)) return;
+            // The literals beneath the target it selected are this
+            // boundary's too.
+            pool_len = env.var_pool.getVarsForRank(env.rank()).len;
+            continue;
+        }
+        const round_records_start = self.default_decided_records.items.len;
+        const has_receiver_copies = try self.indexPendingRequirementCopies();
+        try self.commitGatheredLiterals(universe, has_receiver_copies, env);
+
+        // --- 4. Cascade the constraints the commits unblocked. ---
+        try self.quiesceConstraints(env, true);
+        try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
+        try self.quiesceConstraints(env, true);
+
+        try self.retractUndecidedDefaultRecords(round_records_start);
+    }
+}
+
+/// Steps 1b to 3 of a defaulting round (`runLiteralDefaultingRounds`), over the
+/// literals gathered in `literal_defaulting_open_roots`.
+fn commitGatheredLiterals(self: *Self, universe: LiteralDefaultUniverse, has_receiver_copies: bool, env: *Env) Allocator.Error!void {
+    {
         try self.recordInterpolationPartNumerals();
 
         // --- 1b. Default quote literals before numerals. ---
@@ -51412,7 +51559,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         {
             var any_quote = false;
             for (self.literal_defaulting_open_roots.items) |root| {
-                if (self.varLiteralKind(root) == .quote) {
+                if (self.openLiteralKind(root) == .quote) {
                     any_quote = true;
                     break;
                 }
@@ -51420,7 +51567,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
             if (any_quote) {
                 var write_idx: usize = 0;
                 for (self.literal_defaulting_open_roots.items) |root| {
-                    if (self.varLiteralKind(root) != .quote) continue;
+                    if (self.openLiteralKind(root) != .quote) continue;
                     self.literal_defaulting_open_roots.items[write_idx] = root;
                     write_idx += 1;
                 }
@@ -51433,19 +51580,17 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         // each still-flex variable a gathered literal's method signatures
         // reach—is recorded with its pre-default content before anything
         // commits.
-        const round_records_start = self.default_decided_records.items.len;
         self.literal_defaulting_reaches.clearRetainingCapacity();
         for (self.literal_defaulting_open_roots.items) |root| {
             try self.recordDefaultDecidedVar(root, .chosen);
         }
-        const has_receiver_copies = try self.indexPendingRequirementCopies();
         for (self.literal_defaulting_open_roots.items) |root| {
             const constraint_range = self.types.resolveVar(root).desc.content.flex.constraints;
             const own_requirements = self.rangeHasNonLiteralConstraint(constraint_range);
-            if (!own_requirements and !(has_receiver_copies and self.literalHasReceiverCopies(root))) continue;
+            if (!own_requirements and !(has_receiver_copies and self.literalHasReceiverCopies(root)) and
+                !self.held_reach_heads.contains(root)) continue;
 
-            try self.collectConstraintSignatureReachable(constraint_range, &self.literal_defaulting_footprint);
-            if (has_receiver_copies) try self.collectReceiverCopyFootprint(root);
+            try self.collectLiteralFootprint(root, has_receiver_copies);
             var fp_iter = self.literal_defaulting_footprint.keyIterator();
             while (fp_iter.next()) |fp_var| {
                 // Only a still-flex variable can be determined by a method
@@ -51473,20 +51618,13 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         var committed_any = false;
         for (self.literal_defaulting_open_roots.items) |root| {
             if (self.literal_defaulting_waiting.contains(root)) continue;
-            const kind = self.varLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
+            const kind = self.openLiteralKind(root) orelse unreachable; // gather left this root flex with literal-conversion provenance
             try self.commitGatheredLiteral(root, kind, universe, env);
             committed_any = true;
         }
         // Waiting is a strict partial order, so some gathered literal waits
         // on nothing (see TERMINATION).
         std.debug.assert(committed_any);
-
-        // --- 4. Cascade the constraints the commits unblocked. ---
-        try self.quiesceConstraints(env, true);
-        try self.checkInstantiatedStaticDispatchConstraints(env, true, .ordinary);
-        try self.quiesceConstraints(env, true);
-
-        try self.retractUndecidedDefaultRecords(round_records_start);
     }
 }
 
@@ -51503,7 +51641,7 @@ fn commitGatheredLiteral(
     env: *Env,
 ) std.mem.Allocator.Error!void {
     switch (universe) {
-        .finalize => _ = try self.commitLiteralDefault(root, kind, env),
+        .finalize, .unit => _ = try self.commitLiteralDefault(root, kind, env),
         .boundary => {
             const pending = try self.boundaryWarningBeforeCommit(root);
             const default_var = try self.commitLiteralDefault(root, kind, env);
@@ -54124,6 +54262,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     defer boundary_codecs.deinit(self.gpa);
 
     try self.settlePendingLiterals(env, .boundary);
+    try self.selectPublishedDispatches(roots, env);
     try self.settleBoundaryLocalDerivedCodecRecords(roots, env);
 
     // Generalization publishes a complete scheme: its root type plus every
@@ -54148,7 +54287,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     const pool_vars = env.var_pool.getVarsForRank(rank);
 
     // Fast path: no open literal at this boundary, nothing to do.
-    if (!try self.boundaryHasLiteralCandidate(env)) {
+    if (env.held_selections.items.len == 0 and !try self.boundaryHasLiteralCandidate(env)) {
         // A boundary without literals still owns the instantiated relations
         // its definition created, so they settle here, in this definition's
         // context, exactly as the literal path's round zero settles them.
@@ -54444,7 +54583,7 @@ fn dischargedDispatchRelationCount(
 /// still-flex receivers; every other receiver is consumed: fired or errored).
 fn anyDeferredDispatchReceiverResolved(self: *Self, env: *Env) Allocator.Error!bool {
     for (env.held_selections.items) |held| {
-        if (!self.dispatchSelectionIsEnclosing(env, held)) return true;
+        if (try self.heldDispatchStateChanged(held)) return true;
     }
     for (env.deferred_static_dispatch_constraints.items()[self.unchangedParkedPrefix(env)..]) |deferred| {
         if (self.types.resolveVar(deferred.var_).desc.content == .flex) continue;
@@ -59018,12 +59157,15 @@ fn encodeDispatchReplayShape(
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
 ) Allocator.Error!?u64 {
+    return self.encodeDispatchShapeOf(dispatcher_var, constraint, dispatchReplayBinding(method_lookup));
+}
+
+fn encodeDispatchShapeOf(self: *Self, dispatcher_var: Var, constraint: StaticDispatchConstraint, binding: DispatchReplayBinding) Allocator.Error!?u64 {
     const out = &self.scratch_replay_shape;
     out.clearRetainingCapacity();
     self.scratch_replay_shape_vars.clearRetainingCapacity();
     const stack = &self.scratch_ground_vars;
     stack.clearRetainingCapacity();
-    const binding = dispatchReplayBinding(method_lookup);
     try appendReplayWord(out, self.gpa, @truncate(binding.env));
     try appendReplayWord(out, self.gpa, @truncate(@as(u64, binding.env) >> 32));
     try appendReplayWord(out, self.gpa, binding.type_node);
@@ -61304,8 +61446,11 @@ fn resolveDispatchTargetMethodVar(
             predeclared_scheme_for_method,
         )) {
             .closed => |method_var| return method_var,
-            .unsolved => if (try self.holdDispatchSelection(repeat_entry.drain, dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, predeclared_scheme_for_method)) return null else true,
-            .different => true,
+            .unsolved, .different => switch (try self.answerRepeatedSelection(dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, cycle_method_expr_var, predeclared_scheme_for_method, env, region, failure_expr, repeat_entry)) {
+                .closed => |method_var| return method_var,
+                .waits => return null,
+                .select => true,
+            },
             .unlisted => false,
         };
         // Only a replayable binding's edges can replay or become sources.
@@ -61396,11 +61541,7 @@ fn resolveDispatchTargetMethodVar(
                 try self.rejectRecursiveStaticDispatch(dispatcher_var, constraint, env, failure_expr, null);
                 return null;
             }
-            if (!self.deferredDispatchRelationWasRetained(repeat_entry.deferred, repeat_entry.retained_top)) {
-                var waiting = repeat_entry.deferred;
-                waiting.waiting_on_repeated_state = true;
-                try self.scratch_deferred_static_dispatch_constraints.append(waiting);
-            }
+            try self.awaitRepeatedState(constraint, constraint.fn_var, repeat_entry);
             return null;
         },
     }
@@ -61425,8 +61566,12 @@ fn resolveDispatchTargetMethodVar(
         predeclared_scheme_for_method,
     )) {
         .closed => |method_var| return method_var,
-        .unsolved => if (try self.holdDispatchSelection(repeat_entry.drain, dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, predeclared_scheme_for_method)) return null,
-        .different, .unlisted => {},
+        .unsolved, .different => switch (try self.answerRepeatedSelection(dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, cycle_method_expr_var, predeclared_scheme_for_method, env, region, failure_expr, repeat_entry)) {
+            .closed => |method_var| return method_var,
+            .waits => return null,
+            .select => {},
+        },
+        .unlisted => {},
     }
     try self.restated_target_edges.append(self.gpa, @intCast(self.dispatch_target_instantiations.items.len));
 
@@ -61709,142 +61854,718 @@ fn unlistLastSharedDispatchEdge(self: *Self) void {
     }
 }
 
-/// Hold back an obligation whose state may yet match a selected one. False
-/// when selecting its target could teach something about its types, or the
-/// drain released it to select its target as it stands.
-fn holdDispatchSelection(
+/// What to do with an obligation whose target its derivation has already
+/// selected, at a state that is not the same as any of those edges'.
+const RepeatedSelection = union(enum) {
+    /// Select a target for it.
+    select,
+    /// The answer made it the state of a selected edge, and this is the
+    /// method instance it shares.
+    closed: Var,
+    /// It waits: the answer taught it what selecting its target would.
+    waits,
+};
+
+/// POLICY: recursive dispatch (design.md). Select a target once for each state
+/// a derivation repeats, as a unit that records what the state learned, and
+/// give every later obligation with that state the unit's answer.
+fn answerRepeatedSelection(
     self: *Self,
-    drain: *StaticDispatchDrain,
     dispatcher_var: Var,
     parent_constraint_fn_var: ?Var,
     constraint: StaticDispatchConstraint,
     method_lookup: StaticDispatchMethodBinding,
+    cycle_method_expr_var: ?Var,
     predeclared_scheme_for_method: ?Var,
-) Allocator.Error!bool {
-    if (self.probe_depth != 0 or self.commit_probe_active) return false;
-    if (drain.entry_selects_unsolved) {
-        // A released relation makes one such selection, whose own relations
-        // then go before the rest of it.
-        drain.entry_selects_unsolved = false;
-        return false;
+    env: *Env,
+    region: Region,
+    failure_expr: ?CIR.Expr.Idx,
+    repeat_entry: RepeatedStateEntry,
+) Allocator.Error!RepeatedSelection {
+    const drain = repeat_entry.drain;
+    if (self.probe_depth != 0 or self.commit_probe_active or self.implicit_parse_mode == .queue) return .select;
+
+    const dispatch_expr = failure_expr orelse constraintIntroExpr(constraint);
+    try self.normalizeDispatchStateRows(dispatcher_var, constraint.fn_var, if (dispatch_expr) |expr| ModuleEnv.varFrom(expr) else null, env);
+    if (!drain.entry_waited) {
+        // Another queued relation may yet solve this state's types.
+        try self.repeated_selections.append(self.gpa, try self.deferredEntryOf(constraint, repeat_entry.deferred));
+        drain.entry_is_held = true;
+        return .waits;
     }
-    const state: HeldDispatchState = .{
-        .receiver_var = dispatcher_var,
-        .target = .{
-            .root = self.derivationRootAbove(parent_constraint_fn_var).?,
+    const root = self.derivationRootAbove(parent_constraint_fn_var).?;
+    const hash = try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup) orelse return .select;
+
+    var selects_now = false;
+    if (self.held_dispatch_states.getPtr(constraint.fn_var)) |state| {
+        if (state.is_held) {
+            drain.entry_is_held = true;
+            return .waits;
+        }
+        if (state.shape_hash == hash) switch (self.dispatchAnswerProgress(state.answer)) {
+            .blocked => |blocked_on| if (!self.settling_dispatch_repeats) {
+                try self.awaitRepeatedState(constraint, blocked_on, repeat_entry);
+                return .waits;
+            } else if (!state.is_forced or self.waitsForHeldSelection(constraint.fn_var, blocked_on)) {
+                // Inference has finished, so the relation it waits for is
+                // decided in this same drain.
+                state.is_held = true;
+                state.is_forced = false;
+                try env.held_selections.append(self.gpa, try self.deferredEntryOf(constraint, repeat_entry.deferred));
+                drain.entry_is_held = true;
+                return .waits;
+            } else {
+                selects_now = true;
+            },
+            .rejected => {
+                // The answer's own rejection is reported where it arose.
+                try self.markStaticDispatchRejected(constraint);
+                return .waits;
+            },
+            .finished => selects_now = state.is_forced,
+        };
+    }
+
+    if (self.findDispatchAnswer(hash, root, self.scratch_replay_shape.items)) |answer_idx| {
+        const answer = self.dispatch_answers.items[answer_idx];
+        if (answer.callable.get()) |callable| {
+            const taught = try self.instantiateVar(callable, env, .{ .explicit = region }, .none);
+            // A state that something else has since contradicted selects its
+            // target, which reports the conflict.
+            if (!try self.unifyIfRelates(.dispatch_answer, taught, constraint.fn_var, env, .{})) return .select;
+            switch (try self.closeOnDischargedObligation(dispatcher_var, parent_constraint_fn_var, constraint, method_lookup, cycle_method_expr_var, predeclared_scheme_for_method)) {
+                .closed => |method_var| return .{ .closed = method_var },
+                .unsolved, .different, .unlisted => {},
+            }
+            if (!selects_now) {
+                switch (self.dispatchAnswerProgress(answer_idx)) {
+                    .blocked => |blocked_on| self.blockInnermostUnit(blocked_on),
+                    .rejected, .finished => {},
+                }
+                const taught_hash = (try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup)) orelse return .select;
+                // Its unknowns are the answer's only while it has the shape
+                // the unit left.
+                if (taught_hash != answer.taught_hash) return .select;
+                try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
+                const unknowns_start: u32 = @intCast(self.held_dispatch_unknowns.items.len);
+                try self.held_dispatch_unknowns.appendSlice(self.gpa, self.scratch_dispatch_unknowns.items);
+                if (self.selection_units.items.len != 0) {
+                    for (self.scratch_dispatch_unknowns.items, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len]) |unknown, known| {
+                        if (known.literal != null) try self.unit_literals.append(self.gpa, unknown);
+                    }
+                }
+                try self.held_dispatch_states.put(self.gpa, constraint.fn_var, .{
+                    .receiver_var = dispatcher_var,
+                    .binding = dispatchReplayBinding(method_lookup),
+                    .answer = answer_idx,
+                    .shape_hash = taught_hash,
+                    .is_held = true,
+                    .unknowns_start = unknowns_start,
+                });
+                try env.held_selections.append(self.gpa, try self.deferredEntryOf(constraint, repeat_entry.deferred));
+                drain.entry_is_held = true;
+                return .waits;
+            }
+        } else return .select;
+        const taught_hash = (try self.dispatchAnswerHash(root, dispatcher_var, constraint, method_lookup)) orelse return .select;
+        drain.opened_unit = .{
+            .answer = try self.openDispatchAnswer(taught_hash, root),
+            .first = env.deferred_static_dispatch_constraints.items().len,
+            .pool_start = env.var_pool.getVarsForRank(env.rank()).len,
+            .receiver_var = dispatcher_var,
             .binding = dispatchReplayBinding(method_lookup),
-            .method_name = constraint.fn_name,
-        },
-        .scheme_root = try self.selectedMethodScheme(method_lookup, predeclared_scheme_for_method),
+        };
+        return .select;
+    }
+    drain.opened_unit = .{
+        .answer = try self.openDispatchAnswer(hash, root),
+        .first = env.deferred_static_dispatch_constraints.items().len,
+        .pool_start = env.var_pool.getVarsForRank(env.rank()).len,
+        .receiver_var = dispatcher_var,
+        .binding = dispatchReplayBinding(method_lookup),
     };
-    if (!try self.dispatchStateIsRestated(state, constraint.fn_var)) return false;
-    try self.held_dispatch_states.put(self.gpa, constraint.fn_var, state);
-    drain.entry_is_held = true;
+    return .select;
+}
+
+/// The part of `entry` that holds its relations from `start` to `end`.
+fn deferredEntryPart(entry: DeferredConstraintCheck, start: usize, end: usize) DeferredConstraintCheck {
+    var part = entry;
+    const first: usize = @backingInt(entry.constraints.start);
+    part.constraints.start = @fromBackingInt(@intCast(first + start));
+    part.constraints.count = @intCast(end - start);
+    return part;
+}
+
+/// A queue entry that holds only `constraint`, one of `entry`'s relations.
+fn deferredEntryOf(self: *Self, constraint: StaticDispatchConstraint, entry: DeferredConstraintCheck) Allocator.Error!DeferredConstraintCheck {
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints), 0..) |candidate, index| {
+        if (candidate.fn_var == constraint.fn_var) return deferredEntryPart(entry, index, index + 1);
+    }
+    base.invariant("a queue entry does not hold the relation being resolved for it", .{});
+}
+
+/// Keep an obligation with a waiting state's answer on the deferred queue
+/// until the relation the answer waits for is decided.
+fn awaitRepeatedState(self: *Self, constraint: StaticDispatchConstraint, blocked_on: Var, repeat_entry: RepeatedStateEntry) Allocator.Error!void {
+    self.blockInnermostUnit(blocked_on);
+    var waiting = try self.deferredEntryOf(constraint, repeat_entry.deferred);
+    waiting.waiting_on_repeated_state = true;
+    if (!self.deferredDispatchRelationWasRetained(waiting, repeat_entry.retained_top)) {
+        try self.scratch_deferred_static_dispatch_constraints.append(waiting);
+    }
+    repeat_entry.drain.entry_is_held = true;
+}
+
+const DispatchAnswerProgress = union(enum) {
+    finished,
+    /// The answer waits for this relation, which repeats an ancestor's state
+    /// up to renaming.
+    blocked: Var,
+    /// That relation was rejected, and so is every use of the answer.
+    rejected,
+};
+
+fn dispatchAnswerProgress(self: *const Self, answer_idx: u32) DispatchAnswerProgress {
+    const blocked_on = self.dispatch_answers.items[answer_idx].blocked_on.get() orelse return .finished;
+    if (self.types.varStaticDispatchRejected(blocked_on)) return .rejected;
+    if (self.dispatch_target_instantiation_by_fn_var.contains(blocked_on)) return .finished;
+    return .{ .blocked = blocked_on };
+}
+
+/// Whether `blocked_on` is held back, and so are the relations it waits for in
+/// turn, none of which is `fn_var` itself. A relation that waits for itself
+/// has to select its target for any of them to be decided.
+fn waitsForHeldSelection(self: *const Self, fn_var: Var, blocked_on: Var) bool {
+    var current = blocked_on;
+    for (0..self.held_dispatch_states.count()) |_| {
+        if (current == fn_var) return false;
+        const state = self.held_dispatch_states.get(current) orelse return false;
+        if (!state.is_held) return false;
+        current = switch (self.dispatchAnswerProgress(state.answer)) {
+            .blocked => |next| next,
+            .finished, .rejected => return true,
+        };
+    }
+    // The relations it waits for wait for each other, and one of those
+    // selects its target first.
     return true;
 }
 
-/// Whether selecting the targets a held relation waits for could teach
-/// anything about the types it is over. A selected edge whose state is still
-/// this one up to renaming its variables went through the same method, and
-/// the same requirements beneath it, and learned nothing about its own: the
-/// same work here would learn nothing either.
-fn heldDispatchSelectionInforms(self: *Self, held: DeferredConstraintCheck) Allocator.Error!bool {
-    const start: usize = @backingInt(held.constraints.start);
-    for (0..held.constraints.len()) |offset| {
-        const constraint = self.types.static_dispatch_constraints.items()[start + offset];
-        const state = self.held_dispatch_states.get(constraint.fn_var) orelse continue;
-        if (self.dispatch_target_instantiation_by_fn_var.contains(constraint.fn_var)) continue;
-        if (self.staticDispatchConstraintIsInactive(constraint)) return true;
-        if (!try self.dispatchStateIsRestated(state, constraint.fn_var)) return true;
-    }
-    return false;
+/// Encode an obligation's state into `scratch_replay_shape` and hash it
+/// within the derivation of `root`, or null when it holds an error.
+fn dispatchAnswerHash(self: *Self, root: u32, dispatcher_var: Var, constraint: StaticDispatchConstraint, method_lookup: StaticDispatchMethodBinding) Allocator.Error!?u64 {
+    const shape = try self.encodeDispatchReplayShape(dispatcher_var, constraint, method_lookup) orelse return null;
+    return std.hash.Wyhash.hash(shape, std.mem.asBytes(&root));
 }
 
-/// Whether a selected edge of the same target still has a held relation's
-/// state up to renaming (`dispatchStateRestates`).
-fn dispatchStateIsRestated(self: *Self, state: HeldDispatchState, constraint_fn_var: Var) Allocator.Error!bool {
-    var next: collections.OptionalU32 = .of(self.derivation_target_heads.get(state.target));
+/// The latest answer for the state in `scratch_replay_shape`.
+fn findDispatchAnswer(self: *const Self, hash: u64, root: u32, shape: []const u8) ?u32 {
+    var next: collections.OptionalU32 = .of(self.dispatch_answer_heads.get(hash));
     while (next.get()) |index| {
-        const entry = self.derivation_target_edges.items[index];
-        next = entry.previous;
-        const edge = self.dispatch_target_instantiations.items[entry.edge];
-        if (edge.scheme_var.get() != state.scheme_root or
-            self.types.varStaticDispatchRejected(edge.constraint_fn_var)) continue;
-        if (try self.dispatchStateRestates(edge, state.receiver_var, constraint_fn_var)) return true;
+        const answer = self.dispatch_answers.items[index];
+        next = answer.next_same_hash;
+        if (answer.root == root and replayShapeEql(self.dispatch_answer_shapes.items[answer.shape_start..][0..answer.shape_len], shape)) return index;
     }
-    return false;
+    return null;
 }
 
-/// Whether an obligation's state is `edge`'s with its variables, and its rows
-/// that may still lift into a nominal type, renamed one for one, and wherever a variable of each has a requirement of the same
-/// name, the two requirements have the same structure. Selecting a target can
-/// solve a variable by relating a requirement of the target's scheme to one
-/// the variable already has, so a requirement whose types are known better on
-/// one side is a difference between the states.
-fn dispatchStateRestates(self: *Self, edge: DispatchTargetInstantiation, dispatcher_var: Var, constraint_fn_var: Var) Allocator.Error!bool {
-    const edge_callable = self.types.resolveThroughAliases(edge.constraint_fn_var).desc.content.unwrapFunc() orelse return false;
-    const callable = self.types.resolveThroughAliases(constraint_fn_var).desc.content.unwrapFunc() orelse return false;
-    self.scratch_replay_walk.clearRetainingCapacity();
-    self.scratch_replay_walked.clearRetainingCapacity();
-    self.scratch_renamed_vars.clearRetainingCapacity();
-    self.scratch_renaming_vars.clearRetainingCapacity();
-    self.scratch_renamed_requirements.clearRetainingCapacity();
-    try self.scratch_replay_walk.append(self.gpa, .{ .source = edge.receiver_var, .target = dispatcher_var });
-    try self.pairReplayVars(self.types.sliceVars(edge_callable.args), self.types.sliceVars(callable.args)) orelse return false;
-    try self.scratch_replay_walk.append(self.gpa, .{ .source = edge_callable.ret, .target = callable.ret });
-    var renames = false;
-    var in_requirements = false;
+/// List an answer for the state in `scratch_replay_shape`, which a unit is
+/// about to find. It comes before any earlier answer for that state.
+fn openDispatchAnswer(self: *Self, hash: u64, root: u32) Allocator.Error!u32 {
+    const index: u32 = @intCast(self.dispatch_answers.items.len);
+    const shape = self.scratch_replay_shape.items;
+    const shape_start: u32 = @intCast(self.dispatch_answer_shapes.items.len);
+    try self.dispatch_answer_shapes.appendSlice(self.gpa, shape);
+    try self.dispatch_answers.ensureUnusedCapacity(self.gpa, 1);
+    const head = try self.dispatch_answer_heads.getOrPut(self.gpa, hash);
+    self.dispatch_answers.appendAssumeCapacity(.{
+        .root = root,
+        .shape_start = shape_start,
+        .shape_len = @intCast(shape.len),
+        .next_same_hash = if (head.found_existing) .some(head.value_ptr.*) else .none,
+    });
+    head.value_ptr.* = index;
+    return index;
+}
+
+/// Process everything the edge just selected for `constraint_fn_var` requires
+/// before any other queued relation, to find its state's answer.
+fn beginSelectionUnit(self: *Self, env: *Env, drain: *const StaticDispatchDrain, answer: u32, constraint: StaticDispatchConstraint, receiver_var: Var, binding: DispatchReplayBinding, first: usize, pool_start: usize) Allocator.Error!void {
+    if (self.selection_units.items.len != 0) try self.gatherUnitLiterals(env, &self.selection_units.items[self.selection_units.items.len - 1]);
+    const done_ranges_start = self.unit_done_ranges.items.len;
+    try self.selection_units.append(self.gpa, .{
+        .answer = answer,
+        .edge = self.dispatch_target_instantiation_by_fn_var.get(constraint.fn_var).?,
+        .first = first,
+        .next = first,
+        .next_done_range = done_ranges_start,
+        .outsiders_start = self.unit_outsiders.items.len,
+        .done_ranges_start = done_ranges_start,
+        .next_repeated = self.repeated_selections.items.len,
+        .repeated_start = self.repeated_selections.items.len,
+        .constraint = constraint,
+        .receiver_var = receiver_var,
+        .binding = binding,
+        .held_start = env.held_selections.items.len,
+        .literals_start = self.unit_literals.items.len,
+        .next_pool_var = pool_start,
+        .was_default_pass = drain.is_numeric_default_pass,
+    });
+}
+
+/// Note that the innermost open unit's answer waits for `blocked_on`.
+fn blockInnermostUnit(self: *Self, blocked_on: Var) void {
+    if (self.selection_units.items.len == 0) return;
+    const unit = &self.selection_units.items[self.selection_units.items.len - 1];
+    if (unit.blocked_on == .none) unit.blocked_on = .some(blocked_on);
+}
+
+/// Queue the relation at `next` of the innermost scope's own
+/// `repeated_selections` and return its position, or null when none is left.
+/// Each scope opened while one is processed ends before the next is taken up,
+/// so the scope's own are always the list's last.
+fn takeRepeatedSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain, next: *usize) Allocator.Error!?usize {
+    if (next.* == self.repeated_selections.items.len) return null;
+    const repeated = self.repeated_selections.items[next.*];
+    next.* += 1;
+    const position = env.deferred_static_dispatch_constraints.items().len;
+    _ = try env.deferred_static_dispatch_constraints.append(self.gpa, repeated);
+    try self.use_settled_entries.put(self.gpa, position, {});
+    drain.repeated_entry = position;
+    return position;
+}
+
+/// The queue position of the innermost unit's next relation, or null once the
+/// unit has ended.
+fn nextUnitEntry(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!?usize {
     while (true) {
-        const pair = self.scratch_replay_walk.pop() orelse {
-            in_requirements = true;
-            try self.scratch_replay_walk.append(self.gpa, self.scratch_renamed_requirements.pop() orelse return renames);
-            continue;
-        };
-        const source = self.types.resolveVar(pair.source);
-        const target = self.types.resolveVar(pair.target);
-        if ((try self.scratch_replay_walked.getOrPut(self.gpa, .{ .source = source.var_, .target = target.var_ })).found_existing) continue;
-        const both_flex = source.desc.content == .flex and target.desc.content == .flex;
-        const may_lift = self.types.mayStillLift(source);
-        if (may_lift != self.types.mayStillLift(target)) return false;
-        if (both_flex or may_lift) {
-            if (!source.sameClassAs(target)) renames = true;
-            if (!in_requirements) {
-                const renamed = try self.scratch_renamed_vars.getOrPut(self.gpa, source.var_);
-                if (renamed.found_existing) return false;
-                renamed.value_ptr.* = target.var_;
-                const renaming = try self.scratch_renaming_vars.getOrPut(self.gpa, target.var_);
-                if (renaming.found_existing) return false;
-                renaming.value_ptr.* = source.var_;
-            }
-            if (source.sameClassAs(target)) continue;
-        }
-        if (both_flex) {
-            for (self.types.sliceStaticDispatchConstraints(target.desc.content.flex.constraints)) |requirement| {
-                for (self.types.sliceStaticDispatchConstraints(source.desc.content.flex.constraints)) |source_requirement| {
-                    if (!source_requirement.fn_name.eql(requirement.fn_name)) continue;
-                    try self.scratch_renamed_requirements.append(self.gpa, .{ .source = source_requirement.fn_var, .target = requirement.fn_var });
-                }
-            }
+        const unit = &self.selection_units.items[self.selection_units.items.len - 1];
+        if (unit.next_done_range < self.unit_done_ranges.items.len and
+            self.unit_done_ranges.items[unit.next_done_range].start == unit.next)
+        {
+            unit.next = self.unit_done_ranges.items[unit.next_done_range].end;
+            unit.next_done_range += 1;
             continue;
         }
-        switch (target.desc.content) {
-            .flex, .err => return false,
+        const position = unit.next;
+        if (position >= env.deferred_static_dispatch_constraints.items().len) {
+            if (try self.takeRepeatedSelection(env, drain, &unit.next_repeated)) |repeated| return repeated;
+            if (try self.defaultUnitLiterals(env, drain, unit)) continue;
+            try self.endSelectionUnit(env, drain);
+            return null;
+        }
+        unit.next += 1;
+        if ((try self.use_settled_entries.getOrPut(self.gpa, position)).found_existing) continue;
+        if (!try self.setAsideUnitOutsiders(env, position, unit.edge)) return position;
+    }
+}
+
+/// Keep the relations of a queued entry that the unit of `edge` did not
+/// derive until the unit ends: what they teach its state's types is not part
+/// of its answer. False when the unit derived them all.
+fn setAsideUnitOutsiders(self: *Self, env: *Env, position: usize, edge: u32) Allocator.Error!bool {
+    const entry = env.deferred_static_dispatch_constraints.items()[position];
+    const constraints = self.types.sliceStaticDispatchConstraints(entry.constraints);
+    var derived: usize = 0;
+    for (constraints) |constraint| derived += @intFromBool(self.unitDerived(edge, constraint.fn_var));
+    if (derived == constraints.len) return false;
+    if (derived == 0) {
+        try self.unit_outsiders.append(self.gpa, entry);
+        return true;
+    }
+    var part: std.ArrayListUnmanaged(StaticDispatchConstraint) = .empty;
+    defer part.deinit(self.gpa);
+    for ([_]bool{ true, false }) |is_derived| {
+        part.clearRetainingCapacity();
+        for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+            if (self.unitDerived(edge, constraint.fn_var) == is_derived) try part.append(self.gpa, constraint);
+        }
+        var split = entry;
+        split.constraints = try self.types.appendStaticDispatchConstraints(part.items);
+        if (is_derived) {
+            _ = try env.deferred_static_dispatch_constraints.append(self.gpa, split);
+        } else {
+            try self.unit_outsiders.append(self.gpa, split);
+        }
+    }
+    return true;
+}
+
+/// Whether the relation with callable `fn_var` is a requirement of `edge` or
+/// of something selected beneath it. Every edge selected while `edge`'s unit
+/// is open is beneath it, so those are the edges no older than it.
+fn unitDerived(self: *const Self, edge: u32, fn_var: Var) bool {
+    const parent = self.dispatchLineageParent(fn_var) orelse return false;
+    return (self.dispatch_target_instantiation_by_fn_var.get(parent) orelse return false) >= edge;
+}
+
+/// Record what the innermost unit taught its state, and queue the relations
+/// that waited for it to end.
+fn endSelectionUnit(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!void {
+    const unit = self.selection_units.pop().?;
+    const end = env.deferred_static_dispatch_constraints.items().len;
+    self.unit_done_ranges.shrinkRetainingCapacity(unit.done_ranges_start);
+    self.repeated_selections.shrinkRetainingCapacity(unit.repeated_start);
+    if (self.selection_units.items.len != 0) {
+        try self.unit_done_ranges.append(self.gpa, .{ .start = unit.first, .end = end });
+        if (unit.blocked_on.get()) |blocked_on| self.blockInnermostUnit(blocked_on);
+    }
+    const edge = self.dispatch_target_instantiations.items[unit.edge];
+    drain.is_numeric_default_pass = unit.was_default_pass;
+    const callable = try self.copyAnswerCallable(edge.constraint_fn_var);
+    if (callable != null) try self.describeAnswerUnknowns(env, &unit);
+    if (self.selection_units.items.len != 0) {
+        // Its open literals are the enclosing unit's now.
+        self.selection_units.items[self.selection_units.items.len - 1].next_pool_var = env.var_pool.getVarsForRank(env.rank()).len;
+    } else {
+        self.unit_literals.shrinkRetainingCapacity(unit.literals_start);
+    }
+    const answer = &self.dispatch_answers.items[unit.answer];
+    answer.edge = .some(unit.edge);
+    answer.callable = .of(callable);
+    answer.blocked_on = unit.blocked_on;
+    for (self.unit_outsiders.items[unit.outsiders_start..]) |outsider| {
+        _ = try env.deferred_static_dispatch_constraints.append(self.gpa, outsider);
+    }
+    self.unit_outsiders.shrinkRetainingCapacity(unit.outsiders_start);
+}
+
+/// A copy of a selected edge's callable whose variables are all quantified,
+/// so each use of the answer relates its own state to a fresh instance. Null
+/// when the callable holds an error or a row that may still lift into a
+/// nominal type, which no copy can stand for.
+fn copyAnswerCallable(self: *Self, root: Var) Allocator.Error!?Var {
+    var copies: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer copies.deinit(self.gpa);
+    var order: std.ArrayListUnmanaged(Var) = .empty;
+    defer order.deinit(self.gpa);
+    const stack = &self.scratch_ground_vars;
+    stack.clearRetainingCapacity();
+    try stack.append(self.gpa, root);
+    while (stack.pop()) |next| {
+        const resolved = self.types.resolveVar(next);
+        const entry = try copies.getOrPut(self.gpa, resolved.var_);
+        if (entry.found_existing) continue;
+        if (self.types.mayStillLift(resolved)) return null;
+        switch (resolved.desc.content) {
+            .err => return null,
             .rigid => {
-                if (!source.sameClassAs(target)) return false;
+                entry.value_ptr.* = resolved.var_;
                 continue;
             },
-            .field_presence => {},
-            .alias => |alias| if (source.desc.content != .alias or !dispatchSameAliasIdentity(source.desc.content.alias, alias)) return false,
-            .structure => |flat| {
-                if (source.desc.content != .structure) return false;
-                const source_flat = source.desc.content.structure;
-                if (flat == .nominal_type) {
-                    if (source_flat != .nominal_type or !dispatchSameNominalIdentity(source_flat.nominal_type, flat.nominal_type)) return false;
-                } else if (!in_requirements and std.meta.activeTag(source_flat) != std.meta.activeTag(flat)) return false;
+            .flex, .field_presence, .alias, .structure => {},
+        }
+        const copy = try self.types.freshFromContentWithRank(.{ .flex = types_mod.Flex.init() }, .generalized);
+        try self.setVarRegion(copy, self.getRegionAt(resolved.var_));
+        entry.value_ptr.* = copy;
+        try order.append(self.gpa, resolved.var_);
+        switch (resolved.desc.content) {
+            .flex, .rigid, .err, .field_presence => {},
+            .alias => |alias| {
+                try stack.append(self.gpa, self.types.getAliasBackingVar(alias));
+                try stack.appendSlice(self.gpa, self.types.sliceAliasAllArgs(alias));
+            },
+            .structure => |flat| switch (flat) {
+                .empty_record, .empty_tag_union => {},
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    try stack.append(self.gpa, func.ret);
+                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                    try stack.appendSlice(self.gpa, self.types.sliceVars(func.effect_deps));
+                },
+                .tuple => |tuple| try stack.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| try stack.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+                .record => |record| {
+                    try stack.append(self.gpa, record.ext);
+                    const fields = self.types.getRecordFieldsSlice(record.fields);
+                    for (fields.items(.presence)) |presence| switch (presence.decode()) {
+                        .required => |field_var| try stack.append(self.gpa, field_var),
+                        .unknown => |unknown| {
+                            try stack.append(self.gpa, unknown.var_);
+                            try stack.append(self.gpa, unknown.presence);
+                        },
+                    };
+                },
+                .tag_union => |tag_union| {
+                    try stack.append(self.gpa, tag_union.ext);
+                    const tags = self.types.getTagsSlice(tag_union.tags);
+                    for (tags.items(.args)) |args| try stack.appendSlice(self.gpa, self.types.sliceVars(args));
+                },
             },
         }
-        if (!try self.pairDispatchReplayChildren(source.desc.content, target.desc.content)) return false;
     }
+    for (order.items) |original| {
+        const desc = self.types.resolveVar(original).desc;
+        if (desc.content == .flex) continue;
+        try self.types.dangerousSetVarDesc(copies.get(original).?, .{
+            .content = try self.frozenContent(&copies, desc.content),
+            .rank = .generalized,
+            .flags = desc.flags.copied(),
+        });
+    }
+    return copies.get(self.types.resolveVar(root).var_).?;
+}
+
+/// The unknown parts of the state last encoded into `scratch_replay_shape`, in
+/// the order it numbers them.
+fn collectDispatchUnknowns(self: *Self, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+    try out.resize(self.gpa, self.scratch_replay_shape_vars.count());
+    var walked = self.scratch_replay_shape_vars.iterator();
+    while (walked.next()) |entry| out.items[entry.value_ptr.*] = entry.key_ptr.*;
+    var len: usize = 0;
+    for (out.items) |var_| {
+        if (self.types.resolveVar(var_).desc.content != .flex) continue;
+        out.items[len] = var_;
+        len += 1;
+    }
+    out.shrinkRetainingCapacity(len);
+}
+
+/// Index what the relations of `held` would require of their unknowns had
+/// they selected their targets.
+fn indexHeldUnknowns(self: *Self, held: []const DeferredConstraintCheck) Allocator.Error!void {
+    self.held_literal_kinds.clearRetainingCapacity();
+    self.held_reach_heads.clearRetainingCapacity();
+    self.held_reaches.clearRetainingCapacity();
+    for (held) |entry| {
+        const constraint = self.types.sliceStaticDispatchConstraints(entry.constraints)[0];
+        const state = self.held_dispatch_states.get(constraint.fn_var).?;
+        const answer = self.dispatch_answers.items[state.answer];
+        const unknowns = self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len];
+        for (unknowns, self.dispatch_answer_unknowns.items[answer.unknowns_start..][0..answer.unknowns_len]) |unknown, known| {
+            const kind = known.literal orelse continue;
+            const resolved = self.types.resolveVar(unknown);
+            if (resolved.desc.content != .flex) continue;
+            const gop = try self.held_literal_kinds.getOrPut(self.gpa, resolved.var_);
+            // A number's type decides over a string's, as it does for the
+            // literals of one class.
+            if (!gop.found_existing or kind == .numeral) gop.value_ptr.* = kind;
+        }
+        for (self.dispatch_answer_reaches.items[answer.reaches_start..][0..answer.reaches_len]) |reach| {
+            const index: u32 = @intCast(self.held_reaches.items.len);
+            const head = try self.held_reach_heads.getOrPut(self.gpa, self.types.resolveVar(unknowns[reach.from]).var_);
+            try self.held_reaches.append(self.gpa, .{
+                .to = unknowns[reach.to],
+                .next = if (head.found_existing) .some(head.value_ptr.*) else .none,
+            });
+            head.value_ptr.* = index;
+        }
+    }
+}
+
+/// The kind of literal whose still-open type `root` is, counting the literals
+/// beneath the indexed held relations.
+fn openLiteralKind(self: *Self, root: Var) ?StaticDispatchConstraint.LiteralKind {
+    const own = self.varLiteralKind(root);
+    if (self.held_literal_kinds.count() == 0 or own == .numeral) return own;
+    return self.held_literal_kinds.get(self.types.resolveVar(root).var_) orelse own;
+}
+
+/// Fill `literal_defaulting_footprint` with everything the requirements on
+/// `root` reach, through pending use copies and the indexed held relations.
+fn collectLiteralFootprint(self: *Self, root: Var, has_receiver_copies: bool) Allocator.Error!void {
+    const footprint = &self.literal_defaulting_footprint;
+    try self.collectConstraintSignatureReachable(self.types.resolveVar(root).desc.content.flex.constraints, footprint);
+    if (has_receiver_copies) try self.collectReceiverCopyFootprint(root);
+    if (self.held_reach_heads.count() == 0) return;
+    const pending = &self.scratch_other_unknowns;
+    while (true) {
+        pending.clearRetainingCapacity();
+        var next: collections.OptionalU32 = .of(self.held_reach_heads.get(self.types.resolveVar(root).var_));
+        while (next.get()) |index| {
+            const reach = self.held_reaches.items[index];
+            next = reach.next;
+            if (!footprint.contains(self.types.resolveVar(reach.to).var_)) try pending.append(self.gpa, reach.to);
+        }
+        var reached = footprint.keyIterator();
+        while (reached.next()) |from| {
+            next = .of(self.held_reach_heads.get(self.types.resolveVar(from.*).var_));
+            while (next.get()) |index| {
+                const reach = self.held_reaches.items[index];
+                next = reach.next;
+                if (!footprint.contains(self.types.resolveVar(reach.to).var_)) try pending.append(self.gpa, reach.to);
+            }
+        }
+        if (pending.items.len == 0) return;
+        for (pending.items) |to| try self.collectReachableVars(to, footprint);
+        if (has_receiver_copies) try self.collectReceiverCopyFootprint(root);
+    }
+}
+
+/// List the literals the innermost unit created since it last looked.
+fn gatherUnitLiterals(self: *Self, env: *Env, unit: *SelectionUnit) Allocator.Error!void {
+    const pool = env.var_pool.getVarsForRank(env.rank());
+    for (pool[unit.next_pool_var..]) |var_| {
+        if (self.varLiteralKind(var_) != null) try self.unit_literals.append(self.gpa, var_);
+    }
+    unit.next_pool_var = pool.len;
+}
+
+/// Give defaults to the innermost unit's literals that nothing outside the
+/// unit can decide: those that neither its state's unknowns nor a pending
+/// relation of an enclosing scope reach. A boundary would give them the same
+/// ones. False when there is none.
+fn defaultUnitLiterals(self: *Self, env: *Env, drain: *StaticDispatchDrain, unit: *SelectionUnit) Allocator.Error!bool {
+    if (unit.default_records_start) |start| {
+        unit.default_records_start = null;
+        try self.retractUndecidedDefaultRecords(start);
+    }
+    try self.gatherUnitLiterals(env, unit);
+    if (self.unit_literals.items.len == unit.literals_start) return false;
+    try self.indexHeldUnknowns(env.held_selections.items[unit.held_start..]);
+
+    const roots = &self.literal_defaulting_open_roots;
+    roots.clearRetainingCapacity();
+    self.literal_defaulting_seen_roots.clearRetainingCapacity();
+    var kept = unit.literals_start;
+    for (self.unit_literals.items[unit.literals_start..]) |literal| {
+        const resolved = self.types.resolveVar(literal);
+        if (resolved.desc.content != .flex or resolved.desc.rank != env.rank()) continue;
+        if (self.openLiteralKind(resolved.var_) == null) continue;
+        if ((try self.literal_defaulting_seen_roots.getOrPut(resolved.var_)).found_existing) continue;
+        self.unit_literals.items[kept] = resolved.var_;
+        kept += 1;
+    }
+    self.unit_literals.shrinkRetainingCapacity(kept);
+    if (kept == unit.literals_start) return false;
+
+    _ = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding) orelse return false;
+    try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
+    const has_receiver_copies = try self.indexPendingRequirementCopies();
+    var outside = self.reach_marks.acquire();
+    defer self.reach_marks.release(&outside);
+    for (self.scratch_dispatch_unknowns.items) |unknown| {
+        try outside.insert(unknown);
+        try self.collectLiteralFootprint(unknown, has_receiver_copies);
+        var reached = self.literal_defaulting_footprint.keyIterator();
+        while (reached.next()) |var_| try outside.insert(var_.*);
+    }
+    for (self.literal_defaulting_receiver_copies.items) |copy| {
+        for (self.types.sliceStaticDispatchConstraints(copy.constraints)) |constraint| {
+            const receiver = self.types.resolveVar(self.types.sliceVars((self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse continue).args)[0]);
+            if (receiver.desc.rank != env.rank()) try self.collectReachableVars(constraint.fn_var, &outside);
+        }
+    }
+    for (self.unit_literals.items[unit.literals_start..]) |literal| {
+        if (!outside.contains(literal)) try roots.append(self.gpa, literal);
+    }
+    if (roots.items.len == 0) return false;
+    unit.default_records_start = self.default_decided_records.items.len;
+    drain.is_numeric_default_pass = true;
+    try self.commitGatheredLiterals(.unit, has_receiver_copies, env);
+    return true;
+}
+
+/// Record, for the answer of a unit that is ending, which of its state's
+/// unknowns are literals' types and which reach which.
+fn describeAnswerUnknowns(self: *Self, env: *Env, unit: *const SelectionUnit) Allocator.Error!void {
+    const hash = try self.encodeDispatchShapeOf(unit.receiver_var, unit.constraint, unit.binding) orelse return;
+    const answer = &self.dispatch_answers.items[unit.answer];
+    answer.taught_hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&answer.root));
+    const unknowns = &self.scratch_dispatch_unknowns;
+    try self.collectDispatchUnknowns(unknowns);
+    answer.unknowns_start = @intCast(self.dispatch_answer_unknowns.items.len);
+    answer.unknowns_len = @intCast(unknowns.items.len);
+    answer.reaches_start = @intCast(self.dispatch_answer_reaches.items.len);
+    if (unknowns.items.len == 0) return;
+    try self.indexHeldUnknowns(env.held_selections.items[unit.held_start..]);
+    const has_receiver_copies = try self.indexPendingRequirementCopies();
+    for (unknowns.items, 0..) |unknown, from| {
+        try self.dispatch_answer_unknowns.append(self.gpa, .{ .literal = self.openLiteralKind(unknown) });
+        try self.collectLiteralFootprint(unknown, has_receiver_copies);
+        for (unknowns.items, 0..) |other, to| {
+            if (from == to or !self.literal_defaulting_footprint.contains(other)) continue;
+            try self.dispatch_answer_reaches.append(self.gpa, .{ .from = @intCast(from), .to = @intCast(to) });
+        }
+    }
+    answer.reaches_len = @intCast(self.dispatch_answer_reaches.items.len - answer.reaches_start);
+    for (self.unit_literals.items[unit.literals_start..]) |literal| {
+        const root = self.types.resolveVar(literal).var_;
+        if (self.types.resolveVar(root).desc.content != .flex or varListContains(unknowns.items, root)) continue;
+        try self.collectLiteralFootprint(root, has_receiver_copies);
+        for (unknowns.items) |unknown| {
+            if (self.literal_defaulting_footprint.contains(unknown)) answer.needs_own_literals = true;
+        }
+    }
+}
+
+/// Have every held relation whose own requirements this boundary may need
+/// select its target: one with an unknown in the type the boundary publishes
+/// or in an enclosing scope, or whose literals may decide its unknowns.
+/// Generalizing publishes the requirements on the type's variables, and those
+/// a held relation would add are not known until it selects.
+fn selectPublishedDispatches(self: *Self, roots: []const BoundaryRoot, env: *Env) Allocator.Error!void {
+    while (env.held_selections.items.len != 0) {
+        try self.collectBoundaryReachableVars(roots);
+        var forces_any = false;
+        for (env.held_selections.items) |held| {
+            if (self.dispatchSelectionIsEnclosing(env, held)) continue;
+            const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+            const state = self.held_dispatch_states.getPtr(constraint.fn_var).?;
+            const answer = self.dispatch_answers.items[state.answer];
+            state.is_forced = answer.needs_own_literals;
+            for (self.held_dispatch_unknowns.items[state.unknowns_start..][0..answer.unknowns_len]) |unknown| {
+                const resolved = self.types.resolveVar(unknown);
+                if (resolved.desc.content == .flex and
+                    (resolved.desc.rank != env.rank() or self.boundary_reachable_vars.contains(resolved.var_))) state.is_forced = true;
+            }
+            forces_any = forces_any or state.is_forced;
+        }
+        if (!forces_any) return;
+        try self.checkStaticDispatchConstraintsHolding(env, .keep);
+    }
+}
+
+/// Once no literal is left to default, have the longest held relation of this
+/// boundary select its target, unless its state differs from its answer's
+/// only in unknowns that nothing constrains. False when none is held.
+fn releaseHeldAfterDefaults(self: *Self, env: *Env) Allocator.Error!bool {
+    const constraint = for (env.held_selections.items) |held| {
+        if (!self.dispatchSelectionIsEnclosing(env, held)) break self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+    } else return false;
+    try self.mergeUnconstrainedUnknowns(constraint, env);
+    self.held_dispatch_states.getPtr(constraint.fn_var).?.is_forced = true;
+    try self.checkStaticDispatchConstraintsHolding(env, .keep);
+    return true;
+}
+
+/// Make a held relation's unknowns those of the edge that found its answer
+/// when none of them has a requirement or is part of what the boundary
+/// publishes, so no program can tell them apart.
+fn mergeUnconstrainedUnknowns(self: *Self, constraint: StaticDispatchConstraint, env: *Env) Allocator.Error!void {
+    const state = self.held_dispatch_states.get(constraint.fn_var).?;
+    const answer = self.dispatch_answers.items[state.answer];
+    const edge = self.dispatch_target_instantiations.items[answer.edge.get() orelse return];
+    if (answer.reaches_len != 0 or answer.blocked_on != .none or self.types.varStaticDispatchRejected(edge.constraint_fn_var)) return;
+    const own_hash = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding) orelse return;
+    try self.collectDispatchUnknowns(&self.scratch_dispatch_unknowns);
+    var source = constraint;
+    source.fn_var = edge.constraint_fn_var;
+    const source_hash = try self.encodeDispatchShapeOf(edge.receiver_var, source, state.binding) orelse return;
+    if (own_hash != source_hash) return;
+    try self.collectDispatchUnknowns(&self.scratch_other_unknowns);
+    for ([_][]const Var{ self.scratch_dispatch_unknowns.items, self.scratch_other_unknowns.items }) |unknowns| {
+        for (unknowns) |unknown| {
+            const resolved = self.types.resolveVar(unknown);
+            const flex = resolved.desc.content.flex;
+            if (flex.literal != .none or flex.constraints.len() != 0 or resolved.desc.rank != env.rank() or
+                self.boundary_reachable_vars.contains(resolved.var_)) return;
+        }
+    }
+    for (self.scratch_dispatch_unknowns.items, self.scratch_other_unknowns.items) |own, other| {
+        const related = try self.unify(own, other, env);
+        std.debug.assert(related.isEstablished());
+    }
+}
+
+/// Whether inference has learned more about a held relation's state than the
+/// answer that holds it back taught it.
+fn heldDispatchStateChanged(self: *Self, held: DeferredConstraintCheck) Allocator.Error!bool {
+    const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+    if (self.staticDispatchConstraintIsInactive(constraint)) return true;
+    const state = self.held_dispatch_states.get(constraint.fn_var).?;
+    const root = self.dispatch_answers.items[state.answer].root;
+    const shape = try self.encodeDispatchShapeOf(state.receiver_var, constraint, state.binding) orelse return true;
+    return std.hash.Wyhash.hash(shape, std.mem.asBytes(&root)) != state.shape_hash;
 }
 
 /// The root of the derivation that an edge whose parent is
@@ -62979,17 +63700,27 @@ const StaticDispatchDrain = struct {
     is_numeric_default_pass: bool,
     holds: DispatchHolding,
     /// The part of `Env.held_selections` this drain can release starts at
-    /// `held_start`. The entries from `held_kept` to `held_next` have been
-    /// released, and the ones before them stay.
+    /// `held_start`. It looks at them in turn from `held_next`, and has looked
+    /// at the last `held_scanned` of them since it last processed a relation.
     held_start: usize,
-    held_kept: usize,
+    held_scanned: usize = 0,
     held_next: usize,
     /// The queue position of the last released relation.
     released_entry: ?usize = null,
-    /// Whether the relation being processed may still select a target whose
-    /// state isn't solved, and whether it is to be held back.
-    entry_selects_unsolved: bool = false,
+    /// Whether the relation being processed is to be held back.
     entry_is_held: bool = false,
+    /// The answer whose edge the relation being processed just selected, and
+    /// the queue position its requirements start at.
+    opened_unit: ?struct { answer: u32, first: usize, pool_start: usize, receiver_var: Var, binding: DispatchReplayBinding } = null,
+    /// The first of `selection_units` this drain opened.
+    units_start: usize,
+    /// The next of the drain's own `repeated_selections`, and the first.
+    next_repeated: usize,
+    repeated_start: usize,
+    /// The queue position of the last of `repeated_selections` taken up, and
+    /// whether the relation being processed is that one.
+    repeated_entry: ?usize = null,
+    entry_waited: bool = false,
     /// The children a stopped relation appended, which inherit its failure
     /// expression again once the derived-parser validations it queued have
     /// appended theirs.
@@ -63000,17 +63731,15 @@ const StaticDispatchDrain = struct {
 };
 
 /// What a drain does with the relations it holds back once it has nothing
-/// else to process. Whatever this says, it releases each one whose selection
-/// could teach something (`heldDispatchSelectionInforms`), so what is checked
-/// next sees the types every selection made so far gives it.
+/// else to process. Whatever this says, it releases each one whose state has
+/// learned more than its answer taught it (`heldDispatchStateChanged`), so
+/// what is checked next sees the types every selection made so far gives it.
 const DispatchHolding = enum {
     /// Release every one its scope owns (`dispatchSelectionIsEnclosing`).
     release,
-    /// Release them unless a method the current frame has yet to check can
-    /// still solve their types.
-    await_targets,
-    /// Keep them: a call's own arguments, or anything after it in the body,
-    /// can still solve their types.
+    /// Keep them: a call's own arguments, anything after it in the body, or a
+    /// literal's default can still solve their types. A boundary releases what
+    /// it needs (`selectPublishedDispatches`, `releaseHeldAfterDefaults`).
     keep,
 };
 
@@ -63027,7 +63756,7 @@ const ImplicitParseMode = enum {
 const StaticDispatchDrainProgress = enum { done, stopped };
 
 fn checkStaticDispatchConstraintsFrom(self: *Self, env: *Env, is_numeric_default_pass: bool, start: usize) std.mem.Allocator.Error!void {
-    var drain = self.beginStaticDispatchDrain(env, is_numeric_default_pass, start, .release);
+    var drain = self.beginStaticDispatchDrain(env, is_numeric_default_pass, start, if (start == 0 and !self.settling_dispatch_repeats) .keep else .release);
     switch (try self.resumeStaticDispatchDrain(env, &drain, .validate)) {
         .done => {},
         .stopped => unreachable, // only a queueing drain stops
@@ -63334,8 +64063,10 @@ fn beginStaticDispatchDrain(self: *Self, env: *const Env, is_numeric_default_pas
         .is_numeric_default_pass = is_numeric_default_pass,
         .holds = holds,
         .held_start = held_start,
-        .held_kept = held_start,
         .held_next = held_start,
+        .units_start = self.selection_units.items.len,
+        .next_repeated = self.repeated_selections.items.len,
+        .repeated_start = self.repeated_selections.items.len,
     };
 }
 
@@ -63344,42 +64075,32 @@ fn beginStaticDispatchDrain(self: *Self, env: *const Env, is_numeric_default_pas
 /// is to be released.
 fn releaseHeldDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain) Allocator.Error!bool {
     if (drain.held_start == env.held_selections.items.len) return false;
-    const releases_all = switch (drain.holds) {
-        .release => true,
-        .await_targets => self.pending_dispatch_targets.items.len <= self.currentFramePendingTargetsTop() and
-            self.waitingDispatchUseTargetGroup() == null,
-        .keep => false,
-    };
-    if (releases_all) {
-        while (drain.held_next < env.held_selections.items.len) {
-            const released = env.held_selections.items[drain.held_next];
+    while (drain.held_scanned < env.held_selections.items.len - drain.held_start) {
+        const count = env.held_selections.items.len;
+        if (drain.held_next >= count) drain.held_next = drain.held_start;
+        const index = drain.held_next;
+        const held = env.held_selections.items[index];
+        const constraint = self.types.sliceStaticDispatchConstraints(held.constraints)[0];
+        const releases = switch (drain.holds) {
+            .release => !self.dispatchSelectionIsEnclosing(env, held),
+            .keep => false,
+        } or self.held_dispatch_states.get(constraint.fn_var).?.is_forced or try self.heldDispatchStateChanged(held);
+        if (!releases) {
             drain.held_next += 1;
-            if (self.dispatchSelectionIsEnclosing(env, released)) {
-                env.held_selections.items[drain.held_kept] = released;
-                drain.held_kept += 1;
-                continue;
-            }
-            try self.queueReleasedDispatchSelection(env, drain, released);
-            return true;
+            drain.held_scanned += 1;
+            continue;
         }
-    }
-    removeReleasedDispatchSelections(env, drain);
-    for (env.held_selections.items[drain.held_start..], drain.held_start..) |held, index| {
-        if (!try self.heldDispatchSelectionInforms(held)) continue;
         _ = env.held_selections.orderedRemove(index);
-        if (index < drain.held_kept) {
-            drain.held_kept -= 1;
-            drain.held_next -= 1;
-        }
-        try self.queueReleasedDispatchSelection(env, drain, held);
+        drain.held_scanned = 0;
+        const state = self.held_dispatch_states.getPtr(constraint.fn_var).?;
+        state.is_held = false;
+        if (drain.holds == .release) state.is_forced = true;
+        drain.released_entry = env.deferred_static_dispatch_constraints.items().len;
+        _ = try env.deferred_static_dispatch_constraints.append(self.gpa, held);
         return true;
     }
+    drain.held_scanned = 0;
     return false;
-}
-
-fn queueReleasedDispatchSelection(self: *Self, env: *Env, drain: *StaticDispatchDrain, released: DeferredConstraintCheck) Allocator.Error!void {
-    drain.released_entry = env.deferred_static_dispatch_constraints.items().len;
-    _ = try env.deferred_static_dispatch_constraints.append(self.gpa, released);
 }
 
 /// Whether every relation of a held entry belongs to a scope around the
@@ -63394,17 +64115,15 @@ fn dispatchSelectionIsEnclosing(self: *const Self, env: *const Env, held: Deferr
     return true;
 }
 
-/// Take the relations the drain released out of `Env.held_selections`.
-fn removeReleasedDispatchSelections(env: *Env, drain: *StaticDispatchDrain) void {
-    if (drain.held_kept == drain.held_next) return;
-    const waiting = env.held_selections.items[drain.held_next..];
-    @memmove(env.held_selections.items[drain.held_kept..][0..waiting.len], waiting);
-    env.held_selections.shrinkRetainingCapacity(drain.held_kept + waiting.len);
-    drain.held_next = drain.held_kept;
-}
-
 /// Give back a drain's held receivers without finishing it.
 fn abandonStaticDispatchDrain(self: *Self, drain: *const StaticDispatchDrain) void {
+    if (self.selection_units.items.len > drain.units_start) {
+        const outermost = self.selection_units.items[drain.units_start];
+        self.unit_outsiders.shrinkRetainingCapacity(outermost.outsiders_start);
+        self.unit_done_ranges.shrinkRetainingCapacity(outermost.done_ranges_start);
+        self.selection_units.shrinkRetainingCapacity(drain.units_start);
+    }
+    self.repeated_selections.shrinkRetainingCapacity(drain.repeated_start);
     self.scratch_deferred_static_dispatch_constraints.clearFrom(drain.scratch_top);
 }
 
@@ -63487,7 +64206,7 @@ fn resumeStaticDispatchDrain(
     // The use whose relations are settling (design.md "a use's relations
     // settle as one unit"): the queue position of its first processed
     // relation, and the last of its links in `use_positions` it has consumed.
-    var settling: ?struct { use: u32, first: usize, consumed: collections.OptionalU32 } = null;
+    var settling: ?struct { use: u32, first: usize, consumed: collections.OptionalU32, repeated_start: usize, next_repeated: usize } = null;
     const settling_before = self.settling_use;
     defer self.settling_use = settling_before;
     // The queue positions of each use's relations, indexed the first time a
@@ -63502,7 +64221,21 @@ fn resumeStaticDispatchDrain(
     }
     var indexed_to: usize = drain.index;
     while (true) {
-        const entry_index: usize = if (settling) |*active| pick: {
+        const entry_index: usize = if (self.selection_units.items.len > drain.units_start) pick: {
+            const position = try self.nextUnitEntry(env, drain) orelse continue;
+            const entry = env.deferred_static_dispatch_constraints.items()[position];
+            if (settling) |active| {
+                self.excludeOtherEntryUses(entry, active.use);
+            } else if (try self.beginDeferredEntryUse(entry, env)) |begin| switch (begin) {
+                .skip => continue,
+                .process => {},
+                .settle => |use_idx| {
+                    settling = .{ .use = use_idx, .first = position, .consumed = .none, .repeated_start = self.repeated_selections.items.len, .next_repeated = self.repeated_selections.items.len };
+                    self.settling_use = use_idx;
+                },
+            };
+            break :pick position;
+        } else if (settling) |*active| pick: {
             const entries = env.deferred_static_dispatch_constraints.items();
             if (indexed_to <= active.first) indexed_to = active.first + 1;
             while (indexed_to < entries.len) : (indexed_to += 1) {
@@ -63516,13 +64249,19 @@ fn resumeStaticDispatchDrain(
                 self.excludeOtherEntryUses(entries[position], active.use);
                 break :pick position;
             }
+            if (try self.takeRepeatedSelection(env, drain, &active.next_repeated)) |repeated| break :pick repeated;
+            self.repeated_selections.shrinkRetainingCapacity(active.repeated_start);
             try self.finishUseSettling(active.use);
             settling = null;
             self.settling_use = settling_before;
             continue;
         } else pick: {
-            if (drain.index >= env.deferred_static_dispatch_constraints.items().len and
-                !try self.releaseHeldDispatchSelection(env, drain)) break;
+            if (drain.index >= env.deferred_static_dispatch_constraints.items().len) {
+                if (try self.takeRepeatedSelection(env, drain, &drain.next_repeated)) |repeated| break :pick repeated;
+                self.repeated_selections.shrinkRetainingCapacity(drain.repeated_start);
+                drain.next_repeated = drain.repeated_start;
+                if (!try self.releaseHeldDispatchSelection(env, drain)) break;
+            }
             const index = drain.index;
             drain.index += 1;
             if (self.use_settled_entries.count() != 0 and self.use_settled_entries.remove(index)) continue;
@@ -63530,7 +64269,7 @@ fn resumeStaticDispatchDrain(
                 .skip => continue,
                 .process => {},
                 .settle => |use_idx| {
-                    settling = .{ .use = use_idx, .first = index, .consumed = .none };
+                    settling = .{ .use = use_idx, .first = index, .consumed = .none, .repeated_start = self.repeated_selections.items.len, .next_repeated = self.repeated_selections.items.len };
                     self.settling_use = use_idx;
                 },
             };
@@ -63561,7 +64300,6 @@ fn resumeStaticDispatchDrain(
         self.scratch_deferred_static_dispatch_constraints.sliceFromStart(scratch_deferred_top),
     );
     self.scratch_deferred_static_dispatch_constraints.clearFrom(scratch_deferred_top);
-    removeReleasedDispatchSelections(env, drain);
     if (!self.commit_probe_active) {
         try self.extendCleanDeferredPrefix(env, start);
         try self.extendParkedPrefix(env);
@@ -63607,32 +64345,10 @@ inline fn processDeferredDispatchEntry(
         enclosing.clearRetainingCapacity();
         self.enclosing_var_ranks_pool.append(self.gpa, enclosing) catch enclosing.deinit(self.gpa);
     }
-    drain.entry_selects_unsolved = drain.released_entry == entry_index;
-    drain.entry_is_held = false;
-    const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
+    drain.entry_waited = drain.released_entry == entry_index or drain.repeated_entry == entry_index;
     const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &enclosing);
-    if (drain.entry_is_held) try self.holdDeferredDispatchEntry(env, env.deferred_static_dispatch_constraints.items()[entry_index], retained_top);
     if (enclosing.items.len != 0) try self.restoreEnclosingVarRanks(enclosing.items, env);
     return outcome;
-}
-
-/// Hold `entry` back as the one live copy of its relations: processing it
-/// again also decides whatever else it was retained for.
-fn holdDeferredDispatchEntry(self: *Self, env: *Env, entry: DeferredConstraintCheck, retained_top: u32) Allocator.Error!void {
-    const scratch = &self.scratch_deferred_static_dispatch_constraints;
-    var kept = retained_top;
-    for (scratch.sliceFromStart(retained_top)) |retained| {
-        if (sameDeferredDispatchRelation(entry, retained)) continue;
-        scratch.items.items[kept] = retained;
-        kept += 1;
-    }
-    scratch.clearFrom(kept);
-    var held = entry;
-    held.retained = .none;
-    held.waiting_on_target_def = false;
-    held.waiting_on_repeated_state = false;
-    held.waiting_on_plain_decision = false;
-    try env.held_selections.append(self.gpa, held);
 }
 
 /// Every non-generalized variable reachable from a relation of `entry` whose
@@ -63747,6 +64463,7 @@ inline fn processDeferredDispatchEntryRelations(
         self.instantiation_is_immediate_callee = instantiation_is_immediate_callee_before;
         self.instantiation_source_expr = instantiation_source_before;
     }
+    var rest_of_entry: ?DeferredConstraintCheck = null;
     const retained_top = self.scratch_deferred_static_dispatch_constraints.top();
     const scheme_owned_codecs_top = self.scratch_scheme_owned_codec_fns.items.len;
     defer self.scratch_scheme_owned_codec_fns.shrinkRetainingCapacity(scheme_owned_codecs_top);
@@ -64059,7 +64776,17 @@ inline fn processDeferredDispatchEntryRelations(
                     region,
                     failure_expr,
                     .{ .deferred = deferred_constraint, .retained_top = retained_top, .drain = drain },
-                )) orelse continue;
+                )) orelse {
+                    if (!drain.entry_is_held) continue;
+                    // The held relation waits on its own, so the entry ends
+                    // before it and the relations after it are queued again.
+                    drain.entry_is_held = false;
+                    rest_of_entry = deferredEntryPart(deferred_constraint, constraint_i + 1, constraints_len);
+                    deferred_constraint = deferredEntryPart(deferred_constraint, 0, constraint_i);
+                    break :dispatch_resolution;
+                };
+                const opened_unit = drain.opened_unit;
+                drain.opened_unit = null;
 
                 // A `where` requirement's result rows are opened per use, so
                 // the requiring body may use them at a wider union. A hosted
@@ -64164,6 +64891,11 @@ inline fn processDeferredDispatchEntryRelations(
                         }
                         try self.recordSuccessfulStaticDispatch(constraint);
                         if (self.dispatch_replay_candidates.count() != 0) try self.recordDispatchReplaySource(constraint.fn_var);
+                        if (opened_unit) |opened| {
+                            // A relation that waited is its entry's only one.
+                            std.debug.assert(constraints_len == 1);
+                            try self.beginSelectionUnit(env, drain, opened.answer, constraint, opened.receiver_var, opened.binding, opened.first, opened.pool_start);
+                        }
                     },
                     .suppressed_by_error, .problem, .mismatch => {
                         if (fn_result == .mismatch and receiver_default_decided) {
@@ -64292,9 +65024,13 @@ inline fn processDeferredDispatchEntryRelations(
     }
     try self.leaveDeferredEntryConstraints(env, &ownership);
 
-    // An entry held back has yet to select a target, so it has consumed none
-    // of its relations.
-    if (!drain.entry_is_held and !self.deferredDispatchRelationWasRetained(deferred_constraint, retained_top)) {
+    if (rest_of_entry) |rest| if (rest.constraints.len() != 0) {
+        self.passOnDeferredEntryFailureExpr(env, &ownership);
+        _ = try env.deferred_static_dispatch_constraints.append(self.gpa, rest);
+        ownership.children_start = env.deferred_static_dispatch_constraints.items().len;
+    };
+
+    if (!self.deferredDispatchRelationWasRetained(deferred_constraint, retained_top)) {
         try self.recordSettledDeferredDispatchRelation(
             deferred_constraint,
             self.scratch_scheme_owned_codec_fns.items[scheme_owned_codecs_top..],

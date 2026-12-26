@@ -364,3 +364,117 @@ test "a module whose methods a late recursion judgment rejects publishes when ch
         if (case[1]) try env.assertNoErrors() else try env.assertOneTypeError("Recursive Dispatch");
     }
 }
+
+/// What the methods of one layer return, and so what a call to the next
+/// layer has to wait for before its result's type is known.
+const LayerResult = enum {
+    /// A string literal in every method.
+    literal,
+    /// A `Str` that only the last layer's methods name.
+    last_layer,
+    /// A string literal that only the last layer's methods hold.
+    last_layer_literal,
+    /// A `U64`, which each call converts to a `Str`.
+    converted,
+    /// A list whose element type each call shares with its result.
+    list,
+    /// A list whose element type nothing ever decides.
+    undecided_list,
+};
+
+/// The method targets checking selects for `depth` layers of two unannotated
+/// methods that each use both calls to the next layer only as receivers and
+/// arguments of further calls, so each call's result type is a new unknown.
+fn receiverLayerSelections(depth: usize, result: LayerResult) TestEnv.TestEnvError!usize {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("T := [T].{\n    s : T -> Str\n    s = |_| \"x\"\n");
+    for (0..depth) |layer| {
+        for ("ab") |side| {
+            const next = layer + 1;
+            if (next == depth) {
+                try w.print("    {c}{d} = {s}\n", .{ side, layer, switch (result) {
+                    .literal, .last_layer_literal => "|_, _| \"z\"",
+                    .last_layer => "|t, _| t.s()",
+                    .converted => "|_, n| n",
+                    .list, .undecided_list => "|_, _| []",
+                } });
+                continue;
+            }
+            try w.print("    {c}{d} = |t, n| ", .{ side, layer });
+            switch (result) {
+                .literal => try w.print("if n == 0 \"x\" else t.a{d}(n - 1).concat(t.b{d}(n - 1))\n", .{ next, next }),
+                .last_layer, .last_layer_literal => try w.print("t.a{d}(n - 1).concat(t.b{d}(n - 1))\n", .{ next, next }),
+                .converted => try w.print("t.a{d}(n).to_str().concat(t.b{d}(n).to_str()).count_utf8_bytes()\n", .{ next, next }),
+                .list => try w.print("if n == 0 [] else t.a{d}(n - 1).concat(t.b{d}(n - 1))\n", .{ next, next }),
+                .undecided_list => try w.print("if t.a{d}(n - 1).len() == t.b{d}(n - 1).len() [] else []\n", .{ next, next }),
+            }
+        }
+    }
+    try w.writeAll("}\n\n");
+    try w.writeAll(switch (result) {
+        .literal, .last_layer, .last_layer_literal => "result : Str\nresult = T.T.a0(2)\n",
+        .converted => "result : U64\nresult = T.T.a0(2.U64)\n",
+        .list => "result : List(Str)\nresult = T.T.a0(2)\n",
+        .undecided_list => "result : U64\nresult = T.T.a0(2).len()\n",
+    });
+
+    var env = try TestEnv.initOpen("Test", source.written());
+    defer env.deinit();
+    try env.assertNoErrors();
+    return env.checker.dispatch_target_instantiations.items.len;
+}
+
+test "calls whose results are only receivers select targets in proportion to the calls" {
+    for (std.enums.values(LayerResult)) |result| {
+        const shallow = try receiverLayerSelections(4, result);
+        const deep = try receiverLayerSelections(8, result);
+        // Twice the layers make twice the calls.
+        if (deep > 4 * shallow) std.debug.print("{t}: 4 layers select {d}, 8 layers {d}\n", .{ result, shallow, deep });
+        try std.testing.expect(deep <= 4 * shallow);
+    }
+}
+
+/// The method targets checking selects, and the errors it reports, for
+/// `method_count` unannotated methods that each call every other one and use
+/// each result only as a receiver or an argument, which no selection decides.
+fn undeterminedCliqueWork(method_count: usize) TestEnv.TestEnvError!struct { selections: usize, problems: usize } {
+    var source = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("T := [T].{\n");
+    for (0..method_count) |method| {
+        try w.print("    m{d} = |t, n| if n == 0 \"x\" else ", .{method});
+        var open: usize = 0;
+        for (0..method_count) |callee| {
+            if (callee == method) continue;
+            if (open != 0) try w.writeAll(".concat(");
+            try w.print("t.m{d}(n - 1)", .{callee});
+            open += 1;
+        }
+        try w.splatByteAll(')', open - 1);
+        try w.writeAll("\n");
+    }
+    try w.writeAll("}\n\nresult : Str\nresult = T.T.m0(2)\n");
+
+    var env = try TestEnv.initOpen("Test", source.written());
+    defer env.deinit();
+    for (env.checker.problems.problems.items) |problem| {
+        try std.testing.expect(problem == .static_dispatch and problem.static_dispatch == .recursive_dispatch);
+    }
+    return .{ .selections = env.checker.dispatch_target_instantiations.items.len, .problems = env.checker.problems.len() };
+}
+
+test "methods that call each other with undetermined results are rejected in work proportional to their calls" {
+    const small = try undeterminedCliqueWork(3);
+    const large = try undeterminedCliqueWork(4);
+    try std.testing.expect(small.problems > 0 and large.problems > 0);
+    // Four methods make twice the calls of three, and each call is one error
+    // at most.
+    if (large.selections > 6 * small.selections or large.problems > 12) {
+        std.debug.print("3 methods: {any}; 4 methods: {any}\n", .{ small, large });
+    }
+    try std.testing.expect(large.selections <= 6 * small.selections);
+    try std.testing.expect(large.problems <= 12);
+}
