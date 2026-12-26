@@ -32115,8 +32115,17 @@ second unit. The field-take rules remain responsible for proving the complete
 field or tag-payload read; restitution never guesses aggregate structure.
 For a partial committed struct field, the initial closed capability additionally
 requires the field-read binding's only operand read to be that direct call,
-and the read to stand for no reread (Field Takes From Dying Aggregates).
-Dismantle analysis records `(call statement, argument position) -> (root,
+the read to stand for no reread (Field Takes From Dying Aggregates), and the
+binding to have exactly one definition, because a binding that another path
+defines can reach the call holding a value that is not the field's.
+While solving a container, a receipt ends the field's observations at the
+edges that restore it, so a read before the call can be the field's last. That
+holds only if the receipt's own read takes the field. When it does not, for
+example because another read between it and the call observes the field, the
+receipt's read retains, the call has nothing to return to the container, and
+the container is solved again without that receipt. A round only declines more
+receipts, representatives or views, so this terminates. Dismantle analysis
+records `(call statement, argument position) -> (root,
 field identity, refinement switch)` as explicit producer data. The caller ARC
 solver consumes that record together with the exact call-entry state. When the
 aggregate resource is still present as a residual shell, a restituting edge
