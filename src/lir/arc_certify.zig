@@ -2925,12 +2925,11 @@ const Certifier = struct {
     /// nothing consumes stays in the balance and claims, where the leak check
     /// finds it.
     ///
-    /// A whole-move site
-    /// raises the fields its container keeps this way, so the receiver takes
-    /// the container's original unit and the container keeps a unit missing
-    /// exactly the fields it gives up, which is the state an incref of the
-    /// whole container followed by a residual release of those fields
-    /// reaches.
+    /// A whole-move site raises the fields its container keeps this way, so
+    /// the receiver takes the container's original unit and the container
+    /// keeps a unit missing exactly the fields it gives up, which is the
+    /// state an incref of the whole container followed by a residual release
+    /// of those fields reaches.
     fn supplyContainerUnit(self: *Certifier, state: *State, value: ValueId, count: u32) CertifyError!void {
         const origin = self.values.items[value].origin;
         if (count != 1) return self.fail("supply incref of local {d} raised {d} units", .{ @backingInt(origin), count });
@@ -3000,10 +2999,9 @@ const Certifier = struct {
     }
 
     /// Claims the fields `claim` of `container`, whose refcounted fields are
-    /// `required`, some of which an earlier claim already took from one of
-    /// its units:
-    /// each field is taken from the first unit that still holds it, so it
-    /// joins the first claim layer missing it (`RepeatClaims`). Declines,
+    /// `required`, when earlier claims already took fields from one of its
+    /// units: each field is taken from the first unit that still holds it, so
+    /// it joins the first claim layer missing it (`RepeatClaims`). Declines,
     /// changing nothing, when some field would need more units than the
     /// container holds: every unit has already given it away.
     fn claimRepeatedFields(
