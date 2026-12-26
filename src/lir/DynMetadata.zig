@@ -46,13 +46,34 @@ pub fn clearRetainingCapacity(self: *Self) void {
 
 /// List the metadata of `id`, which has some only if it is a dynamic local.
 pub fn note(self: *Self, allocator: Allocator, store: *const LirStore, id: LocalId) Allocator.Error!void {
+    _ = try self.noteShape(allocator, store, id);
+}
+
+/// `note`, and the descriptor of each field of a dynamic record or tuple,
+/// which ARC names when it retains or releases that field alone. A pass that
+/// runs before ARC keeps the definitions of these too. One inventory is
+/// filled either by this or by `note`, since each shape is listed once.
+pub fn noteBeforeArc(self: *Self, allocator: Allocator, store: *const LirStore, id: LocalId) Allocator.Error!void {
+    const shape = try self.noteShape(allocator, store, id) orelse return;
+    try self.putSpan(allocator, store, shape.descriptors);
+}
+
+/// List what a backend reads through `id`, and return its shape if this is
+/// the first local noted with it.
+fn noteShape(self: *Self, allocator: Allocator, store: *const LirStore, id: LocalId) Allocator.Error!?LIR.ProductShape {
     const local = store.getLocal(id);
-    const dyn = local.dyn orelse return;
+    const dyn = local.dyn orelse return null;
     try self.locals.put(allocator, dyn.desc, {});
-    if (local.product == .none) return;
-    if ((try self.shapes.getOrPut(allocator, local.product)).found_existing) return;
-    const positions = store.getLocalSpan(store.stmtRow(local.product).positions);
-    for (0..positions.len) |index| try self.locals.put(allocator, GuardedList.at(positions, index), {});
+    if (local.product == .none) return null;
+    if ((try self.shapes.getOrPut(allocator, local.product)).found_existing) return null;
+    const shape = store.stmtRow(local.product);
+    try self.putSpan(allocator, store, shape.positions);
+    return shape;
+}
+
+fn putSpan(self: *Self, allocator: Allocator, store: *const LirStore, span: LIR.LocalSpan) Allocator.Error!void {
+    const locals = store.getLocalSpan(span);
+    for (0..locals.len) |index| try self.locals.put(allocator, GuardedList.at(locals, index), {});
 }
 
 /// Whether `id` is metadata of a noted local.
@@ -67,11 +88,12 @@ test "each metadata local is listed once, in the order it is noted" {
     const closed = try store.addLocal(.{ .layout_idx = .str });
     const desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
     const rest = try store.addLocal(.{ .layout_idx = .opaque_ptr });
+    const field_desc = try store.addLocal(.{ .layout_idx = .opaque_ptr });
     const position = try store.addLocal(.{ .layout_idx = .u32 });
     const shape = try store.addStmtRow(LIR.ProductShape, .{
         .layouts = .empty(),
         .slots = .empty(),
-        .descriptors = try store.addLocalSpan(&.{ desc, rest }),
+        .descriptors = try store.addLocalSpan(&.{ field_desc, rest }),
         .positions = try store.addLocalSpan(&.{ position, rest }),
     });
     const first = try store.addLocal(.{ .layout_idx = .str, .dyn = .{ .desc = desc, .storage = .param }, .product = shape });
@@ -83,6 +105,9 @@ test "each metadata local is listed once, in the order it is noted" {
     for ([_]LocalId{ desc, position, rest }) |local| try std.testing.expectEqual(local, listed.next().?);
     try std.testing.expect(listed.next() == null);
     try std.testing.expect(!metadata.contains(closed) and !metadata.contains(first));
+    try std.testing.expect(!metadata.contains(field_desc));
     metadata.clearRetainingCapacity();
     try std.testing.expect(!metadata.contains(desc));
+    try metadata.noteBeforeArc(gpa, &store, first);
+    for ([_]LocalId{ desc, position, rest, field_desc }) |local| try std.testing.expect(metadata.contains(local));
 }

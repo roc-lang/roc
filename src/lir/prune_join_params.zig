@@ -31,7 +31,7 @@
 //!
 //! A parameter is never removed when anything reads it outside an operand
 //! position: a join's retained or maybe-uninitialized lists, or another
-//! local's metadata (`tryForEachMetadataLocal`), which also keeps a
+//! dynamic local's metadata (`DynMetadata.noteBeforeArc`), which also keeps a
 //! definition. A procedure argument that is also a join parameter is defined by
 //! the call as well as by its writes, so it is never removed either.
 
@@ -39,6 +39,7 @@ const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
 const BodyClone = @import("body_clone.zig");
+const DynMetadata = @import("DynMetadata.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -74,6 +75,8 @@ const Pass = struct {
     pinned: LocalSet,
     /// Locals read somewhere other than an operand position.
     observed: LocalSet,
+    /// Locals every use of a dynamic local reads.
+    metadata: DynMetadata = .empty,
     /// Each defined local's defining statement when it has exactly one
     /// definition and that statement is pure, else null.
     defs: collections.DenseMap(LocalId, collections.OptionalId(CFStmtId)),
@@ -121,6 +124,7 @@ const Pass = struct {
         self.params.deinit();
         self.pinned.deinit();
         self.observed.deinit();
+        self.metadata.deinit(self.allocator);
         self.defs.deinit();
         self.orphans.deinit(self.allocator);
         self.dead.deinit(self.allocator);
@@ -139,6 +143,7 @@ const Pass = struct {
         self.params.clearRetainingCapacity();
         self.pinned.clearRetainingCapacity();
         self.observed.clearRetainingCapacity();
+        self.metadata.clearRetainingCapacity();
         self.defs.clearRetainingCapacity();
         self.orphans.clearRetainingCapacity();
         self.dead.clearRetainingCapacity();
@@ -208,12 +213,12 @@ const Pass = struct {
         }
 
         if (self.params.count() == 0) return false;
-        // A local's metadata names are read wherever the local is, so a
+        // A dynamic local's metadata is read wherever the local is, so a
         // descriptor no operand reads still keeps its definition. Every local
-        // is an argument or has a definition, where `DefCollector` observes
-        // its metadata.
-        for (0..args.len) |index| try tryForEachMetadataLocal(store, GuardedList.at(args, index), self, Pass.observe);
-        if (proc.dyn_result.get()) |result| try tryForEachMetadataLocal(store, result, self, Pass.observe);
+        // is an argument, the result, or has a definition, where
+        // `DefCollector` notes it.
+        for (0..args.len) |index| try self.metadata.noteBeforeArc(self.allocator, store, GuardedList.at(args, index));
+        if (proc.dyn_result.get()) |result| try self.metadata.noteBeforeArc(self.allocator, store, result);
         for (self.stmts.items) |stmt_id| {
             var defs: DefCollector = .{ .pass = self, .stmt = stmt_id };
             try BodyClone.tryForEachStmtDef(store, store.getCFStmt(stmt_id), &defs, DefCollector.note);
@@ -264,7 +269,7 @@ const Pass = struct {
     }
 
     fn markDead(self: *Pass, local: LocalId) Allocator.Error!void {
-        if (self.observed.contains(local) or self.params.contains(local)) return;
+        if (self.isObserved(local) or self.params.contains(local)) return;
         const def_id = (self.defs.get(local) orelse return).get() orelse return;
         try self.dead.append(self.allocator, def_id);
         try BodyClone.tryForEachStmtRead(self.store, self.store.getCFStmt(def_id), self, Pass.noteOrphan);
@@ -273,7 +278,7 @@ const Pass = struct {
     /// Record `param` for removal unless a read outside an operand position
     /// or a definition other than a write keeps it.
     fn qualify(self: *Pass, param: LocalId) Allocator.Error!void {
-        if (self.pinned.contains(param)) return;
+        if (self.pinned.contains(param) or self.metadata.contains(param)) return;
         if ((try self.pruned.getOrPut(param)).found_existing) return;
         try self.qualified.append(self.allocator, param);
     }
@@ -302,7 +307,7 @@ const Pass = struct {
                 try self.qualify(local);
                 continue;
             }
-            if (self.observed.contains(local)) continue;
+            if (self.isObserved(local)) continue;
             const def_id = (self.defs.get(local) orelse continue).get() orelse continue;
             const def = store.getCFStmt(def_id);
             try self.deleted.put(def_id, pureNext(def).?);
@@ -345,9 +350,8 @@ const Pass = struct {
         }
     }
 
-    fn observe(self: *Pass, local: LocalId) Allocator.Error!void {
-        try self.pinned.put(local, {});
-        try self.observed.put(local, {});
+    fn isObserved(self: *const Pass, local: LocalId) bool {
+        return self.observed.contains(local) or self.metadata.contains(local);
     }
 
     fn pinDefinition(self: *Pass, local: LocalId) Allocator.Error!void {
@@ -355,8 +359,8 @@ const Pass = struct {
     }
 };
 
-/// Records each local's defining statement in `Pass.defs`, and observes the
-/// locals its metadata names.
+/// Records each local's defining statement in `Pass.defs`, and notes its
+/// metadata.
 const DefCollector = struct {
     pass: *Pass,
     stmt: CFStmtId,
@@ -368,31 +372,10 @@ const DefCollector = struct {
         } else {
             const stmt = self.pass.store.getCFStmt(self.stmt);
             entry.value_ptr.* = if (pureNext(stmt) != null and !self.pass.readCanFail(stmt)) .some(self.stmt) else .none;
-            try tryForEachMetadataLocal(self.pass.store, local, self.pass, Pass.observe);
+            try self.pass.metadata.noteBeforeArc(self.pass.allocator, self.pass.store, local);
         }
     }
 };
-
-/// Calls `f` with each local `local`'s metadata names: its descriptor when
-/// it is dynamic, and its product shape's descriptors and positions. Those
-/// locals are read wherever `local` is used, by statements, ARC, and the
-/// backends, though no operand names them.
-pub fn tryForEachMetadataLocal(
-    store: *const LirStore,
-    local: LocalId,
-    ctx: anytype,
-    comptime f: fn (@TypeOf(ctx), LocalId) Allocator.Error!void,
-) Allocator.Error!void {
-    const info = store.getLocal(local);
-    if (info.dyn) |dyn| try f(ctx, dyn.desc);
-    if (info.product != .none) {
-        const shape = store.stmtRow(info.product);
-        for ([_]LIR.LocalSpan{ shape.descriptors, shape.positions }) |span| {
-            const locals = store.getLocalSpan(span);
-            for (0..locals.len) |index| try f(ctx, GuardedList.at(locals, index));
-        }
-    }
-}
 
 /// A read of a compile-time value whose evaluation can fail: the
 /// compile-time value guards turn it into a crash when it did, so it is a

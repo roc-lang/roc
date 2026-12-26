@@ -26,8 +26,8 @@
 //! which makes it live only once the parameter at that position is. A live
 //! parameter makes the argument every call passes at its position live. A
 //! parameter something defines (a self-tail-call join that reuses it), or
-//! names as an erased-call marker, is live, and so is every local another
-//! local's metadata names (`PruneJoinParams.tryForEachMetadataLocal`). The
+//! names as an erased-call marker, is live, and so is every dynamic
+//! local's metadata (`DynMetadata.noteBeforeArc`). The
 //! callers of every procedure that loses a parameter are examined too, until
 //! the examined bodies settle. Then every parameter that is not live is
 //! removed, together with each call's argument at its position, and every examined
@@ -38,6 +38,7 @@ const std = @import("std");
 const collections = @import("collections");
 const core = @import("lir_core");
 const BodyClone = @import("body_clone.zig");
+const DynMetadata = @import("DynMetadata.zig");
 const PruneJoinParams = @import("prune_join_params.zig");
 
 const LIR = core.LIR;
@@ -263,11 +264,13 @@ const Pass = struct {
             if (proc.erased_reuse_arg.get()) |marker| try self.markLive(marker);
             if (proc.erased_capture_arg.get()) |marker| try self.markLive(marker);
         }
-        // A local's metadata names are read wherever the local is, by
-        // statements, ARC, and the backends, though no operand names them.
-        for (0..store.localCount()) |index| {
-            try PruneJoinParams.tryForEachMetadataLocal(store, @fromBackingInt(@intCast(index)), self, Pass.markLive);
-        }
+        // A dynamic local's metadata is read wherever the local is, by
+        // statements, ARC, and the backends, though no operand names it.
+        var metadata: DynMetadata = .empty;
+        defer metadata.deinit(self.allocator);
+        for (0..store.localCount()) |index| try metadata.noteBeforeArc(self.allocator, store, @fromBackingInt(@intCast(index)));
+        var read = metadata.locals.constKeyIterator();
+        while (read.next()) |local| try self.markLive(local);
         return true;
     }
 
