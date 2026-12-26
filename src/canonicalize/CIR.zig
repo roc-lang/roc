@@ -791,7 +791,7 @@ pub const IntValue = struct {
 pub const ExpectKind = enum(u32) {
     /// `expect`: a pure condition.
     pure,
-    /// `expect!`: an effectful condition, a top-level statement only.
+    /// `expect!`: an effectful condition, valid only as a top-level statement.
     effectful,
 };
 

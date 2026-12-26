@@ -121,3 +121,22 @@ test "issue 14170: a local function in a value cycle found through a method is n
         });
     }
 }
+
+test "issue 14170: expect! that runs effects in a function body gets only the top-level error" {
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        try expectLowersToLirWithOptions(
+            \\main! = |_args| {
+            \\    expect! {
+            \\        echo!("hi")
+            \\        1 + 1 == 2
+            \\    }
+            \\    Ok({})
+            \\}
+        , .{
+            .allow_user_errors = true,
+            .expected_report_title = "Effectful Expect Not At Top Level",
+            .expected_report_count = 1,
+            .specialization_strategy = strategy,
+        });
+    }
+}

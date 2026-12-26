@@ -18,6 +18,9 @@ pub const DeclaredTypeKind = enum(u8) {
     @"opaque",
     where_alias,
     nominal,
+    /// The body of a nominal or opaque declaration, as opposed to its header,
+    /// where a bare underscore would be a type parameter.
+    nominal_backing,
 
     /// The headline of an underscore diagnostic for this declaration.
     pub fn underscoreHeadline(self: DeclaredTypeKind) []const u8 {
@@ -26,6 +29,7 @@ pub const DeclaredTypeKind = enum(u8) {
             .where_alias => "Underscores are not allowed in where alias declarations.",
             .@"opaque" => "A bare underscore is not allowed in opaque type declarations.",
             .nominal => "A bare underscore is not allowed in nominal type declarations.",
+            .nominal_backing => "Underscores are not allowed in nominal type declarations.",
         };
     }
 
@@ -34,7 +38,7 @@ pub const DeclaredTypeKind = enum(u8) {
         return switch (self) {
             .alias, .where_alias => "Underscore In Type Alias",
             .@"opaque" => "Underscore In Opaque Type",
-            .nominal => "Underscore In Nominal Type",
+            .nominal, .nominal_backing => "Underscore In Nominal Type",
         };
     }
 };
