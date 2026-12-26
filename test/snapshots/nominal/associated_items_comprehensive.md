@@ -443,6 +443,7 @@ NAME NOT IN SCOPE - associated_items_comprehensive.md:361:17:361:26
 NAME NOT IN SCOPE - associated_items_comprehensive.md:372:28:372:35
 NAME NOT IN SCOPE - associated_items_comprehensive.md:387:31:387:39
 NAME NOT IN SCOPE - associated_items_comprehensive.md:401:27:401:40
+TYPE SHADOWED - associated_items_comprehensive.md:408:5:419:6
 NAME NOT IN SCOPE - associated_items_comprehensive.md:423:25:423:33
 NAME NOT IN SCOPE - associated_items_comprehensive.md:428:15:428:24
 NAME NOT IN SCOPE - associated_items_comprehensive.md:429:14:429:21
@@ -518,6 +519,27 @@ NAME NOT IN SCOPE - associated_items_comprehensive.md:431:15:431:28
 			(line-break)
 			(line-break)
 			(source-region (file "associated_items_comprehensive.md") (start 401 27) (end 401 40) (annotation error) (line-text "    badGrandchildAccess = grandchildVal  # ERROR: 'grandchildVal' not in scope"))))
+	(report
+		(severity warning)
+		(title "Type Shadowed")
+		(region (start 408 5) (end 419 6))
+		(headline
+			(text "The type ")
+			(annotated symbol-unqualified "Level1")
+			(text " shadows a type from an outer scope."))
+		(document
+			(reflow "This may make the outer type inaccessible in this scope.")
+			(line-break)
+			(source-region (file "associated_items_comprehensive.md") (start 408 5) (end 419 6) (annotation warning) (line-text "    Level1 := [ERR15].{\n        Level2 := [ERR16].{\n            Level3 := [ERR17].{\n                # This works - outerSibling is in an ancestor scope\n                goodAccess = outerSibling  # OK - ancestor scope\n            }\n        }\n\n        OtherBranch := [ERR18].{\n            otherVal = 77\n        }\n    }"))
+			(line-break)
+			(text "The outer type was declared in ")
+			(source-location
+				(file "associated_items_comprehensive.md")
+				(line 93)
+				(column 1))
+			(text ".")
+			(line-break)
+			(source-region (file "associated_items_comprehensive.md") (start 93 1) (end 103 2) (annotation dim) (line-text "Level1 := [M].{\n    val1 = 10\n\n    Level2 := [N].{\n        val2 = 20\n\n        Level3 := [O].{\n            val3 = 30\n        }\n    }\n}"))))
 	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")

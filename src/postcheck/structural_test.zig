@@ -1353,7 +1353,12 @@ test "Monotype returns consume the active specialization return cell" {
     );
     try expectContains(lower_source, "self.current_return_target = .{ .lambda = lambda_id, .cell = body_ret_cell, .output = return_output }");
     try expectContains(lower_return, "task.lambda != target.lambda");
-    try expectContains(lower_return, "requestLowerChild(self, task.expr, target.cell)");
+    // An ordinary return lowers at the active return cell unless its checked
+    // type is one the composed result only includes. The body, in both of its
+    // lowering paths, and the return decide that by the same rule.
+    try expectContains(lower_return, "try self.returnedValueOwnCell(task.expr, task.lambda, target.cell) orelse target.cell");
+    try expectContains(lower_source, "self.returnedValueOwnCell(ExprSite.read(checked_body), lambda_id, body_ret_cell)");
+    try expectContains(lower_source, "self.returnedValueOwnCell(checked_body, lambda_id, ret_cell)");
     // A return names its lambda's result, which the lambda settles once its
     // body has selected an output witness.
     try expectContains(lower_return, "task.target = target.output");
