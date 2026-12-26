@@ -41,6 +41,9 @@ scratch_idents: base.Scratch(base.Ident.Idx),
 scratch_nodes: std.ArrayList(Node.Idx),
 /// Worklist of `recordDestructuredValueNames`, kept with its capacity.
 destructured_patterns: std.ArrayList(AST.Pattern.Idx),
+/// Field labels of the record pattern `recordDestructuredValueNames` is
+/// visiting, kept with its capacity.
+destructured_field_labels: collections.DenseMap(base.Ident.Idx, void),
 /// Worklist of `recordTypeDependenciesFromAnnoWorklist`, kept with its capacity.
 type_dependency_pending: std.ArrayList(TypeDependencyWalkItem),
 /// Text of the import path being interned, kept with its capacity.
@@ -158,6 +161,7 @@ pub fn init(tokens: TokenizedBuffer, gpa: std.mem.Allocator) std.mem.Allocator.E
         .scratch_idents = scratch_idents,
         .scratch_nodes = .empty,
         .destructured_patterns = .empty,
+        .destructured_field_labels = .init(gpa),
         .type_dependency_pending = .empty,
         .import_path = .empty,
         .diagnostics = .empty,
@@ -172,6 +176,7 @@ pub fn deinit(parser: *Parser) void {
     parser.scratch_idents.deinit();
     parser.scratch_nodes.deinit(parser.gpa);
     parser.destructured_patterns.deinit(parser.gpa);
+    parser.destructured_field_labels.deinit();
     parser.type_dependency_pending.deinit(parser.gpa);
     parser.import_path.deinit(parser.gpa);
     parser.scope_pending_annos.deinit(parser.gpa);
@@ -766,6 +771,15 @@ fn recordValueDecl(
 /// the declaration declares, so that each resolves like a plainly named
 /// declaration when referenced ahead of it.
 ///
+/// Only names canonicalization binds are registered, because a reference to a
+/// registered name waits for its binder. Canonicalization reports and drops
+/// each of these, so none of them binds a name:
+/// - a record pattern field whose label an earlier field of the same pattern
+///   already has, with every name its sub-pattern contains
+/// - a list rest after the first rest of its list, and a rest outside a list
+/// - an `as` whose inner pattern is malformed, in parentheses or not
+/// - a string pattern capture directly after another capture
+///
 /// The walk is an explicit worklist (zero-recursion policy).
 fn recordDestructuredValueNames(
     self: *Parser,
@@ -780,12 +794,20 @@ fn recordDestructuredValueNames(
         switch (self.store.getPattern(pattern_idx)) {
             .ident => |p| try self.addDeclValueName(scope_idx, decl_idx, p.ident_tok),
             .as => |p| {
+                if (self.patternIsMalformed(p.pattern)) continue;
                 try self.addDeclValueName(scope_idx, decl_idx, p.name);
                 try pending.append(self.gpa, p.pattern);
             },
             .record => |p| {
+                const labels = &self.destructured_field_labels;
+                labels.clearRetainingCapacity();
                 for (self.store.patternRecordFieldSlice(p.fields)) |field_idx| {
                     const field = self.store.getPatternRecordField(field_idx);
+                    if (field.name) |name| {
+                        if (self.tok_buf.resolveIdentifier(name)) |label| {
+                            if ((try labels.getOrPut(label)).found_existing) continue;
+                        }
+                    }
                     if (field.value) |value| {
                         try pending.append(self.gpa, value);
                     } else if (field.name) |name| {
@@ -793,13 +815,23 @@ fn recordDestructuredValueNames(
                     }
                 }
             },
-            .list_rest => |p| {
-                if (p.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+            .list => |p| {
+                var has_rest = false;
+                for (self.store.patternSlice(p.patterns)) |item| {
+                    const item_pattern = self.store.getPattern(item);
+                    if (item_pattern != .list_rest) {
+                        try pending.append(self.gpa, item);
+                        continue;
+                    }
+                    if (has_rest) continue;
+                    has_rest = true;
+                    if (item_pattern.list_rest.name) |name| try self.addDeclValueName(scope_idx, decl_idx, name);
+                }
             },
             .tag => |p| {
                 for (self.store.patternSlice(p.args)) |arg| try pending.append(self.gpa, arg);
             },
-            inline .list, .tuple => |p| {
+            .tuple => |p| {
                 for (self.store.patternSlice(p.patterns)) |item| try pending.append(self.gpa, item);
             },
             .string => |p| {
@@ -816,6 +848,8 @@ fn recordDestructuredValueNames(
             // A `var` binder is rejected outside a block, where names are not
             // referenced ahead of their declaration, and alternatives are
             // rejected in a declaration pattern, so neither binds a name here.
+            // A rest reaches this switch only outside a list, where it is rejected.
+            .list_rest,
             .var_ident,
             .alternatives,
             .int,
@@ -828,6 +862,18 @@ fn recordDestructuredValueNames(
             => {},
         }
     }
+}
+
+/// Whether a pattern is malformed. Canonicalization reads a single pattern in
+/// parentheses, which parses as a tuple of one item, as that pattern.
+fn patternIsMalformed(self: *const Parser, root: AST.Pattern.Idx) bool {
+    var pattern = self.store.getPattern(root);
+    while (pattern == .tuple) {
+        const items = self.store.patternSlice(pattern.tuple.patterns);
+        if (items.len != 1) return false;
+        pattern = self.store.getPattern(items[0]);
+    }
+    return pattern == .malformed;
 }
 
 fn addDeclValueName(
