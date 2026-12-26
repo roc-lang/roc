@@ -32,6 +32,11 @@ pub const large_part_size = 1024;
 /// The number of refcounted pointers above which a part is large.
 pub const large_part_pointers = 8;
 
+/// The size, on a target with 8-byte pointers, of the smallest value that can
+/// hold two large parts: ones that are nothing but pointers. Every value this
+/// big stores its parts inside itself.
+const smallest_repeating_size = 2 * (large_part_pointers + 1) * 8;
+
 /// What the rule needs to know about each layout, computed once per layout.
 /// It holds for the committed layouts of one graph commit.
 pub const CaptureSlots = struct {
@@ -56,7 +61,7 @@ pub const CaptureSlots = struct {
 
     /// Whether a capture slot holding a value of layout `value` is boxed.
     pub fn boxes(self: *CaptureSlots, store: *const Store, value: Idx) Allocator.Error!bool {
-        if (!storesParts(store, value)) return false;
+        if (store.sizeAt(store.getLayout(value), .u64) < smallest_repeating_size) return false;
         if (self.parts.get(value)) |part| return part.repeats;
 
         // Each layout is computed after the ones it stores inside itself.

@@ -1181,8 +1181,7 @@ pub const Store = struct {
                     try sink.writeU32(@intCast(fields.len));
                     for (fields) |field| {
                         try sink.writeU32(field.index);
-                        try sink.writeByte(@intFromBool(field.is_padding));
-                        try sink.writeByte(@intFromBool(field.is_capture));
+                        try sink.writeByte(@as(u8, @intFromBool(field.is_padding)) | @as(u8, @intFromBool(field.is_capture)) << 1);
                         try sink.child(resolveNominalRef(graph, field.child));
                     }
                 },
