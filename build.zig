@@ -5034,6 +5034,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "build_options", .module = roc_modules.build_options },
                 .{ .name = "roc_target", .module = roc_modules.roc_target },
                 .{ .name = "vendor_llvm_ir", .module = roc_modules.vendor_llvm_ir },
+                .{ .name = "proc_record", .module = roc_modules.proc_record },
                 .{ .name = "boxy_runtime", .module = roc_modules.boxy_runtime },
             },
         }),
