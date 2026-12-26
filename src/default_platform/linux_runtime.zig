@@ -628,10 +628,9 @@ const output = runtime_shared.Output(struct {
 
     pub fn write(fd: i32, bytes: []const u8) runtime_shared.WriteResult(Errno) {
         const result = linux.write(fd, bytes.ptr, bytes.len);
-        return switch (linux.errno(result)) {
-            .SUCCESS => .{ .written = result },
-            else => |errno| .{ .failed = errno },
-        };
+        const errno = linux.errno(result);
+        if (errno != .SUCCESS) return .{ .failed = errno };
+        return .{ .written = result };
     }
 
     pub fn waitWritable(fd: i32) void {

@@ -95,12 +95,12 @@ pub fn Output(comptime os: type) type {
                         if (len == 0) return .IO;
                         remaining = remaining[len..];
                     },
-                    .failed => |errno| switch (errno) {
-                        .INTR => {},
+                    .failed => |errno| {
+                        if (errno == .INTR) continue;
+                        if (errno != .AGAIN) return errno;
                         // Stdout and stderr can be non-blocking without the
                         // program's doing: whoever shares the open file sets it.
-                        .AGAIN => os.waitWritable(fd),
-                        else => return errno,
+                        os.waitWritable(fd);
                     },
                 }
             }
@@ -110,17 +110,20 @@ pub fn Output(comptime os: type) type {
         /// The name of the `std.Io.File.Writer.Error` the interpreter reports
         /// for a write that failed with `errno`.
         fn writeErrorName(errno: os.Errno) []const u8 {
-            return switch (errno) {
-                .ACCES => "AccessDenied",
-                .BADF => "NotOpenForWriting",
-                .BUSY => "DeviceBusy",
-                .DQUOT => "DiskQuota",
-                .FBIG => "FileTooBig",
-                .IO => "InputOutput",
-                .NOSPC => "NoSpaceLeft",
-                .PERM => "PermissionDenied",
-                else => "Unexpected",
+            const names = [_]struct { os.Errno, []const u8 }{
+                .{ .ACCES, "AccessDenied" },
+                .{ .BADF, "NotOpenForWriting" },
+                .{ .BUSY, "DeviceBusy" },
+                .{ .DQUOT, "DiskQuota" },
+                .{ .FBIG, "FileTooBig" },
+                .{ .IO, "InputOutput" },
+                .{ .NOSPC, "NoSpaceLeft" },
+                .{ .PERM, "PermissionDenied" },
             };
+            for (names) |entry| {
+                if (entry[0] == errno) return entry[1];
+            }
+            return "Unexpected";
         }
     };
 }
