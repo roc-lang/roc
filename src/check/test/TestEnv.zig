@@ -1117,15 +1117,19 @@ pub fn assertOneTypeProblemMsgContains(self: *TestEnv, expected_title: []const u
 
 /// Render the sole type problem, checking its title. The caller owns the text.
 pub fn allocOneTypeProblemMsg(self: *TestEnv, expected_title: []const u8) TestEnvError![]u8 {
-    try self.assertNoParseProblems();
-
     try testing.expectEqual(1, self.checker.problems.problems.items.len);
-    const problem = self.checker.problems.problems.items[0];
+    return self.allocTypeProblemMsgAt(0, expected_title);
+}
+
+/// Render the type problem at `index`, checking its title. The caller owns the
+/// text.
+pub fn allocTypeProblemMsgAt(self: *TestEnv, index: usize, expected_title: []const u8) TestEnvError![]u8 {
+    try self.assertNoParseProblems();
 
     var report_builder = try self.initReportBuilder();
     defer report_builder.deinit();
 
-    var report = try report_builder.build(problem);
+    var report = try report_builder.build(self.checker.problems.problems.items[index]);
     defer report.deinit();
 
     try testing.expectEqualStrings(expected_title, report.title);
