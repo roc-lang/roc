@@ -34413,7 +34413,13 @@ LIR lowerer records each emitted `assign_ref` target's provenance from it, and
 the resolution in `lir/erased_owner.zig` follows it. A LIR transform that
 rewrites the definitions on such a chain, as join scalarization does when it
 turns field reads into aliases, re-resolves the reuse sources of the procedures
-it changes with that resolution. Both lowerings record the closure as every
+it changes with that resolution. ARC solves which local holds each unit from the
+resolved sources, so nothing re-resolves them afterwards: a committed reread
+(Field Takes From Dying Aggregates) becomes an alias that can hold a unit of its
+own, and a call through it still transfers that unit. Certification therefore
+requires the closure and the reuse source to resolve to one root, not the reuse
+source to be that root, and its ownership ledger checks that the reuse source
+holds the unit a transfer moves. Both lowerings record the closure as every
 erased call's reuse source, resolved to the allocation's root after lowering,
 and mark `result_reuse` when the call's result type holds exactly one
 erased-callable slot (`.boxy`: `types.Converter.erasedResultSlots`: a function

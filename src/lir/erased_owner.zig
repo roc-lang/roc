@@ -8,9 +8,10 @@
 //! edges that preserve exact pointer representation (`core.ErasedOwnerEdge`,
 //! the same edge the lowerer records); a closure whose chain is
 //! redefined along the way has no single root and transfers its own unit.
-//! Debug LIR certification checks every owned erased call against this
-//! resolution, and a transform that rewrites the definitions on such a chain
-//! re-resolves its calls' reuse sources with it.
+//! A transform that rewrites the definitions on such a chain before ARC
+//! re-resolves its calls' reuse sources with it. Debug LIR certification
+//! checks that every erased call's closure and reuse source resolve to one
+//! root.
 
 const std = @import("std");
 const builtin = @import("builtin");

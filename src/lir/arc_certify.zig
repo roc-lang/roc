@@ -4475,10 +4475,16 @@ const Certifier = struct {
         }
     }
 
+    /// Every erased call's closure and reuse source denote one allocation: both
+    /// resolve to the same root. The reuse source need not be that root, because
+    /// a committed reread (design.md "Field Takes From Dying Aggregates") is an
+    /// alias that holds a unit of its own; the ledger walk checks which local
+    /// has the unit a transfer moves.
     fn certifyErasedCallOwnerUses(self: *Certifier) CertifyError!void {
         for (self.erased_call_owner_checks.items) |check| {
-            const expected = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
-            if (check.reuse_source == expected) continue;
+            const closure_root = self.erased_owners.reuseSource(self.store, self.layouts, check.closure);
+            const source_root = self.erased_owners.reuseSource(self.store, self.layouts, check.reuse_source);
+            if (closure_root == source_root) continue;
             self.current_stmt = check.stmt;
             return self.fail(
                 "erased call closure local {d} and reuse source local {d} do not denote the same allocation",
@@ -8972,6 +8978,63 @@ test "certify accepts erased call reuse from a transparent outer owner" {
     try f.certify();
 }
 
+/// Certify a procedure that calls its closure parameter through an alias and
+/// then calls the parameter itself, transferring a unit at each call. The
+/// alias holds a unit of its own only when `retained`.
+fn certifyAliasThenOwnerTransfers(f: *CertifyTest, retained: bool) !void {
+    const erased_callable = try f.layouts.insertErasedCallable();
+    const owner = try f.local(erased_callable);
+    const alias = try f.local(erased_callable);
+    const first = try f.local(erased_callable);
+    const result = try f.local(erased_callable);
+    const arg_plan = try f.store.internErasedCallArgsPlan(&f.layouts, &.{});
+    var next = try f.ret(result);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = result,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = owner,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(owner),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    next = try f.decrefStmt(first, erased_callable, next);
+    next = try f.store.addCFStmt(.{ .assign_call_erased = .{
+        .target = first,
+        .data = try f.store.addStmtRow(LIR.ErasedCallData, .{
+            .closure = alias,
+            .args = LIR.LocalSpan.empty(),
+            .arg_plan = arg_plan,
+            .reuse_closure = true,
+            .reuse_source = .some(alias),
+        }),
+        .next = next,
+    } }, .test_fixture);
+    if (retained) next = try f.increfStmt(alias, erased_callable, next);
+    const body = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = alias,
+        .op = .local(owner),
+        .next = next,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{owner}, body, erased_callable);
+    try f.certify();
+}
+
+test "certify accepts an erased call transferring an alias's own unit" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyAliasThenOwnerTransfers(&f, true);
+}
+
+test "certify rejects an erased call transferring a unit its alias does not hold" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyAliasThenOwnerTransfers(&f, false));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "do not denote the same allocation") == null);
+}
+
 test "erased owner resolution re-derives a reuse source that became an alias" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
@@ -9006,7 +9069,6 @@ test "erased owner resolution re-derives a reuse source that became an alias" {
         .next = closure_assign,
     } }, .test_fixture);
     const proc_id = try f.addProc(&.{owner}, body, erased_callable);
-    try testing.expectError(error.Certification, f.certify());
 
     var scratch = erased_owner.Scratch.init(f.allocator);
     defer scratch.deinit();
