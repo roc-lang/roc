@@ -4886,9 +4886,10 @@ declaration's or import's own region.
 
 An alias whose annotation resolves to the very type its name shadows, with its
 own parameters passed on unchanged, reports nothing: both names mean the same
-type, so the outer one is not hidden. This compares what the annotation
-resolved to, not its spelling: a declaration by its statement, and an import by
-the import and the path selected in it, since import targets are settled later.
+type, so the outer one is not hidden. This compares the declarations the two
+resolve to, not their spelling. When both are reached through imports, only the
+drain knows those declarations (with `import Color`, `Color` and `Color.Color`
+may be one type), so the deferred import worklist carries the question.
 
 The current-scope collision matrix is:
 
@@ -6226,6 +6227,9 @@ worklist is the complete record of what canonicalization deferred:
   ordinary external-definition identity in the module the mapping names;
 - the `map2` a record builder dispatches through when the builder's type comes
   from an import;
+- whether an alias for an imported type shadows the imported type of its own
+  name or only repeats it (the entry names the alias's annotation and the
+  shadowed type, and the drain reports the shadowing when they differ);
 - literal type suffixes, whose imported targets use the same qualified-name
   resolution as type annotations and retain the defining module identity when
   an exposed alias leads into another module. The suffix table records the
@@ -6269,8 +6273,8 @@ accessing node into the method call or field access.
 Diagnostics that only the imported module can settle—type or value not exposed,
 nested type not found under an exposed type, a use of a rejected or unresolvable
 import—are produced when the reference is drained. Source-local import
-diagnostics (module not imported, duplicate import, unused import, shadowing)
-stay in canonicalization.
+diagnostics (module not imported, duplicate import, unused import, and all
+other shadowing) stay in canonicalization.
 
 ### Resolution
 

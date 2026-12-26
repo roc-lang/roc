@@ -377,6 +377,55 @@ test "an alias that re-exports an imported type under its own name does not shad
         \\    Circle : Shapes.Circle
         \\}
     , &.{});
+    // An import's own name and the main type's path in it are one type.
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes
+        \\
+        \\Test := [].{
+        \\    Shapes : Shapes.Shapes
+        \\}
+    , &.{});
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes as Forms
+        \\
+        \\Test := [].{
+        \\    Forms : Forms.Shapes
+        \\}
+    , &.{});
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes
+        \\
+        \\f = || {
+        \\    Shapes : Shapes.Shapes
+        \\    x : Shapes
+        \\    x = Any
+        \\    x
+        \\}
+    , &.{});
+    const boxed =
+        \\Shapes(a) := [Any(a)].{
+        \\    Pair(b, c) := [Both(b, c)]
+        \\}
+    ;
+    try expectOnlyShadowedWithImport(boxed,
+        \\import Shapes exposing [Pair]
+        \\
+        \\Test := [].{
+        \\    Shapes(item) : Shapes.Shapes(item)
+        \\    Pair(a, b) : Shapes.Pair(a, b)
+        \\}
+    , &.{});
+    try expectOnlyShadowedWithImport(boxed,
+        \\import Shapes exposing [Pair]
+        \\
+        \\Test := [].{
+        \\    Shapes : Shapes.Shapes(U8)
+        \\    Pair(a, b) : Shapes.Pair(b, a)
+        \\}
+    , &.{
+        .{ .name = "Shapes", .line = 4, .original_line = 1 },
+        .{ .name = "Pair", .line = 5, .original_line = 1 },
+    });
     // An alias for a different type of the same import still shadows.
     try expectOnlyShadowedWithImport(shapes,
         \\import Shapes exposing [Circle]

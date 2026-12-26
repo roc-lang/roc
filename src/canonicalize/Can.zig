@@ -1247,6 +1247,8 @@ const DeferredRef = struct {
     exposed_item: ?CIR.ExposedItem.Idx = null,
     /// Whether a file import binds the file's raw bytes rather than its text.
     file_import_is_bytes: bool = false,
+    /// For a shadowed type, where its import is written.
+    shadowed_region: ?Region = null,
 };
 
 /// Append a deferred import reference to the env's worklist. The node it
@@ -1279,6 +1281,8 @@ fn pushDeferredRef(self: *Self, ref: DeferredRef) std.mem.Allocator.Error!Module
         .diagnostic_region_end = if (ref.diagnostic_region) |r| r.end.offset else 0,
         .tag_receiver_end = ref.tag_receiver_end,
         .exposed_item = if (ref.exposed_item) |item| @backingInt(item) else 0,
+        .shadowed_region_start = if (ref.shadowed_region) |r| r.start.offset else 0,
+        .shadowed_region_end = if (ref.shadowed_region) |r| r.end.offset else 0,
     });
     return @fromBackingInt(@intCast(idx));
 }
@@ -3067,6 +3071,8 @@ fn pushTypeShadowingWarning(
 /// is one. A declaration reports this once, when it is registered, and
 /// `stmt_idx` is its statement; an import has none. An alias that only gives
 /// the shadowed type its own name again hides nothing, so it reports nothing.
+/// When only the imported modules can tell whether it does, the deferred import
+/// worklist carries the question.
 fn reportShadowedType(
     self: *Self,
     scope_idx: usize,
@@ -3076,27 +3082,56 @@ fn reportShadowedType(
 ) std.mem.Allocator.Error!void {
     const shadowed = self.shadowedType(scope_idx, name) orelse return;
     if (stmt_idx) |idx| {
-        if (self.aliasRepeatsType(idx, name, shadowed)) return;
+        if (self.aliasedType(idx)) |aliased| {
+            if (aliased.base == .pending and shadowed == .imported) {
+                if (shadowed.imported.import_idx) |import_idx| {
+                    return self.deferShadowedType(name, region, aliased.anno, shadowed.imported, import_idx);
+                }
+            }
+            if (self.typeReferenceIsShadowedType(aliased.base, name, shadowed)) return;
+        }
     }
     try self.pushTypeShadowingWarning(name, region, shadowed);
 }
 
-/// Whether the declaration `stmt_idx` is an alias for exactly the type `name`
-/// means outside it: its annotation refers to that type and passes on its own
-/// parameters unchanged.
-fn aliasRepeatsType(
-    self: *const Self,
-    stmt_idx: Statement.Idx,
+/// Leave whether the alias `name`, for the type `anno` names, shadows the type
+/// `binding` binds to the drain that resolves both.
+fn deferShadowedType(
+    self: *Self,
     name: Ident.Idx,
-    shadowed: ShadowedType,
-) bool {
-    if (self.env.store.statementKind(stmt_idx) != .s_alias_decl) return false;
-    const alias = self.env.store.getStatement(stmt_idx).s_alias_decl;
-    if (alias.anno == .placeholder) return false;
+    region: Region,
+    anno: TypeAnno.Idx,
+    binding: Scope.ExternalTypeBinding,
+    import_idx: Import.Idx,
+) std.mem.Allocator.Error!void {
+    var ref = externalTypeBindingRef(binding, import_idx, name, .shadowed_type, region);
+    ref.shadowed_region = binding.origin_region;
+    const deferred = try self.pushDeferredRef(ref);
+    self.setDeferredRefNode(deferred, @backingInt(anno));
+}
 
-    var anno = self.env.store.getTypeAnno(alias.anno);
-    while (anno == .parens) anno = self.env.store.getTypeAnno(anno.parens.anno);
-    const target: TypeAnno.LocalOrExternal, const args: []const TypeAnno.Idx = switch (anno) {
+/// The type reference an alias declaration consists of, and what it resolved
+/// to in this module.
+const AliasedType = struct {
+    anno: TypeAnno.Idx,
+    base: TypeAnno.LocalOrExternal,
+};
+
+/// The type the declaration `stmt_idx` only gives a name to: its annotation is
+/// a reference to one type, passing on the declaration's own parameters
+/// unchanged. Null for any other declaration.
+fn aliasedType(self: *const Self, stmt_idx: Statement.Idx) ?AliasedType {
+    if (self.env.store.statementKind(stmt_idx) != .s_alias_decl) return null;
+    const alias = self.env.store.getStatement(stmt_idx).s_alias_decl;
+    if (alias.anno == .placeholder) return null;
+
+    var anno_idx = alias.anno;
+    var anno = self.env.store.getTypeAnno(anno_idx);
+    while (anno == .parens) {
+        anno_idx = anno.parens.anno;
+        anno = self.env.store.getTypeAnno(anno_idx);
+    }
+    const base_type: TypeAnno.LocalOrExternal, const args: []const TypeAnno.Idx = switch (anno) {
         .lookup => |lookup| .{ lookup.base, &.{} },
         .apply => |apply| .{ apply.base, self.env.store.sliceTypeAnnos(apply.args) },
         .rigid_var,
@@ -3109,20 +3144,21 @@ fn aliasRepeatsType(
         .@"fn",
         .parens,
         .malformed,
-        => return false,
+        => return null,
     };
 
     const params = self.env.store.sliceTypeAnnos(self.env.store.getTypeHeader(alias.header).args);
-    if (args.len != params.len) return false;
+    if (args.len != params.len) return null;
     for (args, params) |arg, param| {
-        const lookup = self.env.store.typeAnnoAs(arg, .rigid_var_lookup) orelse return false;
-        if (lookup.ref != param) return false;
+        const lookup = self.env.store.typeAnnoAs(arg, .rigid_var_lookup) orelse return null;
+        if (lookup.ref != param) return null;
     }
 
-    return self.typeReferenceIsShadowedType(target, name, shadowed);
+    return .{ .anno = anno_idx, .base = base_type };
 }
 
-/// Whether a type reference resolved to the type that `name` shadows.
+/// Whether a type reference resolved to the type that `name` shadows, when this
+/// module alone settles it.
 fn typeReferenceIsShadowedType(
     self: *const Self,
     target: TypeAnno.LocalOrExternal,
@@ -3141,17 +3177,7 @@ fn typeReferenceIsShadowedType(
             .local, .external_identity, .pending => return false,
         },
         .declared => |declared| return target == .local and declared.stmt_idx == target.local.decl_idx,
-        .imported => |binding| {
-            // References through imports are resolved after canonicalization,
-            // so this one names the import's type when both select the same
-            // path of the same import.
-            if (target != .pending) return false;
-            const ref = self.env.deferred_import_refs.items()[@backingInt(target.pending.ref)];
-            return binding.import_idx == target.pending.module_idx and
-                ref.path().eql(binding.original_ident) and
-                ref.has(ModuleEnv.DeferredImportRef.Flags.names_import_main_type) == binding.names_import_main_type;
-        },
-        .unbound_import => return false,
+        .imported, .unbound_import => return false,
     }
 }
 
@@ -17287,6 +17313,7 @@ fn notCanonicalized(kind: ModuleEnv.DeferredRefKind, region: Region) Diagnostic 
         .hosted_entry,
         .file_import,
         .header_exposure,
+        .shadowed_type,
         => Diagnostic{ .expr_not_canonicalized = .{ .region = region } },
     };
 }

@@ -1613,6 +1613,12 @@ pub const DeferredRefKind = enum(u8) {
     /// `item_name` is the public name the entry makes, `module_name` its
     /// qualifier, and `path` the nested type it names.
     header_exposure,
+    /// An alias declaration whose name shadows a type bound by an import and
+    /// whose annotation, reached through an import too, may name that same
+    /// type. `node_idx` is the annotation, whose own entry precedes this one,
+    /// `item_name` the alias's name, and the path the shadowed type. The alias
+    /// shadows it unless both resolve to one declaration.
+    shadowed_type,
 };
 
 /// The diagnostic a deferred import reference produces when resolution cannot
@@ -1699,6 +1705,9 @@ pub const DeferredImportRef = extern struct {
     /// For `exposed_item`, the exposed item this entry checks; the drain
     /// records the declaration it resolves to on that item.
     exposed_item: u32 = 0,
+    /// For `shadowed_type`, where the shadowed type's import is written.
+    shadowed_region_start: u32 = 0,
+    shadowed_region_end: u32 = 0,
 
     /// Bit flags recording source-local facts the drain needs.
     pub const Flags = struct {
