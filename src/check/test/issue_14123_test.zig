@@ -436,7 +436,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
     switch (shape) {
         .shared_string, .one_function, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses => try w.writeAll("str = \"12\"\n\n"),
         .earlier_strings, .decided_strings => for (0..count) |i| try w.print("str{d} = \"12\"\n\n", .{i}),
-        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .own_nested_functions => {},
+        .own_strings, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions, .own_nested_functions => {},
     }
     switch (shape) {
         .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
