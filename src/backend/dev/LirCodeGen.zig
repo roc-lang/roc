@@ -3804,7 +3804,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
                     return try self.callStr2RocOpsToResult(a_off, b_off, LowLevelBuiltins.strOp(.str_split_on), .list, null);
                 },
-                .str_from_parts => {
+                .str_from_parts, .str_from_parts_borrowed => {
                     // str_from_parts(parts...) -> Str: the parts copied into
                     // one stack region, the builtin given its address and
                     // their count; it writes them once.
@@ -3832,7 +3832,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addLeaArg(frame_ptr, result_offset);
                     try builder.addLeaArg(frame_ptr, region);
                     try builder.addImmArg(@intCast(count));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
+                    if (ll.op == .str_from_parts) {
+                        try builder.addImmArg(updateModeImmForArg0(ll.unique_args));
+                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
+                    } else {
+                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts_borrowed));
+                    }
                     return .{ .stack_str = result_offset };
                 },
                 .str_join_with => {
@@ -12933,10 +12938,342 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             value_loc: ValueLocation,
             count: u32,
         ) Allocator.Error!void {
-            try self.emitExplicitRcHelperCallForValue(.{
-                .key = helper.concrete,
-                .atomicity = atomicity,
-            }, value_loc, count);
+            const variant = RcHelperVariant{ .key = helper.concrete, .atomicity = atomicity };
+            if (self.inlineRcShape(variant)) |shape| {
+                try self.emitInlineRcStmt(variant, shape, value_loc, count);
+            } else {
+                try self.emitExplicitRcHelperCallForValue(variant, value_loc, count);
+            }
+        }
+
+        /// The single-allocation layouts whose `incref`/`decref` statements
+        /// update the count inline instead of calling the layout's RC helper.
+        const InlineRcShape = union(enum) {
+            str,
+            list: struct { elements_refcounted: bool },
+            box,
+        };
+
+        /// Whether the builtins this code calls at runtime were compiled with
+        /// runtime checks. Debug builds poison freed counts, crash on
+        /// use-after-free and underflow, and record every count update in the
+        /// shadow refcount tracker; ReleaseSafe builds trap on a corrupt count
+        /// and on misaligned pointers. An inline count update would skip all of
+        /// that, so such builds always take the helper call.
+        ///
+        /// In-process code calls the compiler's own copy of the builtins. The
+        /// builtins objects and machine-code shim that shim runs and object
+        /// files link are built by `addMainExe` in build.zig with the same
+        /// optimize mode as the compiler that embeds them, so the compiler's
+        /// own mode answers for every generation mode.
+        const runtime_builtins_have_checks = builtin.mode == .debug or builtin.mode == .safe;
+
+        /// The inline shape for an explicit `incref`/`decref` statement, or
+        /// null when the statement must call the layout's RC helper.
+        ///
+        /// Only plans whose helper performs one count update on one allocation
+        /// qualify: Str, List and Box. Struct, tag-union and closure plans walk
+        /// several children, queued drops run a teardown queue, an erased
+        /// callable's count word may be a frame or slot word
+        /// (`REFCOUNT_FRAME`) and its release runs its `on_drop`, and `free`
+        /// deallocates without consulting the count, so those keep the call.
+        fn inlineRcShape(self: *const Self, helper: RcHelperVariant) ?InlineRcShape {
+            if (runtime_builtins_have_checks) return null;
+            return switch (self.layout_store.rcHelperPlan(helper.key)) {
+                .str_incref, .str_decref => .str,
+                .list_incref, .list_decref => |list_plan| .{ .list = .{ .elements_refcounted = list_plan.child != null } },
+                .box_incref, .box_decref => .box,
+                .noop,
+                .str_free,
+                .list_free,
+                .list_decref_queued,
+                .list_free_queued,
+                .box_free,
+                .box_decref_queued,
+                .box_free_queued,
+                .erased_callable_incref,
+                .erased_callable_decref,
+                .erased_callable_free,
+                .struct_,
+                .tag_union,
+                .closure,
+                => null,
+            };
+        }
+
+        /// Emit an `incref`/`decref` statement for a Str, List or Box with the
+        /// common case inline and the layout's RC helper as the slow path.
+        ///
+        /// The inline code mirrors what the helper's builtins do:
+        /// `RocStr` and `RocList` allocation-pointer recovery,
+        /// `RocList.increfWithAtomicity`, `increfRcPtr` and
+        /// `release_ptr_to_refcount` in builtins/utils.zig. It handles exactly
+        /// the states in which the helper would do nothing, change the count by
+        /// `count` (incref), or release a reference that is not the last one
+        /// (decref). Every other state branches to the unchanged helper call:
+        ///
+        /// - Small strings and null allocation pointers (empty lists and
+        ///   strings) are no-ops, as in the helper.
+        /// - A count of `REFCOUNT_STATIC_DATA` (0) marks whole-program-lifetime
+        ///   data, which the builtins never update (`rcConstant`).
+        /// - A count of 1 on decref means the allocation dies: the helper
+        ///   releases its elements or payload and frees it.
+        /// - Tagged allocation pointers, null boxes, and lists with refcounted
+        ///   elements that have no capacity and are not slices take the helper,
+        ///   whose builtins treat them specially.
+        ///
+        /// Atomic statements update the count with a locked or exclusive
+        /// read-modify-write: monotonic for an incref and acquire-release for a
+        /// decrement, as the builtins' `@atomicRmw` calls are. Only
+        /// single-thread statements use a plain load and store.
+        fn emitInlineRcStmt(
+            self: *Self,
+            helper: RcHelperVariant,
+            shape: InlineRcShape,
+            value_loc: ValueLocation,
+            count: u32,
+        ) Allocator.Error!void {
+            const op = helper.key.op;
+            std.debug.assert(op == .incref or op == .decref);
+
+            const layout_val = self.layout_store.getLayout(helper.key.layout_idx);
+            const value_size = self.layout_store.layoutSizeAlign(layout_val).size;
+            const base_offset = try self.ensureValueOnStackForRc(value_loc, value_size);
+
+            // Both paths leave persistent vector locals in the same place, and
+            // the helper call on the slow path sees them spilled.
+            try self.spillAllVectorLocals();
+
+            var done_patches = InlineRcPatches{};
+            var slow_patches = InlineRcPatches{};
+
+            // `rc_addr` starts as the allocation's data pointer and becomes the
+            // address of its count, which sits in the word before the data.
+            const rc_addr = try self.allocTempGeneral();
+            switch (shape) {
+                .str => {
+                    // A negative length marks a small string, which owns no
+                    // allocation.
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + str_len_offset);
+                    done_patches.add(try self.emitJumpIfNegative(rc_addr));
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + str_bytes_offset);
+                    try self.emitLoadSeamlessSliceAllocation(rc_addr, base_offset + str_capacity_offset);
+                    done_patches.add(try self.emitJumpIfZero(rc_addr));
+                },
+                .list => |list| {
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset + list_bytes_offset);
+                    try self.emitLoadSeamlessSliceAllocation(rc_addr, base_offset + list_capacity_offset);
+                    done_patches.add(try self.emitJumpIfZero(rc_addr));
+                    if (list.elements_refcounted) {
+                        // A non-slice with no capacity counts as unique in
+                        // `RocList.refcount` whatever its count says, and
+                        // `RocList.releaseAllocation` holds no reference for it.
+                        const cap = try self.allocTempGeneral();
+                        try self.emitLoad(widths.word_width, cap, frame_ptr, base_offset + list_capacity_offset);
+                        slow_patches.add(try self.emitJumpIfZero(cap));
+                        self.codegen.freeGeneral(cap);
+                    }
+                },
+                .box => {
+                    try self.emitLoad(widths.word_width, rc_addr, frame_ptr, base_offset);
+                    slow_patches.add(try self.emitJumpIfZero(rc_addr));
+                },
+            }
+            // The builtins mask these tag bits off; allocation pointers never
+            // carry them, so a tagged pointer is left to the helper.
+            slow_patches.add(try self.emitJumpIfAnyBitsSet(rc_addr, @intCast(builtins.utils.targetDataPtrTagMask(target_ptr_size))));
+            try self.emitSubImm(widths.word_width, rc_addr, rc_addr, -builtins.utils.targetRefcountOffset(target_ptr_size));
+
+            const rc = try self.allocTempGeneral();
+            const uniqueness_load = op == .incref and helper.atomicity == .atomic and switch (shape) {
+                .list => |list| list.elements_refcounted,
+                .str, .box => false,
+            };
+            if (uniqueness_load) {
+                // `RocList.refcount` reads the count with acquire ordering
+                // (`loadRefcountForUniqueness`) before it may write the
+                // allocation's element count.
+                switch (isa) {
+                    .aarch64 => try self.codegen.emit.ldarRegMem(.w64, rc, rc_addr),
+                    .x86_64 => try self.emitLoad(widths.word_width, rc, rc_addr, 0),
+                }
+            } else {
+                // `loadRefcount`: an aligned word load is the monotonic atomic
+                // load the builtins use.
+                try self.emitLoad(widths.word_width, rc, rc_addr, 0);
+            }
+            try self.emitCmpImm(widths.word_width, rc, builtins.utils.REFCOUNT_STATIC_DATA);
+            done_patches.add(try self.emitCondJump(condCode(.equal)));
+
+            switch (op) {
+                .incref => {
+                    switch (shape) {
+                        .list => |list| if (list.elements_refcounted) {
+                            // `RocList.increfWithAtomicity`: a unique non-slice
+                            // list records its element count in the word before
+                            // its count before it becomes shared, so teardown
+                            // through a later seamless slice can read it.
+                            var skip_patches = InlineRcPatches{};
+                            try self.emitCmpImm(widths.word_width, rc, 1);
+                            skip_patches.add(try self.emitCondJump(condCode(.not_equal)));
+                            const word = try self.allocTempGeneral();
+                            try self.emitLoad(widths.word_width, word, frame_ptr, base_offset + list_capacity_offset);
+                            skip_patches.add(try self.emitJumpIfAnyBitsSet(word, seamless_slice_tag));
+                            try self.emitLoad(widths.word_width, word, frame_ptr, base_offset + list_len_offset);
+                            try self.emitStore(widths.word_width, rc_addr, -@as(i32, @intCast(target_ptr_size)), word);
+                            self.codegen.freeGeneral(word);
+                            try skip_patches.patchAll(self, self.codegen.currentOffset());
+                        },
+                        .str, .box => {},
+                    }
+                    switch (helper.atomicity) {
+                        .single_thread => {
+                            const amount = try self.allocTempGeneral();
+                            try self.emitLoadImm(widths.word_width, amount, count);
+                            try self.codegen.emitAdd(widths.word_width, rc, rc, amount);
+                            self.codegen.freeGeneral(amount);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                        },
+                        .atomic => {
+                            try self.emitLoadImm(widths.word_width, rc, count);
+                            try self.emitAtomicAddMem(rc_addr, rc);
+                        },
+                    }
+                },
+                .decref => {
+                    try self.emitCmpImm(widths.word_width, rc, 1);
+                    slow_patches.add(try self.emitCondJump(condCode(.equal)));
+                    switch (helper.atomicity) {
+                        .single_thread => {
+                            try self.emitSubImm(widths.word_width, rc, rc, 1);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                        },
+                        .atomic => {
+                            // `rc` now holds the count from before the decrement.
+                            try self.emitAtomicDecrementMem(rc_addr, rc);
+                            try self.emitCmpImm(widths.word_width, rc, 1);
+                            done_patches.add(try self.emitCondJump(condCode(.not_equal)));
+                            // Every other owner released its reference between
+                            // the load above and the decrement, so the count is
+                            // now 0 and no other thread can reach this
+                            // allocation. Put back the last reference and let
+                            // the helper release it.
+                            try self.emitLoadImm(widths.word_width, rc, 1);
+                            try self.emitStore(widths.word_width, rc_addr, 0, rc);
+                            slow_patches.add(try self.emitJump());
+                        },
+                    }
+                },
+                .free, .host_drop, .decref_queued => unreachable, // inlineRcShape admits only incref and decref plans
+            }
+            self.freeGenerals(.{ rc, rc_addr });
+            done_patches.add(try self.emitJump());
+
+            try slow_patches.patchAll(self, self.codegen.currentOffset());
+            try self.emitRcHelperCallAtStackOffset(helper, base_offset, count);
+
+            try done_patches.patchAll(self, self.codegen.currentOffset());
+        }
+
+        /// Forward branches of one inline RC statement that share a target.
+        const InlineRcPatches = struct {
+            items: [8]usize = undefined,
+            len: usize = 0,
+
+            fn add(self: *InlineRcPatches, patch: usize) void {
+                self.items[self.len] = patch;
+                self.len += 1;
+            }
+
+            fn patchAll(self: *const InlineRcPatches, codegen: *Self, target_offset: usize) Allocator.Error!void {
+                for (self.items[0..self.len]) |patch| try codegen.codegen.patchJump(patch, target_offset);
+            }
+        };
+
+        /// Replace `ptr` with the allocation pointer stored in the
+        /// `capacity_or_alloc_ptr` word at `[frame + cap_offset]` when that word
+        /// has the seamless-slice tag, as `RocStr.getAllocationPtr` and
+        /// `RocList.getAllocationDataPtr` do.
+        fn emitLoadSeamlessSliceAllocation(self: *Self, ptr: GeneralReg, cap_offset: i32) Allocator.Error!void {
+            const cap, const tag = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ tag, cap });
+            try self.emitLoad(widths.word_width, cap, frame_ptr, cap_offset);
+            try self.emitLoadImm(widths.word_width, tag, seamless_slice_tag);
+            try self.codegen.emitAnd(widths.word_width, tag, tag, cap);
+            try self.emitCmpImm(widths.word_width, tag, 0);
+            const not_slice_patch = try self.emitCondJump(condCode(.equal));
+            try self.emitLoadImm(widths.word_width, ptr, seamless_slice_alloc_ptr_mask);
+            try self.codegen.emitAnd(widths.word_width, ptr, ptr, cap);
+            try self.codegen.patchJump(not_slice_patch, self.codegen.currentOffset());
+        }
+
+        fn emitJumpIfZero(self: *Self, reg: GeneralReg) Allocator.Error!usize {
+            try self.emitCmpImm(widths.word_width, reg, 0);
+            return self.emitCondJump(condCode(.equal));
+        }
+
+        fn emitJumpIfNegative(self: *Self, reg: GeneralReg) Allocator.Error!usize {
+            switch (isa) {
+                .aarch64 => {
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, reg, 0);
+                    return self.emitCondJump(.mi);
+                },
+                .x86_64 => {
+                    try self.codegen.emit.testRegReg(widths.word_width, reg, reg);
+                    return self.emitCondJump(.sign);
+                },
+            }
+        }
+
+        fn emitJumpIfAnyBitsSet(self: *Self, reg: GeneralReg, mask: i64) Allocator.Error!usize {
+            const bits = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(bits);
+            try self.emitLoadImm(widths.word_width, bits, mask);
+            try self.codegen.emitAnd(widths.word_width, bits, bits, reg);
+            try self.emitCmpImm(widths.word_width, bits, 0);
+            return self.emitCondJump(condCode(.not_equal));
+        }
+
+        /// Atomically add `amount` to the word at `[addr]` with monotonic
+        /// ordering, like `@atomicRmw(.Add, .monotonic)`.
+        fn emitAtomicAddMem(self: *Self, addr: GeneralReg, amount: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => {
+                    const value, const status = try self.allocTempGenerals(2);
+                    defer self.freeGenerals(.{ status, value });
+                    const retry = try self.loopHead();
+                    try self.codegen.emit.ldxr(value, addr);
+                    try self.codegen.emit.addRegRegReg(widths.word_width, value, value, amount);
+                    try self.codegen.emit.stxr(status, value, addr);
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, status, 0);
+                    try self.codegen.patchJump(try self.emitCondJump(.ne), retry);
+                },
+                .x86_64 => try self.codegen.emit.lockAddMemReg(addr, 0, amount),
+            }
+        }
+
+        /// Atomically subtract one from the word at `[addr]` with
+        /// acquire-release ordering, leaving the word's previous value in
+        /// `prev`, like `@atomicRmw(.Sub, 1, .acq_rel)`.
+        fn emitAtomicDecrementMem(self: *Self, addr: GeneralReg, prev: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => {
+                    const value, const status = try self.allocTempGenerals(2);
+                    defer self.freeGenerals(.{ status, value });
+                    const retry = try self.loopHead();
+                    try self.codegen.emit.ldaxr(prev, addr);
+                    try self.codegen.emit.subRegRegImm12(widths.word_width, value, prev, 1);
+                    try self.codegen.emit.stlxr(status, value, addr);
+                    try self.codegen.emit.cmpRegImm12(widths.word_width, status, 0);
+                    try self.codegen.patchJump(try self.emitCondJump(.ne), retry);
+                },
+                .x86_64 => {
+                    // A locked instruction is a full barrier, which covers
+                    // acquire-release.
+                    try self.emitLoadImm(widths.word_width, prev, -1);
+                    try self.codegen.emit.lockXaddMemReg(addr, 0, prev);
+                },
+            }
         }
 
         fn emitRawRcHelperCallFromPtrReg(
@@ -19797,7 +20134,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .list_clear => .clear,
                 .list_release_excess_capacity => .release_excess_capacity,
                 .list_reverse => .reverse,
-                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
             };
         }
 
@@ -19858,7 +20195,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.freeGenerals(.{ temp, to, from });
                     return self.finishTarget(dst_local, dst);
                 },
-                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
             }
             const list_op = boxyListOp(assign.op) orelse base.invariant(
                 "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -25549,6 +25886,9 @@ const TestLayoutState = struct {
 const TestRocOps = struct {
     allocator: Allocator,
     roc_ops: RocOps,
+    /// Allocations handed out by `roc_alloc` and not yet returned through
+    /// `roc_dealloc`.
+    live_allocations: isize = 0,
 
     fn init(allocator: Allocator) TestRocOps {
         return .{
@@ -25584,6 +25924,7 @@ const TestRocOps = struct {
             @panic("TestRocOps alloc failed");
         const size_ptr: *usize = @ptrFromInt(@intFromPtr(alloc_base) + meta - @sizeOf(usize));
         size_ptr.* = total;
+        self.live_allocations += 1;
         return @ptrFromInt(@intFromPtr(alloc_base) + meta);
     }
 
@@ -25595,6 +25936,7 @@ const TestRocOps = struct {
         const alloc_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - meta);
         const align_enum = std.mem.Alignment.fromByteUnits(alignment);
         self.allocator.rawFree(alloc_base[0..total], align_enum, @returnAddress());
+        self.live_allocations -= 1;
     }
 
     fn rocRealloc(ops: *RocOps, ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
@@ -28264,6 +28606,407 @@ test "dev keeps a straight-line chain of integer additions in registers" {
     const short_count = try deadTempChainAArch64LoadStoreCount(8);
     const long_count = try deadTempChainAArch64LoadStoreCount(16);
     try std.testing.expectEqual(short_count, long_count);
+}
+
+// Inline incref/decref statements.
+//
+// The inline path is enabled only when the builtins that run alongside the
+// generated code carry no runtime checks; for in-process code those are the
+// compiler's own builtins, so these tests exercise it in ReleaseFast and
+// ReleaseSmall test builds and exercise the helper-call fallback otherwise.
+
+const TestRocStr = builtins.str.RocStr;
+
+const inline_rc_enabled_in_process = !(builtin.mode == .debug or builtin.mode == .safe);
+
+const InlineRcTestValue = enum { str, list_i64, list_str, box_u64, box_str };
+
+const InlineRcTestStep = struct {
+    op: RcOp,
+    count: u32 = 1,
+};
+
+fn inlineRcTestLayout(layout_store: *layout.Store, value: InlineRcTestValue) Allocator.Error!layout.Idx {
+    return switch (value) {
+        .str => .str,
+        .list_i64 => try layout_store.insertList(.i64),
+        .list_str => try layout_store.insertList(.str),
+        .box_u64 => try layout_store.insertBox(.u64),
+        .box_str => try layout_store.insertBox(.str),
+    };
+}
+
+/// Build `proc(value) -> U64` that runs `steps` as explicit RC statements on
+/// `value` and returns 0.
+fn addInlineRcStepsProc(
+    store: *LirStore,
+    value_layout: layout.Idx,
+    steps: []const InlineRcTestStep,
+    atomicity: RcAtomicity,
+) Allocator.Error!lir.LIR.LirProcSpecId {
+    const value = try addLocal(store, value_layout);
+    const result = try addLocal(store, .u64);
+    var stmt = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = stmt,
+    } }, .test_fixture);
+    var i = steps.len;
+    while (i > 0) {
+        i -= 1;
+        const step = steps[i];
+        const rc = try store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = step.op, .layout_idx = value_layout }));
+        stmt = switch (step.op) {
+            .incref => try store.addCFStmt(.{ .incref = .{
+                .value = value,
+                .rc = rc,
+                .count = step.count,
+                .atomicity = atomicity,
+                .next = stmt,
+            } }, .test_fixture),
+            .decref => try store.addCFStmt(.{ .decref = .{
+                .value = value,
+                .rc = rc,
+                .atomicity = atomicity,
+                .next = stmt,
+            } }, .test_fixture),
+            .free, .host_drop, .decref_queued => unreachable, // the tests run only incref and decref steps
+        };
+    }
+    return try addProc(store, &.{value}, stmt, .u64);
+}
+
+/// Compile `steps` for a value of kind `value`, then run them in process on
+/// the bytes at `value_bytes` (passed by value through the entrypoint
+/// wrapper's argument buffer). The caller has entered `in_process_host`.
+fn runInlineRcSteps(
+    value: InlineRcTestValue,
+    steps: []const InlineRcTestStep,
+    atomicity: RcAtomicity,
+    value_bytes: *anyopaque,
+) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual })!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const value_layout = try inlineRcTestLayout(&test_state.layout_store, value);
+    const proc = try addInlineRcStepsProc(&store, value_layout, steps, atomicity);
+
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+    defer codegen.deinit();
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    const exported = try codegen.generateEntrypointWrapper("inline_rc_test", proc, &.{value_layout}, .u64);
+    try codegen.finishImage();
+
+    var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(codegen.getGeneratedCode(), exported.offset, codegen.getUnwindFunctions());
+    defer executable.deinit();
+
+    var out: u64 = 1;
+    const func: *const fn (*anyopaque, *anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+    func(@ptrCast(&out), value_bytes);
+    try std.testing.expectEqual(@as(u64, 0), out);
+}
+
+fn inlineRcTestCount(data: [*]const u8) isize {
+    return @as(*const isize, @ptrFromInt(@intFromPtr(data) - @sizeOf(usize))).*;
+}
+
+const inline_rc_atomicities = [_]RcAtomicity{ .atomic, .single_thread };
+
+const inline_rc_long_text = "a string that is far too long to be stored inline";
+
+test "inline rc: enabled exactly when the in-process builtins carry no runtime checks" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const list_i64 = try test_state.layout_store.insertList(.i64);
+    const list_str = try test_state.layout_store.insertList(.str);
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const box_str = try test_state.layout_store.insertBox(.str);
+    const record = try test_state.layout_store.putCaptureStruct(&.{ .str, .u64 });
+
+    var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer codegen.deinit();
+    try std.testing.expect(codegen.generation_mode == .native_execution);
+
+    for (inline_rc_atomicities) |atomicity| {
+        for ([_]layout.Idx{ .str, list_i64, list_str, box_u64, box_str }) |layout_idx| {
+            for ([_]RcOp{ .incref, .decref }) |op| {
+                const shape = codegen.inlineRcShape(.{ .key = .{ .op = op, .layout_idx = layout_idx }, .atomicity = atomicity });
+                try std.testing.expectEqual(inline_rc_enabled_in_process, shape != null);
+            }
+            const free_shape = codegen.inlineRcShape(.{ .key = .{ .op = .free, .layout_idx = layout_idx }, .atomicity = atomicity });
+            try std.testing.expect(free_shape == null);
+        }
+        for ([_]RcOp{ .incref, .decref }) |op| {
+            const shape = codegen.inlineRcShape(.{ .key = .{ .op = op, .layout_idx = record }, .atomicity = atomicity });
+            try std.testing.expect(shape == null);
+        }
+    }
+
+    // The builtins objects and shim that shim runs and object files link are
+    // built with the compiler's own optimize mode.
+    for ([_]GenerationMode{ .shim_execution, .object_file }) |mode| {
+        codegen.generation_mode = mode;
+        const shape = codegen.inlineRcShape(.{ .key = .{ .op = .incref, .layout_idx = .str }, .atomicity = .atomic });
+        try std.testing.expectEqual(inline_rc_enabled_in_process, shape != null);
+    }
+}
+
+fn codeHasAtomicCountUpdate(code: []const u8) bool {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var i: usize = 0;
+        while (i + 4 <= code.len) : (i += 4) {
+            const word = std.mem.readInt(u32, code[i..][0..4], .little);
+            if ((word & 0xFFFF7C00) == 0xC85F7C00) return true; // LDXR or LDAXR Xt, [Xn]
+        }
+        return false;
+    }
+    var i: usize = 0;
+    while (i + 3 <= code.len) : (i += 1) {
+        if (code[i] != 0xF0 or code[i + 1] & 0xF8 != 0x48) continue; // LOCK REX.W
+        if (code[i + 2] == 0x01) return true; // ADD r/m64, r64
+        if (i + 4 <= code.len and code[i + 2] == 0x0F and code[i + 3] == 0xC1) return true; // XADD
+    }
+    return false;
+}
+
+test "inline rc: atomic statements emit a locked or exclusive count update only on the inline path" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    for ([_]RcOp{ .incref, .decref }) |op| {
+        for (inline_rc_atomicities) |atomicity| {
+            var store = LirStore.init(allocator);
+            defer store.deinit();
+            var test_state = try TestLayoutState.init(allocator);
+            defer test_state.deinit();
+            _ = try addInlineRcStepsProc(&store, .str, &.{.{ .op = op }}, atomicity);
+
+            var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+            defer codegen.deinit();
+            try codegen.compileAllProcSpecs(store.getProcSpecs());
+            try codegen.finishImage();
+
+            // The RC helpers call the builtins, which live outside the
+            // generated code, so only an inline atomic statement puts one of
+            // these instructions in it.
+            const expect_atomic = inline_rc_enabled_in_process and atomicity == .atomic;
+            try std.testing.expectEqual(expect_atomic, codeHasAtomicCountUpdate(codegen.getGeneratedCode()));
+        }
+    }
+}
+
+test "inline rc: heap Str incref by more than one and decref keep the count exact" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var str = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        try std.testing.expect(!str.isSmallStr());
+        const data = str.bytes.?;
+
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 5 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 4), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+
+        // Three more decrefs leave the last reference; the fourth frees it.
+        try runInlineRcSteps(.str, &.{ .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(data));
+        try runInlineRcSteps(.str, &.{.{ .op = .decref }}, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: small Str and empty Str statements touch nothing" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var small = TestRocStr.fromSlice("tiny", ops);
+        try std.testing.expect(small.isSmallStr());
+        const before = small;
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&small));
+        try std.testing.expect(std.meta.eql(before, small));
+
+        var empty = TestRocStr{ .bytes = null, .capacity_or_alloc_ptr = 0, .length = 0 };
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&empty));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: static-data counts are never updated" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        // One word of count (REFCOUNT_STATIC_DATA) followed by 32 data bytes.
+        var static_words: [5]u64 align(@alignOf(usize)) = .{ 0, 0x6867666564636261, 0x706f6e6d6c6b6a69, 0x7877767574737271, 0x3433323130 };
+        const data: [*]u8 = @ptrCast(&static_words[1]);
+
+        var str = TestRocStr{ .bytes = data, .capacity_or_alloc_ptr = 32 << 1, .length = 30 };
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 7 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+
+        var list = RocList{ .bytes = data, .length = 4, .capacity_or_alloc_ptr = RocList.encodeCapacity(4) };
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+
+        var box: [*]u8 = data;
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .incref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 0), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: seamless Str slices count against their allocation" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        const owner = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        const data = owner.bytes.?;
+        var slice = TestRocStr{
+            .bytes = data + 3,
+            .capacity_or_alloc_ptr = @intFromPtr(data) | 1,
+            .length = 5,
+        };
+        try std.testing.expect(slice.isSeamlessSlice());
+
+        try runInlineRcSteps(.str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+
+        // The last of these reaches zero through the slice and frees the
+        // owner's allocation.
+        try runInlineRcSteps(.str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: List, empty List and seamless List slice counts" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var list = RocList.fromSlice(i64, &.{ 10, 20, 30, 40 }, false, ops);
+        const data = list.bytes.?;
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 3), inlineRcTestCount(data));
+
+        var slice = RocList{
+            .bytes = data + @sizeOf(i64),
+            .length = 2,
+            .capacity_or_alloc_ptr = RocList.encodeSliceAllocationPtr(data),
+        };
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref, .count = 4 }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 6), inlineRcTestCount(data));
+
+        var empty = RocList.empty();
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .incref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&empty));
+
+        // Five decrefs through the slice leave one reference; the list's own
+        // decref then frees the allocation.
+        try runInlineRcSteps(.list_i64, &.{ .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&slice));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+        try runInlineRcSteps(.list_i64, &.{.{ .op = .decref }}, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: List of Str records its length when shared and releases each element exactly once" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        // Each element is held by the list and by this test.
+        const first = TestRocStr.fromSlice(inline_rc_long_text ++ " (first)", ops);
+        const second = TestRocStr.fromSlice(inline_rc_long_text ++ " (second)", ops);
+        first.incref(1, ops);
+        second.incref(1, ops);
+        var list = RocList.fromSlice(TestRocStr, &.{ first, second }, true, ops);
+        const data = list.bytes.?;
+        const element_count_word: *usize = @ptrFromInt(@intFromPtr(data) - 2 * @sizeOf(usize));
+        element_count_word.* = 0xDEAD;
+
+        try runInlineRcSteps(.list_str, &.{.{ .op = .incref }}, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(usize, 2), element_count_word.*);
+
+        // A shared list's incref and decref leave the recorded length and the
+        // elements alone.
+        element_count_word.* = 0xDEAD;
+        try runInlineRcSteps(.list_str, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(data));
+        try std.testing.expectEqual(@as(usize, 0xDEAD), element_count_word.*);
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(first.bytes.?));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(second.bytes.?));
+        element_count_word.* = 2;
+
+        try runInlineRcSteps(.list_str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&list));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(first.bytes.?));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(second.bytes.?));
+        try std.testing.expectEqual(@as(isize, 2), test_ops.live_allocations);
+
+        first.decref(ops);
+        second.decref(ops);
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
+}
+
+test "inline rc: Box counts and Box of Str payload released exactly once" {
+    if (comptime builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    for (inline_rc_atomicities) |atomicity| {
+        var test_ops = TestRocOps.init(std.testing.allocator);
+        const ops = test_ops.getOps();
+        const saved_host = builtins.in_process_host.enter(ops, null);
+        defer builtins.in_process_host.leave(saved_host);
+
+        var box: [*]u8 = builtins.utils.allocateWithRefcount(@sizeOf(u64), @alignOf(u64), false, ops);
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .incref, .count = 2 }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(box));
+        try runInlineRcSteps(.box_u64, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&box));
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+
+        // The payload is held by the box and by this test.
+        const payload = TestRocStr.fromSlice(inline_rc_long_text, ops);
+        payload.incref(1, ops);
+        var str_box: [*]u8 = builtins.utils.allocateWithRefcount(@sizeOf(TestRocStr), @alignOf(TestRocStr), true, ops);
+        @as(*TestRocStr, @ptrCast(@alignCast(str_box))).* = payload;
+        try runInlineRcSteps(.box_str, &.{ .{ .op = .incref, .count = 3 }, .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str_box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(str_box));
+        try std.testing.expectEqual(@as(isize, 2), inlineRcTestCount(payload.bytes.?));
+        try runInlineRcSteps(.box_str, &.{ .{ .op = .decref }, .{ .op = .decref } }, atomicity, @ptrCast(&str_box));
+        try std.testing.expectEqual(@as(isize, 1), inlineRcTestCount(payload.bytes.?));
+        try std.testing.expectEqual(@as(isize, 1), test_ops.live_allocations);
+
+        payload.decref(ops);
+        try std.testing.expectEqual(@as(isize, 0), test_ops.live_allocations);
+    }
 }
 
 /// Straight-line root procedure for the list low-level tests. Each helper adds
