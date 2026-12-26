@@ -56,6 +56,8 @@ pub const CheckedModule = CheckedArtifact;
 
 pub const Check = @import("Check.zig");
 pub const TestEnv = @import("test/TestEnv.zig");
+/// Generated stress programs that each scale one shape of module with a size.
+pub const scaling_programs = @import("test/scaling_programs.zig");
 
 pub const ReportBuilder = report.ReportBuilder;
 
@@ -128,6 +130,8 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/generalize_redirect_test.zig"));
     std.testing.refAllDecls(@import("test/row_union_normalization_test.zig"));
     std.testing.refAllDecls(@import("test/wide_row_growth_test.zig"));
+    std.testing.refAllDecls(@import("test/growth.zig"));
+    std.testing.refAllDecls(@import("test/scaling_programs_growth_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13521_test.zig"));
     std.testing.refAllDecls(@import("test/exhaustiveness_test.zig"));
     std.testing.refAllDecls(@import("test/non_exhaustive_nominal_rows_test.zig"));

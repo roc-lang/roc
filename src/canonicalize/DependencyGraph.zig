@@ -321,6 +321,14 @@ const DemandSummary = struct {
     /// Dispatch callable vars whose target remains polymorphic in this
     /// summary: literal conversions and method dispatches alike.
     dispatch_requirements: std.AutoHashMapUnmanaged(Var, void) = .{},
+    /// Lambdas whose summarized dispatch requirements this demand also has,
+    /// untranslated. A callee folded where no scheme use translates its
+    /// requirements is reached through its summary rather than having them
+    /// copied into every caller's, so the summaries of one recursive group
+    /// stay the size of each body's own requirements;
+    /// `DemandAnalyzer.applyReachedRequirements` collects the transitive set
+    /// where a scheme use translates it.
+    requirements_from: std.AutoHashMapUnmanaged(CIR.Expr.Idx, void) = .{},
     /// Lambdas this demand references as values, each with its own stored
     /// summary. They join the demand when it can invoke a function value it
     /// does not name (`invokes`).
@@ -335,6 +343,7 @@ const DemandSummary = struct {
         self.deps_from.deinit(allocator);
         self.called_patterns.deinit(allocator);
         self.dispatch_requirements.deinit(allocator);
+        self.requirements_from.deinit(allocator);
         self.fn_values.deinit(allocator);
     }
 
@@ -386,6 +395,12 @@ const DemandSummary = struct {
         var requirement_iter = other.dispatch_requirements.keyIterator();
         while (requirement_iter.next()) |fn_var| {
             if (try self.addDispatchRequirement(allocator, fn_var.*)) changed = true;
+        }
+
+        var requirements_from_iter = other.requirements_from.keyIterator();
+        while (requirements_from_iter.next()) |lambda_idx| {
+            const gop = try self.requirements_from.getOrPut(allocator, lambda_idx.*);
+            if (!gop.found_existing) changed = true;
         }
 
         var value_iter = other.fn_values.keyIterator();
@@ -1248,9 +1263,57 @@ const DemandAnalyzer = struct {
         demand_node: ?CIR.Node.Idx,
     ) std.mem.Allocator.Error!void {
         try self.foldSummaryEdges(walk, into, summary, lambda_idx, call_args);
+
+        const translates = if (demand_node) |node| self.scheme_use_by_node.contains(node) else false;
+        if (!translates) {
+            // Untranslated, a requirement the summary holds is still
+            // polymorphic here: dispatch resolutions and scheme uses are
+            // fixed before any summary is computed.
+            if (self.summaries.getPtr(lambda_idx) == summary) {
+                try into.requirements_from.put(self.allocator, lambda_idx, {});
+            } else {
+                // An inline frame's demand has no stored summary to reach later.
+                var requirements = summary.dispatch_requirements.keyIterator();
+                while (requirements.next()) |requirement| _ = try into.addDispatchRequirement(self.allocator, requirement.*);
+                var from_iter = summary.requirements_from.keyIterator();
+                while (from_iter.next()) |callee| try into.requirements_from.put(self.allocator, callee.*, {});
+            }
+            return;
+        }
+
         var requirements = summary.dispatch_requirements.keyIterator();
         while (requirements.next()) |requirement| {
             try self.applyDispatchRequirement(walk, into, requirement.*, demand_node);
+        }
+        try self.applyReachedRequirements(walk, into, summary, demand_node);
+    }
+
+    /// Translate at `demand_node` every dispatch requirement `summary`
+    /// reaches through `requirements_from`, visiting each lambda once. Each
+    /// lambda visited is a summary the running job reads, so the job runs
+    /// again if one of them grows.
+    fn applyReachedRequirements(
+        self: *DemandAnalyzer,
+        walk: *Walk,
+        into: *DemandSummary,
+        summary: *const DemandSummary,
+        demand_node: ?CIR.Node.Idx,
+    ) std.mem.Allocator.Error!void {
+        if (summary.requirements_from.count() == 0) return;
+        var expansion = Expansion.init(self.allocator);
+        defer expansion.deinit(self.allocator);
+        var roots = summary.requirements_from.keyIterator();
+        while (roots.next()) |lambda_idx| try expansion.pending.append(self.allocator, lambda_idx.*);
+        while (expansion.pending.pop()) |lambda_idx| {
+            if ((try expansion.visited.getOrPut(lambda_idx)).found_existing) continue;
+            try self.noteSummaryRead(lambda_idx);
+            const reached = self.summaries.getPtr(lambda_idx) orelse continue;
+            var requirements = reached.dispatch_requirements.keyIterator();
+            while (requirements.next()) |requirement| {
+                try self.applyDispatchRequirement(walk, into, requirement.*, demand_node);
+            }
+            var callees = reached.requirements_from.keyIterator();
+            while (callees.next()) |callee| try expansion.pending.append(self.allocator, callee.*);
         }
     }
 
