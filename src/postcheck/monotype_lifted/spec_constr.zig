@@ -19040,9 +19040,9 @@ test "SpecConstr bounds cumulative inlining across small acyclic wrappers" {
     } } });
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
-    const index = try pass.buildCrossingIndex();
-    defer index.deinit();
-    pass.crossing_index = index;
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    pass.crossing_index = crossing_index;
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
 
@@ -19239,9 +19239,9 @@ test "issue 12505 SpecConstr charges wide record update expansion to inline grow
 
     var pass = try Pass.init(allocator, &program);
     defer pass.deinit();
-    const index = try pass.buildCrossingIndex();
-    defer index.deinit();
-    pass.crossing_index = index;
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    pass.crossing_index = crossing_index;
     var cloner = Cloner.initForRewrite(&pass);
     defer cloner.deinit();
     const root_source_size = (try exprBodySizeWithin(allocator, &program, call, spec_constr_body_expr_threshold)).exactValue() orelse return error.TestUnexpectedResult;
