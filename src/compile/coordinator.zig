@@ -590,8 +590,8 @@ pub const ModuleState = struct {
     source_dir_override: ?[]const u8 = null,
     /// Raw source file state observed by the parse worker before normalization.
     source_file_state: ?watch_inputs.State = null,
-    /// Compiler role assigned during package discovery for this module.
-    module_role: ModuleEnv.ModuleRole = .user,
+    /// Its package's role, assigned from package discovery.
+    module_role: ModuleEnv.ModuleRole,
     /// Top-level names that package metadata requires as compile-time roots.
     explicit_root_ident_names: []const []const u8 = &.{},
     /// Post-canonicalization validation this module receives.
@@ -669,8 +669,9 @@ pub const ModuleState = struct {
     /// lowers a depth.
     pub const unreached_depth: u32 = std.math.maxInt(u32);
 
-    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8) ModuleState {
+    pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8, module_role: ModuleEnv.ModuleRole) ModuleState {
         return .{
+            .module_role = module_role,
             .name = name,
             .qualified_name = qualified_name,
             .path = path,
@@ -970,6 +971,8 @@ pub const PackageState = struct {
     root_file: ?[]const u8,
     /// Source URL data when this package came from a URL bundle.
     url: ?package_source.UrlSource,
+    /// The role of every module of this package.
+    module_role: ModuleEnv.ModuleRole = .user,
     /// All modules in this package
     modules: std.ArrayList(ModuleState),
     /// Module name -> module ID lookup
@@ -1099,7 +1102,7 @@ pub const PackageState = struct {
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
 
-        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path));
+        try self.modules.append(gpa, ModuleState.init(owned_name, owned_qualified_name, owned_path, self.module_role));
         errdefer _ = self.modules.pop();
         try self.module_names.put(owned_name, id);
 
@@ -2330,11 +2333,14 @@ pub const ExpectDiagramDemand = union(enum) {
         name: []const u8,
     };
 
-    fn ofModule(self: ExpectDiagramDemand, path: []const u8) ModuleEnv.ExpectDiagrams {
+    /// A dependency has no top-level `expect` to diagram, so its cache entries
+    /// do not depend on what the command diagrams.
+    fn ofModule(self: ExpectDiagramDemand, module: *const ModuleState) ModuleEnv.ExpectDiagrams {
+        if (module.module_role == .dependency) return .effectful;
         return switch (self) {
             .effectful => .effectful,
             .every => .every,
-            .modules => |modules| if (modules.contains(path)) .every else .effectful,
+            .modules => |modules| if (modules.contains(module.path)) .every else .effectful,
         };
     }
 };
@@ -3856,7 +3862,7 @@ pub const Coordinator = struct {
                 .module_role = mod.module_role,
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 .is_entry_module = self.isEntryModule(pkg, module_id),
                 .discovered = discovered,
             },
@@ -7786,7 +7792,7 @@ pub const Coordinator = struct {
                     base.invariant("compile.coordinator.enqueueCanonicalizeTask missing cached AST for {s}", .{mod.name}),
                 .depth = mod.depth,
                 .validation = mod.validation,
-                .expect_diagrams = self.expect_diagram_demand.ofModule(mod.path),
+                .expect_diagrams = self.expect_diagram_demand.ofModule(mod),
                 // The parse task keyed its cache probe on this flag, so it is
                 // the flag canonicalization consumes; recomputing it here
                 // could disagree with the key the entry is stored under.
@@ -9821,6 +9827,14 @@ test "warm build reloads the immutable platform without checking or republishing
     try std.testing.expectEqualSlices(u8, &cold.artifact_key, &warm.artifact_key);
     try std.testing.expectEqualSlices(u8, cold.executable_root_bytes, warm.executable_root_bytes);
     try std.testing.expectEqualSlices(u8, cold.app_root_bytes, warm.app_root_bytes);
+}
+
+test "a dependency diagrams the same expects whatever the build demands" {
+    const user = ModuleState.init("Main", "app.Main", "/app/Main.roc", .user);
+    const dependency = ModuleState.init("Counter", "counter.Counter", "/packages/Counter.roc", .dependency);
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.every, (ExpectDiagramDemand{ .every = {} }).ofModule(&user));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .every = {} }).ofModule(&dependency));
+    try std.testing.expectEqual(ModuleEnv.ExpectDiagrams.effectful, (ExpectDiagramDemand{ .effectful = {} }).ofModule(&dependency));
 }
 
 test "the platform is observed once, before the app is checked, whether checked or cached" {
