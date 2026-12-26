@@ -17470,6 +17470,9 @@ Relating a signature to a use, and substituting a use's bindings into a type,
 visit only the parts from which a variable, a kind variable or a closed row
 node is reachable: the type store records of each interned type whether one is
 (`Store.isBindingFree`), and a type without any is its own instantiation.
+Relating the type of a method taken by its name also visits such a part where
+the other side is a different type, since the two may be apart there (Type
+Descriptors).
 Every descriptor the body takes of a type containing such a node reads that
 input, so the position of a field or tag (`field_index`, `tag_index`) comes
 from the whole value's closed type through its nominal wrapper, and `dyn_eq`,
@@ -21208,6 +21211,23 @@ a requirement on one of a body's own variables that its scopes hold no
 dictionary for, where the body composes such a nominal's descriptor over that
 variable without the override's `where` clause in scope.
 
+A method named `is_eq` or `to_hash` is still an ordinary method: it may have
+any type (`Box2(a) -> Bool`, or `W((x, y)), W((x, y)) -> Bool` on a
+`W((U64, U64, U64))`). Checking accepts a comparison or a hash only where the
+method has the operation's interface, so a method whose type is *apart* from
+that interface at the nominal's arguments is never called through the
+descriptor. Two types are apart when at some position they are functions of
+different arity, tuples of different length, or different nominal types: no
+instantiation makes them equal. The override of such a method is the
+`checked_error` crash dictionary, exactly as the override of a rejected method
+is, and so is a requirement whose dispatcher's method is apart from the
+requirement's callable. Whether a method applies can depend on the nominal's
+arguments, so lowering decides it where it instantiates the override
+(`Program.instantiateTarget`); a declaration alone cannot. `to_inspect` needs
+no such decision, since checking records which declarations are inspect
+overrides (Inspect Overrides) and inspection renders the default form of a
+type without one.
+
 A type declared in a function body may name the body's type variables in its
 backing. Its occurrences are instantiated at those variables' types as well as
 at its own arguments: the converted nominal carries the body's variables its
@@ -21239,7 +21259,10 @@ values through descriptors, never on descriptors. An override capturing such a
 descriptor is likewise distinct static data for one method: two override scopes
 merged into one descriptor agree on a nominal type when each of its methods
 enters the same procedure, and the merged scope keeps the first scope's
-callables.
+callables. They also agree where one scope holds the crash dictionary of a
+method apart from its interface: a body that composed the nominal over its own
+variables may not have been able to tell that the arguments an instantiation
+gives them set the two apart, and nothing calls the method at those arguments.
 
 #### Descriptor Demand
 
@@ -21660,10 +21683,11 @@ as checking selects targets: the method the dispatcher's owner registers,
 with that method's own requirements resolved the same way; a structural
 derivation where the owner registers none; a crashing dictionary where no
 value of the dispatcher can exist; and for a scope variable, a structural
-method over its descriptor for a method descriptors carry, or else its
-scope's dictionary, adapted from the interface its scope's requirement names
-to the requirement's callable (Sealed Result Rows). A target's scheme
-variables its callable leaves open are fixed by relating each resolved
+method over its descriptor for a method descriptors carry, required at the
+interface they carry it at (below), or else its scope's dictionary, adapted
+from the interface its scope's requirement names to the requirement's
+callable (Sealed Result Rows). A target's scheme variables its callable
+leaves open are fixed by relating each resolved
 requirement's method back to the requirement's callable. A nominal override
 is instantiated at its method's interface:
 `is_eq` at `T, T -> Bool`, `to_hash` at `T, Hasher -> Hasher` with the
