@@ -480,10 +480,18 @@ pub fn roc_builtins_str_join_with(out: *RocStr, list_bytes: ?[*]u8, list_len: us
     out.* = strJoinWithC(l, sep, roc_ops);
 }
 
-/// Wrapper: strFromParts([]const RocStr, *RocOps) -> RocStr: an interpolated
-/// literal's `count` parts at `parts`, written once. Every part is borrowed.
-pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: usize) callconv(.c) void {
-    out.* = str.strFromParts(parts[0..count], in_process_host.ops());
+/// Wrapper: strFromParts([]const RocStr, UpdateMode, *RocOps) -> RocStr: an
+/// interpolated literal's `count` parts at `parts`, written once. The first
+/// part is consumed and the others are borrowed. The update mode is forwarded
+/// to the builtin's uniqueness check of the first part; `.InPlace` skips it.
+pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: usize, update_mode: utils.UpdateMode) callconv(.c) void {
+    out.* = str.strFromParts(parts[0..count], update_mode, in_process_host.ops());
+}
+
+/// Wrapper: strFromPartsBorrowed([]const RocStr, *RocOps) -> RocStr: as
+/// `roc_builtins_str_from_parts`, borrowing every part.
+pub fn roc_builtins_str_from_parts_borrowed(out: *RocStr, parts: [*]const RocStr, count: usize) callconv(.c) void {
+    out.* = str.strFromPartsBorrowed(parts[0..count], in_process_host.ops());
 }
 
 /// Wrapper: reserveC(RocStr, u64, UpdateMode, *RocOps) -> RocStr. The update

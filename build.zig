@@ -2368,6 +2368,7 @@ pub fn build(b: *std.Build) void {
     const run_check_match_extension_codegen_step = b.step("run-check-match-extension-codegen", "Check the pinned instruction counts for the match-extension loop");
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
+    const run_check_dev_range_loop_cost_step = b.step("run-check-dev-range-loop-cost", "Check that a for loop over a range stays within its per-iteration instruction budget in dev builds");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
     const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
@@ -3213,6 +3214,11 @@ pub fn build(b: *std.Build) void {
     run_str_eq_same_allocation_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
+
+    const run_dev_range_loop_cost_check = b.addSystemCommand(&.{ "bash", "ci/check_dev_range_loop_cost.sh" });
+    run_dev_range_loop_cost_check.addFileArg(fixture_roc);
+    run_dev_range_loop_cost_check.setCwd(test_fixtures.cachedRoot(&.{}));
+    run_check_dev_range_loop_cost_step.dependOn(&run_dev_range_loop_cost_check.step);
 
     const run_record_consumer_copies_check = b.addSystemCommand(&.{ "bash", "ci/check_record_consumer_copies.sh" });
     run_record_consumer_copies_check.addFileArg(fixture_roc);

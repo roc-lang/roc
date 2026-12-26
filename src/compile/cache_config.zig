@@ -465,8 +465,10 @@ pub const Constants = struct {
     /// 222: each module records which of its top-level expects record their
     /// intermediate values.
     /// 223: each module carries the types and names its importers read.
-    /// 224: the identifiers of the methods derived parsers and encoders call.
-    pub const CACHE_VERSION = 224;
+    /// 224: a selected hoisted root records the range of destructure validations
+    /// inside its expression.
+    /// 225: the identifiers of the methods derived parsers and encoders call.
+    pub const CACHE_VERSION = 225;
 };
 
 /// Configuration for the Roc cache system.

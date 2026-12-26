@@ -396,6 +396,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
     comptime std.debug.assert(str_small_bit == std.math.minInt(@TypeOf(str_small_bit)));
 
     const roc_list_size: u32 = RocList.word_count * target_ptr_size;
+    // Widest element `list_append_unsafe` copies inline: `copyChunked` copies
+    // up to this many bytes with straight-line loads and stores.
+    const inline_list_append_max_elem_size: u32 = 32;
     const list_bytes_offset: i32 = @intCast(RocList.targetFieldOffset(.bytes, target_ptr_size));
     const list_len_offset: i32 = @intCast(RocList.targetFieldOffset(.length, target_ptr_size));
     const list_capacity_offset: i32 = @intCast(RocList.targetFieldOffset(.capacity_or_alloc_ptr, target_ptr_size));
@@ -1906,7 +1909,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.codegen.callee_saved_available &= ~(generalRegBit(CC.ROC_OPS_SAVE_REG) | generalRegBit(CC.RESULT_PTR_SAVE_REG));
 
             const root_proc = try self.compiledProcForId(root_proc_id);
-            const final_result = try self.generateCallToCompiledProc(root_proc, &.{}, &.{}, result_layout);
+            const final_result = try self.generateCallToCompiledProc(root_proc, &.{}, &.{}, result_layout, null);
             const actual_ret_layout = result_layout;
 
             // If the root never returns, the trap path has already been emitted and
@@ -2374,21 +2377,54 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     // one only bumps the length.
                     if (is_zst) return self.emitZstListOneLonger(list_offset);
 
-                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size_align.size);
+                    const elem_size: u32 = elem_size_align.size;
+                    const elem_offset: i32 = try self.ensureOnStack(elem_loc, elem_size);
 
                     // Allocate result slot (RocList)
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
 
-                    // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
-                    try builder.addLeaArg(frame_ptr, elem_offset);
-                    try builder.addImmArg(@as(i64, @intCast(elem_size_align.size)));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
+                    // Elements wider than `inline_list_append_max_elem_size`
+                    // would need a word-at-a-time copy loop, which loses to
+                    // the builtin's `memmove`; those keep the builtin call.
+                    if (elem_size > inline_list_append_max_elem_size) {
+                        // roc_builtins_list_append_unsafe(out, list_bytes, list_len, list_cap, element, element_width, roc_ops)
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addLeaArg(frame_ptr, result_offset);
+                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_offset);
+                        try builder.addLeaArg(frame_ptr, elem_offset);
+                        try builder.addImmArg(@as(i64, @intCast(elem_size)));
+                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_append_unsafe));
 
-                    // Return as .list_stack so recursive calls properly detect this as a list argument
+                        // Return as .list_stack so recursive calls properly detect this as a list argument
+                        return listStackAt(result_offset);
+                    }
+
+                    // Inline `listAppendUnsafe`: ARC proved the list uniquely
+                    // owns an allocation with a spare slot, so the element's
+                    // bytes go to `bytes + len * elem_size` and the result is
+                    // the same data pointer and capacity word (copied through
+                    // unchanged, slice tag included) with the length plus one.
+                    const word_reg, const len_reg, const addr_reg = try self.allocTempGenerals(3);
+                    defer self.freeGenerals(.{ addr_reg, len_reg, word_reg });
+
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_capacity_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_capacity_offset, word_reg);
+                    try self.emitLoad(widths.word_width, word_reg, frame_ptr, list_offset + list_bytes_offset);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_bytes_offset, word_reg);
+                    try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_offset + list_len_offset);
+
+                    if (std.math.isPowerOfTwo(elem_size)) {
+                        try self.emitShiftImm(.shl, widths.word_width, addr_reg, len_reg, std.math.log2_int(u32, elem_size));
+                    } else {
+                        try self.emitLoadImm(widths.word_width, addr_reg, elem_size);
+                        try self.codegen.emitMul(widths.word_width, addr_reg, addr_reg, len_reg);
+                    }
+                    try self.codegen.emitAdd(widths.word_width, addr_reg, addr_reg, word_reg);
+                    try self.copyChunked(word_reg, frame_ptr, elem_offset, addr_reg, 0, elem_size);
+
+                    try self.emitAddImm(widths.word_width, len_reg, len_reg, 1);
+                    try self.emitStore(widths.word_width, frame_ptr, result_offset + list_len_offset, len_reg);
                     return listStackAt(result_offset);
                 },
                 .num_from_le_bytes_unchecked => {
@@ -2843,29 +2879,19 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     expectArgCount(ll.op, args, 1);
                     if ((ll.unique_args & 1) != 0) return .{ .immediate_i64 = 1 };
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_owned_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .owned) };
                 },
                 .list_slack_unique => {
                     // list_slack_unique(list) -> U64
                     expectArgCount(ll.op, args, 1);
                     const list_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+                    // The empty list has a null data pointer.
+                    if (list_loc == .immediate_i64 and list_loc.immediate_i64 == 0) return .{ .immediate_i64 = 0 };
                     const list_off = try self.ensureOnStack(list_loc, roc_list_size);
-                    {
-                        // wrap(list_bytes, list_len, list_cap, roc_ops)
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_slack_unique));
-                    }
-                    return try self.scalarRetReg();
+                    return .{ .general_reg = try self.emitListUniqueMeasure(list_off, .slack) };
                 },
                 .list_append_le_bytes, .list_append_le_bytes_unsafe => {
                     // list_append_le_bytes(list, value, count) -> List
@@ -3778,7 +3804,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
                     return try self.callStr2RocOpsToResult(a_off, b_off, LowLevelBuiltins.strOp(.str_split_on), .list, null);
                 },
-                .str_from_parts => {
+                .str_from_parts, .str_from_parts_borrowed => {
                     // str_from_parts(parts...) -> Str: the parts copied into
                     // one stack region, the builtin given its address and
                     // their count; it writes them once.
@@ -3806,7 +3832,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addLeaArg(frame_ptr, result_offset);
                     try builder.addLeaArg(frame_ptr, region);
                     try builder.addImmArg(@intCast(count));
-                    try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
+                    if (ll.op == .str_from_parts) {
+                        try builder.addImmArg(updateModeImmForArg0(ll.unique_args));
+                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts));
+                    } else {
+                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_from_parts_borrowed));
+                    }
                     return .{ .stack_str = result_offset };
                 },
                 .str_join_with => {
@@ -8619,6 +8650,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             const size = self.getLayoutSize(layout_idx);
             if (size == 0) return;
+            // A value assembled in the local's own slot is already in place.
+            if (stackOffsetOf(normalized)) |from| if (stackOffsetOf(stable_loc) == from) return;
 
             switch (stable_loc) {
                 .stack => |stack_loc| try self.copyBytesToStackOffset(stack_loc.offset, normalized, size),
@@ -14216,6 +14249,53 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
         }
 
+        /// The frame offset at which a statement assembles the `size`-byte
+        /// value it binds `target` to: the target's own slot, or a fresh one
+        /// when the value goes elsewhere (a null `target`) or an operand
+        /// occupies any byte of the target's slot. The stack plan gives a
+        /// target the slot of an operand the statement reads last, and such a
+        /// statement writes part of its result before it has read every
+        /// operand.
+        fn resultSlot(self: *Self, target: ?LocalId, size: u32, operands: []const LocalSpan, operand: ?LocalId) i32 {
+            const home = self.localStackExtent(target orelse return self.codegen.allocStackSlot(size)) orelse return self.codegen.allocStackSlot(size);
+            std.debug.assert(home.size == size);
+            if (operand) |local| if (self.localOverlaps(local, home)) return self.codegen.allocStackSlot(size);
+            for (operands) |span| {
+                const locals = self.store.getLocalSpan(span);
+                for (0..locals.len) |i| {
+                    if (self.localOverlaps(GuardedList.at(locals, i), home)) return self.codegen.allocStackSlot(size);
+                }
+            }
+            return home.offset;
+        }
+
+        const StackExtent = struct { offset: i32, size: u32 };
+
+        /// The frame offset of a value in the frame, or null for one held
+        /// anywhere else.
+        fn stackOffsetOf(loc: ValueLocation) ?i32 {
+            return switch (loc) {
+                .stack => |s| s.offset,
+                inline .stack_i128, .stack_str => |offset| offset,
+                .list_stack => |list| list.struct_offset,
+                .general_reg, .float_reg, .vector_reg, .resident, .immediate_i64, .immediate_f32, .immediate_f64, .immediate_i128, .noreturn => null,
+            };
+        }
+
+        /// The bytes of the frame slot `local` is bound to, or null when it is
+        /// bound to none.
+        fn localStackExtent(self: *Self, local: LocalId) ?StackExtent {
+            const loc = self.local_locations.get(localKey(local)) orelse return null;
+            const offset = stackOffsetOf(loc) orelse return null;
+            return .{ .offset = offset, .size = self.getLayoutSize(self.localLayout(local)) };
+        }
+
+        fn localOverlaps(self: *Self, local: LocalId, extent: StackExtent) bool {
+            const other = self.localStackExtent(local) orelse return false;
+            return other.offset < extent.offset + @as(i32, @intCast(extent.size)) and
+                extent.offset < other.offset + @as(i32, @intCast(other.size));
+        }
+
         fn generateStruct(self: *Self, s: anytype) Allocator.Error!ValueLocation {
             const ls = self.layout_store;
             const target_layout = ls.getLayout(s.target_layout);
@@ -14278,7 +14358,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .immediate_i64 = 0 };
                     }
 
-                    const base_offset = self.codegen.allocStackSlot(stack_size);
+                    const base_offset = self.resultSlot(s.target, stack_size, &.{s.fields}, null);
                     const field_exprs = self.store.getLocalSpan(s.fields);
 
                     for (0..field_exprs.len) |i| {
@@ -14309,9 +14389,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .dynamic,
                 => {
                     base.invariant(
-                        "LIR/codegen invariant violated: assign_struct target local {d} layout {d} ({s}) is not runtime struct or zst layout; proc={?d} stmt={?d}",
+                        "LIR/codegen invariant violated: assign_struct target local {?d} layout {d} ({s}) is not runtime struct or zst layout; proc={?d} stmt={?d}",
                         .{
-                            @backingInt(s.target),
+                            @as(?u32, if (s.target) |target| @backingInt(target) else null),
                             @backingInt(s.target_layout),
                             @tagName(target_layout.tag),
                             if (self.current_proc_name) |name| @as(?u64, name.raw()) else null,
@@ -14423,7 +14503,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const variant_payload_layout = variants.get(tag.variant_index).payload_layout;
 
             if (tag.payload) |payload_local| {
-                const base_offset = self.codegen.allocStackSlot(stack_size);
+                const base_offset = self.resultSlot(tag.target, stack_size, &.{}, tag.payload);
                 try self.zeroStackArea(base_offset, stack_size);
 
                 const arg_loc = try self.coerceRefLocalValueToLayout(
@@ -14442,7 +14522,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                 return self.stackLocationForLayout(tag.target_layout, base_offset);
             } else {
-                const base_offset = self.codegen.allocStackSlot(stack_size);
+                const base_offset = self.resultSlot(tag.target, stack_size, &.{}, tag.payload);
                 try self.zeroStackArea(base_offset, stack_size);
 
                 const disc_offset = tu_data.discriminant_offset.get(self.layout_store.targetUsize());
@@ -14514,12 +14594,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             if (proc_spec.hosted.get()) |hosted| {
                 return try self.generateCAbiCall(.{ .hosted = hosted }, arg_locs, arg_layouts, call.ret_layout);
             }
+            const ret_slot = if (self.needsInternalReturnByPointer(call.ret_layout))
+                self.resultSlot(call.target, self.getLayoutSize(call.ret_layout), &.{call.args}, null)
+            else
+                null;
             if (proc_spec.linked) {
-                return try self.generateRocCall(.{ .linked = proc_spec.identity }, arg_locs, arg_layouts, call.ret_layout);
+                return try self.generateRocCall(.{ .linked = proc_spec.identity }, arg_locs, arg_layouts, call.ret_layout, ret_slot);
             }
 
             const proc = try self.compiledProcForId(call.proc);
-            return try self.generateCallToCompiledProc(proc, arg_locs, arg_layouts, call.ret_layout);
+            return try self.generateCallToCompiledProc(proc, arg_locs, arg_layouts, call.ret_layout, ret_slot);
         }
 
         /// Whether a direct call passes or returns dynamic values: the callee
@@ -14607,9 +14691,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             const value_loc = if (callee.linked)
-                try self.generateRocCall(.{ .linked = callee.identity }, arg_locs, arg_layouts, callee.ret_layout)
+                try self.generateRocCall(.{ .linked = callee.identity }, arg_locs, arg_layouts, callee.ret_layout, null)
             else
-                try self.generateCallToCompiledProc(try self.compiledProcForId(proc_id), arg_locs, arg_layouts, callee.ret_layout);
+                try self.generateCallToCompiledProc(try self.compiledProcForId(proc_id), arg_locs, arg_layouts, callee.ret_layout, null);
             if (result_target) |dst| {
                 try self.emitDriveInto(drive, dst);
                 return self.finishTarget(target_local, dst);
@@ -14963,11 +15047,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             closure_local: LocalId,
             call_args: LocalSpan,
             arg_plan: lir.LIR.ErasedCallArgsPlanId,
-            ret_layout: layout.Idx,
+            target: LocalId,
             reuse_closure: bool,
             deferred: bool,
         ) Allocator.Error!ValueLocation {
             try self.spillAllVectorLocals();
+            const ret_layout = self.localLayout(target);
             const closure_layout = self.localLayout(closure_local);
             const runtime_closure_layout = self.runtimeRepresentationLayoutIdx(closure_layout);
             const closure_layout_val = self.layout_store.getLayout(runtime_closure_layout);
@@ -15028,7 +15113,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.codegen.freeGeneral(capture_ptr_reg);
             const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
             const ret_size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_ret_layout)).size;
-            const ret_buffer_offset = if (ret_size == 0) 0 else self.codegen.allocStackSlot(ret_size);
+            const ret_buffer_offset = if (ret_size == 0) 0 else self.resultSlot(target, ret_size, &.{call_args}, closure_local);
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             const fn_slot = self.codegen.allocStackSlot(8);
@@ -15801,8 +15886,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             args: []const ValueLocation,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
+            ret_slot: ?i32,
         ) Allocator.Error!ValueLocation {
-            return try self.generateRocCall(.{ .compiled = proc }, args, arg_layouts, ret_layout);
+            return try self.generateRocCall(.{ .compiled = proc }, args, arg_layouts, ret_layout, ret_slot);
         }
 
         fn generateRocCall(
@@ -15811,10 +15897,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             args: []const ValueLocation,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
+            /// Where a result returned by pointer goes: storage of the
+            /// result's size that no argument occupies, or null for a fresh
+            /// slot.
+            ret_slot: ?i32,
         ) Allocator.Error!ValueLocation {
             std.debug.assert(args.len == arg_layouts.len);
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
-            const ret_buffer_offset = if (needs_ret_ptr) blk: {
+            const ret_buffer_offset = if (needs_ret_ptr) ret_slot orelse blk: {
                 const runtime_ret_layout = self.runtimeRepresentationLayoutIdx(ret_layout);
                 const size = self.layout_store.layoutSizeAlign(self.layout_store.getLayout(runtime_ret_layout)).size;
                 break :blk self.codegen.allocStackSlot(size);
@@ -16472,6 +16562,62 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer self.codegen.freeGeneral(len_reg);
             try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_off + list_len_offset);
             return self.emitZstListKeeping(list_off, len_reg);
+        }
+
+        /// Inline `listOwnedUnique` (`.owned`) or `listSlackUnique`
+        /// (`.slack`) on the RocList at `list_off`. Both answer 0 for a
+        /// seamless slice or a null data pointer. Otherwise the list is
+        /// unique when its capacity is zero (`RocList.refcount` reports 1) or
+        /// when the count word just before the data, read with acquire
+        /// ordering as `utils.loadRefcountForUniqueness` does, equals 1, so a
+        /// static-data count of 0 is never unique. A unique list answers 1
+        /// (`.owned`) or capacity minus length (`.slack`); any other answers
+        /// 0. Returns the result register.
+        fn emitListUniqueMeasure(self: *Self, list_off: i32, comptime measure: enum { owned, slack }) Allocator.Error!GeneralReg {
+            const result_reg = try self.allocTempGeneral();
+            const cap_reg, const temp_reg = try self.allocTempGenerals(2);
+            defer self.freeGenerals(.{ temp_reg, cap_reg });
+
+            try self.emitLoadImm(widths.word_width, result_reg, 0);
+            try self.emitLoad(widths.word_width, cap_reg, frame_ptr, list_off + list_capacity_offset);
+            try self.emitLoadImm(widths.word_width, temp_reg, seamless_slice_tag);
+            try self.codegen.emitAnd(widths.word_width, temp_reg, temp_reg, cap_reg);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const slice_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_bytes_offset);
+            try self.emitCmpImm(widths.word_width, temp_reg, 0);
+            const null_patch = try self.emitCondJump(condCode(.equal));
+
+            try self.emitShiftImm(.shr, widths.word_width, cap_reg, cap_reg, RocList.capacity_shift);
+            try self.emitCmpImm(widths.word_width, cap_reg, 0);
+            const zero_cap_patch = try self.emitCondJump(condCode(.equal));
+
+            // The count word sits one word below the data pointer in `temp_reg`.
+            switch (isa) {
+                .x86_64 => try self.emitLoad(widths.word_width, temp_reg, temp_reg, -@as(i32, target_ptr_size)),
+                .aarch64 => {
+                    try self.emitSubImm(widths.word_width, temp_reg, temp_reg, target_ptr_size);
+                    try self.codegen.emit.ldarRegMem(widths.word_width, temp_reg, temp_reg);
+                },
+            }
+            try self.emitCmpImm(widths.word_width, temp_reg, 1);
+            const shared_patch = try self.emitCondJump(condCode(.not_equal));
+
+            try self.codegen.patchJump(zero_cap_patch, self.codegen.currentOffset());
+            switch (measure) {
+                .owned => try self.emitLoadImm(widths.word_width, result_reg, 1),
+                .slack => {
+                    try self.emitLoad(widths.word_width, temp_reg, frame_ptr, list_off + list_len_offset);
+                    try self.codegen.emitSub(widths.word_width, result_reg, cap_reg, temp_reg);
+                },
+            }
+
+            const done = self.codegen.currentOffset();
+            try self.codegen.patchJump(slice_patch, done);
+            try self.codegen.patchJump(null_patch, done);
+            try self.codegen.patchJump(shared_patch, done);
+            return result_reg;
         }
 
         /// Allocate `n` temporary general registers, in order.
@@ -18284,6 +18430,33 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// The most bytes `copyChunked` and `fillMem` move without a loop. A
+        /// loop bounds the code a big aggregate takes but executes several more
+        /// instructions per word.
+        const unrolled_copy_limit: u32 = 128;
+
+        /// The most bytes they address word by word from a base too far away
+        /// to encode. A longer extent first brings its base nearby.
+        const far_copy_limit: u32 = 32;
+
+        /// Whether every word of the `size` bytes at `offset` from a base
+        /// takes one instruction to address. x86-64 encodes any frame offset;
+        /// AArch64 encodes signed 9-bit ones.
+        fn wordsAreNear(offset: i32, size: u32) bool {
+            return switch (isa) {
+                .x86_64 => true,
+                .aarch64 => offset >= -256 and @as(i64, offset) + size <= 256,
+            };
+        }
+
+        /// A temporary register holding `base` plus `offset`.
+        fn allocAddress(self: *Self, base_reg: GeneralReg, offset: i32) Allocator.Error!GeneralReg {
+            const address = try self.allocTempGeneral();
+            try self.emitLoadImm(widths.word_width, address, offset);
+            try self.codegen.emitAdd(widths.word_width, address, address, base_reg);
+            return address;
+        }
+
         /// Copy exactly `size` bytes from [src_base + src_offset] to
         /// [dst_base + dst_offset], never a byte more, so it is safe for
         /// buffers whose exact extent someone else owns (heap allocations,
@@ -18295,7 +18468,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn copyChunked(self: *Self, temp_reg: GeneralReg, src_base: GeneralReg, src_offset: i32, dst_base: GeneralReg, dst_offset: i32, size: u32) Allocator.Error!void {
             // Bound instruction size independently of the aggregate size. This
             // is an encoding limit, not a representation or ownership decision.
-            if (size > 32) {
+            if (size > unrolled_copy_limit) {
                 const src = try self.allocTempGeneral();
                 defer self.codegen.freeGeneral(src);
                 const dst = try self.allocTempGeneral();
@@ -18303,6 +18476,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const count = try self.allocTempGeneral();
                 defer self.codegen.freeGeneral(count);
                 return self.copyLoop(temp_reg, src_base, src_offset, dst_base, dst_offset, size, src, dst, count);
+            }
+            if (size > far_copy_limit) {
+                if (!wordsAreNear(src_offset, size)) {
+                    const src = try self.allocAddress(src_base, src_offset);
+                    defer self.codegen.freeGeneral(src);
+                    return self.copyChunked(temp_reg, src, 0, dst_base, dst_offset, size);
+                }
+                if (!wordsAreNear(dst_offset, size)) {
+                    const dst = try self.allocAddress(dst_base, dst_offset);
+                    defer self.codegen.freeGeneral(dst);
+                    return self.copyChunked(temp_reg, src_base, src_offset, dst, 0, size);
+                }
             }
             if (size == 0) return;
             if (size == target_ptr_size) {
@@ -18401,13 +18586,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const value = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(value);
             try self.emitLoadImm(widths.word_width, value, @bitCast(bits));
-            if (size > 32) {
-                const dst = try self.allocTempGeneral();
+            if (size > unrolled_copy_limit) {
+                const dst = try self.allocAddress(base_reg, offset);
                 defer self.codegen.freeGeneral(dst);
                 const count = try self.allocTempGeneral();
                 defer self.codegen.freeGeneral(count);
-                try self.emitLoadImm(widths.word_width, dst, offset);
-                try self.codegen.emitAdd(widths.word_width, dst, dst, base_reg);
                 try self.emitLoadImm(widths.word_width, count, size / target_ptr_size);
                 const loop = try self.loopHead();
                 try self.emitStore(widths.word_width, dst, 0, value);
@@ -18417,13 +18600,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const repeat = try self.emitJumpIfNotEqual();
                 try self.codegen.patchJump(repeat, loop);
                 try self.fillSmall(value, dst, 0, size % target_ptr_size);
+            } else if (size > far_copy_limit and !wordsAreNear(offset, size)) {
+                const dst = try self.allocAddress(base_reg, offset);
+                defer self.codegen.freeGeneral(dst);
+                try self.fillSmall(value, dst, 0, size);
             } else {
                 try self.fillSmall(value, base_reg, offset, size);
             }
         }
 
         fn fillSmall(self: *Self, value: GeneralReg, base_reg: GeneralReg, offset: i32, size: u32) Allocator.Error!void {
-            std.debug.assert(size <= 32);
+            std.debug.assert(size <= unrolled_copy_limit);
             var remaining = size;
             var off = offset;
             while (remaining >= target_ptr_size) {
@@ -18582,11 +18769,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         const field_slot_offset: i32 = @intCast(target_field_layout.of(.field_slot));
         const field_desc_offset: i32 = @intCast(target_field_layout.of(.desc));
         const field_entry_size: u32 = target_field_layout.size;
-        comptime {
-            // `emitDynFieldAddr` multiplies by 24 with shifts and an add; a
-            // 32-bit target (20-byte entries) needs its own sequence.
-            std.debug.assert(field_entry_size == 24);
-        }
 
         fn localDyn(self: *Self, local: LocalId) ?LIR.DynLocal {
             return self.store.getLocal(local).dyn;
@@ -18717,23 +18899,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
-        /// Bind a closed target to the `size`-byte result in the return
-        /// register.
-        fn bindReturnedScalar(self: *Self, dst_local: LocalId, size: u32) Allocator.Error!void {
-            return self.bindScalarIn(dst_local, size, ret_reg_0);
+        /// Bind a closed target to the scalar in the return register.
+        fn bindReturnedScalar(self: *Self, dst_local: LocalId) Allocator.Error!void {
+            const value = try self.allocTempGeneral();
+            try self.emitMovRegReg(widths.word_width, value, ret_reg_0);
+            try self.bindScalarIn(dst_local, value);
         }
 
-        /// Bind a closed target to the `size`-byte result in `reg`.
-        fn bindScalarIn(self: *Self, dst_local: LocalId, size: u32, reg: GeneralReg) Allocator.Error!void {
+        /// Bind a closed target of 1, 2, 4, or 8 bytes to the value in the low
+        /// bytes of `reg`, which the binding takes over. Only a word stays in
+        /// a register (`residentWidth`); a narrower value is stored at its own
+        /// width, so the register's other bytes may hold anything.
+        fn bindScalarIn(self: *Self, dst_local: LocalId, reg: GeneralReg) Allocator.Error!void {
             if (self.localDyn(dst_local) != null) base.invariant("LIR/codegen invariant violated: dynamic local {d} received a scalar result", .{@backingInt(dst_local)});
-            const slot = self.codegen.allocStackSlot(8);
-            switch (size) {
-                1 => try self.emitStoreW8(frame_ptr, slot, reg),
-                4 => try self.emitStore(.w32, frame_ptr, slot, reg),
-                8 => try self.emitStore(widths.wide64_width, frame_ptr, slot, reg),
-                else => unreachable, // callers pass the width of the runtime entry point's result
-            }
-            try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+            try self.bindAssignedLocal(dst_local, .{ .general_reg = reg });
         }
 
         /// A component address in the return register: a `view` target takes
@@ -18768,11 +18947,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             const size = self.getLayoutSize(self.localLayout(dst_local));
             if (size == 0) return self.bindAssignedLocal(dst_local, .{ .immediate_i64 = 0 });
-            const slot = self.codegen.allocStackSlot(@max(size, 8));
             const temp = try self.allocTempGeneral();
-            try self.copyChunked(temp, address, 0, frame_ptr, slot, size);
-            self.codegen.freeGeneral(temp);
-            try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+            switch (size) {
+                1 => try self.emitLoadW8(temp, address, 0),
+                2 => try self.emitLoadW16(temp, address, 0),
+                4 => try self.emitLoad(.w32, temp, address, 0),
+                target_ptr_size => try self.emitLoad(widths.word_width, temp, address, 0),
+                else => {
+                    const slot = self.codegen.allocStackSlot(@max(size, 8));
+                    try self.copyChunked(temp, address, 0, frame_ptr, slot, size);
+                    self.codegen.freeGeneral(temp);
+                    return self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+                },
+            }
+            try self.bindScalarIn(dst_local, temp);
         }
 
         /// Patch every jump in `jumps` to the current offset.
@@ -19054,11 +19242,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // The semantic index's entry names the field's memory slot.
                 const index_entry: i32 = @intCast(@as(u64, field_index) * field_entry_size);
                 try self.emitLoad(.w32, temp, entry, index_entry + field_slot_offset);
-                // A field entry is 24 bytes: the slot times three, then times eight.
-                try self.emitMovRegReg(widths.word_width, scale, temp);
-                try self.emitShiftImm(.shl, widths.word_width, temp, temp, 1);
-                try self.codegen.emitAdd(widths.word_width, temp, temp, scale);
-                try self.emitShiftImm(.shl, widths.word_width, temp, temp, 3);
+                try self.emitLoadImm(widths.word_width, scale, field_entry_size);
+                try self.codegen.emitMul(widths.word_width, temp, temp, scale);
                 try self.codegen.emitAdd(widths.word_width, entry, entry, temp);
                 try self.emitLoad(widths.word_width, temp, entry, field_desc_offset);
                 try self.emitLoadW8(temp, temp, desc_kind_offset);
@@ -19089,7 +19274,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// low four bytes are its value.
         fn emitDynTagDiscriminant(self: *Self, dst_local: LocalId, tag: anytype) Allocator.Error!void {
             const value = try self.allocTempGeneral();
-            defer self.codegen.freeGeneral(value);
             var done: std.ArrayList(usize) = .empty;
             defer done.deinit(self.allocator);
             {
@@ -19118,7 +19302,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitLoad(.w32, value, at, 0);
             }
             try self.patchJumpsHere(done.items);
-            try self.bindScalarIn(dst_local, 4, value);
+            try self.bindScalarIn(dst_local, value);
         }
 
         /// `set_local`, or a join parameter's initialization, where either side
@@ -19204,84 +19388,108 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// for the whole procedure. A dynamic local's address is set once (by
         /// `frame_alloc`, on entry, or by the statement defining a view) and
         /// read by every later statement that writes, copies, or releases its
-        /// bytes; those statements also read its descriptor, which no local
-        /// operand inventory lists.
+        /// bytes; those statements also read its metadata
+        /// (`lir.DynMetadata`), which no local operand inventory lists.
         fn pinDynamicLocalSlots(self: *Self, plan: *StackPlan) Allocator.Error!void {
+            var metadata: lir.DynMetadata = .empty;
+            defer metadata.deinit(self.allocator);
             const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
-                const dyn = self.localDyn(local) orelse continue;
-                inline for (.{ local, dyn.desc }) |pinned| {
-                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
-                    try self.ensureStableLocationForLocal(pinned);
-                }
-                // A field read of an open row's record reads its field's
-                // position or its rest's descriptor
-                // (`LIR.ProductShape.positions`).
-                const product = self.store.getLocal(local).product;
-                if (product == .none) continue;
-                const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-                for (0..positions.len) |position_index| {
-                    const pinned = GuardedList.at(positions, position_index);
-                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
-                    try self.ensureStableLocationForLocal(pinned);
-                }
+                if (self.localDyn(local) == null) continue;
+                try self.pinSlot(plan, local);
+                try metadata.note(self.allocator, self.store, local);
             }
+            var pinned = metadata.locals.constKeyIterator();
+            while (pinned.next()) |local| try self.pinSlot(plan, local);
+        }
+
+        fn pinSlot(self: *Self, plan: *StackPlan, local: LocalId) Allocator.Error!void {
+            if (plan.localIndex(local)) |index| plan.values.items[index].mutable = true;
+            try self.ensureStableLocationForLocal(local);
         }
 
         /// Reserve the procedure's dynamic frame region below the fixed frame
-        /// and set the address of every `frame` dynamic local. The region's
-        /// size is the sum of the locals' aligned descriptor sizes; it is
-        /// released with the frame, whose teardown restores the stack pointer
-        /// from the frame pointer. With `frames`, the region is pushed on that
-        /// frame stack instead, whose holder pops it. Returns the slot holding
-        /// a pushed region's start.
+        /// and set the address of every dynamic local whose storage is in it.
+        /// The addresses are placed downward from the stack pointer, one run
+        /// of `frame` locals per descriptor local: a descriptor's size is a
+        /// multiple of its alignment, so aligning a run's first address aligns
+        /// them all. The region is released with the frame, whose teardown
+        /// restores the stack pointer from the frame pointer. With `frames`,
+        /// the region is pushed on that frame stack instead, whose holder pops
+        /// it. Returns the slot holding a pushed region's start.
         fn generateDynFrameAlloc(self: *Self, frames: ?LocalId) Allocator.Error!?i32 {
             const locals = self.store.getLocalSpan(self.current_proc_frame_locals);
-            var total, var desc_reg, var field = try self.allocTempGenerals(3);
-            try self.emitLoadImm(widths.word_width, total, 0);
+            const address, const size, const field = try self.allocTempGenerals(3);
+            // A pushed region's place is known only once its size is, so its
+            // locals are first placed downward from address zero.
+            if (frames == null)
+                try self.codegen.emit.movRegReg(widths.word_width, address, stack_ptr)
+            else
+                try self.emitLoadImm(widths.word_width, address, 0);
+
+            // The `frame` locals, each linked to the next one sharing its
+            // descriptor local, and the runs in order of their first locals.
+            const Run = struct { desc: LocalId, first: u32, last: u32 };
+            var runs = collections.DenseMap(LocalId, Run).init(self.allocator);
+            defer runs.deinit();
+            const next_in_run = try self.allocator.alloc(collections.OptionalU32, locals.len);
+            defer self.allocator.free(next_in_run);
+            for (next_in_run, 0..) |*next, i| {
+                next.* = .none;
+                const dyn = self.localDyn(GuardedList.at(locals, i)) orelse continue;
+                if (dyn.storage != .frame) continue;
+                const entry = try runs.getOrPut(dyn.desc);
+                if (entry.found_existing) {
+                    next_in_run[entry.value_ptr.last] = .some(@intCast(i));
+                    entry.value_ptr.last = @intCast(i);
+                } else entry.value_ptr.* = .{ .desc = dyn.desc, .first = @intCast(i), .last = @intCast(i) };
+            }
+            var run_entries = runs.iterator();
+            while (run_entries.next()) |entry| {
+                const run = entry.value_ptr;
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(run.desc));
+                try self.emitLoad(.w32, field, size, desc_alignment_offset);
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.codegen.emitNeg(widths.word_width, field, field);
+                try self.codegen.emitSub(widths.word_width, address, address, size);
+                try self.codegen.emitAnd(widths.word_width, address, address, field);
+                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(GuardedList.at(locals, run.first)), address);
+                var next = next_in_run[run.first];
+                while (next.get()) |index| : (next = next_in_run[index]) {
+                    try self.codegen.emitSub(widths.word_width, address, address, size);
+                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(GuardedList.at(locals, index)), address);
+                }
+            }
+
+            // A frame callable's storage: 16-byte aligned, its data pointer
+            // after the 16-byte prefix ending in its refcount word, then the
+            // header, any hot-reload header, and the capture record.
             for (0..locals.len) |i| {
                 const local = GuardedList.at(locals, i);
                 const dyn = self.localDyn(local) orelse continue;
-                if (dyn.storage == .frame_callable) {
-                    // A frame callable's storage: 16-byte aligned, its data
-                    // pointer after the 16-byte prefix ending in its refcount
-                    // word, then the header, any hot-reload header, and the
-                    // capture record.
-                    const prefix = builtins.erased_callable.payload_alignment;
-                    try self.emitLoad(widths.word_width, desc_reg, frame_ptr, try self.localSlot(dyn.desc));
-                    try self.emitAddImm(widths.word_width, total, total, prefix - 1);
-                    try self.emitLoadImm(widths.word_width, field, -@as(i64, prefix));
-                    try self.codegen.emitAnd(widths.word_width, total, total, field);
-                    try self.emitAddImm(widths.word_width, total, total, prefix);
-                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), total);
-                    try self.emitAddImm(widths.word_width, total, total, @intCast(builtins.erased_callable.captureOffset(target_ptr_size) + self.erased_capture_prefix));
-                    try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
-                    try self.codegen.emitAdd(widths.word_width, total, total, field);
-                    continue;
-                }
-                if (dyn.storage != .frame) continue;
-                try self.emitLoad(widths.word_width, desc_reg, frame_ptr, try self.localSlot(dyn.desc));
-                // total = alignForward(total, alignment); the local's offset.
-                try self.emitLoad(.w32, field, desc_reg, desc_alignment_offset);
-                try self.codegen.emitAdd(widths.word_width, total, total, field);
-                try self.emitSubImm(widths.word_width, total, total, 1);
-                try self.codegen.emitNeg(widths.word_width, field, field);
-                try self.codegen.emitAnd(widths.word_width, total, total, field);
-                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), total);
-                try self.emitLoad(.w32, field, desc_reg, desc_size_offset);
-                try self.codegen.emitAdd(widths.word_width, total, total, field);
+                if (dyn.storage != .frame_callable) continue;
+                const prefix = builtins.erased_callable.payload_alignment;
+                try self.emitLoad(widths.word_width, size, frame_ptr, try self.localSlot(dyn.desc));
+                try self.emitLoad(.w32, size, size, desc_size_offset);
+                try self.codegen.emitSub(widths.word_width, address, address, size);
+                try self.emitSubImm(widths.word_width, address, address, @intCast(builtins.erased_callable.captureOffset(target_ptr_size) + self.erased_capture_prefix));
+                try self.emitLoadImm(widths.word_width, field, -@as(i64, prefix));
+                try self.codegen.emitAnd(widths.word_width, address, address, field);
+                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), address);
+                try self.emitSubImm(widths.word_width, address, address, prefix);
             }
-            try self.emitAddImm(widths.word_width, total, total, @intCast(call_stack_alignment - 1));
             try self.emitLoadImm(widths.word_width, field, -@as(i64, call_stack_alignment));
-            try self.codegen.emitAnd(widths.word_width, total, total, field);
+            try self.codegen.emitAnd(widths.word_width, address, address, field);
 
-            var pushed: ?i32 = null;
             if (frames) |frames_local| {
+                // The distance down from zero is the region's size.
                 const slot = self.codegen.allocStackSlot(8);
-                try self.emitStore(widths.word_width, frame_ptr, slot, total);
-                self.freeGenerals(.{ field, desc_reg, total });
+                try self.codegen.emitNeg(widths.word_width, size, address);
+                try self.emitStore(widths.word_width, frame_ptr, slot, size);
+                self.freeGenerals(.{ field, size, address });
                 const frames_slot = try self.ensureOnStack(try self.emitValueLocal(frames_local), target_ptr_size);
+                const start = self.codegen.allocStackSlot(8);
                 {
                     var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
                     defer builder.deinit();
@@ -19289,44 +19497,50 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addMemArg(frame_ptr, slot);
                     try self.callBuiltin(&builder, .frame_stack_push);
                 }
-                try self.emitStore(widths.word_width, frame_ptr, slot, ret_reg_0);
-                total, desc_reg, field = try self.allocTempGenerals(3);
-                try self.emitLoad(widths.word_width, total, frame_ptr, slot);
-                pushed = slot;
-            } else {
-                // Lower the stack pointer by `total`, touching each page it
-                // crosses.
-                const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
-                const loop = try self.loopHead();
-                try self.emitCmpImm(widths.word_width, total, page);
-                const tail = try self.emitCondJump(condCode(.below));
-                try self.emitSubStackPtr(@intCast(page));
-                try self.emitLoad(widths.word_width, field, stack_ptr, 0);
-                try self.emitLoadImm(widths.word_width, field, page);
-                try self.codegen.emitSub(widths.word_width, total, total, field);
-                const back = try self.emitJump();
-                try self.codegen.patchJump(back, loop);
-                try self.codegen.patchJump(tail, self.codegen.currentOffset());
-                switch (isa) {
-                    .aarch64 => try self.codegen.emit.subRegRegReg(.w64, stack_ptr, stack_ptr, total),
-                    .x86_64 => try self.codegen.emit.subRegReg(.w64, stack_ptr, total),
+                try self.emitStore(widths.word_width, frame_ptr, start, ret_reg_0);
+
+                // Each local's distance down from zero becomes its distance
+                // down from the region's end.
+                const end, const place = try self.allocTempGenerals(2);
+                try self.emitLoad(widths.word_width, end, frame_ptr, start);
+                try self.emitLoad(widths.word_width, place, frame_ptr, slot);
+                try self.codegen.emitAdd(widths.word_width, end, end, place);
+                for (0..locals.len) |i| {
+                    const local = GuardedList.at(locals, i);
+                    const dyn = self.localDyn(local) orelse continue;
+                    if (dyn.storage != .frame and dyn.storage != .frame_callable) continue;
+                    try self.emitLoad(widths.word_width, place, frame_ptr, try self.localSlot(local));
+                    try self.codegen.emitAdd(widths.word_width, place, place, end);
+                    try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), place);
                 }
-                try self.emitLoad(widths.word_width, field, stack_ptr, 0);
-                try self.codegen.emit.movRegReg(widths.word_width, total, stack_ptr);
-                self.proc_has_dyn_region = true;
+                self.freeGenerals(.{ place, end });
+                return start;
             }
 
-            // Each local's offset becomes its address in the region.
-            for (0..locals.len) |i| {
-                const local = GuardedList.at(locals, i);
-                const dyn = self.localDyn(local) orelse continue;
-                if (dyn.storage != .frame and dyn.storage != .frame_callable) continue;
-                try self.emitLoad(widths.word_width, field, frame_ptr, try self.localSlot(local));
-                try self.codegen.emitAdd(widths.word_width, field, field, total);
-                try self.emitStore(widths.word_width, frame_ptr, try self.localSlot(local), field);
+            // Lower the stack pointer to `address`, touching each page it
+            // crosses.
+            const total = size;
+            try self.codegen.emit.movRegReg(widths.word_width, total, stack_ptr);
+            try self.codegen.emitSub(widths.word_width, total, total, address);
+            const page: i32 = @intCast(lir.LIR.stack_probe_page_size);
+            const loop = try self.loopHead();
+            try self.emitCmpImm(widths.word_width, total, page);
+            const tail = try self.emitCondJump(condCode(.below));
+            try self.emitSubStackPtr(@intCast(page));
+            try self.emitLoad(widths.word_width, field, stack_ptr, 0);
+            try self.emitLoadImm(widths.word_width, field, page);
+            try self.codegen.emitSub(widths.word_width, total, total, field);
+            const back = try self.emitJump();
+            try self.codegen.patchJump(back, loop);
+            try self.codegen.patchJump(tail, self.codegen.currentOffset());
+            switch (isa) {
+                .aarch64 => try self.codegen.emit.subRegRegReg(.w64, stack_ptr, stack_ptr, total),
+                .x86_64 => try self.codegen.emit.subRegReg(.w64, stack_ptr, total),
             }
-            self.freeGenerals(.{ field, desc_reg, total });
-            return pushed;
+            try self.emitLoad(widths.word_width, field, stack_ptr, 0);
+            self.freeGenerals(.{ field, size, address });
+            self.proc_has_dyn_region = true;
+            return null;
         }
 
         /// Bind a closed target to the address in stack slot `slot`.
@@ -19401,10 +19615,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const reg = try self.allocTempGeneral();
                     try self.emitLoad(widths.word_width, reg, frame_ptr, try self.localSlot(entry.table));
                     try self.emitLoad(widths.word_width, reg, reg, @intCast(LIR.tableEntryOffset(entry.index, target_ptr_size)));
-                    const slot = self.codegen.allocStackSlot(8);
-                    try self.emitStore(widths.word_width, frame_ptr, slot, reg);
-                    self.codegen.freeGeneral(reg);
-                    try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), slot));
+                    try self.bindScalarIn(dst_local, reg);
                 },
                 .copy => |c| {
                     const dst = try self.dynTarget(dst_local);
@@ -19509,7 +19720,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.addBytesArg(&builder, e.lhs);
                     try self.addBytesArg(&builder, e.rhs);
                     try self.callBoxyRuntime(&builder, "roc_desc_eq");
-                    try self.bindReturnedScalar(dst_local, 1);
+                    try self.bindReturnedScalar(dst_local);
                 },
                 .hash => |h| {
                     const seed = self.codegen.allocStackSlot(8);
@@ -19522,7 +19733,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addMemArgWide64(frame_ptr, seed);
                     try self.addBytesArg(&builder, h.value);
                     try self.callBoxyRuntime(&builder, "roc_desc_hash");
-                    try self.bindReturnedScalar(dst_local, 8);
+                    try self.bindReturnedScalar(dst_local);
                 },
                 .inspect => |i| {
                     const dst = try self.dynTarget(dst_local);
@@ -19585,7 +19796,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try builder.addImmArg(0);
                     }
                     try self.callBoxyRuntime(&builder, "roc_desc_closure_frame_or_heap");
-                    try self.bindReturnedScalar(dst_local, 8);
+                    try self.bindReturnedScalar(dst_local);
                 } else if (c.frame) |frame| {
                     // Built in its frame storage. Under hot reloading it
                     // carries the hot-reload header with no code reference
@@ -19611,7 +19822,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try builder.addImmArg(0);
                     }
                     try self.callBoxyRuntime(&builder, "roc_desc_closure_frame");
-                    try self.bindReturnedScalar(dst_local, 8);
+                    try self.bindReturnedScalar(dst_local);
                 } else {
                     const fn_slot = self.codegen.allocStackSlot(8);
                     try self.emitProcAddressToSlot(c.proc, fn_slot);
@@ -19652,7 +19863,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.callBoxyRuntime(&builder, "roc_desc_closure_reuse")
                     else
                         try self.callBoxyRuntime(&builder, "roc_desc_closure");
-                    try self.bindReturnedScalar(dst_local, 8);
+                    try self.bindReturnedScalar(dst_local);
                 },
                 .call_erased => |c| {
                     const closure_slot = self.codegen.allocStackSlot(8);
@@ -19751,7 +19962,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .list_clear => .clear,
                 .list_release_excess_capacity => .release_excess_capacity,
                 .list_reverse => .reverse,
-                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_reserve_for_append, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .frame_stack_enter, .frame_stack_leave, .frame_push, .frame_top, .frame_pop, .frame_set_resume, .frame_resume, .ptr_field, .compare, .crash => null,
+                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_reserve_for_append, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .frame_stack_enter, .frame_stack_leave, .frame_push, .frame_top, .frame_pop, .frame_set_resume, .frame_resume, .ptr_field, .compare, .crash => null,
             };
         }
 
@@ -19812,7 +20023,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.freeGenerals(.{ temp, to, from });
                     return self.finishTarget(dst_local, dst);
                 },
-                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_reserve_for_append, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .frame_stack_enter, .frame_stack_leave, .frame_push, .frame_top, .frame_pop, .frame_set_resume, .frame_resume, .ptr_field, .compare, .crash => {},
+                .str_is_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_reserve_for_append, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_from_parts_borrowed, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .crypto_digest_is_eq, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .frame_stack_enter, .frame_stack_leave, .frame_push, .frame_top, .frame_pop, .frame_set_resume, .frame_resume, .ptr_field, .compare, .crash => {},
             }
             const list_op = boxyListOp(assign.op) orelse base.invariant(
                 "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -22494,6 +22705,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             const value_loc = try self.generateCall(.{
                                 .proc = assign.proc,
                                 .args = assign.args,
+                                .target = assign.target,
                                 .ret_layout = self.localLayout(assign.target),
                             });
                             const driven_loc = try self.emitDrivePending(extra.drive, value_loc, self.localLayout(assign.target));
@@ -22507,7 +22719,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 assign.closure,
                                 assign.args,
                                 assign.arg_plan,
-                                self.localLayout(assign_stmt.target),
+                                assign_stmt.target,
                                 assign.reuse_closure,
                                 assign.deferred,
                             );
@@ -22579,7 +22791,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .assign_struct => |assign| {
                             const value_loc = try self.generateStruct(.{
                                 .fields = assign.fields,
-                                .target = assign.target,
+                                .target = @as(?LocalId, assign.target),
                                 .target_layout = self.localLayout(assign.target),
                             });
                             try self.bindAssignedLocal(assign.target, value_loc);
@@ -22588,6 +22800,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         .assign_tag => |assign| {
                             const value_loc = try self.generateTag(.{
+                                .target = @as(?LocalId, assign.target),
                                 .target_layout = self.localLayout(assign.target),
                                 .variant_index = assign.variant_index,
                                 .discriminant = assign.discriminant,
@@ -22600,7 +22813,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .store_struct => |assign| {
                             const value_loc = try self.generateStruct(.{
                                 .fields = assign.fields,
-                                .target = assign.dest,
+                                .target = @as(?LocalId, null),
                                 .target_layout = assign.struct_layout,
                             });
                             try self.copyValueToPointer(value_loc, assign.struct_layout, assign.dest);
@@ -22609,6 +22822,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                         .store_tag => |assign| {
                             const value_loc = try self.generateTag(.{
+                                .target = @as(?LocalId, null),
                                 .target_layout = assign.tag_layout,
                                 .variant_index = assign.variant_index,
                                 .discriminant = assign.discriminant,
@@ -24720,7 +24934,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .deref => |size| {
                         if (size == 0) continue;
                         try self.emitLoad(.w64, .IP1, frame_ptr, src_off);
-                        if (size > 32) {
+                        if (size > far_copy_limit) {
                             // This prefix precedes incoming argument spills and
                             // follows frame finalization. Use only non-argument
                             // caller-saved registers, without touching allocation.
@@ -25855,7 +26069,7 @@ test "aggregate parameter copy preserves following argument registers" {
 test "aggregate copies have bounded native code size at large frame offsets" {
     const allocator = std.testing.allocator;
     inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
-        for ([_]u32{ 33, 64, 1024, 8192, 1024 * 1024 + 7 }) |size| {
+        for ([_]u32{ 33, 64, 128, 129, 1024, 8192, 1024 * 1024 + 7 }) |size| {
             var store = LirStore.init(allocator);
             defer store.deinit();
             var state = try TestLayoutState.init(allocator);
@@ -25863,7 +26077,9 @@ test "aggregate copies have bounded native code size at large frame offsets" {
             var cg = try LirCodeGen(abiOf(target)).init(allocator, &store, &state.layout_store, .{}, .default);
             defer cg.deinit();
             try cg.copyStackRange(0x110000, 0x70000, size);
-            try std.testing.expect(cg.codegen.getCode().len < 192);
+            // The longest copy without a loop is the longest of all.
+            const longest: usize = if (size == 128) 256 else 192;
+            try std.testing.expect(cg.codegen.getCode().len < longest);
             const before_fill = cg.codegen.currentOffset();
             try cg.zeroStackArea(0x110000, size);
             try cg.poisonStackArea(0x110000, size);
@@ -25896,8 +26112,8 @@ test "aggregate copy loops preserve exact bytes and base registers" {
     var source: [8208]u8 = undefined;
     var dest: [8208]u8 = undefined;
     for (&source, 0..) |*byte, i| byte.* = @truncate(i *% 37 +% 11);
-    for (0..80) |case| {
-        const size: u32 = @intCast(if (case < 72) case else 8192 + case - 72);
+    for (0..160) |case| {
+        const size: u32 = @intCast(if (case < 152) case else 8192 + case - 152);
         @memset(&dest, 0xCD);
         var store = LirStore.init(allocator);
         defer store.deinit();
@@ -25930,8 +26146,8 @@ test "aggregate initialization loops preserve exact extent" {
     const allocator = std.testing.allocator;
     var dest: [8208]u8 = undefined;
     for ([_]u8{ 0, 0xAA }) |byte| {
-        for (0..80) |case| {
-            const size: u32 = @intCast(if (case < 72) case else 8192 + case - 72);
+        for (0..160) |case| {
+            const size: u32 = @intCast(if (case < 152) case else 8192 + case - 152);
             @memset(&dest, 0xCD);
             var store = LirStore.init(allocator);
             defer store.deinit();
@@ -28214,4 +28430,599 @@ test "dev keeps a straight-line chain of integer additions in registers" {
     const short_count = try deadTempChainAArch64LoadStoreCount(8);
     const long_count = try deadTempChainAArch64LoadStoreCount(16);
     try std.testing.expectEqual(short_count, long_count);
+}
+
+/// Straight-line root procedure for the list low-level tests. Each helper adds
+/// one statement, `finish` links them in order, and `check` folds a U64 local
+/// into the value the root returns while folding its expected value the same
+/// way, so one native run checks every observation.
+const ListOpRoot = struct {
+    store: *LirStore,
+    layouts: *layout.Store,
+    steps: std.ArrayList(Step) = .empty,
+    acc: ?LocalId = null,
+    expected: u64 = 0,
+    proc: ?lir.LIR.LirProcSpecId = null,
+
+    const fold_factor: u64 = 1_000_003;
+
+    const RunError = Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual };
+
+    const Step = union(enum) {
+        literal: struct { target: LocalId, value: LIR.LiteralValue },
+        low: struct { target: LocalId, op: lir.LowLevel, args: LocalSpan, unique_args: u64 },
+        rc: struct { value: LocalId, layout_idx: layout.Idx, op: enum { incref, decref } },
+        field: struct { target: LocalId, source: LocalId, idx: u32 },
+        list: struct { target: LocalId, elems: LocalSpan },
+        record: struct { target: LocalId, fields: LocalSpan },
+    };
+
+    fn init(store: *LirStore, layouts: *layout.Store) ListOpRoot {
+        return .{ .store = store, .layouts = layouts };
+    }
+
+    fn deinit(self: *ListOpRoot) void {
+        self.steps.deinit(std.testing.allocator);
+    }
+
+    fn push(self: *ListOpRoot, step: Step) Allocator.Error!void {
+        try self.steps.append(std.testing.allocator, step);
+    }
+
+    fn literal(self: *ListOpRoot, layout_idx: layout.Idx, value: LIR.LiteralValue) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .literal = .{ .target = target, .value = value } });
+        return target;
+    }
+
+    fn int(self: *ListOpRoot, layout_idx: layout.Idx, value: i64) Allocator.Error!LocalId {
+        return self.literal(layout_idx, .{ .i64_literal = .{ .value = value, .layout_idx = layout_idx } });
+    }
+
+    fn low(self: *ListOpRoot, ret_layout: layout.Idx, op: lir.LowLevel, args: []const LocalId) Allocator.Error!LocalId {
+        return self.lowUnique(ret_layout, op, args, 0);
+    }
+
+    fn lowUnique(self: *ListOpRoot, ret_layout: layout.Idx, op: lir.LowLevel, args: []const LocalId, unique_args: u64) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, ret_layout);
+        try self.push(.{ .low = .{ .target = target, .op = op, .args = try self.store.addLocalSpan(args), .unique_args = unique_args } });
+        return target;
+    }
+
+    fn incref(self: *ListOpRoot, value: LocalId, layout_idx: layout.Idx) Allocator.Error!void {
+        try self.push(.{ .rc = .{ .value = value, .layout_idx = layout_idx, .op = .incref } });
+    }
+
+    fn decref(self: *ListOpRoot, value: LocalId, layout_idx: layout.Idx) Allocator.Error!void {
+        try self.push(.{ .rc = .{ .value = value, .layout_idx = layout_idx, .op = .decref } });
+    }
+
+    fn field(self: *ListOpRoot, layout_idx: layout.Idx, source: LocalId, idx: u32) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .field = .{ .target = target, .source = source, .idx = idx } });
+        return target;
+    }
+
+    fn list(self: *ListOpRoot, list_layout: layout.Idx, elems: []const LocalId) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, list_layout);
+        try self.push(.{ .list = .{ .target = target, .elems = try self.store.addLocalSpan(elems) } });
+        return target;
+    }
+
+    fn record(self: *ListOpRoot, layout_idx: layout.Idx, fields: []const LocalId) Allocator.Error!LocalId {
+        const target = try addLocal(self.store, layout_idx);
+        try self.push(.{ .record = .{ .target = target, .fields = try self.store.addLocalSpan(fields) } });
+        return target;
+    }
+
+    fn check(self: *ListOpRoot, value: LocalId, expected: u64) Allocator.Error!void {
+        if (self.acc) |acc| {
+            const factor = try self.int(.u64, @intCast(fold_factor));
+            const scaled = try self.low(.u64, .num_int_mul_wrap, &.{ acc, factor });
+            self.acc = try self.low(.u64, .num_int_add_wrap, &.{ scaled, value });
+        } else {
+            self.acc = value;
+        }
+        self.expected = self.expected *% fold_factor +% expected;
+    }
+
+    fn finish(self: *ListOpRoot) Allocator.Error!lir.LIR.LirProcSpecId {
+        if (self.proc) |proc| return proc;
+        const ret = try self.store.addCFStmt(.{ .ret = .{ .value = self.acc.? } }, .test_fixture);
+        self.proc = try addNoArgProc(self.store, try self.link(ret), .u64);
+        return self.proc.?;
+    }
+
+    /// Link the steps, in order, in front of `next`.
+    fn link(self: *ListOpRoot, first_next: CFStmtId) Allocator.Error!CFStmtId {
+        var next = first_next;
+        var i = self.steps.items.len;
+        while (i > 0) {
+            i -= 1;
+            next = try self.store.addCFStmt(switch (self.steps.items[i]) {
+                .literal => |s| .{ .assign_literal = .{ .target = s.target, .value = s.value, .next = next } },
+                .low => |s| .{ .assign_low_level = .{
+                    .target = s.target,
+                    .op = s.op,
+                    .rc_effect = try self.store.addRcEffect(s.op.rcEffect()),
+                    .extra = try self.store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .unique_args = s.unique_args }),
+                    .args = s.args,
+                    .next = next,
+                } },
+                .rc => |s| switch (s.op) {
+                    .incref => .{ .incref = .{
+                        .value = s.value,
+                        .rc = try self.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .incref, .layout_idx = s.layout_idx })),
+                        .next = next,
+                    } },
+                    .decref => .{ .decref = .{
+                        .value = s.value,
+                        .rc = try self.store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = s.layout_idx })),
+                        .next = next,
+                    } },
+                },
+                .field => |s| .{ .assign_ref = .{
+                    .target = s.target,
+                    .op = LIR.RefOp.field(s.source, s.idx),
+                    .next = next,
+                } },
+                .list => |s| .{ .assign_list = .{ .target = s.target, .elems = s.elems, .next = next } },
+                .record => |s| .{ .assign_struct = .{ .target = s.target, .fields = s.fields, .next = next } },
+            }, .test_fixture);
+        }
+        return next;
+    }
+
+    /// Compile the root for the machine running the tests, run it, and
+    /// compare the folded result with the folded expectations.
+    fn expectRun(self: *ListOpRoot) RunError!void {
+        try expectProcResult(self.store, self.layouts, try self.finish(), self.expected);
+    }
+
+    fn expectProcResult(store: *LirStore, layouts: *layout.Store, root_proc: lir.LIR.LirProcSpecId, expected: u64) RunError!void {
+        const allocator = std.testing.allocator;
+        var strings = try StaticStringData.build(allocator, store, host_lir_codegen_target);
+        defer strings.deinit();
+        var codegen = try HostLirCodeGen.init(allocator, store, layouts, strings.view(), roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = undefined;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
+    }
+
+    /// Compile the root in object-file mode for one target of each native
+    /// architecture and report whether the code calls `function`.
+    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) (Allocator.Error || error{TestExpectedEqual})!bool {
+        const allocator = std.testing.allocator;
+        _ = try self.finish();
+        var found = [_]bool{ false, false };
+        inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }, 0..) |target, t| {
+            var strings = try StaticStringData.build(allocator, self.store, target);
+            defer strings.deinit();
+            var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
+            defer codegen.deinit();
+            codegen.generation_mode = .object_file;
+            try codegen.compileAllProcSpecs(self.store.getProcSpecs());
+            for (codegen.getSymbolNames()) |name| {
+                if (std.mem.eql(u8, name, function.symbolName())) found[t] = true;
+            }
+        }
+        try std.testing.expectEqual(found[0], found[1]);
+        return found[0];
+    }
+
+    /// Compile the root for every native target the dev backend supports, in
+    /// every generation mode, without running it.
+    fn expectCompilesForAllTargets(self: *ListOpRoot) Allocator.Error!void {
+        const allocator = std.testing.allocator;
+        _ = try self.finish();
+        inline for (.{ RocTarget.x64linux, RocTarget.x64win, RocTarget.x64mac, RocTarget.arm64linux, RocTarget.arm64mac, RocTarget.arm64win }) |target| {
+            inline for (.{ GenerationMode.native_execution, GenerationMode.shim_execution, GenerationMode.object_file }) |mode| {
+                var strings = try StaticStringData.build(allocator, self.store, target);
+                defer strings.deinit();
+                var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
+                defer codegen.deinit();
+                codegen.generation_mode = mode;
+                try codegen.compileAllProcSpecs(self.store.getProcSpecs());
+            }
+        }
+    }
+};
+
+/// Appends `values` (literals of `elem_layout`) to a fresh list of
+/// `capacity`, then checks the length, every stored element (widened to U64
+/// with `to_u64`), and both uniqueness checks.
+fn checkScalarAppends(r: *ListOpRoot, elem_layout: layout.Idx, to_u64: ?lir.LowLevel, capacity: i64, values: []const i64) Allocator.Error!void {
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(elem_layout));
+    var current = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, capacity)});
+    for (values, 0..) |value, i| {
+        current = try r.low(list_layout, .list_append_unsafe, &.{ current, try r.int(elem_layout, value) });
+        try r.check(try r.low(.u64, .list_len, &.{current}), i + 1);
+        try r.check(try r.low(.u64, .list_slack_unique, &.{current}), @intCast(capacity - @as(i64, @intCast(i + 1))));
+    }
+    for (values, 0..) |value, i| {
+        const elem = try r.low(elem_layout, .list_get_unsafe, &.{ current, try r.int(.u64, @intCast(i)) });
+        const widened = if (to_u64) |op| try r.low(.u64, op, &.{elem}) else elem;
+        const bits: u64 = @bitCast(value);
+        const expected: u64 = switch (r.layouts.layoutSize(r.layouts.getLayout(elem_layout))) {
+            1 => bits & 0xff,
+            2 => bits & 0xffff,
+            4 => bits & 0xffff_ffff,
+            else => bits,
+        };
+        try r.check(widened, expected);
+    }
+    try r.check(try r.low(.u64, .list_owned_unique, &.{current}), 1);
+    try r.decref(current, list_layout);
+}
+
+test "dev list_append_unsafe stores 1, 2, 4 and 8 byte elements in place" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    try checkScalarAppends(&r, .u8, .u8_to_u64, 4, &.{ 7, 200, 255 });
+    try checkScalarAppends(&r, .u16, .u16_to_u64, 3, &.{ 0xfffe, 1, 300 });
+    try checkScalarAppends(&r, .u32, .u32_to_u64, 5, &.{ 0xfedc_ba98, 2, 0x8000_0001 });
+    try checkScalarAppends(&r, .u64, null, 3, &.{ -1, 0x0123_4567_89ab_cdef, 42 });
+    try checkScalarAppends(&r, .i64, null, 2, &.{ -5, std.math.minInt(i64) });
+
+    // F64 elements, read back as their bits.
+    const f64_list = try r.layouts.insertLayout(layout.Layout.list(.f64));
+    var floats = try r.low(f64_list, .list_with_capacity, &.{try r.int(.u64, 2)});
+    floats = try r.low(f64_list, .list_append_unsafe, &.{ floats, try r.literal(.f64, .{ .f64_literal = 1.5 }) });
+    floats = try r.low(f64_list, .list_append_unsafe, &.{ floats, try r.literal(.f64, .{ .f64_literal = -2.25 }) });
+    for ([_]f64{ 1.5, -2.25 }, 0..) |value, i| {
+        const elem = try r.low(.f64, .list_get_unsafe, &.{ floats, try r.int(.u64, @intCast(i)) });
+        try r.check(try r.low(.u64, .f64_to_bits, &.{elem}), @bitCast(value));
+    }
+    try r.check(try r.low(.u64, .list_slack_unique, &.{floats}), 0);
+    try r.decref(floats, f64_list);
+
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe fills the whole capacity one element at a time" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    var values: [16]i64 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(i64, @intCast(i)) * 1_000_000_007 - 3;
+    try checkScalarAppends(&r, .i64, null, values.len, &values);
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe copies 16-byte, odd-sized and large elements exactly" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    // U128: both halves of each element survive.
+    const u128_list = try r.layouts.insertLayout(layout.Layout.list(.u128));
+    const wide_values = [_]u128{ 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, std.math.maxInt(u128) - 5 };
+    var wide = try r.low(u128_list, .list_with_capacity, &.{try r.int(.u64, 3)});
+    for (wide_values) |value| {
+        const lit = try r.literal(.u128, .{ .i128_literal = try r.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(value), .layout_idx = .u128 }) });
+        wide = try r.low(u128_list, .list_append_unsafe, &.{ wide, lit });
+    }
+    const shift = try r.int(.u8, 64);
+    for (wide_values, 0..) |value, i| {
+        const elem = try r.low(.u128, .list_get_unsafe, &.{ wide, try r.int(.u64, @intCast(i)) });
+        try r.check(try r.low(.u64, .u128_to_u64_wrap, &.{elem}), @truncate(value));
+        const high = try r.low(.u128, .num_shift_right_zf_by, &.{ elem, shift });
+        try r.check(try r.low(.u64, .u128_to_u64_wrap, &.{high}), @truncate(value >> 64));
+    }
+    try r.check(try r.low(.u64, .list_slack_unique, &.{wide}), 1);
+    try r.decref(wide, u128_list);
+
+    // A 3-byte record: the element offset is a multiply, not a shift, and
+    // the copy must not write past the element.
+    const triple = try r.layouts.putCaptureStruct(&.{ .u8, .u8, .u8 });
+    const triple_list = try r.layouts.insertLayout(layout.Layout.list(triple));
+    var triples = try r.low(triple_list, .list_with_capacity, &.{try r.int(.u64, 4)});
+    const triple_values = [_][3]i64{ .{ 1, 2, 3 }, .{ 250, 251, 252 }, .{ 9, 8, 7 } };
+    for (triple_values) |value| {
+        const rec = try r.record(triple, &.{ try r.int(.u8, value[0]), try r.int(.u8, value[1]), try r.int(.u8, value[2]) });
+        triples = try r.low(triple_list, .list_append_unsafe, &.{ triples, rec });
+    }
+    for (triple_values, 0..) |value, i| {
+        const elem = try r.low(triple, .list_get_unsafe, &.{ triples, try r.int(.u64, @intCast(i)) });
+        for (value, 0..) |byte, f| {
+            const got = try r.field(.u8, elem, @intCast(f));
+            try r.check(try r.low(.u64, .u8_to_u64, &.{got}), @intCast(byte));
+        }
+    }
+    try r.check(try r.low(.u64, .list_len, &.{triples}), triple_values.len);
+    try r.decref(triples, triple_list);
+
+    // A 40-byte record, wider than the inline limit, so it goes through the
+    // builtin call.
+    const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+    const big_list = try r.layouts.insertLayout(layout.Layout.list(big));
+    var bigs = try r.low(big_list, .list_with_capacity, &.{try r.int(.u64, 2)});
+    for (0..2) |n| {
+        var fields: [5]LocalId = undefined;
+        for (&fields, 0..) |*f, k| f.* = try r.int(.u64, @intCast(n * 100 + k + 1));
+        bigs = try r.low(big_list, .list_append_unsafe, &.{ bigs, try r.record(big, &fields) });
+    }
+    for (0..2) |n| {
+        const elem = try r.low(big, .list_get_unsafe, &.{ bigs, try r.int(.u64, @intCast(n)) });
+        for (0..5) |k| try r.check(try r.field(.u64, elem, @intCast(k)), n * 100 + k + 1);
+    }
+    try r.check(try r.low(.u64, .list_owned_unique, &.{bigs}), 1);
+    try r.decref(bigs, big_list);
+
+    try r.expectRun();
+}
+
+test "dev list_append_unsafe of zero-sized elements only bumps the length" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const zst_list = try r.layouts.insertLayout(layout.Layout.listOfZst());
+    var units = try r.low(zst_list, .list_with_capacity, &.{try r.int(.u64, 3)});
+    for (0..3) |i| {
+        units = try r.low(zst_list, .list_append_unsafe, &.{ units, try r.record(.zst, &.{}) });
+        try r.check(try r.low(.u64, .list_len, &.{units}), i + 1);
+    }
+    try r.decref(units, zst_list);
+    try r.expectRun();
+}
+
+test "dev list uniqueness checks on unique, shared, sliced, empty and static lists" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    const list_layout = try r.layouts.insertLayout(layout.Layout.list(.i64));
+
+    // Unique with spare capacity, then shared, then unique again.
+    var unique = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 4)});
+    unique = try r.low(list_layout, .list_append_unsafe, &.{ unique, try r.int(.i64, 11) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 3);
+    try r.incref(unique, list_layout);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 0);
+    try r.decref(unique, list_layout);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{unique}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{unique}), 3);
+    // ARC's proof answers without reading the count.
+    try r.check(try r.lowUnique(.u64, .list_owned_unique, &.{unique}, 1), 1);
+    try r.decref(unique, list_layout);
+
+    // A list built at its exact length has no slack but is owned.
+    const exact = try r.list(list_layout, &.{ try r.int(.i64, 1), try r.int(.i64, 2), try r.int(.i64, 3) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{exact}), 1);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{exact}), 0);
+
+    // A seamless slice of a unique allocation is never owned and has no slack.
+    // `list_sublist` takes `{ len, start }`, fields in alphabetical order.
+    const range_layout = try r.layouts.putCaptureStruct(&.{ .u64, .u64 });
+    const range = try r.record(range_layout, &.{ try r.int(.u64, 2), try r.int(.u64, 1) });
+    const slice = try r.low(list_layout, .list_sublist, &.{ exact, range });
+    try r.check(try r.low(.u64, .list_len, &.{slice}), 2);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{slice}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{slice}), 0);
+    try r.decref(slice, list_layout);
+
+    // Empty lists: a literal and a zero-capacity allocation request.
+    const empty_literal = try r.list(list_layout, &.{});
+    try r.check(try r.low(.u64, .list_owned_unique, &.{empty_literal}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{empty_literal}), 0);
+    const zero_capacity = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 0)});
+    try r.check(try r.low(.u64, .list_owned_unique, &.{zero_capacity}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{zero_capacity}), 0);
+    try r.decref(zero_capacity, list_layout);
+
+    // Static data carries the whole-program-lifetime count, which is not 1.
+    const bytes_layout = try r.layouts.insertLayout(layout.Layout.list(.u8));
+    const text = "static bytes";
+    const static_bytes = try r.literal(bytes_layout, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView(text, 0, text.len),
+        .len = text.len,
+    } });
+    try r.check(try r.low(.u64, .list_len, &.{static_bytes}), text.len);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{static_bytes}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{static_bytes}), 0);
+
+    // A static literal with no backing bytes has a null data pointer and a
+    // nonzero capacity; neither check reads a count word for it.
+    const unit_list = try r.layouts.insertLayout(layout.Layout.list(.zst));
+    const units = try r.literal(unit_list, .{ .bytes_literal = .{
+        .bytes = try r.store.insertStringView("", 0, 0),
+        .len = 3,
+    } });
+    try r.check(try r.low(.u64, .list_len, &.{units}), 3);
+    try r.check(try r.low(.u64, .list_owned_unique, &.{units}), 0);
+    try r.check(try r.low(.u64, .list_slack_unique, &.{units}), 0);
+
+    try r.expectRun();
+}
+
+test "dev inline list low-levels compile for every native target and generation mode" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    var r = ListOpRoot.init(&store, &test_state.layout_store);
+    defer r.deinit();
+
+    try checkScalarAppends(&r, .u16, .u16_to_u64, 2, &.{ 1, 2 });
+    const triple = try r.layouts.putCaptureStruct(&.{ .u8, .u8, .u8 });
+    const triple_list = try r.layouts.insertLayout(layout.Layout.list(triple));
+    var triples = try r.low(triple_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    const rec = try r.record(triple, &.{ try r.int(.u8, 1), try r.int(.u8, 2), try r.int(.u8, 3) });
+    triples = try r.low(triple_list, .list_append_unsafe, &.{ triples, rec });
+    try r.check(try r.low(.u64, .list_slack_unique, &.{triples}), 0);
+    try r.decref(triples, triple_list);
+    const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+    const big_list = try r.layouts.insertLayout(layout.Layout.list(big));
+    var bigs = try r.low(big_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    var big_fields: [5]LocalId = undefined;
+    for (&big_fields, 0..) |*f, k| f.* = try r.int(.u64, @intCast(k));
+    bigs = try r.low(big_list, .list_append_unsafe, &.{ bigs, try r.record(big, &big_fields) });
+    try r.check(try r.low(.u64, .list_owned_unique, &.{bigs}), 1);
+    try r.decref(bigs, big_list);
+    const zst_list = try r.layouts.insertLayout(layout.Layout.listOfZst());
+    var units = try r.low(zst_list, .list_with_capacity, &.{try r.int(.u64, 1)});
+    units = try r.low(zst_list, .list_append_unsafe, &.{ units, try r.record(.zst, &.{}) });
+    try r.check(try r.low(.u64, .list_len, &.{units}), 1);
+    try r.decref(units, zst_list);
+
+    try r.expectCompilesForAllTargets();
+}
+
+test "dev list low-levels call the builtin only for elements wider than the inline limit" {
+    const allocator = std.testing.allocator;
+    const append_fn = LowLevelBuiltins.listOp(.list_append_unsafe);
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+        const quad = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64 });
+        const list_layout = try r.layouts.insertLayout(layout.Layout.list(quad));
+        var l = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 2)});
+        const one = try r.int(.u64, 1);
+        l = try r.low(list_layout, .list_append_unsafe, &.{ l, try r.record(quad, &.{ one, one, one, one }) });
+        try r.check(try r.low(.u64, .list_owned_unique, &.{l}), 1);
+        try r.check(try r.low(.u64, .list_slack_unique, &.{l}), 1);
+        try r.decref(l, list_layout);
+        // The allocation still calls its builtin, so the check below can see calls.
+        try std.testing.expect(try r.callsBuiltin(LowLevelBuiltins.listOp(.list_with_capacity)));
+        try std.testing.expect(!try r.callsBuiltin(append_fn));
+        try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_owned_unique)));
+        try std.testing.expect(!try r.callsBuiltin(LowLevelBuiltins.listOp(.list_slack_unique)));
+    }
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var test_state = try TestLayoutState.init(allocator);
+        defer test_state.deinit();
+        var r = ListOpRoot.init(&store, &test_state.layout_store);
+        defer r.deinit();
+        const big = try r.layouts.putCaptureStruct(&.{ .u64, .u64, .u64, .u64, .u64 });
+        const list_layout = try r.layouts.insertLayout(layout.Layout.list(big));
+        var l = try r.low(list_layout, .list_with_capacity, &.{try r.int(.u64, 1)});
+        const one = try r.int(.u64, 1);
+        l = try r.low(list_layout, .list_append_unsafe, &.{ l, try r.record(big, &.{ one, one, one, one, one }) });
+        try r.check(try r.low(.u64, .list_len, &.{l}), 1);
+        try r.decref(l, list_layout);
+        try std.testing.expect(try r.callsBuiltin(append_fn));
+    }
+}
+
+test "dev list_append_unsafe in a loop until the capacity is used" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+    const layouts = &test_state.layout_store;
+    const capacity = 9;
+
+    const list_layout = try layouts.insertLayout(layout.Layout.list(.u64));
+    const acc = try addLocal(&store, list_layout);
+    const index = try addLocal(&store, .u64);
+    var next_join_point: u32 = 0;
+    const join_id = freshTestJoinPointId(&next_join_point);
+
+    // Exit: the slack reached zero, so every slot holds `index * 7 + 1`.
+    var exit = ListOpRoot.init(&store, layouts);
+    defer exit.deinit();
+    try exit.check(index, capacity);
+    try exit.check(try exit.low(.u64, .list_len, &.{acc}), capacity);
+    for (0..capacity) |k| {
+        try exit.check(try exit.low(.u64, .list_get_unsafe, &.{ acc, try exit.int(.u64, @intCast(k)) }), k * 7 + 1);
+    }
+    try exit.check(try exit.low(.u64, .list_owned_unique, &.{acc}), 1);
+    try exit.decref(acc, list_layout);
+    const exit_stmt = try exit.link(try store.addCFStmt(.{ .ret = .{ .value = exit.acc.? } }, .test_fixture));
+
+    // Continue: append one element and go around again.
+    var cont = ListOpRoot.init(&store, layouts);
+    defer cont.deinit();
+    const one = try cont.int(.u64, 1);
+    const scaled = try cont.low(.u64, .num_int_mul_wrap, &.{ index, try cont.int(.u64, 7) });
+    const elem = try cont.low(.u64, .num_int_add_wrap, &.{ scaled, one });
+    const next_acc = try cont.low(list_layout, .list_append_unsafe, &.{ acc, elem });
+    const next_index = try cont.low(.u64, .num_int_add_wrap, &.{ index, one });
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const set_index = try store.addCFStmt(.{ .set_local = .{ .target = index, .value = next_index, .mode = .initialize_join_param, .next = jump } }, .test_fixture);
+    const set_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = next_acc, .mode = .initialize_join_param, .next = set_index } }, .test_fixture);
+    const cont_stmt = try cont.link(set_acc);
+
+    // Loop header: stop once no slack is left.
+    var head = ListOpRoot.init(&store, layouts);
+    defer head.deinit();
+    const slack = try head.low(.u64, .list_slack_unique, &.{acc});
+    const full = try head.low(.bool, .num_is_eq, &.{ slack, try head.int(.u64, 0) });
+    const loop_switch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = full,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = exit_stmt }}),
+        .default_branch = cont_stmt,
+    } }, .test_fixture);
+    const loop_body = try head.link(loop_switch);
+
+    // Entry: an empty list with room for `capacity` elements.
+    var entry = ListOpRoot.init(&store, layouts);
+    defer entry.deinit();
+    const initial = try entry.low(list_layout, .list_with_capacity, &.{try entry.int(.u64, capacity)});
+    const zero = try entry.int(.u64, 0);
+    const initial_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_index = try store.addCFStmt(.{ .set_local = .{ .target = index, .value = zero, .mode = .initialize_join_param, .next = initial_jump } }, .test_fixture);
+    const init_acc = try store.addCFStmt(.{ .set_local = .{ .target = acc, .value = initial, .mode = .initialize_join_param, .next = init_index } }, .test_fixture);
+    const remainder = try entry.link(init_acc);
+
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{ acc, index }),
+        .body = loop_body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const root_proc = try addNoArgProc(&store, join, .u64);
+    try ListOpRoot.expectProcResult(&store, layouts, root_proc, exit.expected);
 }

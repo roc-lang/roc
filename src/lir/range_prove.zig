@@ -9570,6 +9570,7 @@ const Pass = struct {
             .str_split_on,
             .str_join_with,
             .str_from_parts,
+            .str_from_parts_borrowed,
             .str_inspect,
             .u8_to_str,
             .i8_to_str,

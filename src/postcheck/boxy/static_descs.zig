@@ -493,8 +493,6 @@ pub const StaticDescs = struct {
         };
         var pointers: std.ArrayList(Pointer) = .empty;
         defer pointers.deinit(self.allocator);
-        var recursive = false;
-        for (elems) |ty| recursive = recursive or try self.layouts.onSizeCycle(ty);
         const committed_layout = self.layouts.layouts.getLayout(committed);
         try self.fillFields(reserved.node, &pointers, committed_layout, .{ .leading = leading, .types = elems, .scope = scope_id }, null, null, &.{});
         self.writeHeader(reserved.node, committed_layout, .{
@@ -502,7 +500,6 @@ pub const StaticDescs = struct {
             .count = count,
             .flags = .{
                 .contains_refcounted = self.layouts.layouts.layoutContainsRefcounted(committed_layout),
-                .recursive = recursive,
                 .declared_order = true,
             },
         });
@@ -1273,7 +1270,7 @@ pub const StaticDescs = struct {
             writeU32(bytes, desc_layout.of(.alignment), self.ptrSize());
             bytes[desc_layout.of(.kind)] = @backingInt(desc_format.Kind.recursive_box);
             bytes[desc_layout.of(.sort_key)] = @backingInt(layout.SortKey.pointer);
-            bytes[desc_layout.of(.flags)] = @bitCast(desc_format.Flags{ .contains_refcounted = true, .recursive = true });
+            bytes[desc_layout.of(.flags)] = @bitCast(desc_format.Flags{ .contains_refcounted = true });
             try pointers.append(self.allocator, .{ .offset = desc_layout.of(.child), .target = payload });
             return try self.setRelocations(item.node, pointers.items);
         }
@@ -1290,7 +1287,6 @@ pub const StaticDescs = struct {
         var discriminant_size: u32 = 0;
         var flags: desc_format.Flags = .{
             .contains_refcounted = layouts.layoutContainsRefcounted(committed_layout),
-            .recursive = try self.layouts.onSizeCycle(ty),
         };
 
         switch (self.store.get(ty)) {

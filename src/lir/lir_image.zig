@@ -132,10 +132,11 @@ pub const MAGIC: u32 = 0x52494c52; // "RLIR" in little-endian bytes.
 /// v98: a field read can be a supply read (`TakeKind.supply`), and whole-move
 ///      sites retain kept fields (`moved_aggregate_kept_fields`) rather than
 ///      release dead ones.
-/// v99: the frame-stack low-level and dynamic operations, whose immediates a
+/// v99: `str_from_parts_borrowed` renumbers later LowLevel ops.
+/// v100: the frame-stack low-level and dynamic operations, whose immediates a
 ///      low-level statement carries, and each procedure's origin, by which the
 ///      Heap Frames pass picks the recursion it converts.
-pub const FORMAT_VERSION: u32 = 99;
+pub const FORMAT_VERSION: u32 = 100;
 const StaticDataImage = @import("lir_image_static_data.zig").Schema(@This());
 
 /// Public `ImageError` declaration.

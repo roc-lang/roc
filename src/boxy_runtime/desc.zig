@@ -98,14 +98,12 @@ pub const Flags = packed struct(u8) {
     /// (`[#Missing, #Present(payload)]`, Missing first): it inspects as its
     /// payload, or as `<missing>`.
     presence_slot: bool = false,
-    /// This type is, or stores inline, a type on a recursive size cycle: only
-    /// such a type can have recursion boxes among its components.
-    recursive: bool = false,
     /// Which of Builtin's unordered collections a nominal is.
     collection: Collection = .none,
     /// This nominal is Builtin's `Try`. Its hash numbers `Ok` 0 and `Err` 1,
     /// as `Try.to_hash` does; a tag union's numbers its tags in name order.
     is_try: bool = false,
+    _: u1 = 0,
 };
 
 /// Builtin's unordered collections, whose equality, hash and inspection the

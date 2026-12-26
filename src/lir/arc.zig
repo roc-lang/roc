@@ -4005,6 +4005,13 @@ const Inserter = struct {
                     if (borrowed_variant != null) {
                         step.low_level_selection = selected_op;
                     }
+                    if (assign.op.arcLiveArgsVariant()) |live_args_op| {
+                        // No unit moves into the operation, so it borrows.
+                        if (transfer.preserve_consumed_args == selected_effect.consume_args) {
+                            step.low_level_selection = live_args_op;
+                            step.preserve_consumed_args = 0;
+                        }
+                    }
                     const singles = [_]LIR.LocalId{assign.target};
                     try self.finishArcPlanStepDeaths(step, &segment.owned, &singles, assign.args, assign.next);
                 },
@@ -15710,6 +15717,61 @@ const AddressedLists = struct {
     }
 };
 
+test "RC atomicity: an interpolated literal's first part shares nothing with a host-visible second part" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const joined = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // first = fresh; second = fresh; joined = "${first}${second}";
+    // expect joined; expect first; host(second); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{second}, finish);
+    const after = try f.expectStmt(joined, try f.expectStmt(first, call));
+    const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = joined,
+        .op = .str_from_parts,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+        .args = try f.span(&.{ first, second }),
+        .next = after,
+    } }, .test_fixture);
+    const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+    _ = try f.addProc(&.{}, body, .i64);
+
+    // Certification derives visibility again from the emitted program, where
+    // the literal borrows its first part, which lives on.
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try testing.expectEqual(LIR.LowLevel.str_from_parts_borrowed, f.reachableLowLevelAssign(joined).op);
+    try f.expectRcAtomicity(first, .single_thread);
+    try f.expectRcAtomicity(joined, .single_thread);
+}
+
+test "RC atomicity: a string made from a host-visible one is not host-visible" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const inspected = try f.local(.str);
+    const result = try f.local(.i64);
+
+    // text = fresh; inspected = Str.inspect(text); expect inspected;
+    // host(text); result = 1; ret result
+    const finish = try f.assignI64(result, 1, try f.ret(result));
+    const call = try f.assignCall(try f.local(.i64), &.{text}, finish);
+    const inspect = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = inspected,
+        .op = .str_inspect,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_inspect.rcEffect()),
+        .args = try f.span(&.{text}),
+        .next = try f.expectStmt(inspected, call),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignFreshStr(text, inspect), .i64);
+
+    _ = try insert(&f.store, &f.layouts, .{ .thread_confined_rc = true });
+    try f.expectRcAtomicity(inspected, .single_thread);
+}
+
 test "RC atomicity: a value loaded through an address is what was stored there" {
     inline for (.{ .slot, .cell, .caller_struct }) |memory| {
         var f = try ArcTest.init(testing.allocator);
@@ -20685,6 +20747,113 @@ fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(
     try rows.appendSlice(testing.allocator, solution.outcomes[span.start..][0..span.len]);
 }
 
+/// One arm moves the list out of a record argument into tag 1, or, with
+/// `then_whole`, into another list before the record itself moves into tag 2.
+/// Another arm moves the whole record into tag 2, and the last returns tag 0.
+fn componentMoveOutcomeRows(then_whole: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const record_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+        record_layout,
+    });
+    const param = try f.local(record_layout);
+    const choose = try f.local(.i64);
+    const choose_component = try f.local(.i64);
+    const items = try f.local(f.list_i64);
+    const other = try f.local(try f.layouts.insertList(f.list_i64));
+    const result = try f.local(outcome_layout);
+
+    const moves_component = try f.assignRefField(items, param, 0, if (then_whole)
+        try f.assignList(other, &.{items}, try f.assignTag(result, 2, param, try f.ret(result)))
+    else
+        try f.assignTag(result, 1, items, try f.ret(result)));
+    const moves_whole = try f.assignTag(result, 2, param, try f.ret(result));
+    const failure = try f.assignTag(result, 0, null, try f.ret(result));
+    const moves = try f.switchStmt(choose_component, moves_component, moves_whole, null);
+    const body = try f.switchStmt(choose, moves, failure, null);
+    const proc = try f.addProc(&.{ param, choose, choose_component }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a record whose field moves into the result" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try componentMoveOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability spends a record that moves after one of its fields" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try componentMoveOutcomeRows(true, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+/// The success arm reverses the entry list into tag 1 of one local and
+/// returns it. The failure arm builds tag 0 in `failure_target` and returns a second
+/// local.
+fn separateReturnOutcomeRows(failure_target: enum { returned_local, other_returned_local }, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+    });
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const success_result = try f.local(outcome_layout);
+    const failure_result = try f.local(outcome_layout);
+
+    const consumed = try f.local(f.list_i64);
+    const success = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = consumed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{param}),
+        .next = try f.assignTag(success_result, 1, consumed, try f.ret(success_result)),
+    } }, .test_fixture);
+    const failure = try f.assignTag(switch (failure_target) {
+        .returned_local => failure_result,
+        .other_returned_local => success_result,
+    }, 0, null, try f.ret(failure_result));
+    const body = try f.switchStmt(choose, success, failure, null);
+    const proc = switch (failure_target) {
+        .returned_local => try f.addProc(&.{ param, choose }, body, outcome_layout),
+        .other_returned_local => try f.addProc(&.{ param, choose, failure_result }, body, outcome_layout),
+    };
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability covers results returned through separate locals" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try separateReturnOutcomeRows(.returned_local, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability rejects a return whose witness describes another returned local" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try separateReturnOutcomeRows(.other_returned_local, &rows);
+    try testing.expectEqual(@as(usize, 0), rows.items.len);
+}
+
 /// One arm moves the entry list itself into tag 2, so the list is an owned
 /// parameter. Of the others, `success` returns the list in tag 1 through an
 /// alias of it, and the failure path returns tag 0, defining the same alias
@@ -21197,6 +21366,100 @@ test "RC outcome restitution follows an exact result through a terminal join" {
     } }, .test_fixture);
     const jump_failure = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
     const failure_tag = try f.assignTag(result, 0, null, jump_failure);
+    const choose_outcome = try f.switchStmt(choose, mutate, failure_tag, null);
+    const callee_body = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = LIR.LocalSpan.empty(),
+        .body = terminal_ret,
+        .remainder = choose_outcome,
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ param, choose }, callee_body, outcome_layout);
+
+    const input = try f.local(f.list_i64);
+    const caller_choose = try f.local(.i64);
+    const call_result = try f.local(outcome_layout);
+    const discriminant = try f.local(.u8);
+    const success_value = try f.local(.i64);
+    const failure_value = try f.local(.i64);
+    const success_ret = try f.ret(success_value);
+    const success_done = try f.assignI64(success_value, 1, success_ret);
+    const failure_ret = try f.ret(failure_value);
+    const failure_done = try f.assignI64(failure_value, 0, failure_ret);
+    const failure_use = try f.expectStmt(input, failure_done);
+    const refine = try f.switchStmt(discriminant, success_done, failure_use, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = callee,
+        .args = try f.span(&.{ input, caller_choose }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    const choose_assign = try f.assignI64(caller_choose, 1, call);
+    const body = try f.assignList(input, &.{}, choose_assign);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    const base_proc_count = f.store.procSpecCount();
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+    const variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
+    try testing.expectEqual(@as(u64, 1), try f.uniqueArgsInProc(variant, changed));
+    try testing.expectEqual(@as(usize, 0), f.countRc(input, .incref));
+}
+
+test "RC interpolated literal borrows a first part still in use and consumes a dying one" {
+    for ([_]bool{ false, true }) |used_after| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const first = try f.local(.str);
+        const second = try f.local(.str);
+        const joined = try f.local(.str);
+        const result = try f.local(.i64);
+        const finish = try f.assignI64(result, 1, try f.ret(result));
+        const after = try f.expectStmt(joined, if (used_after) try f.expectStmt(first, finish) else finish);
+        const join_parts = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = joined,
+            .op = .str_from_parts,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_from_parts.rcEffect()),
+            .args = try f.span(&.{ first, second }),
+            .next = after,
+        } }, .test_fixture);
+        const body = try f.assignFreshStr(first, try f.assignFreshStr(second, join_parts));
+        _ = try f.addProc(&.{}, body, .i64);
+        _ = try insert(&f.store, &f.layouts, .{});
+
+        const selected: LIR.LowLevel = if (used_after) .str_from_parts_borrowed else .str_from_parts;
+        try testing.expectEqual(selected, f.reachableLowLevelAssign(joined).op);
+        try testing.expectEqual(@as(usize, 0), f.countRc(first, .incref));
+        try testing.expectEqual(@as(usize, if (used_after) 1 else 0), f.countRc(first, .decref));
+    }
+}
+
+test "RC outcome restitution follows results returned through a terminal join and through another local" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+    });
+
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const changed = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+    const failure_result = try f.local(outcome_layout);
+    const join_id = f.freshJoinPointId();
+    const terminal_ret = try f.ret(result);
+    const jump_success = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const success_tag = try f.assignTag(result, 1, changed, jump_success);
+    const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = changed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{param}),
+        .next = success_tag,
+    } }, .test_fixture);
+    const failure_tag = try f.assignTag(failure_result, 0, null, try f.ret(failure_result));
     const choose_outcome = try f.switchStmt(choose, mutate, failure_tag, null);
     const callee_body = try f.store.addCFStmt(.{ .join = .{
         .id = join_id,
