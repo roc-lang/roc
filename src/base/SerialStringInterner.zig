@@ -54,6 +54,7 @@ pub fn initCapacity(gpa: Allocator, capacity: usize) Allocator.Error!SerialStrin
         .ends = .{},
         .index = .{},
     };
+    errdefer self.deinit(gpa);
     self.bytes = try SafeList(u8).initCapacity(gpa, capacity * 4);
     self.ends = try SafeList(u32).initCapacity(gpa, capacity);
     self.index = try SafeList(u32).initCapacity(gpa, index_cap);
