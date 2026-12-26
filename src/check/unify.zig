@@ -741,19 +741,25 @@ const Unifier = struct {
 
     /// Merge two classes into the content `desc` states.
     fn unionInto(self: *Self, a_var: Var, b_var: Var, desc: types_mod.Descriptor) std.mem.Allocator.Error!void {
+        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnion(a_var, b_var, desc);
+        if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
     }
 
     /// Merge two classes into the content `kept`'s stores.
     fn unionKeepingContent(self: *Self, a_var: Var, b_var: Var, kept: MergeSide, rank: Rank) std.mem.Allocator.Error!void {
+        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnionKeepingContent(a_var, b_var, kept, rank);
+        if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
     }
 
     /// Merge two classes into `content`, a stored row.
     fn unionStoringContent(self: *Self, a_var: Var, b_var: Var, content: types_mod.Descriptor.Row, rank: Rank) std.mem.Allocator.Error!void {
+        const index_holds = self.visitedIndexOutlivesMerge(a_var, b_var);
         try self.types_store.unifierUnionStoringContent(a_var, b_var, content, rank);
+        if (index_holds) self.scratch.visited_index_generation = self.types_store.slot_generation;
         try self.takeAliasViews();
     }
 
@@ -871,8 +877,9 @@ const Unifier = struct {
     /// This prevents infinite recursion on self-referential types.
     /// We check pairs because unifying (A, B) shouldn't block unifying (A, C).
     /// The in-flight pairs are indexed by their current resolved descriptors,
-    /// re-indexed whenever a slot write may have changed a resolution, so a
-    /// nested walk does not rescan the whole in-flight path per pair.
+    /// re-indexed when a slot write may have changed one of theirs
+    /// (`visitedIndexOutlivesMerge`), so a nested walk does not rescan the
+    /// whole in-flight path per pair.
     /// `a_desc` and `b_desc` are the descriptors the pair resolves to now.
     fn isPairVisited(self: *Self, a_desc: types_mod.DescStoreIdx, b_desc: types_mod.DescStoreIdx) std.mem.Allocator.Error!bool {
         const scratch = self.scratch;
@@ -893,14 +900,20 @@ const Unifier = struct {
         }
         if (scratch.visited_index_generation != self.types_store.slot_generation or scratch.visited_index_pairs > pair_count) {
             scratch.visited_index.clearRetainingCapacity();
+            scratch.visited_classes.clearRetainingCapacity();
             scratch.visited_index_pairs = 0;
             scratch.visited_index_generation = self.types_store.slot_generation;
         }
         while (scratch.visited_index_pairs < pair_count) : (scratch.visited_index_pairs += 1) {
             const i = scratch.visited_index_pairs * 2;
             const key = self.visitedPairKey(items[i], items[i + 1]);
+            try scratch.visited_classes.ensureUnusedCapacity(scratch.gpa, 2);
             const entry = try scratch.visited_index.getOrPut(scratch.gpa, key);
             entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+            for ([_]u32{ key.low, key.high }) |class| {
+                const pairs = scratch.visited_classes.getOrPutAssumeCapacity(class);
+                pairs.value_ptr.* = if (pairs.found_existing) pairs.value_ptr.* + 1 else 1;
+            }
         }
         // Unordered keys match both orderings, since unify(A,B) is symmetric
         // with unify(B,A).
@@ -930,15 +943,41 @@ const Unifier = struct {
         const keep_pairs = len / 2;
         if (scratch.visited_index_generation == self.types_store.slot_generation) {
             while (scratch.visited_index_pairs > keep_pairs) {
-                scratch.visited_index_pairs -= 1;
-                const i = scratch.visited_index_pairs * 2;
-                const key = self.visitedPairKey(items[i], items[i + 1]);
-                const count = scratch.visited_index.getPtr(key).?;
-                count.* -= 1;
-                if (count.* == 0) _ = scratch.visited_index.remove(key);
+                const i = (scratch.visited_index_pairs - 1) * 2;
+                self.unindexLastVisitedPair(self.visitedPairKey(items[i], items[i + 1]));
             }
         }
         scratch.visited_vars.shrinkRetainingCapacity(len);
+    }
+
+    /// Take the innermost indexed pair, whose key is `key`, out of the index.
+    fn unindexLastVisitedPair(self: *Self, key: VisitedPairKey) void {
+        const scratch = self.scratch;
+        scratch.visited_index_pairs -= 1;
+        const count = scratch.visited_index.getPtr(key).?;
+        count.* -= 1;
+        if (count.* == 0) _ = scratch.visited_index.remove(key);
+        for ([_]u32{ key.low, key.high }) |class| {
+            const pairs = scratch.visited_classes.getPtr(class).?;
+            pairs.* -= 1;
+            if (pairs.* == 0) _ = scratch.visited_classes.remove(class);
+        }
+    }
+
+    /// Whether the index of in-flight pairs still holds once `a_var`'s and
+    /// `b_var`'s classes merge: it does unless a pair in it names either one.
+    /// Most often the innermost pair is the one that merges, its parts now
+    /// related, so the merge takes that pair out of the index first. The
+    /// next lookup indexes it again as the one class it then names.
+    fn visitedIndexOutlivesMerge(self: *Self, a_var: Var, b_var: Var) bool {
+        const scratch = self.scratch;
+        const indexed = scratch.visited_index_pairs;
+        if (indexed == 0 or scratch.visited_index_generation != self.types_store.slot_generation) return false;
+        const merging = self.visitedPairKey(a_var, b_var);
+        const items = scratch.visited_vars.items();
+        const last = (indexed - 1) * 2;
+        if (std.meta.eql(self.visitedPairKey(items[last], items[last + 1]), merging)) self.unindexLastVisitedPair(merging);
+        return !scratch.visited_classes.contains(merging.low) and !scratch.visited_classes.contains(merging.high);
     }
 
     /// Check if a single var is already being unified in constraint unification (legacy mark-based behavior).
@@ -6478,6 +6517,8 @@ pub const Scratch = struct {
     /// while the type store's `slot_generation` equals `visited_index_generation`
     /// and covering the first `visited_index_pairs` pairs.
     visited_index: std.AutoHashMapUnmanaged(VisitedPairKey, u32) = .empty,
+    /// How often the indexed pairs name each class.
+    visited_classes: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     visited_index_generation: u64 = 0,
     visited_index_pairs: usize = 0,
 
@@ -6707,6 +6748,7 @@ pub const Scratch = struct {
         self.occurs_scratch.deinit();
         self.visited_vars.deinit(self.gpa);
         self.visited_index.deinit(self.gpa);
+        self.visited_classes.deinit(self.gpa);
         self.constraint_visited_vars.deinit(self.gpa);
         self.open_var_map.deinit();
         self.opened_nominals.deinit(self.gpa);
@@ -6760,6 +6802,7 @@ pub const Scratch = struct {
         // Clearing a hash map rewrites its whole metadata array, so an empty
         // index is left alone rather than paying for its retained capacity.
         if (self.visited_index.count() != 0) self.visited_index.clearRetainingCapacity();
+        if (self.visited_classes.count() != 0) self.visited_classes.clearRetainingCapacity();
         self.visited_index_pairs = 0;
         self.constraint_visited_vars.clearRetainingCapacity();
         self.opened_nominals.clearRetainingCapacity();

@@ -717,6 +717,39 @@ pub fn Engine(comptime Adapter: type) type {
             return self.summaries.items[self.classes.items[class].summary.get().?];
         }
 
+        /// Whether `node`, which the adapter's graph may have changed, still
+        /// denotes what its class does, so that every class and key built on
+        /// it stands. When it does not, the caller must `reset`. A node
+        /// without a class has nothing built on it.
+        ///
+        /// A content node's class is a function of its bytes and its
+        /// children's classes, so a node described afresh that gets its old
+        /// class denotes the same tree. When a part it gained leads back to
+        /// `node` through a class built on it, it gets another class: a tree
+        /// that contains its old one.
+        pub fn confirm(self: *Self, adapter: *Adapter, node: u32) Allocator.Error!bool {
+            const class = (self.node_info.getPtrConst(node) orelse return true).class.get() orelse return false;
+            if (self.classes.items[class].on_cycle) return false;
+            const now = adapter.resolve(node);
+            if (now != node and self.hasClass(now)) return self.nodeClass(now) == class;
+
+            const former = self.classDesc(class);
+            // Descriptions still name `node`, so it keeps its class when
+            // another node stands for it.
+            _ = self.node_info.remove(now);
+            const desc = try self.descOf(adapter, now);
+            if (desc.kind != former.kind) return false;
+            if (desc.kind == .identity) {
+                // A variable is an atom, whichever node now stands for it.
+                if (desc.constraint_count != 0 or former.constraint_count != 0) return false;
+                if (!std.mem.eql(u8, self.descBytes(desc), self.descBytes(former))) return false;
+                self.setClass(now, class);
+                return true;
+            }
+            try self.classify(adapter, now);
+            return self.nodeClass(now) == class;
+        }
+
         // Descriptions //
 
         fn descOf(self: *Self, adapter: *Adapter, node: u32) Allocator.Error!Desc {

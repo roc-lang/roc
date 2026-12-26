@@ -16507,6 +16507,80 @@ test "issue 14379 - a top-level value comparing a tag in a tag whose payload's i
     try expectNestedComparisonRejected("y = same(R(Ok(w)), R(Ok(w)))");
 }
 
+/// How a nested comparison's checking grows: the classes its walks visit, the
+/// work of keying its dispatch states, and the type variables it makes.
+const NestedComparisonWork = struct {
+    visits: usize,
+    keying: u64,
+    vars: u64,
+
+    fn of(comptime opening: []const u8, comptime closing: []const u8, comptime leaf: []const u8, depth: usize) (std.mem.Allocator.Error || error{TestUnexpectedResult})!NestedComparisonWork {
+        const gpa = testing.allocator;
+        var value: std.ArrayListUnmanaged(u8) = .empty;
+        defer value.deinit(gpa);
+        for (0..depth) |level| {
+            const tag = try std.fmt.allocPrint(gpa, "T{d}", .{level});
+            defer gpa.free(tag);
+            try value.appendSlice(gpa, tag);
+            try value.appendSlice(gpa, opening);
+        }
+        try value.appendSlice(gpa, leaf);
+        for (0..depth) |_| try value.appendSlice(gpa, closing);
+        const source = try std.fmt.allocPrint(gpa,
+            \\same = |a, b| a == b
+            \\
+            \\compare = |x| {{
+            \\    _ = same({s}, {s})
+            \\    x
+            \\}}
+        , .{ value.items, value.items });
+        defer gpa.free(source);
+        var test_env = TestEnv.init("Test", source) catch return error.TestUnexpectedResult;
+        defer test_env.deinit();
+        test_env.assertNoErrors() catch return error.TestUnexpectedResult;
+        return .{
+            .visits = test_env.checker.test_comparison_walk_visits,
+            .keying = test_env.checker.canonical_key_writer.state_digester.engine.work,
+            .vars = test_env.checker.types.len(),
+        };
+    }
+
+    /// Doubling the depth added less than three times what the doubling
+    /// before it did. Linear growth adds twice as much, and quadratic growth
+    /// four times.
+    fn expectLinear(comptime opening: []const u8, comptime closing: []const u8, comptime leaf: []const u8) (std.mem.Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
+        const shallow = try of(opening, closing, leaf, 16);
+        const middle = try of(opening, closing, leaf, 32);
+        const deep = try of(opening, closing, leaf, 64);
+        inline for (.{ "visits", "keying", "vars" }) |field| {
+            const first = @field(middle, field) -| @field(shallow, field);
+            const second = @field(deep, field) -| @field(middle, field);
+            errdefer std.debug.print("{s} at depth 16, 32, 64: {d} {d} {d}\n", .{ field, @field(shallow, field), @field(middle, field), @field(deep, field) });
+            try testing.expect(second <= 3 * first);
+        }
+    }
+};
+
+test "comparing nested tags checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear("(", ")", "\"x\"");
+}
+
+test "comparing nested tags of records checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear("({ f: ", " })", "\"x\"");
+}
+
+test "comparing nested tags of tuples checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear("((1, ", "))", "\"x\"");
+}
+
+test "comparing nested tags of lists checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear("([", "])", "\"x\"");
+}
+
+test "comparing nested tags of a type parameter checks work linear in their depth" {
+    try NestedComparisonWork.expectLinear("(x, ", ")", "\"x\"");
+}
+
 test "methods on open rows - an annotated row variable carries only its where clause" {
     try checkTypesModule(
         \\anno_foo : { id : U64, ..r }, { id : U64, ..r } -> Bool

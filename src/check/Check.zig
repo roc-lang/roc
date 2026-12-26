@@ -1346,6 +1346,11 @@ ambiguity_candidate_journal: std.ArrayListUnmanaged(AmbiguityCandidateFlip) = .e
 ambiguity_candidates_def_start: usize = 0,
 /// How many candidates generalization events have looked at.
 test_ambiguity_candidate_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// Classes the walks deciding a comparison visited: for an undecided tail, for
+/// a part that cannot be compared, for a function, and to measure a receiver.
+/// Tests bound its growth with nesting depth. The walks debug builds repeat to
+/// check an answer are not counted.
+test_comparison_walk_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// Prefix covered by the module-final residual judgment. Generalization may
 /// judge entries out of order, so the first residual pass still scans the
 /// whole prefix; afterward committed target probes only append a suffix and
@@ -1599,6 +1604,10 @@ scratch_row_chain_seen: std.ArrayListUnmanaged(Var) = .empty,
 /// `dispatch_derivations`, whose lineage is a dispatch target's own.
 component_derivations: std.ArrayListUnmanaged(DispatchDerivation) = .empty,
 component_derivation_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
+/// For each of `component_derivations`, the callable at the top of its chain
+/// of component obligations: the comparison or hash that is no component
+/// itself.
+component_derivation_top_by_child_fn_var: collections.DenseMapUnmanaged(Var, Var) = .empty,
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
@@ -1690,6 +1699,10 @@ scratch_embed_cut_count: usize = 0,
 /// repeats) from being walked once per path that reaches it. Cleared at each
 /// growth-rule invocation.
 scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
+/// What `scratch_size_memo` takes into account of the class log, and the
+/// classes its rows were read through without a measure of their own.
+size_memo_log: types_mod.store.ClassLogReader = .{},
+size_memo_row_parts: collections.EpochBitSet(Var, .unlisted),
 /// Reusable stacks and row buffers of one receiver-size walk, cleared as
 /// each walk and each row begins.
 scratch_size_work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty,
@@ -1772,7 +1785,13 @@ plain_wait_pending: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
 /// The classes the walk visited, in order. When it found an undecided tail,
 /// that is the last of them.
 plain_wait_visited: std.ArrayListUnmanaged(PlainWaitStep) = .empty,
-plain_wait_seen: collections.DenseMapUnmanaged(Var, void) = .empty,
+plain_wait_seen: collections.EpochBitSet(Var, .unlisted),
+/// The classes `waitsForPlainDecision` proved to hold no undecided tail:
+/// while no boundary is deciding, and below the rank of the one that is.
+plain_wait_proven: struct { open: ProvenClasses, deciding: ProvenClasses, bound: u32 = 0 },
+/// The classes proved to hold nothing that keeps them from supporting
+/// `is_eq`, and `to_hash` (`firstStructuralDeriveBlocker`).
+derive_proven: std.EnumArray(EqHashDerivation, ProvenClasses),
 /// The variables `collectReachableVarsExcluding` has yet to visit.
 reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
 /// Reachable-variable sets lent to one query at a time
@@ -2311,6 +2330,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidate_journal = .frame_partitioned,
     .ambiguity_candidates_def_start = .lexical,
     .test_ambiguity_candidate_visits = .scratch,
+    .test_comparison_walk_visits = .scratch,
     .ambiguity_candidates_residual_checked = .keyed,
     .pending_method_receivers = .keyed,
     .pending_method_receivers_taken = .keyed,
@@ -2421,6 +2441,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scheme_owner_parents = .keyed,
     .captured_scheme_owners = .keyed,
     .component_derivation_by_child_fn_var = .keyed,
+    .component_derivation_top_by_child_fn_var = .keyed,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
     .dispatch_candidate_frames = .keyed,
@@ -2442,6 +2463,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_memo = .scratch,
     .scratch_embed_cut_count = .scratch,
     .scratch_size_memo = .scratch,
+    .size_memo_log = .scratch,
+    .size_memo_row_parts = .scratch,
     .scratch_size_work = .scratch,
     .scratch_size_measures = .scratch,
     .scratch_size_fields = .scratch,
@@ -2465,6 +2488,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .plain_wait_pending = .scratch,
     .plain_wait_visited = .scratch,
     .plain_wait_seen = .scratch,
+    .plain_wait_proven = .scratch,
+    .derive_proven = .scratch,
     .reachable_pending = .scratch,
     .reach_sets = .scratch,
     .reach_marks = .scratch,
@@ -5336,6 +5361,10 @@ fn initAssumePrepared(
         .reach_sets = collections.EpochBitSetPool(Var, .insertion).init(gpa),
         .reach_marks = collections.EpochBitSetPool(Var, .unlisted).init(gpa),
         .closed_walk_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .plain_wait_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .size_memo_row_parts = collections.EpochBitSet(Var, .unlisted).init(gpa),
+        .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
+        .derive_proven = .init(.{ .equality = .init(gpa), .hash = .init(gpa) }),
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
@@ -9310,6 +9339,49 @@ const PendingTupleAccess = struct {
 };
 
 const TupleAccessResolution = enum { resolved, pending, rejected };
+
+/// Classes a walk over the type graph proved to reach nothing it looks for,
+/// kept from one walk to the next while the type store logs the classes writes
+/// change (`Store.beginClassLog`). Everything a proven class reaches is proven
+/// too, so a walk stops at one, and a class that changed is proven again from
+/// the parts it now has. Walking each of many nested types in turn therefore
+/// costs what changed between the walks.
+const ProvenClasses = struct {
+    classes: collections.EpochBitSet(Var, .unlisted),
+    log: types_mod.store.ClassLogReader = .{},
+
+    fn init(gpa: Allocator) ProvenClasses {
+        return .{ .classes = .init(gpa) };
+    }
+
+    pub fn deinit(self: *ProvenClasses) void {
+        self.classes.deinit();
+    }
+
+    /// Forget every proof, and start from the types as they are now.
+    fn restart(self: *ProvenClasses, types: *const types_mod.Store) void {
+        self.classes.clearRetainingCapacity();
+        self.log.catchUp(types);
+    }
+
+    /// Take a proven class that changed since the proofs were last brought up
+    /// to date out of the set, for the caller to prove again; null when none
+    /// is left.
+    fn takeChanged(self: *ProvenClasses, types: *const types_mod.Store) ?Var {
+        while (true) switch (self.log.next(types)) {
+            .changed => |changed| {
+                if (!self.classes.contains(changed)) continue;
+                self.classes.remove(changed);
+                return changed;
+            },
+            .stale => {
+                self.classes.clearRetainingCapacity();
+                return null;
+            },
+            .current => return null,
+        };
+    }
+};
 
 /// A type `waitsForPlainDecision` reaches, and the visited class that holds
 /// it, by position in `plain_wait_visited`; none for the compared value.
@@ -19613,8 +19685,8 @@ fn storedNominalBacking(self: *const Self, nominal: types_mod.NominalType) Store
 /// again adds nothing.
 ///
 /// A scan that finds no function records every class it reached in the type
-/// store (`markFunctionFree`), which forgets the records as soon as any
-/// recorded class's content changes, so a later scan stops at a recorded
+/// store (`markFunctionFree`), and a recorded class whose content changes is
+/// scanned again before the next answer, so a later scan stops at a recorded
 /// class with the answer a full walk would give. Nested expressions share
 /// their parts' types, so this keeps the scans of a whole body linear in its
 /// nesting depth.
@@ -19629,7 +19701,18 @@ fn varHoldsFunction(self: *Self, var_: Var) Allocator.Error!bool {
         },
         .alias => {},
     }
-    if (self.types.isFunctionFree(resolved.var_)) return false;
+    while (self.types.takeUnprovenFunctionFree()) |changed| {
+        if (!try self.scanForFunction(changed)) continue;
+        // Any recorded class may reach the one that now holds a function.
+        self.types.forgetFunctionFree();
+    }
+    return try self.scanForFunction(var_);
+}
+
+/// Scan `var_` for a function, stopping at classes recorded to hold none, and
+/// record every class it reached when it finds none.
+fn scanForFunction(self: *Self, var_: Var) Allocator.Error!bool {
+    if (self.types.isFunctionFree(var_)) return false;
     var walked = self.reach_sets.acquire();
     defer self.reach_sets.release(&walked);
     var scan = HeldFunctionScan{ .check = self, .visited = &walked };
@@ -19653,6 +19736,7 @@ const HeldFunctionScan = struct {
         if (scan.visited.contains(resolved.var_)) return .{ .value = false };
         if (self.types.isFunctionFree(resolved.var_)) return .{ .value = false };
         try scan.visited.insert(resolved.var_);
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
 
         switch (resolved.desc.content) {
             .err,
@@ -21265,8 +21349,10 @@ fn dispatchSiteOfFn(self: *const Self, constraint_fn_var: Var) ?DispatchSite {
     var guard = types_mod.debug.IterationGuard.init("dispatchSiteOf");
     while (true) {
         guard.tick();
+        // A component obligation is minted by its derivation, so no expression,
+        // loop or use owns one: only the top of a chain of them can have an owner.
         fn_var = self.dispatch_derivation_by_child_fn_var.get(fn_var) orelse
-            self.component_derivation_by_child_fn_var.get(fn_var) orelse return null;
+            self.component_derivation_top_by_child_fn_var.get(fn_var) orelse return null;
         if (self.own_dispatch_exprs.get(fn_var)) |expr| return .{ .expr = expr, .kind = .own_derived };
         if (self.loop_dispatch_iterables.get(fn_var)) |iterable| return .{ .expr = iterable, .kind = .loop_derived };
         if (self.calleeUseConsumer(fn_var)) |call| return .{ .expr = call, .kind = .use_owned };
@@ -51821,14 +51907,19 @@ fn generalizedSchemeHasDeduplicationWork(self: *Self, scheme_var: Var) Allocator
     return false;
 }
 
+/// Append what `var_` reaches that a merged callable may have given more
+/// requirements, or that no earlier merge reached
+/// (`TypeWriter.appendNewIdentityVars`). A type parameter many operators
+/// compare merges one callable per comparison, and each reaches all of them.
 fn appendGeneralizedIdentityVars(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var), value: ?Var, env: *Env) Allocator.Error!void {
     self.canonical_key_writer.setReportDuplicateRows(true);
     defer self.canonical_key_writer.setReportDuplicateRows(false);
     const base_len = out.items.len;
     while (true) {
-        try self.canonical_key_writer.appendIdentityVarsFromVar(var_, out);
+        try self.canonical_key_writer.appendNewIdentityVars(var_, out);
         if (!try self.normalizeReportedDuplicateRow(value, env)) return;
         out.shrinkRetainingCapacity(base_len);
+        self.canonical_key_writer.beginNewIdentityVars();
     }
 }
 
@@ -51912,6 +52003,10 @@ fn deduplicateGeneralizedDispatchRequirements(
     else
         false;
     if (!has_receiver_candidates and !has_scheme_candidates) return;
+
+    _ = self.types.beginClassLog();
+    defer self.types.endClassLog();
+    self.canonical_key_writer.beginNewIdentityVars();
 
     var scratch = self.dispatch_dedup_scratch orelse DispatchDedupScratch.init(self.gpa);
     self.dispatch_dedup_scratch = null;
@@ -57113,6 +57208,7 @@ fn dispatchDerivationParentOutsideClass(
 fn shrinkComponentDerivationsTo(self: *Self, new_len: usize) void {
     while (self.component_derivations.items.len > new_len) {
         const derivation = self.component_derivations.pop().?;
+        _ = self.component_derivation_top_by_child_fn_var.remove(derivation.child_fn_var);
         const did_remove = self.component_derivation_by_child_fn_var.remove(derivation.child_fn_var);
         std.debug.assert(did_remove);
     }
@@ -57785,7 +57881,7 @@ fn dispatchStateGrowsAlongLineage(
     self.scratch_embed_memo.clearRetainingCapacity();
     self.scratch_embed_active_pairs.clearRetainingCapacity();
     self.scratch_embed_cut_count = 0;
-    self.scratch_size_memo.clearRetainingCapacity();
+    try self.refreshDispatchReceiverSizes();
 
     // Embedding never shrinks the normalized walk's size or height, so a
     // linear-cost comparison of the receivers' measures skips the pairwise
@@ -58404,6 +58500,7 @@ fn dispatchCollectRow(
     while (true) {
         const resolved = self.types.resolveVar(tail_var);
         if (dispatchVarInList(seen.items, resolved.var_)) return .{ .kind = .open, .var_ = resolved.var_ };
+        if (seen.items.len != 0 and self.types.classLogOpen()) try self.size_memo_row_parts.insert(resolved.var_);
         try seen.append(self.gpa, resolved.var_);
         switch (resolved.desc.content) {
             .structure => |flat| switch (flat) {
@@ -58477,6 +58574,7 @@ fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResu
                     },
                 };
                 entry.value_ptr.* = .active;
+                if (builtin.is_test) self.test_comparison_walk_visits += 1;
                 // Every child is popped, and leaves its measure on
                 // `measures`, before this var's exit marker.
                 const exit_index = work.items.len;
@@ -58499,6 +58597,51 @@ fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResu
     }
     std.debug.assert(measures.items.len == 1);
     return .{ .acyclic = measures.items[0] };
+}
+
+/// Bring the measures `dispatchReceiverSize` keeps up to date with the types.
+/// While the type store logs changes, a measured class that changed is
+/// measured again from its parts: when its measure is the same, so is every
+/// measure that counts it. Otherwise every measure is forgotten. Selecting a
+/// method for each of many nested receivers therefore measures each class
+/// about once.
+fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
+    errdefer self.scratch_size_memo.clearRetainingCapacity();
+    const unchanged = self.types.classLogReadable() and while (true) switch (self.size_memo_log.next(self.types)) {
+        .current => break true,
+        .stale => break false,
+        .changed => |changed| {
+            if (self.size_memo_row_parts.contains(changed) and !self.types.endsRow(changed)) break false;
+            const former = self.scratch_size_memo.fetchRemove(changed) orelse continue;
+            switch (try self.dispatchReceiverSize(changed)) {
+                .cyclic => break false,
+                .acyclic => |measure| if (!std.meta.eql(measure, former.value.done)) break false,
+            }
+        },
+    };
+    if (unchanged) {
+        if (builtin.mode == .debug) try self.assertReceiverSizesStand();
+        return;
+    }
+    self.scratch_size_memo.clearRetainingCapacity();
+    self.size_memo_row_parts.clearRetainingCapacity();
+    if (self.types.classLogReadable()) self.size_memo_log.catchUp(self.types);
+}
+
+/// Measuring every kept class afresh gives the measure kept for it.
+fn assertReceiverSizesStand(self: *Self) Allocator.Error!void {
+    const counted = self.test_comparison_walk_visits;
+    defer self.test_comparison_walk_visits = counted;
+    var kept = self.scratch_size_memo.move();
+    defer {
+        self.scratch_size_memo.deinit(self.gpa);
+        self.scratch_size_memo = kept;
+    }
+    var entries = kept.iterator();
+    while (entries.next()) |entry| {
+        const measured = try self.dispatchReceiverSize(entry.key_ptr.*);
+        std.debug.assert(std.meta.eql(measured, .{ .acyclic = entry.value_ptr.done }));
+    }
 }
 
 const DispatchSizeItem = union(enum) {
@@ -63222,12 +63365,51 @@ fn typeStructuralDeriveBlocker(
     receiver: Var,
     flat_type: types_mod.FlatType,
 ) std.mem.Allocator.Error!?Var {
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
     var pending: std.ArrayList(Var) = .empty;
     defer pending.deinit(self.gpa);
     if (!try self.pushStructuralDeriveComponents(&pending, flat_type, derivation)) return receiver;
-    return try self.drainStructuralDerive(&pending, derivation, &self.closed_walk_seen);
+    return try self.firstStructuralDeriveBlocker(&pending, derivation);
+}
+
+/// The first of the pending components, last first, that can never qualify, or
+/// null when every one of them can. While the type store logs changes, the
+/// classes found to qualify stay proven for the next walk: comparing nested
+/// values derives a comparison at each level, and each asks about everything
+/// inside it.
+fn firstStructuralDeriveBlocker(
+    self: *Self,
+    pending: *std.ArrayList(Var),
+    derivation: EqHashDerivation,
+) std.mem.Allocator.Error!?Var {
+    if (!self.types.classLogReadable()) {
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        return try self.drainStructuralDerive(pending, derivation, &self.closed_walk_seen);
+    }
+    const proven = self.derive_proven.getPtr(derivation);
+    errdefer proven.classes.clearRetainingCapacity();
+    var changed_parts: std.ArrayList(Var) = .empty;
+    defer changed_parts.deinit(self.gpa);
+    while (proven.takeChanged(self.types)) |changed| {
+        try changed_parts.append(self.gpa, changed);
+        // Any proven class may reach the one that can no longer qualify.
+        if (try self.drainStructuralDerive(&changed_parts, derivation, &proven.classes) != null) {
+            changed_parts.clearRetainingCapacity();
+            proven.restart(self.types);
+        }
+    }
+    var asked: if (builtin.mode == .debug) std.ArrayList(Var) else void = if (builtin.mode == .debug) try pending.clone(self.gpa) else {};
+    defer if (builtin.mode == .debug) asked.deinit(self.gpa);
+    const blocker = try self.drainStructuralDerive(pending, derivation, &proven.classes);
+    if (blocker != null) proven.restart(self.types);
+    if (builtin.mode == .debug) {
+        const counted = self.test_comparison_walk_visits;
+        defer self.test_comparison_walk_visits = counted;
+        self.closed_walk_seen.beginTraversal();
+        defer self.closed_walk_seen.endTraversal();
+        std.debug.assert(try self.drainStructuralDerive(&asked, derivation, &self.closed_walk_seen) == blocker);
+    }
+    return blocker;
 }
 
 /// Push a structure's components in order (last-first on the stack), or
@@ -63293,6 +63475,7 @@ fn drainStructuralDerive(
     while (pending.pop()) |var_| {
         const resolved = self.types.resolveVar(var_);
         if (try visited.testAndInsert(resolved.var_)) continue;
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
 
         switch (resolved.desc.content) {
             .structure => |flat_type| if (!try self.pushStructuralDeriveComponents(pending, flat_type, derivation)) return var_,
@@ -63705,18 +63888,6 @@ const HostBoundaryScan = struct {
     pub fn exit(_: *HostBoundaryScan, _: Leaf, _: ?bool) Allocator.Error!void {}
 };
 
-fn varStructuralDeriveBlockerInternal(
-    self: *Self,
-    var_: Var,
-    derivation: EqHashDerivation,
-    visited: *collections.EpochBitSet(Var, .unlisted),
-) std.mem.Allocator.Error!?Var {
-    var pending: std.ArrayList(Var) = .empty;
-    defer pending.deinit(self.gpa);
-    try pending.append(self.gpa, var_);
-    return try self.drainStructuralDerive(&pending, derivation, visited);
-}
-
 fn nominalEqHashMethod(self: *Self, nominal_type: types_mod.NominalType, derivation: EqHashDerivation) ?StaticDispatchMethodBinding {
     const method_name = switch (derivation) {
         .equality => self.cir.idents.is_eq,
@@ -63745,13 +63916,14 @@ fn nominalStructuralDeriveBlocker(
 ) std.mem.Allocator.Error!?Var {
     if (self.nominalIsBuiltinNumberType(nominal_type)) return null;
     if (self.nominalIsBuiltinDecl(nominal_type, .box)) return receiver;
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    for (self.types.sliceNominalArgs(nominal_type)) |arg_var| {
-        if (try self.varStructuralDeriveBlockerInternal(arg_var, derivation, &self.closed_walk_seen)) |blocker| return blocker;
-    }
-    const template = self.nominalDeclBackingTemplate(nominal_type) orelse return null;
-    return try self.varStructuralDeriveBlockerInternal(template, derivation, &self.closed_walk_seen);
+    var pending: std.ArrayList(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    // The arguments in order, then the declaration's backing: last first.
+    if (self.nominalDeclBackingTemplate(nominal_type)) |template| try pending.append(self.gpa, template);
+    const args = self.types.sliceNominalArgs(nominal_type);
+    try pending.appendSlice(self.gpa, args);
+    std.mem.reverse(Var, pending.items[pending.items.len - args.len ..]);
+    return try self.firstStructuralDeriveBlocker(&pending, derivation);
 }
 
 /// Decompose a supported derived `is_eq`/`to_hash` comparison into
@@ -63961,7 +64133,10 @@ fn mkDerivedComponentConstraint(
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.component_derivations.ensureUnusedCapacity(self.gpa, 1);
+    const top = self.component_derivation_top_by_child_fn_var.get(parent_constraint.fn_var) orelse parent_constraint.fn_var;
+    try self.component_derivation_top_by_child_fn_var.ensureUnusedCapacity(self.gpa, 1);
     try self.component_derivation_by_child_fn_var.putNoClobber(self.gpa, constraint_fn_var, parent_constraint.fn_var);
+    self.component_derivation_top_by_child_fn_var.putAssumeCapacityNoClobber(constraint_fn_var, top);
     self.component_derivations.appendAssumeCapacity(.{ .child_fn_var = constraint_fn_var, .parent_fn_var = parent_constraint.fn_var });
     const constraint_range = try self.types.appendStaticDispatchConstraints(&.{constraint});
 
@@ -63979,9 +64154,10 @@ fn mkDerivedComponentConstraint(
 /// The part of a type variable's type that keeps it from supporting is_eq or
 /// to_hash, or null when nothing does. See `typeStructuralDeriveBlocker`.
 fn varStructuralDeriveBlocker(self: *Self, derivation: EqHashDerivation, var_: Var) std.mem.Allocator.Error!?Var {
-    self.closed_walk_seen.beginTraversal();
-    defer self.closed_walk_seen.endTraversal();
-    return try self.varStructuralDeriveBlockerInternal(var_, derivation, &self.closed_walk_seen);
+    var pending: std.ArrayList(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.append(self.gpa, var_);
+    return try self.firstStructuralDeriveBlocker(&pending, derivation);
 }
 
 /// Check if a type variable supports is_eq or to_hash.
@@ -64752,6 +64928,10 @@ fn rowHoldsRequirement(self: *Self, row: Var, fn_var: Var) bool {
 /// "Methods On Open Rows"). Checking a decided requirement can hold another
 /// on a row inside the value, which appends that row to the list.
 fn decideOpenRowsAtModuleEnd(self: *Self, env: *Env, scope: ModuleEndScope) Allocator.Error!void {
+    // What comparing nested values proves about their types stays proven from
+    // one round to the next (`ProvenClasses`).
+    _ = self.types.beginClassLog();
+    defer self.types.endClassLog();
     var next: usize = 0;
     while (true) {
         try self.checkRelationsAtModuleEnd(env, scope);
@@ -65051,14 +65231,59 @@ fn waitsForPlainDecision(self: *Self, constraints_range: StaticDispatchConstrain
         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
     }
     if (!compares) return false;
-    const seen = &self.plain_wait_seen;
-    seen.clearRetainingCapacity();
+    // Once the module has solved, every tail is decided.
+    if (self.plainDecisionBound() <= @backingInt(Rank.outermost)) return false;
+    const proven = try self.plainWaitProven() orelse {
+        self.plain_wait_seen.clearRetainingCapacity();
+        return try self.reachesUndecidedTail(resolved.var_, &self.plain_wait_seen);
+    };
+    errdefer proven.clearRetainingCapacity();
+    const waits = try self.reachesUndecidedTail(resolved.var_, proven);
+    // The walk stopped short, so what it visited is not proven.
+    if (waits) for (visited.items) |step| proven.remove(step.var_);
+    if (builtin.mode == .debug and !waits) {
+        const counted = self.test_comparison_walk_visits;
+        defer self.test_comparison_walk_visits = counted;
+        self.plain_wait_seen.clearRetainingCapacity();
+        std.debug.assert(!try self.reachesUndecidedTail(resolved.var_, &self.plain_wait_seen));
+    }
+    return waits;
+}
+
+/// The classes `reachesUndecidedTail` proved under the present
+/// `plainDecisionBound`, brought up to date, or null while nothing logs what
+/// changes. A proof holds under every lower bound too.
+fn plainWaitProven(self: *Self) Allocator.Error!?*collections.EpochBitSet(Var, .unlisted) {
+    if (!self.types.classLogReadable()) return null;
+    const deciding = self.deciding_plain_rank != null;
+    const proven = if (deciding) &self.plain_wait_proven.deciding else &self.plain_wait_proven.open;
+    if (deciding) {
+        const bound = self.plainDecisionBound();
+        if (bound > self.plain_wait_proven.bound) proven.restart(self.types);
+        self.plain_wait_proven.bound = bound;
+    }
+    errdefer proven.classes.clearRetainingCapacity();
+    while (proven.takeChanged(self.types)) |changed| {
+        self.plain_wait_visited.clearRetainingCapacity();
+        // Any proven class may reach the one that now holds an undecided tail.
+        if (try self.reachesUndecidedTail(changed, &proven.classes)) proven.restart(self.types);
+    }
+    self.plain_wait_visited.clearRetainingCapacity();
+    return &proven.classes;
+}
+
+/// Whether the data of a value of type `var_` holds an undecided tail
+/// (`plainTailUndecided`), looking only into classes not yet `seen`. Every
+/// class it visits is added to `seen` and listed in `plain_wait_visited`.
+fn reachesUndecidedTail(self: *Self, var_: Var, seen: *collections.EpochBitSet(Var, .unlisted)) Allocator.Error!bool {
+    const visited = &self.plain_wait_visited;
     const pending = &self.plain_wait_pending;
     pending.clearRetainingCapacity();
-    try pending.append(self.gpa, .{ .var_ = resolved.var_, .from = .none });
+    try pending.append(self.gpa, .{ .var_ = var_, .from = .none });
     while (pending.pop()) |step| {
         const current = self.types.resolveVar(step.var_);
-        if ((try seen.getOrPut(self.gpa, current.var_)).found_existing) continue;
+        if (try seen.testAndInsert(current.var_)) continue;
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
         const from: collections.OptionalU32 = .some(@intCast(visited.items.len));
         try visited.append(self.gpa, .{ .var_ = current.var_, .from = step.from });
         if (self.plainTailUndecided(current.var_)) return true;

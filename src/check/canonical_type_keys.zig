@@ -253,22 +253,40 @@ pub const TypeWriter = struct {
     /// Error-sensitive and anchored requests: different encodings of the same
     /// nodes, so they never share the plain digester's classes and keys.
     mode_digester: Digester,
+    /// Dispatch states keyed while the type store logs what writes change
+    /// (`dispatchStateKey`). Its classes and keys outlive a request.
+    state_digester: Digester,
+    /// What `state_digester` takes into account of the class log.
+    state_log: types.store.ClassLogReader = .{},
     inspector: Inspector,
+    /// Walks that visit each class once between them, until it changes
+    /// (`appendNewIdentityVars`).
+    new_identities: Inspector,
+    /// What `new_identities` takes into account of the class log.
+    new_identities_log: types.store.ClassLogReader = .{},
     /// Count scheme digest requests in tests; no storage in compiler builds.
     test_scheme_digests: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     pub fn init(allocator: Allocator, store: *const TypeStore, env: *const ModuleEnv) TypeWriter {
+        var state_digester = Digester.init(allocator, store, env);
+        state_digester.retain = true;
+        state_digester.adapter.setDispatchStateMode(true);
+        state_digester.adapter.parts_read = .init(allocator);
         return .{
             .digester = Digester.init(allocator, store, env),
             .mode_digester = Digester.init(allocator, store, env),
+            .state_digester = state_digester,
             .inspector = Inspector.init(allocator, store, env),
+            .new_identities = Inspector.init(allocator, store, env),
         };
     }
 
     pub fn deinit(self: *TypeWriter) void {
         self.digester.deinit();
         self.mode_digester.deinit();
+        self.state_digester.deinit();
         self.inspector.deinit();
+        self.new_identities.deinit();
     }
 
     /// Whether requests report rows that repeat a label (see
@@ -276,7 +294,9 @@ pub const TypeWriter = struct {
     pub fn setReportDuplicateRows(self: *TypeWriter, report: bool) void {
         self.digester.adapter.report_duplicate_rows = report;
         self.mode_digester.adapter.report_duplicate_rows = report;
+        self.state_digester.adapter.report_duplicate_rows = report;
         self.inspector.report_duplicate_rows = report;
+        self.new_identities.report_duplicate_rows = report;
     }
 
     /// The row found repeating a label during the last request, if any. Its
@@ -285,10 +305,14 @@ pub const TypeWriter = struct {
     pub fn takeDuplicateRow(self: *TypeWriter) ?Var {
         const row = self.digester.adapter.duplicate_row orelse
             self.mode_digester.adapter.duplicate_row orelse
-            self.inspector.duplicate_row;
+            self.state_digester.adapter.duplicate_row orelse
+            self.inspector.duplicate_row orelse
+            self.new_identities.duplicate_row;
         self.digester.adapter.duplicate_row = null;
         self.mode_digester.adapter.duplicate_row = null;
+        self.state_digester.adapter.duplicate_row = null;
         self.inspector.duplicate_row = null;
+        self.new_identities.duplicate_row = null;
         return row;
     }
 
@@ -338,8 +362,48 @@ pub const TypeWriter = struct {
         return schemeKeyForType((try self.digester.info(var_)).key);
     }
 
-    /// See the module-level `dispatchStateKey`.
+    /// See the module-level `dispatchStateKey`. While the type store logs what
+    /// writes change, keys are kept from one request to the next, so keying a
+    /// type nested inside one already keyed costs what changed since. Any
+    /// request a duplicate row cut short is asked again.
     pub fn dispatchStateKey(self: *TypeWriter, var_: Var) Allocator.Error!canonical.CanonicalTypeKey {
+        if (!self.state_digester.adapter.store.classLogReadable()) return try self.freshDispatchStateKey(var_);
+        if (!try self.confirmStateKeys()) {
+            self.state_digester.engine.reset();
+            self.state_digester.adapter.parts_read.?.clearRetainingCapacity();
+            self.state_log.catchUp(self.state_digester.adapter.store);
+        }
+        const key = (try self.state_digester.info(var_)).key;
+        if (builtin.mode == .debug and self.state_digester.adapter.duplicate_row == null) {
+            const fresh = try self.freshDispatchStateKey(var_);
+            std.debug.assert(self.mode_digester.adapter.duplicate_row == null and std.meta.eql(key, fresh));
+        }
+        return key;
+    }
+
+    /// Whether every class the state keys are built on still denotes what it
+    /// did.
+    fn confirmStateKeys(self: *TypeWriter) Allocator.Error!bool {
+        const adapter = &self.state_digester.adapter;
+        errdefer self.state_digester.engine.reset();
+        while (true) switch (self.state_log.next(adapter.store)) {
+            .current => return true,
+            .stale => return false,
+            .changed => |changed| {
+                if (adapter.parts_read.?.contains(changed) and !adapter.store.endsRow(changed)) return false;
+                const stands = try self.state_digester.engine.confirm(adapter, @backingInt(changed));
+                // Only a request reports a row that repeats a label, for the
+                // types it asks about.
+                if (adapter.duplicate_row != null) {
+                    adapter.duplicate_row = null;
+                    return false;
+                }
+                if (!stands) return false;
+            },
+        };
+    }
+
+    fn freshDispatchStateKey(self: *TypeWriter, var_: Var) Allocator.Error!canonical.CanonicalTypeKey {
         self.mode_digester.adapter.setDispatchStateMode(true);
         defer self.mode_digester.adapter.setDispatchStateMode(false);
         return (try self.mode_digester.info(var_)).key;
@@ -421,6 +485,40 @@ pub const TypeWriter = struct {
         defer self.inspector.walk_identity_constraints = true;
         self.inspector.resetDigest();
         try self.inspector.writeVar(var_);
+    }
+
+    /// Start a run of `appendNewIdentityVars` requests, for as long as the
+    /// caller's class log stays open (`TypeStore.beginClassLog`).
+    pub fn beginNewIdentityVars(self: *TypeWriter) void {
+        self.new_identities.resetDigest();
+        self.new_identities_log.catchUp(self.new_identities.adapter.store);
+    }
+
+    /// Append the identities `var_` reaches, following identity constraints,
+    /// that this run has not appended since they last changed: those in
+    /// classes the run has yet to visit, and those in classes that changed
+    /// after it did, wherever they are. A request a duplicate row cut short
+    /// is asked again, in a new run.
+    pub fn appendNewIdentityVars(self: *TypeWriter, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        const inspector = &self.new_identities;
+        inspector.identity_variables.clearRetainingCapacity();
+        errdefer inspector.resetDigest();
+        var changed_classes: std.ArrayListUnmanaged(Var) = .empty;
+        defer changed_classes.deinit(inspector.allocator);
+        while (true) switch (self.new_identities_log.next(inspector.adapter.store)) {
+            .changed => |changed| {
+                if (inspector.visited.remove(@backingInt(changed))) try changed_classes.append(inspector.allocator, changed);
+            },
+            .stale => {
+                inspector.resetDigest();
+                changed_classes.clearRetainingCapacity();
+                break;
+            },
+            .current => break,
+        };
+        try inspector.writeVar(var_);
+        for (changed_classes.items) |changed| try inspector.writeVar(changed);
+        try out.appendSlice(inspector.allocator, inspector.identity_variables.items);
     }
 
     /// Append one fresh traversal's identities to caller-owned storage.
@@ -546,6 +644,10 @@ const SourceAdapter = struct {
     /// tail a scheme quantifies (`SealedTypeView.uncommittedTagTail`), which
     /// a scheme walk reports (`TypeWriter.identityVarsFromScheme`).
     saw_uncommitted_tag_tail: bool = false,
+    /// When set, collects the classes a description reads without listing them
+    /// as children: the rows a row continues through, and settled field
+    /// presences.
+    parts_read: ?collections.EpochBitSet(Var, .unlisted) = null,
     rank_scratch: base.TextRankCache,
     fields: std.ArrayList(RecordFieldForKey) = .empty,
     tags: std.ArrayList(TagForKey) = .empty,
@@ -577,6 +679,7 @@ const SourceAdapter = struct {
         self.field_sort_scratch.deinit(self.allocator);
         self.tag_sort_scratch.deinit(self.allocator);
         self.ext_seen.deinit();
+        if (self.parts_read) |*parts| parts.deinit();
     }
 
     pub fn resolve(self: *SourceAdapter, node: u32) u32 {
@@ -756,6 +859,7 @@ const SourceAdapter = struct {
         while (tail) |tail_var| {
             const resolved = self.store.resolveVar(tail_var);
             if (try self.ext_seen.getOrPush(resolved.var_) != null) break;
+            if (self.parts_read) |*parts| try parts.insert(resolved.var_);
             if (std.meta.activeTag(resolved.desc.content) != .structure) break;
             const flat = resolved.desc.content.structure;
             switch (kind) {
@@ -869,7 +973,11 @@ const SourceAdapter = struct {
                     break :blk var_;
                 },
                 .unknown => |unknown| blk: {
-                    switch (self.store.resolveVar(unknown.presence).desc.content) {
+                    const presence_class = self.store.resolveVar(unknown.presence);
+                    if (presence_class.desc.content != .flex) {
+                        if (self.parts_read) |*parts| try parts.insert(presence_class.var_);
+                    }
+                    switch (presence_class.desc.content) {
                         .field_presence => |presence| switch (presence) {
                             .required => try sink.boolean(false),
                             .defaulted => |id| {

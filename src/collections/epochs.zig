@@ -565,6 +565,18 @@ pub fn EpochBitSet(comptime Key: type, comptime order: MemberOrder) type {
             _ = try self.testAndInsert(k);
         }
 
+        /// Remove `k`, which must be a member.
+        pub fn remove(self: *Self, k: Key) void {
+            if (order != .unlisted) @compileError("a listed set only grows and empties");
+            std.debug.assert(self.contains(k));
+            const i = keyIndex(Key, k);
+            const word = &self.words[i >> 6];
+            const updated = wordBits(word.*) & ~(@as(u64, 1) << @as(u6, @truncate(i)));
+            word.lo = @truncate(updated);
+            word.hi = @truncate(updated >> 32);
+            self.member_count -= 1;
+        }
+
         /// Remove every member.
         pub fn clearRetainingCapacity(self: *Self) void {
             if (order == .insertion) self.keys.clearRetainingCapacity() else self.member_count = 0;
@@ -1345,6 +1357,21 @@ test "an epoch bitset wrap clears every stamp and restarts at one" {
     for (0..200) |i| try testing.expect(!set.contains(@intCast(i)));
     for (set.words) |word| try testing.expectEqual(@as(u32, 0), word.stamp);
     try testing.expectEqual(@as(usize, 0), set.count());
+}
+
+test "removing a key from an unlisted epoch bitset leaves the others" {
+    const Key = enum(u32) { _ };
+    var set = EpochBitSet(Key, .unlisted).init(std.testing.allocator);
+    defer set.deinit();
+    for ([_]u32{ 0, 31, 32, 63, 64 }) |i| try set.insert(@fromBackingInt(i));
+    set.remove(@fromBackingInt(32));
+    set.remove(@fromBackingInt(0));
+    try std.testing.expectEqual(@as(usize, 3), set.count());
+    for ([_]u32{ 0, 31, 32, 63, 64 }, [_]bool{ false, true, false, true, true }) |i, present| {
+        try std.testing.expectEqual(present, set.contains(@fromBackingInt(i)));
+    }
+    try std.testing.expect(!try set.testAndInsert(@fromBackingInt(32)));
+    try std.testing.expectEqual(@as(usize, 4), set.count());
 }
 
 test "an epoch bitset traversal empties the set each time it begins" {

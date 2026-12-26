@@ -241,6 +241,41 @@ const ClassWatch = struct {
     }
 };
 
+/// Where a reader has got to in the class log (`Store.class_log`), for memos
+/// about types that outlive single writes.
+pub const ClassLogReader = struct {
+    /// Null before the first read.
+    epoch: ?u64 = null,
+    position: usize = 0,
+    detachments: u64 = 0,
+
+    pub const Step = union(enum) {
+        /// This class changed since the last read.
+        changed: Var,
+        /// The log does not say what changed since the last read, so nothing
+        /// known about any class still holds. The reader has caught up.
+        stale,
+        /// Nothing further changed.
+        current,
+    };
+
+    pub fn next(self: *ClassLogReader, store: *const Store) Step {
+        std.debug.assert(store.classLogOpen() and !store.probe_open);
+        if (self.epoch != store.class_log_epoch or self.detachments != store.class_log_detachments) {
+            self.catchUp(store);
+            return .stale;
+        }
+        if (self.position == store.class_log.items.len) return .current;
+        defer self.position += 1;
+        return .{ .changed = store.class_log.items[self.position] };
+    }
+
+    /// Take the types as they are now, whatever changed.
+    pub fn catchUp(self: *ClassLogReader, store: *const Store) void {
+        self.* = .{ .epoch = store.class_log_epoch, .position = store.class_log.items.len, .detachments = store.class_log_detachments };
+    }
+};
+
 /// Descriptors a scan recorded as settled: the content reachable from each
 /// one has been found to need no further work by that scan. Every descriptor
 /// reachable from a settled one is settled too, so the set stays exact as long
@@ -301,6 +336,28 @@ const SettledDescs = struct {
         if (nothing_changed and ((merge.a_settled and a_kept) or (merge.b_settled and b_kept))) {
             try self.insert(gpa, merged);
         }
+    }
+};
+
+/// Descriptors a scan found to reach no function type. A change to a recorded
+/// descriptor's observable content can only put a function where the change was
+/// made, so it does not empty the set: it takes the descriptor out and lists a
+/// variable of its class in `unproven`. Everything a recorded descriptor
+/// reaches is therefore recorded or reached through an unproven variable, and
+/// the set is exact again once a scan has proven each of those. A rollback
+/// empties the set.
+const FunctionFreeDescs = struct {
+    descs: SettledDescs = .{},
+    unproven: std.ArrayListUnmanaged(Var) = .empty,
+
+    fn deinit(self: *FunctionFreeDescs, gpa: Allocator) void {
+        self.descs.deinit(gpa);
+        self.unproven.deinit(gpa);
+    }
+
+    fn clear(self: *FunctionFreeDescs) void {
+        self.descs.clear();
+        self.unproven.clearRetainingCapacity();
     }
 };
 
@@ -572,10 +629,14 @@ pub const Store = struct {
     /// While a class log is open (`beginClassLog`), the checked
     /// representative of every class a write changed, as it was before the
     /// write: a merge logs both sides'. A write of a flag alone is not
-    /// logged, and neither is one of a rank alone, except the unifier's and a
-    /// pinned class's (`noteLoweredRank`). A discarded probe takes back what
-    /// it logged.
+    /// logged, and neither is one of a rank alone, except the unifier's, a
+    /// pinned class's (`noteLoweredRank`), and an uncommitted row tail's,
+    /// whose rank says which boundary decides it. A discarded probe takes back
+    /// what it logged.
     class_log: std.ArrayListUnmanaged(Var) = .empty,
+    /// Advances whenever the class log is emptied, so a reader knows whether
+    /// its position in the log still is one.
+    class_log_epoch: u64 = 0,
     /// How often an occurrence left its class while a class log was open.
     /// Which other occurrences the class kept is not recorded, so a reader
     /// that sees this change reads the types afresh.
@@ -585,9 +646,9 @@ pub const Store = struct {
     /// Runtime-only: never serialized, cloned, or relocated.
     settled_descs: SettledDescs = .{},
     /// Descriptors a scan found to reach no function type (see
-    /// `SettledDescs` and `markFunctionFree`), kept exactly like
-    /// `settled_descs`. Runtime-only: never serialized, cloned, or relocated.
-    function_free_descs: SettledDescs = .{},
+    /// `markFunctionFree`). Runtime-only: never serialized, cloned, or
+    /// relocated.
+    function_free_descs: FunctionFreeDescs = .{},
     /// Set while `union_` relinks storage roots whose observable content it
     /// has already compared, so the relinking itself settles nothing away.
     relinking_compared_classes: bool = false,
@@ -2097,7 +2158,10 @@ pub const Store = struct {
                 // The slot's vars stop resolving to a settled descriptor.
                 if (!self.relinking_compared_classes and !std.meta.eql(val, Slot{ .root = desc_idx })) {
                     if (self.settled_descs.contains(desc_idx)) self.settled_descs.clear();
-                    if (self.function_free_descs.contains(desc_idx)) self.function_free_descs.clear();
+                    // They resolve to other content, which may hold a function.
+                    if (self.function_free_descs.descs.contains(desc_idx)) {
+                        try self.function_free_descs.unproven.append(self.gpa, Self.slotIdxToVar(idx));
+                    }
                 }
             },
             // A semantic rewrite of a non-root occurrence can detach just
@@ -2128,6 +2192,17 @@ pub const Store = struct {
         if (self.class_watch.logs_open != 0) try self.logClass(idx);
     }
 
+    /// Whether a class log is open.
+    pub fn classLogOpen(self: *const Self) bool {
+        return self.class_watch.logs_open != 0;
+    }
+
+    /// Whether a memo can be brought up to date from the class log and added
+    /// to (`ClassLogReader`). What an open probe writes may be taken back.
+    pub fn classLogReadable(self: *const Self) bool {
+        return self.classLogOpen() and !self.probe_open;
+    }
+
     fn logClass(self: *Self, idx: DescStore.Idx) Allocator.Error!void {
         @branchHint(.cold);
         try self.class_log.append(self.gpa, self.getRootMeta(idx).checked_var);
@@ -2147,7 +2222,10 @@ pub const Store = struct {
         self.assertNoProbeOpen();
         self.class_watch.logs_open -= 1;
         self.class_watch.updateLimit();
-        if (self.class_watch.logs_open == 0) self.class_log.clearRetainingCapacity();
+        if (self.class_watch.logs_open == 0) {
+            self.class_log.clearRetainingCapacity();
+            self.class_log_epoch += 1;
+        }
     }
 
     /// In-place descriptor write. See setSlot.
@@ -2183,11 +2261,14 @@ pub const Store = struct {
         try self.journalDescWrite(family, idx);
         const old_word = self.descs.getWord(idx);
         if (old_word.kind != row.word.kind or openUncommittedTail(old_word) != openUncommittedTail(row.word)) try self.noteClassWrite(idx);
-        if ((self.settled_descs.contains(idx) or self.function_free_descs.contains(idx)) and
+        if ((self.settled_descs.contains(idx) or self.function_free_descs.descs.contains(idx)) and
             !DescStore.sameContent(self.descs.getRow(idx), row))
         {
             if (self.settled_descs.contains(idx)) self.settled_descs.clear();
-            if (self.function_free_descs.contains(idx)) self.function_free_descs.clear();
+            if (self.function_free_descs.descs.contains(idx)) {
+                try self.function_free_descs.unproven.append(self.gpa, self.getRootMeta(idx).checked_var);
+                self.function_free_descs.descs.bits.unset(@backingInt(idx));
+            }
         }
         self.descs.setRow(idx, row);
     }
@@ -2252,6 +2333,12 @@ pub const Store = struct {
         return self.class_watch.tails_quantified;
     }
 
+    /// Whether `var_` is the empty record or empty tag union a row ends in.
+    pub fn endsRow(self: *const Self, var_: Var) bool {
+        const kind = self.resolveVarWord(var_).word.kind;
+        return kind == .empty_record or kind == .empty_tag_union;
+    }
+
     /// Whether a checking scan recorded `var_`'s class as settled (see
     /// `markSettled`). This scan hint is discarded when checking seals the store.
     pub fn isSettled(self: *const Self, var_: Var) bool {
@@ -2268,14 +2355,27 @@ pub const Store = struct {
     /// among them or already recorded.
     pub fn markFunctionFree(self: *Self, vars: []const Var) Allocator.Error!void {
         self.debugAssertUnsealed();
-        for (vars) |var_| try self.function_free_descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
+        for (vars) |var_| try self.function_free_descs.descs.insert(self.gpa, self.resolveVar(var_).desc_idx);
+    }
+
+    /// Take a variable whose class was recorded as function-free until its
+    /// content changed, or null when no such class is left. The caller scans
+    /// it, then records what it reached (`markFunctionFree`) or, if it holds a
+    /// function, forgets every record (`forgetFunctionFree`).
+    pub fn takeUnprovenFunctionFree(self: *Self) ?Var {
+        return self.function_free_descs.unproven.pop();
+    }
+
+    /// Forget every class recorded as function-free.
+    pub fn forgetFunctionFree(self: *Self) void {
+        self.function_free_descs.clear();
     }
 
     /// Whether a checking scan recorded `var_`'s class as reaching no
-    /// function type (see `markFunctionFree`). Exact while recorded: any
-    /// change to a recorded class's observable content forgets every record.
+    /// function type (see `markFunctionFree`). It still reaches none once
+    /// every class `takeUnprovenFunctionFree` lists is proven again.
     pub fn isFunctionFree(self: *const Self, var_: Var) bool {
-        return self.function_free_descs.contains(self.resolveVar(var_).desc_idx);
+        return self.function_free_descs.descs.contains(self.resolveVar(var_).desc_idx);
     }
 
     /// In-place equivalence-class root metadata write. See setSlot.
@@ -2377,7 +2477,7 @@ pub const Store = struct {
         std.debug.assert(!self.probe_open);
         const index: u32 = @backingInt(desc_idx);
         if (index < self.settled_descs.bits.bit_length) self.settled_descs.bits.unset(index);
-        if (index < self.function_free_descs.bits.bit_length) self.function_free_descs.bits.unset(index);
+        if (index < self.function_free_descs.descs.bits.bit_length) self.function_free_descs.descs.bits.unset(index);
         if (index < self.class_watch.watched.bit_length) self.class_watch.watched.unset(index);
         const plan_slot = self.derivedMapPlanSlot(desc_idx);
         if (plan_slot.found) _ = self.derived_map_plans.orderedRemove(plan_slot.index);
@@ -4529,6 +4629,7 @@ pub const Store = struct {
 
     /// Set the rank for a descriptor. Writes the descriptor's word alone.
     pub inline fn setDescRank(self: *Self, desc_idx: DescStore.Idx, rank: Rank) Allocator.Error!void {
+        if (self.class_watch.logs_open != 0 and openUncommittedTail(self.descs.getWord(desc_idx))) try self.logClass(desc_idx);
         return self.setDescRankWith(.plain, desc_idx, rank);
     }
 
@@ -5163,7 +5264,8 @@ pub const Store = struct {
         const a_kept = DescStore.sameContent(self.descs.getRow(a_data.desc_idx), merged_row);
         const b_kept = DescStore.sameContent(self.descs.getRow(b_data.desc_idx), merged_row);
         const settled_merge = self.settled_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
-        const function_free_merge = self.function_free_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
+        const a_function_free = self.function_free_descs.descs.contains(a_data.desc_idx);
+        const b_function_free = self.function_free_descs.descs.contains(b_data.desc_idx);
 
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
@@ -5173,7 +5275,11 @@ pub const Store = struct {
         try self.linkStorageRoots(family, a_data, b_data, b_data.desc_idx, b_data.meta.checked_var);
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
         try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
-        try self.function_free_descs.finishMerge(self.gpa, function_free_merge, b_data.desc_idx, a_kept, b_kept);
+        if ((a_function_free and a_kept) or (b_function_free and b_kept)) {
+            try self.function_free_descs.descs.insert(self.gpa, b_data.desc_idx);
+        } else if (a_function_free) {
+            try self.function_free_descs.unproven.append(self.gpa, a_data.storage_var);
+        }
     }
 
     /// The content a merge states for the merged class, decoded or as a class
@@ -7541,7 +7647,7 @@ test "settled classes survive content-preserving merges and clear on any observa
     try std.testing.expect(!store.isSettled(witness));
 }
 
-test "function-free records are kept apart from settled ones and forgotten on any observable change" {
+test "function-free records are kept apart from settled ones, and a changed one is listed to prove again" {
     const gpa = std.testing.allocator;
     var store = try Store.init(gpa);
     defer store.deinit();
@@ -7556,16 +7662,27 @@ test "function-free records are kept apart from settled ones and forgotten on an
     try std.testing.expect(store.isFunctionFree(recorded));
     try std.testing.expect(store.isFunctionFree(joining));
 
-    // A recorded flex that comes to see other content forgets every record,
-    // and leaves the settled classes alone.
+    try std.testing.expectEqual(@as(?Var, null), store.takeUnprovenFunctionFree());
+
+    // A recorded flex that comes to see other content is no longer recorded
+    // itself; the other records and the settled classes stand.
     const recorded_flex = try store.fresh();
     const settled = try store.freshFromContent(.{ .structure = .empty_record });
     try store.markSettled(&.{settled});
     try store.markFunctionFree(&.{recorded_flex});
     const structure = try store.freshFromContent(.{ .structure = .empty_record });
     try store.union_(recorded_flex, structure, .{ .content = .{ .structure = .empty_record }, .rank = Rank.outermost });
-    try std.testing.expect(!store.isFunctionFree(recorded));
+    try std.testing.expect(!store.isFunctionFree(recorded_flex));
+    try std.testing.expect(store.isFunctionFree(recorded));
     try std.testing.expect(store.isSettled(settled));
+    const unproven = store.takeUnprovenFunctionFree().?;
+    try std.testing.expect(store.sameClass(unproven, recorded_flex));
+    try std.testing.expectEqual(@as(?Var, null), store.takeUnprovenFunctionFree());
+
+    // So is one whose content is written in place.
+    try store.setVarContent(recorded, .err);
+    try std.testing.expect(!store.isFunctionFree(recorded));
+    try std.testing.expect(store.sameClass(store.takeUnprovenFunctionFree().?, recorded));
 
     // A discarded probe forgets every record.
     try store.markFunctionFree(&.{settled});

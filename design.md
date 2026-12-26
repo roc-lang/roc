@@ -1784,9 +1784,10 @@ both, so an opaque type is read through its backing exactly as archiving
 copies it. A function-typed expression takes no role at all. A rigid,
 unsolved or erroneous variable holds no function, and a type reached again
 adds nothing. A scan that finds no function records each class it reached
-in the type store (`markFunctionFree`). The store forgets every record as
-soon as a recorded class's content changes, so a later scan stops at a
-recorded class with the answer a full walk would give, and the scans of
+in the type store (`markFunctionFree`). A recorded class whose content
+changes is scanned again, from its present parts, before the next answer, and
+finding a function there forgets every record. A later scan therefore stops at
+a recorded class with the answer a full walk would give, and the scans of
 nested expressions, whose types share their parts' types, stay linear in
 nesting depth.
 
@@ -17396,6 +17397,30 @@ the `[Ok(..)]` row, whose decision calls the `is_eq` of `w`'s type. All of these
 are checked before the boundary generalizes, and, when the module finishes,
 before the literal type parameters nothing fixes are grounded, since a
 component's method can be the only thing that fixes a type parameter.
+
+Deciding a value nested `d` levels deep therefore decides `d` comparisons, each
+of which asks about everything inside it. What one level learns is kept for the
+next, so the whole costs what the levels change rather than `d` walks of the
+value. While a boundary or the module's end is deciding rows, the type store
+logs every class a write changes (`TypeStore.beginClassLog`), and each fact
+below is brought up to date from the log before it is used:
+
+- what the boundary's bindings reach, and which classes escaped to an enclosing
+  scope (`OpenRowBoundary`), extended from the changed classes;
+- which classes hold no undecided tail, and which hold nothing that rules out
+  `is_eq` or `to_hash` (`ProvenClasses`): everything a proven class reaches is
+  proven, so a changed class is proven again from its present parts, and one
+  that no longer qualifies ends every proof;
+- the keys and measures the recursive dispatch rules compare (Pending Dispatch
+  Requirements In Type Schemes). Each is a function of a class's own content and its children's,
+  so a changed class that computes to the same key or measure leaves everything
+  built on it standing, and one that does not discards them all.
+
+An occurrence that leaves its class is not described by the log, and discards
+every such fact. Nothing is read or added while a probe is open, because the
+probe's writes may be taken back. None of this changes an answer: each is the
+one a walk of the whole type gives, which debug builds check.
+
 A local `on = |p| field(p) == On` does not decide the result of a captured
 `field`: that row escapes through `field`, and the enclosing function may
 still match it against `Unset`. A row that is decided is bounded rather than
