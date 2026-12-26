@@ -473,5 +473,6 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_14168_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14335_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15065_test.zig"));
+    std.testing.refAllDecls(@import("test/platform_closed_row_test.zig"));
     std.testing.refAllDecls(@import("test/issue_15056_test.zig"));
 }

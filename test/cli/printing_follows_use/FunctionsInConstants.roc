@@ -52,6 +52,7 @@ expect ((fns.f)(light), (fns.f)(Red), (fns.f)(lamp)) == ("a light", "Red", "a la
 
 # through other constants
 aliased = fns
+
 nested = { inner: fns, other: aliased }
 expect ((aliased.f)(light), (aliased.f)(Red)) == ("a light", "Red")
 expect ((nested.inner.f)(light), (nested.other.f)(Red)) == ("a light", "Red")
@@ -66,7 +67,9 @@ expect Str.inspect((composed_pair.1)(light)) == "a light"
 
 # inside functions, whose own uses give the type
 through = |c| (fns.f)(c)
+
 twice_through = |a, b| "${(fns.f)(a)}/${(fns.f)(b)}"
+
 deeper = |a, b| twice_through(b, a)
 expect (through(light), through(Red)) == ("a light", "Red")
 expect (twice_through(light, Red), twice_through(Red, lamp)) == ("a light/Red", "Red/a lamp")
@@ -85,8 +88,8 @@ local_use = |a, b| {
 expect (local_use(light, Red), local_use(Blue, lamp)) == ("<a light><Red>", "<Blue><a lamp>")
 
 recursive = |c, n| match c {
-	Red => if n == 0.U64 (fns.f)(c) else recursive(c, n - 1)
-	Blue => if n == 0.U64 (fns.f)(c) else recursive(c, n - 1)
+	Red => if (n == 0.U64) (fns.f)(c) else recursive(c, n - 1)
+	Blue => if (n == 0.U64) (fns.f)(c) else recursive(c, n - 1)
 }
 expect (recursive(light, 3), recursive(Red, 2)) == ("a light", "Red")
 
@@ -110,17 +113,23 @@ mixed_through = |c, x| (mixed.f)(c, x)
 expect (mixed_through(light, "s"), mixed_through(Red, 3.U64)) == (("a light", "s"), ("Red", 3))
 
 # rows of builtin types
-bools = { f: |b| match b {
-	True => Str.inspect(b)
-	False => Str.inspect(b)
-} }
+bools = {
+	f: |b| match b {
+		True => Str.inspect(b)
+		False => Str.inspect(b)
+	},
+}
+
 bool_through = |b| (bools.f)(b)
 expect ((bools.f)(1.U64 == 1), bool_through(1.U64 == 2)) == ("True", "False")
 
-tries = { f: |r| match r {
-	Ok(v) => "ok ${show(v)}"
-	Err(_) => "err ${Str.inspect(r)}"
-} }
+tries = {
+	f: |r| match r {
+		Ok(v) => "ok ${show(v)}"
+		Err(_) => "err ${Str.inspect(r)}"
+	},
+}
+
 ok_light : Try(Light, [Bad])
 ok_light = Ok(light)
 expect ((tries.f)(ok_light), (tries.f)(Ok(Red))) == ("ok a light", "ok Red")
@@ -133,6 +142,7 @@ Boxed := [Wrap(Light), Bare].{
 	to_inspect : Boxed -> Str
 	to_inspect = |_| "boxed"
 }
+
 boxed : Boxed
 boxed = Wrap(light)
 expect HeldFunctions.through_wrapping(boxed) == "(a light, boxed)"
@@ -157,13 +167,23 @@ Bulb := { on : Bool }.{
 	color : Bulb -> Light
 	color = |_| light
 }
+
 Paint := { wet : Bool }.{
 	color : Paint -> [Red, Blue]
 	color = |_| Red
 }
+
 color_of = |thing| (fns.f)(thing.color())
+
 bulb : Bulb
 bulb = { on: True }
+
 paint : Paint
 paint = { wet: True }
 expect (color_of(bulb), color_of(paint)) == ("a light", "Red")
+
+# in a tuple written where it is taken apart, whose names each have one type
+(top_lambda, _) = (|c| show(c), "one")
+
+(top_from_fns, _) = (fns.f, "one")
+expect (top_lambda(light), top_from_fns(lamp)) == ("a light", "a lamp")

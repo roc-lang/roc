@@ -15572,7 +15572,11 @@ fn instantiateVarHelpFromScheme(
         try self.canonicalizeSchemeUsePairs(&self.scratch_evidence_pairs);
         // Nonempty substitutions already require a record; only an empty
         // substitution needs to query whether shared requirements need one.
-        if (self.scratch_evidence_pairs.items.len > 0 or try self.schemeHasEvidenceParams(scheme_source)) {
+        // A stored function always records the instance its containing value
+        // stores: a scheme with no variable still copies its uncommitted tag
+        // tails, which that value's use can lift (design.md "Uncommitted Tag
+        // Tails").
+        if (self.scratch_evidence_pairs.items.len > 0 or evidence == .nested_function_use or try self.schemeHasEvidenceParams(scheme_source)) {
             const slot: ModuleEnv.SchemeUseRecord.Slot, const node_idx: u32, const slot_data: u32 = switch (evidence) {
                 .none => unreachable, // recordsSchemeUse is false for .none
                 .value_use => |expr| .{ .value_use, @backingInt(expr), 0 },
@@ -19591,7 +19595,7 @@ fn hoistedRootTypeIsConcrete(
 /// Closes concrete recursive dispatch while solving is still changing types,
 /// so it scans the type as it stands at each call.
 fn varHasConcreteType(self: *Self, var_: Var) Allocator.Error!bool {
-    return try self.varIsConcreteHoistedConstType(.callable_binding, var_);
+    return try self.varIsConcreteHoistedConstType(.solved_value, var_);
 }
 
 /// `varIsConcreteHoistedConstTypeInternal` in a closed walk of its own.
@@ -19632,8 +19636,14 @@ const HoistedConstWalk = enum { value_graph, decl_template };
 /// The representation whose complete checked type this walk is proving.
 /// Data archived in ConstStore must not contain a callable. A callable binding
 /// instead has an exact callable payload, so its signature may itself contain
-/// function types in argument and result positions.
-const HoistedRootTypePurpose = enum { data_constant, callable_binding };
+/// function types in argument and result positions. For either, a tag union
+/// ending in an uncommitted tag tail is not concrete: a scheme quantifies the
+/// tail, and each use of the scheme copies the tag union and may lift its copy
+/// into a nominal type (design.md "Uncommitted Tag Tails"), so the value is
+/// not one value for every use. A `solved_value`, which no root stores, is
+/// concrete once solving has fixed its complete type, functions and tag tails
+/// included.
+const HoistedRootTypePurpose = enum { data_constant, callable_binding, solved_value };
 
 /// Copy a record's field value-type variables onto `scratch_record_field_vars`
 /// and return the start mark of the pushed batch. The batch is
@@ -19670,17 +19680,17 @@ fn varIsConcreteHoistedConstTypeInternal(
 
 /// One type's own part in whether a type is concrete enough to archive as a
 /// hoisted constant (or, for a callable binding, to carry an exact callable
-/// payload): the answer when `content` alone decides it, or null after
+/// payload): the answer when `desc` alone decides it, or null after
 /// listing in `components` (`components.add(walk, var)`) the types that must
 /// all be concrete for it to be.
 fn hoistedConstTypeComponents(
     self: *Self,
     purpose: HoistedRootTypePurpose,
     walk: HoistedConstWalk,
-    content: Content,
+    desc: types_mod.Descriptor,
     components: anytype,
 ) Allocator.Error!?bool {
-    switch (content) {
+    switch (desc.content) {
         .err,
         .flex,
         .field_presence,
@@ -19691,11 +19701,10 @@ fn hoistedConstTypeComponents(
             try components.add(walk, self.types.getAliasBackingVar(alias));
         },
         .structure => |flat| switch (flat) {
-            .empty_record,
-            .empty_tag_union,
-            => return true,
+            .empty_record => return true,
+            .empty_tag_union => return purpose == .solved_value or !desc.flags.uncommitted_tag_tail,
             .fn_pure, .fn_effectful, .fn_unbound => |func| {
-                if (purpose != .callable_binding) return false;
+                if (purpose == .data_constant) return false;
                 for (self.types.sliceVars(func.args)) |arg| try components.add(walk, arg);
                 try components.add(walk, func.ret);
             },
@@ -19759,7 +19768,7 @@ const HoistedConstTypeScan = struct {
         const decided = try self.hoistedConstTypeComponents(
             scan.purpose,
             leaf.walk,
-            resolved.desc.content,
+            resolved.desc,
             Components{ .items = items },
         ) orelse return .{ .group = .all };
         return .{ .value = decided };
@@ -19934,7 +19943,7 @@ const NonConcreteHoistedTypeScan = struct {
         const concrete = try self.hoistedConstTypeComponents(
             node.purpose,
             node.walk,
-            resolved.desc.content,
+            resolved.desc,
             Components{ .types = self.types, .purpose = node.purpose, .children = children },
         ) orelse return null;
         return !concrete;

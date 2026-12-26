@@ -891,10 +891,15 @@ pub const SchemeKinds = struct {
     order: []const u32 = &.{},
 };
 
-/// A generalized local procedure's own scheme: its quantified variables and
-/// its runtime evidence-parameter indices.
+/// A generalized local procedure's own scheme: its quantified variables, its
+/// closed row nodes and its runtime evidence-parameter indices.
 pub const LocalScheme = struct {
+    /// The scope's scheme positions, as a worker's (`Worker.scheme_vars`):
+    /// its quantified variables, then its closed row nodes
+    /// (`DispatchRefScope.closed_row_nodes`).
     scheme_vars: []const checked.CheckedTypeId,
+    /// How many of `scheme_vars`, the last ones, are closed row nodes.
+    row_node_count: u32 = 0,
     dictionaries: []const u32,
     /// The scope's evidence-parameter records, by parameter index.
     params: []const static_dispatch.EvidenceParamRecord = &.{},
@@ -905,8 +910,19 @@ pub const LocalScheme = struct {
     /// construction (any other generalized lambda's).
     per_call: bool,
 
+    /// The quantified variables, which a use's checked substitution is
+    /// indexed by.
+    pub fn variables(self: *const LocalScheme) []const checked.CheckedTypeId {
+        return self.scheme_vars[0 .. self.scheme_vars.len - self.row_node_count];
+    }
+
+    /// The closed row nodes, whose positions follow the variables.
+    pub fn rowNodes(self: *const LocalScheme) []const checked.CheckedTypeId {
+        return self.scheme_vars[self.scheme_vars.len - self.row_node_count ..];
+    }
+
     /// Whether the scope quantifies nothing and takes no hidden argument: no
-    /// variable, dictionary, or literal argument. Its procedure is called
+    /// variable, closed row node, dictionary, or literal argument. Its procedure is called
     /// and stored like a monomorphic one, though it stays a link of the
     /// evidence chain (`Program.lambdaWorker`).
     pub fn isEmpty(self: *const LocalScheme) bool {
@@ -2535,17 +2551,21 @@ pub const Program = struct {
             }
         }.before);
         for (plain.items) |node| bound[node.index] = try self.plainRowNode(target.row_nodes, node, bound);
-        // Bool, primitive or builtin nominal, is the tag union `[False,
-        // True]`, whose tags a body builds by position.
         for (target.row_nodes) |node| {
-            if (self.store.get(node.ty) != .tag_union) continue;
-            const is_bool = switch (self.store.get(bound[node.index])) {
-                .primitive => |primitive| primitive == .bool,
-                .nominal => |nominal| nominal.builtin == .bool,
-                .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => false,
-            };
-            if (is_bool) bound[node.index] = try self.boolUnion();
+            if (self.store.get(node.ty) == .tag_union) bound[node.index] = try self.wholeTagUnion(bound[node.index]);
         }
+    }
+
+    /// The whole type `ty` of a tag union's row node, as its descriptor
+    /// describes it: Bool, primitive or builtin nominal, is the tag union
+    /// `[False, True]`, whose tags a body builds by position.
+    pub fn wholeTagUnion(self: *Program, ty: TypeId) Allocator.Error!TypeId {
+        const is_bool = switch (self.store.get(ty)) {
+            .primitive => |primitive| primitive == .bool,
+            .nominal => |nominal| nominal.builtin == .bool,
+            .empty_record, .record, .tuple, .tag_union, .list, .box, .function, .variable => false,
+        };
+        return if (is_bool) try self.boolUnion() else ty;
     }
 
     /// The plain record or tag union `node`, one of a worker's `row_nodes`,
@@ -2575,19 +2595,18 @@ pub const Program = struct {
         return true;
     }
 
-    /// Give each row node of worker `id` that `captured` leaves out the whole
-    /// value at its position in a type the use relates to the worker's: each
-    /// of `pairs` is a type of the worker's scope and that type at the use.
-    /// `plain` marks, by row node, those a type at the use shows to be the
-    /// plain record or tag union.
-    pub fn captureWholeValues(self: *Program, id: WorkerId, pairs: []const [2]TypeId, captured: []Related, plain: []bool) Allocator.Error!void {
-        const target = self.worker(id).*;
-        const found = try self.allocator.alloc(Related, target.row_nodes.len);
+    /// Give each of `row_nodes`, a scope's of `count` positions, that
+    /// `captured` leaves out the whole value at its position in a type the
+    /// use relates to the scope's: each of `pairs` is a type of the scope and
+    /// that type at the use. `plain` marks, by row node, those a type at the
+    /// use shows to be the plain record or tag union.
+    pub fn captureWholeValues(self: *Program, row_nodes: []const RowNode, count: usize, pairs: []const [2]TypeId, captured: []Related, plain: []bool) Allocator.Error!void {
+        const found = try self.allocator.alloc(Related, row_nodes.len);
         defer self.allocator.free(found);
         for (pairs) |pair| {
             if (allRelated(captured)) return;
             @memset(found, .none);
-            const related = try self.relateVariablesCapturing(self.allocator, &.{pair}, target.scheme_vars.len, null, target.row_nodes, found);
+            const related = try self.relateVariablesCapturing(self.allocator, &.{pair}, count, null, row_nodes, found);
             self.allocator.free(related);
             for (captured, found, plain) |*slot, ty, *is_plain| {
                 if (slot.* != .none) continue;
@@ -2630,6 +2649,15 @@ pub const Program = struct {
     /// row nodes at their whole values (`Worker.row_nodes`).
     pub fn signatureAt(self: *Program, id: WorkerId, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
         return try self.substitute(self.allocator, try self.rowNodesAsVariables(id, ty), bound);
+    }
+
+    /// `signatureAt` for a scope whose row nodes are `row_nodes`.
+    fn typeAtRowNodes(self: *Program, row_nodes: []const RowNode, ty: TypeId, bound: []const TypeId) Allocator.Error!TypeId {
+        const identity = try self.allocator.alloc(TypeId, bound.len);
+        defer self.allocator.free(identity);
+        for (identity, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+        const read = try self.rewriteTypeWithRowNodes(self.allocator, ty, .{ .dense = identity }, null, row_nodes, .root_and_parts, .keep);
+        return try self.substitute(self.allocator, read, bound);
     }
 
     pub fn keptSubstitution(self: *Program, id: WorkerId, subst: []const checked.CheckedTypeId) Allocator.Error![]const checked.CheckedTypeId {
@@ -2731,6 +2759,28 @@ pub const Program = struct {
         return try self.templateScopeWorker(view.index, ref.template);
     }
 
+    /// The closed row nodes that `env`, a scope binding each of its checked
+    /// entries to that entry's own variable, names at variable `first` or
+    /// later, each at its variable (caller frees). A node two scopes of
+    /// `env` hold is named by the one that comes first in it.
+    pub fn closedRowNodes(self: *Program, env: types.Env, first: usize) Allocator.Error![]RowNode {
+        const view = self.module(env.module).types();
+        var nodes: std.ArrayList(RowNode) = .empty;
+        errdefer nodes.deinit(self.allocator);
+        for (env.vars, env.bound) |entry, bound| {
+            switch (view.payload(entry)) {
+                .record, .tag_union => {},
+                .pending, .err, .flex, .rigid, .alias, .tuple, .nominal, .function, .empty_record, .empty_tag_union, .field_kind => continue,
+            }
+            const position = self.store.get(bound).variable;
+            if (position < first) continue;
+            const ty = try self.converter().convert(env.module, entry, env);
+            const named = self.store.tailNode(ty) orelse invariant("a scope's closed row node converts to no position");
+            if (named == position) try nodes.append(self.allocator, .{ .index = position, .ty = ty });
+        }
+        return try nodes.toOwnedSlice(self.allocator);
+    }
+
     /// The erased-callable worker of a lambda or closure expression of the
     /// worker `outer`.
     pub fn lambdaWorker(
@@ -2789,6 +2839,17 @@ pub const Program = struct {
             .function => |function| function,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a lambda's type is not a function type"),
         };
+        // The lambda's row nodes are its creator's, then its own scheme's,
+        // each at its scheme position.
+        const row_nodes = if (own) |scheme| blk: {
+            if (scheme.row_node_count == 0) break :blk outer_worker.row_nodes;
+            const variables = try self.allocator.alloc(TypeId, scheme_vars.len);
+            defer self.allocator.free(variables);
+            for (variables, 0..) |*slot, index| slot.* = try self.store.variable(@intCast(index));
+            const own_nodes = try self.closedRowNodes(.{ .module = outer_worker.module, .vars = scheme_vars, .bound = variables }, outer_worker.scheme_vars.len);
+            defer self.allocator.free(own_nodes);
+            break :blk try std.mem.concat(self.arena.allocator(), RowNode, &.{ outer_worker.row_nodes, own_nodes });
+        } else outer_worker.row_nodes;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.workerIdentity(key);
         // A local procedure only direct calls reach is an ordinary
@@ -2811,7 +2872,7 @@ pub const Program = struct {
             .proc = proc,
             .module = outer_worker.module,
             .scheme_vars = scheme_vars,
-            .row_nodes = outer_worker.row_nodes,
+            .row_nodes = row_nodes,
             .list_int = outer_worker.list_int,
             .own_bound = stored_own_bound,
             .dictionary_params = &.{},
@@ -4209,7 +4270,7 @@ pub const Program = struct {
         const params = try self.allocator.alloc(static_dispatch.EvidenceParamRecord, target_worker.dictionary_params.len);
         defer self.allocator.free(params);
         for (target_worker.dictionary_params, params) |param_index, *param| param.* = all_params[param_index];
-        try self.relateThroughRequirements(key.module, target_worker.scheme_vars, params, target, related);
+        try self.relateThroughRequirements(key.module, target_worker.scheme_vars, params, target_worker.row_nodes, related);
     }
 
     /// `relateThroughTargetRequirements`, then each variable still
@@ -4274,15 +4335,14 @@ pub const Program = struct {
     /// `vars`): a requirement whose dispatcher is determined resolves to a
     /// method whose own type, related back to the requirement's callable,
     /// determines the variables that callable names, until no requirement
-    /// determines more. Where `vars` is the scope of worker `owner`, the
-    /// position of each of its row nodes `related` leaves out takes the whole
-    /// value the methods have there, when they have one
+    /// determines more. The position of each row node of the scope,
+    /// `row_nodes`, that `related` leaves out takes the whole value the
+    /// methods have there, when they have one
     /// (`describesWholeValue`): what a use supplies for a record or tag union
     /// only a requirement mentions, as `ss.map(show)` alone mentions the item
     /// of `ss`.
-    pub fn relateThroughRequirements(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, owner: ?WorkerId, related: []Related) Allocator.Error!void {
+    pub fn relateThroughRequirements(self: *Program, module_index: ModuleIndex, vars: []const checked.CheckedTypeId, params: []const static_dispatch.EvidenceParamRecord, row_nodes: []const RowNode, related: []Related) Allocator.Error!void {
         const count = vars.len;
-        const row_nodes: []const RowNode = if (owner) |id| self.worker(id).row_nodes else &.{};
         const partial = try self.allocator.alloc(TypeId, count);
         defer self.allocator.free(partial);
         const own = try self.allocator.alloc(TypeId, count);
@@ -4308,13 +4368,13 @@ pub const Program = struct {
                 const dispatcher = if (row_nodes.len == 0)
                     try self.converter().convert(module_index, param.dispatcher_ty, env)
                 else
-                    try self.signatureAt(owner.?, try self.converter().convert(module_index, param.dispatcher_ty, own_env), partial);
+                    try self.typeAtRowNodes(row_nodes, try self.converter().convert(module_index, param.dispatcher_ty, own_env), partial);
                 if (try self.mentionsPlaceholder(dispatcher)) continue;
                 const own_callable = try self.converter().convert(module_index, param.callable_ty, own_env);
                 const callable = if (row_nodes.len == 0)
                     try self.converter().convert(module_index, param.callable_ty, env)
                 else
-                    try self.signatureAt(owner.?, own_callable, partial);
+                    try self.typeAtRowNodes(row_nodes, own_callable, partial);
                 const method_target, const method_formal = switch (try self.resolveRequirement(.{ .module = module_index, .method = param.method, .structural = param.structural.get(), .dispatcher = dispatcher, .callable = callable })) {
                     .target => |target| .{ target, try self.store.intern(.{ .function = .{ .args = self.worker(target).params, .ret = self.worker(target).ret, .effectful = false } }) },
                     .callable_eval => |eval| .{ eval.wrapper, try self.entryFormal(eval.entry) },

@@ -8006,14 +8006,16 @@ scheme of its own, or that seals an uncommitted record tail (Sealed Result
 Rows), has its signature walked once more at publication for its closed row
 nodes, in the order Boxy gives them scheme positions
 (`CheckedProcedureTemplate.closed_row_nodes`, by `ClosedRowNodeWalk`); no
-other template's signature is walked for them. Boxy reads the list, and an
-importing unit reads the imported artifact's list, so both derive a worker's
+other template's signature is walked for them. A generalized local scope that
+holds one has its scheme's closed row nodes published the same way
+(`DispatchRefScope.closed_row_nodes`). Boxy reads the lists, and an
+importing unit reads the imported artifact's lists, so both derive a worker's
 hidden inputs from the same checked data, and the Boxy interface digest
-hashes the list's length beside the scheme's variable count. A scheme alias
-whose scheme has no variable but holds an uncommitted tag tail is lowered at
-each use, as a generalized alias is, since each use copies the union and may
-lift it; Boxy reads that from its scope's flag. Debug builds check both
-against a walk of the checked type.
+hashes a template's list's length beside the scheme's variable count. A
+scheme alias whose scheme has no variable but holds an uncommitted tag tail
+is lowered at each use, as a generalized alias is, since each use copies the
+union and may lift it; Boxy reads that from its scope's closed row nodes.
+Debug builds check both against a walk of the checked type.
 
 The accepted and rejected sides of both tails are pinned by
 `src/check/test/uncommitted_record_tail_test.zig` (literal, `{}`, and
@@ -17711,7 +17713,15 @@ shares, so they stay immediates. The body's own types keep an open node's
 written fields and row variable, whose descriptor stays an input for types
 the body writes over the row variable alone. The nodes' scheme positions are
 hidden inputs after the worker's variables, the closed ones first; lambdas
-and generalized local functions of the worker share them. A worker whose only
+and generalized local functions of the worker share them. A generalized local
+function, or a lambda generalized where a value stores it (the function of
+`{ f: |c| show(c) }`), adds the closed row nodes of its own scheme after that
+scheme's variables (`LocalScheme.rowNodes`), whether or not the scheme has a
+variable: each use of the local fills them as a call fills a template's, and
+a stored lambda's one construction fills them from the instance the value
+stores (`SiteEvidenceEntry.instance_ty`). A node an enclosing scope's scheme
+holds too, as a local function's parameter compared with one of the enclosing
+function's has, is the enclosing scope's in the local's body. A worker whose only
 hidden inputs are closed row nodes takes a type table like any other: a root
 reaches it through its root wrapper, which supplies the plain values' static
 descriptors.

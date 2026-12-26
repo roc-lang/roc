@@ -18,10 +18,12 @@ HeldFunctions :: [].{
 
 	each = |cs| cs.map(fns.f)
 
-	wrapping = { wrap: |w| match w {
-		Wrap(v) => Str.inspect((v, w))
-		Bare => Str.inspect(w)
-	} }
+	wrapping = {
+		wrap: |w| match w {
+			Wrap(v) => Str.inspect((v, w))
+			Bare => Str.inspect(w)
+		},
+	}
 
 	through_wrapping = |w| (wrapping.wrap)(w)
 }
