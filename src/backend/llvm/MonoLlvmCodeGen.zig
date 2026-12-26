@@ -4317,11 +4317,15 @@ pub const MonoLlvmCodeGen = struct {
     };
 
     /// The inlining attributes of a generated procedure, which
-    /// `optimization` decides. Diagnostics builds keep every procedure out
-    /// of line so crash frames name it.
+    /// `optimization` decides. One only cold branches call stays out of line,
+    /// so its frame is not part of its callers'. Diagnostics builds keep every
+    /// procedure out of line so crash frames name it.
     fn addInliningAttrs(self: *MonoLlvmCodeGen, attrs_wip: *LlvmBuilder.FunctionAttributes.Wip, proc_id: LirProcSpecId) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         if (self.enable_default_platform_diagnostics) {
+            try attrs_wip.addFnAttr(.@"noinline", builder);
+        } else if (self.store.getProcSpecImmediate(proc_id).shapes.rarely_called) {
+            try attrs_wip.addFnAttr(.cold, builder);
             try attrs_wip.addFnAttr(.@"noinline", builder);
         } else if (self.inlineEverywhere(proc_id)) {
             try attrs_wip.addFnAttr(.alwaysinline, builder);

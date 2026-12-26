@@ -18,9 +18,10 @@
 //! Those segments are for deep values only. The procedure's own body stays
 //! ordinary native recursion, as its **native form**, with one more parameter:
 //! how many bytes of native frames may still wait. Each call into the cycle
-//! passes that less the caller's own frame. When too few would be left, it
-//! calls the callee's **deep form** instead, which owns a frame stack and runs
-//! the segments on it. The procedure other code calls keeps its id and
+//! passes that less the caller's own frame. When too few would be left, the
+//! activation moves to a frame stack instead: a **leaving** procedure of that
+//! call writes the activation's record, and the segments make the call and do
+//! the rest of the activation. The procedure other code calls keeps its id and
 //! signature and starts a native form with a fixed number of bytes.
 //!
 //! The pass runs after ARC and moves values as bytes: a record's slot holds
@@ -197,12 +198,10 @@ const Body = struct {
     /// Takes the procedure's arguments and the frame stack; the first segment
     /// of an activation the cycle itself starts.
     entry: ProcId = undefined, // set once every member's segments are known
-    /// The native form, and the deep form it leaves to when its frame would
-    /// take more room than is left. Set once every member is analyzed; a cycle
-    /// with a frame too large for a walk to start with, or of a size only known
-    /// at runtime, has neither.
-    forms: ?Forms = null,
-    native_bytes: u64 = undefined, // set with `forms`
+    /// The native form and the bytes one activation of it is counted as. Set
+    /// for a cycle that has native forms.
+    native: ProcId = undefined,
+    native_bytes: u64 = undefined,
     nodes: []const Node,
     index_of: collections.DenseMap(CFStmtId, u32),
     /// The body of each join, whose first statement is not a jump, or the
@@ -249,7 +248,6 @@ const Body = struct {
     slot_ptrs: []const layout_mod.Idx,
     frame_group: u32 = undefined, // set once every member's returns are known
 
-    const Forms = struct { native: ProcId, deep: ProcId };
     const JoinInfo = struct { stmt: CFStmtId, body: CFStmtId, order: u32 };
     const Region = struct { start: LocalId, slot: u32 };
     const Result = struct { local: LocalId, address: LocalId };
@@ -389,15 +387,11 @@ const Cycle = struct {
             self.largest_native_bytes = @max(self.largest_native_bytes, body.native_bytes);
         } else self.largest_native_bytes <= native_walk_bytes;
         if (!fits) {
-            for (self.bodies) |*body| try self.buildDeep(body, body.source);
+            for (self.bodies) |*body| try self.buildDeep(body);
             return;
         }
-        for (self.bodies) |*body| body.forms = .{
-            .native = try self.addNative(body.source),
-            .deep = try self.addProc(body.source, .deep, 0),
-        };
+        for (self.bodies) |*body| body.native = try self.addNative(body.source);
         for (self.bodies) |*body| {
-            try self.buildDeep(body, body.forms.?.deep);
             try self.buildNative(body);
             try self.buildStart(body);
         }
@@ -422,7 +416,7 @@ const Cycle = struct {
         return bytes;
     }
 
-    const Role = enum(u8) { entry, segment, resume_waiting, native, deep };
+    const Role = enum(u8) { entry, segment, resume_waiting, native, leave };
 
     fn derivedIdentity(spec: *const LIR.LirProcSpec, role: Role, index: u32) struct { LIR.ProcIdentity, ?[32]u8 } {
         var key: [5]u8 = undefined;
@@ -433,23 +427,24 @@ const Cycle = struct {
     }
 
     /// Add a procedure this pass derives from `source`'s body, without a body
-    /// or arguments. All but a `deep` belong to the cycle's tail group and
-    /// return nothing: a result is handed to whoever waits for it.
+    /// or arguments. All but a `leave` belong to the cycle's tail group and
+    /// return nothing: a result is handed to whoever waits for it. A `leave`
+    /// returns what `source` does, or nothing when that is dynamic and so was
+    /// written where it belongs.
     fn addProc(self: *Cycle, source: ProcId, role: Role, index: u32) Allocator.Error!ProcId {
         const store = self.store;
         const spec = store.getProcSpec(source);
         const identity, const code_key = derivedIdentity(&spec, role, index);
-        const deep = role == .deep;
+        const leave = role == .leave;
         const id = try store.addProcSpec(.{
             .name = store.freshSyntheticSymbol(),
             .identity = identity,
             .code_key = code_key,
             .args = .empty(),
-            .ret_layout = if (deep) spec.ret_layout else .zst,
-            .dyn_result = if (deep) spec.dyn_result else .none,
+            .ret_layout = if (leave and spec.dyn_result == .none) spec.ret_layout else .zst,
             .emission_unit = spec.emission_unit,
-            .tail_group = if (deep) .none else .some(self.group),
-            .shapes = spec.shapes.merged(.{ .switch_stmt = true, .struct_build = true, .carries_saved_locals = !deep and role != .resume_waiting }),
+            .tail_group = if (leave) .none else .some(self.group),
+            .shapes = spec.shapes.merged(.{ .switch_stmt = true, .struct_build = true, .carries_saved_locals = role != .resume_waiting, .rarely_called = leave }),
             .origin = spec.origin,
             .stack_probe = spec.stack_probe,
         }, store.procLoc(source));
@@ -1189,30 +1184,21 @@ const Cycle = struct {
     /// native forms of the cycle.
     ///
     /// Every native activation has room for the cycle's largest frame. A call
-    /// that waits leaves its callee what its own frame does not take, and a
-    /// callee without that much room must run as its deep form. The caller
-    /// picks the form, so an activation that calls nothing checks nothing. A
-    /// callee with a dynamic result picks for itself at its entry, since the
-    /// two calls would each need the storage the result goes to.
+    /// that waits leaves its callee what its own frame does not take, and when
+    /// that is less, the activation leaves the native stack. The caller checks,
+    /// so an activation that calls nothing checks nothing, and leaving ends the
+    /// native form, so nothing on its other paths has to survive a second call.
     fn buildNative(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
         const spec = store.getProcSpec(body.source);
         const room = try store.addLocal(.{ .layout_idx = .u64 });
-        const source_joins = store.getJoinPointSpan(spec.join_points);
-        var joins = try std.ArrayList(LIR.JoinPoint).initCapacity(self.arena, source_joins.len + body.heads.len);
-        var next_join: u32 = 0;
-        for (0..source_joins.len) |index| {
-            const join = GuardedList.at(source_joins, index);
-            next_join = @max(next_join, @backingInt(join.id) + 1);
-            joins.appendAssumeCapacity(join);
-        }
-        for (body.nodes[1..]) |node| {
+        for (body.nodes[1..], 1..) |node, index| {
             const stmt = store.getCFStmt(node.stmt);
             if (stmt != .assign_call) continue;
             const callee = &self.bodies[self.body_of.get(stmt.assign_call.proc) orelse continue];
             const origin = store.stmtOrigin(node.stmt);
             var native = stmt;
-            native.assign_call.proc = callee.forms.?.native;
+            native.assign_call.proc = callee.native;
             if (store.stmtRowOrDefault(stmt.assign_call.extra).frame_call != .ordinary) {
                 native.assign_call.args = try self.argsAnd(stmt.assign_call.args, room);
                 try store.replaceCFStmt(node.stmt, native, origin);
@@ -1220,71 +1206,97 @@ const Cycle = struct {
             }
             const own = try store.addLocal(.{ .layout_idx = .u64 });
             const less = try store.addLocal(.{ .layout_idx = .u64 });
+            const needed = try store.addLocal(.{ .layout_idx = .u64 });
+            const enough = try store.addLocal(.{ .layout_idx = .bool });
             native.assign_call.args = try self.argsAnd(stmt.assign_call.args, less);
+            const leave = try self.leaveNative(body, body.segment_of[index] - 1, origin);
             var chain: Chain = .{ .cycle = self, .origin = origin };
             try chain.literal(own, body.native_bytes);
             try chain.lowLevel(less, .num_int_sub_proven_cannot_overflow, &.{ room, own }, 0);
-            if (callee.result != null) {
-                try store.replaceCFStmt(node.stmt, store.getCFStmt(try chain.finish(try store.addCFStmt(native, origin))), origin);
-                continue;
-            }
-            const joined: LIR.JoinPoint = .{
-                .id = @fromBackingInt(next_join),
-                .params = try store.addLocalSpan(&.{stmt.assign_call.target}),
-                .body = stmt.assign_call.next,
-            };
-            next_join += 1;
-            try joins.append(self.arena, joined);
-            var deep = stmt;
-            deep.assign_call.proc = callee.forms.?.deep;
-            const picked = try self.pickForm(&chain, less, try self.joinResult(deep, joined, origin), try self.joinResult(native, joined, origin));
-            try store.replaceCFStmt(node.stmt, .{ .join = .{
-                .id = joined.id,
-                .params = joined.params,
-                .body = joined.body,
-                .remainder = picked,
-            } }, origin);
+            try chain.literal(needed, self.largest_native_bytes);
+            try chain.lowLevel(enough, .num_is_gte, &.{ less, needed }, 0);
+            const first = try chain.finish(try store.addCFStmt(.{ .switch_stmt = .{
+                .cond = enough,
+                .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = try store.addCFStmt(native, origin) }}),
+                .default_branch = leave,
+                .default_is_cold = true,
+            } }, origin));
+            try store.replaceCFStmt(node.stmt, store.getCFStmt(first), origin);
         }
 
-        var first = spec.arcBody().?;
-        if (body.result != null) {
-            const origin = scaffoldOrigin(store, body.source);
-            var chain: Chain = .{ .cycle = self, .origin = origin };
-            first = try self.pickForm(&chain, room, try self.callSame(body, body.forms.?.deep, spec.args, origin), first);
+        var entry: Chain = .{ .cycle = self, .origin = scaffoldOrigin(store, body.source) };
+        try self.startWithoutValues(body, &entry);
+        const joins = store.getJoinPointSpan(spec.join_points);
+        const kept = try self.arena.alloc(LIR.JoinPoint, joins.len);
+        for (kept, 0..) |*join, index| join.* = GuardedList.at(joins, index);
+        try self.setBody(body.native, try self.localsOf(try self.argsAnd(spec.args, room)), try entry.finish(spec.arcBody().?), kept, &.{});
+    }
+
+    /// Declare the locals that have no value on some path to a cut that saves
+    /// them.
+    fn startWithoutValues(self: *Cycle, body: *const Body, chain: *Chain) Allocator.Error!void {
+        for (body.shared, 0..) |local, index| {
+            if (!body.liveIn(0, index)) continue;
+            if (self.store.localDyn(local) != null) invariant("heap frames reached a dynamic local used before it has an address", .{});
+            try chain.append(.{ .init_uninitialized = .{ .target = local, .next = undefined } }); // `finish` links the chain
         }
-        try self.setBody(body.forms.?.native, try self.localsOf(try self.argsAnd(spec.args, room)), first, joins.items, &.{});
     }
 
-    /// After `chain`, continue at `native` if `room` is at least what the
-    /// cycle's largest frame takes, and at `deep`, which few activations
-    /// reach, otherwise.
-    fn pickForm(self: *Cycle, chain: *Chain, room: LocalId, deep: CFStmtId, native: CFStmtId) Allocator.Error!CFStmtId {
+    /// End an activation of `body`'s native form at the cut `head`: a
+    /// procedure of the cut's own makes the call and does the rest of the
+    /// activation on a frame stack, starting from the activation's record.
+    fn leaveNative(self: *Cycle, body: *Body, head: u32, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
         const store = self.store;
-        const needed = try store.addLocal(.{ .layout_idx = .u64 });
-        const enough = try store.addLocal(.{ .layout_idx = .bool });
-        try chain.literal(needed, self.largest_native_bytes);
-        try chain.lowLevel(enough, .num_is_gte, &.{ room, needed }, 0);
-        return chain.finish(try store.addCFStmt(.{ .switch_stmt = .{
-            .cond = enough,
-            .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = native }}),
-            .default_branch = deep,
-            .default_is_cold = true,
-        } }, chain.origin));
-    }
+        const proc = try self.addProc(body.source, .leave, head);
+        var builder: SegmentBuilder = .{
+            .cycle = self,
+            .body = body,
+            .segment = 0,
+            .record = try store.addLocal(.{ .layout_idx = body.record_ptr }),
+            .stmts = .init(self.arena),
+            .addresses = .init(self.arena),
+        };
 
-    /// `call`, whose result then goes to `joined`'s parameter.
-    fn joinResult(self: *Cycle, call: CFStmt, joined: LIR.JoinPoint, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
-        const store = self.store;
-        const result = try store.addLocal(.{ .layout_idx = store.localLayout(call.assign_call.target) });
-        var own = call;
-        own.assign_call.target = result;
-        own.assign_call.next = try store.addCFStmt(.{ .set_local = .{
-            .target = call.assign_call.target,
-            .value = result,
-            .mode = .initialize_join_param,
-            .next = try store.addCFStmt(.{ .jump = .{ .target = joined.id } }, origin),
-        } }, origin);
-        return store.addCFStmt(own, origin);
+        // The native form reads what the procedure takes: every saved value,
+        // and the call's own arguments. A dynamic value goes by address.
+        var reads: Chain = .{ .cycle = self, .origin = origin };
+        var saved = std.ArrayList(u32).empty;
+        for (0..body.shared.len) |shared| {
+            if (body.liveIn(head + 1, shared)) try saved.append(self.arena, @intCast(shared));
+        }
+        const call = store.getCFStmtImmediate(body.nodes[body.heads[head].node].stmt).assign_call;
+        const saves = try builder.readSaved(&reads, saved.items);
+        var passed = collections.DenseMap(LocalId, void).init(self.arena);
+        for (saves) |save| try passed.put(save.value, {});
+        for (try self.localsOf(call.args)) |arg| {
+            try passed.put(if (store.localDyn(arg) == null) arg else try builder.addressOf(&reads, arg), {});
+        }
+        if (store.localDyn(call.target) != null and store.getProcSpecImmediate(call.proc).dyn_result != .none) {
+            try passed.put(try builder.addressOf(&reads, call.target), {});
+        }
+        const params = try self.arena.alloc(LocalId, passed.count());
+        var keys = passed.constKeyIterator();
+        for (params) |*param| param.* = keys.next().?;
+        std.mem.sort(LocalId, params, {}, body_clone.localIdLessThan);
+
+        const scaffold = scaffoldOrigin(store, body.source);
+        const result = self.closedResult(body);
+        var chain: Chain = .{ .cycle = self, .origin = scaffold };
+        const cell = try self.enterFrames(&chain, result);
+        try chain.lowLevel(builder.record, .frame_push, &.{self.frames}, 0);
+        try builder.writeRecord(&chain, body.heads[head], saves);
+        const callee, const args = try builder.calleeOf(&chain, body.heads[head]);
+        const first = try self.runFrames(&chain, callee, args, cell, scaffold, self.unit);
+        try self.setBody(proc, params, first, &.{}, &.{});
+
+        // A dynamic result is already where the caller wants it.
+        const target = if (result) |result_layout| try store.addLocal(.{ .layout_idx = result_layout }) else self.unit;
+        return reads.finish(try store.addCFStmt(.{ .assign_call = .{
+            .target = target,
+            .proc = proc,
+            .args = try store.addLocalSpan(params),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = if (body.result) |own| own.local else target } }, origin),
+        } }, origin));
     }
 
     /// Make the procedure other code calls start its native form.
@@ -1295,13 +1307,24 @@ const Cycle = struct {
         const args = store.getProcSpecImmediate(body.source).args;
         var chain: Chain = .{ .cycle = self, .origin = origin };
         try chain.literal(room, native_walk_bytes);
-        const first = try chain.finish(try self.callSame(body, body.forms.?.native, try self.argsAnd(args, room), origin));
-        const spec = store.getProcSpecPtr(body.source);
-        // Only the native form's body makes the calls these describe.
+        const target = if (body.result) |result| result.local else try store.addLocal(.{ .layout_idx = store.getProcSpecImmediate(body.source).ret_layout });
+        const first = try chain.finish(try store.addCFStmt(.{ .assign_call = .{
+            .target = target,
+            .proc = body.native,
+            .args = try self.argsAnd(args, room),
+            .next = try store.addCFStmt(.{ .ret = .{ .value = target } }, origin),
+        } }, origin));
+        self.dropTailCalls(body.source);
+        try self.setBody(body.source, try self.localsOf(args), first, &.{}, &.{});
+    }
+
+    /// The procedure other code calls makes none of its member's
+    /// frame-replacing calls.
+    fn dropTailCalls(self: *Cycle, source: ProcId) void {
+        const spec = self.store.getProcSpecPtr(source);
         spec.tail_group = .none;
         spec.tail_carry = false;
         spec.tail_calls = .none;
-        try self.setBody(body.source, try self.localsOf(args), first, &.{}, &.{});
     }
 
     /// `args` and then `last`.
@@ -1314,25 +1337,12 @@ const Cycle = struct {
         return store.addLocalSpan(all);
     }
 
-    /// `return callee(args)` in a procedure whose result is `body`'s.
-    fn callSame(self: *Cycle, body: *const Body, callee: ProcId, args: LIR.LocalSpan, origin: LIR.StmtOrigin) Allocator.Error!CFStmtId {
-        const store = self.store;
-        const target = if (body.result) |result| result.local else try store.addLocal(.{ .layout_idx = store.getProcSpecImmediate(body.source).ret_layout });
-        return store.addCFStmt(.{ .assign_call = .{
-            .target = target,
-            .proc = callee,
-            .args = args,
-            .next = try store.addCFStmt(.{ .ret = .{ .value = target } }, origin),
-        } }, origin);
-    }
-
-    /// Give `proc` a member's deep form, which has the member's signature: run
-    /// the member's segments on a frame stack of its own.
-    fn buildDeep(self: *Cycle, body: *Body, proc: ProcId) Allocator.Error!void {
+    /// Make the procedure other code calls run the member's segments on a frame
+    /// stack of its own.
+    fn buildDeep(self: *Cycle, body: *Body) Allocator.Error!void {
         const store = self.store;
         const origin = scaffoldOrigin(store, body.source);
         const params = try self.localsOf(store.getProcSpecImmediate(body.source).args);
-        const result: ?layout_mod.Idx = if (body.result == null) store.getProcSpecImmediate(body.source).ret_layout else null;
         var chain: Chain = .{ .cycle = self, .origin = origin };
         var passed = std.ArrayList(LocalId).empty;
         for (params) |param| {
@@ -1350,40 +1360,56 @@ const Cycle = struct {
         }
         try passed.append(self.arena, self.frames);
 
+        const cell = try self.enterFrames(&chain, self.closedResult(body));
+        // A dynamic result is already where the caller wants it.
+        const first = try self.runFrames(&chain, body.entry, passed.items, cell, origin, if (body.result) |own| own.local else self.unit);
+        self.dropTailCalls(body.source);
+        try self.setBody(body.source, params, first, &.{}, &.{});
+    }
+
+    /// The layout of a member's result, or null when it is dynamic.
+    fn closedResult(self: *const Cycle, body: *const Body) ?layout_mod.Idx {
+        return if (body.result == null) self.store.getProcSpecImmediate(body.source).ret_layout else null;
+    }
+
+    /// Start a frame stack in `chain`, with the bottom record that ends a walk
+    /// whose result has layout `result`. Returns the cell that result goes to,
+    /// unless it is dynamic.
+    fn enterFrames(self: *Cycle, chain: *Chain, result: ?layout_mod.Idx) Allocator.Error!?LocalId {
+        const store = self.store;
         const bottom = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(try self.bottomRecord(result)) });
-        var cell: LocalId = undefined; // set below for a closed result, the only one read from it
-        if (result) |result_layout| {
-            cell = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(result_layout) });
-            try chain.lowLevel(cell, .ptr_alloca, &.{}, 0);
-        }
+        const cell: ?LocalId = if (result) |result_layout| try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(result_layout) }) else null;
+        if (cell) |own| try chain.lowLevel(own, .ptr_alloca, &.{}, 0);
         try chain.lowLevel(self.frames, .frame_stack_enter, &.{}, 0);
         try chain.lowLevel(bottom, .frame_push, &.{self.frames}, 0);
-        if (result != null) {
-            const cell_slot = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(store.localLayout(cell)) });
+        if (cell) |own| {
+            const cell_slot = try store.addLocal(.{ .layout_idx = try self.layouts.insertPtr(store.localLayout(own)) });
             try chain.lowLevel(cell_slot, .ptr_field, &.{bottom}, 0);
-            try chain.lowLevel(self.unit, .ptr_store, &.{ cell_slot, cell }, 0);
+            try chain.lowLevel(self.unit, .ptr_store, &.{ cell_slot, own }, 0);
         }
         try chain.lowLevel(self.unit, .frame_set_resume, &.{bottom}, 0);
+        return cell;
+    }
+
+    /// Finish `chain`, which started a frame stack: run `callee(args)` on it,
+    /// end it, and return what `cell` then holds, or `otherwise` without one.
+    fn runFrames(self: *Cycle, chain: *Chain, callee: ProcId, args: []const LocalId, cell: ?LocalId, origin: LIR.StmtOrigin, otherwise: LocalId) Allocator.Error!CFStmtId {
+        const store = self.store;
         try chain.append(.{
             .assign_call = .{
                 .target = self.unit,
-                .proc = body.entry,
-                .args = try store.addLocalSpan(passed.items),
+                .proc = callee,
+                .args = try store.addLocalSpan(args),
                 .next = undefined, // `finish` links the chain
             },
         });
         try chain.lowLevel(self.unit, .frame_stack_leave, &.{self.frames}, 0);
-        // A dynamic result is already where the caller wants it.
-        const returned = if (body.result) |own| own.local else blk: {
-            const value = try store.addLocal(.{ .layout_idx = result.? });
-            try chain.lowLevel(value, .ptr_load, &.{cell}, 0);
+        const returned = if (cell) |own| blk: {
+            const value = try store.addLocal(.{ .layout_idx = self.pointee(store.localLayout(own)) });
+            try chain.lowLevel(value, .ptr_load, &.{own}, 0);
             break :blk value;
-        };
-        const spec = store.getProcSpecPtr(proc);
-        spec.tail_group = .none;
-        spec.tail_carry = false;
-        spec.tail_calls = .none;
-        try self.setBody(proc, params, try chain.finish(try store.addCFStmt(.{ .ret = .{ .value = returned } }, origin)), &.{}, &.{});
+        } else otherwise;
+        return chain.finish(try store.addCFStmt(.{ .ret = .{ .value = returned } }, origin));
     }
 
     fn buildSegment(self: *Cycle, body: *Body, segment: u32) Allocator.Error!void {
@@ -1525,7 +1551,8 @@ const Chain = struct {
     }
 };
 
-/// Copies one segment into a procedure of its own.
+/// Copies one segment into a procedure of its own, or writes the record an
+/// activation leaves the native stack with.
 const SegmentBuilder = struct {
     cycle: *Cycle,
     body: *Body,
@@ -1537,6 +1564,9 @@ const SegmentBuilder = struct {
     stmts: collections.DenseMap(CFStmtId, CFStmtId),
     work: std.ArrayList(CFStmtId) = .empty,
     joins: std.ArrayList(LIR.JoinPoint) = .empty,
+    /// The address of each dynamic local that has been taken, where one
+    /// address serves every use.
+    addresses: ?collections.DenseMap(LocalId, LocalId) = null,
 
     /// Whether the activation's record is on the frame stack throughout the
     /// segment. The first segment pushes it where it leaves, unless something
@@ -1570,12 +1600,7 @@ const SegmentBuilder = struct {
                 try args.append(arena, result.address);
                 try chain.dyn(result.local, .{ .place = .{ .address = result.address } });
             }
-            for (body.shared, 0..) |local, index| {
-                if (!body.liveIn(0, index)) continue;
-                if (store.localDyn(local) != null) invariant("heap frames reached a dynamic local used before it has an address", .{});
-                // A local with no value on some path to a cut that saves it.
-                try chain.append(.{ .init_uninitialized = .{ .target = local, .next = undefined } }); // `finish` links the chain
-            }
+            try self.cycle.startWithoutValues(body, &chain);
             // A region goes below the record, so the statement placing the
             // region pushes the record.
             if (self.hasRecord() and body.region == null) try chain.lowLevel(self.record, .frame_push, &.{self.cycle.frames}, 0);
@@ -1665,8 +1690,12 @@ const SegmentBuilder = struct {
 
     /// The address of dynamic local `local`'s bytes.
     fn addressOf(self: *SegmentBuilder, chain: *Chain, local: LocalId) Allocator.Error!LocalId {
+        if (self.addresses) |*addresses| {
+            if (addresses.get(local)) |address| return address;
+        }
         const address = try self.cycle.store.addLocal(.{ .layout_idx = .opaque_ptr });
         try chain.dyn(address, .{ .address = .{ .value = local } });
+        if (self.addresses) |*addresses| try addresses.put(local, address);
         return address;
     }
 
@@ -2007,9 +2036,18 @@ const SegmentBuilder = struct {
         return self.takeStmt(try chain.finish(try cycle.replaceFrame(callee, args, origin)));
     }
 
+    /// A closed value and the record's slot it goes to.
+    const Save = struct { slot: u32, value: LocalId };
+
     fn saveActivation(self: *SegmentBuilder, chain: *Chain, head: Head, saved: []const u32) Allocator.Error!void {
+        if (!self.hasRecord()) try chain.lowLevel(self.record, .frame_push, &.{self.cycle.frames}, 0);
+        try self.writeRecord(chain, head, try self.readSaved(chain, saved));
+    }
+
+    /// Read what the record holds of the shared locals `saved`.
+    fn readSaved(self: *SegmentBuilder, chain: *Chain, saved: []const u32) Allocator.Error![]const Save {
         const cycle = self.cycle;
-        if (!self.hasRecord()) try chain.lowLevel(self.record, .frame_push, &.{cycle.frames}, 0);
+        var saves = std.ArrayList(Save).empty;
         for (saved) |shared| {
             const local = self.body.shared[shared];
             for (self.body.fields_of[shared]) |field| {
@@ -2020,12 +2058,19 @@ const SegmentBuilder = struct {
                 };
                 const value = try cycle.store.addLocal(.{ .layout_idx = field.layout });
                 try chain.append(.{ .assign_ref = .{ .target = value, .op = .field(local, field.index), .next = undefined } }); // `finish` links the chain
-                try chain.lowLevel(cycle.unit, .ptr_store, &.{ try self.slotAddress(chain, self.record, slot), value }, 0);
+                try saves.append(cycle.arena, .{ .slot = slot, .value = value });
             }
             const slot = self.body.slot_of[shared].get() orelse continue;
-            const value = if (cycle.store.localDyn(local) == null) local else try self.addressOf(chain, local);
-            const address = try self.slotAddress(chain, self.record, slot);
-            try chain.lowLevel(cycle.unit, .ptr_store, &.{ address, value }, 0);
+            try saves.append(cycle.arena, .{ .slot = slot, .value = if (cycle.store.localDyn(local) == null) local else try self.addressOf(chain, local) });
+        }
+        return saves.items;
+    }
+
+    /// Fill the activation's record for the segment at `head`.
+    fn writeRecord(self: *SegmentBuilder, chain: *Chain, head: Head, saves: []const Save) Allocator.Error!void {
+        const cycle = self.cycle;
+        for (saves) |save| {
+            try chain.lowLevel(cycle.unit, .ptr_store, &.{ try self.slotAddress(chain, self.record, save.slot), save.value }, 0);
         }
         // The first segment placed the region.
         if (self.segment == 0) if (self.body.region) |region| {
@@ -2348,20 +2393,21 @@ test "a walk starts in native frames and continues on a frame stack once no more
     try testing.expectEqual(@as(i64, native_walk_bytes), start.value.i64_literal.value);
     const native = (try f.callsOf(arena.allocator(), proc))[0].proc;
     // Two `U64` locals wait at each level. If the callee would have too little
-    // room, the native form calls the deep form with the member's arguments,
-    // and otherwise the native form with what room is left.
+    // room, the activation ends in a procedure of the call's own, which gets
+    // what the rest of it reads. Otherwise it waits for the native form, which
+    // gets what room is left.
     const native_args = f.store.getLocalSpan(f.store.getProcSpecImmediate(native).args);
     try testing.expectEqual(@as(usize, 2), native_args.len);
     const calls = try f.callsOf(arena.allocator(), native);
     try testing.expectEqual(@as(usize, 2), calls.len);
-    const native_call, const deep_call = if (calls[0].proc == native) .{ calls[0], calls[1] } else .{ calls[1], calls[0] };
+    const native_call, const leave_call = if (calls[0].proc == native) .{ calls[0], calls[1] } else .{ calls[1], calls[0] };
     try testing.expectEqual(native, native_call.proc);
-    const deep_args = f.store.getLocalSpan(deep_call.args);
-    try testing.expectEqual(@as(usize, 1), deep_args.len);
-    try testing.expectEqual(param, GuardedList.at(deep_args, 0));
-    const waiting = f.store.getCFStmt(f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).switch_stmt.default_branch).join;
-    try testing.expectEqual(nested, GuardedList.at(f.store.getLocalSpan(waiting.params), 0));
-    const own = f.store.getCFStmt(waiting.remainder).assign_literal;
+    const leave_args = f.store.getLocalSpan(leave_call.args);
+    try testing.expectEqual(@as(usize, 1), leave_args.len);
+    try testing.expectEqual(param, GuardedList.at(leave_args, 0));
+    try testing.expectEqual(leave_call.target, f.store.getCFStmt(leave_call.next).ret.value);
+    try testing.expect(f.store.getProcSpecImmediate(leave_call.proc).shapes.rarely_called);
+    const own = f.store.getCFStmt(f.store.getCFStmt(f.store.getProcSpecImmediate(native).body.get().?).switch_stmt.default_branch).assign_literal;
     try testing.expectEqual(@as(i64, frame_overhead_bytes + 16), own.value.i64_literal.value);
     const left = f.store.getCFStmt(own.next).assign_low_level;
     try testing.expectEqual(LIR.LowLevel.num_int_sub_proven_cannot_overflow, left.op);
@@ -2369,8 +2415,8 @@ test "a walk starts in native frames and continues on a frame stack once no more
     try testing.expectEqual(left.target, GuardedList.at(f.store.getLocalSpan(native_call.args), 1));
     // A value that calls nothing returns without looking at its room.
     try expectAssignedBeforeRead(&f, arena.allocator(), native);
-    // The deep form enters the cycle's tail group.
-    const deep_calls = try f.callsOf(arena.allocator(), deep_call.proc);
+    // The procedure it ends in enters the cycle's tail group.
+    const deep_calls = try f.callsOf(arena.allocator(), leave_call.proc);
     try testing.expectEqual(@as(usize, 1), deep_calls.len);
     try testing.expect(f.store.getProcSpecImmediate(deep_calls[0].proc).tail_group != .none);
 }

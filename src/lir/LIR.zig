@@ -2111,7 +2111,11 @@ pub const ProcShapes = packed struct(u32) {
     /// have given its value or part of it away. Evaluators must not inspect
     /// them as live values.
     carries_saved_locals: bool = false,
-    reserved: u10 = 0,
+    /// Only branches marked cold (`switch_stmt.default_is_cold`) call the
+    /// procedure, which has more native frame than its callers should: a
+    /// backend that inlines keeps it out of them.
+    rarely_called: bool = false,
+    reserved: u9 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));

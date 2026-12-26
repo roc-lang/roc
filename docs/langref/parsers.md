@@ -295,11 +295,11 @@ building an intermediate representation first.
 ### Deeply Nested Values
 
 [Recursive types](types#recursive) can hold values that are nested as deeply as you like, such as a
-long chain of comments replying to each other. Parsing and encoding them doesn't overflow the stack. Once a value
-nests inside another value of the same type, the parser or encoder keeps its place in the outer value on the
-heap instead, reusing the same few allocations throughout. So, how deeply a value can nest is limited only by
-memory. The same is true of [derived](static-dispatch#compiler-derived-methods) `is_eq` and `to_hash` methods,
-and of `Str.inspect`.
+long chain of comments replying to each other. Parsing and encoding them doesn't overflow the stack. If a value
+turns out to nest very deeply, the parser or encoder switches to keeping its place in the outer values on the
+heap instead, using only a few allocations. So, how deeply a value can nest is limited only by memory. The
+same is true of [derived](static-dispatch#compiler-derived-methods) `is_eq` and `to_hash` methods, and of
+`Str.inspect`.
 
 This doesn't cover code you write yourself. If a custom `parser_for` recursively calls itself, each of those
 calls uses the stack, like any other recursive function does.

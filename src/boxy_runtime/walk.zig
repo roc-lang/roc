@@ -6,9 +6,11 @@
 //! hashing, and inspection follow the shared value rules (`value_rules`), so a
 //! value compared, hashed, or rendered here means what it means in
 //! specialized code. They all keep their pending work on an explicit stack
-//! allocated through `RocOps` rather than on the thread's call stack, so they
-//! compare, hash and render the entries of a `Dict` or `Set` themselves
-//! instead of calling its methods (`desc.Collection`).
+//! allocated through `RocOps` rather than on the thread's call stack, except
+//! that equality and hashing recurse for a value's outermost levels
+//! (`structural.native_levels`). So that nesting through a `Dict` or `Set` is
+//! bounded too, they compare, hash and render its entries themselves instead
+//! of calling its methods (`desc.Collection`).
 
 const std = @import("std");
 const builtins = @import("builtins");
