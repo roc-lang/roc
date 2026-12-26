@@ -469,9 +469,11 @@ pub const Constants = struct {
     /// inside its expression.
     /// 225: each module lists the declarations in its function bodies that
     /// have no implementation, separately from its definitions.
-    /// 226: each module lists the variables a scope around a nested binding
+    /// 226: a deferred import reference can ask whether an alias shadows an
+    /// imported type, and records where that type's import is written.
+    /// 227: each module lists the variables a scope around a nested binding
     /// owns that the binding's type mentions.
-    pub const CACHE_VERSION = 226;
+    pub const CACHE_VERSION = 227;
 };
 
 /// Configuration for the Roc cache system.

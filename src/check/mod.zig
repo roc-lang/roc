@@ -298,6 +298,9 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_14027_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14024_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14123_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14080_test.zig"));
+    std.testing.refAllDecls(@import("test/nested_type_names_test.zig"));
+    std.testing.refAllDecls(@import("test/nested_type_shadowing_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14330_test.zig"));
     std.testing.refAllDecls(@import("test/issue_14176_test.zig"));
 
