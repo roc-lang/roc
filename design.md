@@ -15568,7 +15568,12 @@ definition generalizes, a variable standing at a hole, or inside the type the
 body gave one, is related at once, as a relation that infers a result is
 (`Check.relateInferredResultPositions`): `one = "a"` with `item : {} -> _` and
 `item = |_| one` gives `item` the one type of `one`, and quantifying the hole
-instead would give each use a type nothing relates to `one`. A hole inside a
+instead would give each use a type nothing relates to `one`. A position that is
+already a ground type leaves nothing to infer or quantify, whether the
+annotation wrote it or another part of the body gave it to a hole, so the
+variable waits for its owner and is verified against that type like any
+declared position. The two are not told apart by class, because unrelated uses
+of a ground type can be one class (Shared Ground Types). A hole inside a
 position the annotation does write, as in `inner : {} -> Try(_, [Bad])` with
 `inner = |_| p`, is not known until `p` is: the position waits like any other,
 its declared rows are quantified, and the hole is held at the rank of `p`
@@ -19869,7 +19874,8 @@ Other solved-graph mutations:
 
 - `relateInferredResultPositions` and `holdResultHolesAtRank`—policy: Row
   Subsumption, "Deferred result relations". A result relation waiting for an
-  enclosing scope whose position is a `_` hole is related at once, and a hole
+  enclosing scope whose position is a `_` hole is related at once unless that
+  position is already a ground type, and a hole
   inside a position that keeps waiting is pinned at the rank of the variable
   the relation waits for (`pinReachableVarsAtRank`).
 - `keepRequirementVarsWeak`—policy: Polymorphic Constants. At a polymorphic

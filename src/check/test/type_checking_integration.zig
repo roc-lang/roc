@@ -13406,6 +13406,71 @@ test "issue 14088: a hole inside a declared result stays shared through an inter
     });
 }
 
+// The hole's type is `AB` because the body gave it `ab`, and `AB` is also what
+// the annotation declares beside it. The declared position still waits for `p`,
+// so `p` keeps the narrower row its own function gives it.
+test "issue 14088: a declared position of the type a hole was given still waits" {
+    const source =
+        \\AB : [A, B]
+        \\ab : AB
+        \\ab = B
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> (AB, _)
+        \\    inner = |_| (p, ab)
+        \\    (x, _) = inner({})
+        \\    n = only_a(p)
+        \\    (match x {
+        \\        A => 10.U8
+        \\        B => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// One branch already gives the hole its whole type, so the other branch's
+// variable is verified against it once its own function has determined it.
+test "issue 14088: a hole one branch determines is what another branch is verified against" {
+    const source =
+        \\ab : [A, B]
+        \\ab = B
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p, c| {
+        \\    inner : {} -> _
+        \\    inner = |_| if c ab else p
+        \\    n = only_a(p)
+        \\    match inner({}) {
+        \\        A => n
+        \\        B => 20
+        \\    }
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A], Bool -> U8");
+}
+
+// Rejected side: the verification still runs.
+test "issue 14088: a branch that does not fit the type another branch gave a hole is rejected" {
+    const source =
+        \\ab : [A, B]
+        \\ab = B
+        \\only_c : [C] -> U8
+        \\only_c = |_| 1
+        \\outer = |p, c| {
+        \\    inner : {} -> _
+        \\    inner = |_| if c ab else p
+        \\    n = only_c(p)
+        \\    match inner({}) {
+        \\        A => n
+        \\        B => 20
+        \\    }
+        \\}
+    ;
+    try checkTypesModule(source, .fail, "Type Mismatch");
+}
+
 // Rejected side: a weak literal has one type however it is read.
 test "issue 14088: an inferred result does not make a weak literal polymorphic" {
     const source =

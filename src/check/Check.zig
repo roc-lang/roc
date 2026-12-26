@@ -55442,10 +55442,14 @@ const DeferredResultRelation = struct {
 /// A hole declares nothing: its type is whatever the body gives it. A
 /// variable standing at a hole, or inside what the body made of one, is
 /// therefore related at once, exactly as an unannotated result relates it. A
-/// position the annotation wrote around a hole still waits for the variable's
-/// owner, and the hole is held at the variable's rank until then, so the
-/// definition's scheme shares it with the relation that will determine it
-/// instead of quantifying it.
+/// position that is already a ground type has nothing left to infer or
+/// quantify, so the variable is verified against it by its owner, as at a
+/// declared position; unrelated uses of a ground type can be one class
+/// (design.md "Shared Ground Types"), so its class would not say whether the
+/// annotation or the body put it there. A position the annotation wrote around
+/// a hole also waits for the variable's owner, and the hole is held at the
+/// variable's rank until then, so the definition's scheme shares it with the
+/// relation that will determine it instead of quantifying it.
 fn relateInferredResultPositions(self: *Self, annotation_idx: CIR.Annotation.Idx, start: usize, env: *Env) std.mem.Allocator.Error!void {
     if (self.deferred_result_relations.items.len == start) return;
     for (self.deferred_result_relations.items[start..]) |*pending| {
@@ -55468,7 +55472,10 @@ fn relateInferredResultPositions(self: *Self, annotation_idx: CIR.Annotation.Idx
         var retained = start;
         for (start..self.deferred_result_relations.items.len) |index| {
             const pending = self.deferred_result_relations.items[index];
-            if (pending.annotation != annotation_idx or !inferred.contains(self.types.resolveVar(pending.placeholder).var_)) {
+            if (pending.annotation != annotation_idx or
+                !inferred.contains(self.types.resolveVar(pending.placeholder).var_) or
+                try self.varIsGround(pending.placeholder))
+            {
                 self.deferred_result_relations.items[retained] = pending;
                 retained += 1;
                 continue;
