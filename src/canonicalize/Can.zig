@@ -2802,10 +2802,8 @@ fn registerTypeDecl(
     // A nested type binds its plain name in the enclosing block's scope.
     // References from elsewhere qualify it, and resolve through its type path.
     if (parent_name != null) {
-        const block_scope_idx = self.currentScopeIdx();
-        if (!is_redeclaration) try self.reportShadowedType(block_scope_idx, type_header.name, region);
         try self.introduceAssociatedTypeAliasInScope(
-            block_scope_idx,
+            self.currentScopeIdx(),
             type_header.name,
             type_decl_stmt_idx,
         );
@@ -2927,6 +2925,9 @@ fn registerTypeDecl(
     // changing the kind observed by any existing scope alias.
     std.debug.assert(self.env.store.statementKind(type_decl_stmt_idx) == std.meta.activeTag(type_decl_stmt));
     try self.env.store.setStatementNode(type_decl_stmt_idx, type_decl_stmt);
+    if (parent_name != null and !is_redeclaration) {
+        try self.reportShadowedType(self.currentScopeIdx(), type_header.name, region, type_decl_stmt_idx);
+    }
     if (ast_stmt_idx) |idx| {
         try self.parser_type_decl_states.put(
             idx,
@@ -3020,8 +3021,22 @@ fn pushTypeRedeclarationForBinding(
 const ShadowedType = union(enum) {
     /// A type the compiler auto-imports.
     builtin,
-    /// A declaration or import written in this module, and where.
-    source: Region,
+    /// A declaration written in this module, and its statement once it has one.
+    declared: struct { stmt_idx: ?Statement.Idx, region: Region },
+    /// An import that has bound its name.
+    imported: Scope.ExternalTypeBinding,
+    /// An import that has not bound its name yet, and where it is written.
+    unbound_import: Region,
+
+    /// Where the shadowed type is written in this module.
+    fn sourceRegion(self: ShadowedType) ?Region {
+        return switch (self) {
+            .builtin => null,
+            .declared => |declared| declared.region,
+            .imported => |external| external.origin_region,
+            .unbound_import => |region| region,
+        };
+    }
 };
 
 fn pushTypeShadowingWarning(
@@ -3030,35 +3045,114 @@ fn pushTypeShadowingWarning(
     region: Region,
     shadowed: ShadowedType,
 ) std.mem.Allocator.Error!void {
-    switch (shadowed) {
-        .builtin => {
-            // A type named after a reserved module name is already covered by
-            // the module's `module_name_reserved` error.
-            if (name_ident.eql(self.env.display_module_name_idx) and self.moduleNameIsReserved()) return;
-            try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
-                .name = name_ident,
-                .region = region,
-            } });
-        },
-        .source => |original_region| try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
+    if (shadowed.sourceRegion()) |original_region| {
+        try self.env.pushDiagnostic(Diagnostic{ .type_shadowed_warning = .{
             .name = name_ident,
             .region = region,
             .original_region = original_region,
-        } }),
+        } });
+        return;
     }
+
+    // A type named after a reserved module name is already covered by the
+    // module's `module_name_reserved` error.
+    if (name_ident.eql(self.env.display_module_name_idx) and self.moduleNameIsReserved()) return;
+    try self.env.pushDiagnostic(Diagnostic{ .builtin_type_shadowed_warning = .{
+        .name = name_ident,
+        .region = region,
+    } });
 }
 
-/// Report the type that a declaration binding `name` in scope `scope_idx`
-/// shadows, if there is one. A declaration reports this once, when it is
-/// registered.
+/// Report the type that binding `name` in scope `scope_idx` shadows, if there
+/// is one. A declaration reports this once, when it is registered, and
+/// `stmt_idx` is its statement; an import has none. An alias that only gives
+/// the shadowed type its own name again hides nothing, so it reports nothing.
 fn reportShadowedType(
     self: *Self,
     scope_idx: usize,
     name: Ident.Idx,
     region: Region,
+    stmt_idx: ?Statement.Idx,
 ) std.mem.Allocator.Error!void {
     const shadowed = self.shadowedType(scope_idx, name) orelse return;
+    if (stmt_idx) |idx| {
+        if (self.aliasRepeatsType(idx, name, shadowed)) return;
+    }
     try self.pushTypeShadowingWarning(name, region, shadowed);
+}
+
+/// Whether the declaration `stmt_idx` is an alias for exactly the type `name`
+/// means outside it: its annotation refers to that type and passes on its own
+/// parameters unchanged.
+fn aliasRepeatsType(
+    self: *const Self,
+    stmt_idx: Statement.Idx,
+    name: Ident.Idx,
+    shadowed: ShadowedType,
+) bool {
+    if (self.env.store.statementKind(stmt_idx) != .s_alias_decl) return false;
+    const alias = self.env.store.getStatement(stmt_idx).s_alias_decl;
+    if (alias.anno == .placeholder) return false;
+
+    var anno = self.env.store.getTypeAnno(alias.anno);
+    while (anno == .parens) anno = self.env.store.getTypeAnno(anno.parens.anno);
+    const target: TypeAnno.LocalOrExternal, const args: []const TypeAnno.Idx = switch (anno) {
+        .lookup => |lookup| .{ lookup.base, &.{} },
+        .apply => |apply| .{ apply.base, self.env.store.sliceTypeAnnos(apply.args) },
+        .rigid_var,
+        .rigid_var_lookup,
+        .underscore,
+        .tag_union,
+        .tag,
+        .tuple,
+        .record,
+        .@"fn",
+        .parens,
+        .malformed,
+        => return false,
+    };
+
+    const params = self.env.store.sliceTypeAnnos(self.env.store.getTypeHeader(alias.header).args);
+    if (args.len != params.len) return false;
+    for (args, params) |arg, param| {
+        const lookup = self.env.store.typeAnnoAs(arg, .rigid_var_lookup) orelse return false;
+        if (lookup.ref != param) return false;
+    }
+
+    return self.typeReferenceIsShadowedType(target, name, shadowed);
+}
+
+/// Whether a type reference resolved to the type that `name` shadows.
+fn typeReferenceIsShadowedType(
+    self: *const Self,
+    target: TypeAnno.LocalOrExternal,
+    name: Ident.Idx,
+    shadowed: ShadowedType,
+) bool {
+    switch (shadowed) {
+        .builtin => switch (target) {
+            .builtin => |builtin_type| return TypeAnno.Builtin.fromBytes(self.env.getIdentText(name)) == builtin_type,
+            .external => |external| {
+                const builtin_type = self.lookupBuiltinAutoImportedType(name) orelse return false;
+                const builtin_stmt_idx = builtin_type.statement_idx orelse return false;
+                return self.importIsCompilerBuiltin(external.module_idx) and
+                    builtin_type.env.getExposedNodeIndexByStatementIdx(builtin_stmt_idx) == external.target_node_idx;
+            },
+            .local, .external_identity, .pending => return false,
+        },
+        .declared => |declared| return target == .local and declared.stmt_idx == target.local.decl_idx,
+        .imported => |binding| {
+            // References through imports are resolved after canonicalization,
+            // so this one names the import's type when both select the same
+            // path of the same import.
+            if (target != .pending) return false;
+            const ref = self.env.deferred_import_refs.items()[@backingInt(target.pending.ref)];
+            return binding.import_idx == target.pending.module_idx and
+                ref.path().eql(binding.original_ident) and
+                ref.has(ModuleEnv.DeferredImportRef.Flags.names_import_main_type) == binding.names_import_main_type;
+        },
+        .unbound_import => return false,
+    }
 }
 
 /// The nearest type outside scope `scope_idx` that `name` means there. A
@@ -3084,13 +3178,18 @@ fn shadowedType(self: *Self, scope_idx: usize, name: Ident.Idx) ?ShadowedType {
         outer_idx -= 1;
         if (enclosing_decl) |entry| {
             if (entry.binding.canonical_scope == outer_idx) {
-                return .{ .source = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
+                const decl = decl_index.decls.items[@backingInt(entry.decl_idx)];
+                const ast_stmt_idx: AST.Statement.Idx = @fromBackingInt(@intCast(decl.statement));
+                return .{ .declared = .{
+                    .stmt_idx = if (self.parser_type_decl_states.get(ast_stmt_idx)) |state| parserTypeDeclStateStatement(state) else null,
+                    .region = self.parserDeclRegion(decl),
+                } };
             }
         }
         const location = self.typeBindingLocationInScope(outer_idx, name) orelse continue;
         switch (location.binding.*) {
             .external_nominal => |external| if (!self.externalTypeBindingIsCompilerBuiltin(external)) {
-                return .{ .source = external.origin_region };
+                return .{ .imported = external };
             },
             // At the top level, this binding is the plain name of a type
             // nested in the module's main type. That type is declared inside
@@ -3098,10 +3197,10 @@ fn shadowedType(self: *Self, scope_idx: usize, name: Ident.Idx) ?ShadowedType {
             // not shadow it, and inside the block it is an enclosing
             // declaration or the declaration being reported.
             .associated_nominal => |stmt| if (outer_idx > 0) {
-                return .{ .source = self.env.store.getStatementRegion(stmt) };
+                return .{ .declared = .{ .stmt_idx = stmt, .region = self.env.store.getStatementRegion(stmt) } };
             },
             .local_nominal, .local_alias, .local_where_alias => |stmt| {
-                return .{ .source = self.env.store.getStatementRegion(stmt) };
+                return .{ .declared = .{ .stmt_idx = stmt, .region = self.env.store.getStatementRegion(stmt) } };
             },
         }
     }
@@ -3110,7 +3209,7 @@ fn shadowedType(self: *Self, scope_idx: usize, name: Ident.Idx) ?ShadowedType {
     // throughout the module.
     if (self.active_decl_import_aliases.get(name)) |entry_idx| {
         const entry = self.active_decl_import_alias_entries.items[entry_idx];
-        return .{ .source = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
+        return .{ .unbound_import = self.parserDeclRegion(decl_index.decls.items[@backingInt(entry.decl_idx)]) };
     }
 
     return if (self.lookupBuiltinAutoImportedType(name) != null) .builtin else null;
@@ -3122,12 +3221,13 @@ fn handleTypeBindingDecision(
     name_ident: Ident.Idx,
     region: Region,
     decision: Scope.TypeBindingDecision,
+    stmt_idx: ?Statement.Idx,
 ) std.mem.Allocator.Error!void {
     switch (decision) {
         .idempotent_current,
         .narrowed_import_alias,
         => {},
-        .inserted => try self.reportShadowedType(scope_idx, name_ident, region),
+        .inserted => try self.reportShadowedType(scope_idx, name_ident, region, stmt_idx),
         .replaced_current_external => |external| {
             const existing = Scope.TypeBinding{ .external_nominal = external };
             if (self.externalTypeBindingIsCompilerBuiltin(external)) {
@@ -3309,7 +3409,7 @@ fn putTypeBindingInScope(
         name_ident,
         localTypeBindingInputForKind(kind, stmt_idx),
     );
-    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision, stmt_idx);
 }
 
 /// The statement of the parser declaration `decl_idx`, preparing a placeholder
@@ -7455,7 +7555,7 @@ fn processRequiresEntries(self: *Self, requires_entries: AST.RequiresEntry.Span)
                 alias.alias_name,
                 Scope.TypeBindingInput{ .local_alias = alias.alias_stmt_idx },
             );
-            try self.handleTypeBindingDecision(0, alias.alias_name, alias_region, alias_decision);
+            try self.handleTypeBindingDecision(0, alias.alias_name, alias_region, alias_decision, alias.alias_stmt_idx);
         }
 
         // Store the required type in the module env
@@ -22569,7 +22669,7 @@ pub fn introduceType(
         name_ident,
         input,
     );
-    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision);
+    try self.handleTypeBindingDecision(scope_idx, name_ident, region, decision, type_decl_stmt);
 }
 
 /// Look up a type declaration already present in canonical scopes.
@@ -23012,11 +23112,11 @@ fn setExternalTypeBinding(
     };
 
     if (!add_import_mapping) {
-        try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision);
+        try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision, null);
         return;
     }
 
-    try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision);
+    try self.handleTypeBindingDecision(scope_idx, local_ident, origin_region, decision, null);
 
     // Add to import mapping: qualified_name -> local_name
     // This allows error messages to display the user's preferred name for the type

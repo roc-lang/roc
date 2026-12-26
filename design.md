@@ -4873,6 +4873,12 @@ which makes the answer independent of which declaration is written first. The
 declaration reports it once, when it is registered, with the shadowed
 declaration's or import's own region.
 
+An alias whose annotation resolves to the very type its name shadows, with its
+own parameters passed on unchanged, reports nothing: both names mean the same
+type, so the outer one is not hidden. This compares what the annotation
+resolved to, not its spelling: a declaration by its statement, and an import by
+the import and the path selected in it, since import targets are settled later.
+
 The current-scope collision matrix is:
 
 - A same statement already bound to the same name is idempotent.

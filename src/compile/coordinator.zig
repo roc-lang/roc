@@ -12251,17 +12251,14 @@ test "typing reuse work counters distinguish checking from republication" {
     defer allocator.free(app_path);
     var cold = try compileAppFacts(allocator, cache_dir, app_path);
     defer cold.deinit(allocator);
-    // `History` declares its own `Trail`, which shadows the outer one. Reusing
-    // checked work replays that warning unchanged.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cold.reports, "|**"));
-    try std.testing.expect(std.mem.find(u8, cold.reports, "|History|0|**Type Shadowed**") != null);
+    try std.testing.expectEqualStrings("", cold.reports);
     try std.testing.expectEqual(cold.build.modules_compiled, cold.checking_work.fresh_checks);
     try std.testing.expectEqual(cold.checking_work.fresh_checks, cold.checking_work.publications);
     try std.testing.expectEqual(@as(u64, 0), cold.checking_work.typing_hits);
 
     var warm = try compileAppFacts(allocator, cache_dir, app_path);
     defer warm.deinit(allocator);
-    try expectFullCheckedWorkHits(&warm, cold.reports);
+    try expectFullCheckedWorkHits(&warm);
 
     // Only a test literal changes; the import-facing polymorphic types do not.
     try tmp_dir.dir.writeFile(std.testing.io, .{
@@ -12270,7 +12267,7 @@ test "typing reuse work counters distinguish checking from republication" {
     });
     var edited = try compileAppFacts(allocator, cache_dir, app_path);
     defer edited.deinit(allocator);
-    try std.testing.expectEqualStrings(cold.reports, edited.reports);
+    try std.testing.expectEqualStrings("", edited.reports);
     const work = edited.checking_work;
     try std.testing.expectEqual(@as(u64, 1), work.fresh_checks);
     try std.testing.expect(work.typing_hits >= 2);
@@ -12309,12 +12306,12 @@ test "typing reuse work counters distinguish checking from republication" {
 
     var edited_warm = try compileAppFacts(allocator, cache_dir, app_path);
     defer edited_warm.deinit(allocator);
-    try expectFullCheckedWorkHits(&edited_warm, edited.reports);
+    try expectFullCheckedWorkHits(&edited_warm);
     try std.testing.expectEqualSlices([32]u8, edited.artifact_keys, edited_warm.artifact_keys);
 }
 
-fn expectFullCheckedWorkHits(facts: *const CompiledBuildFacts, expected_reports: []const u8) error{TestExpectedEqual}!void {
-    try std.testing.expectEqualStrings(expected_reports, facts.reports);
+fn expectFullCheckedWorkHits(facts: *const CompiledBuildFacts) error{TestExpectedEqual}!void {
+    try std.testing.expectEqualStrings("", facts.reports);
     const work = facts.checking_work;
     try std.testing.expectEqual(@as(u64, 0), work.fresh_checks);
     try std.testing.expectEqual(@as(u64, 0), work.typing_hits);

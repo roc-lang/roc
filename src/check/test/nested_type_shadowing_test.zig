@@ -1,6 +1,7 @@
 //! A type declared in a type's `.{ }` block shadows an outer type of the same
 //! name, whichever of the two is written first. The declaration reports that
-//! once, naming the nearest outer type.
+//! once, naming the nearest outer type. An alias that only gives the outer type
+//! its own name again reports nothing.
 
 const TestEnv = @import("./TestEnv.zig");
 
@@ -260,4 +261,172 @@ test "issue 14830: a type that is referenced ahead of its declaration does not s
         \\    Circle := [Round]
         \\}
     , &.{});
+}
+
+fn expectOnlyShadowedWithImport(import_source: []const u8, source: []const u8, expected: []const TestEnv.ShadowedTypeLines) TestEnv.TestEnvError!void {
+    var imported = try TestEnv.init("Shapes", import_source);
+    defer imported.deinit();
+    try imported.assertNoErrors();
+    var test_env = try TestEnv.initWithImport("Test", source, "Shapes", &imported);
+    defer test_env.deinit();
+    try test_env.assertOnlyTypesShadowed(expected);
+}
+
+test "an alias that re-exports a top-level type under its own name does not shadow it" {
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    I : I
+        \\    J : (J)
+        \\    Pair(a, b) : Pair(a, b)
+        \\}
+        \\
+        \\I := [Bar]
+        \\J : { count : U64 }
+        \\Pair(a, b) : { first : a, second : b }
+        \\
+        \\x : Test.I
+        \\x = I.Bar
+    , &.{});
+    try expectOnlyShadowed(
+        \\I := [Bar]
+        \\
+        \\Test := [].{
+        \\    use : Test.I -> I
+        \\    use = |i| i
+        \\
+        \\    I : I
+        \\}
+    , &.{});
+}
+
+test "an alias that re-exports a type through nested blocks does not shadow it" {
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    B := [].{
+        \\        I : I
+        \\    }
+        \\
+        \\    I : I
+        \\}
+        \\
+        \\I := [Bar]
+    , &.{});
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    I := [Foo]
+        \\
+        \\    B := [].{
+        \\        I : Test.I
+        \\    }
+        \\}
+    , &.{});
+}
+
+test "an alias that re-exports an outer type inside a function does not shadow it" {
+    try expectOnlyShadowed(
+        \\Test := [A]
+        \\
+        \\f : U8 -> U8
+        \\f = |n| {
+        \\    I : I
+        \\    g : I -> U8
+        \\    g = |_| n
+        \\    g(I.Bar)
+        \\}
+        \\
+        \\I := [Bar]
+    , &.{});
+}
+
+test "an alias that re-exports a builtin type under its own name does not shadow it" {
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    Str : Str
+        \\    U8 : U8
+        \\    List(a) : List(a)
+        \\    Try(ok, err) : Try(ok, err)
+        \\}
+    , &.{});
+}
+
+test "an alias that re-exports an imported type under its own name does not shadow it" {
+    const shapes =
+        \\Shapes := [Any].{
+        \\    Circle := [Round]
+        \\    Square := [Flat]
+        \\}
+    ;
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes
+        \\
+        \\Test := [].{
+        \\    Shapes : Shapes
+        \\}
+    , &.{});
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes exposing [Circle]
+        \\
+        \\Test := [].{
+        \\    Circle : Circle
+        \\}
+    , &.{});
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes exposing [Circle]
+        \\
+        \\Test := [].{
+        \\    Circle : Shapes.Circle
+        \\}
+    , &.{});
+    // An alias for a different type of the same import still shadows.
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes exposing [Circle]
+        \\
+        \\Test := [].{
+        \\    Circle : Shapes.Square
+        \\}
+    , &.{.{ .name = "Circle", .line = 4, .original_line = 1 }});
+    try expectOnlyShadowedWithImport(shapes,
+        \\import Shapes
+        \\
+        \\Test := [].{
+        \\    Shapes : Shapes.Circle
+        \\}
+    , &.{.{ .name = "Shapes", .line = 4, .original_line = 1 }});
+}
+
+test "an alias for anything but the outer type itself still shadows it" {
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    I : J
+        \\    K : List(K)
+        \\    Pair(a, b) : Pair(b, a)
+        \\    Box2(a) : Box2(U8)
+        \\    N := { inner : N }
+        \\}
+        \\
+        \\I := [Bar]
+        \\J := [Foo]
+        \\K := [Baz]
+        \\Pair(a, b) : { first : a, second : b }
+        \\Box2(a) : { item : a }
+        \\N := [Qux]
+    , &.{
+        .{ .name = "I", .line = 2, .original_line = 9 },
+        .{ .name = "K", .line = 3, .original_line = 11 },
+        .{ .name = "Pair", .line = 4, .original_line = 12 },
+        .{ .name = "Box2", .line = 5, .original_line = 13 },
+        .{ .name = "N", .line = 6, .original_line = 14 },
+    });
+    // The nearest outer `I` is `Test.I`, so `B.I` hides it.
+    try expectOnlyShadowed(
+        \\Test := [].{
+        \\    I := [Foo]
+        \\
+        \\    B := [].{
+        \\        I : J
+        \\    }
+        \\}
+        \\
+        \\J := [Bar]
+    , &.{.{ .name = "I", .line = 5, .original_line = 2 }});
 }
