@@ -162,7 +162,7 @@ test "a nested alias can re-export the outer type of the same name" {
         \\
         \\y : B.I
         \\y = I.Bar
-    , &.{.{ .name = "I", .line = 6, .original_line = 3 }});
+    , &.{});
 }
 
 test "a type's definition is outside its block, so its nested type does not hide an outer type there" {
