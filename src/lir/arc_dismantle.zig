@@ -3496,18 +3496,28 @@ fn readsPayloadInBox(store: *const LirStore, solution: *const arc_solve.Solution
         store.stmtRowOrDefault(assign.extra).payload_boxable;
 }
 
-/// Adds `payload`, and every boxed payload its value is read through, to
-/// `held`: a payload can hold a unit only where the one enclosing it does.
-fn holdBoxedPayload(gpa: Allocator, analysis: *const Analysis, solution: *const arc_solve.Solution, held: *std.AutoHashMapUnmanaged(u32, void), payload: u32) Allocator.Error!void {
-    var cursor = payload;
+/// The boxed payload that `payload`'s value is read through, if any.
+fn enclosingBoxedPayload(analysis: *const Analysis, solution: *const arc_solve.Solution, payload: u32) ?u32 {
+    var source = analysis.boxed_payloads.get(payload).?;
     while (true) {
+        const cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
+        if (analysis.boxed_payloads.contains(cursor)) return cursor;
+        source = projectionLender(analysis, cursor) orelse return null;
+    }
+}
+
+/// Adds `payload`, and every boxed payload its value is read through, to
+/// `held`: a payload can hold a unit only where the one enclosing it does, so
+/// none is added when one of them can hold no unit (`no_hold`).
+fn holdBoxedPayload(gpa: Allocator, analysis: *const Analysis, solution: *const arc_solve.Solution, no_hold: []const bool, held: *std.AutoHashMapUnmanaged(u32, void), payload: u32) Allocator.Error!void {
+    var checked: ?u32 = payload;
+    while (checked) |cursor| : (checked = enclosingBoxedPayload(analysis, solution, cursor)) {
+        if (held.contains(cursor)) break;
+        if (no_hold[cursor]) return;
+    }
+    var added: ?u32 = payload;
+    while (added) |cursor| : (added = enclosingBoxedPayload(analysis, solution, cursor)) {
         if ((try held.getOrPut(gpa, cursor)).found_existing) return;
-        var source = analysis.boxed_payloads.get(cursor).?;
-        while (true) {
-            cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
-            if (analysis.boxed_payloads.contains(cursor)) break;
-            source = projectionLender(analysis, cursor) orelse return;
-        }
     }
 }
 
@@ -6921,19 +6931,19 @@ pub fn compute(
                 for (scc_place_reads) |read_index| {
                     const stmt: LIR.CFStmtId = @fromBackingInt(all_place_reads.items[read_index].stmt);
                     const payload = @backingInt(store.getCFStmtImmediate(stmt).assign_ref.target);
-                    if (!boxed_payloads.contains(payload) or held_payloads.contains(payload) or no_hold[payload] or shared_stmts.isSet(@backingInt(stmt))) continue;
+                    if (!boxed_payloads.contains(payload) or held_payloads.contains(payload) or shared_stmts.isSet(@backingInt(stmt))) continue;
                     const owner: LIR.LirProcSpecId = @fromBackingInt(stmt_proc[@backingInt(stmt)].get() orelse continue);
                     try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, payload);
                     const consumed = forestHasOperandSite(store, solution, owner, &analysis, operand_benefits, rc_local, forest.items, forest_mark, payload, .through_boxes) or
                         (solution.sigOf(owner).ret_mode == .borrowed and forestReturns(store, solution, &analysis, forest.items, forest_mark, payload));
                     for (forest.items) |borrower| forest_mark[borrower] = false;
-                    if (consumed) try holdBoxedPayload(gpa, &analysis, solution, &held_payloads, payload);
+                    if (consumed) try holdBoxedPayload(gpa, &analysis, solution, no_hold, &held_payloads, payload);
                 }
                 for (scc_candidates) |candidate_index| {
                     if (!result.owned_only_containers.contains(@fromBackingInt(candidate_index))) continue;
                     const root_index = result.owned_only_binding_roots.items[candidate_index].get() orelse continue;
-                    if (!boxed_payloads.contains(root_index) or no_hold[root_index]) continue;
-                    try holdBoxedPayload(gpa, &analysis, solution, &held_payloads, root_index);
+                    if (!boxed_payloads.contains(root_index)) continue;
+                    try holdBoxedPayload(gpa, &analysis, solution, no_hold, &held_payloads, root_index);
                 }
             }
 
