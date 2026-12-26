@@ -3089,6 +3089,7 @@ pub fn build(b: *std.Build) void {
     llvm_codegen_module.addImport("build_options", roc_modules.build_options);
     llvm_codegen_module.addImport("roc_target", roc_modules.roc_target);
     llvm_codegen_module.addImport("vendor_llvm_ir", roc_modules.vendor_llvm_ir);
+    llvm_codegen_module.addImport("proc_record", roc_modules.proc_record);
     llvm_codegen_module.addImport("boxy_runtime", roc_modules.boxy_runtime);
 
     // On macOS the linked roc executable exports every global symbol of its
@@ -6399,6 +6400,52 @@ fn configureProgramObject(step: *Step.Compile, target: ResolvedTarget) void {
     if (!target.result.cpu.arch.isWasm()) step.use_llvm = true;
 }
 
+/// A default platform's runtime object for `target`, with or without the
+/// process entry point.
+fn addDefaultPlatformObject(
+    b: *std.Build,
+    roc_modules: modules.RocModules,
+    name: []const u8,
+    root_source: std.Build.LazyPath,
+    target: ResolvedTarget,
+    include_process_entrypoint: bool,
+) *Step.Compile {
+    const obj = b.addObject(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = root_source,
+            .target = target,
+            .optimize = .fast,
+            .strip = program_object_strip,
+            .omit_frame_pointer = false,
+            .unwind_tables = programObjectUnwindTables(target),
+            .pic = true,
+            .single_threaded = true,
+            .stack_check = false,
+            .link_libc = false,
+        }),
+    });
+    const root = obj.root_module;
+    root.addImport("roc_str_view", roc_modules.roc_str_view);
+    root.addImport("roc_args", roc_modules.roc_args);
+    root.addImport("raw_pages", roc_modules.raw_pages);
+    root.addImport("memory_fault", roc_modules.memory_fault);
+    root.addImport("shim_symbols", roc_modules.shim_symbols);
+    root.addImport("proc_record", roc_modules.proc_record);
+    root.addImport("eh_frame", roc_modules.eh_frame);
+    root.addImport("static_pie", b.createModule(.{
+        .root_source_file = b.path("src/builtins/static_pie.zig"),
+    }));
+    const options = b.addOptions();
+    options.addOption(bool, "include_process_entrypoint", include_process_entrypoint);
+    root.addOptions("default_platform_options", options);
+    obj.bundle_compiler_rt = false;
+    obj.link_function_sections = true;
+    obj.link_data_sections = true;
+    configureProgramObject(obj, target);
+    return obj;
+}
+
 /// The builtins object the evaluator merges into the wasm modules it compiles
 /// for `target`, as a module exposing its bytes.
 fn addEvalWasmRuntimeModules(
@@ -7637,35 +7684,7 @@ fn addMainExe(
             else
                 b.path("src/default_platform/c_runtime.zig");
 
-            const default_platform_runtime_obj = b.addObject(.{
-                .name = b.fmt("roc_default_runtime_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
-            });
-            default_platform_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_runtime_options = b.addOptions();
-            default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
-            default_platform_runtime_obj.root_module.addOptions("default_platform_options", default_platform_runtime_options);
-            default_platform_runtime_obj.root_module.stack_check = false;
-            default_platform_runtime_obj.root_module.link_libc = false;
-            default_platform_runtime_obj.bundle_compiler_rt = false;
-            default_platform_runtime_obj.link_function_sections = true;
-            default_platform_runtime_obj.link_data_sections = true;
-            configureBackend(default_platform_runtime_obj, cross_resolved_target);
+            const default_platform_runtime_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_runtime_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, false);
 
             const copy_default_platform_runtime = embedded_assets;
             const default_runtime_ext = if (cross_target.query.os_tag == .windows) "roc_default_runtime.obj" else "roc_default_runtime.o";
@@ -7699,13 +7718,14 @@ fn addMainExe(
                         .optimize = .fast,
                         .strip = true,
                         .omit_frame_pointer = false,
+                        .unwind_tables = programObjectUnwindTables(cross_resolved_target),
                         .pic = true,
                     }),
                 });
                 default_platform_compiler_rt_obj.bundle_compiler_rt = false;
                 default_platform_compiler_rt_obj.link_function_sections = true;
                 default_platform_compiler_rt_obj.link_data_sections = true;
-                configureBackend(default_platform_compiler_rt_obj, cross_resolved_target);
+                configureProgramObject(default_platform_compiler_rt_obj, cross_resolved_target);
 
                 const copy_default_platform_compiler_rt = embedded_assets;
                 _ = copy_default_platform_compiler_rt.addCopyFile(
@@ -7734,35 +7754,7 @@ fn addMainExe(
                 }
             }
 
-            const default_platform_executable_obj = b.addObject(.{
-                .name = b.fmt("roc_default_platform_{s}", .{cross_target.name}),
-                .root_module = b.createModule(.{
-                    .root_source_file = default_platform_root_source,
-                    .target = cross_resolved_target,
-                    .optimize = .fast,
-                    .strip = program_object_strip,
-                    .omit_frame_pointer = false,
-                    .pic = true,
-                    .single_threaded = true,
-                }),
-            });
-            default_platform_executable_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
-            default_platform_executable_obj.root_module.addImport("roc_args", roc_modules.roc_args);
-            default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
-            default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
-            default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/static_pie.zig"),
-            }));
-            const default_platform_executable_options = b.addOptions();
-            default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);
-            default_platform_executable_obj.root_module.addOptions("default_platform_options", default_platform_executable_options);
-            default_platform_executable_obj.root_module.stack_check = false;
-            default_platform_executable_obj.root_module.link_libc = false;
-            default_platform_executable_obj.bundle_compiler_rt = false;
-            default_platform_executable_obj.link_function_sections = true;
-            default_platform_executable_obj.link_data_sections = true;
-            configureBackend(default_platform_executable_obj, cross_resolved_target);
+            const default_platform_executable_obj = addDefaultPlatformObject(b, roc_modules, b.fmt("roc_default_platform_{s}", .{cross_target.name}), default_platform_root_source, cross_resolved_target, true);
 
             const copy_default_platform_executable = embedded_assets;
             embedded_digests.addArg(b.fmt("default_platform_{s}", .{cross_target.name}));

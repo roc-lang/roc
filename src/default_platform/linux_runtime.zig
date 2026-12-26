@@ -18,7 +18,9 @@ const roc_args = @import("roc_args");
 const RocList = @import("roc_str_view").RocList;
 const shim_symbols = @import("shim_symbols");
 const static_pie = @import("static_pie");
+const proc_record = @import("proc_record");
 const runtime_shared = @import("runtime_shared.zig");
+const stack_walk = @import("stack_walk.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
@@ -36,25 +38,8 @@ const allocation_header_size = allocation_header_words * @sizeOf(usize);
 const alt_signal_stack_size: usize = 64 * 1024;
 const max_backtrace_frames = 64;
 
-const BacktraceEntry = extern struct {
-    start: usize,
-    end: usize,
-    name_ptr: [*]const u8,
-    name_len: usize,
-    file_ptr: [*]const u8,
-    file_len: usize,
-    line: u32,
-    column: u32,
-};
-
-const roc_default_backtrace_table = @extern(*const [*]const BacktraceEntry, .{
-    .name = shim_symbols.roc_default_backtrace_table,
-    .linkage = .weak,
-});
-const roc_default_backtrace_count = @extern(*const usize, .{
-    .name = shim_symbols.roc_default_backtrace_count,
-    .linkage = .weak,
-});
+const proc_records_start = @extern([*]const u8, .{ .name = proc_record.section_start, .linkage = .weak });
+const proc_records_end = @extern([*]const u8, .{ .name = proc_record.section_end, .linkage = .weak });
 
 const roc_default_start_main: *const fn (RocList) callconv(.c) i32 =
     @extern(*const fn (RocList) callconv(.c) i32, .{ .name = shim_symbols.roc_default_start_main });
@@ -182,8 +167,11 @@ fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     linux.exit_group(status);
 }
 
+/// The process entry point. Its caller's address is undefined, which ends a
+/// walk of the stack (`stack_walk`).
 fn linuxStartX86_64() callconv(.naked) noreturn {
     asm volatile (
+        \\.cfi_undefined %%rip
         \\movq %%rsp, %%rbx
         \\andq $-16, %%rsp
         \\movq (%%rbx), %%rdi
@@ -193,8 +181,10 @@ fn linuxStartX86_64() callconv(.naked) noreturn {
     );
 }
 
+/// See `linuxStartX86_64`.
 fn linuxStartAarch64() callconv(.naked) noreturn {
     asm volatile (
+        \\.cfi_undefined x30
         \\mov x19, sp
         \\ldr x0, [x19]
         \\add x1, x19, #8
@@ -224,7 +214,7 @@ fn rocCrashed(bytes: [*]const u8, len: usize) callconv(.c) noreturn {
     writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
     writeAll(stderr_fd, bytes[0..len]);
     writeLiteral(stderr_fd, "\n\n");
-    printBacktrace(@returnAddress(), @frameAddress());
+    printBacktrace(&.{}, .current());
     exitFailure();
 }
 
@@ -237,7 +227,7 @@ fn rocDefaultCrashedWithFrames(
     writeLiteral(stderr_fd, "Roc application crashed with this message:\n\n\t");
     writeAll(stderr_fd, bytes[0..len]);
     writeLiteral(stderr_fd, "\n\n");
-    printBacktraceWithSourceFrames(source_frames[0..source_frame_count], @returnAddress(), @frameAddress());
+    printBacktrace(source_frames[0..source_frame_count], .current());
     exitFailure();
 }
 
@@ -357,7 +347,7 @@ fn signalHandler(sig: linux.SIG, info: *const linux.siginfo_t, ctx: ?*anyopaque)
         // mappings. Without libc there is no exact stack range to report, so
         // the fault is classified by its distance from the interrupted stack
         // pointer alone.
-        const stack_pointer: ?usize = if (interrupted) |registers| registers.stack_pointer else null;
+        const stack_pointer: ?usize = if (interrupted) |registers| registers.stackPointer() else null;
         switch (memory_fault.classifyFault(fault_addr, stack_pointer, null)) {
             .stack_overflow => writeLiteral(stderr_fd, runtime_shared.stack_overflow_message),
             .access_violation => {
@@ -374,44 +364,40 @@ fn signalHandler(sig: linux.SIG, info: *const linux.siginfo_t, ctx: ?*anyopaque)
     }
 
     if (interrupted) |registers| {
-        printBacktrace(registers.instruction_pointer, registers.frame_pointer);
+        printBacktrace(&.{}, registers);
     }
 
     exitFailure();
 }
 
-/// The registers of the code a signal interrupted.
-const InterruptedRegisters = struct {
-    instruction_pointer: usize,
-    frame_pointer: usize,
-    stack_pointer: usize,
-};
-
-fn interruptedRegisters(ctx: ?*anyopaque) ?InterruptedRegisters {
+/// The registers of the code a signal interrupted. A function that probes a
+/// large frame's stack finds its frame through a scratch register meanwhile,
+/// so the walk may need any of them.
+fn interruptedRegisters(ctx: ?*anyopaque) ?stack_walk.Registers {
     const context_ptr = ctx orelse return null;
+    var registers: stack_walk.Registers = .none;
     switch (linux_arch) {
         .x86_64 => {
             const context: *const X86_64UContext = @ptrCast(@alignCast(context_ptr));
-            return .{
-                .instruction_pointer = @bitCast(context.mcontext.gregs[REG_RIP]),
-                .frame_pointer = @bitCast(context.mcontext.gregs[REG_RBP]),
-                .stack_pointer = @bitCast(context.mcontext.gregs[REG_RSP]),
-            };
+            const gregs = &context.mcontext.gregs;
+            for (x86_64_gregs, 0..) |greg, register| registers.set(register, @bitCast(gregs[greg]));
+            registers.pc = @bitCast(gregs[REG_RIP]);
         },
         .aarch64 => {
             const context: *const Aarch64UContext = @ptrCast(@alignCast(context_ptr));
-            return .{
-                .instruction_pointer = @intCast(context.mcontext.pc),
-                .frame_pointer = @intCast(context.mcontext.regs[29]),
-                .stack_pointer = @intCast(context.mcontext.sp),
-            };
+            for (context.mcontext.regs, 0..) |value, register| registers.set(register, value);
+            registers.set(30, context.mcontext.lr);
+            registers.set(31, context.mcontext.sp);
+            registers.pc = context.mcontext.pc;
         },
         .unsupported => return null,
     }
+    return registers;
 }
 
-const REG_RBP = 10;
-const REG_RSP = 15;
+/// The index in the kernel's register array of each x86-64 register, by DWARF
+/// number: rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp, r8 to r15.
+const x86_64_gregs = [16]u8{ 13, 12, 14, 11, 9, 8, 10, 15, 0, 1, 2, 3, 4, 5, 6, 7 };
 const REG_RIP = 16;
 
 const X86_64MContext = extern struct {
@@ -445,33 +431,32 @@ const Aarch64UContext = extern struct {
     mcontext: Aarch64MContext,
 };
 
-const Frame = extern struct {
-    previous: ?*const Frame,
-    return_address: usize,
-};
-
-const BacktraceTable = struct {
-    entries: [*]const BacktraceEntry,
-    count: usize,
-};
-
-fn printBacktrace(first_ip: usize, first_frame_addr: usize) void {
-    if (!hasMappedBacktraceFrame(first_ip, first_frame_addr)) return;
-
-    writeLiteral(stderr_fd, "Backtrace:\n");
-    printMappedBacktraceFrames(first_ip, first_frame_addr);
-}
-
-fn printBacktraceWithSourceFrames(source_frames: []const SourceFrame, first_ip: usize, first_frame_addr: usize) void {
-    if (source_frames.len == 0) {
-        printBacktrace(first_ip, first_frame_addr);
-        return;
-    }
-
-    writeLiteral(stderr_fd, "Backtrace:\n");
+/// Print the calls the program is inside, innermost first: `source_frames`,
+/// the calls inlined into the function that crashed, then every frame of the
+/// stack from `registers` outward that belongs to a Roc function.
+fn printBacktrace(source_frames: []const SourceFrame, registers: stack_walk.Registers) void {
+    if (source_frames.len != 0) writeLiteral(stderr_fd, backtrace_heading);
     for (source_frames) |frame| printSourceFrame(frame);
-    printMappedBacktraceFrames(first_ip, first_frame_addr);
+
+    const records = procRecords() orelse return;
+    var walk = stack_walk.Walk.init(registers) orelse return;
+    var heading_printed = source_frames.len != 0;
+    var callee: ?ProcRecord = null;
+    for (0..max_backtrace_frames) |_| {
+        const record = findProcRecord(records, walk.codeAddress());
+        if (record) |found| {
+            if (!found.adapts(callee)) {
+                if (!heading_printed) writeLiteral(stderr_fd, backtrace_heading);
+                heading_printed = true;
+                printSourceFrame(found.frame());
+            }
+        }
+        callee = record;
+        if (!walk.moveToCaller()) break;
+    }
 }
+
+const backtrace_heading = "Backtrace:\n";
 
 fn printSourceFrame(frame: SourceFrame) void {
     writeLiteral(stderr_fd, "  ");
@@ -493,80 +478,6 @@ fn printSourceFrame(frame: SourceFrame) void {
     writeLiteral(stderr_fd, "\n");
 }
 
-fn printMappedBacktraceFrames(first_ip: usize, first_frame_addr: usize) void {
-    // Walking the frame chain reads whatever the frame pointers lead to, which
-    // is worth doing only when there is a table to name what it finds.
-    if (backtraceTable() == null) return;
-
-    printMappedInstructionPointer(first_ip);
-    var frame_addr = firstFrameFromAddress(first_frame_addr);
-    var frames: usize = 0;
-    while (frame_addr) |frame| : (frames += 1) {
-        if (frames >= max_backtrace_frames) break;
-        const return_address = frame.return_address;
-        if (return_address == 0) break;
-        printMappedInstructionPointer(return_address);
-
-        const next = frame.previous orelse break;
-        const current_addr = @intFromPtr(frame);
-        const next_addr = @intFromPtr(next);
-        if (next_addr <= current_addr) break;
-        if (next_addr - current_addr > 1024 * 1024) break;
-        if ((next_addr & (@alignOf(Frame) - 1)) != 0) break;
-        frame_addr = next;
-    }
-}
-
-fn hasMappedBacktraceFrame(first_ip: usize, first_frame_addr: usize) bool {
-    if (backtraceTable() == null) return false;
-    if (lookupBacktraceEntry(first_ip) != null) return true;
-    var frame_addr = firstFrameFromAddress(first_frame_addr);
-    var frames: usize = 0;
-    while (frame_addr) |frame| : (frames += 1) {
-        if (frames >= max_backtrace_frames) break;
-        const return_address = frame.return_address;
-        if (return_address == 0) break;
-        if (lookupBacktraceEntry(return_address) != null) return true;
-
-        const next = frame.previous orelse break;
-        const current_addr = @intFromPtr(frame);
-        const next_addr = @intFromPtr(next);
-        if (next_addr <= current_addr) break;
-        if (next_addr - current_addr > 1024 * 1024) break;
-        if ((next_addr & (@alignOf(Frame) - 1)) != 0) break;
-        frame_addr = next;
-    }
-    return false;
-}
-
-fn firstFrameFromAddress(frame_addr: usize) ?*const Frame {
-    if (frame_addr == 0) return null;
-    if ((frame_addr & (@alignOf(Frame) - 1)) != 0) return null;
-    return @ptrFromInt(frame_addr);
-}
-
-fn printMappedInstructionPointer(ip: usize) void {
-    if (lookupBacktraceEntry(ip)) |entry| {
-        writeLiteral(stderr_fd, "  ");
-        writeLiteral(stderr_fd, ansi_function_name);
-        writeAll(stderr_fd, entry.name_ptr[0..entry.name_len]);
-        writeLiteral(stderr_fd, ansi_reset);
-        if (entry.file_len != 0) {
-            writeLiteral(stderr_fd, " ");
-            writeAll(stderr_fd, entry.file_ptr[0..entry.file_len]);
-            if (entry.line != 0) {
-                writeLiteral(stderr_fd, ":");
-                writeUnsigned(stderr_fd, entry.line);
-                if (entry.column != 0) {
-                    writeLiteral(stderr_fd, ":");
-                    writeUnsigned(stderr_fd, entry.column);
-                }
-            }
-        }
-        writeLiteral(stderr_fd, "\n");
-    }
-}
-
 /// Read a weak symbol's address, which is null when nothing defines it.
 ///
 /// The address passes through an empty inline-asm block before it is tested,
@@ -582,32 +493,53 @@ inline fn weakSymbol(comptime Pointer: type, symbol: ?Pointer) ?Pointer {
     return @ptrFromInt(address);
 }
 
-/// The table naming the address ranges of the code a backend generated, or
-/// null when this build's backend emitted none. Only a backend that emits one
-/// defines these symbols; the dev backend emits none, and then no address can
-/// be named.
-fn backtraceTable() ?BacktraceTable {
-    const count_ptr = weakSymbol(*const usize, roc_default_backtrace_count) orelse return null;
-    const table_ptr = weakSymbol(*const [*]const BacktraceEntry, roc_default_backtrace_table) orelse return null;
-    return .{ .entries = table_ptr.*, .count = count_ptr.* };
+/// One function's record (`proc_record`).
+const ProcRecord = struct {
+    fields: proc_record.Fields,
+    /// The bytes of the name, then of the file.
+    text: [*]const u8,
+
+    /// Whether this is the frame of an adapter that called its own
+    /// procedure's body, whose frame `callee` is.
+    fn adapts(self: ProcRecord, callee: ?ProcRecord) bool {
+        const body = callee orelse return false;
+        return self.fields.role == .adapter and body.fields.role == .body and self.fields.proc == body.fields.proc;
+    }
+
+    fn frame(self: ProcRecord) SourceFrame {
+        return .{
+            .name_ptr = self.text,
+            .name_len = self.fields.name_len,
+            .file_ptr = self.text + self.fields.name_len,
+            .file_len = self.fields.file_len,
+            .line = self.fields.line,
+            .column = self.fields.column,
+        };
+    }
+};
+
+/// The program's function records, or null when its backend wrote none: only
+/// the LLVM backend does.
+fn procRecords() ?[]const u8 {
+    const start = weakSymbol([*]const u8, proc_records_start) orelse return null;
+    const end = weakSymbol([*]const u8, proc_records_end) orelse return null;
+    return start[0 .. end - start];
 }
 
-fn lookupBacktraceEntry(ip: usize) ?BacktraceEntry {
-    const loaded = backtraceTable() orelse return null;
-    const count = loaded.count;
-    const table = loaded.entries;
-
-    var best: ?BacktraceEntry = null;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const entry = table[i];
-        if (ip < entry.start) continue;
-        if (entry.end != 0 and ip >= entry.end) continue;
-        if (best == null or entry.start > best.?.start) {
-            best = entry;
+/// The record of the function whose code `address` is in.
+fn findProcRecord(records: []const u8, address: usize) ?ProcRecord {
+    var at: usize = 0;
+    while (at != records.len) {
+        const range: *align(1) const proc_record.CodeRange = @ptrCast(records[at..]);
+        const fields: *align(1) const proc_record.Fields = @ptrCast(records[at + @sizeOf(proc_record.CodeRange) ..]);
+        const text = at + @sizeOf(proc_record.CodeRange) + @sizeOf(proc_record.Fields);
+        const start = @intFromPtr(&range.start) +% @as(usize, @bitCast(@as(isize, range.start)));
+        if (address >= start and address - start < range.size) {
+            return .{ .fields = fields.*, .text = records[text..].ptr };
         }
+        at = text + fields.name_len + fields.file_len;
     }
-    return best;
+    return null;
 }
 
 fn storeAllocationHeader(user: [*]u8, prefix: usize, raw_len: usize, raw_alignment: std.mem.Alignment) void {

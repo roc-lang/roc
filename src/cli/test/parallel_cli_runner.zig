@@ -763,6 +763,8 @@ const CustomCase = enum {
     default_platform_stack_overflow_arm64mac,
     default_platform_stack_overflow_x64win,
     default_platform_stack_overflow_arm64win,
+    issue_14421_backtrace_names_only_callers,
+    issue_14421_backtrace_names_failing_function_once,
     issue_13338_coff_host_dwarf_sections_contiguous,
     bidi_source_security,
     fmt_reformats_file,
@@ -930,6 +932,8 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .default_platform_float_libcalls_x64musl,
         .default_platform_crash_x64musl,
         .default_platform_stack_overflow_x64musl,
+        .issue_14421_backtrace_names_only_callers,
+        .issue_14421_backtrace_names_failing_function_once,
         => .{ .target = .x64musl },
         .default_platform_float_libcalls_x64v1musl => .{ .target = .x64v1musl },
         .default_platform_build_x64glibc,
@@ -5189,6 +5193,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on arm64mac", .body = .{ .custom = .default_platform_stack_overflow_arm64mac } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on x64win", .body = .{ .custom = .default_platform_stack_overflow_x64win } },
     .{ .id = 0, .suite = .subcommands, .name = "default platform stack overflow prints debug backtrace on arm64win", .body = .{ .custom = .default_platform_stack_overflow_arm64win } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14421: an optimized program's crash backtrace names only functions on the call stack", .body = .{ .custom = .issue_14421_backtrace_names_only_callers } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14421: an optimized program's backtrace names the failing function exactly once", .body = .{ .custom = .issue_14421_backtrace_names_failing_function_once } },
     .{ .id = 0, .suite = .subcommands, .name = "roc version outputs at least 5 chars to stdout", .body = .{ .command = .{ .args = &.{"version"}, .stdout_min_len = 5 } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl batch mode suppresses welcome banner", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "", .stdout_exact = "", .stderr_exact = "" } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc repl evaluates simple expression", .body = .{ .command = .{ .args = &.{"repl"}, .stdin = "1 + 1\n", .contains = &.{.{ .stream = .stdout, .text = "2" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "Roc REPL" }, .{ .stream = .stdout, .text = ">" }, .{ .stream = .stdout, .text = "Goodbye" } } } } },
@@ -8603,6 +8609,8 @@ fn runCustomCase(
         .default_platform_stack_overflow_arm64mac => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64mac, .stack_overflow),
         .default_platform_stack_overflow_x64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .x64win, .stack_overflow),
         .default_platform_stack_overflow_arm64win => customDefaultPlatformDebugBacktrace(io, allocator, &env, &timer, timeout_ms, .arm64win, .stack_overflow),
+        .issue_14421_backtrace_names_only_callers => customIssue14421BacktraceNamesOnlyCallers(io, allocator, &env, &timer, timeout_ms),
+        .issue_14421_backtrace_names_failing_function_once => customIssue14421BacktraceNamesFailingFunctionOnce(io, allocator, &env, &timer, timeout_ms),
         .bidi_source_security => customBidiSourceSecurity(io, allocator, &env, &timer, timeout_ms),
         .fmt_reformats_file => customFmtReformatsFile(io, allocator, &env, &timer, timeout_ms),
         .fmt_does_not_change_file => customFmtDoesNotChangeFile(io, allocator, &env, &timer, timeout_ms),
@@ -18136,6 +18144,160 @@ fn customDefaultPlatformDebugBacktrace(
     })) |message| return failureFromRun(allocator, timer, run_result, message);
 
     return null;
+}
+
+/// `Echo.line!` returns before `inner` crashes, so it is not on the call stack.
+const issue_14421_callers_app =
+    \\main! = |args| {
+    \\    echo!("before\n")
+    \\    n = outer(args.len())
+    \\    echo!("${n.to_str()}\n")
+    \\    Ok({})
+    \\}
+    \\
+    \\outer : U64 -> U64
+    \\outer = |n| {
+    \\    a = middle(n) + 1
+    \\    a * 2
+    \\}
+    \\
+    \\middle : U64 -> U64
+    \\middle = |n| {
+    \\    b = inner(n + 5)
+    \\    b + 1
+    \\}
+    \\
+    \\inner : U64 -> U64
+    \\inner = |n| if n > 3 {
+    \\    crash "boom"
+    \\} else {
+    \\    n
+    \\}
+    \\
+;
+
+/// `check` calls itself so that it isn't inlined. With one argument it crashes
+/// and with none it overflows, in both cases in its only call.
+const issue_14421_failing_function_app =
+    \\main! = |args| {
+    \\    echo!("${check(args.len()).to_str()}\n")
+    \\    Ok({})
+    \\}
+    \\
+    \\check : U64 -> U64
+    \\check = |n| if n > 9 { check(n - 1) + 1 } else if n > 0 { crash "boom" } else { n - 1 }
+    \\
+;
+
+/// Repro for https://github.com/roc-lang/roc/issues/14421.
+/// A backtrace names only functions that are on the call stack. The runtime's
+/// own frames belong to no Roc function, so they are not named. Inlining may
+/// leave no frame to name, so only `--opt=speed --debug`, which records inlined
+/// callers, is required to name every caller.
+fn customIssue14421BacktraceNamesOnlyCallers(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const message = "Roc application crashed with this message:\n\n\tboom\n\n";
+    for ([_][]const u8{ "--opt=speed", "--opt=size" }) |opt| {
+        for ([_]bool{ false, true }) |debug| {
+            const executable = switch (buildIssue14421App(io, allocator, env, timer, timeout_ms, issue_14421_callers_app, opt, debug)) {
+                .executable => |path| path,
+                .result => |result| return result,
+            };
+            const contains: []const OutputNeedle = if (debug and std.mem.eql(u8, opt, "--opt=speed")) &.{
+                .{ .stream = .stderr, .text = message },
+                .{ .stream = .stderr, .text = "\x1b[94minner\x1b[0m" },
+                .{ .stream = .stderr, .text = "\x1b[94mmiddle\x1b[0m" },
+                .{ .stream = .stderr, .text = "\x1b[94mouter\x1b[0m" },
+                .{ .stream = .stderr, .text = "\x1b[94mmain!\x1b[0m" },
+            } else &.{.{ .stream = .stderr, .text = message }};
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{executable}, env.dirs.work_dir, .{
+                .args = &.{},
+                .exit = .failure,
+                .stdout_exact = "before\n",
+                .contains = contains,
+                .not_contains = &.{.{ .stream = .stderr, .text = "Echo.line!" }},
+            })) |failure| return failure;
+        }
+    }
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/14421.
+/// The function that crashed or overflowed has one frame on the call stack, so
+/// the backtrace names it once.
+fn customIssue14421BacktraceNamesFailingFunctionOnce(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    for ([_]bool{ false, true }) |debug| {
+        const executable = switch (buildIssue14421App(io, allocator, env, timer, timeout_ms, issue_14421_failing_function_app, "--opt=size", debug)) {
+            .executable => |path| path,
+            .result => |result| return result,
+        };
+        const crash_argv: []const []const u8 = &.{ executable, "x" };
+        const overflow_argv: []const []const u8 = &.{executable};
+        for ([_][]const []const u8{ crash_argv, overflow_argv }) |argv| {
+            if (runRawAndCheck(io, allocator, env, timer, timeout_ms, argv, env.dirs.work_dir, .{
+                .args = &.{},
+                .exit = .failure,
+                .stdout_exact = "",
+                .contains = &.{.{ .stream = .stderr, .text = "Roc application crashed with this message:" }},
+                .occurrences = &.{.{ .stream = .stderr, .text = "\x1b[94mcheck\x1b[0m", .count = 1 }},
+            })) |failure| return failure;
+        }
+    }
+    return null;
+}
+
+const Issue14421Build = union(enum) {
+    executable: []const u8,
+    /// The build failed, or this host can't run the executable.
+    result: TestResult,
+};
+
+fn buildIssue14421App(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    source: []const u8,
+    opt: []const u8,
+    debug: bool,
+) Issue14421Build {
+    if (!DefaultPlatformTarget.x64musl.canRunOnHost()) {
+        return .{ .result = .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "x64musl backtrace check runs only on a matching host" } };
+    }
+
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "main.roc" }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err}) };
+    const output_name = std.fmt.allocPrint(allocator, "issue_14421{s}{s}", .{ opt, if (debug) "--debug" else "" }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate output name: {}", .{err}) };
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, output_name }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err}) };
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err}) };
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = source }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to write app: {}", .{err}) };
+
+    const args: []const []const u8 = if (debug)
+        &.{ "build", opt, "--no-cache", "--target=x64musl", out_arg, "--debug" }
+    else
+        &.{ "build", opt, "--no-cache", "--target=x64musl", out_arg };
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = args,
+        .roc_file = app_path,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return .{ .result = failure };
+    return .{ .executable = output_path };
 }
 
 fn runnableOutputPath(io: std.Io, allocator: Allocator, output_path: []const u8) CliRunnerError![]const u8 {

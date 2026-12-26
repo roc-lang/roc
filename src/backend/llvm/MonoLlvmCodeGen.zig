@@ -25,6 +25,7 @@ const LowLevelBuiltins = Base.LowLevelBuiltins;
 const numeric_conversion = Base.numeric_conversion;
 const builtins = @import("builtins");
 const shim_symbols = builtins.shim_symbols;
+const proc_record = @import("proc_record");
 const layout = @import("layout");
 const lir = @import("lir");
 const GuardedList = lir.LirStore.GuardedList;
@@ -1241,10 +1242,6 @@ pub const MonoLlvmCodeGen = struct {
 
         try self.emitPluginStamp();
 
-        if (self.enable_default_platform_runtime) {
-            try self.emitDefaultPlatformBacktraceTable();
-        }
-
         if (!builder.strip) {
             const empty_tuple = builder.metadataTuple(&.{}) catch return error.OutOfMemory;
             builder.resolveDebugForwardReference(self.debug_enums_fwd_ref.unwrap().?, empty_tuple);
@@ -1338,75 +1335,50 @@ pub const MonoLlvmCodeGen = struct {
         builder.finishModuleAsm(&aw) catch return error.OutOfMemory;
     }
 
-    fn emitDefaultPlatformBacktraceTable(self: *MonoLlvmCodeGen) Error!void {
+    /// Attach the record (`proc_record`) that names `func`, one of
+    /// `proc_id`'s functions, in the Linux default platform's backtraces.
+    fn attachProcRecord(self: *MonoLlvmCodeGen, func: LlvmBuilder.Function.Index, proc_id: LirProcSpecId, role: proc_record.Role) Error!void {
+        if (!self.enable_default_platform_runtime or self.target.os.tag != .linux) return;
         const builder = self.builder orelse return error.CompilationFailed;
-        const ptr_ty = builder.ptrType(.default) catch return error.OutOfMemory;
-        const usize_ty = self.ptrSizedIntType();
-        const entry_ty = builder.structType(.normal, &.{ usize_ty, usize_ty, ptr_ty, usize_ty, ptr_ty, usize_ty, .i32, .i32 }) catch return error.OutOfMemory;
+        const loc = self.store.procLoc(proc_id);
+        var symbol_name: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
+        const name = self.store.procDebugName(proc_id) orelse
+            self.store.getProcSpec(proc_id).identity.writeSymbolName(&symbol_name);
+        const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
+            ""
+        else
+            self.store.sourceFileName(file_index)) else "";
 
-        var entries = std.ArrayList(LlvmBuilder.Constant).empty;
-        defer entries.deinit(self.allocator);
-        try entries.ensureTotalCapacity(self.allocator, @max(self.proc_registry.count(), 1));
-
-        var proc_iter = self.proc_registry.iterator();
-        while (proc_iter.next()) |entry| {
-            const proc_id: LirProcSpecId = @fromBackingInt(@intCast(entry.key_ptr.*));
-            const proc = self.store.getProcSpec(proc_id);
-            const loc = self.store.procLoc(proc_id);
-            var allocated_name: ?[]u8 = null;
-            defer if (allocated_name) |name| self.allocator.free(name);
-            const name = self.store.procDebugName(proc_id) orelse blk: {
-                const symbol_name = try proc.identity.symbolName(self.allocator);
-                allocated_name = symbol_name;
-                break :blk symbol_name;
-            };
-            const file = if (loc.file.get()) |file_index| (if (file_index >= self.store.sourceFileCount())
-                ""
-            else
-                self.store.sourceFileName(file_index)) else "";
-
-            const name_ptr = (try self.staticBytes(name)).toConst().?;
-            const file_ptr = (try self.staticBytes(file)).toConst().?;
-            const start_addr = builder.castConst(.ptrtoint, entry.value_ptr.*.toConst(builder), usize_ty) catch return error.OutOfMemory;
-
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                start_addr,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                name_ptr,
-                builder.intConst(usize_ty, name.len) catch return error.OutOfMemory,
-                file_ptr,
-                builder.intConst(usize_ty, file.len) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.line) catch return error.OutOfMemory,
-                builder.intConst(.i32, loc.column) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        const fields: proc_record.Fields = .{
+            .proc = @backingInt(proc_id),
+            .role = role,
+            .line = loc.line,
+            .column = loc.column,
+            .name_len = @intCast(name.len),
+            .file_len = @intCast(file.len),
+        };
+        const field_names = @typeInfo(proc_record.Fields).@"struct".field_names;
+        var data: [field_names.len + 2]LlvmBuilder.Metadata = undefined;
+        var data_len: usize = 0;
+        inline for (field_names) |field_name| {
+            const field = @field(fields, field_name);
+            const value: u32 = if (@TypeOf(field) == proc_record.Role) @backingInt(field) else field;
+            const constant = builder.intConst(.i32, value) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        if (entries.items.len == 0) {
-            entries.appendAssumeCapacity(builder.structConst(entry_ty, &.{
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.nullConst(ptr_ty) catch return error.OutOfMemory,
-                builder.intConst(usize_ty, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-                builder.intConst(.i32, 0) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory);
+        for ([_][]const u8{ name, file }) |text| {
+            if (text.len == 0) continue;
+            const string = builder.string(text) catch return error.OutOfMemory;
+            const constant = builder.stringConst(string) catch return error.OutOfMemory;
+            data[data_len] = builder.metadataConstant(constant) catch return error.OutOfMemory;
+            data_len += 1;
         }
-
-        const table_ty = builder.arrayType(entries.items.len, entry_ty) catch return error.OutOfMemory;
-        const table_data = builder.addVariable(builder.strtabString("roc_default_backtrace_table_data") catch return error.OutOfMemory, table_ty, .default) catch return error.OutOfMemory;
-        table_data.ptrConst(builder).global.setLinkage(.internal, builder);
-        table_data.setMutability(.constant, builder);
-        table_data.setInitializer(builder.arrayConst(table_ty, entries.items) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
-
-        const table_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_table) catch return error.OutOfMemory, ptr_ty, .default) catch return error.OutOfMemory;
-        table_var.setMutability(.constant, builder);
-        table_var.setInitializer(table_data.toConst(builder), builder) catch return error.OutOfMemory;
-
-        const count_var = builder.addVariable(builder.strtabString(shim_symbols.roc_default_backtrace_count) catch return error.OutOfMemory, usize_ty, .default) catch return error.OutOfMemory;
-        count_var.setMutability(.constant, builder);
-        count_var.setInitializer(builder.intConst(usize_ty, self.proc_registry.count()) catch return error.OutOfMemory, builder) catch return error.OutOfMemory;
+        const section = builder.metadataString(proc_record.section_name) catch return error.OutOfMemory;
+        func.setPcSections(builder.metadataTuple(&.{
+            section.toMetadata(),
+            builder.metadataTuple(data[0..data_len]) catch return error.OutOfMemory,
+        }) catch return error.OutOfMemory, builder);
     }
 
     /// DIFile metadata for one source file table entry (interned by the
@@ -2068,19 +2040,11 @@ pub const MonoLlvmCodeGen = struct {
             try attrs_wip.addParamAttr(ret_param_index + 1, .readonly, builder);
             try attrs_wip.addParamAttr(ret_param_index + 1, .nocapture, builder);
         }
-        if (self.enable_default_platform_runtime or self.enable_default_platform_diagnostics) {
-            if (self.enable_default_platform_runtime) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                    .value = builder.string("all") catch return error.OutOfMemory,
-                } }, builder);
-            }
-            if (self.enable_default_platform_diagnostics) {
-                try attrs_wip.addFnAttr(.{ .string = .{
-                    .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
-                    .value = builder.string("true") catch return error.OutOfMemory,
-                } }, builder);
-            }
+        if (self.enable_default_platform_diagnostics) {
+            try attrs_wip.addFnAttr(.{ .string = .{
+                .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
+                .value = builder.string("true") catch return error.OutOfMemory,
+            } }, builder);
         }
         func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);
         try self.proc_registry.put(@backingInt(proc_id), func);
@@ -2717,12 +2681,6 @@ pub const MonoLlvmCodeGen = struct {
         func.setCallConv(self.fastCallConv(proc), builder);
         try self.addGeneratedFunctionAttrs(&attrs_wip);
         try self.addInliningAttrs(&attrs_wip, proc_id);
-        if (self.enable_default_platform_runtime) {
-            try attrs_wip.addFnAttr(.{ .string = .{
-                .kind = builder.string("frame-pointer") catch return error.OutOfMemory,
-                .value = builder.string("all") catch return error.OutOfMemory,
-            } }, builder);
-        }
         if (self.enable_default_platform_diagnostics) {
             try attrs_wip.addFnAttr(.{ .string = .{
                 .kind = builder.string("disable-tail-calls") catch return error.OutOfMemory,
@@ -2800,6 +2758,7 @@ pub const MonoLlvmCodeGen = struct {
         const builder = self.builder orelse return error.CompilationFailed;
         const packed_fn = self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast = self.fast_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
+        try self.attachProcRecord(packed_fn, proc_id, .adapter);
 
         const outer_wip = self.wip;
         defer self.wip = outer_wip;
@@ -2958,6 +2917,7 @@ pub const MonoLlvmCodeGen = struct {
         const fast_func: ?LlvmBuilder.Function.Index = if (fastAbiEligible(proc)) self.fast_registry.get(@backingInt(proc_id)) else null;
         const func = fast_func orelse self.proc_registry.get(@backingInt(proc_id)) orelse return error.CompilationFailed;
         const fast_sig: ?*const FastSignature = if (fast_func != null) self.fastSignatureOf(proc_id) else null;
+        try self.attachProcRecord(func, proc_id, .body);
 
         const outer_wip = self.wip;
         const outer_rc_scratch = self.rc_arg_scratch;
