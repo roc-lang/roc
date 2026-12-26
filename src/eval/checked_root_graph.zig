@@ -383,7 +383,7 @@ pub const Walker = struct {
                 };
                 return;
             },
-            .canonical, .requirement, .literal => {},
+            .canonical, .requirement, .literal, .omission => {},
         } else if (callee) |key| try self.walkTemplateEvidence(key);
         const module_key = self.modules[module].key.digest().bytes;
         const templates = self.modules[wrapper.module].checked_procedure_templates;
@@ -456,7 +456,9 @@ pub const Walker = struct {
     fn edgeCallee(self: *const Walker, module: u32, edge: checked.LiteralEdge) ?TemplateKey {
         const artifact = self.modules[module];
         return switch (edge) {
-            .literal => null,
+            // A construction's omission instantiates a default's scheme,
+            // which no template holds.
+            .literal, .omission => null,
             .canonical => |template| .{ .module = module, .template = template },
             .requirement => |requirement| .{ .module = module, .template = requirement.template },
             .node => |id| switch (artifact.static_dispatch_plans.evidenceNode(id).target.kind) {
@@ -656,6 +658,14 @@ pub const Walker = struct {
             },
             .requirement => |requirement| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), requirement.template)),
             .canonical => |template| try self.pushTemplate(artifact.checked_procedure_templates.templateRef(artifact.key.digest(), template)),
+            // A construction's omission instantiates the default's scheme:
+            // walk the default's own refs, in the module declaring it.
+            .omission => |omission| {
+                const default = artifact.checked_procedure_templates.omissionDefault(omission);
+                const declaring = self.modules[self.moduleOf(default.artifact) orelse return];
+                const refs = declaring.checked_procedure_templates.defaultScheme(default.expr_node).value_refs;
+                for (declaring.resolved_value_refs.template_refs.items()[refs.start..][0..refs.len]) |ref_id| try self.walkRef(declaring.resolved_value_refs.get(ref_id).ref);
+            },
         }
     }
 
