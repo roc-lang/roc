@@ -837,10 +837,20 @@ fn tokenText(self: *const Parser, token: Token.Idx) []const u8 {
 /// `var` (`$name`, or `_$name` for an unused one). This is a naming rule
 /// only: the parse continues as if the name were spelled normally.
 fn reportVarSpelledFieldName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    try self.reportVarSpelledName(token, .record_field_name_cannot_be_var);
+}
+
+/// Reports a method or module member name after `.` that is spelled like a
+/// `var`. The parse continues as if the name were spelled normally.
+fn reportVarSpelledDotName(self: *Parser, token: Token.Idx) std.mem.Allocator.Error!void {
+    try self.reportVarSpelledName(token, .dot_name_cannot_be_var);
+}
+
+fn reportVarSpelledName(self: *Parser, token: Token.Idx, tag: AST.Diagnostic.Tag) std.mem.Allocator.Error!void {
     const ident = self.tok_buf.resolveIdentifier(token) orelse return;
     const text = self.tok_buf.env.getIdent(ident);
     if (std.mem.startsWith(u8, text, "$") or std.mem.startsWith(u8, text, "_$")) {
-        try self.pushDiagnostic(.record_field_name_cannot_be_var, .{ .start = token, .end = token + 1 });
+        try self.pushDiagnostic(tag, .{ .start = token, .end = token + 1 });
     }
 }
 
@@ -2427,6 +2437,7 @@ fn parseSymbolMapEntryTokens(self: *Parser) std.mem.Allocator.Error!AST.SymbolMa
             return try self.pushMalformedAt(AST.SymbolMapEntry.Idx, .expected_symbol_map_function, start, self.pos);
         }
         func = self.pos;
+        try self.reportVarSpelledDotName(func);
         self.advance();
     } else if (self.peek() == .LowerIdent) {
         func = self.pos;
@@ -3456,6 +3467,7 @@ fn readQualificationChain(self: *Parser, mode: QualificationMode) std.mem.Alloca
             final_token = self.pos;
             is_upper = false;
             saw_lower_segment = true;
+            try self.reportVarSpelledDotName(final_token);
             self.advance();
         } else {
             break;
@@ -4281,6 +4293,7 @@ fn runExprStatementKernel(
                     const receiver = expr_finish_state.expr;
                     self.advance();
                     if (self.peek() == .NoSpaceOpenRound) {
+                        try self.reportVarSpelledDotName(s);
                         self.advance();
                         try expr_collections.enter(open_allocator, .{
                             .start = s,
@@ -6141,6 +6154,7 @@ fn runExprStatementKernel(
 
                 const name_tok = self.pos;
                 if (self.peek() == .NoSpaceDotLowerIdent or self.peek() == .DotLowerIdent) {
+                    try self.reportVarSpelledDotName(name_tok);
                     self.advance();
                 } else if (self.peek() == .NoSpaceDotUpperIdent or self.peek() == .DotUpperIdent) {
                     // A where alias reference. Its name is read as an

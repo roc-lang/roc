@@ -858,12 +858,13 @@ test "deep mixed field access chains stay flat and source-ordered" {
     try std.testing.expectEqual(.ident, std.meta.activeTag(ast.store.getExpr(path.receiver)));
     try std.testing.expectEqual(@as(usize, 3), ast.store.nodeCount());
 }
-test "dollar-prefixed record field names are rejected with a single diagnostic" {
+test "dollar-prefixed record field and dot names are rejected with a single diagnostic" {
     const gpa = std.testing.allocator;
 
     const Case = struct {
         source: []const u8,
         parse: *const fn (Allocator, *CommonEnv) Allocator.Error!*AST,
+        tag: AST.Diagnostic.Tag = .record_field_name_cannot_be_var,
     };
 
     for ([_]Case{
@@ -882,6 +883,10 @@ test "dollar-prefixed record field names are rejected with a single diagnostic" 
         .{ .source = "package [Foo] { $dep: \"../dep/main.roc\" }", .parse = header },
         .{ .source = "package [Foo] { _$dep: \"../dep/main.roc\" }", .parse = header },
         .{ .source = "platform \"pf\" requires {} exposes [] packages { $dep: \"../dep/main.roc\" } provides {} targets: {}", .parse = header },
+        .{ .source = "record.$method()", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "record._$method(1)", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "Foo.$value", .parse = expr, .tag = .dot_name_cannot_be_var },
+        .{ .source = "f : a -> a where [a.$method : a -> a]", .parse = statement, .tag = .dot_name_cannot_be_var },
     }) |case| {
         var env = try CommonEnv.init(gpa, case.source);
         defer env.deinit(gpa);
@@ -891,10 +896,7 @@ test "dollar-prefixed record field names are rejected with a single diagnostic" 
 
         try std.testing.expectEqual(@as(usize, 0), ast.tokenize_diagnostics.items.len);
         try std.testing.expectEqual(@as(usize, 1), ast.parse_diagnostics.items.len);
-        try std.testing.expectEqual(
-            AST.Diagnostic.Tag.record_field_name_cannot_be_var,
-            ast.parse_diagnostics.items[0].tag,
-        );
+        try std.testing.expectEqual(case.tag, ast.parse_diagnostics.items[0].tag);
     }
 }
 
