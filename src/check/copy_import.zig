@@ -38,6 +38,84 @@ const NominalType = types_mod.NominalType;
 /// destination roots and memoizes every newly copied root in the same map.
 const VarMapping = @import("collections").EpochMap(Var, Var);
 
+/// The names a source type store refers to: its identifiers, and the content
+/// identities its nominal types and aliases name their modules by.
+pub const SourceNames = struct {
+    idents: *const base.Ident.Store,
+    identities: *const base.SerialStringInterner,
+    /// One display identifier per identity.
+    identity_displays: []const base.Ident.Idx,
+    /// The identity of the module that owns the store.
+    self_identity: @import("collections").OptionalId(base.ModuleIdentity.Idx),
+
+    pub fn of(env: *const ModuleEnv) SourceNames {
+        return .{
+            .idents = env.getIdentStoreConst(),
+            .identities = &env.module_identities,
+            .identity_displays = env.module_identity_displays.items(),
+            .self_identity = env.self_module_identity,
+        };
+    }
+
+    pub fn ofView(view: can.ModuleView) SourceNames {
+        return if (view.interface) |interface| .ofInterface(interface) else .of(view.env);
+    }
+
+    pub fn ofInterface(interface: *const can.ModuleInterface) SourceNames {
+        return .{
+            .idents = &interface.idents,
+            .identities = &interface.identities,
+            .identity_displays = interface.identity_displays.items(),
+            .self_identity = interface.self_identity,
+        };
+    }
+
+    pub fn identityHash(self: SourceNames, identity: base.ModuleIdentity.Idx) *const base.ModuleIdentity.Hash {
+        const bytes = self.identities.getText(@backingInt(identity));
+        std.debug.assert(bytes.len == @sizeOf(base.ModuleIdentity.Hash));
+        return @ptrCast(bytes.ptr);
+    }
+};
+
+/// The name tables a copy adds to as it writes types into a destination store.
+pub const DestNames = struct {
+    /// Allocates every table's growth.
+    gpa: std.mem.Allocator,
+    idents: *base.Ident.Store,
+    identities: *base.SerialStringInterner,
+    identity_displays: *@import("collections").SafeList(base.Ident.Idx),
+
+    pub fn of(env: *ModuleEnv) DestNames {
+        return .{
+            .gpa = env.gpa,
+            .idents = env.getIdentStore(),
+            .identities = &env.module_identities,
+            .identity_displays = &env.module_identity_displays,
+        };
+    }
+
+    pub fn ofInterface(interface: *can.ModuleInterface, gpa: std.mem.Allocator) DestNames {
+        return .{
+            .gpa = gpa,
+            .idents = &interface.idents,
+            .identities = &interface.identities,
+            .identity_displays = &interface.identity_displays,
+        };
+    }
+
+    pub fn internIdentity(
+        self: DestNames,
+        hash: *const base.ModuleIdentity.Hash,
+        display: base.Ident.Idx,
+    ) std.mem.Allocator.Error!base.ModuleIdentity.Idx {
+        try self.identity_displays.ensureUnusedCapacity(self.gpa, 1);
+        const id = try self.identities.insert(self.gpa, hash);
+        if (id == self.identity_displays.len()) _ = self.identity_displays.appendAssumeCapacity(display);
+        std.debug.assert(self.identity_displays.len() == self.identities.count());
+        return @fromBackingInt(id);
+    }
+};
+
 /// Explicit source declaration identity for alias substitutions performed
 /// while copying a type graph between module stores.
 pub const AliasSource = struct {
@@ -74,8 +152,10 @@ const CopyContext = struct {
     dest_store: *TypesStore,
     var_mapping: *VarMapping,
     alias_source_mapping: ?*const AliasSourceMapping,
-    source_env: *const ModuleEnv,
-    dest_env: *ModuleEnv,
+    /// The destination's finished types, when copies of one share it.
+    finished: ?*FinishedTypes,
+    source_names: SourceNames,
+    dest_names: DestNames,
     allocator: std.mem.Allocator,
     scratch: CopyScratch = .{},
 
@@ -84,29 +164,29 @@ const CopyContext = struct {
     }
 
     fn sourceIdents(self: *const CopyContext) *const base.Ident.Store {
-        return self.source_env.getIdentStoreConst();
+        return self.source_names.idents;
     }
 
     fn copyIdent(self: *const CopyContext, source_ident: base.Ident.Idx) std.mem.Allocator.Error!base.Ident.Idx {
         const text = self.sourceIdents().getText(source_ident);
         const source_ident_value = base.Ident.for_text(text);
-        const dest_idents = self.dest_env.getIdentStore();
+        const dest_idents = self.dest_names.idents;
         if (dest_idents.lookup(source_ident_value)) |existing| return existing;
-        return try dest_idents.insert(self.allocator, source_ident_value);
+        return try dest_idents.insert(self.dest_names.gpa, source_ident_value);
     }
 
     /// Rebase an env-local module identity index from the source env's
     /// identity table into the destination env's table via the 32-byte
     /// content identity hash.
     fn copyOriginModule(self: *const CopyContext, source_origin: base.ModuleIdentity.Idx) std.mem.Allocator.Error!base.ModuleIdentity.Idx {
-        const hash = self.source_env.moduleIdentityHash(source_origin);
-        if (self.dest_env.lookupModuleIdentity(hash)) |existing| return existing;
-        const source_display = self.source_env.moduleIdentityDisplayIdent(source_origin);
+        const hash = self.source_names.identityHash(source_origin);
+        if (self.dest_names.identities.lookup(hash)) |existing| return @fromBackingInt(existing);
+        const source_display = self.source_names.identity_displays[@backingInt(source_origin)];
         const display = if (source_display.isNone())
             base.Ident.Idx.NONE
         else
             try self.copyIdent(source_display);
-        return try self.dest_env.internModuleIdentity(hash, display);
+        return try self.dest_names.internIdentity(hash, display);
     }
 };
 
@@ -114,6 +194,8 @@ const CopyContext = struct {
 /// fill once its children are copied, and the descriptor flag carried over
 /// from the source var.
 const Fill = struct {
+    /// The representative of the class being copied.
+    source: Var,
     placeholder: Var,
     nominal_backing_structure: bool,
     /// A tag row a host-boundary annotation wrote is the same host row in
@@ -134,6 +216,181 @@ const Fill = struct {
     /// from a row in every module (design.md "Non-Exhaustive Nominal Tag
     /// Unions").
     unlisted_tags_tail: bool,
+
+    /// Whether the class still records a decision a use of its type can make.
+    fn isUndecided(self: Fill) bool {
+        return self.uncommitted_record_tail or self.uncommitted_copy or self.record_pattern_tail or
+            self.compared_plain or self.uncommitted_tag_tail or self.requires_tag_row or
+            self.requires_record_row or self.unlisted_tags_tail;
+    }
+};
+
+/// The finished types of a destination store, so copies of one type share it
+/// (design.md "Publishing An Interface Early").
+///
+/// A finished type reaches no variable, no error, no undecided effect and no
+/// row a use can still decide, so nothing can change it and equal ones are
+/// interchangeable. Only a type with parts is shared. A row's end, a function
+/// and a type that is just a name each stay the class they are in the source:
+/// a relation can mark or reject such a class, which says something about the
+/// positions that share it only.
+pub const FinishedTypes = struct {
+    /// The shape number of each finished variable: equal exactly when their
+    /// types are.
+    shapes: std.AutoHashMapUnmanaged(Var, u32) = .empty,
+    /// Each shape by its description.
+    by_description: std.HashMapUnmanaged(Description, Shape, DescriptionContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The descriptions of every shape, then the one being written.
+    descriptions: std.ArrayList(u32) = .empty,
+    gpa: std.mem.Allocator,
+
+    /// Where a description lies in `descriptions`.
+    const Description = struct { start: u32, len: u32 };
+
+    const DescriptionContext = struct {
+        words: []const u32,
+
+        fn of(self: DescriptionContext, description: Description) []const u32 {
+            return self.words[description.start..][0..description.len];
+        }
+
+        pub fn hash(self: DescriptionContext, description: Description) u64 {
+            return std.hash.Wyhash.hash(0, @ptrCast(self.of(description)));
+        }
+
+        pub fn eql(self: DescriptionContext, a: Description, b: Description) bool {
+            if (a.len != b.len) return false;
+            for (self.of(a), self.of(b)) |left, right| if (left != right) return false;
+            return true;
+        }
+    };
+
+    const Shape = struct {
+        number: u32,
+        first: Var,
+        /// Whether copies of the type share its first one.
+        shared: bool,
+    };
+
+    pub fn init(gpa: std.mem.Allocator) FinishedTypes {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *FinishedTypes) void {
+        self.shapes.deinit(self.gpa);
+        self.by_description.deinit(self.gpa);
+        self.descriptions.deinit(self.gpa);
+    }
+
+    /// Record that `fill`'s placeholder is about to hold `content`. Returns
+    /// the variable already holding the same type, when copies share it.
+    fn record(self: *FinishedTypes, store: *const TypesStore, fill: Fill, content: Content) std.mem.Allocator.Error!?Var {
+        const start = self.descriptions.items.len;
+        var described = false;
+        defer if (!described) self.descriptions.shrinkRetainingCapacity(start);
+        const shared = (try self.describe(store, fill, content)) orelse return null;
+        try self.shapes.ensureUnusedCapacity(self.gpa, 1);
+        const description = Description{ .start = @intCast(start), .len = @intCast(self.descriptions.items.len - start) };
+        const entry = try self.by_description.getOrPutContext(self.gpa, description, .{ .words = self.descriptions.items });
+        if (!entry.found_existing) {
+            described = true;
+            entry.value_ptr.* = .{ .number = self.by_description.count(), .first = fill.placeholder, .shared = shared };
+        } else if (entry.value_ptr.shared) return entry.value_ptr.first;
+        self.shapes.putAssumeCapacity(fill.placeholder, entry.value_ptr.number);
+        return null;
+    }
+
+    /// Append a finished type's description to `descriptions`, naming its parts by shape
+    /// number, and return whether copies share it. Null when it is not
+    /// finished.
+    fn describe(self: *FinishedTypes, store: *const TypesStore, fill: Fill, content: Content) std.mem.Allocator.Error!?bool {
+        if (fill.isUndecided()) return null;
+        const flags = @as(u32, @intFromBool(fill.nominal_backing_structure)) |
+            @as(u32, @intFromBool(fill.host_fixed_row)) << 1 |
+            @as(u32, @intFromBool(fill.annotation_tag_union)) << 2;
+        try self.words(&.{ @backingInt(std.meta.activeTag(content)), flags });
+        switch (content) {
+            .flex, .rigid, .err => return null,
+            .field_presence => |presence| {
+                try self.words(&.{@backingInt(std.meta.activeTag(presence))});
+                switch (presence) {
+                    .required, .optional => {},
+                    .defaulted => |id| try self.words(&.{ @backingInt(id.origin_module), @bitCast(id.expr_node) }),
+                }
+                return false;
+            },
+            .alias => |alias| {
+                const args = store.sliceAliasAllArgs(alias);
+                try self.words(&.{ @bitCast(alias.ident.ident_idx), @backingInt(alias.origin_module), @bitCast(alias.source_decl), alias.source_arg_count, @intCast(args.len) });
+                if (!try self.parts(args)) return null;
+                const backing = store.getAliasBackingVar(alias);
+                if (!try self.parts(&.{backing})) return null;
+                return sharesCopies(store, backing);
+            },
+            .structure => |flat| {
+                try self.words(&.{@backingInt(std.meta.activeTag(flat))});
+                switch (flat) {
+                    .empty_record, .empty_tag_union => return false,
+                    .fn_unbound => return null,
+                    .fn_pure, .fn_effectful => |func| {
+                        if (func.effect_deps.len() != 0) return null;
+                        const args = store.sliceVars(func.args);
+                        try self.words(&.{@intCast(args.len)});
+                        return if (try self.parts(args) and try self.parts(&.{func.ret})) false else null;
+                    },
+                    .tuple => |tuple| return if (try self.parts(store.sliceVars(tuple.elems))) true else null,
+                    .nominal_type => |nominal| {
+                        const args = store.sliceNominalArgs(nominal);
+                        try self.words(&.{ @bitCast(nominal.ident.ident_idx), @backingInt(nominal.origin_module), @bitCast(nominal.source) });
+                        return if (try self.parts(args)) args.len != 0 else null;
+                    },
+                    .record => |record_type| {
+                        for (0..record_type.fields.len()) |index| {
+                            const field = store.record_fields.get(@fromBackingInt(@intCast(@backingInt(record_type.fields.start) + index)));
+                            const presence = field.presence.presenceVar();
+                            try self.words(&.{ @bitCast(field.name), @intFromBool(presence != null) });
+                            if (!try self.parts(&.{field.presence.typeVar()})) return null;
+                            if (presence) |presence_var| if (!try self.parts(&.{presence_var})) return null;
+                        }
+                        return if (try self.parts(&.{record_type.ext})) true else null;
+                    },
+                    .tag_union => |tag_union| {
+                        for (0..tag_union.tags.len()) |index| {
+                            const tag = store.tags.get(@fromBackingInt(@intCast(@backingInt(tag_union.tags.start) + index)));
+                            try self.words(&.{ @bitCast(tag.name), @intCast(tag.args.len()) });
+                            if (!try self.parts(store.sliceVars(tag.args))) return null;
+                        }
+                        return if (try self.parts(&.{tag_union.ext})) true else null;
+                    },
+                }
+            },
+        }
+    }
+
+    /// Whether an alias of `backing`, a finished type, is shared: when what it
+    /// names is.
+    fn sharesCopies(store: *const TypesStore, backing: Var) bool {
+        var current = backing;
+        while (true) switch (store.resolveVar(current).desc.content) {
+            .alias => |alias| current = store.getAliasBackingVar(alias),
+            .structure => |flat| return switch (flat) {
+                .record, .tag_union, .tuple => true,
+                .nominal_type => |nominal| store.sliceNominalArgs(nominal).len != 0,
+                .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => false,
+            },
+            .flex, .rigid, .field_presence, .err => base.invariant("a finished alias names a type", .{}),
+        };
+    }
+
+    fn words(self: *FinishedTypes, values: []const u32) std.mem.Allocator.Error!void {
+        try self.descriptions.appendSlice(self.gpa, values);
+    }
+
+    /// Append each part's shape number. False when one is not finished.
+    fn parts(self: *FinishedTypes, vars: []const Var) std.mem.Allocator.Error!bool {
+        for (vars) |part| try self.words(&.{self.shapes.get(part) orelse return false});
+        return true;
+    }
 };
 
 const IdentityResult = enum { flex, rigid };
@@ -276,7 +533,8 @@ const TagUnionFrame = struct {
 /// Unmapped source roots receive fresh destination variables. Roots already in
 /// `var_mapping` are exact substitutions and are reused without copying. When
 /// `alias_source_mapping` is present, every alias carrying a matching explicit
-/// declaration identity resolves directly to that destination root.
+/// declaration identity resolves directly to that destination root. When
+/// `finished` is present, equal finished types share one copy.
 ///
 /// Imported identifiers are interned directly into the destination module's
 /// authoritative identifier store so all copied types in that module reference
@@ -291,8 +549,9 @@ pub fn copyVar(
     source_var: Var,
     var_mapping: *VarMapping,
     alias_source_mapping: ?*const AliasSourceMapping,
-    source_env: *const ModuleEnv,
-    dest_env: *ModuleEnv,
+    finished: ?*FinishedTypes,
+    source_names: SourceNames,
+    dest_names: DestNames,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!Var {
     var ctx = CopyContext{
@@ -300,8 +559,9 @@ pub fn copyVar(
         .dest_store = dest_store,
         .var_mapping = var_mapping,
         .alias_source_mapping = alias_source_mapping,
-        .source_env = source_env,
-        .dest_env = dest_env,
+        .finished = finished,
+        .source_names = source_names,
+        .dest_names = dest_names,
         .allocator = allocator,
     };
     defer ctx.deinit();
@@ -386,6 +646,7 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
     try ctx.var_mapping.put(resolved.var_, placeholder_var);
 
     const fill = Fill{
+        .source = resolved.var_,
         .placeholder = placeholder_var,
         .nominal_backing_structure = resolved.desc.flags.nominal_backing_structure,
         .host_fixed_row = resolved.desc.flags.host_fixed_row,
@@ -555,6 +816,12 @@ fn pushFunc(
 }
 
 fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocator.Error!void {
+    if (ctx.finished) |finished| if (try finished.record(ctx.dest_store, fill, content)) |existing| {
+        // Every part is finished, so none of them names the placeholder.
+        try ctx.var_mapping.put(fill.source, existing);
+        try ctx.scratch.values.append(ctx.allocator, existing);
+        return;
+    };
     try ctx.dest_store.dangerousSetVarDesc(fill.placeholder, .{
         .content = content,
         .rank = types_mod.Rank.generalized,
@@ -1044,21 +1311,22 @@ fn ensureNominalDeclCopied(
 }
 
 /// Ensure the destination store has a declaration-table entry for the nominal
-/// declaration at `statement` in the source module env, keyed under the source
-/// module's own identity rebased into the destination env. No-op when the
-/// source store has no entry for that statement (e.g. an alias declaration) or
-/// when the destination already has one.
+/// declaration at each of `statements` in the source module env, keyed under
+/// the source module's own identity rebased into the destination env. A
+/// statement the source store has no entry for (e.g. an alias declaration), or
+/// the destination already has one for, copies nothing.
 ///
 /// Newly created destination vars are recorded in `var_mapping`; the caller
 /// owns follow-up bookkeeping for them (regions, worklists), exactly as with
 /// `copyVar`.
-pub fn ensureNominalDeclForStatement(
+pub fn ensureNominalDeclsForStatements(
     source_store: *const TypesStore,
     dest_store: *TypesStore,
-    statement: u32,
+    statements: []const u32,
     var_mapping: *VarMapping,
-    source_env: *const ModuleEnv,
-    dest_env: *ModuleEnv,
+    finished: ?*FinishedTypes,
+    source_names: SourceNames,
+    dest_names: DestNames,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!void {
     var ctx = CopyContext{
@@ -1066,20 +1334,24 @@ pub fn ensureNominalDeclForStatement(
         .dest_store = dest_store,
         .var_mapping = var_mapping,
         .alias_source_mapping = null,
-        .source_env = source_env,
-        .dest_env = dest_env,
+        .finished = finished,
+        .source_names = source_names,
+        .dest_names = dest_names,
         .allocator = allocator,
     };
     defer ctx.deinit();
 
-    const source_origin = source_env.selfModuleIdentity();
-    const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse return;
-    const translated_origin = try ctx.copyOriginModule(source_origin);
-    if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) return;
+    const source_origin = source_names.self_identity.get() orelse
+        base.invariant("types are imported from a module whose content identity is final", .{});
+    for (statements) |statement| {
+        const source_decl_idx = source_store.lookupNominalDeclByKey(source_origin, statement) orelse continue;
+        const translated_origin = try ctx.copyOriginModule(source_origin);
+        if (dest_store.lookupNominalDeclByKey(translated_origin, statement) != null) continue;
 
-    const frames_base = ctx.scratch.frames.items.len;
-    try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
-    try drive(&ctx, frames_base);
+        const frames_base = ctx.scratch.frames.items.len;
+        try pushNominalDeclEntry(&ctx, source_store.getNominalDecl(source_decl_idx), translated_origin);
+        try drive(&ctx, frames_base);
+    }
 }
 
 /// Reserve one declaration-table entry (formals + backing template) in the
@@ -1141,6 +1413,43 @@ test "copy_import copies a spine deeper than any native-stack budget" {
     var mapping = VarMapping.init(allocator);
     defer mapping.deinit();
 
-    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, &source_env, &dest_env, allocator);
+    const copied = try copyVar(&source_store, &dest_store, current, &mapping, null, null, .of(&source_env), .of(&dest_env), allocator);
     try std.testing.expect(dest_store.resolveVar(copied).desc.content == .structure);
+}
+
+test "copy_import shares equal finished types and keeps every other class apart" {
+    const allocator = std.testing.allocator;
+    var source_env = try ModuleEnv.init(allocator, "");
+    defer source_env.deinit();
+    var dest_env = try ModuleEnv.init(allocator, "");
+    defer dest_env.deinit();
+    var source_store = try TypesStore.initCapacity(allocator, 32, 8);
+    defer source_store.deinit();
+    var dest_store = try TypesStore.initCapacity(allocator, 32, 8);
+    defer dest_store.deinit();
+    var mapping = VarMapping.init(allocator);
+    defer mapping.deinit();
+    var finished = FinishedTypes.init(allocator);
+    defer finished.deinit();
+
+    const Part = enum { finished, variable };
+    var copies: [2][2]Var = undefined;
+    for ([_]Part{ .finished, .variable }, &copies) |part, *pair| {
+        for (pair) |*copied| {
+            const element = switch (part) {
+                .finished => try source_store.freshFromContent(.{ .structure = .empty_record }),
+                .variable => try source_store.fresh(),
+            };
+            const elems = try source_store.appendVars(&.{ element, try source_store.freshFromContent(.{ .structure = .empty_tag_union }) });
+            const tuple = try source_store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = elems } } });
+            copied.* = try copyVar(&source_store, &dest_store, tuple, &mapping, null, &finished, .of(&source_env), .of(&dest_env), allocator);
+        }
+    }
+    try std.testing.expectEqual(copies[0][0], copies[0][1]);
+    try std.testing.expect(copies[1][0] != copies[1][1]);
+
+    // A type without parts is one class per position, even inside equal types.
+    const first = dest_store.sliceVars(dest_store.resolveVar(copies[1][0]).desc.content.structure.tuple.elems)[1];
+    const second = dest_store.sliceVars(dest_store.resolveVar(copies[1][1]).desc.content.structure.tuple.elems)[1];
+    try std.testing.expect(first != second);
 }
