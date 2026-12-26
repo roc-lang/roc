@@ -266,7 +266,8 @@ pub const TypeWriter = struct {
         var state_digester = Digester.init(allocator, store, env);
         state_digester.retain = true;
         state_digester.adapter.setDispatchStateMode(true);
-        state_digester.adapter.parts_read = .init(allocator);
+        state_digester.adapter.parts_read = .{ .known = .init(allocator) };
+        state_digester.engine.trackDependents();
         return .{
             .digester = Digester.init(allocator, store, env),
             .mode_digester = Digester.init(allocator, store, env),
@@ -360,7 +361,7 @@ pub const TypeWriter = struct {
         if (!self.state_digester.adapter.store.classLogReadable()) return try self.freshDispatchStateKey(var_);
         if (!try self.confirmStateKeys()) {
             self.state_digester.engine.reset();
-            self.state_digester.adapter.parts_read.?.clearRetainingCapacity();
+            self.state_digester.adapter.parts_read.?.known.clearRetainingCapacity();
             self.state_log.catchUp(self.state_digester.adapter.store);
         }
         const key = (try self.state_digester.info(var_)).key;
@@ -371,17 +372,21 @@ pub const TypeWriter = struct {
         return key;
     }
 
-    /// Whether every class the state keys are built on still denotes what it
-    /// did.
+    /// Take the logged changes into account, forgetting the nodes whose state
+    /// keys they change. Returns false when every key has to go.
     fn confirmStateKeys(self: *TypeWriter) Allocator.Error!bool {
         const adapter = &self.state_digester.adapter;
-        errdefer self.state_digester.engine.reset();
+        const engine = &self.state_digester.engine;
+        errdefer engine.reset();
         while (true) switch (self.state_log.next(adapter.store)) {
             .current => return true,
             .stale => return false,
             .changed => |changed| {
-                if (adapter.parts_read.?.contains(changed) and !adapter.store.endsRow(changed)) return false;
-                const stands = try self.state_digester.engine.confirm(adapter, @backingInt(changed));
+                const node = @backingInt(changed);
+                if (adapter.parts_read.?.known.contains(changed) and !adapter.store.endsRow(changed)) {
+                    if (!try engine.forgetDependents(node)) return false;
+                }
+                const stands = try engine.confirm(adapter, node);
                 // Only a request reports a row that repeats a label, for the
                 // types it asks about.
                 if (adapter.duplicate_row != null) {
@@ -604,7 +609,7 @@ const SourceAdapter = struct {
     /// When set, collects the classes a description reads without listing them
     /// as children: the rows a row continues through, and settled field
     /// presences.
-    parts_read: ?collections.EpochBitSet(Var, .unlisted) = null,
+    parts_read: ?PartsRead = null,
     rank_scratch: base.TextRankCache,
     fields: std.ArrayList(RecordFieldForKey) = .empty,
     tags: std.ArrayList(TagForKey) = .empty,
@@ -636,7 +641,23 @@ const SourceAdapter = struct {
         self.field_sort_scratch.deinit(self.allocator);
         self.tag_sort_scratch.deinit(self.allocator);
         self.ext_seen.deinit();
-        if (self.parts_read) |*parts| parts.deinit();
+        if (self.parts_read) |*parts| {
+            parts.known.deinit();
+            parts.latest.deinit(self.allocator);
+        }
+    }
+
+    const PartsRead = struct {
+        /// Every class a description has read.
+        known: collections.EpochBitSet(Var, .unlisted),
+        /// Those the latest description read.
+        latest: std.ArrayListUnmanaged(u32) = .empty,
+    };
+
+    /// The parts the latest description took in without listing them as
+    /// children.
+    pub fn partsRead(self: *const SourceAdapter) []const u32 {
+        return self.parts_read.?.latest.items;
     }
 
     pub fn resolve(self: *SourceAdapter, node: u32) u32 {
@@ -657,6 +678,7 @@ const SourceAdapter = struct {
     }
 
     pub fn describe(self: *SourceAdapter, node: u32, sink: *type_key_engine.Sink) Allocator.Error!type_key_engine.NodeKind {
+        if (self.parts_read) |*parts| parts.latest.clearRetainingCapacity();
         const var_: Var = @fromBackingInt(@intCast(node));
         const resolved = self.store.resolveVar(var_);
         if (self.err_by_var and resolved.desc.content == .err) {
@@ -851,10 +873,13 @@ const SourceAdapter = struct {
         return tail;
     }
 
-    /// Note a part a row's description takes in without listing it as a child.
+    /// Note a part a description takes in without listing it as a child.
     /// A tail that is neither a further row nor empty is a child.
     fn noteRowPart(self: *SourceAdapter, part: Var) Allocator.Error!void {
-        if (self.parts_read) |*parts| try parts.insert(part);
+        if (self.parts_read) |*parts| {
+            try parts.known.insert(part);
+            try parts.latest.append(self.allocator, @backingInt(part));
+        }
     }
 
     fn appendRecordFields(self: *SourceAdapter, range: types.RecordField.SafeMultiList.Range) Allocator.Error!void {
@@ -943,7 +968,7 @@ const SourceAdapter = struct {
                 .unknown => |unknown| blk: {
                     const presence_class = self.store.resolveVar(unknown.presence);
                     if (presence_class.desc.content != .flex) {
-                        if (self.parts_read) |*parts| try parts.insert(presence_class.var_);
+                        try self.noteRowPart(presence_class.var_);
                     }
                     switch (presence_class.desc.content) {
                         .field_presence => |presence| switch (presence) {

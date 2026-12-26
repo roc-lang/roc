@@ -187,8 +187,15 @@ const ClassWatch = struct {
     limit: u32 = 0,
     /// How many class logs are open.
     logs_open: u32 = 0,
+    /// Variables below this index are older than the innermost open rank
+    /// notes (`Store.beginRankNotes`); 0 while none are open.
+    noted_before: u32 = 0,
+    /// Whether a merge has anything to note: a class log or rank notes are
+    /// open.
+    merges_noted: bool = false,
 
     fn updateLimit(self: *ClassWatch) void {
+        self.merges_noted = self.logs_open != 0 or self.noted_before != 0;
         self.limit = if (self.logs_open != 0)
             std.math.maxInt(u32)
         else if (self.stale) 0 else @intCast(self.watched.bit_length);
@@ -276,6 +283,26 @@ pub const ClassLogReader = struct {
     }
 };
 
+/// A class that took part in a merge, and the rank it had before.
+pub const MergedRank = struct {
+    var_: Var,
+    rank: Rank,
+
+    /// Whether `a`'s rank is the lower one.
+    pub fn lowerRankFirst(_: void, a: MergedRank, b: MergedRank) bool {
+        return @backingInt(a.rank) < @backingInt(b.rank);
+    }
+};
+
+/// Open rank notes (`Store.beginRankNotes`).
+pub const RankNotes = struct {
+    /// Where they start in `Store.merged_ranks`.
+    start: usize,
+    /// The first variable made since they were opened.
+    first_new: u32,
+    outer_before: u32,
+};
+
 /// Descriptors a scan recorded as settled: the content reachable from each
 /// one has been found to need no further work by that scan. Every descriptor
 /// reachable from a settled one is settled too, so the set stays exact as long
@@ -306,36 +333,6 @@ const SettledDescs = struct {
     fn clear(self: *SettledDescs) void {
         for (self.list.items) |index| self.bits.unset(index);
         self.list.clearRetainingCapacity();
-    }
-
-    /// What a merge of two classes needs to know about this set before it
-    /// writes anything (see `Store.unionRows`).
-    const Merge = struct {
-        before: usize,
-        a_settled: bool,
-        b_settled: bool,
-    };
-
-    /// Note a merge that will give `a`'s and `b`'s vars content `a_kept` or
-    /// `b_kept` says is each side's own. A settled side whose content
-    /// changes clears the set.
-    inline fn beginMerge(self: *SettledDescs, a: DescStore.Idx, b: DescStore.Idx, a_kept: bool) Merge {
-        if (self.list.items.len == 0) return .{ .before = 0, .a_settled = false, .b_settled = false };
-        const merge: Merge = .{ .before = self.list.items.len, .a_settled = self.contains(a), .b_settled = self.contains(b) };
-        if (merge.a_settled and !a_kept) {
-            self.clear();
-            return .{ .before = 0, .a_settled = merge.a_settled, .b_settled = merge.b_settled };
-        }
-        return merge;
-    }
-
-    /// After the merge: when nothing cleared the set and a settled side kept
-    /// its content, the merged class `merged` is settled.
-    inline fn finishMerge(self: *SettledDescs, gpa: Allocator, merge: Merge, merged: DescStore.Idx, a_kept: bool, b_kept: bool) Allocator.Error!void {
-        const nothing_changed = self.list.items.len == merge.before and merge.before != 0;
-        if (nothing_changed and ((merge.a_settled and a_kept) or (merge.b_settled and b_kept))) {
-            try self.insert(gpa, merged);
-        }
     }
 };
 
@@ -641,6 +638,11 @@ pub const Store = struct {
     /// Which other occurrences the class kept is not recorded, so a reader
     /// that sees this change reads the types afresh.
     class_log_detachments: u64 = 0,
+
+    /// While rank notes are open (`beginRankNotes`), every live class older
+    /// than them that took part in a merge, with the rank it had before. A
+    /// discarded probe takes back what it noted.
+    merged_ranks: std.ArrayListUnmanaged(MergedRank) = .empty,
 
     /// Descriptors a scan recorded as settled (see `SettledDescs`).
     /// Runtime-only: never serialized, cloned, or relocated.
@@ -1670,6 +1672,8 @@ pub const Store = struct {
         self.class_watch = .{};
         self.class_log.deinit(self.gpa);
         self.class_log = .empty;
+        self.merged_ranks.deinit(self.gpa);
+        self.merged_ranks = .empty;
         self.settled_descs.deinit(self.gpa);
         self.settled_descs = .{};
         self.function_free_descs.deinit(self.gpa);
@@ -1804,6 +1808,7 @@ pub const Store = struct {
         pattern_only_tag_copies_len: usize,
         frozen_anchors_count: usize,
         class_log_len: usize,
+        merged_ranks_len: usize,
     };
 
     /// Full store copy a test compares the store against (`TestCopy`).
@@ -1860,6 +1865,7 @@ pub const Store = struct {
             .pattern_only_tag_copies_len = self.pattern_only_tag_copies.items.len,
             .frozen_anchors_count = self.frozen_anchors.count(),
             .class_log_len = self.class_log.items.len,
+            .merged_ranks_len = self.merged_ranks.items.len,
         };
     }
 
@@ -1932,6 +1938,7 @@ pub const Store = struct {
         self.static_dispatch_relation_merges.shrinkRetainingCapacity(mark.static_dispatch_relation_merges_len);
         self.pattern_only_tag_copies.shrinkRetainingCapacity(mark.pattern_only_tag_copies_len);
         self.class_log.shrinkRetainingCapacity(mark.class_log_len);
+        self.merged_ranks.shrinkRetainingCapacity(mark.merged_ranks_len);
 
         // The merges are undone, so nothing they orphaned is dead.
         self.pending_free_descs.clearRetainingCapacity();
@@ -2225,6 +2232,52 @@ pub const Store = struct {
         if (self.class_watch.logs_open == 0) {
             self.class_log.clearRetainingCapacity();
             self.class_log_epoch += 1;
+        }
+    }
+
+    /// Note, from here until the matching `endRankNotes`, each live class that
+    /// exists now and takes part in a merge. Notes nest: what is noted while
+    /// inner ones are open is noted for the outer ones too.
+    pub fn beginRankNotes(self: *Self) RankNotes {
+        const notes: RankNotes = .{
+            .start = self.merged_ranks.items.len,
+            .first_new = @intCast(self.len()),
+            .outer_before = self.class_watch.noted_before,
+        };
+        self.class_watch.noted_before = notes.first_new;
+        self.class_watch.updateLimit();
+        return notes;
+    }
+
+    pub fn endRankNotes(self: *Self, notes: RankNotes) void {
+        self.class_watch.noted_before = notes.outer_before;
+        self.class_watch.updateLimit();
+        if (notes.outer_before == 0) self.merged_ranks.shrinkRetainingCapacity(notes.start);
+    }
+
+    /// Note a merge into `b`'s class before it happens, for the class log and
+    /// for rank notes. Relinking `a` logs its class; `b` can keep its slot and
+    /// its kind while its rank and its constraints change.
+    noinline fn noteMerge(self: *Self, a: StorageRoot, a_word: Desc.Word, b: StorageRoot, b_word: Desc.Word) Allocator.Error!void {
+        if (self.class_watch.logs_open != 0) try self.logClass(b.desc_idx);
+        try self.noteMergedRank(a, a_word);
+        try self.noteMergedRank(b, b_word);
+    }
+
+    fn noteMergedRank(self: *Self, class: StorageRoot, word: Desc.Word) Allocator.Error!void {
+        // A frozen class is ground, so nothing quantifies it.
+        if (word.rank == .generalized or word.flags().frozen) return;
+        if (@backingInt(class.meta.checked_var) >= self.class_watch.noted_before) return;
+        try self.merged_ranks.append(self.gpa, .{ .var_ = class.meta.checked_var, .rank = word.rank });
+    }
+
+    /// Note, for rank notes, two classes about to share the lower of their
+    /// ranks without a merge.
+    pub fn noteRankMerge(self: *Self, a: Var, b: Var) Allocator.Error!void {
+        if (self.class_watch.noted_before == 0) return;
+        for ([_]Var{ a, b }) |var_| {
+            const class = self.findStorageRoot(var_);
+            try self.noteMergedRank(class, self.descs.getWord(class.desc_idx));
         }
     }
 
@@ -5252,9 +5305,7 @@ pub const Store = struct {
             self.ground_epoch +%= 1;
         }
 
-        // `b_data` can keep its slot and its kind while its rank and its
-        // constraints change. Relinking `a_data` logs its class.
-        if (self.class_watch.logs_open != 0) try self.logClass(b_data.desc_idx);
+        if (self.class_watch.merges_noted) try self.noteMerge(a_data, a_word, b_data, b_word);
 
         if (a_data.storage_var == b_data.storage_var) {
             try self.setDescRow(family, a_data.desc_idx, merged_row);
@@ -5264,11 +5315,16 @@ pub const Store = struct {
         // a's vars come to see the merged descriptor. When its content is
         // what a settled side already had, that side's settledness carries
         // over to the merged class; otherwise a settled side has changed.
-        const a_kept = DescStore.sameContent(self.descs.getRow(a_data.desc_idx), merged_row);
-        const b_kept = DescStore.sameContent(self.descs.getRow(b_data.desc_idx), merged_row);
-        const settled_merge = self.settled_descs.beginMerge(a_data.desc_idx, b_data.desc_idx, a_kept);
+        // Few classes are recorded, and only a recorded side asks whether its
+        // content stays.
+        const a_settled = self.settled_descs.contains(a_data.desc_idx);
+        const b_settled = self.settled_descs.contains(b_data.desc_idx);
         const a_function_free = self.function_free_descs.descs.contains(a_data.desc_idx);
         const b_function_free = self.function_free_descs.descs.contains(b_data.desc_idx);
+        const a_kept = (a_settled or a_function_free) and DescStore.sameContent(self.descs.getRow(a_data.desc_idx), merged_row);
+        const b_kept = (b_settled or b_function_free) and DescStore.sameContent(self.descs.getRow(b_data.desc_idx), merged_row);
+        if (a_settled and !a_kept) self.settled_descs.clear();
+        const settled_before = self.settled_descs.list.items.len;
 
         // The unifier computes merged content for b's descriptor destination.
         // Keep that destination even when balancing retains a's storage root.
@@ -5277,7 +5333,12 @@ pub const Store = struct {
         defer self.relinking_compared_classes = false;
         try self.linkStorageRoots(family, a_data, b_data, b_data.desc_idx, b_data.meta.checked_var);
         try self.freeDesc(family, a_data.desc_idx, a_data.storage_var);
-        try self.settled_descs.finishMerge(self.gpa, settled_merge, b_data.desc_idx, a_kept, b_kept);
+        // Nothing cleared the set, and a settled side kept its content.
+        if (((a_settled and a_kept) or (b_settled and b_kept)) and
+            settled_before != 0 and self.settled_descs.list.items.len == settled_before)
+        {
+            try self.settled_descs.insert(self.gpa, b_data.desc_idx);
+        }
         if ((a_function_free and a_kept) or (b_function_free and b_kept)) {
             try self.function_free_descs.descs.insert(self.gpa, b_data.desc_idx);
         } else if (a_function_free) {
@@ -5332,6 +5393,10 @@ pub const Store = struct {
     ) Allocator.Error!void {
         if (a.storage_var == b.storage_var) return;
         if (merged_content.isErr()) return;
+        if (self.class_watch.noted_before != 0) {
+            try self.noteMergedRank(a, a_word);
+            try self.noteMergedRank(b, b_word);
+        }
         const a_frozen = a_word.flags().frozen;
         const b_frozen = b_word.flags().frozen;
         const frozen_word = if (b_frozen) b_word else a_word;

@@ -488,6 +488,10 @@ pub fn Engine(comptime Adapter: type) type {
     return struct {
         const Self = @This();
 
+        /// Whether the adapter says which parts a description takes in, as
+        /// tracking dependents needs.
+        const tracks_dependents = @hasDecl(Adapter, "partsRead");
+
         const Class = struct {
             /// A member node; every member has the same description shape.
             rep: u32,
@@ -525,6 +529,9 @@ pub fn Engine(comptime Adapter: type) type {
         summaries: std.ArrayListUnmanaged(Summary) = .empty,
         scc_cyclic: std.ArrayListUnmanaged(bool) = .empty,
         maps: PersistentMap = .{},
+        /// Who was described from what, kept only for a graph that changes
+        /// between requests (`confirm`).
+        dependents: ?Dependents = null,
         /// Steps every walk has taken: items written and variable-map entries
         /// visited. A deterministic measure of keying cost for tests.
         work: u64 = 0,
@@ -570,6 +577,45 @@ pub fn Engine(comptime Adapter: type) type {
             desc: u32,
             class: Ref = .none,
             tarjan: Ref = .none,
+        };
+
+        /// For a node, or a part some node's description took in, the nodes
+        /// whose descriptions name it. An edge outlives a description it came
+        /// from, so there can be more than the descriptions now standing need.
+        const Dependents = struct {
+            const Edge = struct { dependent: u32, next: Ref };
+
+            last: collections.DenseMap(u32, u32),
+            edges: std.ArrayListUnmanaged(Edge) = .empty,
+
+            fn deinit(self: *Dependents, gpa: Allocator) void {
+                self.last.deinit();
+                self.edges.deinit(gpa);
+            }
+
+            fn clearRetainingCapacity(self: *Dependents) void {
+                self.last.clearRetainingCapacity();
+                self.edges.clearRetainingCapacity();
+            }
+
+            fn add(self: *Dependents, gpa: Allocator, node: u32, dependent: u32) Allocator.Error!void {
+                try self.edges.ensureUnusedCapacity(gpa, 1);
+                const last = try self.last.getOrPut(node);
+                const next: Ref = if (last.found_existing) .some(last.value_ptr.*) else .none;
+                last.value_ptr.* = @intCast(self.edges.items.len);
+                self.edges.appendAssumeCapacity(.{ .dependent = dependent, .next = next });
+            }
+
+            /// Move `node`'s dependents to `out`.
+            fn take(self: *Dependents, gpa: Allocator, node: u32, out: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+                var next: Ref = .some(self.last.get(node) orelse return);
+                while (next.get()) |index| {
+                    const edge = self.edges.items[index];
+                    try out.append(gpa, edge.dependent);
+                    next = edge.next;
+                }
+                _ = self.last.remove(node);
+            }
         };
 
         const Span = struct { start: u32, len: u32 };
@@ -695,11 +741,19 @@ pub fn Engine(comptime Adapter: type) type {
             self.entries.deinit(gpa);
             self.pairs.deinit(gpa);
             self.placements.deinit(gpa);
+            if (self.dependents) |*dependents| dependents.deinit(gpa);
+        }
+
+        /// Keep what `confirm` and `forgetDependents` need from here on.
+        pub fn trackDependents(self: *Self) void {
+            self.dependents = .{ .last = collections.DenseMap(u32, u32).init(self.gpa) };
         }
 
         /// Forget every description, class, and key. Required whenever the
-        /// adapter's graph may have changed since the last request.
+        /// adapter's graph may have changed since the last request, unless
+        /// every changed node is confirmed (`confirm`).
         pub fn reset(self: *Self) void {
+            if (self.dependents) |*dependents| dependents.clearRetainingCapacity();
             self.store.clearRetainingCapacity();
             self.node_info.clearRetainingCapacity();
             self.classes.clearRetainingCapacity();
@@ -722,10 +776,13 @@ pub fn Engine(comptime Adapter: type) type {
             return self.summaries.items[self.classes.items[class].summary.get().?];
         }
 
-        /// Whether `node`, which the adapter's graph may have changed, still
-        /// denotes what its class does, so that every class and key built on
-        /// it stands. When it does not, the caller must `reset`. A node
-        /// without a class has nothing built on it.
+        /// Take into account that the adapter's graph changed at `node`, in an
+        /// engine that tracks dependents. A class is what a tree denotes, so it
+        /// and its key stand whatever changes; only which class a node has can
+        /// change. When `node` gets another class than it had, every node
+        /// described from it is forgotten, to be described and classified again
+        /// when a request reaches it. Returns false when the caller must
+        /// `reset` instead.
         ///
         /// A content node's class is a function of its bytes and its
         /// children's classes, so a node described afresh that gets its old
@@ -734,25 +791,50 @@ pub fn Engine(comptime Adapter: type) type {
         /// that contains its old one.
         pub fn confirm(self: *Self, adapter: *Adapter, node: u32) Allocator.Error!bool {
             const class = (self.node_info.getPtrConst(node) orelse return true).class.get() orelse return false;
+            // A class on a cycle is read through its representative's
+            // description, which has to stay.
             if (self.classes.items[class].on_cycle) return false;
             const now = adapter.resolve(node);
-            if (now != node and self.hasClass(now)) return self.nodeClass(now) == class;
-
-            const former = self.classDesc(class);
-            // Descriptions still name `node`, so it keeps its class when
-            // another node stands for it.
-            _ = self.node_info.remove(now);
-            const desc = try self.descOf(adapter, now);
-            if (desc.kind != former.kind) return false;
-            if (desc.kind == .identity) {
-                // A variable is an atom, whichever node now stands for it.
-                if (desc.constraint_count != 0 or former.constraint_count != 0) return false;
-                if (!std.mem.eql(u8, self.descBytes(desc), self.descBytes(former))) return false;
-                self.setClass(now, class);
-                return true;
+            // Descriptions still name `node`, so it keeps its class while
+            // another node stands for it, and answers for what changes there.
+            if (now != node) try self.dependents.?.add(self.gpa, now, node);
+            if (now == node or !self.hasClass(now)) {
+                const former = self.classDesc(class);
+                _ = self.node_info.remove(now);
+                const desc = try self.descOf(adapter, now);
+                if (desc.kind == .identity and former.kind == .identity) {
+                    if (desc.constraint_count != 0 or former.constraint_count != 0) return false;
+                    // A variable is an atom, whichever node now stands for it.
+                    if (std.mem.eql(u8, self.descBytes(desc), self.descBytes(former))) {
+                        self.setClass(now, class);
+                        return true;
+                    }
+                }
+                try self.classify(adapter, now);
             }
-            try self.classify(adapter, now);
-            return self.nodeClass(now) == class;
+            if (self.nodeClass(now) == class) return true;
+            if (!try self.forgetDependents(node)) return false;
+            if (now != node) _ = self.node_info.remove(node);
+            return true;
+        }
+
+        /// Forget every node described from `node`, directly or through
+        /// others. Returns false when one's class lies on a cycle, and the
+        /// caller must `reset`.
+        pub fn forgetDependents(self: *Self, node: u32) Allocator.Error!bool {
+            const dependents = &self.dependents.?;
+            self.pending.clearRetainingCapacity();
+            try dependents.take(self.gpa, node, &self.pending);
+            while (self.pending.pop()) |dependent| {
+                if (self.node_info.getPtrConst(dependent)) |known| {
+                    if (known.class.get()) |class| {
+                        if (self.classes.items[class].on_cycle) return false;
+                    }
+                    _ = self.node_info.remove(dependent);
+                }
+                try dependents.take(self.gpa, dependent, &self.pending);
+            }
+            return true;
         }
 
         // Descriptions //
@@ -764,7 +846,17 @@ pub fn Engine(comptime Adapter: type) type {
             // Describing never touches `node_info`, but an error must not
             // leave a node without its description.
             errdefer _ = self.node_info.remove(node);
-            return try describe(Adapter, adapter, self.gpa, &self.store, node, true);
+            const desc = try describe(Adapter, adapter, self.gpa, &self.store, node, true);
+            if (tracks_dependents and self.dependents != null) try self.noteDependent(adapter, node, desc);
+            return desc;
+        }
+
+        noinline fn noteDependent(self: *Self, adapter: *Adapter, node: u32, desc: Desc) Allocator.Error!void {
+            const dependents = &self.dependents.?;
+            for (self.store.itemsOf(desc)) |item| {
+                if (item.child.get()) |child| try dependents.add(self.gpa, child, node);
+            }
+            for (adapter.partsRead()) |part| try dependents.add(self.gpa, part, node);
         }
 
         fn info(self: *const Self, node: u32) *const NodeInfo {
@@ -1557,6 +1649,9 @@ pub fn Engine(comptime Adapter: type) type {
                 listRetainedBytes(self.classes) + listRetainedBytes(self.class_children) +
                 hashRetainedBytes(u32, void, self.class_by_step) +
                 hashRetainedBytes(Span, u32, self.class_by_walk) + listRetainedBytes(self.walk_bytes);
+            if (self.dependents) |*dependents| {
+                result.class_index += dependents.last.retainedBytes() + listRetainedBytes(dependents.edges);
+            }
             result.summaries = listRetainedBytes(self.summaries) + listRetainedBytes(self.scc_cyclic);
             result.identity_maps = listRetainedBytes(self.maps.nodes);
             inline for (.{

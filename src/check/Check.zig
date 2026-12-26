@@ -305,11 +305,9 @@ use_positions_scratch: UsePositions = .{},
 /// capacity for the next ones. Each transaction takes its own, so one that
 /// starts while another is open never shares the open one's storage.
 hoist_transaction_pool: std.ArrayListUnmanaged(HoistTransactionStorage) = .empty,
-/// The enclosing-variable lists of finished deferred dispatch entries
-/// (`processDeferredDispatchEntry`), kept with their capacity for the next
-/// entries. Each entry takes its own list, so an entry processed inside
-/// another entry's relations never moves the list the outer one fills.
-enclosing_var_ranks_pool: std.ArrayListUnmanaged(std.ArrayList(EnclosingVarRank)) = .empty,
+/// The enclosing-scope variables a frozen scheme's relation quantified
+/// (`restoreEnclosingVarRanks`).
+scratch_enclosing_ranks: std.ArrayListUnmanaged(types_mod.store.MergedRank) = .empty,
 /// The slot images of the most recently finished `relatePredeclaredUse`, kept
 /// like `row_union_scratch`; null until the first one finishes.
 predeclared_use_images: ?collections.DenseMap(Var, Var) = null,
@@ -1617,10 +1615,16 @@ recorded_dispatch_states_len: usize = 0,
 /// count among it and its ancestors, as `scratch_size_memo` has them
 /// (`smallestLineageReceiver`).
 smallest_lineage_receivers: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+/// While nested dispatches are logged, for an entry of
+/// `dispatch_target_instantiations`, the targets its lineage selected
+/// (`lineageTargets`).
+targets_by_edge: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+lineage_targets: std.ArrayListUnmanaged(LineageTarget) = .empty,
+/// While nested dispatches are logged, for an entry of
+/// `dispatch_target_instantiations`, how large the receivers its lineage
+/// recorded states for were (`recordLineageReceiver`).
+recorded_receivers: std.AutoHashMapUnmanaged(u32, RecordedReceivers) = .empty,
 scratch_lineage: std.ArrayListUnmanaged(u32) = .empty,
-/// The classes proved to reach only quantified and frozen classes
-/// (`collectFrozenRelationEnclosingVars`).
-quantified_proven: ProvenClasses,
 /// The constraint callables of the structural comparisons and hashes whose
 /// component obligations have been derived, in derivation order. A relation's
 /// components are derived exactly once, however many queue entries carry it.
@@ -1813,10 +1817,9 @@ reachable_pending: std.ArrayListUnmanaged(Var) = .empty,
 reach_sets: collections.EpochBitSetPool(Var, .insertion),
 /// Like `reach_sets`, for queries that only test membership.
 reach_marks: collections.EpochBitSetPool(Var, .unlisted),
-/// The variables a frozen scheme's relation reaches
-/// (`collectFrozenRelationEnclosingVars`), and those an enclosing variable
-/// reaches once its rank is given back (`restoreEnclosingVarRanks`).
-frozen_relation_reachable: collections.EpochBitSet(Var, .insertion),
+/// The variables an enclosing variable reaches once its rank is given back
+/// (`restoreEnclosingVarRanks`).
+enclosing_var_reachable: collections.EpochBitSet(Var, .insertion),
 /// The expression that fails when a requirement a row variable holds fails,
 /// keyed by the requirement's callable var: the first one it was held with,
 /// which for a requirement copied from a scheme is the use that instantiated
@@ -2102,7 +2105,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .dispatch_dedup_scratch = .scratch,
     .use_positions_scratch = .scratch,
     .hoist_transaction_pool = .scratch,
-    .enclosing_var_ranks_pool = .scratch,
+    .scratch_enclosing_ranks = .scratch,
     .predeclared_use_images = .scratch,
     .where_constraint_representatives = .scratch,
     .type_decl_rigid_vars = .lexical,
@@ -2458,8 +2461,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .recorded_dispatch_states = .scratch,
     .recorded_dispatch_states_len = .scratch,
     .smallest_lineage_receivers = .scratch,
+    .targets_by_edge = .scratch,
+    .lineage_targets = .scratch,
+    .recorded_receivers = .scratch,
     .scratch_lineage = .scratch,
-    .quantified_proven = .scratch,
     .module_declares_local_methods = .keyed,
     .local_method_names = .keyed,
     .dispatch_candidate_frames = .keyed,
@@ -2511,7 +2516,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .reachable_pending = .scratch,
     .reach_sets = .scratch,
     .reach_marks = .scratch,
-    .frozen_relation_reachable = .scratch,
+    .enclosing_var_reachable = .scratch,
     .open_row_failure_exprs = .keyed,
     .interpolation_dispatchers = .keyed,
     .interpolation_part_numerals = .keyed,
@@ -3112,6 +3117,19 @@ const DispatchTargetInstantiation = struct {
     /// obligation derived for a structural comparison or hash names the
     /// comparison or hash it serves.
     intro_expr: collections.OptionalId(CIR.Expr.Idx),
+
+    /// Whether this edge selected `method_lookup` for a method `name`.
+    fn selects(self: *const DispatchTargetInstantiation, name: Ident.Idx, method_lookup: StaticDispatchMethodBinding) bool {
+        return self.target_env == method_lookup.env and
+            std.meta.eql(self.target_binding, method_lookup.binding) and
+            self.method_name.eql(name);
+    }
+
+    fn selectsTargetOf(self: *const DispatchTargetInstantiation, other: *const DispatchTargetInstantiation) bool {
+        return self.target_env == other.target_env and
+            std.meta.eql(self.target_binding, other.target_binding) and
+            self.method_name.eql(other.method_name);
+    }
 };
 
 const CandidateFrames = struct {
@@ -5402,7 +5420,7 @@ fn initAssumePrepared(
         .reach_free_schemes = collections.DenseMap(Var, void).init(gpa),
         .link_var_map = collections.EpochMap(Var, Var).init(gpa),
         .scratch_deferred_placeholders = collections.DenseMap(Var, Var).init(gpa),
-        .frozen_relation_reachable = collections.EpochBitSet(Var, .insertion).init(gpa),
+        .enclosing_var_reachable = collections.EpochBitSet(Var, .insertion).init(gpa),
         .reach_sets = collections.EpochBitSetPool(Var, .insertion).init(gpa),
         .reach_marks = collections.EpochBitSetPool(Var, .unlisted).init(gpa),
         .closed_walk_seen = collections.EpochBitSet(Var, .unlisted).init(gpa),
@@ -5410,7 +5428,6 @@ fn initAssumePrepared(
         .size_memo_row_parts = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .plain_wait_proven = .{ .open = .init(gpa), .deciding = .init(gpa) },
         .derive_proven = .{ .equality = .init(gpa), .hash = .init(gpa) },
-        .quantified_proven = .init(gpa),
         .reported_dispatch_vars = collections.DenseMap(Var, void).init(gpa),
         .ambiguity_verdict_vars = collections.DenseMap(Var, void).init(gpa),
         .external_pinnable = collections.EpochBitSet(Var, .insertion).init(gpa),
@@ -5488,7 +5505,6 @@ pub fn deinit(self: *Self) void {
     for (self.pattern_frame_pool.items) |*frames| frames.deinit(self.gpa);
     for (self.group_roots_pool.items) |*roots| roots.deinit(self.gpa);
     for (self.hoist_transaction_pool.items) |*storage| storage.deinit(self.gpa);
-    for (self.enclosing_var_ranks_pool.items) |*ranks| ranks.deinit(self.gpa);
     const fields = @typeInfo(Self).@"struct";
     inline for (fields.field_names, fields.field_types) |name, T| {
         const info = @typeInfo(T);
@@ -6920,6 +6936,9 @@ fn logNestedDispatch(self: *Self, depth: u32) void {
     if (depth <= nested_dispatch_log_depth or self.nested_dispatch_log_open or self.types.probe_open) return;
     _ = self.types.beginClassLog();
     self.nested_dispatch_log_open = true;
+    self.targets_by_edge.clearRetainingCapacity();
+    self.lineage_targets.clearRetainingCapacity();
+    self.recorded_receivers.clearRetainingCapacity();
 }
 
 /// Stop logging for nested dispatches. What was learned is learned again by
@@ -8832,7 +8851,6 @@ const HoistSelectionTestState = struct {
         checker.hoist_promotion_conjunctions = .empty;
         checker.pending_comptime_conditions = .empty;
         checker.hoist_transaction_pool = .empty;
-        checker.enclosing_var_ranks_pool = .empty;
         return .{
             .checker = checker,
             .allocator = allocator,
@@ -8872,8 +8890,6 @@ const HoistSelectionTestState = struct {
         self.checker.selected_hoisted_roots.deinit(self.allocator);
         for (self.checker.hoist_transaction_pool.items) |*storage| storage.deinit(self.allocator);
         self.checker.hoist_transaction_pool.deinit(self.allocator);
-        for (self.checker.enclosing_var_ranks_pool.items) |*ranks| ranks.deinit(self.allocator);
-        self.checker.enclosing_var_ranks_pool.deinit(self.allocator);
     }
 
     fn borrowCheckedContext(self: *HoistSelectionTestState, checked: *Self) error{ExpectedHoistSelectionTestExpr}!CIR.Expr.Idx {
@@ -11933,6 +11949,7 @@ fn isListedRowLabel(occurrences: []const RowLabelOccurrence, part: u32, index: u
 fn redirectEmptiedRowPart(self: *Self, part_var: Var, ext: Var) Allocator.Error!void {
     const part_rank = self.types.resolveVar(part_var).desc.rank;
     const ext_resolved = self.types.resolveVar(ext);
+    try self.types.noteRankMerge(part_var, ext);
     try self.types.setDescRank(ext_resolved.desc_idx, part_rank.min(ext_resolved.desc.rank));
     try self.types.dangerousSetVarRedirect(.row_union_normalization, part_var, ext);
 }
@@ -57568,6 +57585,7 @@ fn repeatedDispatchState(
     parent_constraint_fn_var: ?Var,
     method_lookup: StaticDispatchMethodBinding,
     state_type_key: [32]u8,
+    receiver_count: ?u64,
     value: ?Var,
     env: *Env,
 ) Allocator.Error!DispatchStateRepeat {
@@ -57581,11 +57599,16 @@ fn repeatedDispatchState(
         const ancestor_idx = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return repeat;
         steps += 1;
         std.debug.assert(steps <= self.dispatch_target_instantiations.items.len);
+        if (receiver_count) |count| {
+            // Receivers of one key are of one size.
+            if (self.recorded_receivers.get(ancestor_idx)) |run| if (count < run.smallest) {
+                if (builtin.mode == .debug) self.assertNoRecordedState(fn_var, run.above, state_type_key);
+                ancestor_fn = run.above.get();
+                continue;
+            };
+        }
         const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
-        if (ancestor.target_env == method_lookup.env and
-            std.meta.eql(ancestor.target_binding, method_lookup.binding) and
-            ancestor.method_name.eql(constraint.fn_name))
-        {
+        if (ancestor.selects(constraint.fn_name, method_lookup)) {
             // A same-target descendant carries its ancestor's method name,
             // which is therefore reachable from what that ancestor's target
             // mints, so the ancestor was keyed
@@ -57601,6 +57624,50 @@ fn repeatedDispatchState(
         ancestor_fn = ancestor.parent_constraint_fn_var.get();
     }
     return repeat;
+}
+
+/// The receivers of consecutive edges of a lineage, as large as they were
+/// when each edge recorded its state.
+const RecordedReceivers = struct {
+    /// The smallest count (`DispatchMeasure`) among them.
+    smallest: u64,
+    /// The first edge above them whose receiver was not counted.
+    above: collections.OptionalId(Var),
+};
+
+/// How large a new edge's receiver is, while nested dispatches are logged.
+/// Null when it has no finite measure.
+fn nestedReceiverCount(self: *Self, receiver: Var) Allocator.Error!?u64 {
+    if (!self.nested_dispatch_log_open or !self.types.classLogReadable()) return null;
+    try self.refreshDispatchReceiverSizes();
+    return switch (try self.dispatchReceiverSize(receiver)) {
+        .cyclic => null,
+        .acyclic => |measure| measure.count,
+    };
+}
+
+/// Record that the edge selected for `fn_var` recorded its state when its
+/// receiver's count was `count`, for the edges below it to look past every
+/// ancestor larger than they are (`repeatedDispatchState`).
+fn recordLineageReceiver(self: *Self, fn_var: Var, parent: ?Var, count: u64) Allocator.Error!void {
+    const edge = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return;
+    var recorded: RecordedReceivers = .{ .smallest = count, .above = .of(parent) };
+    if (parent) |above| if (self.dispatch_target_instantiation_by_fn_var.get(above)) |parent_edge| {
+        if (self.recorded_receivers.get(parent_edge)) |run| {
+            recorded = .{ .smallest = @min(count, run.smallest), .above = run.above };
+        }
+    };
+    try self.recorded_receivers.put(self.gpa, edge, recorded);
+}
+
+fn assertNoRecordedState(self: *const Self, from: Var, until: collections.OptionalId(Var), state_type_key: [32]u8) void {
+    var next: ?Var = from;
+    while (next) |fn_var| {
+        if (until.get()) |end| if (end == fn_var) return;
+        const edge = self.dispatch_target_instantiations.items[self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return];
+        if (edge.state_type_key) |key| std.debug.assert(!std.meta.eql(key, state_type_key));
+        next = edge.parent_constraint_fn_var.get();
+    }
 }
 
 /// Whether any dispatch edge recorded so far has the state `state_type_key`.
@@ -57650,6 +57717,27 @@ fn identityVarsMatch(self: *Self, a: Var, b: Var, value: ?Var, env: *Env) Alloca
 /// ancestor, so without one neither rule can fire and this edge's own state
 /// digest has nothing to be compared with.
 fn hasSameTargetDispatchAncestor(
+    self: *Self,
+    constraint: StaticDispatchConstraint,
+    parent_constraint_fn_var: ?Var,
+    method_lookup: StaticDispatchMethodBinding,
+) Allocator.Error!bool {
+    if (!self.nested_dispatch_log_open or !self.types.classLogReadable()) {
+        return self.climbToSameTargetAncestor(constraint, parent_constraint_fn_var, method_lookup);
+    }
+    var next = try self.lineageTargets(parent_constraint_fn_var orelse return false);
+    const found = while (next.get()) |index| {
+        const target = self.lineage_targets.items[index];
+        if (self.dispatch_target_instantiations.items[target.edge].selects(constraint.fn_name, method_lookup)) break true;
+        next = target.above;
+    } else false;
+    if (builtin.mode == .debug) {
+        std.debug.assert(found == self.climbToSameTargetAncestor(constraint, parent_constraint_fn_var, method_lookup));
+    }
+    return found;
+}
+
+fn climbToSameTargetAncestor(
     self: *const Self,
     constraint: StaticDispatchConstraint,
     parent_constraint_fn_var: ?Var,
@@ -57661,16 +57749,51 @@ fn hasSameTargetDispatchAncestor(
         const ancestor_idx = self.dispatch_target_instantiation_by_fn_var.get(fn_var) orelse return false;
         steps += 1;
         std.debug.assert(steps <= self.dispatch_target_instantiations.items.len);
-        const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
-        if (ancestor.target_env == method_lookup.env and
-            std.meta.eql(ancestor.target_binding, method_lookup.binding) and
-            ancestor.method_name.eql(constraint.fn_name))
-        {
-            return true;
-        }
+        const ancestor = &self.dispatch_target_instantiations.items[ancestor_idx];
+        if (ancestor.selects(constraint.fn_name, method_lookup)) return true;
         ancestor_fn = ancestor.parent_constraint_fn_var.get();
     }
     return false;
+}
+
+/// One exact target some edge of a dispatch lineage selected, and the
+/// different ones selected above it.
+const LineageTarget = struct { edge: u32, above: collections.OptionalU32 };
+
+/// The distinct targets selected on the lineage that ends in the edge
+/// selected for `fn_var`: an entry of `lineage_targets`. Each edge's answer is
+/// kept, so the next edge below costs one step, and most lineages select few
+/// targets however long they are.
+fn lineageTargets(self: *Self, fn_var: Var) Allocator.Error!collections.OptionalU32 {
+    const lineage = &self.scratch_lineage;
+    lineage.clearRetainingCapacity();
+    var targets: collections.OptionalU32 = .none;
+    var above: ?Var = fn_var;
+    while (above) |edge_fn| {
+        const index = self.dispatch_target_instantiation_by_fn_var.get(edge_fn) orelse break;
+        if (self.targets_by_edge.get(index)) |known| {
+            targets = .some(known);
+            break;
+        }
+        if (builtin.is_test) self.test_comparison_walk_visits += 1;
+        try lineage.append(self.gpa, index);
+        above = self.dispatch_target_instantiations.items[index].parent_constraint_fn_var.get();
+    }
+    while (lineage.pop()) |index| {
+        const edge = &self.dispatch_target_instantiations.items[index];
+        var next = targets;
+        const known = while (next.get()) |target| {
+            const other = self.lineage_targets.items[target];
+            if (edge.selectsTargetOf(&self.dispatch_target_instantiations.items[other.edge])) break true;
+            next = other.above;
+        } else false;
+        if (!known) {
+            try self.lineage_targets.append(self.gpa, .{ .edge = index, .above = targets });
+            targets = .some(@intCast(self.lineage_targets.items.len - 1));
+        }
+        try self.targets_by_edge.put(self.gpa, index, targets.get().?);
+    }
+    return targets;
 }
 
 /// `dispatchEdgeCanBeSameTargetAncestor` for an edge that tried to replay
@@ -58057,10 +58180,7 @@ fn dispatchStateGrowsAlongLineage(
         steps += 1;
         std.debug.assert(steps <= self.dispatch_target_instantiations.items.len);
         const ancestor = self.dispatch_target_instantiations.items[ancestor_idx];
-        if (ancestor.target_env == method_lookup.env and
-            std.meta.eql(ancestor.target_binding, method_lookup.binding) and
-            ancestor.method_name.eql(constraint.fn_name))
-        {
+        if (ancestor.selects(constraint.fn_name, method_lookup)) {
             if (dispatcher_size == null) {
                 dispatcher_size = try self.dispatchReceiverSize(dispatcher_var);
             }
@@ -58727,7 +58847,8 @@ fn dispatchCollectRow(
 /// Measure of one receiver over exactly the structure the embedding walk can
 /// couple or dive through: identity leaves count one apiece (their attached
 /// callable relations are not receiver structure), aliases count their
-/// backing and arguments, rows count their normalized chain, and each record
+/// backing and arguments, rows count their normalized chain and one leaf for
+/// the tail it ends in, and each record
 /// field counts its type and one presence leaf, whether its presence is a
 /// variable or a concrete required field (the walk couples the two by kind).
 /// Any embedded receiver therefore has no larger a count or height, which is
@@ -58794,7 +58915,7 @@ fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResu
 }
 
 /// Note a class a row's measure takes in without counting it as a part: a
-/// further row, or the empty row that closes it.
+/// further row, or the variable or empty row it ends in.
 fn noteMeasuredRowPart(self: *Self, part: Var) Allocator.Error!void {
     if (self.types.classLogOpen()) try self.size_memo_row_parts.insert(part);
 }
@@ -58811,12 +58932,17 @@ fn refreshDispatchReceiverSizes(self: *Self) Allocator.Error!void {
         .current => break true,
         .stale => break false,
         .changed => |changed| {
-            const closes_row = self.types.endsRow(changed);
-            const row_part = self.size_memo_row_parts.contains(changed);
-            if (row_part and !closes_row) break false;
+            if (self.size_memo_row_parts.contains(changed)) {
+                // A row's tail counts the same until the row goes on.
+                const part = self.types.resolveVar(changed);
+                switch (part.desc.content) {
+                    .flex, .rigid => {},
+                    .structure, .alias, .field_presence, .err => if (!self.types.endsRow(changed)) break false,
+                }
+                // The class it joined is the tail now.
+                try self.size_memo_row_parts.insert(part.var_);
+            }
             const former = self.scratch_size_memo.fetchRemove(changed) orelse continue;
-            // A row counts its open tail and not the empty row that closes it.
-            if (closes_row and !row_part) break false;
             switch (try self.dispatchReceiverSize(changed)) {
                 .cyclic => break false,
                 .acyclic => |measure| if (!std.meta.eql(measure, former.value.done)) break false,
@@ -58871,7 +58997,8 @@ fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc
             }
         },
         .structure => |flat| switch (flat) {
-            .empty_record, .empty_tag_union => {},
+            // A row of no fields or tags, which counts its tail like any other.
+            .empty_record, .empty_tag_union => try work.append(self.gpa, .leaf),
             .tuple => |tuple| {
                 for (self.types.sliceVars(tuple.elems)) |elem| {
                     try work.append(self.gpa, .{ .visit = elem });
@@ -58899,7 +59026,7 @@ fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc
                     else
                         .leaf);
                 }
-                if (tail.kind == .open) try work.append(self.gpa, .{ .visit = tail.var_ });
+                try self.appendMeasuredRowTail(tail);
             },
             .tag_union => {
                 const tags = &self.scratch_size_tags;
@@ -58910,10 +59037,25 @@ fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc
                         try work.append(self.gpa, .{ .visit = arg });
                     }
                 }
-                if (tail.kind == .open) try work.append(self.gpa, .{ .visit = tail.var_ });
+                try self.appendMeasuredRowTail(tail);
             },
         },
     }
+}
+
+/// Count a row's tail as one leaf, whether the row is open or closed: closing
+/// one changes no measure. Rows couple only when both are open or both
+/// closed, so the leaf is on both sides or on neither.
+fn appendMeasuredRowTail(self: *Self, tail: DispatchRowTail) Allocator.Error!void {
+    const is_leaf = tail.kind == .closed or switch (self.types.resolveVar(tail.var_).desc.content) {
+        .flex, .rigid => true,
+        // An alias counts its parts, and a row that leads back to itself has
+        // no finite measure.
+        .alias, .structure, .field_presence, .err => false,
+    };
+    if (!is_leaf) return self.scratch_size_work.append(self.gpa, .{ .visit = tail.var_ });
+    if (tail.kind == .open) try self.noteMeasuredRowPart(tail.var_);
+    try self.scratch_size_work.append(self.gpa, .leaf);
 }
 
 test "receiver measure counts a settled-required presence variable like a concrete required field" {
@@ -61494,7 +61636,7 @@ fn resolveDispatchTargetMethodVar(
     // growth rule has anything to compare against, so selection proceeds
     // directly. The edge keeps its state key only if a later same-target
     // descendant could compare against it.
-    if (!self.hasSameTargetDispatchAncestor(constraint, parent_constraint_fn_var, method_lookup)) {
+    if (!try self.hasSameTargetDispatchAncestor(constraint, parent_constraint_fn_var, method_lookup)) {
         // Only a replayable binding's edges can replay or become sources.
         const replay_eligible = self.dispatch_replay_bindings.count() != 0 and
             self.dispatch_replay_bindings.contains(dispatchReplayBinding(method_lookup)) and try self.dispatchReplayEligible(
@@ -61551,12 +61693,14 @@ fn resolveDispatchTargetMethodVar(
         dispatch_value,
         env,
     );
+    const receiver_count = try self.nestedReceiverCount(dispatcher_var);
     switch (try self.repeatedDispatchState(
         dispatcher_var,
         constraint,
         parent_constraint_fn_var,
         method_lookup,
         state_type_key,
+        receiver_count,
         dispatch_value,
         env,
     )) {
@@ -61601,7 +61745,7 @@ fn resolveDispatchTargetMethodVar(
         return null;
     }
 
-    return try self.instantiateDispatchTargetMethodVar(
+    const method_var = try self.instantiateDispatchTargetMethodVar(
         dispatcher_var,
         parent_constraint_fn_var,
         state_type_key,
@@ -61614,6 +61758,8 @@ fn resolveDispatchTargetMethodVar(
         env,
         region,
     );
+    if (receiver_count) |count| try self.recordLineageReceiver(constraint.fn_var, parent_constraint_fn_var, count);
+    return method_var;
 }
 
 /// The queue entry being processed, retained if its selection has to wait.
@@ -61789,22 +61935,23 @@ fn deferredDispatchRelationWasRetained(
     return false;
 }
 
-/// Record exact callable relations that this pass conclusively consumed. This
-/// is checker lifecycle data, so an instantiating probe never updates it; the
-/// constraints it keeps are revisited by the ordinary pass after it.
 /// Whether every relation of a queued entry was already consumed by an entry
 /// attributing its failure to the same use, so consuming it again could
 /// neither decide, record, nor report anything new. On a concrete receiver,
 /// a relation that is not a generated codec is settled once it has selected
 /// its method target and recorded that target's instantiation. A structural
 /// comparison's or hash's components are derived once per relation however
-/// often it is consumed, but having derived them does not settle it: the
-/// receiver they were derived for can later ground to a nominal type whose
-/// own method this entry still has to select.
+/// often it is consumed. Having derived them settles it only for a receiver
+/// that is still a record, tuple, or tag union and that no boundary has left to
+/// decide: another one can have grounded to a nominal type, whose own method
+/// this entry has to select, or can yet take content that rejects it.
 fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintCheck) bool {
     const constraints = self.types.sliceStaticDispatchConstraints(deferred.constraints);
     if (constraints.len == 0) return false;
-    const concrete_receiver = self.types.resolveVar(deferred.var_).desc.content == .structure;
+    const receiver = self.types.resolveVar(deferred.var_).desc;
+    const concrete_receiver = receiver.content == .structure;
+    const derived_receiver = concrete_receiver and receiver.content.unwrapNominalType() == null and
+        (receiver.rank == .generalized or receiver.flags.frozen);
     for (constraints) |constraint| {
         // A requirement a row holds was settled only by being held there; a
         // queued one is the row asking for it to be decided (design.md
@@ -61815,7 +61962,8 @@ fn deferredRelationsAlreadySettled(self: *Self, deferred: DeferredConstraintChec
         const generated_codec = constraint.fn_name.eql(self.cir.idents.parser_for) or
             constraint.fn_name.eql(self.cir.idents.encoder_for);
         if (concrete_receiver and !generated_codec and
-            !self.dispatch_target_instantiation_by_fn_var.contains(constraint.fn_var)) return false;
+            !self.dispatch_target_instantiation_by_fn_var.contains(constraint.fn_var) and
+            !(derived_receiver and self.component_derived_relation_set.contains(constraint.fn_var))) return false;
     }
     return true;
 }
@@ -61832,6 +61980,9 @@ fn recordedFailureExpr(
     return .some(@backingInt(expr_idx));
 }
 
+/// Record exact callable relations that this pass conclusively consumed. This
+/// is checker lifecycle data, so an instantiating probe never updates it; the
+/// constraints it keeps are revisited by the ordinary pass after it.
 fn recordSettledDeferredDispatchRelation(
     self: *Self,
     deferred: DeferredConstraintCheck,
@@ -62610,153 +62761,91 @@ fn resumeStaticDispatchDrain(
 
 const DeferredEntryOutcome = enum { next, stopped };
 
-/// A variable of an enclosing scope that a frozen scheme's relation reaches,
-/// with the rank it held before the relation resolved.
-const EnclosingVarRank = struct {
-    var_: Var,
-    rank: Rank,
-
-    fn lowerRankFirst(_: void, a: EnclosingVarRank, b: EnclosingVarRank) bool {
-        return @backingInt(a.rank) < @backingInt(b.rank);
-    }
+/// The merges noted while a frozen scheme's relations resolve.
+const FrozenRelationMerges = struct {
+    notes: types_mod.store.RankNotes,
+    /// The enclosing-scope variables the relations reached before any of them
+    /// resolved, which debug builds compare the notes with.
+    reached: if (builtin.mode == .debug) std.ArrayListUnmanaged(types_mod.store.MergedRank) else void,
 };
 
 /// Process one deferred dispatch entry, keeping every enclosing-scope
-/// variable its relations reach at its own rank (design.md "Frozen Scheme
-/// Relations Keep Enclosing Variables Monomorphic"). The entry's relations
-/// record those variables in `enclosing` just before they resolve.
+/// variable its relations merge at its own rank (design.md "Frozen Scheme
+/// Relations Keep Enclosing Variables Monomorphic"). The entry opens `frozen`
+/// just before its relations resolve.
 inline fn processDeferredDispatchEntry(
     self: *Self,
     env: *Env,
     drain: *StaticDispatchDrain,
     entry_index: usize,
 ) std.mem.Allocator.Error!DeferredEntryOutcome {
-    var enclosing = self.enclosing_var_ranks_pool.pop() orelse std.ArrayList(EnclosingVarRank).empty;
-    std.debug.assert(enclosing.items.len == 0);
-    defer {
-        enclosing.clearRetainingCapacity();
-        self.enclosing_var_ranks_pool.append(self.gpa, enclosing) catch enclosing.deinit(self.gpa);
-    }
-    const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &enclosing);
-    if (enclosing.items.len != 0) try self.restoreEnclosingVarRanks(enclosing.items, env);
+    var frozen: ?FrozenRelationMerges = null;
+    defer if (frozen) |*merges| {
+        self.types.endRankNotes(merges.notes);
+        if (builtin.mode == .debug) merges.reached.deinit(self.gpa);
+    };
+    const outcome = try self.processDeferredDispatchEntryRelations(env, drain, entry_index, &frozen);
+    if (frozen) |*merges| try self.restoreEnclosingVarRanks(merges, env);
     return outcome;
 }
 
-/// Every non-generalized variable reachable from a relation of `entry` whose
-/// owning scheme has already generalized. Such a relation's callable holds
-/// the scheme's quantified variables next to the enclosing scope's own.
-fn collectFrozenRelationEnclosingVars(
-    self: *Self,
-    entry: DeferredConstraintCheck,
-    out: *std.ArrayList(EnclosingVarRank),
-) Allocator.Error!void {
-    const proven = try self.quantifiedProven() orelse {
-        return self.appendEnclosingVarsReached(entry, &self.frozen_relation_reachable, out);
-    };
-    errdefer proven.clearRetainingCapacity();
-    var unproven = UnprovenReach{ .proven = proven, .reached = &self.frozen_relation_reachable };
-    try self.appendEnclosingVarsReached(entry, &unproven, out);
-    if (out.items.len == 0) try unproven.prove();
-    if (builtin.mode == .debug) {
-        var walked: std.ArrayList(EnclosingVarRank) = .empty;
-        defer walked.deinit(self.gpa);
-        try self.appendEnclosingVarsReached(entry, &self.frozen_relation_reachable, &walked);
-        std.debug.assert(walked.items.len == out.items.len);
-        for (walked.items, out.items) |a, b| std.debug.assert(std.meta.eql(a, b));
+/// Whether the scheme owning one of `entry`'s relations has already
+/// generalized. Such a relation's callable holds the scheme's quantified
+/// variables next to the enclosing scope's own.
+fn entryHasFrozenRelation(self: *const Self, entry: DeferredConstraintCheck) bool {
+    for (self.types.sliceStaticDispatchConstraints(entry.constraints)) |constraint| {
+        if (self.isFrozenRelation(constraint)) return true;
     }
+    return false;
 }
 
-/// Classes a walk reaches that are not `proven`, below which it need not look.
-const UnprovenReach = struct {
-    proven: *collections.EpochBitSet(Var, .unlisted),
-    reached: *collections.EpochBitSet(Var, .insertion),
-
-    pub fn clearRetainingCapacity(self: *UnprovenReach) void {
-        self.reached.clearRetainingCapacity();
-    }
-
-    pub fn contains(self: *const UnprovenReach, var_: Var) bool {
-        return self.proven.contains(var_) or self.reached.contains(var_);
-    }
-
-    pub fn insert(self: *UnprovenReach, var_: Var) Allocator.Error!void {
-        try self.reached.insert(var_);
-    }
-
-    pub fn iterator(self: *const UnprovenReach) collections.EpochBitSet(Var, .insertion).Iterator {
-        return self.reached.iterator();
-    }
-
-    /// Everything the walk reached holds what `proven` says.
-    fn prove(self: *UnprovenReach) Allocator.Error!void {
-        var reached = self.reached.iterator();
-        while (reached.next()) |entry| try self.proven.insert(entry.key_ptr.*);
-    }
-};
-
-/// The classes proved to reach nothing but quantified and frozen classes, brought up
-/// to date, or null while nothing logs what changes.
-fn quantifiedProven(self: *Self) Allocator.Error!?*collections.EpochBitSet(Var, .unlisted) {
-    if (!self.nested_dispatch_log_open or !self.types.classLogReadable()) return null;
-    const proven = &self.quantified_proven;
-    errdefer proven.classes.clearRetainingCapacity();
-    var unproven = UnprovenReach{ .proven = &proven.classes, .reached = &self.frozen_relation_reachable };
-    while (proven.takeChanged(self.types)) |changed| {
-        unproven.clearRetainingCapacity();
-        try self.collectReachableVars(changed, &unproven);
-        var reached = unproven.iterator();
-        const quantified = while (reached.next()) |entry| {
-            const word = self.types.resolveVarWord(entry.key_ptr.*).word;
-            if (word.rank != .generalized and !word.flags().frozen) break false;
-        } else true;
-        // Any proven class may reach the one that now reaches a live variable.
-        if (quantified) try unproven.prove() else proven.restart(self.types);
-    }
-    return &proven.classes;
+fn isFrozenRelation(self: *const Self, constraint: StaticDispatchConstraint) bool {
+    const owner = (self.dispatch_relation_owners.get(constraint.fn_var) orelse return false).get() orelse return false;
+    return self.captured_scheme_owners.contains(owner);
 }
 
-/// Append the variables of `collectFrozenRelationEnclosingVars`, walking into
-/// `reachable`.
-fn appendEnclosingVarsReached(
-    self: *Self,
-    entry: DeferredConstraintCheck,
-    reachable: anytype,
-    out: *std.ArrayList(EnclosingVarRank),
-) Allocator.Error!void {
+/// Start noting which enclosing-scope variables resolving `entry`'s frozen
+/// relations merges.
+noinline fn noteFrozenRelationMerges(self: *Self, entry: DeferredConstraintCheck) Allocator.Error!FrozenRelationMerges {
+    if (builtin.mode != .debug) return .{ .notes = self.types.beginRankNotes(), .reached = {} };
+    var reached: std.ArrayListUnmanaged(types_mod.store.MergedRank) = .empty;
+    errdefer reached.deinit(self.gpa);
+    const reachable = &self.enclosing_var_reachable;
     reachable.clearRetainingCapacity();
-    var any_frozen = false;
     const constraints_start: usize = @backingInt(entry.constraints.start);
     for (0..entry.constraints.len()) |offset| {
         const constraint = self.types.static_dispatch_constraints.items()[constraints_start + offset];
-        const owner = (self.dispatch_relation_owners.get(constraint.fn_var) orelse continue).get() orelse continue;
-        if (!self.captured_scheme_owners.contains(owner)) continue;
-        any_frozen = true;
-        try self.collectReachableVars(constraint.fn_var, reachable);
+        if (self.isFrozenRelation(constraint)) try self.collectReachableVars(constraint.fn_var, reachable);
     }
-    if (!any_frozen) return;
     try self.collectReachableVars(entry.var_, reachable);
     var iter = reachable.iterator();
-    while (iter.next()) |reached| {
-        const word = self.types.resolveVarWord(reached.key_ptr.*).word;
-        // A frozen class is ground, so nothing quantifies it.
+    while (iter.next()) |member| {
+        const word = self.types.resolveVarWord(member.key_ptr.*).word;
         if (word.rank == .generalized or word.flags().frozen) continue;
-        try out.append(self.gpa, .{ .var_ = reached.key_ptr.*, .rank = word.rank });
+        try reached.append(self.gpa, .{ .var_ = member.key_ptr.*, .rank = word.rank });
     }
-    std.mem.sort(EnclosingVarRank, out.items, {}, EnclosingVarRank.lowerRankFirst);
+    return .{ .notes = self.types.beginRankNotes(), .reached = reached };
 }
 
 /// Give back its rank to every enclosing-scope variable that resolving a
 /// frozen scheme's relation merged into one of the scheme's quantified
 /// variables, along with everything that variable now reaches: the parts of
 /// its type, and the callables of the relations attached to it.
-fn restoreEnclosingVarRanks(
+noinline fn restoreEnclosingVarRanks(
     self: *Self,
-    enclosing: []const EnclosingVarRank,
+    merges: *const FrozenRelationMerges,
     env: *Env,
 ) Allocator.Error!void {
-    const reachable = &self.frozen_relation_reachable;
-    for (enclosing) |entry| {
-        if (self.types.resolveVar(entry.var_).desc.rank != .generalized) continue;
+    const enclosing = &self.scratch_enclosing_ranks;
+    enclosing.clearRetainingCapacity();
+    for (self.types.merged_ranks.items[merges.notes.start..]) |merged| {
+        if (@backingInt(merged.var_) >= merges.notes.first_new) continue;
+        if (self.quantifiedByMerge(merged.var_)) try enclosing.append(self.gpa, merged);
+    }
+    std.mem.sort(types_mod.store.MergedRank, enclosing.items, {}, types_mod.store.MergedRank.lowerRankFirst);
+    const reachable = &self.enclosing_var_reachable;
+    for (enclosing.items) |entry| {
+        if (!self.quantifiedByMerge(entry.var_)) continue;
         reachable.clearRetainingCapacity();
         try self.collectReachableVars(entry.var_, reachable);
         var iter = reachable.iterator();
@@ -62768,19 +62857,28 @@ fn restoreEnclosingVarRanks(
             try env.var_pool.addVarToRank(resolved.var_, entry.rank);
         }
     }
+    if (builtin.mode == .debug) {
+        for (merges.reached.items) |reached| std.debug.assert(!self.quantifiedByMerge(reached.var_));
+    }
+}
+
+/// Whether a variable that was an enclosing scope's own is quantified now. A
+/// frozen class is ground, so nothing quantifies it.
+fn quantifiedByMerge(self: *const Self, var_: Var) bool {
+    const word = self.types.resolveVarWord(var_).word;
+    return word.rank == .generalized and !word.flags().frozen;
 }
 
 /// Process the deferred relation at `entry_index` of the drain's queue.
-/// Before relating anything, record in `enclosing` the enclosing-scope
-/// variables its frozen schemes' relations reach
-/// (`collectFrozenRelationEnclosingVars`). An entry that is settled, waits,
-/// or is queued again on its row's value relates nothing and records none.
+/// Before relating anything, open `frozen` if a frozen scheme owns one of its
+/// relations. An entry that is settled, waits, or is queued again on its row's
+/// value relates nothing and opens none.
 inline fn processDeferredDispatchEntryRelations(
     self: *Self,
     env: *Env,
     drain: *StaticDispatchDrain,
     entry_index: usize,
-    enclosing: *std.ArrayList(EnclosingVarRank),
+    frozen: *?FrozenRelationMerges,
 ) std.mem.Allocator.Error!DeferredEntryOutcome {
     const is_numeric_default_pass = drain.is_numeric_default_pass;
     const queued_entry = env.deferred_static_dispatch_constraints.items()[entry_index];
@@ -62884,8 +62982,8 @@ inline fn processDeferredDispatchEntryRelations(
         try self.scratch_deferred_static_dispatch_constraints.append(deferred_constraint);
         return .next;
     }
-    if (self.captured_scheme_owners.count() != 0) {
-        try self.collectFrozenRelationEnclosingVars(queued_entry, enclosing);
+    if (self.captured_scheme_owners.count() != 0 and self.entryHasFrozenRelation(queued_entry)) {
+        frozen.* = try self.noteFrozenRelationMerges(queued_entry);
     }
     dispatch_resolution: while (true) {
         if (dispatcher_content == .err) {
@@ -66836,9 +66934,18 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
     var visited: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer visited.deinit(self.gpa);
 
-    try self.cir.dispatch_relation_merges.ensureUnusedCapacity(self.gpa, first_fold.count());
-    for (merges, 0..) |merge, index| {
-        const dropped = merge.dropped_fn_var;
+    // At each dropped var's first fold, the relation it is published with. A
+    // retained relation is mostly folded after those it absorbed, so walking
+    // the journal backwards finds its answer already known.
+    const selected_at = try self.gpa.alloc(collections.OptionalId(Var), merges.len);
+    defer self.gpa.free(selected_at);
+    var published: usize = 0;
+    var remaining = merges.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        const index = remaining;
+        selected_at[index] = .none;
+        const dropped = merges[index].dropped_fn_var;
         // Visit each dropped var once, at its first fold.
         if (first_fold.get(dropped).? != index) continue;
         // A deferred copy of the folded constraint can still discharge it;
@@ -66849,7 +66956,7 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
         visited.clearRetainingCapacity();
         try visited.put(self.gpa, dropped, {});
         var selected: ?Var = null;
-        var next: collections.OptionalU32 = .some(first_fold.get(dropped).?);
+        var next: collections.OptionalU32 = .some(@intCast(index));
         while (true) {
             // Push this var's folds in reverse so they pop in journal order.
             const push_start = stack.items.len;
@@ -66862,25 +66969,34 @@ fn publishDispatchRelationMerges(self: *Self) Allocator.Error!void {
             std.mem.reverse(Var, stack.items[push_start..]);
 
             const current = stack.pop() orelse break;
-            if (self.dispatch_target_instantiation_by_fn_var.get(current)) |raw_index| {
-                if (selected) |first| {
-                    const first_target = self.dispatch_target_instantiations.items[self.dispatch_target_instantiation_by_fn_var.get(first).?];
-                    const target = self.dispatch_target_instantiations.items[raw_index];
-                    if (first_target.target_env != target.target_env or
-                        !std.meta.eql(first_target.target_binding, target.target_binding))
-                    {
-                        base.invariant("a folded static-dispatch relation reached two different selected methods", .{});
-                    }
-                } else {
-                    selected = current;
+            const found = if (self.dispatch_target_instantiation_by_fn_var.contains(current)) current else found: {
+                const fold = first_fold.get(current) orelse continue;
+                if (fold < index) {
+                    next = .some(fold);
+                    continue;
                 }
-                next = .none;
+                break :found selected_at[fold].get() orelse continue;
+            };
+            const first = selected orelse {
+                selected = found;
                 continue;
+            };
+            const first_target = self.dispatch_target_instantiations.items[self.dispatch_target_instantiation_by_fn_var.get(first).?];
+            const target = self.dispatch_target_instantiations.items[self.dispatch_target_instantiation_by_fn_var.get(found).?];
+            if (first_target.target_env != target.target_env or
+                !std.meta.eql(first_target.target_binding, target.target_binding))
+            {
+                base.invariant("a folded static-dispatch relation reached two different selected methods", .{});
             }
-            next = .of(first_fold.get(current));
         }
+        selected_at[index] = .of(selected);
+        published += @intFromBool(selected != null);
+    }
 
-        const retained = selected orelse continue;
+    try self.cir.dispatch_relation_merges.ensureUnusedCapacity(self.gpa, published);
+    for (merges, selected_at) |merge, selected| {
+        const retained = selected.get() orelse continue;
+        const dropped = merge.dropped_fn_var;
         // A relation folded into a rejected relation shares its rejection:
         // the method it would dispatch through failed to relate to it.
         if (self.types.varStaticDispatchRejected(retained)) {
