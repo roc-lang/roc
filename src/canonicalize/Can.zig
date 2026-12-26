@@ -10876,11 +10876,6 @@ const DefiniteInitAnalyzer = struct {
             return !self.vars.items[idx].initialized;
         }
 
-        /// The capture filter `NodeStore.removeRetiredCapturesOfClosure` takes.
-        pub fn retiresCapture(self: *const @This(), pattern: Pattern.Idx) bool {
-            return self.isTrackedUninitialized(pattern);
-        }
-
         fn addUninitialized(self: *@This(), allocator: Allocator, pattern: Pattern.Idx) Allocator.Error!void {
             if (self.indexOf(pattern) != null) return;
             try self.vars.append(allocator, .{ .pattern = pattern, .initialized = false });
@@ -11147,9 +11142,7 @@ const DefiniteInitAnalyzer = struct {
                     return exprStep(state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
                 }
                 self.open_closures -= 1;
-                // Every lookup in the body of a variable `state` has not
-                // initialized is a runtime error, so the body reads none.
-                try self.can.env.store.removeRetiredCapturesOfClosure(closure.closure, state);
+                self.dropUninitializedCaptures(state, closure.closure);
                 return .{ .done = true };
             },
             .loop => |*loop| switch (loop.stage) {
@@ -11621,6 +11614,21 @@ const DefiniteInitAnalyzer = struct {
                 => {},
             }
         }
+    }
+
+    /// Take the variables `state` has not initialized out of a closure's
+    /// captures: every lookup of one in the closure's body was reported and
+    /// replaced with a runtime error, so the body reads none of them.
+    fn dropUninitializedCaptures(self: *@This(), state: *const InitState, closure_idx: Expr.Idx) void {
+        const store = &self.can.env.store;
+        const captures = store.sliceCaptures(store.exprView(closure_idx).e_closure.decode().captures);
+        var kept: u32 = 0;
+        for (captures) |capture| {
+            if (state.isTrackedUninitialized(store.getCapture(capture).pattern_idx)) continue;
+            captures[kept] = capture;
+            kept += 1;
+        }
+        store.shrinkClosureCaptures(closure_idx, kept);
     }
 
     fn reportUninitializedRead(self: *@This(), expr_idx: Expr.Idx, pattern_idx: Pattern.Idx) Allocator.Error!void {

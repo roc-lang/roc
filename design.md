@@ -4111,8 +4111,9 @@ item, ignoring `Skip` steps. `reserve` takes an additional item count;
 `capacity` reports how many items the set holds before growing: the smaller of
 the entry list's room and the hash table's growth threshold, which rounds up to
 a power of two and so can exceed the room `with_capacity` or `reserve` gave the
-entries. `clear` keeps that capacity for a unique set; a shared one clears to an
-empty set with capacity 0 without allocating, as `List.clear` does.
+entries. `clear` keeps that capacity for a unique set; one that shares its
+entries or its hash table clears to an empty set with capacity 0 without
+allocating, as `List.clear` does.
 `release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
@@ -6754,7 +6755,10 @@ and each platform requirement's identity variables in canonical slot order. The
 copy is canonicalized and sealed like a module's own store, so a row is read in
 one piece, and is packed into one block that holds exactly its entries. It lives
 in the module's environment, is persisted with it, and is rebound with it when a
-restored environment's owners or source nodes have moved.
+restored environment's owners or source nodes have moved. The copy leaves a rigid
+variable no scheme quantifies unquantified: a published codec relation can name
+one a nested definition's annotation declares, and an importer that quantified
+it would give each use of the scheme its own.
 
 Besides types, the interface holds every fact an importer looks up while it
 resolves its references and checks: exposed names, method bindings, what each
@@ -10018,40 +10022,55 @@ whose application lists that type's own context.
 The context is part of every application in the checker's type store. A
 nominal declaration's formals are its header's variables followed by its
 context variables (`NominalDecl.formals`, the last `flags.context_len` of
-them), and its template application, built when the declaration is
-generated, lists the context variables themselves after its header's. An
-instance of a body-local declaration's template shares the context variables
-rather than copying them (`typeDeclTemplateContext`), so every application
-inside the body means the body's own variables, and an application inside the
+them), and its template application, built when the declaration is generated,
+lists the context variables themselves after its header's. An instance of a
+body-local declaration's template shares the context variables rather than
+copying them (`typeDeclTemplateContext`), so every application inside the
+body means the body's own variables, and an application inside the
 declaration's own backing lists them too. Opening an application's backing
 substitutes its trailing arguments for the context formals by variable, as it
 substitutes its declared arguments for the declared formals, and so does
-instantiating a method of the declaration for a dispatch on an application,
-a source dispatch or a generated codec's call of a format method alike
+instantiating a method of the declaration for a dispatch on an application, a
+source dispatch or a generated codec's call of a format method alike
 (`receiverContext`): the method's scheme names the context variables as the
 enclosing functions' own, and its instance reads them as the receiver's
-context arguments. A method of a type an imported module declares in a
-function body is copied with the importing module's copy of the
+context arguments. Where a context argument is a determined type, the
+instance also gets its own copy of each requirement the variable's where
+clause declares, on that argument (`copyContextRequirements`), as any
+instantiation of the variable does: the copy is checked like any other
+requirement, and the instance's evidence names its callable, so the method's
+target, its instantiation and its rejection are all recorded facts. The use
+of the enclosing function that fixed the argument carries the same
+requirement, so a failure is reported there and the copy, with every relation
+derived from it, is rejected without a second report
+(`contextUseReportsRequirement`). A context argument that is itself a
+variable carries its own requirements, and the instance's evidence resolves
+through that variable; the instance then shares the variables the declared
+requirements' callables name (a row a `where` clause leaves to its use), and
+its record leaves them unpaired. A method of a type an imported module
+declares in a function body is copied with the importing module's copy of the
 declaration's context formals in place of the context variables
 (`importedOwnerContextSubstitutions`), so its instance reads them as the
-receiver's context arguments the same way. A method whose signature does not name its type (a
-format's `encode_str : Str, s -> Try(s, e)`) is otherwise related to the
-receiver by nothing, so a fresh copy would make each derivation that
-instantiates it ask for a format no derivation in its chain matches. Instantiation
-and unification then treat context arguments like any other argument: an
-instantiation of the enclosing function's scheme substitutes its variables in
-every application of the type the scheme holds, including those in a
-requirement the scheme carries (a codec requirement naming a body-local
-format), and the generalizer ranks an application over all its arguments, so
-an application inside the body is no more general than the body's
-variables. Source types never write context arguments and printed types and
-diagnostics never show them (`Store.nominalDeclaredArgs`); arity checks and
-argument positions read the declared arguments, and a context argument is an
-invariant position. The escape rule (Body-Local Types Stay In Their Context)
-keeps a value of such a type inside the functions it depends on, so no
-diagnostic compares two applications that differ only in context arguments:
-a relation that fails there is the escape's consequence, and is withdrawn in
-favor of the escape's report.
+receiver's context arguments the same way. No annotation of the importing
+module names those copies, so the record pairs each shared variable with
+itself, which publishes its type (`appendSharedContextRequirementPairs`). A method whose signature does not
+name its type (a format's `encode_str : Str, s -> Try(s, e)`) is otherwise
+related to the receiver by nothing, so a fresh copy would make each
+derivation that instantiates it ask for a format no derivation in its chain
+matches. Instantiation and unification then treat context arguments like any
+other argument: an instantiation of the enclosing function's scheme
+substitutes its variables in every application of the type the scheme holds,
+including those in a requirement the scheme carries (a codec requirement
+naming a body-local format), and the generalizer ranks an application over
+all its arguments, so an application inside the body is no more general than
+the body's variables. Source types never write context arguments and printed
+types and diagnostics never show them (`Store.nominalDeclaredArgs`); arity
+checks and argument positions read the declared arguments, and a context
+argument is an invariant position. The escape rule (Body-Local Types Stay In
+Their Context) keeps a value of such a type inside the functions it depends
+on, so no diagnostic compares two applications that differ only in context
+arguments: a relation that fails there is the escape's consequence, and is
+withdrawn in favor of the escape's report.
 
 Once every body is checked, `finalizeLocalTypeContexts` makes each candidate
 enclosing a recorded reference to a type with a context contextual from the
@@ -10080,18 +10099,52 @@ another module resolves it at its own instantiation of the scheme, and its
 evidence selects methods of the type, which are local procedures of the
 declaring module. Method lookup across checked views therefore returns a
 local procedure target of an imported module like any other target
-(`lookupCheckedMethodTarget`); the target names its declaring module
-(`MethodTarget.module_idx`), and both backends build the procedure in that
-module, from the declaration context of the call instance of the declaring
+(`lookupCheckedMethodTarget`); the target names its declaring module by
+checked digest (`LocalProcedureMethodTarget.module`), since a `module_idx`
+means nothing outside the checking environment that assigned it, and both
+backends build the procedure in that module, from the declaration context of the call instance of the declaring
 function whose dictionaries the caller is building, or of the instance a
 scheme handing the requirement on instantiates it at (Sealed Result Rows),
 while reading the
 dispatch's evidence and substitution in the caller's view. Monotype resolves
-the target's view by that module index (`moduleForModuleIdx`); Boxy lowers
+the target's view by that digest (`moduleForDigest`); Boxy lowers
 the procedure's value with its declaring module's view and switches back to
 the caller's view to read the evidence (`localMethodValue`,
 `localProcInstanceValue`). The instantiated context arguments give the
 procedure's declaration context its types.
+
+A type's context names only the enclosing functions whose variables it
+depends on, and a generic function between one of those and the declaration
+is not named. In a `describe` over `a`, a type that reads `a` can be declared
+in a nested `inner` over `b`; it has the same meaning at every instantiation
+of `inner`, so its values can leave `inner` for the rest of `describe`, and a
+requirement naming it belongs to `describe`'s scheme rather than `inner`'s.
+Its methods are still local procedures of `inner`'s scope, and evidence
+depths in them count that scope. A body or a dictionary that reaches such a
+method with no instance of `inner` therefore enters `inner`'s scope without
+one. `inner`'s scheme quantifies `b`, and it also quantifies any variable of
+an enclosing function that `inner`'s type names: `inner` returns the type
+that reads `a`, so its scheme lists `a` and `a`'s requirements. A local
+function of `inner` that the method calls reads those from `inner`'s scope,
+the innermost that states them. The two kinds are told apart by checked
+identity, because a variable of an enclosing function is one checked type in
+both schemes (`CheckedProcedureTemplateTable.enclosingSchemeVar`,
+`enclosingEvidenceParam`, `enclosingLiteralRequirement`):
+
+- An enclosing function's variable keeps the type, evidence and literal
+  arguments it has in the scope around `inner`.
+- A variable of `inner`'s own takes a type of its own, and evidence and
+  literal arguments nothing reads. That is exact rather than a guess at an
+  instance, since a method that read any of them would have put `b` in the
+  type's context.
+
+Boxy enters the scope in `lexicalScope`, and Monotype in
+`evidenceAtDeclaringScope`; both first look for an instance, in the chain of
+bodies being lowered and in the declaration contexts of the dictionaries
+being built. A Monotype body that uses a method outside the body declaring it
+creates the method's declaration context itself
+(`outsideLocalProcContextId`), which holds no binder because methods capture
+none.
 
 Because every application lists the context variables, identity
 enumeration lists them too. A method of the type
@@ -11535,16 +11588,23 @@ call of it is an erased call. Its value is built only where the declaring
 body's hidden words are explicit: in a worker chain containing the declaring
 body, or from a *declaration context*, the declaring procedure's worker with
 the descriptors, dictionaries, and literal arguments of one instance of it.
-A caller building the dictionaries of a call instance (a direct call, a
-literal chain frame, or a platform requirement's root evidence) builds them
-in that instance's declaration context, since a caller-supplied codec
-requirement of the callee's scheme calls the callee's local procedures. A
+The declaring procedure is a template or a generalized local procedure, whose
+context holds the words its own scheme adds and names the scope declaring it,
+a worker of this body's chain or another declaration context (`LexicalScope`).
+A caller building the dictionaries of a call instance (a direct call, a use of
+a generalized local procedure, a literal chain frame, or a platform
+requirement's root evidence) builds them in that instance's declaration
+context, since a caller-supplied codec requirement of the callee's scheme calls
+the callee's local procedures. Each is built in the scope its evidence is read
+in, whatever scope first reads it. A
 callee whose body hands such a requirement on from a procedure it calls has
 that procedure's instance reached through the recorded edge (Sealed Result
 Rows). The procedure's worker is then a lambda of the declaring procedure's
 worker,
-capturing the instance's words; a procedure with its own scheme resolves its
-own dictionaries in the callee's scope. A method captures no value of its
+capturing the instance's words. What a use of a procedure with its own scheme
+recorded for it (evidence, substitution, and literal arguments) is read in the
+scope the use stands in, not in the declaration context; where checking
+recorded none, they are derived from the use's types in that context. A method captures no value of its
 body other than the body's local procedures it refers to (a sibling method
 it calls), and built from a declaration context each of those is itself
 built from the same context. A body building the dictionaries of a
@@ -11929,6 +11989,15 @@ does not discard the contract of the local procedure's checked body. Synthetic
 imported schemes and ordinary source bindings retain their producer-authored
 classification through serialization and rechecking.
 
+A method of a body-local type also stays instantiable after that scope closes.
+No source expression names it any more, but the type can leave the scope, in a
+returned value or in a codec requirement the enclosing function captured, and a
+later dispatch on the type selects the method. Its scheme therefore keeps its
+requirements for those uses to copy (`TypeScheme.left_scope`), so a use records
+the same evidence pairs whether it is checked inside the scope or after it.
+Such a scheme is no obligation of its own: its requirements were published when
+the scope closed, and finalization neither publishes nor reports them again.
+
 A generic local declaration binds its own composite evidence parameters. Its
 construction recipe records those entries as `from_scheme`, separately from
 checked callable paths and captured enclosing evidence. Checked use edges
@@ -11944,9 +12013,12 @@ and the absolute index of its owner parameter in the checked module's evidence
 pool. Monotype uses the lexical coordinate; Boxy uses the owner index to bind
 and capture a dictionary without recovering ownership from a receiver type.
 The owner parameter records the first edge at its scheme's own scope that
-hands it on, a use or a dispatch edge (whose evidence is the alias scope's
-when the edge is bound to an alias), with the parameter of the instantiated
-scheme that edge fills (`EvidenceParamRecord.forwarded`), so a caller building the requirement's
+hands it on, or, when there is none, the first in a generalized local nested in
+that scope that hands on it or that local's own parameter stating the same
+requirement, a use or a dispatch edge (whose evidence is the alias
+scope's when the edge is bound to an alias), with the scope holding the edge
+and the parameter of the instantiated scheme that edge fills
+(`EvidenceParamRecord.forwarded`), so a caller building the requirement's
 codec reaches the instance of the procedure that declares the codec's local
 procedures (Sealed Result Rows). Every such edge instantiates its callee at
 the types the requirement's relation names and fills the callee's other
@@ -11996,10 +12068,11 @@ each contract once rather than once per contract above it. Each type encodes as 
 key followed by the joint first-visit numbers of its variables in key order, so
 cross-root sharing is part of the digest. Methods encode by name. A procedure
 target encodes by its owning checked module's refs, a local procedure target by
-its lexical site within the recording checked module, and a structural target by
+its lexical site within its declaring checked module together with the recording
+checked module, whose uses build its function value, and a structural target by
 its kind, which with the edge's dispatcher fixes its implementation. A target's
-module index, definition index, and callable type are relative to whichever
-checked module registered it, so the encoding writes none of them.
+definition index and callable type are relative to whichever checked module
+registered it, so the encoding writes neither of them.
 Structural evidence that names a contract identifies it by this digest instead
 of by the module that recorded the edge. A generic codec function that callers
 in several modules use at one record type is therefore one specialization. A
@@ -15248,10 +15321,20 @@ copy takes its own copy first, so the shared one stays pristine. A body that
 took over its annotation's predeclared generation (Def Checking Order) already
 has such a copy when the predeclared scheme quantifies a variable: the scheme
 was copied from that generation and is only ever instantiated, so it serves
-as the annotation's pristine copy (`Check.retainedAnnotationBackup`). Identity
-compares only the flags a copy carries (`DescriptorFlags.copied`), so a type
-whose classes record a defaulting decision or a rejection is identical to its
-own copy and shares it like any other.
+as the annotation's pristine copy (`Check.retainedAnnotationBackup`). A
+block-local annotation's copy shares each type variable of an enclosing
+annotation that the annotation names, by looking it up or through the context
+of a body-local type (Body-Local Type Context), as its predeclared scheme does
+(`Check.generatedAnnotationBackup`, `Check.collectEnclosingRigidVars`). Every
+such faithful copy, a predeclared scheme's included, also shares the platform
+abstract types, which belong to the module and which ordinary instantiation
+shares by rank. A binding whose body is rejected takes its type from that copy,
+so a separate copy of the enclosing variable would give the binding a type its
+annotation does not declare: a value's would not match the enclosing variable,
+and a function's would accept every type in its place. Identity compares only
+the flags a copy carries (`DescriptorFlags.copied`), so a type whose classes
+record a defaulting decision or a rejection is identical to its own copy and
+shares it like any other.
 
 A row the reference itself WRITES as a type argument is decided the same way,
 by composition rather than by inheritance. A declaration's formal stands
@@ -17150,7 +17233,7 @@ same codec once more, without end. Checking keeps the chain of derivations
 explicit instead: each derivation records a frame
 (`Check.codec_derivation_frames`) naming the derivation whose method
 instantiation required its relation, read from the requirements registered
-while that derivation ran (`codec_derivation_frame_by_child_fn_var`). A relation
+while that derivation ran (`codec_derivation_child_by_fn_var`). A relation
 whose value shape, format, and state equal those of a derivation in its own
 chain (compared as `derivedCodecVarsEql` compares a recursive nominal's
 applications) is that derivation recurring. Its runtime callable is unified
@@ -17164,6 +17247,36 @@ instantiates nothing. Checked output indexes a recurring relation at its
 derivation (`EvidencePass.buildIndexes`), so the method's evidence names the
 derivation that calls the method, and Monotype specializes the cycle like any
 recursive call.
+
+The key is only as exact as the method instantiation that builds it, so a
+selected method instantiates the scheme its other uses do. Its predeclared
+scheme stands in until its group's boundary has published its own
+(`Check.standInSchemeVar`). Afterwards the requirements its body left on the
+scheme name the scheme's own variables, and a copy of the predeclared scheme
+beside them would leave the state a requirement asks for unrelated to the state
+the method was called with.
+
+A chain can also never recur. A string method that encodes a `Str` at a
+state of `[state]` asks for a derivation at `s`, then `List(s)`, then
+`List(List(s))`, and one that asks at a variable nothing determines asks at a
+new variable each time. Every requirement a derivation registers records the
+scheme's requirement it is a copy of (`CodecDerivationChild`), and every frame
+records it in turn. When an ancestor derived the same scheme requirement and
+its value shape, format, and state each embed in the relation's
+(`dispatchReceiverEmbedGrade`), the relation's derivation selects at least the
+methods the ancestor's did, so it requires the relation once more. One such
+step can come from the types a use supplied, so a frame records it
+(`embeds_ancestor`), as ordinary dispatch records its first growth step; a
+relation that takes a second is rejected as Recursive Dispatch
+(`Check.placeCodecDerivation`). The scheme's own instance and each of its uses
+walk the chain at variables of their own, so the error is identified by the
+scheme requirement and reported once for it (`Check.reported_codec_chains`).
+Comparing only derivations of one scheme requirement is what accepts a format
+whose methods encode several fixed types, each larger than the last: each is a
+requirement of its own, and the chain through them ends. A module has finitely
+many scheme requirements and type constructors, so an endless chain would have
+to embed the derivations of one requirement in each other without end, and every
+chain is therefore either finite or rejected.
 
 Under `.boxy` the cycle is a dictionary that captures itself: the constructor
 captures its format's local procedures, and the method's own scheme
@@ -17290,13 +17403,16 @@ The instance's copy of each of the template's variables is that variable
 throughout the instance's derivation (`Check.final_codec_instance_copies`). A
 format method of a type declared in the definition's body can name the
 definition's own variable in its signature (`rename_field : LocalFormat(a),
-Str -> Str`, with `a` the enclosing function's), and instantiating the method
-for the derivation reads that variable as the instance's copy rather than
-copying it again (`instantiateGeneratedCodecMethodTarget`). A second copy would
+Str -> Str`, with `a` the enclosing function's). The variable is part of the
+type's context, so the instance's copy of the format lists the instance's copy
+of it, and instantiating the method for the derivation reads it from there
+(Body-Local Type Context) rather than copying it again. A second copy would
 carry the variable's `where` requirements as an instantiated relation of its
 own, whose receiver the instance's rigid copy then answers without being the
-variable the definition's clause declares. A derivation a format method's own
-requirement asks for reads the copies of the derivation that required it.
+variable the definition's clause declares. A variable the method itself
+quantifies is no part of that context: each instantiation copies it, so a
+method that requires its own codec at another state is instantiated at that
+state, even when the template is the method's own requirement.
 
 The instance's copies stand for the variables the template quantifies, and
 nothing but the instance reaches them, so the ambiguity rule never judges
@@ -17318,6 +17434,28 @@ its own quantified variables fresh, the enclosing scope's shared. The enclosing
 scheme then validates it at each of its own uses, so a function whose dead
 local parser captures its argument is rejected at a `Str` call exactly as it
 would be if the local were called.
+A relation that names none of the definition's own quantified variables is the
+enclosing scope's already, and joins that scope's scheme unchanged
+(`Check.activateSchemeDeferredCodecConstraints`).
+A relation with an input the definition quantifies by inference (`y` in a local
+`middle = |y| encode({ x, y }, state)`) waits for a use of the definition, which
+settles the input and gives the enclosing scope its own copy, so the boundary
+makes none (`Check.codecInputsAwaitUse`) unless the relation already waits for
+its final validation.
+A variable the definition's annotation declares (`b` in a local
+`middle : b -> Str where [b.encoder_for : ...]`) is not one the enclosing
+scheme's uses can choose: only a use of the definition does. The boundary's
+copy therefore keeps it rigid, with its `where` clause, at the outermost rank,
+which no scheme quantifies and an import keeps unquantified
+(`copy_import.UnquantifiedRigids`), so each use of the enclosing scheme shares it and
+validates the relation at its own state for every type the clause admits. The
+clause's evidence comes from the definition's scope, which no use of the
+enclosing scheme enters, so the evidence publication records for that
+validation names it as unreachable (`static_dispatch.unpinnedDispatchResolution`).
+The boundary makes no copy at all of a relation that reaches only rigid
+variables of the enclosing scopes. The definition's private instance keeps
+those rigid, so validating it proves the relation at every type the enclosing
+annotations let a use choose.
 
 A relation whose state is known at the boundary is unaffected: it is validated
 there, before generalization, so its constraints enter the definition's type
@@ -20943,12 +21081,22 @@ as the lookup's evidence names it. A use of a procedure alias builds the
 dictionaries of its chain's first scope in a declaration context of that
 scope (`Builder.aliasUseDictionaries`), so a codec those dictionaries build
 for the procedure the chain reaches finds its instance through the chain the
-same way, whether or not anything hands the requirement on further. Every
-generalized scope between an edge
-and the scheme a requirement belongs to captures the requirement in its own
-scheme, since the relation names a variable of a scope outside it, so the
-edge that hands a requirement on is always at the scope whose parameter it
-fills, at evidence depth zero.
+same way, whether or not anything hands the requirement on further. A local
+scheme alias can also name a local procedure that captures values, which no
+such chain reaches. Every use of a local alias therefore enters the alias's
+own scope inside the scope holding the use, with that scope's dictionaries
+built in a declaration context of it (`Builder.localAliasDeclaration`), and
+follows the alias's lookup there as an edge like any other
+(`Builder.forwardedUse`). A
+relation that names no variable of the generalized local holding the
+edge can be a requirement of that local's scheme and of an enclosing
+scheme at once. The two are one requirement
+(`EvidenceParamRecord.statesRequirementOf`), so an edge that fills a parameter
+with the inner one hands the enclosing one on as well, from the inner scope.
+No use instantiates that scope for the enclosing one: it is entered at the
+enclosing scope's own types and evidence, like a scope a method is reached in
+without an instance (Body-Local Type Context), an alias's as well as a
+procedure's (`Builder.enterUnenteredAlias`).
 `test/cli/WidenClosedImplDeclarationContext.roc` runs that case and local
 procedures built from a declaration context whose own requirements and
 bodies call a method at a wider row; `test/cli/ForwardedLocalCodecRequirement.roc`
@@ -21793,8 +21941,13 @@ is filed per strategy only because of its stored images, Stored Images).
   variable its own instance, so `inner = |x| [other, (holder.run)(x)]`,
   whose read of the polymorphic constant `holder` names only the enclosing
   function's variable, forwards that read's requirement to the enclosing
-  scheme at each call of `inner`), recording the type after the edge's
-  substitution, the edge, and the callee's literal requirement index. Literal requirements are
+  scheme at each call of `inner`; a dispatch that selects a method of a type
+  declared in a function body, which is such a generalized local function,
+  of this module or of an imported one), recording the type after the edge's
+  substitution, the edge, and the callee's literal requirement index. A variable
+  an enclosing scheme quantifies is that scheme's own in the recorded type, not
+  an instance of it, since an importing module substitutes the scheme's
+  variables at its uses. Literal requirements are
   computed to a fixpoint over the module's schemes and deduplicated by
   literal, type key, and the type's variables, so a recursive call at the same
   types adds nothing, however many roots its instantiations produce.
@@ -21979,6 +22132,14 @@ evidence reads through them. A conversion reads the requirements of the
 literal's own closed type, whose evidence names no scope, so a read of an
 unentered scope is a compiler invariant. A frame descriptor is never read: a
 frame's types are its environment.
+
+The frame of a generalized local is entered inside the frame of the scope that
+declares the local, wherever its use stands (a use in a sibling local, a
+dispatch that selects a method of a type whose value left the scope), since its
+evidence counts scopes outward from its declaration (`Body.declaringFrame`).
+What the use recorded is still read in the scope holding the use
+(`AliasScopes.Entered.holder`). An enclosing scope the chain has not entered is
+entered at the local's types, its dictionaries derived from them.
 
 Literal frames retain checked substitutions rather than runtime call instances.
 Each demanded type reads its variables' actuals through those scoped
@@ -34307,6 +34468,22 @@ guards; that check is never answered from a proof. `List.keep_if_try` swaps
 kept items down the same way: it can stop at an `Err`, and a swap leaves
 every slot holding a live item, so the list is released like any other on
 that path.
+
+`Dict.keep_if` filters its entry list with `List.keep_if`, and so do the Dict
+and Set filters built on it. When no entry was dropped, every entry kept its
+index, so the bucket table is still right and passes through unread. Otherwise
+the table is rebuilt. `dict_empty_table` picks the table to fill: it empties
+the old one in place when `list_owned_unique` says nothing else refers to it,
+and otherwise allocates one for the entries that were kept, or none when no
+entry was. A shared table is therefore never copied.
+
+`Dict.clear` runs `List.clear` on the entries and then on the bucket table. The
+two are shared separately: overwriting or mapping the values of a shared
+dictionary copies its entries and leaves the table shared. When either comes
+back with no room, the cleared dictionary has no table and so no capacity, and
+the clear allocates nothing. Entries that kept their room stay with it, and
+`dict_ensure_capacity` sizes the next table for that room, so refilling the
+dictionary allocates one table instead of growing from the smallest.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
