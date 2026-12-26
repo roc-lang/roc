@@ -74617,7 +74617,7 @@ test "completion analysis separates backing visibility authority and changed bac
     }
 }
 
-test "completion analysis preserves open empty rows and invalidates payload replacements" {
+test "completion analysis preserves open empty rows and invalidates a payload's old answer" {
     var fixture: CompletionAnalysisFixture = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
@@ -74631,16 +74631,17 @@ test "completion analysis preserves open empty rows and invalidates payload repl
     try fixture.expectUninhabited(open_row, .inspectable_only, true);
 
     const name = try fixture.name_store.internTagLabel("Value");
+    const payload = try graph.newNode(.{ .unresolved = InstVariable.row(.empty_tag_union) });
     const row = try graph.newNode(.{ .tag_union = .{
-        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = name, .checked_name = name, .payloads = try graph.arena().dupe(NodeId, &.{empty}) }}),
+        .tags = try graph.arena().dupe(InstTag, &.{.{ .name = name, .checked_name = name, .payloads = try graph.arena().dupe(NodeId, &.{payload}) }}),
         .ext = empty,
     } });
-    try fixture.expectUninhabited(row, .inspectable_only, true);
     const scalar = try graph.newNode(.{ .primitive = .i64 });
-    try fixture.expectRelation(.completed, row, scalar);
-    try graph.replaceTagPayloadNode(row, name, 0, scalar);
     try fixture.expectUninhabited(row, .inspectable_only, false);
     try fixture.expectRelation(.mismatch, row, scalar);
+    try graph.unify(payload, empty);
+    try fixture.expectUninhabited(row, .inspectable_only, true);
+    try fixture.expectRelation(.completed, row, scalar);
 }
 
 test "completion analysis does not publish a recursive inhabitation assumption" {
