@@ -13868,10 +13868,12 @@ fn certifySlotRelease(comptime slot: enum { field, payload }, boxable: bool, ext
         .next = release,
     } }, .test_fixture);
     _ = try f.addProc(&.{ desc, container }, read, .i64);
-    f.certify() catch |err| {
-        if (boxable and err == error.Certification) return err;
-        std.debug.print("certification failed: {s}\n", .{f.diag.message()});
-        return err;
+    f.certify() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Certification => {
+            if (!boxable) std.debug.print("certification failed: {s}\n", .{f.diag.message()});
+            return err;
+        },
     };
 }
 

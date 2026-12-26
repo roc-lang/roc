@@ -238,9 +238,12 @@ fn runApp(lowered: *const lir.CheckedPipeline.LoweredProgram) RunError!void {
         .ret_layout = root.ret_layout,
         .arg_ptr = @ptrCast(&empty_args),
         .ret_ptr = @ptrCast(&exit_code),
-    }) catch |err| {
-        if (err == error.Crash) std.log.err("boxy recursive payload app crashed: {s}", .{interpreter.getCrashMessage()});
-        return err;
+    }) catch |err| switch (err) {
+        error.Crash => {
+            std.log.err("boxy recursive payload app crashed: {s}", .{interpreter.getCrashMessage()});
+            return err;
+        },
+        else => return err,
     };
     try std.testing.expectEqual(@as(i8, 0), exit_code);
     try host.checkForLeaks();
