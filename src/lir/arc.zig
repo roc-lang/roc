@@ -5867,7 +5867,10 @@ const Inserter = struct {
             break :decided retains;
         } else try self.ownershipPlaceUsedInPath(next, unit);
         const has_unit = owned.contains(unit);
-        const restitution = if (root_used)
+        // A read that releases its slot's recursion box leaves no slot for a
+        // call to hand the root's unit back into.
+        const releases_box = self.store.stmtRowOrDefault(self.store.getCFStmtImmediate(stmt).assign_ref.extra).payload_boxable;
+        const restitution = if (root_used and !releases_box)
             try self.carriedRootRestitution(target, unit, next)
         else
             null;
@@ -8912,7 +8915,31 @@ const Inserter = struct {
         if (kept == 0) return next;
         const container = self.dismantleFor(local) orelse arcInvariant("ARC kept-field retain had no committed container");
         if ((kept & ~container.full_mask) != 0) arcInvariant("ARC kept-field retain exceeded its committed aggregate field domain");
+        // A boxable field's slot can hold a recursion box, whose count a
+        // retain of the value inside it does not raise. The container raises
+        // every slot instead and releases the ones it gives up, which leaves
+        // the same units.
+        if (self.keepsBoxableSlot(local, container, kept)) {
+            const tail = try self.releaseResidualFields(local, local, container, container.full_mask & ~kept, cause, next);
+            const rc = self.rcHelperForLocal(.incref, local);
+            return try addCanonicalRetain(self.store, local, rc, self.rcAtomicity(local), 1, self.rcOrigin(cause, .incref, local), tail);
+        }
         return try self.retainKeptSlots(local, local, container.layout_idx, 0, container, kept, cause, next);
+    }
+
+    /// Whether a `kept` piece of the dismantled container `local` is in a
+    /// boxable field (`LIR.ProductShape.boxable`).
+    fn keepsBoxableSlot(self: *const Inserter, local: LIR.LocalId, container: arc_dismantle.Container, kept: u64) bool {
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, local) orelse arcInvariant("kept product has no ownership shape");
+        if (fields.shape == null) return false;
+        for (0..fields.len()) |index| {
+            const field = fields.at(@intCast(index));
+            if (!field.boxable or !self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
+            var coverage: SlotCoverage = .{};
+            self.residualCoverage(container, kept, field.layout, fields.slotBaseAt(@intCast(index)), &coverage);
+            if (coverage.residual) return true;
+        }
+        return false;
     }
 
     /// Raise the kept stored units of the struct `source`, whose slots start

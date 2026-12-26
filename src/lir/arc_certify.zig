@@ -1086,6 +1086,10 @@ const ValueInfo = struct {
     /// The read was stamped a take: the value claims its stored unit from
     /// `payload_source` and is never a view of the container's slots.
     payload_taken: bool = false,
+    /// The slot read can be a recursion box and the read was not stamped a
+    /// take: the value is in the box, so no later consumption of it moves
+    /// the slot's unit, which only a take that releases the box does.
+    payload_in_box: bool = false,
     /// The read was stamped a supply (`LIR.TakeKind.supply`): an incref of
     /// the value gives the container it was read from, through any chain of
     /// supply reads, one more unit of the slots it reaches.
@@ -1543,6 +1547,7 @@ const SummaryProvenance = struct {
     payload_source: OptionalU32 = .none,
     payload_projection: arc_dismantle.Projection = .none,
     payload_taken: bool = false,
+    payload_in_box: bool = false,
 };
 
 fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenance) bool {
@@ -1552,7 +1557,8 @@ fn summaryProvenanceEql(a: ?*const SummaryProvenance, b: ?*const SummaryProvenan
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 /// Whether two proofs can join to one: they are the same proof, or they differ
@@ -1566,7 +1572,8 @@ fn summaryProofsJoinable(a: ?*const SummaryProvenance, b: ?*const SummaryProvena
         std.mem.eql(u32, a.?.holder_reprs, b.?.holder_reprs) and
         a.?.payload_source == b.?.payload_source and
         a.?.payload_projection.eql(b.?.payload_projection) and
-        a.?.payload_taken == b.?.payload_taken;
+        a.?.payload_taken == b.?.payload_taken and
+        a.?.payload_in_box == b.?.payload_in_box;
 }
 
 const SummaryProvenanceContext = struct {
@@ -1581,6 +1588,7 @@ const SummaryProvenanceContext = struct {
         hasher.update(std.mem.asBytes(&provenance.payload_source));
         hasher.update(std.mem.asBytes(&provenance.payload_projection));
         hasher.update(std.mem.asBytes(&provenance.payload_taken));
+        hasher.update(std.mem.asBytes(&provenance.payload_in_box));
         return hasher.final();
     }
 
@@ -1589,7 +1597,8 @@ const SummaryProvenanceContext = struct {
             std.mem.eql(u32, a.holder_reprs, b.holder_reprs) and
             a.payload_source == b.payload_source and
             a.payload_projection.eql(b.payload_projection) and
-            a.payload_taken == b.payload_taken;
+            a.payload_taken == b.payload_taken and
+            a.payload_in_box == b.payload_in_box;
     }
 };
 
@@ -2771,6 +2780,9 @@ const Certifier = struct {
             if (info.payload_source == no_value) break :walk false;
             const container = info.payload_source;
             if (info.payload_projection.isNone()) break :walk false;
+            // Consuming a value still in its slot's recursion box would leave
+            // the box behind.
+            if (mode == .consume and info.payload_in_box) break :walk false;
             const container_origin = self.values.items[container].origin;
             const container_layout_idx = self.store.getLocal(container_origin).layout_idx;
             const container_layout = self.layouts.getLayout(container_layout_idx);
@@ -3812,6 +3824,7 @@ const Certifier = struct {
             else
                 info.payload_projection,
             .payload_taken = payload_source != .none and info.payload_taken,
+            .payload_in_box = payload_source != .none and info.payload_in_box,
         });
         return .{ .provenance = provenance, .uncarried_live_lender = uncarried_live_lender };
     }
@@ -3841,6 +3854,7 @@ const Certifier = struct {
             .payload_source = candidate.payload_source,
             .payload_projection = candidate.payload_projection,
             .payload_taken = candidate.payload_taken,
+            .payload_in_box = candidate.payload_in_box,
         };
         interned.key_ptr.* = provenance.*;
         interned.value_ptr.* = provenance;
@@ -3876,6 +3890,7 @@ const Certifier = struct {
                 hasher.update(std.mem.asBytes(&provenance.payload_source));
                 hasher.update(std.mem.asBytes(&provenance.payload_projection));
                 hasher.update(std.mem.asBytes(&provenance.payload_taken));
+                hasher.update(std.mem.asBytes(&provenance.payload_in_box));
             }
             hasher.update(std.mem.asBytes(&entry.abi_live));
             hasher.update(std.mem.asBytes(&entry.immortal));
@@ -3992,6 +4007,7 @@ const Certifier = struct {
                 self.values.items[value].payload_source = container;
                 self.values.items[value].payload_projection = provenance.payload_projection;
                 self.values.items[value].payload_taken = provenance.payload_taken;
+                self.values.items[value].payload_in_box = provenance.payload_in_box;
             }
         }
 
@@ -6447,7 +6463,7 @@ const Certifier = struct {
                             try state.setVariantDiscriminant(assign.target, source_value);
                         },
                         .field => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadReadWithShell(
                                 &state,
                                 assign.target,
@@ -6455,6 +6471,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 null,
+                                in_box,
                                 self.store.getU32Span(self.store.stmtRowOrDefault(assign.extra).residual_shell_absent_fields),
                             );
                         },
@@ -6465,9 +6482,10 @@ const Certifier = struct {
                             arc_dismantle.encodeProjection(assign.op).?,
                             self.store.stmtRowOrDefault(assign.extra).take_kind,
                             assign.op.tag_discriminant,
+                            false,
                         ),
                         .tag_payload_struct => {
-                            try self.requireBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
+                            const in_box = try self.checkBoxReleaseStamp(assign.target, assign.op, self.store.stmtRowOrDefault(assign.extra));
                             try self.bindPayloadRead(
                                 &state,
                                 assign.target,
@@ -6475,6 +6493,7 @@ const Certifier = struct {
                                 arc_dismantle.encodeProjection(assign.op).?,
                                 self.store.stmtRowOrDefault(assign.extra).take_kind,
                                 assign.op.tag_discriminant,
+                                in_box,
                             );
                         },
                         inline .list_reinterpret, .nominal => try self.bindSameValue(&state, assign.target, assign.op.source),
@@ -6977,8 +6996,10 @@ const Certifier = struct {
     /// A take releases the slot it leaves exactly when that slot is boxable
     /// (a field its source's product shape marks, or a `payload_boxable` tag
     /// payload), and then moves the value into storage of the target's own:
-    /// the slot's box does not outlive the take.
-    fn requireBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
+    /// the slot's box does not outlive the take. A supply read of such a slot
+    /// would raise the value in the box and not the box, which is what the
+    /// slot holds. Returns whether the read leaves its value in such a slot.
+    fn checkBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!bool {
         const boxable = switch (op.kind) {
             .field => self.store.getLocal(op.source).product != .none and
                 arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,
@@ -6990,7 +7011,12 @@ const Certifier = struct {
             self.diag.context_proc = self.current_proc;
             return self.fail("read {d} of dynamic value {d} disagrees with its slot on releasing a recursion box", .{ op.index, @backingInt(op.source) });
         }
-        if (!extra.releases_recursion_box) return;
+        if (boxable and extra.take_kind == .supply) {
+            self.diag.context_local = op.source;
+            self.diag.context_proc = self.current_proc;
+            return self.fail("supply read of boxable slot {d} of dynamic value {d} raises no recursion box", .{ op.index, @backingInt(op.source) });
+        }
+        if (!extra.releases_recursion_box) return boxable;
         if (self.store.getLocal(target).dyn) |dyn| {
             if (dyn.storage == .view) {
                 self.diag.context_local = target;
@@ -6998,14 +7024,16 @@ const Certifier = struct {
                 return self.fail("take of boxable slot {d} of dynamic value {d} binds a view of the box it releases", .{ op.index, @backingInt(op.source) });
             }
         }
+        return false;
     }
 
-    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32) CertifyError!void {
-        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, self.store.getU32Span(LIR.U32Span.empty()));
+    fn bindPayloadRead(self: *Certifier, state: *State, target: LIR.LocalId, source: LIR.LocalId, projection: arc_dismantle.Projection, take_kind: LIR.TakeKind, tag_discriminant: ?u32, in_box: bool) CertifyError!void {
+        return self.bindPayloadReadWithShell(state, target, source, projection, take_kind, tag_discriminant, in_box, self.store.getU32Span(LIR.U32Span.empty()));
     }
 
-    /// `shell` names the target's ownership slots a struct or tag union view
-    /// no longer holds; see `validateResidualShellFields`.
+    /// `in_box` is `ValueInfo.payload_in_box`. `shell` names the target's
+    /// ownership slots a struct or tag union view no longer holds; see
+    /// `validateResidualShellFields`.
     fn bindPayloadReadWithShell(
         self: *Certifier,
         state: *State,
@@ -7014,6 +7042,7 @@ const Certifier = struct {
         projection: arc_dismantle.Projection,
         take_kind: LIR.TakeKind,
         tag_discriminant: ?u32,
+        in_box: bool,
         shell: anytype,
     ) CertifyError!void {
         if (!self.isRc(target) and self.isRc(source)) {
@@ -7100,6 +7129,7 @@ const Certifier = struct {
         info.payload_projection = projection;
         info.payload_taken = take_kind == .take;
         info.payload_supply = take_kind == .supply;
+        info.payload_in_box = in_box;
     }
 
     /// A default edge proves a variant when the explicit arms name every

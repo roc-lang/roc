@@ -600,6 +600,10 @@ const Read = struct {
     /// The read defines a view: its result reads the container's slots in
     /// place instead of holding them.
     view: bool = false,
+    /// The slot read can be a recursion box (`ProductFields.Field.boxable`),
+    /// so its unit leaves the container only by a take at this read, which
+    /// releases the box, and never at a later operand.
+    boxable: bool = false,
     /// The view the read's source belongs to, absent for a read of the
     /// container itself or of a transparent alias of it.
     through: OptionalU32 = .none,
@@ -776,6 +780,9 @@ const Analysis = struct {
     /// the local it projects; absent otherwise. Such a local denotes its
     /// source's whole ownership unit.
     projection_source: []const OptionalU32,
+    /// Borrowed payloads read from slots that can be recursion boxes, by
+    /// payload local. Empty for a program without dynamic tag unions.
+    boxed_payloads: *const BoxedPayloads,
     /// Canonical projected struct binding for repeated complete reads of the
     /// same root and committed layout.
     projected_container: []const OptionalU32,
@@ -1217,8 +1224,9 @@ const Analysis = struct {
         // its slots can sit in one recursion box, which only a take of the
         // whole field releases.
         const target_layout_tag = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag;
+        const boxable = ProductFields.of(self.store, self.layouts, source).?.at(field_idx).boxable;
         const view = self.state[target_index] == .unknown and
-            !ProductFields.of(self.store, self.layouts, source).?.at(field_idx).boxable and
+            !boxable and
             self.rc_local[target_index] and
             self.solution.isBorrowed(target) and
             !self.is_param[target_index] and
@@ -1239,6 +1247,7 @@ const Analysis = struct {
             .target = target,
             .slots = slots,
             .view = view,
+            .boxable = boxable,
             .through = through,
         }, through);
         return view;
@@ -3434,16 +3443,66 @@ fn valuePathHoldsUnit(analysis: *const Analysis, solution: *const arc_solve.Solu
 /// ownership-complete projection (through any number of such projections
 /// and aliases) of one. A complete projection holds every refcounted byte
 /// its source owns, so consuming it consumes the source's whole unit.
-fn carriesReadValue(analysis: *const Analysis, solution: *const arc_solve.Solution, local: LIR.LocalId, root: u32) bool {
+///
+/// A payload in a recursion box's slot (`BoxedPayload`) ends the chain unless
+/// `chain` passes through such slots.
+fn carriesReadValue(analysis: *const Analysis, solution: *const arc_solve.Solution, local: LIR.LocalId, root: u32, chain: ValueChain) bool {
     var cursor = @backingInt(solution.unitLocalOf(local));
     var steps: usize = 0;
     while (cursor != root) {
-        const source = projectionLender(analysis, cursor) orelse return false;
+        const source = projectionLender(analysis, cursor) orelse switch (chain) {
+            .unboxed => return false,
+            .through_boxes => (analysis.boxed_payloads.get(cursor) orelse return false).source,
+        };
         cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
         steps += 1;
         if (steps > analysis.projection_source.len) dismantleInvariant("ARC dismantle projection chain contained a cycle");
     }
     return true;
+}
+
+/// Which ownership-complete projections a value chain follows
+/// (`carriesReadValue`).
+const ValueChain = enum {
+    /// Only projections whose consumption moves the unit of the value they
+    /// read.
+    unboxed,
+    /// Also borrowed payloads in slots that can be recursion boxes. Their
+    /// consumption moves the unit once each such read is a take.
+    through_boxes,
+};
+
+/// A borrowed read of a dynamic tag union's only payload from a slot that
+/// can be a recursion box (`LIR.RefExtra.payload_boxable`). The payload holds
+/// every refcounted byte of the union, but only a take at the read releases
+/// the box, so the read starts an ownership place of its own: it holds the
+/// union's unit from the read on where something consumes that unit
+/// through it, and is an ordinary borrow everywhere else.
+const BoxedPayload = struct {
+    source: u32,
+};
+
+const BoxedPayloads = std.AutoArrayHashMapUnmanaged(u32, BoxedPayload);
+
+fn readsPayloadInBox(store: *const LirStore, solution: *const arc_solve.Solution, stmt: LIR.CFStmtId) bool {
+    const assign = store.getCFStmtImmediate(stmt).assign_ref;
+    return assign.op.kind == .tag_payload_struct and solution.isBorrowed(assign.target) and
+        store.stmtRowOrDefault(assign.extra).payload_boxable;
+}
+
+/// Adds `payload`, and every boxed payload its value is read through, to
+/// `held`: a payload can hold a unit only where the one enclosing it does.
+fn holdBoxedPayload(gpa: Allocator, analysis: *const Analysis, solution: *const arc_solve.Solution, held: *std.AutoHashMapUnmanaged(u32, void), payload: u32) Allocator.Error!void {
+    var cursor = payload;
+    while (true) {
+        if ((try held.getOrPut(gpa, cursor)).found_existing) return;
+        var source = analysis.boxed_payloads.get(cursor).?.source;
+        while (true) {
+            cursor = @backingInt(solution.unitLocalOf(@fromBackingInt(source)));
+            if (analysis.boxed_payloads.contains(cursor)) break;
+            source = projectionLender(analysis, cursor) orelse return;
+        }
+    }
 }
 
 fn projectionLender(analysis: *const Analysis, cursor: u32) ?u32 {
@@ -3473,6 +3532,7 @@ fn operandSiteUse(
     forest_mark: []const bool,
     root: u32,
     stmt_id: LIR.CFStmtId,
+    chain: ValueChain,
 ) ?OperandUse {
     switch (store.getCFStmtImmediate(stmt_id).*) {
         .assign_call => |stmt| {
@@ -3484,7 +3544,7 @@ fn operandSiteUse(
                 const arg = GuardedList.at(args, position);
                 if (!forest_mark[@backingInt(arg)]) continue;
                 if (found != null or position >= arc_sig.tracked_param_count or !rc_local[@backingInt(arg)]) return null;
-                if (!carriesReadValue(analysis, solution, arg, root)) return null;
+                if (!carriesReadValue(analysis, solution, arg, root, chain)) return null;
                 const bit = arc_sig.paramBit(position).?;
                 // A borrowed position takes a field only through the
                 // callee's owned variant, which only a call within the
@@ -3513,7 +3573,7 @@ fn operandSiteUse(
                 const arg = GuardedList.at(args, position);
                 if (!forest_mark[@backingInt(arg)]) continue;
                 if (found != null or position >= 64 or !rc_local[@backingInt(arg)]) return null;
-                if (!carriesReadValue(analysis, solution, arg, root)) return null;
+                if (!carriesReadValue(analysis, solution, arg, root, chain)) return null;
                 const bit = @as(u64, 1) << @intCast(position);
                 if ((mask & bit) == 0) return null;
                 // A retained operand moves into the result only when the
@@ -3642,7 +3702,7 @@ fn forwardsWholeOnEveryReturn(
                         const arg = GuardedList.at(args, position);
                         if (!forest_mark[@backingInt(arg)]) continue;
                         if (found or position >= arc_sig.tracked_param_count) return false;
-                        if (!carriesReadValue(analysis, solution, arg, root)) return false;
+                        if (!carriesReadValue(analysis, solution, arg, root, .unboxed)) return false;
                         const bit = arc_sig.paramBit(position).?;
                         const total = (component_totals[@backingInt(stmt.proc)] & bit) != 0;
                         if (callee_sig.paramMode(position) != .owned and !total) return false;
@@ -3659,7 +3719,7 @@ fn forwardsWholeOnEveryReturn(
                         const arg = GuardedList.at(args, position);
                         if (!forest_mark[@backingInt(arg)]) continue;
                         if (found or position >= 64) return false;
-                        if (!carriesReadValue(analysis, solution, arg, root)) return false;
+                        if (!carriesReadValue(analysis, solution, arg, root, .unboxed)) return false;
                         if ((effect.consume_args & (@as(u64, 1) << @intCast(position))) == 0) return false;
                         found = true;
                     }
@@ -3676,12 +3736,12 @@ fn forwardsWholeOnEveryReturn(
                 },
                 .assign_tag => |stmt| {
                     const payload = stmt.payload orelse return false;
-                    if (!forest_mark[@backingInt(payload)] or !carriesReadValue(analysis, solution, payload, root)) return false;
+                    if (!forest_mark[@backingInt(payload)] or !carriesReadValue(analysis, solution, payload, root, .unboxed)) return false;
                     try scratch.forwards.append(gpa, mention);
                 },
                 .ret => |stmt| {
                     if (sig.ret_mode != .owned) return false;
-                    if (!forest_mark[@backingInt(stmt.value)] or !carriesReadValue(analysis, solution, stmt.value, root)) return false;
+                    if (!forest_mark[@backingInt(stmt.value)] or !carriesReadValue(analysis, solution, stmt.value, root, .unboxed)) return false;
                     try scratch.forwards.append(gpa, mention);
                 },
                 .init_uninitialized,
@@ -4202,7 +4262,7 @@ fn aggregateMovesWhole(
     for (0..GuardedList.borrowLen(operands)) |index| {
         const operand = GuardedList.at(operands, index);
         if (!forest_mark[@backingInt(operand)]) continue;
-        if (found or !carriesReadValue(analysis, solution, operand, root)) return false;
+        if (found or !carriesReadValue(analysis, solution, operand, root, .unboxed)) return false;
         found = true;
     }
     return found;
@@ -4255,7 +4315,8 @@ fn collectBorrowForest(
 
 /// Whether any mention of a member of the marked borrow forest of `root` is a
 /// consuming operand: the forest's binding then carries its field to an owned
-/// consumer.
+/// consumer. A binding that holds its field from its read on carries it there
+/// through boxed payloads too, which then hold it in turn.
 fn forestHasOperandSite(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
@@ -4270,7 +4331,7 @@ fn forestHasOperandSite(
     for (forest) |borrower| {
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
-            if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt) != null) return true;
+            if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt, .through_boxes) != null) return true;
         }
     }
     return false;
@@ -4283,7 +4344,7 @@ fn forestReturns(store: *const LirStore, solution: *const arc_solve.Solution, an
     for (forest) |borrower| {
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
-            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)] and carriesReadValue(analysis, solution, stmt.ret.value, root)) return true;
+            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)] and carriesReadValue(analysis, solution, stmt.ret.value, root, .through_boxes)) return true;
         }
     }
     return false;
@@ -4296,6 +4357,8 @@ const ProjectionEdge = struct {
     target: LIR.LocalId,
     stmt: LIR.CFStmtId,
     is_projection: bool,
+    /// The read is a `BoxedPayload`.
+    in_box: bool,
 };
 
 fn projectionEdgeOf(
@@ -4327,7 +4390,7 @@ fn projectionEdgeOf(
         },
         .discriminant, .list_reinterpret, .nominal => return null,
     };
-    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection };
+    return .{ .source = source, .target = assign.target, .stmt = stmt_id, .is_projection = is_projection, .in_box = readsPayloadInBox(store, solution, stmt_id) };
 }
 
 const PlaceEdgeKind = union(enum) {
@@ -4937,10 +5000,18 @@ pub fn compute(
     var projection_edges = try std.ArrayList(ProjectionEdge).initCapacity(gpa, projection_edge_count);
     defer projection_edges.deinit(gpa);
     for (fact_ranges) |range| projection_edges.appendSliceAssumeCapacity(range.projection_edges.items);
+    var boxed_payloads: BoxedPayloads = .empty;
+    defer boxed_payloads.deinit(gpa);
+    for (projection_edges.items) |edge| {
+        if (edge.in_box) try boxed_payloads.put(gpa, @backingInt(edge.target), .{ .source = @backingInt(edge.source) });
+    }
     var projection_changed = true;
     while (projection_changed) {
         projection_changed = false;
         for (projection_edges.items) |edge| {
+            // A boxed payload is a root: what is read out of it moves the
+            // unit it holds, not the unit of the union around it.
+            if (edge.in_box) continue;
             const source_index = @backingInt(edge.source);
             const target_index = @backingInt(edge.target);
             if (root_ambiguous.isSet(target_index)) continue;
@@ -4956,7 +5027,7 @@ pub fn compute(
                 (if (edge.is_projection) .some(@backingInt(source_unit)) else .none)
             else if (projected_root[source_index] != .none)
                 projected_root[source_index]
-            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit)))
+            else if (edge.is_projection and (is_param[@backingInt(source_unit)] or solution.isJoinParam(source_unit) or boxed_payloads.contains(@backingInt(source_unit))))
                 .some(@backingInt(source_unit))
             else
                 .none;
@@ -4980,6 +5051,7 @@ pub fn compute(
     const path_source = try denseIndexColumn(gpa, store.localCount());
     defer gpa.free(path_source);
     for (projection_edges.items) |edge| {
+        if (edge.in_box) continue;
         path_source[@backingInt(edge.target)] = .some(@backingInt(edge.source));
         if (edge.is_projection) projection_source.items[@backingInt(edge.target)] = .some(@backingInt(edge.source));
     }
@@ -5065,6 +5137,7 @@ pub fn compute(
         .is_param = is_param,
         .projected_root = projected_root,
         .projection_source = projection_source.items,
+        .boxed_payloads = &boxed_payloads,
         .projected_container = projected_container,
         .explicit_init_join = explicit_init_join,
         .mention_builder = .init(store.localCount()),
@@ -5642,6 +5715,8 @@ pub fn compute(
     defer places.deinit(gpa);
     var component_place_keys = std.ArrayList(u32).empty;
     defer component_place_keys.deinit(gpa);
+    var held_payloads: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer held_payloads.deinit(gpa);
     var place_edges: collections.SortedGroups(PlaceEdge) = .{};
     defer place_edges.deinit(gpa);
     var place_work = std.ArrayList(u32).empty;
@@ -5914,8 +5989,10 @@ pub fn compute(
                 // receipt supplies the field again before the next take.
                 // A view whose borrow forest has a consuming operand carries its
                 // whole range there, so it is solved as the take of that range at
-                // its definition. Every other read solved borrowed holds no unit
-                // and takes, if at all, at its consuming operands.
+                // its definition. So is a read of a boxable field, whose
+                // recursion box only a take at the read releases. Every other
+                // read solved borrowed holds no unit and takes, if at all, at
+                // its consuming operands.
                 view_demand.clearRetainingCapacity();
                 const container_owned_only = if (entry.view)
                     !result.take_bindings[candidate_index]
@@ -5934,9 +6011,21 @@ pub fn compute(
                         demanded = forestReturns(store, solution, &analysis, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
-                    if (!no_hold[@backingInt(read.target)] and !demanded and read.view and solution.isBorrowed(read.target)) {
+                    if (!no_hold[@backingInt(read.target)] and !demanded and (read.view or read.boxable) and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
+                        for (forest.items) |borrower| forest_mark[borrower] = false;
+                    } else if (!no_hold[@backingInt(read.target)] and !demanded and boxed_payloads.count() != 0 and solution.isBorrowed(read.target) and
+                        layouts.getLayout(store.getLocal(read.target).layout_idx).tag == .dynamic)
+                    {
+                        // A boxed payload can hold the field's unit only where
+                        // the field's binding does.
+                        try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
+                        for (forest.items) |borrower| {
+                            const payload = boxed_payloads.get(borrower) orelse continue;
+                            if (!carriesReadValue(&analysis, solution, @fromBackingInt(payload.source), @backingInt(read.target), .through_boxes)) continue;
+                            if (forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, borrower)) demanded = true;
+                        }
                         for (forest.items) |borrower| forest_mark[borrower] = false;
                     }
                     // A tag-union view that dismantles through a payload view
@@ -6105,7 +6194,9 @@ pub fn compute(
                         // The binding must also have exactly one definition: a
                         // binding defined elsewhere too can reach the call holding
                         // another value, which must not refill this field.
-                        if (!consuming or operand_read_counts[@backingInt(read.target)] != 1) continue;
+                        // A boxable field's take releases the slot's recursion
+                        // box, so no slot is left for the call to refill.
+                        if (!consuming or read.boxable or operand_read_counts[@backingInt(read.target)] != 1) continue;
                         if (solution.multiple_definitions.isSet(@backingInt(read.target)) or solution.isJoinParam(read.target)) continue;
                         if (declined_receipts.contains(read.stmt)) continue;
                         // A representative's rereads read its binding, so a
@@ -6232,7 +6323,9 @@ pub fn compute(
                                     // An operand whose value reaches it through a
                                     // binding holding a unit of its own consumes
                                     // that unit, so it only observes this field.
-                                    const site_use = if (operandSiteUse(store, solution, &analysis, @fromBackingInt(@intCast(owner)), operand_benefits, rc_local, forest_mark, forest_root, stmt)) |use|
+                                    // No operand moves a boxable field's unit: it
+                                    // would leave the field's recursion box behind.
+                                    const site_use = if (read.boxable) null else if (operandSiteUse(store, solution, &analysis, @fromBackingInt(@intCast(owner)), operand_benefits, rc_local, forest_mark, forest_root, stmt, .unboxed)) |use|
                                         if (valuePathHoldsUnit(&analysis, solution, &result, use.operand, forest_root)) null else use
                                     else
                                         null;
@@ -6817,6 +6910,30 @@ pub fn compute(
                 result.owned_only_param_benefits[source_info.proc] |= arc_sig.paramBit(source_info.position).?;
             }
 
+            // A boxed payload holds its union's unit from its read on where a
+            // consuming operand or an owned return receives that unit through
+            // it, or a container read out of it dismantles.
+            held_payloads.clearRetainingCapacity();
+            if (boxed_payloads.count() != 0) {
+                for (scc_place_reads) |read_index| {
+                    const stmt: LIR.CFStmtId = @fromBackingInt(all_place_reads.items[read_index].stmt);
+                    const payload = @backingInt(store.getCFStmtImmediate(stmt).assign_ref.target);
+                    if (!boxed_payloads.contains(payload) or no_hold[payload] or shared_stmts.isSet(@backingInt(stmt))) continue;
+                    const owner: LIR.LirProcSpecId = @fromBackingInt(stmt_proc[@backingInt(stmt)].get() orelse continue);
+                    try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, payload);
+                    const consumed = forestHasOperandSite(store, solution, owner, &analysis, operand_benefits, rc_local, forest.items, forest_mark, payload) or
+                        (solution.sigOf(owner).ret_mode == .borrowed and forestReturns(store, solution, &analysis, forest.items, forest_mark, payload));
+                    for (forest.items) |borrower| forest_mark[borrower] = false;
+                    if (consumed) try holdBoxedPayload(gpa, &analysis, solution, &held_payloads, payload);
+                }
+                for (scc_candidates) |candidate_index| {
+                    if (!result.owned_only_containers.contains(@fromBackingInt(candidate_index))) continue;
+                    const root_index = result.owned_only_binding_roots.items[candidate_index].get() orelse continue;
+                    if (!boxed_payloads.contains(root_index) or no_hold[root_index]) continue;
+                    try holdBoxedPayload(gpa, &analysis, solution, &held_payloads, root_index);
+                }
+            }
+
             // A complete aggregate projection denotes the same ownership
             // place as its root: it can transfer that root's unit without
             // manufacturing a second one. Discover the component's places to
@@ -6883,6 +7000,29 @@ pub fn compute(
                     if (edge.kind == .projection and !solution.isBorrowed(target)) {
                         continue;
                     }
+                    // A held boxed payload receives the unit of the place it
+                    // is read from at its read, in every emission where that
+                    // place holds one. Any other is no part of the place: its
+                    // consumers retain.
+                    if (edge.kind == .projection and readsPayloadInBox(store, solution, @fromBackingInt(edge.kind.projection))) {
+                        if (!held_payloads.contains(edge.target)) continue;
+                        const holder = source_origin.owner.get() orelse continue;
+                        const holder_local: LIR.LocalId = @fromBackingInt(holder);
+                        if (!solution.isBorrowed(holder_local) or result.take_bindings[holder]) {
+                            if (!result.take_bindings[edge.target]) {
+                                result.take_bindings[edge.target] = true;
+                                try undo.append(gpa, .{ .take_binding = target });
+                            }
+                        } else if (result.owned_only_binding_roots.items[edge.target] == .none) {
+                            result.owned_only_binding_roots.items[edge.target] = .some(holder);
+                            try undo.append(gpa, .{ .binding_root = target });
+                        }
+                        const read_stmt: LIR.CFStmtId = @fromBackingInt(edge.kind.projection);
+                        if (result.complete_takes.get(read_stmt) == null) {
+                            try result.complete_takes.put(read_stmt, holder_local);
+                            try undo.append(gpa, .{ .complete_take = read_stmt });
+                        }
+                    }
                     // A take binding (owned-only ones included, in the
                     // emissions their take applies to) holds the field unit
                     // its take consumed, so it starts an ownership place of
@@ -6915,6 +7055,24 @@ pub fn compute(
                             try place_work.append(gpa, edge.target);
                         }
                     }
+                }
+            }
+
+            // A container read out of a held boxed payload activates from the
+            // parameter whose unit reaches that payload.
+            if (held_payloads.count() != 0) {
+                for (scc_candidates) |candidate_index| {
+                    if (!result.owned_only_containers.contains(@fromBackingInt(candidate_index))) continue;
+                    var root_index = result.owned_only_binding_roots.items[candidate_index].get() orelse continue;
+                    if (!held_payloads.contains(root_index)) continue;
+                    while (result.owned_only_binding_roots.items[root_index].get()) |next_root| root_index = next_root;
+                    const source_info = param_info.get(root_index) orelse continue;
+                    if (source_info.ambiguous) continue;
+                    if (solution.isPinnedProc(@fromBackingInt(source_info.proc))) continue;
+                    if (component_of_proc[source_info.proc] != component) {
+                        dismantleInvariant("ARC dismantle parameter benefit left its call-graph component");
+                    }
+                    result.owned_only_param_benefits[source_info.proc] |= arc_sig.paramBit(source_info.position).?;
                 }
             }
 
