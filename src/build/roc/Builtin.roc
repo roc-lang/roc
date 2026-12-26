@@ -824,6 +824,10 @@ Builtin :: [].{
 					},
 				)
 
+			## This and the other functions that write into a container match on
+			## each result rather than use `?`. Optimized builds inline them at
+			## every field and item, which resolves the encoder each is passed,
+			## and a function with an early return is never inlined that way.
 			write_record_field : JsonContainerEncodeState, Str, (JsonEncodeState -> Try(JsonEncodeState, err)) -> Try(JsonContainerEncodeState, err)
 			write_record_field = |state, field, write_value| {
 				output = Json.append_json_string(state.output, state.needs_comma, field, True)
