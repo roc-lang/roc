@@ -24661,12 +24661,6 @@ fn defInOnStackGroup(self: *const Self, def_idx: CIR.Def.Idx) bool {
     return self.activeGroupFrameIndex(group_index) != null;
 }
 
-/// Whether `def_idx`'s binding group has finished checking.
-fn defGroupIsChecked(self: *const Self, def_idx: CIR.Def.Idx) bool {
-    const group_index = self.defGroupIndex(def_idx) orelse return false;
-    return self.group_states.items[group_index] == .checked;
-}
-
 /// Whether a boundary still to run can give `def_idx` a requirement: that of
 /// its own group, or one its finished group shares variables with.
 fn defIsInFlight(self: *const Self, def_idx: CIR.Def.Idx) bool {

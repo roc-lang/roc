@@ -193,5 +193,6 @@ test "a local function's codec of what an outer parameter returns is checked at 
     );
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Missing Method");
+    // `once` needs the codec for `encode` itself and again for its one use.
+    try test_env.assertTypeErrorTitles(&.{ "Missing Method", "Missing Method" });
 }
