@@ -17384,8 +17384,25 @@ own relation. `.boxy` constructs a stored lambda with its own
 dictionaries, and a `from_scheme` entry there means no use instantiated it, so
 that dictionary is a crash nothing reads.
 
-A definition with no use still owes its relation a verdict, so finalization
-validates one private instance of it (`Check.finalCodecRelationInstance`)
+When a type inside the relation's value, or its format, is itself a variable
+the definition quantifies by inference (`data` in
+`reply = |data| Json.to_str(Success(data))`, whose relation is parked only
+because the literal's tag row was still open), no private instance can learn
+that type, and only a use chooses it (`Check.codecShapeAwaitsUse`). Such a
+relation waits for a use like any other over an undecided value: finalization
+does not validate it, and each use validates its own copy, reporting a type
+that has no codec there. An open tag row alone is not such a type, since the
+derivation closes it.
+
+A codec whose value a boundary's literal defaulting leaves undecided
+(`log_line = |text| Json.to_str({ level: "info", text })`, once `level` is a
+`Str`) likewise stays queued for the scheme to own
+(`Check.defaulting_boundary_literals`). Only the module's final defaulting,
+after which nothing can decide the value, rejects one. Both are pinned by
+`src/check/test/codec_awaits_use_test.zig`.
+
+Any other relation of a definition with no use still owes a verdict, so
+finalization validates one private instance of it (`Check.finalCodecRelationInstance`)
 rather than the template. The instance copies the variables the scheme
 quantifies, keeps rigid variables rigid, so a body that cannot deliver its
 annotation is rejected, and shares monomorphic variables, so a relation that

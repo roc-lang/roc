@@ -711,6 +711,10 @@ settled_static_dispatch_constraint_fns: collections.DenseMapUnmanaged(Var, void)
 waiting_obligations: std.AutoHashMapUnmanaged(WaitingObligationKey, WaitingObligationContext) = .empty,
 /// Whether the running drain is the numeric-default pass.
 draining_numeric_default_pass: bool = false,
+/// Whether the literal defaulting rounds running are a generalization
+/// boundary's, after which a use of the definition can still decide what its
+/// scheme quantifies, rather than the module's final ones.
+defaulting_boundary_literals: bool = false,
 /// Advances whenever a waiting obligation's context can change: a group frame
 /// is pushed or popped, or a top-level def's checking status changes. It
 /// starts at one so a fresh obligation's zero never matches.
@@ -2188,6 +2192,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .settled_static_dispatch_constraint_fns = .keyed,
     .waiting_obligations = .keyed,
     .draining_numeric_default_pass = .lexical,
+    .defaulting_boundary_literals = .lexical,
     .waiting_context_epoch = .keyed,
     .waiting_trigger_log = .keyed,
     .waiting_trigger_generation = .keyed,
@@ -4855,7 +4860,12 @@ const FinalCodecDispatchConstraint = struct {
     owner: DeferredDispatchObligationOwner,
 };
 
-const CodecConstraintPhase = enum { final, boundary };
+const CodecConstraintPhase = enum {
+    final,
+    boundary,
+    /// Each use of the definition validates its own copy, and nothing else can.
+    use,
+};
 
 /// A generated codec relation parked for validation: which phase validates
 /// it, and its record in `Check.final_codec_dispatch_constraints`.
@@ -51413,6 +51423,10 @@ const LiteralDefaultUniverse = union(enum) {
 /// consume-or-re-defer contract (see `anyDeferredDispatchReceiverResolved`)
 /// and its semantic dispatch-cycle detection.
 fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUniverse) std.mem.Allocator.Error!void {
+    const defaulting_boundary_before = self.defaulting_boundary_literals;
+    self.defaulting_boundary_literals = universe == .boundary;
+    defer self.defaulting_boundary_literals = defaulting_boundary_before;
+
     // Round zero: semantic judgments immediately before this boundary can
     // ground a deferred receiver without adding an ordinary constraint. Let
     // every such relation propagate through its callable signature before we
@@ -53420,20 +53434,28 @@ fn activateSchemeDeferredCodecConstraints(
         const scheme_idx = self.typeSchemeIndexForRoot(root.owner) orelse continue;
         for (self.type_schemes.items[scheme_idx].dispatch_requirements.items) |*requirement| {
             const parked = !requirement.pristine_codec_is_scheme_only and
-                self.parkedCodecPhase(requirement.constraint.fn_var) == .final;
+                switch (self.parkedCodecPhase(requirement.constraint.fn_var) orelse .boundary) {
+                    .final, .use => true,
+                    .boundary => false,
+                };
             if (parked or (requirement.pristine_codec_is_scheme_only and hasEnclosingDefinition(env.rank()))) {
                 if (try self.typeHasGeneralizedVar(requirement.constraint.fn_var)) {
                     // A relation still parked for finalization that reaches
                     // this scheme's quantified variables is a template too:
                     // validating it in place would rewrite variables its uses
                     // already copied.
+                    const awaits_use = if (parked)
+                        try self.codecShapeAwaitsUse(requirement.*)
+                    else
+                        try self.codecInputsAwaitUse(requirement.constraint);
                     if (parked) {
                         requirement.pristine_codec_is_scheme_only = true;
-                        requirement.validates_final_instance = true;
+                        requirement.validates_final_instance = !awaits_use;
+                        // A private instance of it would never learn the type
+                        // a use chooses.
+                        if (awaits_use) self.final_codec_dispatch_constraint_fns.getPtr(requirement.constraint.fn_var).?.phase = .use;
                     }
-                    if (parked or !try self.codecInputsAwaitUse(requirement.constraint)) {
-                        try self.copyRelationToEnclosingScope(requirement.*, env);
-                    }
+                    if (!awaits_use) try self.copyRelationToEnclosingScope(requirement.*, env);
                 } else if (try self.relationAwaitsEnclosingInference(requirement.*, env.rank())) {
                     // One that names no variable of this scheme is the
                     // enclosing scope's own relation, which its scheme
@@ -53744,6 +53766,51 @@ fn codecInputsAreSettledAtBoundary(
         }
     }
     return true;
+}
+
+/// Whether the value or format of a parked codec relation has a type
+/// inference left open and its definition quantifies. A tag row still open is
+/// not one: a derived codec closes it (`closeTagRowsForDerivation`).
+fn codecShapeAwaitsUse(self: *Self, requirement: SchemeDispatchRequirement) Allocator.Error!bool {
+    if (self.encoderForConstraintEncodingVar(requirement.constraint)) |format| {
+        if (self.varAwaitsUse(format)) return true;
+    }
+    const receiver = requirement.constraint.openRowValue() orelse requirement.receiver_var;
+    var expanded = self.reach_marks.acquire();
+    defer self.reach_marks.release(&expanded);
+    if (requirement.constraint.fn_name.eql(self.cir.idents.parser_for)) {
+        var pending: std.ArrayListUnmanaged(DerivedParseQuery) = .empty;
+        defer pending.deinit(self.gpa);
+        try pending.append(self.gpa, .{ .shape = receiver });
+        while (pending.pop()) |query| {
+            if (try self.expandDerivedParseQuery(query, &pending, &expanded) != .unresolved) continue;
+            switch (query) {
+                .shape, .field => |var_| if (self.varAwaitsUse(var_)) return true,
+                .record_ext, .tag_ext, .flat, .nominal_shape, .nominal_field, .dict_key => {},
+            }
+        }
+        return false;
+    }
+    var pending: std.ArrayListUnmanaged(DerivedEncodeQuery) = .empty;
+    defer pending.deinit(self.gpa);
+    try pending.append(self.gpa, .{ .shape = receiver });
+    while (pending.pop()) |query| {
+        if (try self.expandDerivedEncodeQuery(query, &pending, &expanded) != .unresolved) continue;
+        switch (query) {
+            .shape => |var_| if (self.varAwaitsUse(var_)) return true,
+            .record_field => |var_| {
+                const written = if (try self.missingTryInfoForVar(var_)) |info| info.ok_var else var_;
+                if (self.varAwaitsUse(written)) return true;
+            },
+            .record_ext, .tag_ext, .flat, .nominal_shape, .dict_key => {},
+        }
+    }
+    return false;
+}
+
+fn varAwaitsUse(self: *const Self, var_: Var) bool {
+    const resolved = self.types.resolveThroughAliases(var_);
+    return resolved.desc.content == .flex and resolved.desc.rank == .generalized;
 }
 
 /// Add every variable the inputs of the generated codec relation `constraint`
@@ -62000,6 +62067,7 @@ fn checkFinalGeneratedCodecConstraints(self: *Self, env: *Env) Allocator.Error!v
 
     for (self.final_codec_dispatch_constraints.items) |pending| {
         if (self.settled_static_dispatch_constraint_fns.contains(pending.constraint.fn_var)) continue;
+        if (self.parkedCodecPhase(pending.constraint.fn_var) == .use) continue;
         const relation = if (self.schemeDefersGeneratedCodecConstraint(pending.constraint.fn_var))
             try self.finalCodecRelationInstance(pending, env)
         else
@@ -65523,16 +65591,19 @@ fn satisfyDerivedCodecForShape(
                 try self.scratch_deferred_static_dispatch_constraints.append(deferred);
                 return .redeferred;
             }
-            if (!anonymous) {
-                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
-                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
-            } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
+            if (anonymous and try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
                 if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            } else if (self.defaulting_boundary_literals) {
+                // The boundary's scheme captures the relation, for each use
+                // to decide at its own types.
+                try self.scratch_deferred_static_dispatch_constraints.append(deferred);
+                return .redeferred;
             } else {
-                try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
+                try self.scratch_scheme_owned_codec_fns.append(self.gpa, constraint.fn_var);
+                try self.settleUndeterminedDerivedCodec(deferred, constraint, env);
             }
         },
         .unsupported => return .unsupported,
