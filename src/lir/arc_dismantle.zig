@@ -3942,6 +3942,19 @@ const ParamEmissionPlaces = struct {
         slot.value_ptr.* = @backingInt(leader);
         return leader;
     }
+
+    /// Whether `local`'s value lives in the ownership place led by `place`:
+    /// a borrow with several lenders lives in the place of each, as ARC's
+    /// ownership-place query counts it.
+    fn inPlace(self: *const ParamEmissionPlaces, leaders: *std.AutoHashMapUnmanaged(u32, u32), local: LIR.LocalId, place: LIR.LocalId) Allocator.Error!bool {
+        if (try self.placeLeader(leaders, local) == place) return true;
+        const extra_anchors = self.solution.extraAnchorsOf(local);
+        if (extra_anchors.len == 0 or !self.placeBindingBorrowed(local)) return false;
+        for (extra_anchors) |anchor| {
+            if (try self.placeLeader(leaders, anchor) == place) return true;
+        }
+        return false;
+    }
 };
 
 /// Where a local's value comes from in the component being solved: the root
@@ -4021,7 +4034,7 @@ fn paramPlaceUsedAfterCall(
     const args = store.getLocalSpan(call.args);
     for (0..GuardedList.borrowLen(args)) |other| {
         if (other == position) continue;
-        if (try places.placeLeader(leaders, GuardedList.at(args, other)) == place) return true;
+        if (try places.inPlace(leaders, GuardedList.at(args, other), place)) return true;
     }
 
     if (scratch.joins_proc != OptionalU32.some(@backingInt(proc))) {
@@ -4038,7 +4051,7 @@ fn paramPlaceUsedAfterCall(
         const facts = try stmtPlaceUses(store, cursor, &places, gpa, &scratch.place_uses);
         if (facts.uses_every_place) return true;
         for (scratch.place_uses.items) |local| {
-            if (try places.placeLeader(leaders, local) == place) return true;
+            if (try places.inPlace(leaders, local, place)) return true;
         }
         if (facts.rebinds == root) continue;
         scratch.successors.clearRetainingCapacity();
@@ -6113,6 +6126,10 @@ pub fn compute(
                         // every position a row names is owned: each one must
                         // carry a unit the callee can hand back.
                         if ((restitutable & callee_sig.borrowed_params) != 0) continue;
+                        // Nor does it admit an arm whose outcomes disagree
+                        // on what they hand back.
+                        const refining_branches = store.getCFSwitchBranches(store.getCFStmtImmediate(refinement).switch_stmt.branches);
+                        if (arc_sig.defaultOutcomeConflict(solution.sigTable().outcomesOf(.{ .outcomes = outcomes }), refining_branches) != 0) continue;
                         try field_restitutions.append(gpa, .{
                             .call_arg = .{ .stmt = call_stmt_id, .position = position },
                             .projection = read.stmt,
