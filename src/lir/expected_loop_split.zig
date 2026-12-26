@@ -163,7 +163,7 @@ fn findLoop(
 }
 
 /// Whether one of the joins in `declared` is a loop.
-fn enclosesLoop(store: *const LirStore, declared: *const collections.DenseMap(JoinPointId, CFStmtId), analysis: *BodyClone.AnalysisScratch) Allocator.Error!bool {
+fn enclosesLoop(store: *const LirStore, declared: *collections.DenseMap(JoinPointId, CFStmtId), analysis: *BodyClone.AnalysisScratch) Allocator.Error!bool {
     var it = declared.iterator();
     while (it.next()) |entry| {
         var walk = try BodyClone.ReachableStmts.initWithScratch(store, store.getCFStmtImmediate(entry.value_ptr.*).join.body, analysis);
