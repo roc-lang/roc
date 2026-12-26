@@ -317,3 +317,47 @@ test "a method closes on an ancestor whose types were solved after it was select
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+/// `growingChainSource` in a type module that exposes the use.
+fn exposedGrowingChainSource(comptime both: []const u8) []const u8 {
+    return
+    \\A := [A].{
+    \\    next : A -> Wrap(Wrap(A))
+    \\    next = |a| Wrap.W(Wrap.W(a))
+    \\    up : A -> Wrap(Wrap(Wrap(A)))
+    \\    up = |a| Wrap.W(Wrap.W(Wrap.W(a)))
+    \\    result = R.R.both(Wrap.W(A.A), Wrap.W(Wrap.W(A.A)))
+    \\}
+    \\Stop := [S].{
+    \\    go : Stop -> U64
+    \\    go = |_| 7
+    \\}
+    \\Wrap(a) := [W(a)].{
+    \\    next = |Wrap.W(x)| x.up()
+    \\    up = |_| Stop.S
+    \\    go = |Wrap.W(x)| x.next().go()
+    \\}
+    \\R := [R].{
+    \\    small = |_, x| x.go()
+    \\    big = |_, y| y.go()
+    \\
+    ++ "    both = |r, x, y| " ++ both ++
+        \\
+        \\}
+    ;
+}
+
+test "a module whose methods a late recursion judgment rejects publishes when checking ends" {
+    // Every definition the interface needs is checked before it is published,
+    // and only the end of inference judges the chain through a shared state.
+    inline for (.{
+        .{ "(r.small(x), y)", false },
+        .{ "(r.small(x), r.big(y))", false },
+        .{ "(x, r.big(y))", true },
+    }) |case| {
+        var env = try TestEnv.init("A", exposedGrowingChainSource(case[0]));
+        defer env.deinit();
+        try std.testing.expectEqual(case[1], env.published_early);
+        if (case[1]) try env.assertNoErrors() else try env.assertOneTypeError("Recursive Dispatch");
+    }
+}

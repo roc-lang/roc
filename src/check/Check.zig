@@ -18399,6 +18399,7 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     const file = &self.file_check.?;
     // A rejected definition can still be marked erroneous for its importers.
     if (self.problems.len() != 0 or file.early_reports.problems.items.len != 0) return false;
+    if (try self.sharedDispatchCanBeRejected()) return false;
 
     file.published = try checking_interface.publish(self.cir, &file.scope, .{
         .context = self,
@@ -62323,18 +62324,47 @@ fn settleSharedDispatches(self: *Self, env: *Env) Allocator.Error!void {
     }
 
     // The growth rule compares three states of one target.
-    var restated: RestatedTargets = .{};
+    var restated = try self.restatedSharedTargets();
     defer restated.deinit(self.gpa);
-    for (self.restated_target_edges.items) |edge| {
-        const target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
-        if (!self.shared_dispatch_heads.contains(target.root)) continue;
-        if (rejected_roots.contains(target.root)) continue;
-        try restated.add(self.gpa, target, edge);
-    }
     for (restated.heads.keys(), restated.heads.values()) |target, last_restated| {
         if (rejected_roots.contains(target.root)) continue;
-        if (try self.rejectGrownSharedState(&requirers, target, &restated, last_restated, env)) try rejected_roots.put(self.gpa, target.root, {});
+        const grown = try self.grownSharedState(&requirers, target, &restated, last_restated) orelse continue;
+        try self.rejectSettledDispatch(grown.to, env, self.dispatch_target_instantiations.items[grown.from].receiver_var);
+        try rejected_roots.put(self.gpa, target.root, {});
     }
+}
+
+/// Whether `settleSharedDispatches` can still reject an edge selected so far.
+/// It rejects one only for growth, or for evidence that leads back to an edge
+/// whose callable does not determine it.
+fn sharedDispatchCanBeRejected(self: *Self) Allocator.Error!bool {
+    if (self.shared_dispatch_edges.items.len == 0) return false;
+    var requirers: DispatchRequirers = .{};
+    defer requirers.deinit(self.gpa);
+    var starts: std.ArrayListUnmanaged(u32) = .empty;
+    defer starts.deinit(self.gpa);
+    for (self.shared_dispatch_edges.items) |entry| {
+        try requirers.add(self.gpa, entry.edge, entry.closed_on);
+        try starts.append(self.gpa, entry.edge);
+    }
+    for (self.repeated_dispatch_edges.items) |entry| try requirers.add(self.gpa, entry.edge, entry.closed_on);
+
+    var components: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer components.deinit(self.gpa);
+    try self.dispatchRequirerComponents(&requirers, starts.items, &components);
+    var follows: std.AutoHashMapUnmanaged(Var, bool) = .empty;
+    defer follows.deinit(self.gpa);
+    for (self.shared_dispatch_edges.items) |entry| {
+        if (components.get(entry.closed_on) != components.get(entry.edge).?) continue;
+        if (!try self.edgeEvidenceFollowsFromCallable(entry.closed_on, &follows)) return true;
+    }
+
+    var restated = try self.restatedSharedTargets();
+    defer restated.deinit(self.gpa);
+    for (restated.heads.keys(), restated.heads.values()) |target, last_restated| {
+        if (try self.grownSharedState(&requirers, target, &restated, last_restated) != null) return true;
+    }
+    return false;
 }
 
 /// The edges of `restated_target_edges` that selected each target, as chains
@@ -62361,16 +62391,18 @@ const RestatedTargets = struct {
     }
 };
 
-/// Reject a state of `target` that some lineage through a shared edge grows
-/// into twice (`dispatchStateGrowsAlongLineage`). Returns whether one was.
-fn rejectGrownSharedState(
+/// One state of a target, and a larger state that a lineage reaches from it.
+const DispatchGrowth = struct { from: u32, to: u32 };
+
+/// The second growth of a state of `target` that some lineage through a
+/// shared edge grows into twice (`dispatchStateGrowsAlongLineage`), if any.
+fn grownSharedState(
     self: *Self,
     requirers: *const DispatchRequirers,
     target: DerivationTarget,
     restated: *const RestatedTargets,
     last_restated: u32,
-    env: *Env,
-) Allocator.Error!bool {
+) Allocator.Error!?DispatchGrowth {
     var states: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
     defer states.deinit(self.gpa);
     const root_edge = self.dispatch_target_instantiations.items[target.root];
@@ -62390,10 +62422,9 @@ fn rejectGrownSharedState(
         next = link.previous;
         try states.put(self.gpa, link.edge, {});
     }
-    if (states.count() < 3) return false;
+    if (states.count() < 3) return null;
 
-    const Growth = struct { from: u32, to: u32 };
-    var growths: std.ArrayListUnmanaged(Growth) = .empty;
+    var growths: std.ArrayListUnmanaged(DispatchGrowth) = .empty;
     defer growths.deinit(self.gpa);
     var leading: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
     defer leading.deinit(self.gpa);
@@ -62417,11 +62448,10 @@ fn rejectGrownSharedState(
             // The lineage that selected an edge was judged when it did.
             if (self.dispatchEdgeIsAncestor(second.from, second.to) and self.dispatchEdgeIsAncestor(first.from, first.to)) continue;
             if (!try self.dispatchLineageThrough(requirers, second.to, &.{ second.from, first.from })) continue;
-            try self.rejectSettledDispatch(second.to, env, self.dispatch_target_instantiations.items[second.from].receiver_var);
-            return true;
+            return second;
         }
     }
-    return false;
+    return null;
 }
 
 fn dispatchEdgeIsAncestor(self: *const Self, ancestor: u32, edge: u32) bool {
@@ -62520,6 +62550,18 @@ fn dispatchEdgeLeadsBack(
         }
     }
     return false;
+}
+
+/// Every target selected again in a derivation with a shared edge.
+fn restatedSharedTargets(self: *Self) Allocator.Error!RestatedTargets {
+    var restated: RestatedTargets = .{};
+    errdefer restated.deinit(self.gpa);
+    for (self.restated_target_edges.items) |edge| {
+        const target = self.edgeDerivationTarget(self.dispatch_target_instantiations.items[edge]) orelse continue;
+        if (!self.shared_dispatch_heads.contains(target.root)) continue;
+        try restated.add(self.gpa, target, edge);
+    }
+    return restated;
 }
 
 /// Reject a selected edge after inference has finished with it.

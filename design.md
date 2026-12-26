@@ -6752,18 +6752,20 @@ Checking a module has three parts, run in this order for every module:
    published definitions, and the types of published record defaults.
 
 An interface is published early only when it is settled: no problem has been
-reported, every published variable is quantified by a scheme, no published type
-is erroneous, no published scheme has a relation still recorded only in the
-checker, and the end of checking would leave every published type as it is
-(`Check.publishedTypesAreFinal`). The end of checking rejects a type that
-contains itself, and normalizes or rejects a row that repeats a label or holds
-what a row of its kind cannot, so an interface with one of those is not settled.
-An importer can therefore rely on every type it reads being finite: it freezes
-their ground parts (Shared Ground Types), and no ground part has a cycle.
-Otherwise the module publishes in its third part and its importers wait for it to
-complete. Which one happens is a function of the module's own source
-and its imports' interfaces, never of scheduling. An app or platform root never
-publishes early, because no module checked at the same time imports it.
+reported, the end of inference can reject no method call that shares another's
+target (`Check.sharedDispatchCanBeRejected`), every published variable is
+quantified by a scheme, no published type is erroneous, no published scheme has
+a relation still recorded only in the checker, and the end of checking would
+leave every published type as it is (`Check.publishedTypesAreFinal`). The end
+of checking rejects a type that contains itself, and normalizes or rejects a
+row that repeats a label or holds what a row of its kind cannot, so an
+interface with one of those is not settled. An importer can therefore rely on
+every type it reads being finite: it freezes their ground parts (Shared Ground
+Types), and no ground part has a cycle. Otherwise the module publishes in its
+third part and its importers wait for it to complete. Which one happens is a
+function of the module's own source and its imports' interfaces, never of
+scheduling. An app or platform root never publishes early, because no module
+checked at the same time imports it.
 
 The first part checks the body of every published definition whose declared type
 has a variable, since a body can add relations its scheme's uses must satisfy
@@ -17916,15 +17918,15 @@ same binding when the two now have the same receiver and callable over the very
 same variables (`closeOnDischargedObligation`): they state one obligation, and
 the other edge's requirements are already on the worklist or settled. That edge
 may be an ancestor whose types were solved after it was selected, which the
-digest recorded at its selection does not show. So the edges a derivation selects grow with its distinct
-states and the requirements of each, never with the number of paths that reach
-a state. Seven unannotated methods that each call the other six on one value
-have seven states and 42 requirements, and 1,956 paths through them. An edge
-whose counterpart was rejected, or whose types are only equal to another's up
-to renaming, selects its own target. When the two differ only where a variable
-is still unsolved, another relation may solve it and make them the same, so the
-edge may be held back (`holdDispatchSelection`) instead of selecting a target it
-could share.
+digest recorded at its selection does not show. So the edges a derivation
+selects grow with its distinct states and the requirements of each, never with
+the number of paths that reach a state. Seven unannotated methods that each call
+the other six on one value have seven states and 42 requirements, and 1,956
+paths through them. An edge whose counterpart was rejected, or whose types are
+only equal to another's up to renaming, selects its own target. When the two
+differ only where a variable is still unsolved, another relation may solve it
+and make them the same, so the edge may be held back (`holdDispatchSelection`)
+instead of selecting a target it could share.
 
 Holding an edge must not hide a type from the code checked next, because the
 order in which types become known can decide whether that code is accepted (Call
@@ -17935,14 +17937,13 @@ renamed one for one, and wherever two paired variables have a requirement of the
 same name, those requirements have the same structure
 (`heldDispatchSelectionInforms`). That edge went through the same method and the
 same requirements beneath it and learned nothing about its own types, and the
-held one would do the same. An edge that does not
-meet this when it is processed selects its target at once. A later relation can
-solve the selected edge's types and not the held one's, so every drain ends by
-releasing the held edges that no longer meet it, one at a time, and processes
-each before looking for another: a drain leaves the types solved exactly as far
-as it would without holding.
-A call drains between its arguments and before its result relates to anything
-whenever an edge is held.
+held one would do the same. An edge that does not meet this when it is processed
+selects its target at once. A later relation can solve the selected edge's types
+and not the held one's, so every drain ends by releasing the held edges that no
+longer meet it, one at a time, and processes each before looking for another: a
+drain leaves the types solved exactly as far as it would without holding. A call
+drains between its arguments and before its result relates to anything whenever
+an edge is held.
 
 The edges that still qualify wait until the boundary of the definition or inner
 lambda they belong to, since a call's later arguments and anything later in the
