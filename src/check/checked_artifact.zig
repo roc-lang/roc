@@ -453,7 +453,7 @@ fn hashCheckingContextIdentity(identity: CheckingContextIdentity) [32]u8 {
 
 /// The digest of the checking inputs of a module that its imports' and its
 /// app pairing's implementations do not reach: its imports' names, explicit
-/// root requests, validation mode and platform requirement context.
+/// root requests, validation mode, module role and platform requirement context.
 pub fn checkingContextPolicyHash(identity: CheckingContextIdentity) [32]u8 {
     var hasher = base.Sha256.init(.{});
     hashCheckingContextPolicy(&hasher, identity, false);
@@ -491,6 +491,7 @@ fn hashCheckingContextPolicy(hasher: *base.Sha256, identity: CheckingContextIden
         hashExplicitRootRequestInput(hasher, root);
     }
     hashByteSlice(hasher, @tagName(identity.validation));
+    hashByteSlice(hasher, @tagName(identity.module_role));
 }
 
 fn hashExplicitRootRequestInput(
@@ -567,6 +568,10 @@ pub const CheckingContextIdentity = struct {
     /// same source that disagree here produce different checked output and
     /// must not share a cache entry.
     validation: can.Can.Validation = .checking,
+    /// The module's role. Canonicalization leaves a dependency's top-level
+    /// `expect`s out of the module, so a dependency and the developer's own
+    /// copy of the same source produce different checked output.
+    module_role: can.ModuleEnv.ModuleRole = .user,
 
     pub const Serialized = extern struct {
         imports: SerializedSlice(ImportIdentity) = .{},
@@ -574,6 +579,7 @@ pub const CheckingContextIdentity = struct {
         platform_requirement_context: artifact_serialize.SerializedOptional(PlatformRequirementContextKey) = .{},
         platform_app_relation: artifact_serialize.SerializedOptional(PlatformAppRelationKey) = .{},
         validation: artifact_serialize.SerializedScalar(can.Can.Validation, .checking) = .{},
+        module_role: artifact_serialize.SerializedScalar(can.ModuleEnv.ModuleRole, .user) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(CheckingContextIdentity, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
@@ -612,6 +618,7 @@ pub const CheckingContextIdentity = struct {
             .platform_app_relation = platform_app_relation,
             .explicit_roots = .fromOwnedSlice(roots),
             .validation = validation,
+            .module_role = module_env.module_role,
         };
     }
 
@@ -42936,8 +42943,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0x39, 0xAE, 0x3D, 0x19, 0xCD, 0xA5, 0xC3, 0xB0, 0x82, 0xD3, 0xDA, 0xEF, 0xDE, 0xE9, 0x67, 0x8C,
-        0x5D, 0x73, 0x75, 0xF1, 0xF7, 0x1A, 0x94, 0xEB, 0xDD, 0xAD, 0x2F, 0xF4, 0x42, 0x3C, 0x3B, 0x60,
+        0x62, 0x36, 0xF1, 0x5C, 0x84, 0x1E, 0xCA, 0xBB, 0xC7, 0xDF, 0x04, 0x4F, 0x73, 0xD7, 0x2B, 0x55,
+        0x76, 0xE1, 0xC0, 0xEB, 0x4D, 0x83, 0x47, 0x19, 0x99, 0xC8, 0x8F, 0xBA, 0x69, 0x1D, 0xE7, 0xE2,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }
