@@ -27,6 +27,7 @@ const problem = @import("problem.zig");
 const snapshot_mod = @import("snapshot.zig");
 const exhaustive = @import("exhaustive.zig");
 const FlexWaiters = @import("flex_waiters.zig");
+const QueuedRelations = @import("queued_relations.zig");
 const PendingChoices = @import("pending_choices.zig");
 const ExhaustivenessContext = @import("exhaustiveness_context.zig");
 const hoist_roots = @import("can").HoistRoots;
@@ -1383,6 +1384,11 @@ test_deduplication_visits: if (builtin.is_test) usize else void = if (builtin.is
 /// The requirements, templates and copies a boundary relating a receiver's
 /// same-name requirements looked at.
 test_same_method_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many relations of the deferred dispatch queue were recorded to answer
+/// whether one of them is queued.
+test_queued_relation_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+/// How many requirements were read to find interpolations to relate.
+test_interpolation_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending requirement copies draining them has looked at.
 test_pending_requirement_visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 /// How many pending literals settling them has looked at.
@@ -1839,6 +1845,11 @@ open_row_failure_exprs: collections.DenseMapUnmanaged(Var, StaticDispatchConstra
 /// conversions that nothing quantifies (Unquantified Literal Type Parameters
 /// Default To `[]`, `groundUnquantifiedLiteralParameters`).
 interpolation_dispatchers: std.ArrayListUnmanaged(Var) = .empty,
+/// By a requirement list's first index, how many of its leading requirements
+/// a boundary has read and related the interpolations of
+/// (`relateUndischargedInterpolationParts`). A list only grows at its end, so
+/// a nested boundary reads what an enclosing receiver's list gained since.
+related_interpolation_lens: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 /// Numeral literals interpolated into a still-open interpolation when literal
 /// defaulting began, each with a snapshot of its type at that point. Defaulting
 /// decides each literal independently, so such an interpolation can default to
@@ -2361,6 +2372,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .test_ambiguity_candidate_visits = .scratch,
     .test_reachable_visits = .scratch,
     .test_deduplication_visits = .scratch,
+    .test_queued_relation_visits = .scratch,
+    .test_interpolation_visits = .scratch,
     .test_same_method_visits = .scratch,
     .test_pending_requirement_visits = .scratch,
     .test_pending_literal_visits = .scratch,
@@ -2527,6 +2540,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .frozen_relation_reachable = .scratch,
     .open_row_failure_exprs = .keyed,
     .interpolation_dispatchers = .keyed,
+    .related_interpolation_lens = .keyed,
     .interpolation_part_numerals = .keyed,
     .retired_literal_dispatch_plans = .keyed,
     .default_decided_records = .keyed,
@@ -9415,6 +9429,8 @@ const Env = struct {
     /// Deferred static dispatch constraints - accumulated during type checking,
     /// then solved for at the end
     deferred_static_dispatch_constraints: DeferredConstraintCheck.SafeList,
+    /// Which relations those entries hold.
+    queued_relations: QueuedRelations = .{},
     /// How many leading deferred entries the last pass over them retained
     /// as obligations waiting exactly as before. A drain leaves this prefix
     /// in place, as that pass would retain each entry again, until a logged
@@ -9496,6 +9512,7 @@ const Env = struct {
         self.scope_starts.deinit(gpa);
         self.var_pool.deinit();
         self.deferred_static_dispatch_constraints.deinit(gpa);
+        self.queued_relations.deinit(gpa);
         self.clean_index.deinit(gpa);
         self.clean_links.deinit(gpa);
         self.asked.deinit(gpa);
@@ -9509,6 +9526,13 @@ const Env = struct {
     }
 
     /// Entries at `len` and beyond moved or left the queue.
+    /// Drop the queue's entries from `len` on.
+    fn truncateQueue(self: *Env, len: usize) void {
+        self.deferred_static_dispatch_constraints.shrinkRetainingCapacity(len);
+        self.queued_relations.truncate(len);
+        self.truncateClean(len);
+    }
+
     fn truncateClean(self: *Env, len: usize) void {
         if (len < self.clean_len) self.clean_len = len;
         self.truncateParked(len);
@@ -9529,9 +9553,8 @@ const Env = struct {
         self.var_pool.current_rank = to;
         self.var_pool.clearRetainingCapacity();
         try self.var_pool.ensureRanksThrough(to);
-        self.deferred_static_dispatch_constraints.clearRetainingCapacity();
+        self.truncateQueue(0);
         self.clearClean();
-        self.truncateParked(0);
     }
 
     fn rank(self: *const Env) Rank {
@@ -15842,11 +15865,7 @@ fn enqueueLocalSchemeRequirements(self: *Self, scheme_idx: usize, env: *Env) All
         if (requirement.deferred_generated_codec) continue;
         if (self.settled_static_dispatch_constraint_fns.contains(requirement.constraint.fn_var) or
             self.staticDispatchConstraintIsInactive(requirement.constraint)) continue;
-        if (self.deferredDispatchRelationIsQueued(
-            env.deferred_static_dispatch_constraints.items(),
-            requirement.receiver_var,
-            requirement.constraint.fn_var,
-        )) continue;
+        if (try self.deferredDispatchRelationIsQueued(env, requirement.receiver_var, requirement.constraint.fn_var)) continue;
         const range = try self.types.appendStaticDispatchConstraints(&.{requirement.constraint});
         try self.enqueueDeferredDispatchConstraint(env, .{
             .var_ = requirement.receiver_var,
@@ -49279,8 +49298,7 @@ const InstantiationMark = struct {
             // Instantiation inside a probe can enqueue a range allocated after
             // the probe's type-store mark. Rewind the owning env before any later
             // pass can observe those now-invalid indices.
-            env.deferred_static_dispatch_constraints.shrinkRetainingCapacity(self.deferred_constraints_len);
-            env.truncateClean(self.deferred_constraints_len);
+            env.truncateQueue(self.deferred_constraints_len);
         }
         self.check.var_regions.truncate(self.regions_mark);
         // Per-instantiation dispatchers recorded during the probe reference fresh
@@ -49664,8 +49682,7 @@ fn discardProbe(self: *Self, probe: *Probe) void {
     self.probe_determined_literals.clearRetainingCapacity();
     if (probe.env) |env| {
         env.var_pool.dropVarsFrom(probe.first_var);
-        env.deferred_static_dispatch_constraints.shrinkRetainingCapacity(probe.deferred_len);
-        env.truncateClean(probe.deferred_len);
+        env.truncateQueue(probe.deferred_len);
     }
     if (std.debug.runtime_safety) {
         const now = self.probeSideLists();
@@ -55179,7 +55196,10 @@ fn reportDerivedCodecOpenRecord(
 /// defaulting and generalization read the pool. A scheme quantifies one item
 /// type for all of an interpolation's parts (design.md "Builtin Str
 /// Interpolation Part Compatibility"); an interpolation whose target is
-/// decided was related when its constraint was discharged.
+/// decided was related when its constraint was discharged. An interpolation
+/// stays related, so of a receiver an enclosing scope owns, whose requirements
+/// every nested definition using it adds to, a boundary reads only those no
+/// boundary has read (`related_interpolation_lens`).
 /// A receiver whose literal this boundary defaults is skipped
 /// (`boundaryDefaultsReceiver`). Returns whether it related a receiver not in
 /// `related_roots`, which it extends.
@@ -55212,10 +55232,19 @@ fn relateUndischargedInterpolationParts(
         if (try self.boundaryDefaultsReceiver(defaulting, resolved, rank)) continue;
         try related_roots.put(self.gpa, resolved.var_, {});
         related_any = true;
-        var constraints = self.types.iterStaticDispatchConstraints(flex.constraints);
-        while (constraints.next()) |constraint| {
+        const start: u32 = @backingInt(flex.constraints.start);
+        // The boundary that owns the receiver reads its whole list.
+        const related_len = if (resolved.desc.rank == rank) 0 else self.related_interpolation_lens.get(start) orelse 0;
+        const len = flex.constraints.len();
+        for (@min(related_len, len)..len) |index| {
+            if (builtin.is_test) self.test_interpolation_visits += 1;
+            const constraint = self.types.getStaticDispatchConstraintAt(start + index);
             if (constraint.origin.literalKind() != .interpolation) continue;
             try self.relateInterpolationPartsToItem(constraint, null, env);
+        }
+        // A discarded probe's relations are undone, so a probe records none.
+        if (len > related_len and !self.types.probeOpen()) {
+            try self.related_interpolation_lens.put(self.gpa, start, @intCast(len));
         }
     }
     return related_any;
@@ -55571,11 +55600,7 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
                 }
                 if (self.types.resolveVar(requirement.receiver_var).desc.content == .flex) continue;
                 if (enqueued_fn_vars.contains(requirement.constraint.fn_var)) continue;
-                if (self.deferredDispatchRelationIsQueued(
-                    env.deferred_static_dispatch_constraints.items(),
-                    requirement.receiver_var,
-                    requirement.constraint.fn_var,
-                )) continue;
+                if (try self.deferredDispatchRelationIsQueued(env, requirement.receiver_var, requirement.constraint.fn_var)) continue;
                 try enqueued_fn_vars.put(requirement.constraint.fn_var, {});
 
                 const constraint_range = try self.types.appendStaticDispatchConstraints(&.{requirement.constraint});
@@ -55608,19 +55633,14 @@ fn checkGroundedStoredTypeSchemeRequirementsAtFinalization(
 /// this: it compares constraint ranges by index, and every enqueue of a stored
 /// requirement copies the constraint into a freshly allocated range, so two
 /// entries for one relation never share a range start.
-fn deferredDispatchRelationIsQueued(
-    self: *const Self,
-    queued_constraints: []const DeferredConstraintCheck,
-    receiver_var: Var,
-    fn_var: Var,
-) bool {
-    for (queued_constraints) |queued| {
-        if (!types_mod.sameOccurrence(queued.var_, receiver_var)) continue;
-        for (self.types.sliceStaticDispatchConstraints(queued.constraints)) |constraint| {
-            if (constraint.fn_var == fn_var) return true;
-        }
+fn deferredDispatchRelationIsQueued(self: *Self, env: *Env, receiver_var: Var, fn_var: Var) Allocator.Error!bool {
+    const queue = env.deferred_static_dispatch_constraints.items();
+    if (builtin.is_test) {
+        const work_before = env.queued_relations.test_work;
+        defer self.test_queued_relation_visits += env.queued_relations.test_work - work_before;
+        return env.queued_relations.contains(self.gpa, self.types, queue, receiver_var, fn_var);
     }
-    return false;
+    return env.queued_relations.contains(self.gpa, self.types, queue, receiver_var, fn_var);
 }
 
 /// How many of `fn_vars` name a callable whose dispatch relation is now
@@ -61551,6 +61571,9 @@ fn dropReplayedUseRelations(self: *Self, env: *Env, entry_index: usize) Allocato
         if (!self.relationOfReplayedUse(constraint)) try kept.append(self.gpa, constraint);
     }
     if (kept.items.len == 0) return false;
+    for (constraints[first_replayed..]) |constraint| {
+        if (self.relationOfReplayedUse(constraint)) env.queued_relations.drop(entry_index, entry.var_, constraint.fn_var);
+    }
     const kept_range = try self.types.appendStaticDispatchConstraints(kept.items);
     entry.constraints = kept_range;
     return true;
@@ -63554,8 +63577,7 @@ fn resumeStaticDispatchDrain(
     try self.leaveRelation(drain_relation);
 
     // Preserve the enclosing drain's prefix, if this is a method-local drain.
-    env.truncateClean(start);
-    env.deferred_static_dispatch_constraints.shrinkRetainingCapacity(start);
+    env.truncateQueue(start);
 
     // Copy any flex constraints to try again later
     _ = try env.deferred_static_dispatch_constraints.appendSlice(
@@ -68791,20 +68813,36 @@ test "finalization re-enqueue identifies relations by callable and measures only
         .fn_var = stored_fn_var,
         .origin = .method_call,
     }});
-    const queued: []const DeferredConstraintCheck = &.{
-        .{ .var_ = receiver_var, .constraints = first_range },
-    };
+    var env = try Env.init(checker.gpa, .outermost);
+    defer env.deinit(checker.gpa);
+    _ = try env.deferred_static_dispatch_constraints.append(checker.gpa, .{ .var_ = receiver_var, .constraints = first_range });
 
     // The two copies are the same relation, and range comparison cannot see it.
     try std.testing.expect(!sameDeferredDispatchRelation(
         .{ .var_ = receiver_var, .constraints = first_range },
         .{ .var_ = receiver_var, .constraints = second_range },
     ));
-    try std.testing.expect(checker.deferredDispatchRelationIsQueued(queued, receiver_var, stored_fn_var));
+    try std.testing.expect(try checker.deferredDispatchRelationIsQueued(&env, receiver_var, stored_fn_var));
     // A different callable, or the same callable on a different receiver, is
     // a different relation and still needs its own entry.
-    try std.testing.expect(!checker.deferredDispatchRelationIsQueued(queued, receiver_var, other_stored_fn_var));
-    try std.testing.expect(!checker.deferredDispatchRelationIsQueued(queued, other_receiver_var, stored_fn_var));
+    try std.testing.expect(!try checker.deferredDispatchRelationIsQueued(&env, receiver_var, other_stored_fn_var));
+    try std.testing.expect(!try checker.deferredDispatchRelationIsQueued(&env, other_receiver_var, stored_fn_var));
+
+    // A second entry keeps the relation queued until both have left, and an
+    // entry can lose one of its relations and stay.
+    const both_range = try checker.types.appendStaticDispatchConstraints(&.{
+        .{ .fn_name = checker.cir.idents.map, .fn_var = stored_fn_var, .origin = .method_call },
+        .{ .fn_name = checker.cir.idents.map, .fn_var = other_stored_fn_var, .origin = .method_call },
+    });
+    _ = try env.deferred_static_dispatch_constraints.append(checker.gpa, .{ .var_ = receiver_var, .constraints = both_range });
+    try std.testing.expect(try checker.deferredDispatchRelationIsQueued(&env, receiver_var, other_stored_fn_var));
+    env.queued_relations.drop(1, receiver_var, other_stored_fn_var);
+    env.deferred_static_dispatch_constraints.items()[1].constraints = second_range;
+    try std.testing.expect(!try checker.deferredDispatchRelationIsQueued(&env, receiver_var, other_stored_fn_var));
+    env.truncateQueue(1);
+    try std.testing.expect(try checker.deferredDispatchRelationIsQueued(&env, receiver_var, stored_fn_var));
+    env.truncateQueue(0);
+    try std.testing.expect(!try checker.deferredDispatchRelationIsQueued(&env, receiver_var, stored_fn_var));
 
     var enqueued_fn_vars = collections.DenseMap(Var, void).init(checker.gpa);
     defer enqueued_fn_vars.deinit();

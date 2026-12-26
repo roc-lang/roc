@@ -71,6 +71,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("occurs.zig"));
     std.testing.refAllDecls(@import("flex_waiters.zig"));
     std.testing.refAllDecls(@import("pending_choices.zig"));
+    std.testing.refAllDecls(@import("queued_relations.zig"));
     std.testing.refAllDecls(@import("problem.zig"));
     std.testing.refAllDecls(@import("problem/context.zig"));
     std.testing.refAllDecls(@import("problem/store.zig"));
