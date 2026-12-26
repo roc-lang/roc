@@ -3091,8 +3091,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: boxy open-union argument descriptor describes the value (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/boxy_open_union_arg.roc", .stdout_exact = "other color\nred\ngreen\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: boxy Dec-defaulted numeric literals use the scaled encoding (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/boxy_dec_literals.roc", .stdout_exact = "10.0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: boxy record destructure after erased round-trip uses field layouts (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/boxy_record_destructure.roc", .stdout_exact = "Bob 25 99\n" } } },
-    .{ .id = 0, .suite = .echo, .name = "echo platform: top-level destructure binds callable and forward-referenced names (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/top_level_destructure.roc", .stdout_exact = "Hello, Ada!\nHello, Grace!\n42.0\nhey!!\no/ Linus\nsame 3.0\n" } } },
-    .{ .id = 0, .suite = .echo, .name = "echo platform: top-level destructure binds callable and forward-referenced names (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--specialize=no"}, .roc_file = "test/echo/top_level_destructure.roc", .stdout_exact = "Hello, Ada!\nHello, Grace!\n42.0\nhey!!\no/ Linus\nsame 3.0\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: top-level destructure binds callable and forward-referenced names (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/top_level_destructure.roc", .stdout_exact = "Hello, Ada!\nHello, Grace!\n42.0\nhey!!\no/ Linus\nsame 3.0\nnotes in docs\n" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: top-level destructure binds callable and forward-referenced names (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--specialize=no"}, .roc_file = "test/echo/top_level_destructure.roc", .stdout_exact = "Hello, Ada!\nHello, Grace!\n42.0\nhey!!\no/ Linus\nsame 3.0\nnotes in docs\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: names bound by another module's top-level destructures import like plain names (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/top_level_destructure_import.roc", .exit = .{ .code = 2 }, .stdout_exact = "Hi, Ada!\n42.0\nHi, Bo!\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: names bound by another module's top-level destructures import like plain names (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{"--specialize=no"}, .roc_file = "test/echo/top_level_destructure_import.roc", .exit = .{ .code = 2 }, .stdout_exact = "Hi, Ada!\n42.0\nHi, Bo!\n" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: boxy list keeps reserved capacity across erased boundary (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/boxy_list_capacity.roc", .stdout_exact = "1.0,2.0,3.0,4.0,5.0\n" } } },
@@ -5801,6 +5801,10 @@ const subcommand_cases = [_]CliCase{
     // every step packs a fresh closure (design.md "Iterator `for`").
     .{ .id = 0, .suite = .subcommands, .name = "interpolated literals allocate only their heap result, and a custom assembler's iterator allocates nothing (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_interpolation.roc", .contains = &.{.{ .stream = .stderr, .text = "interpolation allocations: 0 1 0 (16-16-16 516 Count(8))" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "interpolated literals allocate only their heap result, and a custom assembler's iterator allocates nothing (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_interpolation.roc", .contains = &.{.{ .stream = .stderr, .text = "interpolation allocations: 0 1 0 (16-16-16 516 Count(8))" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "interpolating an accumulator into its own replacement grows it geometrically (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_interpolation_accumulate.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 19456 19457, amortized: True" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "interpolating an accumulator into its own replacement grows it geometrically (dev, specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_interpolation_accumulate.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 19456 19457, amortized: True" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "interpolating an accumulator into its own replacement grows it geometrically (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_interpolation_accumulate.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 19456 19457, amortized: True" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "interpolating an accumulator into its own replacement grows it geometrically (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_interpolation_accumulate.roc", .contains = &.{.{ .stream = .stderr, .text = "bytes: 19456 19457, amortized: True" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "SIMD inspection avoids intermediate allocations (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_simd_inspect.roc", .contains = &.{.{ .stream = .stderr, .text = "SIMD inspection allocations: 1 1 1 1 0 0 0 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app_allocates.roc: allocation counter positive control (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_allocates.roc", .contains = &.{.{ .stream = .stderr, .text = "byte count: 16" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app_dict_insert.roc: pre-sized Dict inserts allocate nothing (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_insert.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 1016, insert allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5838,6 +5842,11 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: List.update and List.set with ?? on a non-integer list allocate nothing, also from a polymorphic caller (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_list_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "inner length: 1016, update allocations: 0, set allocations: 0, polymorphic caller: 1016 items, 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: List.update and List.set with ?? on a non-integer list allocate nothing, also from a polymorphic caller (speed, --specialize=no)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_list_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "inner length: 1016, update allocations: 0, set allocations: 0, polymorphic caller: 1016 items, 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: List.update and List.set with ?? on a non-integer list allocate nothing, also from a polymorphic caller (size, --specialize=no)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_list_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "inner length: 1016, update allocations: 0, set allocations: 0, polymorphic caller: 1016 items, 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a checked update with ?? works in place when its success and failure return separately (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_checked_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "sums: 1016 2032, update allocations: 0, early return allocations: 0, replace allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a checked update with ?? works in place when its success and failure return separately (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_checked_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "sums: 1016 2032, update allocations: 0, early return allocations: 0, replace allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a checked update with ?? works in place when its success and failure return separately (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_checked_update_default.roc", .contains = &.{.{ .stream = .stderr, .text = "sums: 1016 2032, update allocations: 0, early return allocations: 0, replace allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a checked update of a list in a record works in place with ?? (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_checked_update_record.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 3048, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "a checked update of a list in a record works in place with ?? (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_checked_update_record.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 3048, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: a polymorphic closure is built in the frame when its capture holds no refcounted data, and on the heap with its captures taken by the body otherwise (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_poly_closure_placement.roc", .contains = &.{.{ .stream = .stderr, .text = "scalar capture: 1016 items, 0 allocations; string capture: 1016 items, 1016 allocations; list capture: 1016 items, 1016 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: a polymorphic closure is built in the frame when its capture holds no refcounted data, and on the heap with its captures taken by the body otherwise (interpreter, --specialize=no)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_poly_closure_placement.roc", .contains = &.{.{ .stream = .stderr, .text = "scalar capture: 1016 items, 0 allocations; string capture: 1016 items, 1016 allocations; list capture: 1016 items, 1016 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13588: a polymorphic closure is built in the frame when its capture holds no refcounted data, and on the heap with its captures taken by the body otherwise (speed, --specialize=no)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_boxy_poly_closure_placement.roc", .contains = &.{.{ .stream = .stderr, .text = "scalar capture: 1016 items, 0 allocations; string capture: 1016 items, 1016 allocations; list capture: 1016 items, 1016 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -6073,6 +6082,14 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app_dict_update_arms.roc: every Dict.update arm keeps unique and shared dictionaries correct (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_update_arms.roc", .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .contains = &.{.{ .stream = .stderr, .text = "arms: 23 24, update allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app_dict_update_arms.roc: every Dict.update arm keeps unique and shared dictionaries correct (speed, --specialize=no)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_update_arms.roc", .env = if (build_options.dev_diagnostics) &.{.{ .name = "ROC_VERIFY_ARC", .value = "1" }} else &.{}, .contains = &.{.{ .stream = .stderr, .text = "arms: 23 24, update allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12195: Dict.update of an existing key allocates nothing (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_update.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 1016, update allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14081: Dict.keep_if filters a unique dictionary in place and never copies a shared bucket table (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique some: allocs 0, bytes 0, len 8, sum 560, capacity 1000;" }, .{ .stream = .stderr, .text = "unique none: allocs 0, bytes 0, len 0, sum 0, capacity 1000;" }, .{ .stream = .stderr, .text = "shared some: allocs 2, bytes 400, len 8, sum 560, capacity 12;" }, .{ .stream = .stderr, .text = "shared all: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" }, .{ .stream = .stderr, .text = "shared none: allocs 1, bytes 264, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "shared again: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "cleared shared table: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "refilled: allocs 0, bytes 0, len 2, sum 70, capacity 2;" }, .{ .stream = .stderr, .text = "original: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14081: Dict.keep_if filters a unique dictionary in place and never copies a shared bucket table (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique some: allocs 0, bytes 0, len 8, sum 560, capacity 1000;" }, .{ .stream = .stderr, .text = "unique none: allocs 0, bytes 0, len 0, sum 0, capacity 1000;" }, .{ .stream = .stderr, .text = "shared some: allocs 2, bytes 400, len 8, sum 560, capacity 12;" }, .{ .stream = .stderr, .text = "shared all: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" }, .{ .stream = .stderr, .text = "shared none: allocs 1, bytes 264, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "shared again: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "cleared shared table: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "refilled: allocs 0, bytes 0, len 2, sum 70, capacity 2;" }, .{ .stream = .stderr, .text = "original: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14081: Dict.keep_if filters a unique dictionary in place and never copies a shared bucket table (speed, --specialize=yes)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique some: allocs 0, bytes 0, len 8, sum 560, capacity 1000;" }, .{ .stream = .stderr, .text = "unique none: allocs 0, bytes 0, len 0, sum 0, capacity 1000;" }, .{ .stream = .stderr, .text = "shared some: allocs 2, bytes 400, len 8, sum 560, capacity 12;" }, .{ .stream = .stderr, .text = "shared all: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" }, .{ .stream = .stderr, .text = "shared none: allocs 1, bytes 264, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "shared again: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "cleared shared table: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "refilled: allocs 0, bytes 0, len 2, sum 70, capacity 2;" }, .{ .stream = .stderr, .text = "original: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14081: Dict.keep_if filters a unique dictionary in place and never copies a shared bucket table (interpreter, --specialize=no)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique some: allocs 0, bytes 0, len 8, sum 560, capacity 1000;" }, .{ .stream = .stderr, .text = "unique none: allocs 0, bytes 0, len 0, sum 0, capacity 1000;" }, .{ .stream = .stderr, .text = "shared some: allocs 2, bytes 400, len 8, sum 560, capacity 12;" }, .{ .stream = .stderr, .text = "shared all: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" }, .{ .stream = .stderr, .text = "shared none: allocs 1, bytes 264, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "shared again: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "cleared shared table: allocs 0, bytes 0, len 0, sum 0, capacity 0;" }, .{ .stream = .stderr, .text = "refilled: allocs 0, bytes 0, len 2, sum 70, capacity 2;" }, .{ .stream = .stderr, .text = "original: allocs 0, bytes 0, len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14086: Dict.clear allocates nothing whether its entries, its bucket table, both or neither are shared (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_clear.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique: allocs 0, bytes 0, len 0, capacity 1000, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table: allocs 0, bytes 0, len 0, capacity 16, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table filtered: allocs 0, bytes 0, len 8, sum 568;" }, .{ .stream = .stderr, .text = "overwritten copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "mapped copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "shared: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "original: len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14086: Dict.clear allocates nothing whether its entries, its bucket table, both or neither are shared (dev, --specialize=yes)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_clear.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique: allocs 0, bytes 0, len 0, capacity 1000, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table: allocs 0, bytes 0, len 0, capacity 16, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table filtered: allocs 0, bytes 0, len 8, sum 568;" }, .{ .stream = .stderr, .text = "overwritten copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "mapped copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "shared: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "original: len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14086: Dict.clear allocates nothing whether its entries, its bucket table, both or neither are shared (speed, --specialize=yes)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=yes", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_clear.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique: allocs 0, bytes 0, len 0, capacity 1000, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table: allocs 0, bytes 0, len 0, capacity 16, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table filtered: allocs 0, bytes 0, len 8, sum 568;" }, .{ .stream = .stderr, .text = "overwritten copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "mapped copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "shared: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "original: len 16, sum 1200, capacity 1000;" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 14086: Dict.clear allocates nothing whether its entries, its bucket table, both or neither are shared (interpreter, --specialize=no)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_clear.roc", .contains = &.{ .{ .stream = .stderr, .text = "unique: allocs 0, bytes 0, len 0, capacity 1000, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table: allocs 0, bytes 0, len 0, capacity 16, refilled sum 70;" }, .{ .stream = .stderr, .text = "own oversized table filtered: allocs 0, bytes 0, len 8, sum 568;" }, .{ .stream = .stderr, .text = "overwritten copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "mapped copy: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "shared: allocs 0, bytes 0, len 0, capacity 0, refilled sum 70;" }, .{ .stream = .stderr, .text = "original: len 16, sum 1200, capacity 1000;" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/alloc-count/app_dict_insert_overwrite_refcounted.roc: refcounted Dict overwrite allocates nothing (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_insert_overwrite_refcounted.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 48, refcounted overwrite allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/box-model-uniqueness/app.roc: boxed host model updates stay in place", .backend = .speed, .skip = .{ .windows = "test platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/box-model-uniqueness/app.roc", .contains = &.{.{ .stream = .stderr, .text = "box model updates stayed in place" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "test/postcheck/issue_13861_list_set_sibling_reread/app.roc: a list read once for List.set and again on sibling branches is updated in place (dev)", .backend = .dev, .skip = .{ .windows = "test platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/postcheck/issue_13861_list_set_sibling_reread/app.roc", .contains = &.{.{ .stream = .stderr, .text = "box model updates stayed in place" }} } } },
@@ -9491,6 +9508,54 @@ const hot_reload_platform_host_source =
     \\
 ;
 
+/// Host C shared by the hot reload hosts: waits until `roc --watch` has reported
+/// a rebuild it did not publish. The next edit cancels a rebuild that is still
+/// running, so a host that edits again before the report appears would lose it.
+const hot_reload_wait_for_report_c_source =
+    \\static int wait_for_report(const char *stderr_path, const char *text, int expected) {
+    \\    static char contents[1 << 20];
+    \\    int found = 0;
+    \\    for (int i = 0; i < 600; i += 1) {
+    \\        FILE *file = fopen(stderr_path, "rb");
+    \\        if (file == NULL) {
+    \\            perror("fopen stderr");
+    \\            return 1;
+    \\        }
+    \\        size_t length = fread(contents, 1, sizeof(contents) - 1, file);
+    \\        fclose(file);
+    \\        contents[length] = '\0';
+    \\        found = 0;
+    \\        for (const char *at = contents; (at = strstr(at, text)) != NULL; at += strlen(text)) found += 1;
+    \\        if (found >= expected) return 0;
+    \\        usleep(100000);
+    \\    }
+    \\    fprintf(stderr, "timed out waiting for %d of \"%s\", found %d\n", expected, text, found);
+    \\    return 1;
+    \\}
+    \\
+    \\
+;
+
+/// Runs `roc --watch` with its stderr in `stderr_path`, where the host can read
+/// it, and returns it as the result's stderr.
+fn runHotReloadWatch(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    argv: []const []const u8,
+    stderr_path: []const u8,
+    timeout_ms: u64,
+) CliRunnerError!std.process.RunResult {
+    const shell_argv = try std.mem.concat(allocator, []const u8, &.{
+        &.{ "sh", "-c", "exec 2>>\"$0\"; exec \"$@\"", stderr_path },
+        argv,
+    });
+    defer allocator.free(shell_argv);
+    var result = try runRawInEnv(io, allocator, env, shell_argv, project_root_path, null, timeout_ms);
+    result.stderr = try std.Io.Dir.cwd().readFileAlloc(io, stderr_path, allocator, .limited(64 * 1024 * 1024));
+    return result;
+}
+
 const hot_reload_host_c_source =
     \\#include <errno.h>
     \\#include <pthread.h>
@@ -9498,6 +9563,7 @@ const hot_reload_host_c_source =
     \\#include <stdint.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
+    \\#include <string.h>
     \\#include <sys/stat.h>
     \\#include <unistd.h>
     \\
@@ -9788,9 +9854,10 @@ const hot_reload_host_c_source =
     \\    return 1;
     \\}
     \\
+++ "\n" ++ hot_reload_wait_for_report_c_source ++
     \\int main(int argc, char **argv) {
-    \\    if (argc < 6) {
-    \\        fprintf(stderr, "expected app, data, Extra, platform, and slow file paths\n");
+    \\    if (argc < 7) {
+    \\        fprintf(stderr, "expected app, data, Extra, platform, slow file, and stderr paths\n");
     \\        return 1;
     \\    }
     \\
@@ -9799,6 +9866,7 @@ const hot_reload_host_c_source =
     \\    const char *extra_path = argv[3];
     \\    const char *platform_path = argv[4];
     \\    const char *slow_path = argv[5];
+    \\    const char *stderr_path = argv[6];
     \\    app_path_for_host_effects = app_path;
     \\
     \\    if (wait_for_value("initial", 1)) return 1;
@@ -9813,7 +9881,7 @@ const hot_reload_host_c_source =
     \\    if (wait_for_value("source-edit", 3)) return 1;
     \\
     \\    if (write_app(app_path, app_invalid)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "type mismatch", 1)) return 1;
     \\    uint64_t after_invalid = roc_main(0);
     \\    printf("failed-rebuild:%llu\n", (unsigned long long)after_invalid);
     \\    fflush(stdout);
@@ -10012,6 +10080,8 @@ fn customHotReloadDevShim(
         return customInfraFailure(allocator, timer, "failed to allocate platform Host module path: {}", .{err});
     const slow_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "slow.txt" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate slow file-import path: {}", .{err});
+    const stderr_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "stderr.txt" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate stderr path: {}", .{err});
     const host_c_path = std.fs.path.join(allocator, &.{ platform_dir, "host.c" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate host C path: {}", .{err});
     const host_o_path = std.fs.path.join(allocator, &.{ target_dir, "host.o" }) catch |err|
@@ -10093,12 +10163,12 @@ fn customHotReloadDevShim(
 
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc --watch started");
-    const lss_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--no-cache", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path };
-    const boxy_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--specialize=no", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path };
-    const result = runRawInEnv(io, allocator, env, switch (mode) {
+    const lss_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--no-cache", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path, stderr_path };
+    const boxy_argv = [_][]const u8{ roc_binary_path, "--watch", "--opt=dev", "--specialize=no", target_arg, app_path, app_path, data_path, extra_path, platform_path, slow_path, stderr_path };
+    const result = runHotReloadWatch(io, allocator, env, switch (mode) {
         .lss_no_cache => &lss_argv,
         .boxy_cache => &boxy_argv,
-    }, project_root_path, null, child_timeout_ms) catch |err|
+    }, stderr_path, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "roc --watch spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, .{
@@ -10251,6 +10321,7 @@ const hot_reload_model_host_c_source =
     \\#include <stdint.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
+    \\#include <string.h>
     \\#include <unistd.h>
     \\
     \\extern unsigned char *roc_init_model(uint64_t);
@@ -10377,26 +10448,28 @@ const hot_reload_model_host_c_source =
     \\    return 1;
     \\}
     \\
+++ "\n" ++ hot_reload_wait_for_report_c_source ++
     \\int main(int argc, char **argv) {
-    \\    if (argc < 2) {
-    \\        fprintf(stderr, "expected app path\n");
+    \\    if (argc < 3) {
+    \\        fprintf(stderr, "expected app and stderr paths\n");
     \\        return 1;
     \\    }
     \\
     \\    const char *app_path = argv[1];
+    \\    const char *stderr_path = argv[2];
     \\    if (wait_for_model_value("model-initial", 12)) return 1;
     \\    if (write_app(app_path, app_updated)) return 1;
     \\    if (wait_for_model_value("model-reload", 30)) return 1;
     \\
     \\    if (write_app(app_path, app_incompatible_same_layout)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "changed the platform host interface", 1)) return 1;
     \\    uint64_t after_same_layout = run_model_pipeline(10, 2);
     \\    printf("model-same-layout-rejected:%llu\n", (unsigned long long)after_same_layout);
     \\    fflush(stdout);
     \\    if (after_same_layout != 30) return 1;
     \\
     \\    if (write_app(app_path, app_incompatible_larger)) return 1;
-    \\    usleep(2000000);
+    \\    if (wait_for_report(stderr_path, "changed the platform host interface", 2)) return 1;
     \\    uint64_t after_larger = run_model_pipeline(10, 2);
     \\    printf("model-larger-rejected:%llu\n", (unsigned long long)after_larger);
     \\    fflush(stdout);
@@ -10426,6 +10499,8 @@ fn customHotReloadModelBoundary(
         return customInfraFailure(allocator, timer, "failed to allocate model platform target dir: {}", .{err});
     const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "model_app.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate model app path: {}", .{err});
+    const stderr_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "stderr.txt" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate model stderr path: {}", .{err});
     const platform_path = std.fs.path.join(allocator, &.{ platform_dir, "main.roc" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate model platform path: {}", .{err});
     const host_c_path = std.fs.path.join(allocator, &.{ platform_dir, "host.c" }) catch |err|
@@ -10477,7 +10552,7 @@ fn customHotReloadModelBoundary(
 
     const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
         return timeoutFailure(allocator, timer, .run, "case timeout exhausted before model roc --watch started");
-    const result = runRawInEnv(io, allocator, env, &.{
+    const result = runHotReloadWatch(io, allocator, env, &.{
         roc_binary_path,
         "--watch",
         "--opt=dev",
@@ -10485,7 +10560,8 @@ fn customHotReloadModelBoundary(
         target_arg,
         app_path,
         app_path,
-    }, project_root_path, null, child_timeout_ms) catch |err|
+        stderr_path,
+    }, stderr_path, child_timeout_ms) catch |err|
         return customInfraFailure(allocator, timer, "model roc --watch spawn error: {}", .{err});
 
     if (checkCommandExpectation(allocator, result, .{
