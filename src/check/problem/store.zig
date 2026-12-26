@@ -267,6 +267,25 @@ pub const Store = struct {
         }
     }
 
+    /// Move every pending diagnostic from `start` on to the end of `held`.
+    pub fn holdPendingStaticExhaustiveness(self: *Self, start: usize, held: *std.ArrayListUnmanaged(PendingStaticExhaustiveness)) std.mem.Allocator.Error!void {
+        const moved = self.pending_static_exhaustiveness.items[start..];
+        try held.appendSlice(self.gpa, moved);
+        for (moved) |pending| {
+            if (!pending.withdrawn) _ = self.pending_by_source.remove(pending.source);
+        }
+        self.pending_static_exhaustiveness.shrinkRetainingCapacity(start);
+    }
+
+    /// Record diagnostics that `holdPendingStaticExhaustiveness` moved out, in
+    /// their order.
+    pub fn restorePendingStaticExhaustiveness(self: *Self, held: []const PendingStaticExhaustiveness) std.mem.Allocator.Error!void {
+        for (held) |pending| {
+            if (!pending.withdrawn) try self.pending_by_source.putNoClobber(self.gpa, pending.source, @intCast(self.pending_static_exhaustiveness.items.len));
+            try self.pending_static_exhaustiveness.append(self.gpa, pending);
+        }
+    }
+
     /// Drop every diagnostic that was withdrawn, once no site is left to
     /// settle. The others keep their order.
     pub fn dropWithdrawnStaticExhaustiveness(self: *Self) std.mem.Allocator.Error!void {

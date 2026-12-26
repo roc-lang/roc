@@ -17832,12 +17832,17 @@ const FileCheck = struct {
     published: ?checking_interface.Published = null,
     /// What checking a group for the interface reported.
     early_reports: EarlyReports = .{},
+    /// The nodes whose schemes have a relation that is published when checking
+    /// ends (`retired_binding_scheme_codec_requirements`), once the interface's
+    /// groups are checked.
+    unpublished_relation_nodes: std.AutoHashMapUnmanaged(CIR.Node.Idx, void) = .empty,
 
     fn deinit(self: *FileCheck, check: *Self) void {
         check.env_pool.release(self.env);
         self.scope.deinit();
         if (self.published) |*published| published.deinit(check.gpa);
         self.early_reports.deinit(check.gpa);
+        self.unpublished_relation_nodes.deinit(check.gpa);
     }
 };
 
@@ -17871,19 +17876,17 @@ const EarlyReports = struct {
 /// counts, into the held reports.
 fn holdEarlyReports(self: *Self, group_index: u32, problems_start: usize, exhaustiveness_start: usize) std.mem.Allocator.Error!void {
     try self.claimRecordedProblems();
-    const pending = &self.problems.pending_static_exhaustiveness;
-    if (self.problems.len() == problems_start and pending.items.len == exhaustiveness_start) return;
+    if (self.problems.len() == problems_start and self.problems.pending_static_exhaustiveness.items.len == exhaustiveness_start) return;
     const held = &self.file_check.?.early_reports;
     try held.problems.appendSlice(self.gpa, self.problems.problems.items[problems_start..]);
     try held.problem_owners.appendSlice(self.gpa, self.problem_owners.items[problems_start..]);
-    try held.exhaustiveness.appendSlice(self.gpa, pending.items[exhaustiveness_start..]);
+    try self.problems.holdPendingStaticExhaustiveness(exhaustiveness_start, &held.exhaustiveness);
     try held.groups.append(self.gpa, .{
         .index = group_index,
         .problems_end = held.problems.items.len,
         .exhaustiveness_end = held.exhaustiveness.items.len,
     });
     self.truncateProblems(problems_start);
-    pending.shrinkRetainingCapacity(exhaustiveness_start);
 }
 
 /// Report what checking group `group_index` for the interface found.
@@ -17900,7 +17903,7 @@ fn reportHeldGroup(self: *Self, group_index: u32) std.mem.Allocator.Error!void {
     try self.claimRecordedProblems();
     try self.problems.problems.appendSlice(self.gpa, held.problems.items[problems_start..group.problems_end]);
     try self.problem_owners.appendSlice(self.gpa, held.problem_owners.items[problems_start..group.problems_end]);
-    try self.problems.pending_static_exhaustiveness.appendSlice(self.gpa, held.exhaustiveness.items[exhaustiveness_start..group.exhaustiveness_end]);
+    try self.problems.restorePendingStaticExhaustiveness(held.exhaustiveness.items[exhaustiveness_start..group.exhaustiveness_end]);
 }
 
 /// Check everything the module's importers read, and publish it (design.md
@@ -18362,7 +18365,13 @@ fn publishInterfaceEarly(self: *Self, env: *Env) std.mem.Allocator.Error!bool {
     const file = &self.file_check.?;
     // A rejected definition can still be marked erroneous for its importers.
     if (self.problems.len() != 0 or file.early_reports.problems.items.len != 0) return false;
+    // The end of the module can close a row that a waiting match or
+    // destructure covers, or reject a use of its definition.
+    if (self.module_end_exhaustiveness.items.len != 0) return false;
 
+    for (self.retired_binding_scheme_codec_requirements.items) |requirement| {
+        try file.unpublished_relation_nodes.put(self.gpa, @fromBackingInt(@intCast(requirement.published.node_idx)), {});
+    }
     file.published = try checking_interface.publish(self.cir, &file.scope, .{
         .context = self,
         .typeOf = declaredTypeOf,
@@ -18477,9 +18486,7 @@ fn interfacePositions(context: *anyopaque, statement: CIR.Statement.Idx) std.mem
 /// A scheme still holding one publishes it when checking ends.
 fn interfaceNodeIsSettled(context: *anyopaque, node_idx: CIR.Node.Idx) bool {
     const self: *const Self = @ptrCast(@alignCast(context));
-    for (self.retired_binding_scheme_codec_requirements.items) |requirement| {
-        if (requirement.published.node_idx == @backingInt(node_idx)) return false;
-    }
+    if (self.file_check.?.unpublished_relation_nodes.contains(node_idx)) return false;
     for ([_]Var{ ModuleEnv.varFrom(node_idx), declaredTypeOf(context, node_idx) }) |scheme_var| {
         const index = self.type_scheme_by_var.get(scheme_var) orelse continue;
         if (self.type_schemes.items[index].dispatch_requirements.items.len != 0) return false;

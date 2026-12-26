@@ -242,3 +242,40 @@ test "a rejected use of a type two published definitions share leaves the other'
     defer importer.deinit();
     try importer.assertOneTypeError("Type Mismatch");
 }
+
+// The string's type is decided at the end of the module, and with it the row
+// `get` returns, so the match is judged then. Its pending diagnostic waits with
+// the other reports of the group the interface needed.
+test "a match that waits for an outer method choice is published when checking ends" {
+    var test_env = try TestEnv.init("A",
+        \\A := [A].{
+        \\    digit : a -> U64
+        \\    digit = |_| match str.to_utf8().get(0) {
+        \\        Ok(_) => 1
+        \\    }
+        \\}
+        \\
+        \\str = "123456"
+    );
+    defer test_env.deinit();
+    try testing.expect(!test_env.published_early);
+    try test_env.assertOneTypeProblemMsgContains("Non Exhaustive Match", "Err(_)");
+}
+
+test "a waiting match that covers its settled type reports nothing" {
+    var test_env = try TestEnv.init("A",
+        \\A := [A].{
+        \\    digit : a -> U64
+        \\    digit = |_| match str.to_utf8().get(0) {
+        \\        Ok(_) => 1
+        \\        Err(_) => 0
+        \\    }
+        \\}
+        \\
+        \\str = "123456"
+    );
+    defer test_env.deinit();
+    try testing.expect(!test_env.published_early);
+    try test_env.assertNoErrors();
+    try testing.expectEqual(0, test_env.checker.problems.pending_static_exhaustiveness.items.len);
+}

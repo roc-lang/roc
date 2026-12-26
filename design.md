@@ -6752,7 +6752,8 @@ Checking a module has three parts, run in this order for every module:
    published definitions, and the types of published record defaults.
 
 An interface is published early only when it is settled: no problem has been
-reported, every published variable is quantified by a scheme, no published type
+reported, no match or destructure waits for the end of the module to be judged
+("Exhaustiveness Waits For Pending Method Choices"), every published variable is quantified by a scheme, no published type
 is erroneous, no published scheme has a relation still recorded only in the
 checker, and the end of checking would leave every published type as it is
 (`Check.publishedTypesAreFinal`). The end of checking rejects a type that
