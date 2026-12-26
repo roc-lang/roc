@@ -37522,6 +37522,16 @@ interpreter's `RocOps` as an explicit argument. An interpreter-mode executable b
 therefore runs every program the interpreter run path runs, including in a
 process that has no thread-local storage.
 
+`echo!` never loses output silently. The compiled runtimes, through the shared
+`Output` in `src/default_platform/runtime_shared.zig`, and the interpreter's
+host, in `src/echo_platform/mod.zig`, treat a failed write alike. An
+interrupted write is tried again. A write to a full non-blocking stdout or
+stderr waits until it can take more, because whoever shares the open file can
+make it non-blocking without the program's doing. A stdout whose reader is gone
+ends the program with status 0. Any other failure to write to stdout prints
+`echo!: stdout write failed: ` and the error to stderr and ends the program
+with status 1.
+
 The Linux, macOS and Windows default-platform runtimes report a stack
 overflow as `Roc application overflowed its stack memory` and exit with
 status 1; this is the only report a `.boxy` dev `roc run`, which runs the
