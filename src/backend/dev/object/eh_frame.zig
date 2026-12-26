@@ -346,6 +346,11 @@ pub const record_align = 8;
 /// and its CIE pointer.
 pub const fde_pc_begin_offset = 8;
 
+/// The fewest bytes a normalized FDE takes (`normalize`): its length, its
+/// CIE pointer, its 4-byte address and range and its empty augmentation
+/// data, padded.
+pub const min_fde_size = std.mem.alignForward(u32, fde_pc_begin_offset + 4 + 4 + 1, record_align);
+
 fn appendUleb(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Allocator.Error!void {
     var v = value;
     while (true) {

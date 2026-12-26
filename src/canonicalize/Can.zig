@@ -74,6 +74,8 @@ pub const ModuleInitContext = struct {
     compiler_version: ?[]const u8 = null,
     /// How this module's compile-time roots are established. See `Validation`.
     validation: Validation = .checking,
+    /// Which top-level `expect`s record their intermediate values.
+    expect_diagrams: ModuleEnv.ExpectDiagrams = .effectful,
     /// Whether this file is the build's entry module: the file the compiler was
     /// pointed at, rather than a module discovered inside some package.
     ///
@@ -160,6 +162,12 @@ const AssociatedBlockState = struct {
     alias_sinks: []const AssociatedAliasSink,
     owns_alias_sinks: bool,
     block_context: ?BlockStatementContext,
+    /// For a type declared in a block, and every type nested in it, the
+    /// canonical scope that binds the block-local type's name. Each nested
+    /// type's full path (`Local.Nested`) is bound there too, so the block
+    /// refers to it as `Local.Nested` just as a module refers to its own
+    /// nested types.
+    local_owner_scope: ?usize,
     owner_is_redeclaration: bool,
 };
 
@@ -1075,6 +1083,7 @@ fn initInternal(
 ) std.mem.Allocator.Error!Self {
     // Use env.gpa for all allocations since internal methods use self.env.gpa
     const gpa = env.gpa;
+    if (maybe_context) |context| env.expect_diagrams = context.expect_diagrams;
 
     // Create the canonicalizer with scopes
     var result = Self{
@@ -2672,6 +2681,22 @@ const AliasCycleContext = struct {
     }
 };
 
+/// The statement an earlier binding of `qualified_name` gives the type
+/// declaration being registered in the current scope: a placeholder a forward
+/// reference prepared in any scope, or a real declaration bound in the current
+/// scope. A real declaration bound only in an enclosing scope is shadowed by
+/// this one, not redeclared: a block-local `U` that shadows an outer `U` owns
+/// its own `U.B`.
+fn typeDeclAwaitingOrRedeclaredHere(
+    self: *Self,
+    qualified_name: Ident.Idx,
+) std.mem.Allocator.Error!?Statement.Idx {
+    const location = (try self.scopeLookupTypeBinding(qualified_name)) orelse return null;
+    const stmt_idx = typeBindingStatement(location.binding.*) orelse return null;
+    if (location.scope_index == self.scopes.items.len - 1) return stmt_idx;
+    return if (self.typeStatementAwaitingRealDecl(stmt_idx)) stmt_idx else null;
+}
+
 fn placeholderTypeDeclStatement(
     type_decl: std.meta.fieldInfo(AST.Statement, .type_decl).type,
     header_idx: CIR.TypeHeader.Idx,
@@ -2803,7 +2828,7 @@ fn registerTypeDecl(
         is_redeclaration = true;
         try self.pushTypeRedeclaredDiagnostic(existing_stmt_idx, region, qualified_name_idx);
         break :blk try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
-    } else if (try self.scopeLookupTypeDecl(qualified_name_idx)) |existing_stmt_idx| blk: {
+    } else if (try self.typeDeclAwaitingOrRedeclaredHere(qualified_name_idx)) |existing_stmt_idx| blk: {
         // Type was already introduced - check if it's a placeholder or a real declaration
         const existing_stmt = self.env.store.getStatement(existing_stmt_idx);
         const awaiting_real_decl = if (existing_stmt == .s_alias_decl)
@@ -2831,8 +2856,11 @@ fn registerTypeDecl(
         // Type was not introduced yet - create a placeholder statement
         const stmt_idx = try self.env.addStatement(placeholderTypeDeclStatement(type_decl, final_header_idx), region);
 
-        // Introduce the type name into scope early to support recursive references
-        try self.introduceType(qualified_name_idx, stmt_idx, region);
+        // Introduce the type name into scope early to support recursive
+        // references. A nested type's qualified name shadows an outer one
+        // only when its owner shadows an outer type of the same name, and
+        // the owner's own binding already reports that.
+        try self.introduceTypeReportingShadowing(qualified_name_idx, stmt_idx, region, parent_name == null);
 
         break :blk stmt_idx;
     };
@@ -3762,6 +3790,7 @@ fn processAssociatedBlock(
         .alias_sinks = alias_sinks,
         .owns_alias_sinks = false,
         .block_context = block_context,
+        .local_owner_scope = null,
         .owner_is_redeclaration = owner_is_redeclaration,
     });
     try labels.append(self.env.gpa, .enter);
@@ -4505,11 +4534,16 @@ const ExprFinishExpectCaptureWork = struct {
 };
 
 /// Begin capturing the intermediate values of the top-level `expect` whose
-/// body is `body`. Called after `enterExpect`, whose `exitExpect` restores
-/// the capture state this replaces. The caller ends it with
-/// `finishExpectCaptureRoot`, `recordExpectCaptures` and
+/// body is `body`, or return null when this module does not diagram an expect
+/// of its kind (`ModuleEnv.expect_diagrams`). Called after `enterExpect`,
+/// whose `exitExpect` restores the capture state this replaces. The caller
+/// ends it with `finishExpectCaptureRoot`, `recordExpectCaptures` and
 /// `destroyExpectCapture`.
-fn beginExpectCapture(self: *Self, body: AST.Expr.Idx) std.mem.Allocator.Error!*ExpectCapture {
+fn beginExpectCapture(self: *Self, kind: AST.ExpectKind, body: AST.Expr.Idx) std.mem.Allocator.Error!?*ExpectCapture {
+    switch (self.env.expect_diagrams) {
+        .effectful => if (kind == .pure) return null,
+        .every => {},
+    }
     const capture = try self.env.gpa.create(ExpectCapture);
     errdefer self.env.gpa.destroy(capture);
     capture.* = .{
@@ -5057,7 +5091,7 @@ fn finishExpectCaptureRoot(self: *Self, capture: *ExpectCapture, body: Expr.Idx,
 fn canonicalizeAssociatedExpectNow(self: *Self, work: AssociatedExpectWork) std.mem.Allocator.Error!void {
     const saved_expect = self.enterExpect(if (work.owner_is_module_visible) .top_level else .@"inline");
     defer self.exitExpect(saved_expect);
-    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.body) else null;
+    const capture = if (work.owner_is_module_visible) try self.beginExpectCapture(work.expect.kind, work.expect.body) else null;
     defer if (capture) |owned| self.destroyExpectCapture(owned);
 
     const body = try self.canonicalizeExpr(work.expect.body);
@@ -5131,8 +5165,10 @@ fn canonicalizeAssociatedItems(
                 const nested_type_decl_idx = nested_registration.stmt_idx;
 
                 // A type nested in a block-local type is itself a local type
-                // declaration, listed in `all_statements` like its owner.
-                if (block_context != null and !nested_registration.is_redeclaration) {
+                // declaration, listed in `all_statements` like its owner. A
+                // redeclaration is listed too: it is checked like any other
+                // declaration, and its own members name it.
+                if (block_context != null) {
                     try self.scratch_local_type_decls.append(self.env.gpa, nested_type_decl_idx);
                 }
 
@@ -5140,6 +5176,14 @@ fn canonicalizeAssociatedItems(
                     self.env.getIdent(parent_name),
                     self.env.getIdent(nested_type_ident),
                 );
+
+                if (work.local_owner_scope) |owner_scope| {
+                    if (!nested_registration.is_redeclaration) {
+                        // A block-local type's qualified name is its source
+                        // path (`Local.Nested`), so bind it where `Local` is.
+                        try self.introduceAssociatedTypeAliasInScope(owner_scope, nested_qualified_idx, nested_type_decl_idx);
+                    }
+                }
 
                 // The relative parent for the inner block IS this type's path,
                 // so nested items inside the block get prefixes like
@@ -5183,6 +5227,7 @@ fn canonicalizeAssociatedItems(
                         .alias_sinks = alias_sinks_copy,
                         .owns_alias_sinks = true,
                         .block_context = block_context,
+                        .local_owner_scope = work.local_owner_scope,
                         .owner_is_redeclaration = owner_is_redeclaration or nested_registration.is_redeclaration,
                     } };
                 }
@@ -5443,6 +5488,8 @@ fn canonicalizeAssociatedItems(
             .@"return" => |return_stmt| try self.reportInvalidAssociatedStatement("return", return_stmt.region),
             .@"break" => |break_stmt| try self.reportInvalidAssociatedStatement("break", break_stmt.region),
             .expect => |expect_stmt| {
+                // A module-visible associated `expect` is a top-level one.
+                if (owner_is_module_visible and self.env.module_role == .dependency) continue;
                 state.next = i + 1;
                 return .{ .expect_body = .{
                     .state = state,
@@ -5723,16 +5770,17 @@ pub fn canonicalizeFile(
             },
             .expect => |e| {
                 // Top-level expect statement
+                if (self.env.module_role == .dependency) continue;
                 const region = self.parse_ir.tokenizedRegionToRegion(e.region);
 
                 const saved_expect = self.enterExpect(.top_level);
                 defer self.exitExpect(saved_expect);
-                const capture = try self.beginExpectCapture(e.body);
-                defer self.destroyExpectCapture(capture);
+                const capture = try self.beginExpectCapture(e.kind, e.body);
+                defer if (capture) |owned| self.destroyExpectCapture(owned);
 
                 // Canonicalize the expect expression
                 const can_expect = try self.canonicalizeExpr(e.body);
-                const expect_body = try self.finishExpectCaptureRoot(capture, can_expect.idx, region);
+                const expect_body = if (capture) |active| try self.finishExpectCaptureRoot(active, can_expect.idx, region) else can_expect.idx;
 
                 // Create expect statement
                 const expect_stmt = Statement{ .s_expect = .{
@@ -5740,7 +5788,7 @@ pub fn canonicalizeFile(
                     .kind = topLevelExpectKind(e.kind),
                 } };
                 const expect_stmt_idx = try self.env.addStatement(expect_stmt, region);
-                try self.recordExpectCaptures(capture, expect_stmt_idx);
+                if (capture) |active| try self.recordExpectCaptures(active, expect_stmt_idx);
                 try self.env.store.addScratchStatement(expect_stmt_idx);
             },
             .@"for" => |for_stmt| {
@@ -5858,11 +5906,15 @@ pub fn canonicalizeFile(
                                 self.destructuredLiteralShapesMatch(decl.pattern, decl.body) and
                                 try self.destructuredLiteralPatternBindsName(decl.pattern, name_ident);
 
-                            if (names_match) {
+                            if (names_match and skipped_malformed) {
+                                // The malformed statements in between mean the annotation had
+                                // parse errors, so it is not attached (to avoid confusing type
+                                // mismatch errors). The next iteration canonicalizes the decl
+                                // outside this annotation's type variable scope: a def the
+                                // annotation does not annotate must not see its type variables.
+                            } else if (names_match) {
                                 i = next_i;
-                                // If we skipped malformed statements, the annotation had parse errors;
-                                // don't attach it (to avoid confusing type mismatch errors).
-                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, if (skipped_malformed) null else TypeAnnoIdent{
+                                _ = try self.canonicalizeStmtDecl(next_stmt_id, decl, TypeAnnoIdent{
                                     .name = name_ident,
                                     .anno_idx = type_anno_idx,
                                     .where = where_clauses,
@@ -12310,6 +12362,7 @@ fn canonicalizeBlockTypeDeclStatement(
                 .alias_sinks = &.{},
                 .owns_alias_sinks = false,
                 .block_context = block_context,
+                .local_owner_scope = self.scopes.items.len - 1,
                 .owner_is_redeclaration = false,
             },
         };
@@ -13975,7 +14028,7 @@ fn runExprKernel(
                 .expect_body => |expect_work| {
                     const saved_expect = self.enterExpect(if (expect_work.owner_is_module_visible) .top_level else .@"inline");
                     errdefer self.exitExpect(saved_expect);
-                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.body) else null;
+                    const capture = if (expect_work.owner_is_module_visible) try self.beginExpectCapture(expect_work.expect.kind, expect_work.expect.body) else null;
                     errdefer if (capture) |owned| self.destroyExpectCapture(owned);
                     try stacks.push(.finish_associated_expect, frame_allocator, .{
                         .work = expect_work,
@@ -19486,12 +19539,18 @@ fn canonicalizePatternInGroup(
                     });
                 },
                 .tuple => |e| {
-                    try stacks.push(.tuple_next, frame_allocator, .{
-                        .patterns = e.patterns,
-                        .region = self.parse_ir.tokenizedRegionToRegion(e.region),
-                        .scratch_top = self.env.store.scratchPatternTop(),
-                        .next = 0,
-                    });
+                    const items = self.parse_ir.store.patternSlice(e.patterns);
+                    if (items.len == 1) {
+                        // A single pattern in parentheses is just that pattern.
+                        try stacks.push(.parse, frame_allocator, items[0]);
+                    } else {
+                        try stacks.push(.tuple_next, frame_allocator, .{
+                            .patterns = e.patterns,
+                            .region = self.parse_ir.tokenizedRegionToRegion(e.region),
+                            .scratch_top = self.env.store.scratchPatternTop(),
+                            .next = 0,
+                        });
+                    }
                 },
                 .list => |e| {
                     try stacks.push(.list_next, frame_allocator, .{
@@ -20245,6 +20304,12 @@ const TypeAnnoCtx = struct {
         return self.type == .type_decl_anno and self.found_underscore;
     }
 
+    /// The kind of declaration whose body this annotation is, for diagnostics
+    /// about the body. Only meaningful for `.type_decl_anno`.
+    pub fn declaredBodyKind(self: TypeAnnoCtx) CIR.DeclaredTypeKind {
+        return if (self.nominal_backing_anno != null) .nominal_backing else .alias;
+    }
+
     /// Returns true if new type variables can be introduced in this context
     pub fn canIntroduceTypeVar(self: TypeAnnoCtx, is_ignored: bool) bool {
         return switch (self.type) {
@@ -20574,7 +20639,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore_ty_var.region);
                     if (type_anno_ctx.type == .type_decl_anno) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
                         } });
                     }
@@ -20612,13 +20677,16 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                 .underscore => |underscore| {
                     type_anno_ctx.found_underscore = true;
                     const region = self.parse_ir.tokenizedRegionToRegion(underscore.region);
-                    if (type_anno_ctx.type == .type_decl_anno) {
-                        try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                    last = switch (type_anno_ctx.type) {
+                        // A declaration's body may mention only its formals, so
+                        // an inferred `_` there is an error type rather than a
+                        // fresh variable no formal binds.
+                        .type_decl_anno => try self.env.pushMalformed(TypeAnno.Idx, Diagnostic{ .underscore_in_type_declaration = .{
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = region,
-                        } });
-                    }
-                    last = try self.env.addTypeAnno(.{ .underscore = {} }, region);
+                        } }),
+                        .for_clause_anno, .local_anno => try self.env.addTypeAnno(.{ .underscore = {} }, region),
+                    };
                 },
                 .tuple => |tuple| {
                     const region = self.parse_ir.tokenizedRegionToRegion(tuple.region);
@@ -20761,7 +20829,7 @@ fn runTypeAnnoKernel(self: *Self, anno_idx: AST.TypeAnno.Idx, type_anno_ctx: *Ty
                     const ty = base_anno.?;
                     if (type_anno_ctx.isTypeDeclAndHasUnderscore()) {
                         try self.env.pushDiagnostic(Diagnostic{ .underscore_in_type_declaration = .{
-                            .declared = .alias,
+                            .declared = type_anno_ctx.declaredBodyKind(),
                             .region = self.env.store.getTypeAnnoRegion(state.base_anno_idx),
                         } });
                     }
@@ -22571,6 +22639,16 @@ pub fn introduceType(
     type_decl_stmt: Statement.Idx,
     region: Region,
 ) std.mem.Allocator.Error!void {
+    try self.introduceTypeReportingShadowing(name_ident, type_decl_stmt, region, true);
+}
+
+fn introduceTypeReportingShadowing(
+    self: *Self,
+    name_ident: Ident.Idx,
+    type_decl_stmt: Statement.Idx,
+    region: Region,
+    report_parent_shadowing: bool,
+) std.mem.Allocator.Error!void {
     const stmt_kind = self.env.store.statementKind(type_decl_stmt);
     const input: Scope.TypeBindingInput = switch (stmt_kind) {
         .s_alias_decl => .{ .local_alias = type_decl_stmt },
@@ -22604,7 +22682,7 @@ pub fn introduceType(
         name_ident,
         input,
     );
-    try self.handleTypeBindingDecision(name_ident, region, decision, true);
+    try self.handleTypeBindingDecision(name_ident, region, decision, report_parent_shadowing);
 }
 
 /// Look up a type declaration already present in canonical scopes.

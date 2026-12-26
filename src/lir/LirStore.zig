@@ -1864,39 +1864,6 @@ pub fn localDyn(self: *const Self, id: LocalId) ?lir_defs.DynLocal {
     return self.storedLocal(id).toLocal().dyn;
 }
 
-/// The locals a statement accessing a dynamic local may read without naming
-/// them as operands (`implicitReads`).
-pub const ImplicitReads = struct {
-    desc: ?LocalId,
-    positions: StoreSpanBorrow(LocalId, "local_ids"),
-    index: usize = 0,
-
-    pub fn next(self: *ImplicitReads) ?LocalId {
-        if (self.desc) |desc| {
-            self.desc = null;
-            return desc;
-        }
-        if (self.index == self.positions.len) return null;
-        defer self.index += 1;
-        return GuardedList.at(self.positions, self.index);
-    }
-};
-
-/// The locals every statement that writes, copies, releases, or addresses
-/// into `id` may read besides its operands: a dynamic local's descriptor and
-/// the field positions of an open row's record
-/// (`LIR.ProductShape.positions`). A field position is read by a field read
-/// of the record. No statement's operand inventory lists them, so a backend
-/// that ends a local's storage at its last listed access keeps these for the
-/// whole procedure.
-pub fn implicitReads(self: *const Self, id: LocalId) ImplicitReads {
-    const local = self.storedLocal(id);
-    return .{
-        .desc = local.dyn_desc.get(),
-        .positions = self.getLocalSpan(if (local.product == .none) .empty() else self.stmtRow(local.product).positions),
-    };
-}
-
 /// How a field read of the dynamic product `source` addresses its field
 /// (`LIR.ProductShape.positions`).
 pub const DynFieldAccess = union(enum) {
@@ -1960,6 +1927,22 @@ pub fn addU32Span(self: *Self, values: []const u32) Allocator.Error!U32Span {
 /// Resolves a u32 span to its stored slice.
 pub fn getU32Span(self: *const Self, span: U32Span) StoreSpanBorrow(u32, "u32s") {
     return self.borrowStoreSpan(u32, "u32s", getU32Span, span);
+}
+
+/// The slots of parameter `position` that `proc_spec.rc_param_unread_slots`
+/// names unread, as a span of slot numbers. Empty for a position with no
+/// group; the caller decides whether the position is borrowed.
+pub fn paramUnreadSlots(self: *const Self, proc_spec: LirProcSpec, position: usize) U32Span {
+    const words = self.getU32Span(proc_spec.rc_param_unread_slots);
+    var cursor: u32 = 0;
+    while (cursor < words.len) {
+        const count = GuardedList.at(words, cursor + 1);
+        if (GuardedList.at(words, cursor) == position) {
+            return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
+        }
+        cursor += 2 + count;
+    }
+    return .empty();
 }
 
 /// Intern the canonical erased-call argument layout for an ordered signature.

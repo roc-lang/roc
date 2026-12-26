@@ -410,9 +410,9 @@ backing_aliases: collections.DenseMap(ProcLocalId, void),
 /// storage: those views' runtime accesses are outside the static local plan.
 pinned_backing: collections.DenseMap(ProcLocalId, void),
 backing_frame_bytes: u32 = 0,
-/// The descriptor locals of the proc's dynamic locals, which the plan leaves
-/// out (`planProcLocals`).
-dyn_descriptors: collections.DenseMap(ProcLocalId, void),
+/// The metadata of the proc's dynamic locals, which the plan leaves out
+/// (`planProcLocals`).
+dyn_metadata: lir.DynMetadata = .empty,
 /// The fragment whose body is being emitted, or null in the root function.
 active_fragment: ?u32 = null,
 /// The control-flow depth the active fragment was entered at. A branch to a
@@ -544,7 +544,6 @@ pub fn init(
         .backing_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_aliases = collections.DenseMap(ProcLocalId, void).init(allocator),
         .pinned_backing = collections.DenseMap(ProcLocalId, void).init(allocator),
-        .dyn_descriptors = collections.DenseMap(ProcLocalId, void).init(allocator),
     };
 }
 
@@ -674,7 +673,7 @@ pub fn deinit(self: *Self) void {
     self.backing_offsets.deinit();
     self.backing_aliases.deinit();
     self.pinned_backing.deinit();
-    self.dyn_descriptors.deinit();
+    self.dyn_metadata.deinit(self.allocator);
 }
 
 fn beginFunction(self: *Self, local_idx: LocalFunctionIndex) Allocator.Error!void {
@@ -3638,14 +3637,14 @@ fn procLocalBinding(self: *Self, value: ProcLocalId) Allocator.Error!Storage.Loc
     return info;
 }
 
-/// Dynamic locals and their descriptors keep the runtime's storage contract,
+/// Dynamic locals and their metadata keep the runtime's storage contract,
 /// outside static local-slot reuse. Collect closed bases exposed through a
 /// dynamic view in the same graph walk, so their backing bytes stay stable too.
 const WasmPlanExtra = struct {
     owner: *Self,
 
     pub fn tracks(extra: WasmPlanExtra, local: ProcLocalId) bool {
-        return extra.owner.localDyn(local) == null and !extra.owner.dyn_descriptors.contains(local);
+        return extra.owner.localDyn(local) == null and !extra.owner.dyn_metadata.contains(local);
     }
 
     pub fn statement(extra: WasmPlanExtra, _: *lir.StackPlan, _: u32, stmt: LIR.CFStmt) Allocator.Error!void {
@@ -3692,12 +3691,9 @@ const WasmPlanExtra = struct {
 /// declared locals. The plan's slots are per wasm value type, so a shared
 /// local always has the type every local of it needs.
 fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allocator.Error!void {
-    self.dyn_descriptors.clearRetainingCapacity();
+    self.dyn_metadata.clearRetainingCapacity();
     const locals = self.store.getLocalSpan(frame_locals);
-    for (0..locals.len) |i| {
-        var reads = self.store.implicitReads(GuardedList.at(locals, i));
-        while (reads.next()) |read| try self.dyn_descriptors.put(read, {});
-    }
+    for (0..locals.len) |i| try self.dyn_metadata.note(self.allocator, self.store, GuardedList.at(locals, i));
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();
     defer indexes.keepPlan(&plan);
@@ -4192,6 +4188,16 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
                 try self.emitI128Sub(rhs_local, lhs_local);
                 self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                if (operand_layout == .dec) {
+                    // The difference is never negative, so a Dec result with its
+                    // sign bit set is a difference greater than Dec.highest.
+                    const result_local = try self.emitSetNewLocal(.i32);
+                    try self.emitLoadAt(result_local, .i64, 8);
+                    try self.emitI64Const(0);
+                    self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+                    try self.emitCrashIfStackBool(CheckedArithmetic.decAbsDiffOverflowMessage());
+                    try self.emitLocalGet(result_local);
+                }
             },
             .num_bitwise_and => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_and),
             .num_bitwise_or => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_or),
@@ -9708,31 +9714,6 @@ fn emitDescCopy(self: *Self, desc: ProcLocalId, dst: DynTarget, src: ProcLocalId
     try self.emitBoxyRuntimeCall(.copy);
 }
 
-/// The load of a dynamic capture record, the one low-level operation other
-/// than a list operation over an item descriptor whose result is dynamic: a
-/// take fills the record's frame storage, and a borrowed record is the
-/// capture's bytes.
-fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
-    const args = self.store.getLocalSpan(assign.args);
-    const load = assign.op.captureLoad() orelse
-        wasmInvariantFmt("WASM/codegen invariant violated: low-level {s} has a dynamic result and no element descriptor", .{@tagName(assign.op)});
-    switch (load) {
-        .take => {
-            const target = try self.dynTarget(assign.target);
-            try self.emitProcLocal(self.localDyn(assign.target).?.desc);
-            try self.emitTargetAddress(target);
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.emitProcLocal(GuardedList.at(args, 1));
-            try self.emitI32Const(0);
-            try self.emitBoxyRuntimeCall(.capture_take);
-        },
-        .borrow => {
-            try self.emitProcLocal(GuardedList.at(args, 0));
-            try self.bindComponentAddress(assign.target);
-        },
-    }
-}
-
 /// `set_local`, or a join parameter's initialization, where either side is
 /// dynamic: the value's bytes are copied.
 fn generateDynSetLocal(self: *Self, dst: ProcLocalId, value: ProcLocalId) Allocator.Error!void {
@@ -10245,9 +10226,19 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitBytesAddress(c.capture);
             try self.emitBindingGet(try self.procLocalBinding(frame));
             // No hot-reload header or drop on wasm.
-            try self.emitI32Const(0);
-            try self.emitI32Const(0);
-            try self.emitBoxyRuntimeCall(.closure_frame);
+            if (c.heap_if_refcounted) {
+                // Placed by the runtime from the capture record's
+                // descriptor.
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame_or_heap);
+            } else {
+                try self.emitI32Const(0);
+                try self.emitI32Const(0);
+                try self.emitBoxyRuntimeCall(.closure_frame);
+            }
             try self.bindReturnedScalar(dst, .i32);
         } else {
             try self.emitProcTableIndex(c.proc);
@@ -10355,6 +10346,26 @@ fn emitRequestStore(self: *Self, request: u32, comptime field: []const u8, vt: V
     const value = try self.emitSetNewLocal(vt);
     try self.emitLocalGets(.{ request, value });
     try self.emitStoreOp(vt, (comptime wasm32FieldOffset(BoxyListOpRequest, field)) + extra_offset);
+}
+
+/// An erased worker's dynamic capture record loaded into its frame storage,
+/// borrowed or taken (`roc_desc_capture_load`); the only low-level operation
+/// with a dynamic target and no element descriptor.
+fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
+    if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
+        wasmInvariantFmt("WASM/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
+    }
+    const take = assign.op == .erased_capture_take;
+    const args = self.store.getLocalSpan(assign.args);
+    const t = try self.dynTarget(assign.target);
+    try self.emitTargetAddress(t);
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    try self.emitProcLocal(GuardedList.at(args, 1));
+    try self.emitI32Const(@intFromBool(take));
+    // No hot-reload header on wasm.
+    try self.emitI32Const(0);
+    try self.emitBoxyRuntimeCall(.capture_load);
+    try self.finishTarget(assign.target, t);
 }
 
 /// A list operation a `.boxy` generic body emits: its last argument is the
@@ -12859,8 +12870,14 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
         .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
         .str_contains => {
-            // Check if string a contains substring b
-            try self.generateLLStrSearch(args, .contains);
+            // The builtin's Two-Way search keeps the work linear in both strings.
+            const haystack = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+            const needle = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
+            const haystack_fields = try self.loadRocStrFields(haystack);
+            const needle_fields = try self.loadRocStrFields(needle);
+            try self.emitRocStrFields(haystack_fields);
+            try self.emitRocStrFields(needle_fields);
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_contains)));
         },
         .str_starts_with => {
             try self.generateLLStrSearch(args, .starts_with);
@@ -15478,7 +15495,7 @@ fn emitFloatRemainder(self: *Self, vt: ValType) Allocator.Error!void {
     }
 }
 
-const StrSearchMode = enum { contains, starts_with, ends_with };
+const StrSearchMode = enum { starts_with, ends_with };
 
 fn generateLLStrStaticSmallWordCaselessEq(self: *Self, args: anytype) Allocator.Error!void {
     if (args.len != 4) wasmInvariantFmt("WASM/codegen invariant violated: static small-word caseless string compare takes 4 args, got {d}", .{args.len});
@@ -15629,74 +15646,6 @@ fn generateLLStrSearch(self: *Self, args: anytype, mode: StrSearchMode) Allocato
             try self.emitBytewiseCompare(a_end_ptr, b_ptr, b_len, result_local);
 
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-        },
-        .contains => {
-            // contains: search for b as a substring of a
-            // Naive O(n*m): for each position i in [0..a_len-b_len], compare b_len bytes
-            try self.emitSetI32Local(result_local, 0);
-
-            // if b_len == 0, result = true (empty string is always contained)
-            try self.emitLocalGet(b_len);
-            self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-
-            // if a_len >= b_len, search
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitVoidIf();
-
-            // search_end = a_len - b_len + 1
-            const search_end = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_len, b_len });
-            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_end);
-
-            const search_i = try self.emitI32ConstToNewLocal(0);
-
-            // block { loop {
-            try self.emitVoidBlock();
-            try self.emitVoidLoop();
-
-            // if search_i >= search_end: break
-            try self.emitLocalGets(.{ search_i, search_end });
-            self.currentCode().append(self.allocator, Op.i32_ge_u) catch return error.OutOfMemory;
-            try self.emitBrIf(1);
-
-            // Compare b_len bytes at a_ptr+search_i vs b_ptr
-            const cand_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitLocalGets(.{ a_ptr, search_i });
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(cand_ptr);
-
-            const match_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitBytewiseCompare(cand_ptr, b_ptr, b_len, match_local);
-
-            // if match: result = 1, break
-            try self.emitLocalGet(match_local);
-            try self.emitVoidIf();
-            try self.emitSetI32Local(result_local, 1);
-            self.currentCode().append(self.allocator, Op.br) catch return error.OutOfMemory;
-            WasmModule.leb128WriteU32(self.allocator, self.currentCode(), 3) catch return error.OutOfMemory; // break out of block (past loop + block)
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
-
-            // search_i++
-            try self.emitLocalGet(search_i);
-            try self.emitI32Const(1);
-            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
-            try self.emitLocalSet(search_i);
-
-            // br loop
-            try self.emitBr(0);
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end loop
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end block
-
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if a_len >= b_len
-            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory; // end if b_len == 0
         },
     }
 

@@ -63,8 +63,8 @@ main! = |_args| {
 	s = [long.concat("1"), long.concat("2")]
 	echo!(Str.inspect(append_in(s, long.concat("3"))))
 	echo!(Str.inspect(append_in([1.U8, 2], 3)))
-	echo!(Str.inspect(mixed([1.U64], [2, 3], 4, Bool.True)))
-	echo!(Str.inspect(mixed(s, s, long.concat("4"), Bool.False)))
+	echo!(Str.inspect(mixed([1.U64], [2, 3], 4, True)))
+	echo!(Str.inspect(mixed(s, s, long.concat("4"), False)))
 	echo!(Str.inspect(shared(s, long.concat("5"))))
 	echo!(Str.inspect(keep([long.concat("6")], long.concat("7"))))
 	st = stage([long.concat("8")], long.concat("9"))

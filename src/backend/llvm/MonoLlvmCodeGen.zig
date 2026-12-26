@@ -294,6 +294,9 @@ pub const MonoLlvmCodeGen = struct {
     /// Per proc, whether it is marked always-inline; see
     /// `computeInlineEverywhere`.
     inline_everywhere: std.ArrayList(bool) = .empty,
+    /// The procedures that can reach the host other than through its
+    /// allocator, which a list literal's allocation may not move across.
+    host_reach: lir.HostReach.Summary = .{},
     /// Set when compiling for a wasm platform that reserves low memory, whose
     /// stack sits above static data where nothing traps an overflow, so
     /// generated code checks the stack bounds; see `emitStackCheck`.
@@ -491,6 +494,10 @@ pub const MonoLlvmCodeGen = struct {
     /// concatenation's builtin reads its parts before returning, so every
     /// concatenation in the procedure reuses the same frame bytes.
     str_parts_slot: ?LlvmBuilder.Value = null,
+    /// By `assign_list` statement, the data pointer of its allocation, from
+    /// the first statement that defines an element there until the literal
+    /// is emitted.
+    list_literal_data: std.AutoHashMapUnmanaged(u32, LlvmBuilder.Value) = .empty,
     /// By local id, the current definition of each SSA local. Rows are set
     /// from the procedure's own plan and cleared from its SSA inventory.
     local_value_storage: std.ArrayList(LocalValue) = .empty,
@@ -787,11 +794,13 @@ pub const MonoLlvmCodeGen = struct {
         self.frame_runs.deinit(self.allocator);
         self.frame_callable_locals.deinit(self.allocator);
         self.inline_everywhere.deinit(self.allocator);
+        self.host_reach.deinit(self.allocator);
         self.stack_check_procs.deinit(self.allocator);
         self.local_slot_storage.deinit(self.allocator);
         self.value_plan.deinit();
         self.local_value_storage.deinit(self.allocator);
         self.value_journal.deinit(self.allocator);
+        self.list_literal_data.deinit(self.allocator);
         self.merge_states.deinit(self.allocator);
         self.merge_arena.deinit();
         self.fast_signatures.deinit(self.allocator);
@@ -1856,7 +1865,6 @@ pub const MonoLlvmCodeGen = struct {
         const builder, const wip = try self.builderAndWip();
         const scope = self.current_subprogram.unwrap() orelse return;
         const file = try self.debugFileFor(builder, self.current_debug_file);
-        const empty_expr = builder.debugExpression(&.{}) catch return error.OutOfMemory;
         const previous_debug_location = wip.debug_location;
         wip.debug_location = .{ .location = .{
             .line = proc_line,
@@ -1882,20 +1890,32 @@ pub const MonoLlvmCodeGen = struct {
                 self.local_values[@backingInt(local_id)].debug_variable = variable.toOptional();
                 continue;
             }
-            const local_slot = self.local_slots[@backingInt(local_id)];
-            _ = wip.callIntrinsic(
-                .normal,
-                .none,
-                .@"dbg.declare",
-                &.{},
-                &.{
-                    (wip.debugValue(local_slot.ptr) catch return error.OutOfMemory).toValue(),
-                    variable.toValue(),
-                    empty_expr.toValue(),
-                },
-                "",
-            ) catch return error.OutOfMemory;
+            // Storage in a list's allocation begins at a statement, which
+            // declares the variable there.
+            if (self.value_plan.place(self.value_plan.storageRoot(local_id)) == .element) {
+                self.local_values[@backingInt(local_id)].debug_variable = variable.toOptional();
+                continue;
+            }
+            try self.emitDebugIntrinsic(.@"dbg.declare", self.local_slots[@backingInt(local_id)].ptr, variable);
         }
+    }
+
+    /// Emit `intrinsic`, a debugger record that `variable` has the value (or,
+    /// for `dbg.declare`, the address) `value`, at the current debug location.
+    fn emitDebugIntrinsic(self: *MonoLlvmCodeGen, intrinsic: LlvmBuilder.Intrinsic, value: LlvmBuilder.Value, variable: LlvmBuilder.Metadata) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        _ = wip.callIntrinsic(
+            .normal,
+            .none,
+            intrinsic,
+            &.{},
+            &.{
+                (wip.debugValue(value) catch return error.OutOfMemory).toValue(),
+                variable.toValue(),
+                (builder.debugExpression(&.{}) catch return error.OutOfMemory).toValue(),
+            },
+            "",
+        ) catch return error.OutOfMemory;
     }
 
     /// Declares and compiles every procedure in dependency-index order.
@@ -1906,6 +1926,9 @@ pub const MonoLlvmCodeGen = struct {
     fn compileProcSpecs(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         try self.ensureLocalScratch();
         try self.computeInlineEverywhere(procs, entrypoints);
+        self.host_reach.deinit(self.allocator);
+        self.host_reach = .{};
+        self.host_reach = try lir.HostReach.compute(self.allocator, self.store);
         if (self.stack_checks) try self.computeStackCheckProcs(procs);
         try self.computeTailScratch(procs);
         const order = try self.procEmitOrder(procs);
@@ -3183,7 +3206,10 @@ pub const MonoLlvmCodeGen = struct {
 
     fn clearValuePlan(self: *MonoLlvmCodeGen) void {
         self.str_parts_slot = null;
-        for (self.value_plan.ssaLocals()) |local| self.local_values[@backingInt(local)] = .{};
+        self.list_literal_data.clearRetainingCapacity();
+        // An SSA local's value, and the debug variable of a local whose
+        // storage begins at a statement.
+        for (self.value_plan.inventory.items) |local| self.local_values[@backingInt(local)] = .{};
         self.value_plan.clear();
         self.value_journal.clearRetainingCapacity();
         self.merge_states.clearRetainingCapacity();
@@ -3296,6 +3322,27 @@ pub const MonoLlvmCodeGen = struct {
 
         pub fn slotSize(self: PlanOps, local: LocalId) u32 {
             return self.codegen.sizeAlignOf(self.codegen.localLayout(local)).size;
+        }
+
+        /// The alignment in bytes of `local`'s storage, at least 1.
+        pub fn slotAlignment(self: PlanOps, local: LocalId) u32 {
+            return @intCast(self.codegen.alignmentForLayout(self.codegen.localLayout(local)).toByteUnits() orelse 1);
+        }
+
+        /// Whether executing `stmt` can reach the host other than through
+        /// its allocator.
+        pub fn reachesHost(self: PlanOps, stmt: CFStmtId) bool {
+            return self.codegen.host_reach.stmtReachesHost(self.codegen.store, self.codegen.store.getCFStmt(stmt));
+        }
+
+        /// A list literal stores an element as exactly its storage when the
+        /// element has the list's static, nonempty element layout.
+        pub fn storesElement(self: PlanOps, list: LocalId, local: LocalId) bool {
+            const cg = self.codegen;
+            if (cg.localDyn(list) != null or cg.localDyn(local) != null) return false;
+            const abi = cg.layouts().builtinListAbi(cg.localLayout(list));
+            const elem_layout = abi.elem_layout_idx orelse return false;
+            return abi.elem_size != 0 and cg.localLayout(local) == elem_layout;
         }
 
         /// The prologue reads register pieces and copies packed or erased
@@ -3840,23 +3887,30 @@ pub const MonoLlvmCodeGen = struct {
         for (self.value_plan.inventory.items) |local| {
             const view = switch (self.value_plan.place(local)) {
                 .view, .part, .carried => |view| view,
-                .slot, .parameter, .result => continue,
+                .slot, .parameter, .result, .element => continue,
             };
             const kind: SharedOwners = switch (self.value_plan.place(view.source)) {
                 .slot, .result => .owned,
                 .parameter => .borrowed,
+                // The list's allocation begins later (`beginListElement`).
+                .element => continue,
                 .view, .part, .carried => unreachable, // a storage root owns its bytes
             };
             if (kind != owners) continue;
-            const sa = self.sizeAlignOf(self.localLayout(local));
-            self.local_slots[@backingInt(local)] = .{
-                .ptr = try self.offsetPtr(self.slot(view.source).ptr, view.offset),
-                .layout_idx = self.localLayout(local),
-                .size = sa.size,
-                .alignment = self.llvmAlignment(sa.alignment),
-                .allocated = true,
-            };
+            try self.bindLocalStorage(local, self.slot(view.source).ptr, view.offset);
         }
+    }
+
+    /// Make `local`'s storage the bytes at `offset` from `base`.
+    fn bindLocalStorage(self: *MonoLlvmCodeGen, local: LocalId, base: LlvmBuilder.Value, offset: u32) Error!void {
+        const sa = self.sizeAlignOf(self.localLayout(local));
+        self.local_slots[@backingInt(local)] = .{
+            .ptr = try self.offsetPtr(base, offset),
+            .layout_idx = self.localLayout(local),
+            .size = sa.size,
+            .alignment = self.llvmAlignment(sa.alignment),
+            .allocated = true,
+        };
     }
 
     fn allocProcLocalSlot(self: *MonoLlvmCodeGen, local_id: LocalId) Error!void {
@@ -3865,7 +3919,7 @@ pub const MonoLlvmCodeGen = struct {
         const in_result = switch (self.value_plan.place(local_id)) {
             .slot => false,
             .result => true,
-            .parameter, .view, .part, .carried => return,
+            .parameter, .element, .view, .part, .carried => return,
         };
 
         const local = self.store.getLocal(local_id);
@@ -4605,7 +4659,7 @@ pub const MonoLlvmCodeGen = struct {
         .str_static_small_word_caseless_eq = .inline_only,
         .str_concat = .runtime_call,
         .str_append = .runtime_call,
-        .str_contains = .inline_only,
+        .str_contains = .runtime_call,
         .str_trim = .runtime_call,
         .str_trim_start = .runtime_call,
         .str_trim_end = .runtime_call,
@@ -5241,6 +5295,7 @@ pub const MonoLlvmCodeGen = struct {
         self.current_source_stmt = stmt_id;
         try self.setStmtDebugLocation(stmt_id);
         try self.emitSlotLifetimeMarkers(stmt_id);
+        if (self.value_plan.elementStart(stmt_id)) |owner| try self.beginListElement(owner);
         switch (stmt) {
             .dyn => |dyn_stmt| {
                 try self.emitDyn(dyn_stmt.target, self.store.stmtRow(dyn_stmt.data));
@@ -5314,12 +5369,15 @@ pub const MonoLlvmCodeGen = struct {
             .assign_low_level => |assign| if (self.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) {
                 try self.emitDynElemLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra));
                 try work.append(wa, .{ .node = assign.next });
+            } else if (self.localDyn(assign.target) != null) {
+                try self.emitDynCaptureLoad(assign.target, assign.op, assign.args);
+                try work.append(wa, .{ .node = assign.next });
             } else {
                 try self.emitLowLevel(assign.target, assign.op, assign.args, self.store.stmtRowOrDefault(assign.extra).unique_args, self.store.stmtRowOrDefault(assign.extra).interchangeable, self.store.stmtRowOrDefault(assign.extra).simd_concat_count);
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_list => |assign| {
-                try self.emitListLiteral(assign.target, assign.elems);
+                try self.emitListLiteral(stmt_id, assign.target, assign.elems);
                 try work.append(wa, .{ .node = assign.next });
             },
             .assign_struct => |assign| {
@@ -5569,8 +5627,8 @@ pub const MonoLlvmCodeGen = struct {
             return codegen.layoutByteSize(codegen.localLayout(local)) != 0;
         }
 
-        pub fn hasUnlistedAccess(self: SlotOwners, local: LocalId) bool {
-            return self.codegen.value_plan.hasUnlistedAccess(local);
+        pub fn isAccessedOutsideStatements(self: SlotOwners, local: LocalId) bool {
+            return self.codegen.value_plan.isAccessedOutsideStatements(local);
         }
     };
 
@@ -6066,7 +6124,42 @@ pub const MonoLlvmCodeGen = struct {
         try self.storePointer(self.slot(target).ptr, data_ptr);
     }
 
-    fn emitListLiteral(self: *MonoLlvmCodeGen, target: LocalId, elems: LocalSpan) Error!void {
+    /// Bind the storage group of `owner`, a list literal's element, to the
+    /// element's bytes in the list's allocation, which the list's first
+    /// element to begin creates.
+    fn beginListElement(self: *MonoLlvmCodeGen, owner: LocalId) Error!void {
+        const element = self.value_plan.place(owner).element;
+        const list = self.store.getCFStmt(element.list).assign_list;
+        const entry = try self.list_literal_data.getOrPut(self.allocator, @backingInt(element.list));
+        if (!entry.found_existing) entry.value_ptr.* = try self.allocateListLiteral(list.target, list.elems.len);
+        const abi = self.layouts().builtinListAbi(self.localLayout(list.target));
+        const element_ptr = try self.offsetPtr(entry.value_ptr.*, element.index * abi.elem_size);
+        var members = self.value_plan.storageGroup(owner);
+        while (members.next()) |local| {
+            try self.bindLocalStorage(local, element_ptr, self.value_plan.storageOffset(local));
+            const variable = self.local_values[@backingInt(local)].debug_variable.unwrap() orelse continue;
+            try self.emitProcDebugIntrinsic(.@"dbg.declare", self.slot(local).ptr, variable);
+        }
+    }
+
+    /// Allocate the data of a list literal of `len` elements with nonzero
+    /// size, with exactly that capacity.
+    fn allocateListLiteral(self: *MonoLlvmCodeGen, target: LocalId, len: usize) Error!LlvmBuilder.Value {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const abi = self.layouts().builtinListAbi(self.localLayout(target));
+        return self.callBuiltin(
+            .allocate_with_refcount,
+            try self.ptrType(),
+            &.{ self.ptrSizedIntType(), .i32, .i1 },
+            &.{
+                builder.intValue(self.ptrSizedIntType(), @as(u64, len) * abi.elem_size) catch return error.OutOfMemory,
+                builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
+                builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
+            },
+        );
+    }
+
+    fn emitListLiteral(self: *MonoLlvmCodeGen, stmt_id: CFStmtId, target: LocalId, elems: LocalSpan) Error!void {
         try self.prepareLocalWrite(target);
         const builder = self.builder orelse return error.CompilationFailed;
         const elem_locals = self.store.getLocalSpan(elems);
@@ -6078,28 +6171,22 @@ pub const MonoLlvmCodeGen = struct {
             try self.zeroBytes(target_ptr, self.layoutByteSize(target_layout));
             return;
         }
-        if (abi.elem_size == 0) {
-            try self.storeListFields(target_ptr, builder.nullValue(try self.ptrType()) catch return error.OutOfMemory, elem_locals.len, RocList.encodeCapacityForWidth(elem_locals.len));
-            return;
+        const data = if (abi.elem_size == 0)
+            builder.nullValue(try self.ptrType()) catch return error.OutOfMemory
+        else if (self.list_literal_data.fetchRemove(@backingInt(stmt_id))) |begun|
+            begun.value
+        else
+            try self.allocateListLiteral(target, elem_locals.len);
+        if (abi.elem_size != 0) {
+            for (0..elem_locals.len) |i| {
+                const elem_local = GuardedList.at(elem_locals, i);
+                const index: u32 = @intCast(i);
+                if (self.value_plan.isListElement(elem_local, .{ .list = stmt_id, .index = index })) continue;
+                const dst = try self.offsetPtr(data, index * abi.elem_size);
+                try self.storeLocalToMemory(dst, elem_local, abi.elem_size, self.alignmentForLayout(abi.elem_layout_idx.?));
+            }
         }
-        try self.callBuiltinVoid(
-            LowLevelBuiltins.listOp(.list_with_capacity),
-            &.{ try self.ptrType(), .i64, .i32, self.ptrSizedIntType(), .i1 },
-            &.{
-                target_ptr,
-                builder.intValue(.i64, elem_locals.len) catch return error.OutOfMemory,
-                builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory,
-                builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory,
-                builder.intValue(.i1, @intFromBool(abi.contains_refcounted)) catch return error.OutOfMemory,
-            },
-        );
-        const bytes_ptr = try self.loadPointer(target_ptr);
-        for (0..elem_locals.len) |i| {
-            const elem_local = GuardedList.at(elem_locals, i);
-            const dst = try self.offsetPtr(bytes_ptr, @as(u32, @intCast(i)) * abi.elem_size);
-            try self.storeLocalToMemory(dst, elem_local, abi.elem_size, self.alignmentForLayout(abi.elem_layout_idx.?));
-        }
-        try self.storeListLen(target_ptr, builder.intValue(self.ptrSizedIntType(), elem_locals.len) catch return error.OutOfMemory);
+        try self.storeListFields(target_ptr, data, elem_locals.len, RocList.encodeCapacityForWidth(elem_locals.len));
     }
 
     fn emitStructLiteral(self: *MonoLlvmCodeGen, target: LocalId, fields: LocalSpan) Error!void {
@@ -6220,7 +6307,7 @@ pub const MonoLlvmCodeGen = struct {
     fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
         switch (self.value_plan.place(operand)) {
             .part, .view, .carried => {},
-            .slot, .parameter, .result => return false,
+            .slot, .parameter, .result, .element => return false,
         }
         const plan = &self.value_plan;
         return plan.storageRoot(operand) == plan.storageRoot(target) and plan.storageOffset(operand) == plan.storageOffset(target) + offset;
@@ -6654,22 +6741,8 @@ pub const MonoLlvmCodeGen = struct {
             .box_unbox_borrowed => try self.emitBoxUnbox(target, GuardedList.at(arg_locals, 0)),
             .box_prepare_update => try self.emitBoxPrepareUpdate(target, GuardedList.at(arg_locals, 0), unique_args),
             .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
-            .erased_capture_load_borrowed => if (self.localDyn(target) != null)
-                try self.bindComponentAddress(target, try self.wordValue(GuardedList.at(arg_locals, 0)))
-            else
-                try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
-            .erased_capture_take => if (self.localDyn(target)) |dyn| {
-                const ptr_ty = try self.ptrType();
-                // Generated code reserves no hot-reload header before an
-                // erased callable's captures.
-                _ = try self.callBoxyRuntime("roc_desc_capture_take", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{
-                    try self.wordValue(dyn.desc),
-                    try self.targetAddress(target),
-                    try self.wordValue(GuardedList.at(arg_locals, 0)),
-                    try self.wordValue(GuardedList.at(arg_locals, 1)),
-                    try self.intValue(.i8, 0),
-                });
-            } else {
+            .erased_capture_load_borrowed => try self.emitErasedCaptureLoad(target, GuardedList.at(arg_locals, 0)),
+            .erased_capture_take => {
                 const ptr_ty = try self.ptrType();
                 const retain = try self.declareRefcountedRcHelper(.{ .op = .incref, .layout_idx = self.localLayout(target) }, .atomic);
                 const capture = try self.callBuiltin(.erased_capture_take, ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, .i8 }, &.{
@@ -8607,7 +8680,7 @@ pub const MonoLlvmCodeGen = struct {
     /// from the larger at the operand's own width, which yields every bit of
     /// the difference even when it exceeds the operand type's signed range.
     fn emitNumericAbsDiff(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
-        const wip = self.wip orelse return error.CompilationFailed;
+        const builder, const wip = try self.builderAndWip();
         const operand_layout = self.localLayout(GuardedList.at(args, 0));
         const lhs = try self.loadLocalScalar(GuardedList.at(args, 0), operand_layout);
         const rhs = try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1)));
@@ -8621,6 +8694,14 @@ pub const MonoLlvmCodeGen = struct {
             const rhs_minus_lhs = wip.bin(.sub, rhs, lhs, "") catch return error.OutOfMemory;
             break :blk wip.select(.normal, lhs_ge_rhs, lhs_minus_rhs, rhs_minus_lhs, "") catch return error.OutOfMemory;
         };
+
+        if (operand_layout == .dec) {
+            // The difference is never negative, so a negative Dec result is a
+            // difference greater than Dec.highest.
+            const zero = builder.zeroInitValue(result.typeOfWip(wip)) catch return error.OutOfMemory;
+            const is_negative = wip.icmp(.slt, result, zero, "") catch return error.OutOfMemory;
+            try self.emitCrashIf(is_negative, CheckedArithmetic.decAbsDiffOverflowMessage());
+        }
 
         try self.storeLocalScalar(target, self.localLayout(target), result);
     }
@@ -10100,58 +10181,6 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    fn emitFindFirstByte(
-        self: *MonoLlvmCodeGen,
-        bytes: LlvmBuilder.Value,
-        cursor_ptr: LlvmBuilder.Value,
-        limit: LlvmBuilder.Value,
-        byte: LlvmBuilder.Value,
-        found_block: LlvmBuilder.Function.Block.Index,
-        miss_block: LlvmBuilder.Function.Block.Index,
-    ) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const width = self.strMatchScanWidth();
-
-        const decide_block = wip.block(0, "str_find_byte_decide") catch return error.OutOfMemory;
-        const word_loop_block = wip.block(2, "str_find_byte_word") catch return error.OutOfMemory;
-        const word_after_block = wip.block(0, "str_find_byte_word_after") catch return error.OutOfMemory;
-        const tail_block = wip.block(3, "str_find_byte_tail") catch return error.OutOfMemory;
-
-        _ = wip.br(decide_block) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = decide_block };
-        const initial_cursor = try self.loadUsize(cursor_ptr);
-        const initial_count = try self.emitStrMatchCandidateCount(initial_cursor, limit);
-        const initial_tail_pred = try self.emitStrMatchBranchForCandidateCount(initial_count, width, word_loop_block, tail_block, miss_block);
-
-        wip.cursor = .{ .block = word_loop_block };
-        const word_cursor_phi = wip.phi(usize_ty, "str_find_byte_word_cursor") catch return error.OutOfMemory;
-        const word_cursor = word_cursor_phi.toValue();
-        try self.emitStrMatchWordProbeDelimiterValue(bytes, word_cursor, cursor_ptr, byte, width, found_block, word_after_block);
-
-        wip.cursor = .{ .block = word_after_block };
-        const next_word_cursor = wip.bin(.add, word_cursor, builder.intValue(usize_ty, width) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const remaining_count = try self.emitStrMatchCandidateCount(next_word_cursor, limit);
-        const word_tail_pred = try self.emitStrMatchBranchForCandidateCount(remaining_count, width, word_loop_block, tail_block, miss_block);
-
-        word_cursor_phi.finish(&.{ initial_cursor, next_word_cursor }, &.{ decide_block, word_after_block }, wip);
-
-        wip.cursor = .{ .block = tail_block };
-        const tail_cursor_phi = wip.phi(usize_ty, "str_find_byte_tail_cursor") catch return error.OutOfMemory;
-        const tail_cursor = tail_cursor_phi.toValue();
-        const tail_after_probe_block = wip.block(0, "str_find_byte_tail_after_probe") catch return error.OutOfMemory;
-        try self.emitStrMatchProbeDelimiterByteValue(bytes, tail_cursor, cursor_ptr, byte, found_block, tail_after_probe_block);
-
-        wip.cursor = .{ .block = tail_after_probe_block };
-        const next_tail_cursor = wip.bin(.add, tail_cursor, builder.intValue(usize_ty, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        const next_tail_count = try self.emitStrMatchCandidateCount(next_tail_cursor, limit);
-        const has_next_tail = wip.icmp(.ne, next_tail_count, builder.intValue(usize_ty, 0) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        _ = wip.brCond(has_next_tail, tail_block, miss_block, .none) catch return error.OutOfMemory;
-
-        tail_cursor_phi.finish(&.{ initial_cursor, next_word_cursor, next_tail_cursor }, &.{ initial_tail_pred, word_tail_pred, tail_after_probe_block }, wip);
-    }
-
     fn emitStoreStrMatchCapture(
         self: *MonoLlvmCodeGen,
         target_ptr: LlvmBuilder.Value,
@@ -11258,51 +11287,18 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitStrBoolJoin(target, true_block, false_block, after_block);
     }
 
+    /// `Str.contains` calls the builtin, whose Two-Way search keeps the work
+    /// linear in the haystack and needle for every input.
     fn emitStrContains(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
-        const builder, const wip = try self.builderAndWip();
-        const usize_ty = self.ptrSizedIntType();
-        const haystack = try self.emitStrByteSliceForLocal(GuardedList.at(args, 0));
-        const needle = try self.emitStrByteSliceForLocal(GuardedList.at(args, 1));
-
-        const true_block = wip.block(0, "str_contains_true") catch return error.OutOfMemory;
-        const false_block = wip.block(0, "str_contains_false") catch return error.OutOfMemory;
-        const nonempty_needle_block = wip.block(0, "str_contains_nonempty_needle") catch return error.OutOfMemory;
-        const search_init_block = wip.block(0, "str_contains_search_init") catch return error.OutOfMemory;
-        const scan_block = wip.block(0, "str_contains_scan") catch return error.OutOfMemory;
-        const found_block = wip.block(0, "str_contains_candidate") catch return error.OutOfMemory;
-        const candidate_miss_block = wip.block(0, "str_contains_candidate_miss") catch return error.OutOfMemory;
-        const after_block = wip.block(0, "str_contains_after") catch return error.OutOfMemory;
-
-        const zero = builder.intValue(usize_ty, 0) catch return error.OutOfMemory;
-        const needle_is_empty = wip.icmp(.eq, needle.len, zero, "") catch return error.OutOfMemory;
-        _ = wip.brCond(needle_is_empty, true_block, nonempty_needle_block, .none) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = nonempty_needle_block };
-        const len_ok = wip.icmp(.uge, haystack.len, needle.len, "") catch return error.OutOfMemory;
-        _ = wip.brCond(len_ok, search_init_block, false_block, .then_likely) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = search_init_block };
-        const cursor_ptr = try self.allocEntryBlockSlot(usize_ty, 1, self.targetPointerAlignment(), "str_contains_cursor");
-        try self.storeUsize(cursor_ptr, zero);
-        const limit = wip.bin(.sub, haystack.len, needle.len, "") catch return error.OutOfMemory;
-        const first_byte = wip.load(.normal, .i8, needle.bytes, LlvmBuilder.Alignment.fromByteUnits(1), "") catch return error.OutOfMemory;
-        _ = wip.br(scan_block) catch return error.OutOfMemory;
-
-        wip.cursor = .{ .block = scan_block };
-        try self.emitFindFirstByte(haystack.bytes, cursor_ptr, limit, first_byte, found_block, false_block);
-
-        wip.cursor = .{ .block = found_block };
-        const found_cursor = try self.loadUsize(cursor_ptr);
-        const candidate = try self.offsetPtrValue(haystack.bytes, found_cursor);
-        try self.emitByteSlicesEqualBranch(candidate, needle.bytes, needle.len, true_block, candidate_miss_block);
-
-        wip.cursor = .{ .block = candidate_miss_block };
-        const next_cursor = wip.bin(.add, try self.loadUsize(cursor_ptr), builder.intValue(usize_ty, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
-        try self.storeUsize(cursor_ptr, next_cursor);
-        const has_next_candidate = wip.icmp(.ule, next_cursor, limit, "") catch return error.OutOfMemory;
-        _ = wip.brCond(has_next_candidate, scan_block, false_block, .then_likely) catch return error.OutOfMemory;
-
-        try self.emitStrBoolJoin(target, true_block, false_block, after_block);
+        var call_args = try self.rocStrArgs2(GuardedList.at(args, 0), GuardedList.at(args, 1), false);
+        defer call_args.deinit(self.allocator);
+        const result = try self.callBuiltin(
+            LowLevelBuiltins.strOp(.str_contains),
+            .i1,
+            call_args.types.items,
+            call_args.values.items,
+        );
+        try self.storeLocalBool(target, result);
     }
 
     fn emitStrCaselessAsciiEquals(self: *MonoLlvmCodeGen, target: LocalId, args: anytype) Error!void {
@@ -13391,6 +13387,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.defineLocalFromMemory(target, address, self.layoutDataSize(target_layout), self.alignmentForLayout(target_layout));
     }
 
+    /// A `view` target keeps the address of a component stored inside `base`
+    /// and reads it at later statements, which do not name `base`. A value
+    /// with a component of dynamic type is itself dynamic, so its bytes are
+    /// never in a slot whose lifetime `SlotLifetimes` ends.
+    fn assertComponentOutlivesView(self: *const MonoLlvmCodeGen, target: LocalId, base: LocalId) void {
+        if (builtin.mode != .debug) return;
+        const dyn = self.localDyn(target) orelse return;
+        if (dyn.storage == .view and self.localDyn(base) == null) llvmInvariantFmt("view local {d} points into the slot of closed local {d}", .{ @backingInt(target), @backingInt(base) });
+    }
+
     /// Copy a value's bytes from `src` to `dst` through the descriptor
     /// `desc` holds. Reference counts are untouched.
     fn emitDescCopy(self: *MonoLlvmCodeGen, desc: LocalId, dst: LlvmBuilder.Value, src: LlvmBuilder.Value) Error!void {
@@ -13611,11 +13617,14 @@ pub const MonoLlvmCodeGen = struct {
                 }
             },
             .copy => |c| try self.emitDescCopy(c.desc, try self.targetAddress(target), try self.bytesAddress(c.src)),
-            .field_addr => |f| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_field_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
-                try self.wordValue(f.desc),
-                try self.bytesAddress(f.base),
-                try self.dynIndexValue(f.field_index),
-            })),
+            .field_addr => |f| {
+                self.assertComponentOutlivesView(target, f.base);
+                try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_field_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                    try self.wordValue(f.desc),
+                    try self.bytesAddress(f.base),
+                    try self.dynIndexValue(f.field_index),
+                }));
+            },
             .list_item_addr => |e| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_list_item_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i64 }, &.{
                 try self.wordValue(e.elem_desc),
                 try self.bytesAddress(e.list),
@@ -13630,11 +13639,14 @@ pub const MonoLlvmCodeGen = struct {
                 try self.prepareLocalWrite(target);
                 try self.storeLocalInt(target, discriminant, self.localLayout(target));
             },
-            .tag_payload_addr => |t| try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_tag_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
-                try self.wordValue(t.desc),
-                try self.bytesAddress(t.base),
-                try self.intValue(.i32, t.payload_index),
-            })),
+            .tag_payload_addr => |t| {
+                self.assertComponentOutlivesView(target, t.base);
+                try self.bindComponentAddress(target, try self.callBoxyRuntime("roc_desc_tag_payload_addr", ptr_ty, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                    try self.wordValue(t.desc),
+                    try self.bytesAddress(t.base),
+                    try self.intValue(.i32, t.payload_index),
+                }));
+            },
             .record => |r| {
                 const fields = try self.dynLocalArray(r.fields, .bytes);
                 _ = try self.callBoxyRuntime("roc_desc_build_record", .void, &.{ ptr_ty, ptr_ty, .i32, ptr_ty }, &.{
@@ -13761,6 +13773,18 @@ pub const MonoLlvmCodeGen = struct {
                         try self.nullPtr(),
                         try self.nullPtr(),
                     }));
+                } else if (c.frame != null and c.heap_if_refcounted) {
+                    // Placed by the runtime from the capture record's
+                    // descriptor.
+                    try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame_or_heap", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
+                        worker.toValue(builder),
+                        try self.bytesAddress(c.capture),
+                        try self.dynAddress(c.frame.?),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                        try self.nullPtr(),
+                    }));
                 } else if (c.frame) |frame| {
                     try self.bindWord(target, try self.callBoxyRuntime("roc_desc_closure_frame", ptr_ty, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
                         worker.toValue(builder),
@@ -13786,6 +13810,28 @@ pub const MonoLlvmCodeGen = struct {
                 try self.bytesAddress(a.src),
             }),
         }
+    }
+
+    /// An erased worker's dynamic capture record loaded into its frame
+    /// storage, borrowed or taken (`roc_desc_capture_load`); the only
+    /// low-level operation with a dynamic target and no element descriptor.
+    fn emitDynCaptureLoad(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args_span: LocalSpan) Error!void {
+        if (op != .erased_capture_load_borrowed and op != .erased_capture_take) {
+            llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)});
+        }
+        const take = op == .erased_capture_take;
+        const args = self.store.getLocalSpan(args_span);
+        try self.materializeLocalSpanIfDeferred(args);
+        const ptr_ty = try self.ptrType();
+        // Generated code reserves no hot-reload header before an erased
+        // callable's captures.
+        _ = try self.callBoxyRuntime("roc_desc_capture_load", .void, &.{ ptr_ty, ptr_ty, ptr_ty, .i8, .i8 }, &.{
+            try self.targetAddress(target),
+            try self.wordValue(GuardedList.at(args, 0)),
+            try self.wordValue(GuardedList.at(args, 1)),
+            try self.intValue(.i8, @intFromBool(take)),
+            try self.intValue(.i8, 0),
+        });
     }
 
     /// The runtime list operation a list low-level a `.boxy` generic body
@@ -14724,7 +14770,7 @@ pub const MonoLlvmCodeGen = struct {
             }
         }
         try self.setSsaValue(local, value);
-        if (entry.debug_variable.unwrap()) |variable| try self.emitDebugValue(value, variable);
+        if (entry.debug_variable.unwrap()) |variable| try self.emitProcDebugIntrinsic(.@"dbg.value", value, variable);
     }
 
     fn setSsaValue(self: *MonoLlvmCodeGen, local: LocalId, value: LlvmBuilder.Value) Error!void {
@@ -14859,8 +14905,9 @@ pub const MonoLlvmCodeGen = struct {
         try self.defineSsa(local, try self.toSsaType(loaded, self.local_values[@backingInt(local)].ty, false));
     }
 
-    fn emitDebugValue(self: *MonoLlvmCodeGen, value: LlvmBuilder.Value, variable: LlvmBuilder.Metadata) Error!void {
-        const builder, const wip = try self.builderAndWip();
+    /// `emitDebugIntrinsic` at a location in the physical procedure.
+    fn emitProcDebugIntrinsic(self: *MonoLlvmCodeGen, intrinsic: LlvmBuilder.Intrinsic, value: LlvmBuilder.Value, variable: LlvmBuilder.Metadata) Error!void {
+        const wip = self.wip orelse return error.CompilationFailed;
         if (wip.strip) return;
         const scope = self.current_subprogram.unwrap() orelse return;
         // The variable belongs to the physical procedure, so its location
@@ -14878,18 +14925,7 @@ pub const MonoLlvmCodeGen = struct {
             .scope = scope.toOptional(),
             .inlined_at = .none,
         } };
-        _ = wip.callIntrinsic(
-            .normal,
-            .none,
-            .@"dbg.value",
-            &.{},
-            &.{
-                (wip.debugValue(value) catch return error.OutOfMemory).toValue(),
-                variable.toValue(),
-                (builder.debugExpression(&.{}) catch return error.OutOfMemory).toValue(),
-            },
-            "",
-        ) catch return error.OutOfMemory;
+        try self.emitDebugIntrinsic(intrinsic, value, variable);
     }
 
     /// Record the edge from the current block to the merge point `stmt`: the
