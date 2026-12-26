@@ -9957,10 +9957,14 @@ that capture nothing; a reference to any other name bound in an enclosing
 function body, or to a local function whose body reaches one (directly or
 through further local functions), is a capture. Enclosing type variables are
 not values: a method naming one is an unpromoted local procedure with no
-runtime captures. Ordinary local functions and closures may still capture.
+runtime captures. A declaration with no implementation
+(`ModuleEnv.bodyless_local_defs`) names no value either, so a reference to one
+is no capture. Ordinary local functions and closures may still capture.
 
 Checking enforces the rule once solving settles (`rejectCapturingMethods`,
-before promotion is decided): it walks each method's right-hand side, reports
+before promotion is decided): it walks each method's right-hand side as
+written in source (`NodeStore.TreeForm.source`), so a reference inside an
+expression that checking rejected is a capture like any other, reports
 each captured name once at its first use (`capturing_method`), naming the value
 a local function reaches when the reference is to one, and replaces the
 method's right-hand side with a checked error. An associated binding whose
@@ -9971,6 +9975,13 @@ its declaration evaluates nothing, so lowering omits it from its block. A
 rejected method is never promoted, and checking treats it as
 its own local procedure, so no dispatch selecting it is available at compile
 time.
+
+A closure's capture list, which canonicalization writes, names a binding only
+for a reference the closure's body keeps in its source form: a runtime error
+canonicalization writes in place of an expression reads no variable of the
+operands it drops. The walk therefore finds every value a method's closures
+list, and a method calling a rejected method no longer lists it, since
+checking removes captures of binders whose every use it retires.
 
 Every method is therefore promoted to a procedure, or is a local procedure
 whose only declaration context is type variables, or is rejected. No later
