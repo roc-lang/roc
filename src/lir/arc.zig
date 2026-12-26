@@ -7782,6 +7782,7 @@ const Inserter = struct {
                     if (callee_sig.paramMode(position) == .borrowed) {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
+                        demanded.read_only_params &= ~bit;
                         if (callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0) {
                             if (self.solution.isJoinParam(target) and self.solution.isBorrowed(target)) {
                                 arcInvariant("ARC took a field into a call whose borrowed return writes a borrowed join parameter");
@@ -7869,6 +7870,7 @@ const Inserter = struct {
                 if (!can_transfer and !requires_tail_transfer) continue;
                 if (!return_borrows_param and !seeds_unique_param and !enables_field_take and !requires_tail_transfer) continue;
                 demanded.borrowed_params &= ~bit;
+                demanded.read_only_params &= ~bit;
                 if (return_borrows_param) {
                     demanded.ret_mode = .owned;
                     demanded.ret_lenders = 0;
@@ -15905,6 +15907,183 @@ test "uniqueness: slice-producing checked op result keeps later check" {
     // Slice-producing list builtins can return a seamless slice of a shared
     // allocation, so their result must not seed born-unique analysis.
     try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(trimmed));
+}
+
+test "uniqueness: a string keeps its runtime checks while a retained view of it lives" {
+    // view = drop_prefix(text, prefix) is the text's own allocation, and so
+    // is a capture a pattern binds over the text. Only read, it borrows the
+    // text and holds nothing. Consumed, it is retained and holds the
+    // allocation alongside the text, and so is a view that a consumed view
+    // was cut from.
+    const View = enum { read, consumed, inner_consumed, capture_read, capture_consumed };
+    for ([_]View{ .read, .consumed, .inner_consumed, .capture_read, .capture_consumed }) |view_kind| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const text = try f.local(.str);
+        const prefix = try f.local(.str);
+        const view = try f.local(.str);
+        const inner = try f.local(.str);
+        const used = try f.local(.str);
+        const view_call = try f.local(.i64);
+        const used_call = try f.local(.i64);
+        const result = try f.local(.i64);
+
+        // prefix = "p"; text = fresh; view = drop_prefix(text, prefix), or
+        // the capture of `"p${view}"` matched against text;
+        // inner = drop_suffix(view, prefix); read or consume a view;
+        // used = checked(text); consume(used); ret 1
+        const ret = try f.ret(result);
+        var next = try f.assignI64(result, 1, ret);
+        next = try f.assignCall(used_call, &.{used}, next);
+        next = try f.assignLowLevel(used, &.{text}, LIR.LowLevel.RcEffect.runtimeUniqueness(1), next);
+        const after_views = next;
+        next = switch (view_kind) {
+            .read, .capture_read => try f.expectStmt(view, next),
+            .consumed, .capture_consumed => try f.assignCall(view_call, &.{view}, next),
+            .inner_consumed => try f.assignCall(view_call, &.{inner}, next),
+        };
+        if (view_kind == .inner_consumed) next = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = inner,
+            .op = .str_drop_suffix,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_drop_suffix.rcEffect()),
+            .args = try f.span(&.{ view, prefix }),
+            .next = next,
+        } }, .test_fixture);
+        next = switch (view_kind) {
+            .read, .consumed, .inner_consumed => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = view,
+                .op = .str_drop_prefix,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_drop_prefix.rcEffect()),
+                .args = try f.span(&.{ text, prefix }),
+                .next = next,
+            } }, .test_fixture),
+            .capture_read, .capture_consumed => try f.strMatchTailCapture(text, view, "p", next, after_views),
+        };
+        const body = try f.assignLiteralStr(prefix, "p", try f.assignFreshStr(text, next));
+        _ = try f.addProc(&.{}, body, .i64);
+
+        try f.run();
+
+        // A view is retained under its own name; a capture is given its
+        // unit by a retain of the matched text where its arm begins.
+        const holds_text = switch (view_kind) {
+            .read, .capture_read => false,
+            .consumed, .inner_consumed, .capture_consumed => true,
+        };
+        const retained = switch (view_kind) {
+            .read, .consumed => view,
+            .inner_consumed => inner,
+            .capture_read, .capture_consumed => text,
+        };
+        try testing.expectEqual(@as(usize, @intFromBool(holds_text)), f.countRc(retained, .incref));
+        if (retained != text) try testing.expectEqual(@as(usize, 0), f.countRc(text, .incref));
+        try testing.expectEqual(@as(u64, @intFromBool(!holds_text)), f.uniqueArgsFor(used));
+    }
+}
+
+test "uniqueness: a result sharing a list leaves the checks before it redundant" {
+    // list = []; first = check(list); parts = share(list); second = check(list)
+    // A result with handles into the list holds its allocation from the
+    // statement that binds it. A check the list never reaches again after
+    // that statement still reads a count of 1.
+    for ([_]bool{ false, true }) |used_again| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const list = try f.local(f.list_i64);
+        const first = try f.local(.i64);
+        const parts = try f.local(f.list_i64);
+        const second = try f.local(.i64);
+        const parts_call = try f.local(.i64);
+        const result = try f.local(.i64);
+
+        const ret = try f.ret(result);
+        var next = try f.assignI64(result, 1, ret);
+        next = try f.assignCall(parts_call, &.{parts}, next);
+        if (used_again) next = try f.assignLowLevel(second, &.{list}, .{ .may_runtime_uniqueness_check_args = 1 }, next);
+        next = try f.assignLowLevel(parts, &.{list}, LIR.LowLevel.RcEffect.retainsOrReleasesSharingArgs(1), next);
+        next = try f.assignLowLevel(first, &.{list}, .{ .may_runtime_uniqueness_check_args = 1 }, next);
+        _ = try f.addProc(&.{}, try f.assignList(list, &.{}, next), .i64);
+
+        try f.run();
+
+        try testing.expectEqual(@as(u64, @intFromBool(!used_again)), f.uniqueArgsFor(first));
+        try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(second));
+    }
+}
+
+test "uniqueness: a list keeps its runtime checks while a result holding its allocation lives" {
+    // An owned slice bound while its list stays in use holds a retained unit
+    // of the list's allocation, and a result with handles into the list holds
+    // the counts its operation added, so the count is above 1 at every later
+    // use of the list. A slice that is only read before that use borrows the
+    // list and holds nothing.
+    const Slice = enum { none, borrowed_sublist, owned_sublist, owned_shared_result, sharing_result };
+    const Use = enum { sublist, checked_op, count_read };
+    for ([_]Slice{ .none, .borrowed_sublist, .owned_sublist, .owned_shared_result, .sharing_result }) |slice_kind| {
+        for ([_]Use{ .sublist, .checked_op, .count_read }) |use| {
+            var f = try ArcTest.init(testing.allocator);
+            defer f.deinit();
+            const list = try f.local(f.list_i64);
+            const range = try f.local(.i64);
+            const elem = try f.local(.i64);
+            const slice = try f.local(f.list_i64);
+            const used = try f.local(if (use == .count_read) .i64 else f.list_i64);
+            const slice_call = try f.local(.i64);
+            const used_call = try f.local(.i64);
+            const result = try f.local(.i64);
+
+            // elem = 5; range = 0; list = []; slice = slice_of(list);
+            // used = use_of(list); consume(used); consume(slice); ret 1
+            const ret = try f.ret(result);
+            var next = try f.assignI64(result, 1, ret);
+            if (slice_kind != .none and slice_kind != .borrowed_sublist) {
+                next = try f.assignCall(slice_call, &.{slice}, next);
+            }
+            if (use != .count_read) next = try f.assignCall(used_call, &.{used}, next);
+            next = switch (use) {
+                .sublist => try f.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = used,
+                    .op = .list_sublist,
+                    .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+                    .args = try f.span(&.{ list, range }),
+                    .next = next,
+                } }, .test_fixture),
+                .checked_op => try f.assignLowLevel(used, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), next),
+                .count_read => try f.assignLowLevel(used, &.{list}, .{ .may_runtime_uniqueness_check_args = 1 }, next),
+            };
+            if (slice_kind == .borrowed_sublist) next = try f.expectStmt(slice, next);
+            next = switch (slice_kind) {
+                .none => next,
+                .borrowed_sublist, .owned_sublist => try f.store.addCFStmt(.{ .assign_low_level = .{
+                    .target = slice,
+                    .op = .list_sublist,
+                    .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+                    .args = try f.span(&.{ list, range }),
+                    .next = next,
+                } }, .test_fixture),
+                .owned_shared_result => try f.assignLowLevel(slice, &.{list}, LIR.LowLevel.RcEffect.runtimeUniquenessMaybeSharedResult(1), next),
+                .sharing_result => try f.assignLowLevel(slice, &.{list}, LIR.LowLevel.RcEffect.retainsOrReleasesSharingArgs(1), next),
+            };
+            const list_assign = try f.assignList(list, &.{}, next);
+            const body = try f.assignI64(elem, 5, try f.assignI64(range, 0, list_assign));
+            _ = try f.addProc(&.{}, body, .i64);
+
+            try f.run();
+
+            switch (slice_kind) {
+                .none, .owned_shared_result, .sharing_result => {},
+                .borrowed_sublist => try testing.expectEqual(LIR.LowLevel.list_sublist_borrowed, f.reachableLowLevelAssign(slice).op),
+                .owned_sublist => try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(slice).op),
+            }
+            // A consuming slice takes a unit emission retains for it; a
+            // sharing operation adds its own counts.
+            const retains_list = slice_kind == .owned_sublist or slice_kind == .owned_shared_result;
+            const holds_list = retains_list or slice_kind == .sharing_result;
+            try testing.expectEqual(@as(usize, @intFromBool(retains_list)), f.countRc(list, .incref));
+            try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(slice));
+            try testing.expectEqual(@as(u64, @intFromBool(!holds_list)), f.uniqueArgsFor(used));
+        }
+    }
 }
 
 // Regression for https://github.com/roc-lang/roc/issues/12003.
