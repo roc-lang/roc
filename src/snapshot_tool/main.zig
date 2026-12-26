@@ -1085,7 +1085,6 @@ fn processSnapshotContent(
                 .reporting,
                 => unreachable, // the enclosing prong handles only expr and statement snapshots
             }
-            can_ir.all_defs = try can_ir.store.defSpanFrom(0);
             if (content.meta.include_canonicalize_diagnostics) {
                 try can_ir.publishScratchDiagnostics();
             }
@@ -4720,7 +4719,6 @@ fn renderSnapshotReplTypeProblems(
         },
     };
     if (source_kind == .expr and can_ir.store.scratch != null) {
-        can_ir.all_defs = try can_ir.store.defSpanFrom(0);
         can_ir.diagnostics = try can_ir.store.diagnosticSpanFrom(0);
     }
 

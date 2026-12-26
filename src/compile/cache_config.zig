@@ -465,7 +465,9 @@ pub const Constants = struct {
     /// 222: each module records which of its top-level expects record their
     /// intermediate values.
     /// 223: each module carries the types and names its importers read.
-    pub const CACHE_VERSION = 223;
+    /// 224: each module lists the declarations in its function bodies that
+    /// have no implementation, separately from its definitions.
+    pub const CACHE_VERSION = 224;
 };
 
 /// Configuration for the Roc cache system.

@@ -1693,7 +1693,17 @@ pub const Program = struct {
                 }
             }
             while (pending.pop()) |child| switch (child) {
-                .stmt => |stmt_id| try appendStmtChildren(allocator, self, stmt_id, &pending),
+                .stmt => |stmt_id| {
+                    if (classes) |known| switch (self.getStmt(stmt_id)) {
+                        // No expression need have the type of a `var`
+                        // declared without a value.
+                        .uninitialized => |pat| {
+                            if (known.contains_callable.isSet(@backingInt(self.getPat(pat).ty))) first_order.unset(raw);
+                        },
+                        .let_, .expr, .expect, .dbg, .return_, .crash, .checked_error => {},
+                    };
+                    try appendStmtChildren(allocator, self, stmt_id, &pending);
+                },
                 .expr => |expr_id| {
                     const first = &expr_fns[@backingInt(expr_id)];
                     if (first.get()) |first_fn| {

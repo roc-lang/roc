@@ -2033,7 +2033,10 @@ checker recovery. The recovery rules:
   is retired the same way, and a statement binding such a pattern binds
   nothing. A type variable reaches the signatures its requirements state,
   because lowering instantiates them with it. A declaration without a body
-  (annotation-only or hosted) has no code to retire and stays as it is. The
+  (annotation-only, derived or hosted), at top level or in a function body, has
+  no code to retire and stays as it is. A call that names a derived method and
+  is retired for an erroneous argument evaluates its arguments only, because
+  the method's name is no value. The
   sweep reports nothing: every error it meets has a report. It runs only for a
   module whose type store has held an error, so a module without errors does no
   work for it.
@@ -4735,6 +4738,14 @@ construct as a declaration. Identifier references do not report this warning,
 and neither parsing nor identifier interning treats `$` as a mutability marker.
 Lowering reads a binder's reassignability directly from its CIR pattern tag.
 
+Canonicalization reports a read of a `var` that some path to it has not
+assigned, and replaces that read with a runtime error
+(`DefiniteInitAnalyzer`). A closure reads the variables it captures when it is
+created, so creating one that captures an unassigned `var` is such a read,
+whichever lookups its body reaches: every lookup of the `var` in the closure's
+body, unreachable ones included, is reported and replaced, and the `var` leaves
+the capture list of the closure and of every closure nested in it.
+
 Canonicalization also outputs two exact module-global value-definition lists.
 The selected-name list contains one definition for each source-visible value
 name, plus every global definition whose pattern has no single source name. The
@@ -4811,6 +4822,19 @@ an imported lookup, a qualified associated read, and a method dispatch alike, so
 no reference to a valueless declaration survives checking. Post-check stages
 therefore never see one, and their rule that a procedure use carries a
 function-shaped request node needs no exception for it.
+
+A declaration with no implementation in a function body, which is either an
+annotation-only declaration or an `e_derived_method` marker of a type declared
+there, is a statement of its block and is in none of the module's definition
+lists. Canonicalization records each one's definition in
+`ModuleEnv.bodyless_local_defs`, and checking resolves a lookup of its pattern
+through that list, exactly as it resolves a lookup of a top-level one: an
+annotation-only declaration is reported at the reference, and a derived
+method's call becomes a dispatch. Neither names a value, so canonicalization
+never lists one as a closure capture. A reference ahead of an associated
+declaration knows this from the parser's declaration inventory, which records
+whether an annotation is paired with an implementation. Lowering binds nothing
+for such a statement, and no runtime capture names its pattern.
 
 The `Scope.type_bindings` table has one ordinary mutation API for type names.
 It accepts the full scope slice, the target scope index, the introduced name,
@@ -9853,7 +9877,8 @@ dispatch is a reference to the local procedure it selects: once targets
 settle, each lineage selecting one adds that reference for the candidates
 enclosing the lineage's outermost dispatch site, recorded when the site's
 constraint was created. The capture list is not that proof: canonicalization omits
-local functions and globally resolvable patterns from captures. A
+local functions, globally resolvable patterns and declarations with no
+implementation from captures. A
 declaration is a local function by the parser's declaration form: its body is
 a lambda, with grouping parentheses transparent, so `f = (|x| x)` is one. This
 is the same classification the checked local-procedure role makes from the
@@ -11097,9 +11122,8 @@ A retired expression still evaluates strictly. When an expression is retired
 because an operand is erroneous (here or by the error-typed-value rule), the
 checker records, in `retired_operand_sequences`, its operands in evaluation
 order up to and including the first erroneous one: a call's callee then its
-arguments (only its arguments when the callee names a derived method, which is
-a dispatch and not a value), a method call's receiver then its arguments, a
-binary operator's two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
+arguments, a method call's receiver then its arguments, a binary operator's
+two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
 access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
 error's `evaluated` operands (`CIR.Expr.e_runtime_error.evaluated`, checked
@@ -11445,12 +11469,7 @@ type declaration that owns it. An ordinary annotation without a body remains
 `e_anno_only`; in a platform package, only that ordinary form may be rewritten
 into a hosted declaration. Checking and insertion into the checked method
 registry consume the explicit derived-method kind and must not recover compiler
-intent from identifier text or the annotation shape. Neither form names a
-value, so in a function body (an associated item of a type declared there, or a
-block's own annotation without a body) it is a definition of the module and not
-a statement of the body (`Can.recordValuelessLocalDef`). It evaluates nothing, no
-closure captures it, and a use written before it finds the same definition as a
-use written after it.
+intent from identifier text or the annotation shape.
 
 A derived method names a dispatch, not a value. When source calls one through
 its owner type (`Flag.encoder_for(encoding)`, whether the owner is local,
@@ -11459,12 +11478,8 @@ whole call into a type-rooted dispatch call whose dispatcher is a fresh
 instantiation of the marker's owner type, and its output is a `.type_only`
 static-dispatch plan. The call then resolves exactly like any other dispatch
 of that method on that type, so it shares the same generated-codec derivation
-and needs no lowering of its own. A call with an erroneous argument is retired
-before it becomes a dispatch (Erroneous Call Operand Retirement). Its callee is
-no operand, so the runtime error that replaces it evaluates only its arguments,
-up to and including the first erroneous one. A reference that is not the direct
-callee of a call has no dispatch to perform; checking reports it and marks it
-erroneous.
+and needs no lowering of its own. A reference that is not the direct callee of a
+call has no dispatch to perform; checking reports it and marks it erroneous.
 
 A generated parser or encoder is built from its format's methods, so its
 relation cannot be validated while the format is still a flex var. Checking
@@ -28178,8 +28193,9 @@ against the program's expressions.
 ### First-Order Functions
 
 Most functions of a program never touch a function value: no function type
-occurs in their arguments, capture slots or result, or in the type of any
-expression of their bodies, and no `fn_ref` anywhere names them. Solving
+occurs in their arguments, capture slots or result, in the type of any
+expression of their bodies, or in that of any `var` their bodies declare
+without a value, and no `fn_ref` anywhere names them. Solving
 such a function's body cannot change any type. Every type it relates is
 callable-free, and a callable-free type whose tag rows no row join can
 change is one shared clone wherever it occurs (Row Joins), so each relation

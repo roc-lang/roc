@@ -37,10 +37,10 @@ UNEXPECTED EXPRESSION SYNTAX - record_different_fields_error.md:7:17:7:18
 UNEXPECTED EXPRESSION SYNTAX - record_different_fields_error.md:7:30:7:31
 DECLARATION HAS NO VALUE - record_different_fields_error.md:2:5:2:21
 DECLARATION HAS NO VALUE - record_different_fields_error.md:3:5:3:14
-DECLARATION HAS NO VALUE - record_different_fields_error.md:6:5:6:21
 TYPE MISMATCH - record_different_fields_error.md:4:5:4:15
 TYPE MISMATCH - record_different_fields_error.md:4:17:4:25
 TYPE MISMATCH - record_different_fields_error.md:5:17:5:24
+DECLARATION HAS NO VALUE - record_different_fields_error.md:6:5:6:21
 TYPE MISMATCH - record_different_fields_error.md:7:19:7:30
 # PROBLEMS
 ~~~clojure
@@ -474,17 +474,6 @@ TYPE MISMATCH - record_different_fields_error.md:7:19:7:30
 			(line-break)
 			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
 	(report
-		(severity warning)
-		(title "Declaration Has No Value")
-		(region (start 6 5) (end 6 21))
-		(headline
-			(reflow "This declaration has a type annotation but no implementation."))
-		(document
-			(source-region (file "record_different_fields_error.md") (start 6 5) (end 6 21) (annotation error) (line-text "    field$special: \"dollar\","))
-			(line-break)
-			(line-break)
-			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
-	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
 		(region (start 4 5) (end 4 15))
@@ -563,6 +552,17 @@ TYPE MISMATCH - record_different_fields_error.md:7:19:7:30
 			(annotated code "from_quote")
 			(reflow " ")
 			(reflow "method.")))
+	(report
+		(severity warning)
+		(title "Declaration Has No Value")
+		(region (start 6 5) (end 6 21))
+		(headline
+			(reflow "This declaration has a type annotation but no implementation."))
+		(document
+			(source-region (file "record_different_fields_error.md") (start 6 5) (end 6 21) (annotation error) (line-text "    field$special: \"dollar\","))
+			(line-break)
+			(line-break)
+			(reflow "Add a value body here, or put hosted functions in a platform type mod so they are published through the host boundary.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -643,12 +643,18 @@ EndOfFile,
 # CANONICALIZE
 ~~~clojure
 (e-block
+	(s-let
+		(p-assign (ident "_privateField"))
+		(e-anno-only))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
+	(s-let
+		(p-assign (ident "field_"))
+		(e-anno-only))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr
@@ -673,6 +679,9 @@ EndOfFile,
 		(e-runtime-error (tag "erroneous_value_expr")))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
+	(s-let
+		(p-assign (ident "field$special"))
+		(e-anno-only))
 	(s-expr
 		(e-runtime-error (tag "expr_syntax_error")))
 	(s-expr
