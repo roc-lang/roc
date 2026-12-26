@@ -12949,7 +12949,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .str_incref, .str_decref => .str,
                 .list_incref, .list_decref => |list_plan| .{ .list = .{ .elements_refcounted = list_plan.child != null } },
                 .box_incref, .box_decref => .box,
-                else => null,
+                .noop,
+                .str_free,
+                .list_free,
+                .list_decref_queued,
+                .list_free_queued,
+                .box_free,
+                .box_decref_queued,
+                .box_free_queued,
+                .erased_callable_incref,
+                .erased_callable_decref,
+                .erased_callable_free,
+                .struct_,
+                .tag_union,
+                .closure,
+                => null,
             };
         }
 
@@ -28473,7 +28487,7 @@ fn runInlineRcSteps(
     steps: []const InlineRcTestStep,
     atomicity: RcAtomicity,
     value_bytes: *anyopaque,
-) !void {
+) (Allocator.Error || error{ EmptyCode, MmapFailed, VirtualAllocFailed, MprotectFailed, VirtualProtectFailed, FlushInstructionCacheFailed, UnsupportedPlatform, UnwindRegistrationFailed, TestExpectedEqual })!void {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
