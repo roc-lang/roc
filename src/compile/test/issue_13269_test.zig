@@ -1,7 +1,8 @@
 //! Regression for https://github.com/roc-lang/roc/issues/13269: a zero-sized
 //! capture argument needs a reaching definition just like any other argument.
 //! Nothing reads a zero-sized capture, so these programs fix every
-//! procedure's signature, as dev builds do, to keep the argument passed.
+//! procedure's signature, as specialized dev builds do, to keep the argument
+//! passed.
 
 const std = @import("std");
 const layout = @import("layout");

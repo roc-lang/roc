@@ -14,8 +14,8 @@
 //! bodies (`ReachableProcs.runReportingEntered`) and its signature is this
 //! program's to choose (`mayChangeParams`). Compaction also reports every
 //! direct call of such a procedure with the procedure making it
-//! (`CallSites`). When no procedure qualifies, as in a dev build, where every
-//! procedure is stable, the pass reads nothing.
+//! (`CallSites`). When no procedure qualifies, as in a specialized dev build,
+//! where every procedure is stable, the pass reads nothing.
 //!
 //! The pass examines only the bodies of procedures whose parameters may
 //! change, then the bodies of the callers of the ones that lose a parameter.

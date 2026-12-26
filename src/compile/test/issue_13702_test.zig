@@ -87,10 +87,9 @@ fn expectListSetListNotRetained(
     try std.testing.expectEqual(@as(usize, 0), try listSetRetains(store));
 }
 
-/// The optimized builds: `--opt=speed` and `--opt=size --specialize=yes`
-/// compile specialized code, and `--opt=size` and `--opt=speed
-/// --specialize=no` unspecialized code. In `--opt=dev`, which is unspecialized
-/// too, every procedure takes its arguments owned.
+/// `--opt=speed` and `--opt=size --specialize=yes` compile specialized code.
+/// `--opt=size`, `--opt=speed --specialize=no` and `--opt=dev`, the last entry,
+/// compile unspecialized code.
 const modes = [_]harness.LirLoweringOptions{
     .{ .inline_mode = .wrappers },
     .{ .inline_mode = .wrappers, .optimized_lir = true },

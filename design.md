@@ -29526,7 +29526,7 @@ initializer, and every procedure a statement, const plan, or data value takes
 the address of. Beyond that, the procedure has a body and the Roc ABI, has no
 hosted or erased-call role, and is neither stable
 (`LIR.LirProcSpec.stable_signature`), exported, a module worker, external,
-linked, nor a static initializer. A dev build fixes every signature
+linked, nor a static initializer. A specialized dev build fixes every signature
 (`owned_proc_signatures` marks every procedure stable), so there no procedure
 qualifies and the normalization reads no statement.
 
@@ -33556,8 +33556,10 @@ moved, stored or returned whole somewhere, so it has no row; outcome
 restitution names only such parameters, and the two never meet. Pinned
 procedures (roots, hosted, erased-callable, and stable-signature procedures)
 publish none, since a caller compiled against one body could otherwise be
-paired with another. So a dev build, whose procedures are all stable,
-publishes none. An exported worker's object publishes the slots its body
+paired with another. So a specialized dev build, whose procedures are all
+stable, publishes none, and a call there needs every field of its argument. An
+unspecialized dev build fixes no signature this way, and publishes rows as an
+optimized build does. An exported worker's object publishes the slots its body
 never reads with the rest of its solved signature
 (`LirProcSpec.rc_param_unread_slots`, Per-Module Output), and they are the
 rows of the body-less external procedure an importer calls.
