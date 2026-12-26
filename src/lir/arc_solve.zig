@@ -4394,6 +4394,9 @@ const OperandPlaces = struct {
     reads: std.ArrayList(u32) = .empty,
     /// The statements that read the merged borrow a query asks about.
     uses: std.ArrayList(u32) = .empty,
+    /// The merged borrow a query asks about and the undemanded ones its
+    /// operands are read out of.
+    holders: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     members: std.ArrayList(Member) = .empty,
 
     /// A merged borrow to ask about and the procedure defining it.
@@ -4420,6 +4423,7 @@ const OperandPlaces = struct {
         self.read_path.deinit(allocator);
         self.reads.deinit(allocator);
         self.uses.deinit(allocator);
+        self.holders.deinit(allocator);
         self.members.deinit(allocator);
     }
 
@@ -4428,48 +4432,50 @@ const OperandPlaces = struct {
         return .{ .local = local, .proc = if (defs.len == 0) 0 else self.solver.merged_defs.items[defs[0]].proc };
     }
 
-    /// Whether `local` should take a unit at some definition. A join parameter
-    /// that takes a unit on one path and would retain on another is worth
-    /// owning: its consumer can then take the unit on the first path, and pays
-    /// one retain either way on the second.
+    /// Whether `local` should take a unit at some definition. One that would
+    /// take a unit on one path and retain on another is worth owning: its
+    /// consumer can then take the unit on the first path, and pays one retain
+    /// either way on the second.
+    ///
+    /// A unit is free where some use of `local` is the last read of the
+    /// operand's place. An operand without a place never hands a unit over,
+    /// and neither does one that is read after every use. An operand that is
+    /// itself an undemanded merged borrow holds no unit of its own, so the
+    /// question passes to each of its own operands.
     fn takesUnit(self: *OperandPlaces, local: u32) SolveError!bool {
         const solver = self.solver;
-        const defs = self.merged_defs.row(local);
-        if (solver.join_param.isSet(local)) {
-            // A statement that binds the parameter without a write gives it
-            // a fresh value or its own read.
-            if (defs.len < solver.join_def_offsets[local + 1] - solver.join_def_offsets[local]) return true;
-        }
-        if (defs.len == 0) return true;
-        try self.collectUses(local, solver.merged_defs.items[defs[0]].proc);
+        const first = self.merged_defs.row(local);
+        if (first.len == 0) return true;
+        try self.collectUses(local, solver.merged_defs.items[first[0]].proc);
+        self.holders.clearRetainingCapacity();
+        try self.holders.put(solver.allocator, local, {});
         var retains = false;
-        for (defs) |index| {
-            const def = solver.merged_defs.items[index];
-            const source = solver.domain.indexOf(def.flow.source) orelse continue;
-            if (solver.defs[source] == .immortal) continue;
-            if (try self.outlivesOperand(def)) return true;
-            retains = true;
+        var next: usize = 0;
+        while (next < self.holders.count()) : (next += 1) {
+            const holder = self.holders.keys()[next];
+            const defs = self.merged_defs.row(holder);
+            if (solver.join_param.isSet(holder)) {
+                // A statement that binds the parameter without a write gives
+                // it a fresh value or its own read.
+                if (defs.len < solver.join_def_offsets[holder + 1] - solver.join_def_offsets[holder]) return true;
+            }
+            for (defs) |index| {
+                const source = solver.domain.indexOf(solver.merged_defs.items[index].flow.source) orelse continue;
+                if (solver.defs[source] == .immortal) continue;
+                const root = try self.resolve(source) orelse {
+                    retains = true;
+                    continue;
+                };
+                if (self.holders.contains(root)) continue;
+                if (try self.readAfterEveryUse(root)) {
+                    retains = true;
+                    continue;
+                }
+                if (!self.merged_borrows.isSet(root) or solver.demand[root]) return true;
+                try self.holders.put(solver.allocator, root, {});
+            }
         }
         return !retains;
-    }
-
-    /// Whether some use of the merged borrow that `built` defines is the last
-    /// read of its operand's place. An operand without a place never hands a
-    /// unit over. An operand that is itself an undemanded aggregate holds no
-    /// unit of its own, so the question passes to the operand of that
-    /// aggregate.
-    fn outlivesOperand(self: *OperandPlaces, built: LenderBorrow) SolveError!bool {
-        const solver = self.solver;
-        var def = built;
-        while (true) {
-            const root = try self.resolve(solver.domain.indexOf(def.flow.source) orelse return true) orelse return false;
-            if (try self.readAfterEveryUse(root)) return false;
-            if (!self.merged_borrows.isSet(root) or solver.join_param.isSet(root) or solver.demand[root]) return true;
-            // An immortal value is built from no operand.
-            const operands = self.merged_defs.row(root);
-            if (operands.len == 0) return true;
-            def = solver.merged_defs.items[operands[0]];
-        }
     }
 
     /// Collects the statements that read `local`, defined in `proc`, or an

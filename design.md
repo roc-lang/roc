@@ -30937,7 +30937,9 @@ rules, when:
   field lends it until the last. A borrowed call result cannot move out of
   its lender, so it has the whole lender as its place. An item of a list, the
   payload of a box, and any part of one have no place, because no unit of
-  theirs is ever free: a merged borrow of one stays borrowed here. A join
+  theirs is ever free: a merged borrow of one stays borrowed here. An operand
+  that is itself a merged borrow holds no unit of its own, so what counts is
+  whether one of the values it was made from can hand one over. A join
   parameter has one operand per written value and is demanded when any
   of them passes this test: the procedure takes the unit on those paths, and
   every other path pays one retain whether the parameter owns or borrows;
