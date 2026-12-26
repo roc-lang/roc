@@ -1599,6 +1599,9 @@ test "diagnostic snapshots render frozen identities after poisoning and naming s
     defer writer.deinit();
     const expected = try gpa.dupe(u8, try writer.writeGet(root, .wrap));
     defer gpa.free(expected);
+    try writer.writeWithoutConstraints(root, .pos);
+    const expected_without_where = try gpa.dupe(u8, writer.get());
+    defer gpa.free(expected_without_where);
     var snapshots = try Store.initCapacity(gpa, 16);
     defer snapshots.deinit();
     const captured = try snapshots.snapshotVarForError(&store, &writer, root);
@@ -1613,8 +1616,10 @@ test "diagnostic snapshots render frozen identities after poisoning and naming s
     try std.testing.expectEqual(@as(usize, 0), snapshots.formatted_strings.count());
     const first_text = try snapshots.formatType(captured);
     try std.testing.expectEqualStrings(expected, first_text);
-    const where_start = std.mem.find(u8, expected, " where [").?;
-    try std.testing.expectEqualStrings(expected[0..where_start], try snapshots.formatTypeWithoutWhere(captured));
+    const without_where = try snapshots.formatTypeWithoutWhere(captured);
+    try std.testing.expectEqualStrings(expected_without_where, without_where);
+    try std.testing.expectStringStartsWith(expected, without_where);
+    try std.testing.expect(without_where.len < expected.len);
 
     // Formatting a later, large capture cannot relocate an earlier string or
     // change which version of the solver graph that string describes.
