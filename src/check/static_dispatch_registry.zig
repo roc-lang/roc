@@ -2842,7 +2842,7 @@ fn sourceCallableHasEqualityShape(
     // types can be separate classes (design.md "Class Comparisons").
     const left_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[0]);
     const right_ty = try checkedTypeIdForVar(allocator, module, checked_types, args[1]);
-    if (!try checked_types.store.view().sameType(left_ty, right_ty)) return false;
+    if (!try checked_types.store.view().equalAsWritten(left_ty, right_ty)) return false;
     const ret_ty = try checkedTypeIdForVar(allocator, module, checked_types, func.ret);
     return checkedTypeIsBuiltinBool(checked_types, ret_ty);
 }

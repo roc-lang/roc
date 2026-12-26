@@ -2997,9 +2997,10 @@ fn templateHasInterfaceRelations(view: ModuleView, template: *const checked.Chec
 /// Whether a procedure template's checked function type is its complete
 /// specialization interface. With no type variables in that root, none
 /// quantified by its scheme (hidden requirement receivers included), and no
-/// evidence supplied by its callers, a request is exactly the checked root:
-/// the template's relation table relates only cells private to its own body,
-/// so requesters never replay it.
+/// evidence supplied by its callers, a request is the checked root with each
+/// union that ends in a quantified tag tail as the use lifted it: the
+/// template's relation table relates only cells private to its own body, so
+/// requesters never replay it.
 fn templateInterfaceIsClosed(view: ModuleView, template: *const checked.CheckedProcedureTemplate) Allocator.Error!bool {
     return template.scheme_vars.len == 0 and
         template.evidence_params.len == 0 and
@@ -31854,9 +31855,12 @@ const BodyContext = struct {
     }
 
     /// Whether a checked type occurrence is its scope's cell for the type.
-    /// A closed type is one type wherever it occurs, so an ordinary `shared`
-    /// occurrence of one is the scope's single cell for it. Two occurrence
-    /// roles are distinct cells instead, as they are in an imported Monotype:
+    /// A type no use varies is one type wherever it occurs, so an ordinary
+    /// `shared` occurrence of one is the scope's single cell for it, and any
+    /// other type's cell is its checked id's: a specialization may lift two
+    /// equal unions ending in quantified tag tails into two nominal types.
+    /// Two occurrence roles are distinct cells instead, as they are in an
+    /// imported Monotype:
     /// a record or tag union's row tail and a nominal's backing. Relating an
     /// anonymous structure to a nominal lifts the structure's class into the
     /// nominal, so a row tail sharing that class would become a nominal, and
@@ -31925,18 +31929,19 @@ const BodyContext = struct {
     }
 
     /// The leaf a closed checked type instantiates to in a leaf-instantiating
-    /// context; null when the type builds its structure instead. A shared
+    /// context; null when the type builds its structure instead, as one a use
+    /// may lift a part of does. A shared
     /// occurrence is the leaf scope's cell, recorded as the type's node; an
     /// owned one is a leaf of its own.
     fn closedTypeLeaf(self: *BodyContext, checked_ty: checked.CheckedTypeId, occurrence: InstOccurrence) Allocator.Error!?NodeId {
         const scope, const mono = switch (self.instantiation.closed_types) {
             .structure => return null,
             .leaves => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+                if (try self.checkedTypeVariesByUse(checked_ty)) return null;
                 break :blk .{ scope, try self.closedCheckedMono(checked_ty) };
             },
             .measuring => |scope| blk: {
-                if (!try self.checkedTypeIsClosed(checked_ty)) return null;
+                if (try self.checkedTypeVariesByUse(checked_ty)) return null;
                 break :blk .{ scope, self.graph.closedCheckedMono(checkedTypeAddress(self.view, checked_ty)) orelse return null };
             },
         };
@@ -32715,11 +32720,10 @@ const BodyContext = struct {
         return scopes[scopes.len - 1];
     }
 
-    /// The id a scope's node map holds `checked_ty` under. A type that
-    /// reaches no identity variable is one type wherever it occurs, whichever
-    /// ids name it, so it is memoized under the one id its module's key index
-    /// holds for it and instantiates once per scope (design.md "Synthesized
-    /// Types").
+    /// The id a scope's node map holds `checked_ty` under. A type no use
+    /// varies is one type wherever it occurs, whichever ids name it, so it is
+    /// memoized under the one id its module's key index holds for it and
+    /// instantiates once per scope (design.md "Synthesized Types").
     fn nodeMapType(self: *BodyContext, checked_ty: checked.CheckedTypeId) Allocator.Error!checked.CheckedTypeId {
         return try self.view.types.canonicalId(checked_ty);
     }
@@ -32741,7 +32745,7 @@ const BodyContext = struct {
         // scope, so the scope names the same node for it.
         switch (self.instantiation.closed_types) {
             .structure, .measuring => {},
-            .leaves => |scope| if (try self.checkedTypeIsClosed(checked_ty)) {
+            .leaves => |scope| if (!try self.checkedTypeVariesByUse(checked_ty)) {
                 try self.graph.bindCheckedLeaf(scope, try self.closedCheckedMono(checked_ty), node);
             },
         }
@@ -51805,8 +51809,8 @@ const BodyContext = struct {
                 );
             }
             const local_ty = try self.activeTypeFromCell(local_cell);
-            if (try self.checkedTypeIsClosed(binder_ty) and
-                try self.checkedTypeIsClosed(checked_ty) and
+            if (!try self.checkedTypeVariesByUse(binder_ty) and
+                !try self.checkedTypeVariesByUse(checked_ty) and
                 self.sameType(local_ty, ty))
             {
                 const checked_binder_ty = try self.lowerType(binder_ty);
@@ -51929,6 +51933,13 @@ const BodyContext = struct {
 
     fn checkedTypeIsClosed(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
         return !try self.view.types.rootHasIdentityVariables(ty);
+    }
+
+    /// Whether two specializations, or two occurrences in one, can read `ty`
+    /// as two types: it reaches an identity variable or a quantified tag tail
+    /// (`CheckedTypeStoreView.rootVariesByUse`).
+    fn checkedTypeVariesByUse(self: *const BodyContext, ty: checked.CheckedTypeId) Allocator.Error!bool {
+        return try self.view.types.rootVariesByUse(ty);
     }
 
     /// The scheme alias task a lookup of `maybe_ref` lowers through at
@@ -52136,7 +52147,7 @@ const BodyContext = struct {
         self: *BodyContext,
         ty: checked.CheckedTypeId,
     ) Allocator.Error!bool {
-        if (try self.checkedTypeIsClosed(ty)) return true;
+        if (!try self.checkedTypeVariesByUse(ty)) return true;
         var visited = collections.DenseMap(checked.CheckedTypeId, void).init(self.allocator);
         defer visited.deinit();
         var pending: std.ArrayListUnmanaged(checked.CheckedTypeId) = .empty;
@@ -52148,7 +52159,8 @@ const BodyContext = struct {
             const payload = checkedPayload(self.view, next);
             switch (payload) {
                 .pending => Common.invariant("pending checked type reached Monotype sealing scan"),
-                .field_kind, .err, .empty_record, .empty_tag_union => {},
+                .empty_tag_union => if (try self.checkedTypeVariesByUse(next)) return false,
+                .field_kind, .err, .empty_record => {},
                 .flex, .rigid => if (!payload.variableSealsWithoutSpecialization()) return false,
                 .alias => |alias| {
                     try pending.appendSlice(self.allocator, alias.args);
@@ -53191,9 +53203,9 @@ const BodyContext = struct {
         const_locator: checked.ConstLocator,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
-        // A closed type is one type wherever it occurs, so every read of the
-        // constant at it requests one static datum (design.md "Synthesized
-        // Types").
+        // A type no use varies is one type wherever it occurs, so every read
+        // of the constant at it requests one static datum (design.md
+        // "Synthesized Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
         if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
@@ -53324,9 +53336,9 @@ const BodyContext = struct {
         const_locator: checked.ConstLocator,
         any_checked_type: checked.CheckedTypeId,
     ) Allocator.Error!DraftExprId {
-        // A closed type is one type wherever it occurs, so every read of the
-        // constant at it requests one static datum (design.md "Synthesized
-        // Types").
+        // A type no use varies is one type wherever it occurs, so every read
+        // of the constant at it requests one static datum (design.md
+        // "Synthesized Types").
         const checked_type = try type_view.types.canonicalId(any_checked_type);
         if (!moduleBytesEqual(checked.constModuleId(const_locator).bytes, store_view.key.bytes)) {
             Common.invariant("static-data const context referenced a different ConstStore module");
