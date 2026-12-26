@@ -345,9 +345,10 @@ used_patterns: collections.DenseMap(Pattern.Idx, void),
 /// Their name is also the field's label, so an unused one is reported with
 /// advice to write the field as `x: _x`.
 shorthand_record_field_binders: collections.DenseMap(Pattern.Idx, void),
-/// Patterns for values that resolve from module-global storage rather than
-/// closure capture.
-globally_resolvable_patterns: collections.DenseMap(Pattern.Idx, void),
+/// Patterns no closure captures: those of values that resolve from
+/// module-global storage, and those of declarations with no implementation in a
+/// function body (`ModuleEnv.bodyless_local_defs`), which have no value.
+uncaptured_patterns: collections.DenseMap(Pattern.Idx, void),
 /// Builtin types that are automatically available in every non-Builtin module.
 builtin_auto_imported_types: collections.DenseMap(Ident.Idx, AutoImportedType),
 /// Auto-imported builtin type names that some type declaration in this
@@ -555,7 +556,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .pending_provides_entries = .settled,
     .used_patterns = .keyed,
     .shorthand_record_field_binders = .keyed,
-    .globally_resolvable_patterns = .keyed,
+    .uncaptured_patterns = .keyed,
     .builtin_auto_imported_types = .input,
     .builtin_type_names_declared_in_source = .input,
     .has_rejected_import_names = .keyed,
@@ -1004,7 +1005,7 @@ pub fn deinit(
     self.forward_prepared_import_aliases.deinit();
     self.used_patterns.deinit();
     self.shorthand_record_field_binders.deinit();
-    self.globally_resolvable_patterns.deinit();
+    self.uncaptured_patterns.deinit();
     self.builtin_auto_imported_types.deinit();
     self.builtin_type_names_declared_in_source.deinit();
     self.parser_type_decl_states.deinit();
@@ -1099,7 +1100,7 @@ fn initInternal(
         .parser_type_decl_states = .init(gpa),
         .forward_type_scope_eligibility = .init(gpa),
         .active_decl_scopes = .init(gpa),
-        .globally_resolvable_patterns = .init(gpa),
+        .uncaptured_patterns = .init(gpa),
         .compiler_version = if (maybe_context) |context| context.compiler_version else null,
         .validation = if (maybe_context) |context| context.validation else .checking,
         // `initBuiltin` passes no context. A builtin module is never a default
@@ -1486,25 +1487,25 @@ pub fn explicitRootDefByName(self: *const Self, name: []const u8) ?CIR.Def.Idx {
     return null;
 }
 
-fn markGloballyResolvablePattern(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!void {
-    try self.globally_resolvable_patterns.put(pattern_idx, {});
+fn markUncapturedPattern(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!void {
+    try self.uncaptured_patterns.put(pattern_idx, {});
 }
 
-/// Mark the binders of a top-level pattern globally resolvable. With an
-/// `owner`, the walk also records `owner` as the owner of every node of the
-/// pattern (`ModuleEnv.top_level_def_owners`).
-fn markBoundPatternsGloballyResolvable(self: *Self, pattern_idx: Pattern.Idx, owner: ?CIR.Def.Idx) std.mem.Allocator.Error!void {
+/// Mark the binders of a top-level pattern, which resolve from module-global
+/// storage, as never captured. With an `owner`, the walk also records `owner`
+/// as the owner of every node of the pattern (`ModuleEnv.top_level_def_owners`).
+fn markBoundPatternsUncaptured(self: *Self, pattern_idx: Pattern.Idx, owner: ?CIR.Def.Idx) std.mem.Allocator.Error!void {
     const bound_vars_top = self.scratch_bound_vars.top();
     defer self.scratch_bound_vars.clearFrom(bound_vars_top);
 
     try self.collectBoundVarsInto(&self.scratch_bound_vars, pattern_idx, false, owner);
     for (self.scratch_bound_vars.sliceFromStart(bound_vars_top)) |bound_pattern_idx| {
-        try self.markGloballyResolvablePattern(bound_pattern_idx);
+        try self.markUncapturedPattern(bound_pattern_idx);
     }
 }
 
 fn freeVarsForLocalLookup(self: *Self, pattern_idx: Pattern.Idx) std.mem.Allocator.Error!DataSpan {
-    if (self.isGloballyResolvablePattern(pattern_idx)) return DataSpan.empty();
+    if (self.isUncapturedPattern(pattern_idx)) return DataSpan.empty();
 
     const free_vars_start = self.scratch_free_vars.top();
     try self.scratch_free_vars.append(pattern_idx);
@@ -1516,7 +1517,7 @@ fn appendPropagatedFreeVar(
     captures_top: u32,
     pattern_idx: Pattern.Idx,
 ) std.mem.Allocator.Error!void {
-    if (self.isGloballyResolvablePattern(pattern_idx) or self.isLocalFunctionPattern(pattern_idx)) return;
+    if (self.isUncapturedPattern(pattern_idx) or self.isLocalFunctionPattern(pattern_idx)) return;
     if (self.scratch_captures.containsFrom(captures_top, pattern_idx)) return;
 
     try self.scratch_captures.append(pattern_idx);
@@ -1536,7 +1537,7 @@ fn recordGlobalValueDef(self: *Self, def_idx: CIR.Def.Idx) std.mem.Allocator.Err
     const def = self.env.store.getDef(def_idx);
     try self.env.addTopLevelDefOwner(def_idx, ModuleEnv.nodeIdxFrom(def_idx));
     try self.env.addTopLevelDefOwner(def_idx, ModuleEnv.nodeIdxFrom(def.expr));
-    try self.markBoundPatternsGloballyResolvable(def.pattern, def_idx);
+    try self.markBoundPatternsUncaptured(def.pattern, def_idx);
     try self.scratch_global_value_defs.append(self.env.gpa, def_idx);
 }
 
@@ -2364,6 +2365,22 @@ fn associatedValueExists(
     return false;
 }
 
+/// Whether the declaration that supplies `key.item` is an annotation with no
+/// implementation. The first declaration of an item supplies it; every later
+/// one is reported as a redeclaration and dropped.
+fn associatedValueIsBodyless(
+    self: *Self,
+    key: AST.DeclIndex.AssocValue,
+) std.mem.Allocator.Error!bool {
+    var iter = self.parse_ir.decl_index.assocValueDecls(key.owner, key.item).iter();
+    while (iter.next()) |decl_idx| {
+        const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
+        if (!try self.parserScopeCanSupplyForwardTypeDecl(decl.scope)) continue;
+        return decl.kind == .value_anno and decl.paired_decl.get() == null;
+    }
+    return false;
+}
+
 fn associatedOwnerIsModuleVisible(
     self: *const Self,
     owner_type_path: ?AST.DeclIndex.TypePathIdx,
@@ -2392,8 +2409,8 @@ fn getOrCreateAssocForwardPattern(
         break :blk new_pattern_idx;
     };
 
-    if (globally_resolvable) {
-        try self.markGloballyResolvablePattern(pattern_idx);
+    if (globally_resolvable or try self.associatedValueIsBodyless(key)) {
+        try self.markUncapturedPattern(pattern_idx);
     }
     try self.assoc_forward_pattern_keys.put(pattern_idx, key);
     try self.used_patterns.put(pattern_idx, {});
@@ -3865,7 +3882,7 @@ fn findOrCreateAssocPattern(
     if (assoc_key) |key| {
         if (self.assoc_value_patterns.get(key)) |existing| {
             if (globally_resolvable) {
-                try self.markGloballyResolvablePattern(existing);
+                try self.markUncapturedPattern(existing);
             }
             return existing;
         }
@@ -3884,7 +3901,7 @@ fn findOrCreateAssocPattern(
         break :blk new_pattern_idx;
     };
     if (globally_resolvable) {
-        try self.markGloballyResolvablePattern(pattern_idx);
+        try self.markUncapturedPattern(pattern_idx);
     }
     if (assoc_key) |key| {
         try self.assoc_value_patterns.put(self.env.gpa, key, pattern_idx);
@@ -5384,7 +5401,9 @@ fn canonicalizeAssociatedItems(
                     const def_cir_anno = self.env.store.getDef(def_idx);
                     const anno_pattern_idx = def_cir_anno.pattern;
                     if (owner_is_module_visible) {
-                        try self.markGloballyResolvablePattern(anno_pattern_idx);
+                        try self.markUncapturedPattern(anno_pattern_idx);
+                    } else {
+                        try self.recordBodylessLocalDef(def_idx);
                     }
                     if (assoc_key) |key| {
                         try self.assoc_value_patterns.put(self.env.gpa, key, anno_pattern_idx);
@@ -6660,11 +6679,11 @@ fn canonicalizeDestructuredLiteralDef(
         break :blk switch (item.part) {
             .pattern => |sub_pattern| try self.canonicalizePatternInGroup(sub_pattern) orelse
                 try self.pushPatternNotCanonicalized(sub_pattern),
-            .name => |name| try self.bindDestructuredName(name.ident, name.region),
+            .name => |name| try self.bindPatternName(name.ident, name.region),
         };
     };
     if (self.currentScopeIdx() == 0) {
-        try self.markBoundPatternsGloballyResolvable(pattern_idx, null);
+        try self.markBoundPatternsUncaptured(pattern_idx, null);
     }
 
     const pattern = self.env.store.patternAs(pattern_idx, .assign);
@@ -6755,10 +6774,11 @@ fn destructuredLiteralPatternBindsName(self: *Self, root: AST.Pattern.Idx, name:
     return false;
 }
 
-/// Bind a name a top-level destructured literal introduces: the placeholder
-/// of a reference ahead of the declaration when there is one, otherwise a new
-/// binder introduced into scope like a punned record field's.
-fn bindDestructuredName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
+/// Bind a name that a pattern introduces with no pattern node of its own, such
+/// as a string pattern's capture or a punned field of a destructured literal:
+/// the placeholder of a reference ahead of the declaration when there is one,
+/// otherwise a new binder introduced into scope.
+fn bindPatternName(self: *Self, ident: Ident.Idx, region: Region) std.mem.Allocator.Error!Pattern.Idx {
     if (try self.claimPatternBinder(ident, region)) |duplicate| return duplicate;
     if (try self.adoptForwardBinder(ident, region)) |placeholder| {
         try self.warnAboutBindingName(ident, region, .immutable);
@@ -9102,7 +9122,7 @@ fn canonicalizeDeclWithAnnotation(
         break :blk try self.canonicalizePatternOrMalformed(decl.pattern);
     };
     if (self.currentScopeIdx() == 0) {
-        try self.markBoundPatternsGloballyResolvable(pattern_idx, null);
+        try self.markBoundPatternsUncaptured(pattern_idx, null);
     }
 
     // Track the declaration's bound binders so a reference to one of them on the
@@ -10194,7 +10214,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         break :blk new_pattern_idx;
     };
 
-    try self.markGloballyResolvablePattern(ref_pattern_idx);
+    try self.markUncapturedPattern(ref_pattern_idx);
     return try self.canonicalizedLocalLookup(ref_pattern_idx, region);
 }
 
@@ -10835,6 +10855,10 @@ fn blockHasUninitializedVar(self: *Self, stmts: Statement.Span) bool {
 const DefiniteInitAnalyzer = struct {
     can: *Self,
     allocator: Allocator,
+    /// How many `closure` jobs are in progress. Within one, every component
+    /// answers that control continues, so unreachable code is visited too, and
+    /// no reassignment initializes a variable.
+    open_closures: u32 = 0,
 
     const VarState = struct {
         pattern: Pattern.Idx,
@@ -10967,6 +10991,10 @@ const DefiniteInitAnalyzer = struct {
             index: usize = 0,
             stage: enum { next, cond, body, else_ } = .next,
         },
+        /// A closure that captures an uninitialized variable. Creating the
+        /// closure reads the variable, whichever lookups its body reaches, so
+        /// every lookup of it anywhere in the body is reported.
+        closure: struct { closure: Expr.Idx, entered: bool = false },
         match: struct {
             match: Expr.Match,
             normal: std.ArrayList(InitState) = .empty,
@@ -10999,7 +11027,7 @@ const DefiniteInitAnalyzer = struct {
                 .done => |continues| {
                     var finished = frames.pop().?;
                     self.releaseFrame(&finished);
-                    const answer = switch (finished.post) {
+                    const answer = if (self.open_closures != 0) true else switch (finished.post) {
                         .none => continues,
                         .force_false => false,
                         .reassign => |pattern| blk: {
@@ -11026,7 +11054,7 @@ const DefiniteInitAnalyzer = struct {
                 if (if_.branch_state) |box| self.destroyState(box);
                 self.deinitStates(&if_.normal);
             },
-            .expr, .stmt, .forward, .seq, .record, .block => {},
+            .expr, .stmt, .forward, .seq, .record, .block, .closure => {},
         }
         frame.job = .forward;
     }
@@ -11119,6 +11147,17 @@ const DefiniteInitAnalyzer = struct {
                 if (index == stmts.len) return exprStep(state, block.final_expr);
                 trimBreakStates(breaks, block.break_start, block.local_start);
                 state.trimTo(block.local_start);
+                return .{ .done = true };
+            },
+            .closure => |*closure| {
+                if (!closure.entered) {
+                    closure.entered = true;
+                    self.open_closures += 1;
+                    const lambda = self.can.env.store.exprView(closure.closure).e_closure.decode().lambda_idx;
+                    return exprStep(state, self.can.env.store.exprView(lambda).e_lambda.get(.body));
+                }
+                self.open_closures -= 1;
+                self.dropUninitializedCaptures(state, closure.closure);
                 return .{ .done = true };
             },
             .loop => |*loop| switch (loop.stage) {
@@ -11314,10 +11353,16 @@ const DefiniteInitAnalyzer = struct {
             .e_ellipsis,
             .e_anno_only,
             .e_derived_method,
-            .e_closure,
             .e_lambda,
             .e_hosted_lambda,
             => return .{ .done = true },
+            .e_closure => closure_blk: {
+                const captures = self.can.env.store.exprView(expr_idx).e_closure.decode().captures;
+                for (self.can.env.store.sliceCaptures(captures)) |capture| {
+                    if (state.isTrackedUninitialized(self.can.env.store.getCapture(capture).pattern_idx)) break;
+                } else return .{ .done = true };
+                break :closure_blk .{ .closure = .{ .closure = expr_idx } };
+            },
             .e_runtime_error => seqJob(null, self.can.env.store.exprView(expr_idx).e_runtime_error.get(.evaluated), null),
             .e_crash => return .{ .done = false },
             .e_break => {
@@ -11586,6 +11631,21 @@ const DefiniteInitAnalyzer = struct {
         }
     }
 
+    /// Take the variables `state` has not initialized out of a closure's
+    /// captures: every lookup of one in the closure's body was reported and
+    /// replaced with a runtime error, so the body reads none of them.
+    fn dropUninitializedCaptures(self: *@This(), state: *const InitState, closure_idx: Expr.Idx) void {
+        const store = &self.can.env.store;
+        const captures = store.sliceCaptures(store.exprView(closure_idx).e_closure.decode().captures);
+        var kept: u32 = 0;
+        for (captures) |capture| {
+            if (state.isTrackedUninitialized(store.getCapture(capture).pattern_idx)) continue;
+            captures[kept] = capture;
+            kept += 1;
+        }
+        store.shrinkClosureCaptures(closure_idx, kept);
+    }
+
     fn reportUninitializedRead(self: *@This(), expr_idx: Expr.Idx, pattern_idx: Pattern.Idx) Allocator.Error!void {
         const ident = self.can.boundPatternIdent(pattern_idx) orelse return;
         const region = self.can.env.store.getExprRegion(expr_idx);
@@ -11596,6 +11656,13 @@ const DefiniteInitAnalyzer = struct {
     }
 };
 
+/// Record a declaration in a function body that has no implementation. It has
+/// no value, so no closure captures its pattern.
+fn recordBodylessLocalDef(self: *Self, def_idx: CIR.Def.Idx) std.mem.Allocator.Error!void {
+    _ = try self.env.bodyless_local_defs.append(self.env.gpa, def_idx);
+    try self.markUncapturedPattern(self.env.store.getDef(def_idx).pattern);
+}
+
 fn createBlockAnnoOnlyStatement(
     self: *Self,
     ident: Ident.Idx,
@@ -11605,7 +11672,7 @@ fn createBlockAnnoOnlyStatement(
     name_region: Region,
 ) std.mem.Allocator.Error!CanonicalizedStatement {
     const def_idx = try self.createAnnotationDef(ident, ident, name_region, type_anno_idx, .ordinary, where_clauses, region, null);
-    try self.env.store.addScratchDef(def_idx);
+    try self.recordBodylessLocalDef(def_idx);
 
     const def = self.env.store.getDef(def_idx);
     const stmt_idx = try self.env.addStatement(Statement{ .s_decl = .{
@@ -15885,7 +15952,7 @@ fn runExprKernel(
                 try self.scratch_free_vars.append(fv);
             }
             if (map2_callee == .local) {
-                if (!self.isGloballyResolvablePattern(map2_callee.local)) {
+                if (!self.isUncapturedPattern(map2_callee.local)) {
                     try self.scratch_free_vars.append(map2_callee.local);
                 }
             }
@@ -16352,7 +16419,7 @@ fn runExprKernel(
                 self.scratch_free_vars.clearFrom(state.body_free_vars_start);
                 for (guard_free_vars_copy) |fv| {
                     if (!self.scratch_bound_vars.containsFrom(state.branch_bound_vars_top, fv) and
-                        !self.isGloballyResolvablePattern(fv) and
+                        !self.isUncapturedPattern(fv) and
                         !self.isLocalFunctionPattern(fv))
                     {
                         try self.scratch_free_vars.append(fv);
@@ -16401,7 +16468,7 @@ fn runExprKernel(
                 self.scratch_free_vars.clearFrom(state.body_free_vars_start_after_guard);
                 for (body_free_vars_copy) |fv| {
                     if (!self.scratch_bound_vars.containsFrom(state.branch_bound_vars_top, fv) and
-                        !self.isGloballyResolvablePattern(fv) and
+                        !self.isUncapturedPattern(fv) and
                         !self.isLocalFunctionPattern(fv))
                     {
                         try self.scratch_free_vars.append(fv);
@@ -17741,42 +17808,7 @@ fn introduceStringPatternCapture(
         } });
     };
 
-    if (self.var_binder_position != null and self.bindsVar(ident_idx)) {
-        return try self.rejectVarBinder(ident_idx, self.parse_ir.tokens.resolve(token));
-    }
-
-    const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{
-        .ident = ident_idx,
-    } }, region);
-
-    switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
-        .success => try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable),
-        .shadowing_warning => |original_region| {
-            try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable);
-            try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
-                .ident = ident_idx,
-                .region = region,
-                .original_region = original_region,
-            } });
-        },
-        .top_level_var_error => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{
-                .invalid_top_level_statement = .{
-                    .stmt = try self.env.insertString("var"),
-                    .region = region,
-                },
-            });
-        },
-        .var_across_function_boundary => {
-            return try self.env.pushMalformed(Pattern.Idx, Diagnostic{ .ident_already_in_scope = .{
-                .ident = ident_idx,
-                .region = region,
-            } });
-        },
-        .var_reassigned_in_expect, .var_reassignment_ok => unreachable, // is_declaration is true, and these results require a non-declaration
-    }
-
-    return pattern_idx;
+    return try self.bindPatternName(ident_idx, self.parse_ir.tokens.resolve(token));
 }
 
 fn canonicalizeStringPattern(
@@ -17807,13 +17839,13 @@ fn canonicalizeStringPattern(
                 }
             },
             .capture => |capture| {
+                if (capture.unreachable_after_capture) {
+                    try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
+                        .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
+                    } });
+                    continue;
+                }
                 if (pending_capture) |pending| {
-                    if (current_text.items.len == 0) {
-                        try self.env.pushDiagnostic(Diagnostic{ .unreachable_string_pattern_capture = .{
-                            .region = self.parse_ir.tokenizedRegionToRegion(capture.region),
-                        } });
-                        continue;
-                    }
                     const delimiter = try self.env.insertString(current_text.items);
                     current_text.clearRetainingCapacity();
                     try steps.append(self.env.gpa, .{
@@ -22471,10 +22503,9 @@ pub fn scopeLookup(
     return Scope.LookupResult{ .not_found = {} };
 }
 
-/// Returns true when a pattern is globally resolvable. Such patterns are not
-/// closure captures.
-fn isGloballyResolvablePattern(self: *Self, pattern_idx: Pattern.Idx) bool {
-    return self.globally_resolvable_patterns.contains(pattern_idx);
+/// Whether no closure captures `pattern_idx` (`uncaptured_patterns`).
+fn isUncapturedPattern(self: *Self, pattern_idx: Pattern.Idx) bool {
+    return self.uncaptured_patterns.contains(pattern_idx);
 }
 
 fn isLocalFunctionPattern(self: *const Self, pattern_idx: Pattern.Idx) bool {

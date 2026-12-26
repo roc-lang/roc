@@ -3425,6 +3425,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
 }
 
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
+}
+
 /// Updates the body of an e_lambda expression.
 /// Used when the lambda was created with a placeholder body and needs to be updated
 /// after the actual body is canonicalized.
