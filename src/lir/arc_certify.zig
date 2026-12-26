@@ -7283,33 +7283,19 @@ const Certifier = struct {
             self.layouts.ownershipSlotCount(self.store.getLocal(arg).layout_idx);
         if (count == 0) return;
         try self.settleNegativeClaims(state);
-        var container = value;
-        var first: u32 = 0;
-        var steps: usize = 0;
-        while (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
-            steps += 1;
-            if (steps > self.values.items.len) return self.fail("struct view chain contained a cycle", .{});
-            first += view.first;
-            container = view.parent;
-        }
-        if (state.claimsOf(container).isEmpty()) return;
-        const required = try self.requiredClaims(container) orelse return;
-        if (try self.storedUnitsHeldElsewhere(state, container)) return;
-        const units: u32 = @intCast(@max(state.balanceOf(container), 1));
-        var slot = first;
-        while (slot < first + count) : (slot += 1) {
-            if (!required.contains(slot)) continue;
-            if (state.claimCount(container, slot) < units) continue;
-            const relative = slot - first;
+        const no_shell = self.store.getU32Span(.empty());
+        for (0..count) |index| {
+            const slot: u32 = @intCast(index);
             if (read_slots) |slots| {
-                if (relative < 64 and (slots & (@as(u64, 1) << @intCast(relative))) == 0) continue;
+                if (slot < 64 and (slots >> @intCast(slot)) & 1 == 0) continue;
             }
+            if (try self.slotsReadable(state, value, .{ .first = slot, .count = 1 }, no_shell)) continue;
             self.diag.context_local = arg;
             self.diag.context_proc = self.current_proc;
             self.diag.context_stmt = self.current_stmt;
             return self.fail(
                 "borrowed call position {d} may read slot {d} of local {d} after its stored unit was taken",
-                .{ position, relative, @backingInt(arg) },
+                .{ position, slot, @backingInt(arg) },
             );
         }
     }
@@ -7528,45 +7514,78 @@ const Certifier = struct {
         shell: anytype,
     ) CertifyError!bool {
         try self.settleNegativeClaims(state);
-        var container = read_container;
-        const read_fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[container].origin);
-        var range: SlotRange = if (read_fields) |fields| .{
-            .first = fields.slotBase(projection.first),
+        const fields = arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[read_container].origin);
+        return self.slotsReadable(state, read_container, if (fields) |product| .{
+            .first = product.slotBase(projection.first),
             .count = self.layouts.ownershipSlotCount(self.store.getLocal(target).layout_idx),
-        } else .{ .first = 0, .count = 1 };
+        } else .{ .first = 0, .count = 1 }, shell);
+    }
+
+    /// Whether a unit still holds each refcounted slot in `slots` of
+    /// `value`, except the ones `shell` names, counted from the range's
+    /// start: a view may copy slots already given away when its residual
+    /// shell names them.
+    ///
+    /// The unit is the value's own, or one of whatever the value was read out
+    /// of or borrows from. A borrowed product whose fields are raised one by
+    /// one (`supplyContainerUnit`) holds units of its own that miss slots its
+    /// lender still holds.
+    fn slotsReadable(self: *Certifier, state: *State, value: ValueId, slots: SlotRange, shell: anytype) CertifyError!bool {
+        var container = value;
+        var range = slots;
         var steps: usize = 0;
-        while (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
-            steps += 1;
+        while (true) : (steps += 1) {
             if (steps > self.values.items.len) return self.fail("struct view chain contained a cycle", .{});
-            range.first += view.first;
-            container = view.parent;
+            if (self.viewParent(state, container) orelse self.unionViewParent(state, container)) |view| {
+                range.first += view.first;
+                container = view.parent;
+                continue;
+            }
+            if (state.claimsOf(container).isEmpty()) return true;
+            if (try self.ownUnitsHold(state, container, range, shell)) return true;
+            const balance = state.balanceOf(container);
+            if (balance < 1 or state.conditionalConditionOf(container) != null) return false;
+            const info = self.values.items[container];
+            if (info.payload_source == no_value) {
+                if (info.always_live) return true;
+                for (info.lenders) |lender| if (!try self.valueIsLive(state, lender)) return false;
+                return info.lenders.len != 0;
+            }
+            if (balance == 1 and try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe)) return true;
+            if (info.payload_projection.isNone() or !try self.valueIsLive(state, info.payload_source)) return false;
+            container = info.payload_source;
+            if (arc_dismantle.ProductFields.of(self.store, self.layouts, self.values.items[container].origin)) |fields| {
+                range.first += fields.slotBase(info.payload_projection.first);
+            } else {
+                // A tag union holds its payload in one unit.
+                range = .{ .first = 0, .count = 1 };
+            }
         }
-        const claims = state.claimsOf(container);
-        if (claims.isEmpty()) return true;
-        const container_origin = self.values.items[container].origin;
-        const container_layout = self.layouts.getLayout(self.store.getLocal(container_origin).layout_idx);
-        // A field stays readable while one of the container's units still
-        // holds it. A claimed container keeps a conceptual unit even when
-        // its explicit balance is zero.
+    }
+
+    /// Whether one of `container`'s own units holds each refcounted slot in
+    /// `range` that `shell` does not name (`slotsReadable`). A claimed
+    /// container keeps a conceptual unit even when its explicit balance is
+    /// zero.
+    fn ownUnitsHold(self: *Certifier, state: *const State, container: ValueId, range: SlotRange, shell: anytype) CertifyError!bool {
+        const container_layout = self.layouts.getLayout(self.store.getLocal(self.values.items[container].origin).layout_idx);
         const units: u32 = @intCast(@max(state.balanceOf(container), 1));
-        const taken = switch (container_layout.tag) {
-            .struct_, .dynamic => blk: {
-                const required = try self.requiredClaims(container) orelse break :blk false;
+        switch (container_layout.tag) {
+            .struct_, .dynamic => {
+                const required = try self.requiredClaims(container) orelse return true;
                 var slot = range.first;
                 while (slot < range.first + range.count) : (slot += 1) {
                     if (!required.contains(slot)) continue;
                     if (state.claimCount(container, slot) < units) continue;
-                    // A view may copy slots already given away when its
-                    // residual shell names them.
                     var listed = false;
                     for (0..shell.len) |index| {
                         if (GuardedList.at(shell, index) == slot - range.first) listed = true;
                     }
-                    if (!listed) break :blk true;
+                    if (!listed) return false;
                 }
-                break :blk false;
+                return true;
             },
-            .tag_union => state.claimCount(container, 0) >= units,
+            .tag_union => return state.claimCount(container, 0) < units,
             .scalar,
             .box,
             .box_of_zst,
@@ -7577,26 +7596,8 @@ const Certifier = struct {
             .zst,
             .hole,
             .ptr,
-            => false,
-        };
-        return !taken or try self.storedUnitsHeldElsewhere(state, container);
-    }
-
-    /// Whether `container`'s stored units stay readable once its own units
-    /// have given them up, because something else holds them: the value it
-    /// was read out of, the values it borrows from, or its procedure's caller.
-    /// A borrowed product whose fields are raised one by one
-    /// (`supplyContainerUnit`) holds such units of its own.
-    fn storedUnitsHeldElsewhere(self: *Certifier, state: *State, container: ValueId) Allocator.Error!bool {
-        const balance = state.balanceOf(container);
-        if (balance < 1 or state.conditionalConditionOf(container) != null) return false;
-        const info = self.values.items[container];
-        if (info.payload_source != no_value) {
-            return balance == 1 and try self.parentUnit(state, container, null, try self.valueWalkScratch(), null, .observe);
+            => return true,
         }
-        if (info.always_live) return true;
-        for (info.lenders) |lender| if (!try self.valueIsLive(state, lender)) return false;
-        return info.lenders.len != 0;
     }
 
     fn validateResidualShellFields(

@@ -12890,10 +12890,9 @@ test "RC dying argument releases the fields its owning callee never reads before
 }
 
 /// `owns(t)` consumes the first two lists of its triple and never reads the
-/// third. Passes it a triple its caller borrows, from a list when `from_list`
-/// and otherwise from its own caller, and checks that only the two lists it
-/// reads are retained for it, and nothing else is.
-fn expectBorrowedTripleRaisesReadFields(from_list: bool) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+/// third. Passes it a triple its caller borrows from `lender`, and checks
+/// that only the two lists it reads are retained for it, and nothing else is.
+fn expectBorrowedTripleRaisesReadFields(lender: enum { list_item, field_of_list_item, parameter }) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const triple_layout = try f.layouts.putStructFields(&.{
@@ -12915,8 +12914,6 @@ fn expectBorrowedTripleRaisesReadFields(from_list: bool) (Allocator.Error || err
     const read_second = try f.assignRefField(second, param, 1, try f.assignI64(elem, 5, append_first));
     const owns = try f.addProc(&.{param}, try f.assignRefField(first, param, 0, read_second), f.pair_list);
 
-    const list = try f.local(try f.layouts.insertList(triple_layout));
-    const index = try f.local(.i64);
     const triple = try f.local(triple_layout);
     const result = try f.local(f.pair_list);
     const call = try f.store.addCFStmt(.{ .assign_call = .{
@@ -12925,32 +12922,43 @@ fn expectBorrowedTripleRaisesReadFields(from_list: bool) (Allocator.Error || err
         .args = try f.span(&.{triple}),
         .next = try f.ret(result),
     } }, .test_fixture);
-    if (from_list) {
+    if (lender == .parameter) {
+        _ = try f.addProc(&.{triple}, call, f.pair_list);
+    } else {
+        const wrapper_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = .str },
+            .{ .index = 1, .layout = triple_layout },
+        });
+        const item = if (lender == .list_item) triple else try f.local(wrapper_layout);
+        const list = try f.local(try f.layouts.insertList(if (lender == .list_item) triple_layout else wrapper_layout));
+        const index = try f.local(.i64);
         const get = try f.store.addCFStmt(.{ .assign_low_level = .{
-            .target = triple,
+            .target = item,
             .op = .list_get_unsafe,
             .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
             .args = try f.span(&.{ list, index }),
-            .next = call,
+            .next = if (lender == .list_item) call else try f.assignRefField(triple, item, 1, call),
         } }, .test_fixture);
         _ = try f.addProc(&.{list}, try f.assignI64(index, 0, get), f.pair_list);
-    } else {
-        _ = try f.addProc(&.{triple}, call, f.pair_list);
     }
     // The ownership certifier runs inside `run`: the second list is read out
     // of the triple after the first one was raised.
     try f.run();
 
     try testing.expectEqual(@as(usize, 0), f.countRc(triple, .incref));
-    if (from_list) try testing.expectEqual(@as(usize, 2), f.countIncrefs());
+    if (lender != .parameter) try testing.expectEqual(@as(usize, 2), f.countIncrefs());
 }
 
 test "RC a borrowed list item raises each field its owning callee reads" {
-    try expectBorrowedTripleRaisesReadFields(true);
+    try expectBorrowedTripleRaisesReadFields(.list_item);
+}
+
+test "RC a record read out of a borrowed list item raises each field its owning callee reads" {
+    try expectBorrowedTripleRaisesReadFields(.field_of_list_item);
 }
 
 test "RC a parameter raises each field its owning callee reads" {
-    try expectBorrowedTripleRaisesReadFields(false);
+    try expectBorrowedTripleRaisesReadFields(.parameter);
 }
 
 test "RC field takes apply to a record rebuilt on every loop iteration" {
