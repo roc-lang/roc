@@ -22063,13 +22063,24 @@ named by `LirProcSpec.erased_reuse_arg`, and consumes it exactly once
 (Destination-Passing Results and Allocation Reuse): the first dynamic
 closure the body packs repacks it when the worker's own closure is dynamic,
 a packing of the worker's own closed capture layout repacks it when that
-closure is closed, and otherwise ARC releases it. A worker's capture record is
-a view whose owner is that argument, so a packing that would repack the
-allocation while a later read of the captures is still to come retains it
-before the packing statement, and the runtime then packs afresh. The retain
-must precede the packing because the packing decides by the allocation's
-count whether to repack in place; a retain after it would let the packing
-overwrite the captures that later reads still view.
+closure is closed, and otherwise ARC releases it. A worker loads its capture
+record by an `erased_capture_load` whose owner is that argument, and reads each
+captured value as a field of the record. ARC decides whether the record owns
+what it holds ("Constraints Per Statement Form"). When the body consumes a
+captured value, the load takes the record into the worker's own storage, so a
+collection captured by a closure handed over unshared reaches the body
+unshared and is updated in place. A body that repacks the allocation or hands
+it on takes the record too: no value still to be read then holds the
+allocation shared where the packing decides, by its count, whether to repack
+it in place. Otherwise the record borrows the reuse argument, so a closure that
+only reads its captures counts no references however often it is called.
+
+A dynamic record or value that only borrows is not copied either. Once
+ownership is solved, ARC binds a dynamic capture record that borrows its owner
+as a `view` of the bytes in the callable's storage, and each dynamic captured
+value that borrows from its record as a view of the record's bytes
+(`Solution.viewBorrowedCaptures`). The borrow keeps those bytes in place, and
+`frame_alloc`, which backends size after ARC, reserves nothing for a view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
@@ -30698,26 +30709,28 @@ generates constraints per statement:
   recursive payload ownership.
   `erased_capture_load` is the same dead-lender read
   (`LowLevel.deadLenderArg`). An erased procedure reads its capture record
-  from the capture pointer once, at entry, and names its reuse argument as
-  the load's owner: the allocation holding the capture bytes whenever the
-  caller transferred it. When a worker needs ownership of a refcounted
-  record, ARC's `erased_capture_take` acquires the captures independently
-  of the allocation's lifetime. A dynamic capture record is read twice
-  (`dynamicCaptures`). Its leading words (its descriptor, its capacity, and
-  the table words its captures' descriptors compose from) own nothing and
+  from the capture pointer once, at entry, and names its reuse argument as the
+  load's owner: the allocation holding the capture bytes whenever the caller
+  transferred it. The record borrows that owner, at no refcount cost, while
+  nothing consumes the record or a value read through it (the merged-borrow
+  rule under Borrows Beyond One Lender). When a worker needs ownership of a
+  refcounted record, ARC's `erased_capture_take` acquires the captures
+  independently of the allocation's lifetime. A dynamic capture record is read
+  twice (`dynamicCaptures`). Its leading words (its descriptor, its capacity,
+  and the table words its captures' descriptors compose from) own nothing and
   size the frame region, so the entry chain first loads them as a closed
   record of words, which ARC borrows. Once the frame region is placed, the
-  whole record is loaded the same way as a closed one, into a `frame`
-  dynamic local whose product shape names its leading words and its
-  captures, so the worker's reads of its captures are field reads of an
-  owned record, which ARC turns into takes when the record dies there. Its
-  dynamic layout may hold refcounted data, so ARC selects the take for it
-  as for a refcounted closed layout, and the runtime's
-  `roc_desc_capture_load` retains it through its descriptor, which does
-  nothing for a record holding none. A take must otherwise be the only
-  read of the capture pointer, since on the unique path the record's bytes
-  no longer own the values they encode; the certifier admits the borrowed
-  load of words that own nothing beside it, which observes none of them.
+  whole record is loaded the same way as a closed one, into a `frame` dynamic
+  local whose product shape names its leading words and its captures, so the
+  worker's reads of its captures are field reads of the record, which ARC
+  turns into takes when an owned record dies there. Its dynamic layout may
+  hold refcounted data, so ARC selects the take for it as for a refcounted
+  closed layout, and the runtime's `roc_desc_capture_load` retains it through
+  its descriptor, which does nothing for a record holding none. A take must
+  otherwise be the only read of the capture pointer, since on the unique path
+  the record's bytes no longer own the values they encode; the certifier
+  admits the borrowed load of words that own nothing beside it, which observes
+  none of them.
   If the transfer is a unique heap allocation, its child units move directly
   to the body; only a reusable shell remains. The shell still owns any
   interpreter or hot-reload generation reference and must be repacked or
@@ -30803,12 +30816,12 @@ branches.
   immortal values). Every binding derived from a multi-anchor borrow
   inherits the whole anchor set.
 
-Borrowing a single-unit aggregate or a join parameter (a *merged borrow*) is
-an option, never an obligation, and the solver takes it only where it costs
-nothing. Owning one moves its sources' units into it, so a consumer can take
-the unit that a borrow would have to retain. A merged borrow is therefore
-demanded, and owned with a demand on each source exactly as before these
-rules, when:
+Borrowing a single-unit aggregate, an erased frame's capture record, or a join
+parameter (a *merged borrow*) is an option, never an obligation, and the solver
+takes it only where it costs nothing. Owning one moves its sources' units into
+it, so a consumer can take the unit that a borrow would have to retain. A
+merged borrow is therefore demanded, and owned with a demand on each source
+exactly as before these rules, when:
 
 - a demanded binding borrows through it, directly or through other borrowed
   bindings (a consumed value read out of the aggregate's payload, say);
@@ -30840,6 +30853,10 @@ rules, when:
   variant. The aggregate is then the lender of what borrows its unit, so one
   round of the solve asks the same question down the whole chain of nested
   aggregates;
+- it is a capture record and the frame consumes the reuse argument that lends
+  to it, repacking that allocation or handing it on: reads of a borrowed
+  record would hold the allocation shared there. A capture record's demand
+  takes no unit from its lender (`erased_capture_take`);
 - no lender qualifies, so it resolves owned anyway.
 
 A demand can flip a parameter to owned and so make another procedure's
@@ -34380,9 +34397,10 @@ place only when uniqueness permits) or decrefs it. This remains true for a
 runtime tag variant that does not contain a callable. A shared allocation takes
 the fresh allocation path and decrefs the transferred reference; uniqueness
 affects only whether allocation can be avoided, never the ownership contract.
-The procedure's one read of the capture bytes is an `erased_capture_load` at
-entry that names the reuse argument as its owner ("Constraints Per Statement
-Form"), so a repack or release of the transferred allocation follows it.
+The procedure's one read of the captured values is an `erased_capture_load`
+before the rest of its body that names the reuse argument as its owner
+("Constraints Per Statement Form"), so a repack or release of the transferred
+allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
 direct call of a local procedure, or of a top-level procedure this lowering

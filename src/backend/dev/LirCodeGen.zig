@@ -19693,17 +19693,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
         }
 
-        /// An erased worker's dynamic capture record loaded into its frame
-        /// storage, borrowed or taken (`roc_desc_capture_load`); the only
+        /// The load of an erased worker's dynamic capture record, the only
         /// low-level operation with a dynamic target and no element
-        /// descriptor.
+        /// descriptor: a `view` is the capture's bytes, and a record in frame
+        /// storage is borrowed or taken into it (`roc_desc_capture_load`).
         fn generateDynCaptureLoad(self: *Self, assign: anytype) Allocator.Error!void {
             if (assign.op != .erased_capture_load_borrowed and assign.op != .erased_capture_take) {
                 base.invariant("LIR/codegen invariant violated: {s} has a dynamic target", .{@tagName(assign.op)});
             }
             const take = assign.op == .erased_capture_take;
-            try self.spillAllVectorLocals();
             const args = self.store.getLocalSpan(assign.args);
+            if (self.localDyn(assign.target).?.storage == .view) {
+                if (take) base.invariant("LIR/codegen invariant violated: a view took a capture record", .{});
+                const address = try self.allocTempGeneral();
+                defer self.codegen.freeGeneral(address);
+                try self.emitLoad(widths.word_width, address, frame_ptr, try self.localSlot(GuardedList.at(args, 0)));
+                return self.bindComponentAddressIn(assign.target, address);
+            }
+            try self.spillAllVectorLocals();
             const dst = try self.dynTarget(assign.target);
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();

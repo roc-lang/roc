@@ -13812,9 +13812,10 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    /// An erased worker's dynamic capture record loaded into its frame
-    /// storage, borrowed or taken (`roc_desc_capture_load`); the only
-    /// low-level operation with a dynamic target and no element descriptor.
+    /// The load of an erased worker's dynamic capture record, the only
+    /// low-level operation with a dynamic target and no element descriptor:
+    /// a `view` is the capture's bytes, and a record in frame storage is
+    /// borrowed or taken into it (`roc_desc_capture_load`).
     fn emitDynCaptureLoad(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LowLevel, args_span: LocalSpan) Error!void {
         if (op != .erased_capture_load_borrowed and op != .erased_capture_take) {
             llvmInvariantFmt("{s} has a dynamic target", .{@tagName(op)});
@@ -13822,6 +13823,10 @@ pub const MonoLlvmCodeGen = struct {
         const take = op == .erased_capture_take;
         const args = self.store.getLocalSpan(args_span);
         try self.materializeLocalSpanIfDeferred(args);
+        if (self.localDyn(target).?.storage == .view) {
+            if (take) llvmInvariantFmt("a view took a capture record", .{});
+            return self.bindComponentAddress(target, try self.wordValue(GuardedList.at(args, 0)));
+        }
         const ptr_ty = try self.ptrType();
         // Generated code reserves no hot-reload header before an erased
         // callable's captures.

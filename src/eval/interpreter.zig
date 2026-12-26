@@ -2733,7 +2733,7 @@ pub const Interpreter = struct {
                         continue;
                     }
                     if (self.store.getLocal(assign.target).dyn != null) {
-                        try self.execDynCaptureLoad(frame, assign);
+                        try self.execDynCaptureLoad(frame, current, assign);
                         current = assign.next;
                         continue;
                     }
@@ -8675,8 +8675,9 @@ pub const Interpreter = struct {
 
     /// Load a dynamic capture record into a dynamic target. A take moves
     /// the record's references out of a unique owner, and otherwise retains
-    /// them through the record's descriptor; a borrowed load copies only.
-    fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, assign: anytype) Error!void {
+    /// them through the record's descriptor; a borrowed load binds a `view`
+    /// to the capture's bytes, or copies them.
+    fn execDynCaptureLoad(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, assign: anytype) Error!void {
         const args = self.store.getLocalSpan(assign.args);
         const capture_word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, GuardedList.at(args, 0)))).*;
         if (capture_word == 0) {
@@ -8690,7 +8691,7 @@ pub const Interpreter = struct {
             const owner = self.readBoxedDataPointer(try self.getLocalChecked(frame, GuardedList.at(args, 1)));
             if (!takeUniqueCapture(owner)) boxy.walk.captureIncref(capture, 1, &self.roc_ops);
         }
-        try self.writeDynLocal(frame, assign.target, capture);
+        try self.setComponentTarget(frame, stmt_id, assign.target, capture);
     }
 
     /// Place every `frame`-storage dynamic local of the running procedure in
