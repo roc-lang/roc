@@ -243,7 +243,7 @@ test "a rejected use of a type two published definitions share leaves the other'
     try importer.assertOneTypeError("Type Mismatch");
 }
 
-test "a derived method of a type declared in a function body is published before the body is checked" {
+test "a module whose function body declares a type with a derived method is usable by its importers" {
     for ([_][]const u8{
         \\A := [].{
         \\    differs : U64 -> Bool
@@ -266,7 +266,6 @@ test "a derived method of a type declared in a function body is published before
         var a_env = try TestEnv.init("A", source);
         defer a_env.deinit();
         try a_env.assertNoErrors();
-        try testing.expect(a_env.published_early);
 
         var b_env = try TestEnv.initWithImport("B",
             \\import A

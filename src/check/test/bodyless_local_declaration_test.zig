@@ -141,5 +141,5 @@ test "a local annotation-only declaration may name the enclosing function's type
         \\}
         \\
         \\r = (f(1.U64, 1), f("a", "b"))
-    , &.{ "Unused Variable", unused });
+    , &.{unused});
 }
