@@ -52963,6 +52963,11 @@ const DispatchDedupScratch = struct {
     retained_private: std.ArrayListUnmanaged(Var) = .empty,
     duplicate_private: std.ArrayListUnmanaged(Var) = .empty,
     merging: std.ArrayListUnmanaged(MergingRequirements) = .empty,
+    counterparts: std.ArrayListUnmanaged(Counterparts) = .empty,
+    counterpart_by_key: std.AutoHashMapUnmanaged(CounterpartKey, Var) = .empty,
+    /// How many requirements of one list have had each key, whose
+    /// `occurrence` is then zero.
+    counterpart_occurrences: std.AutoHashMapUnmanaged(CounterpartKey, u32) = .empty,
 
     /// Two requirements on one receiver are the same one when their callables
     /// are and either both use the method or both have one semantic origin.
@@ -52973,13 +52978,28 @@ const DispatchDedupScratch = struct {
         origin_flag: bool,
     };
 
-    /// The requirements that a private variable of each of two callables of
-    /// one shape carried before the callables were related.
+    /// A private variable of each of two callables of one shape, and the range
+    /// of `counterparts` that pairs the requirements they carried before the
+    /// callables were related.
     const MergingRequirements = struct {
         retained_var: Var,
         duplicate_var: Var,
-        retained: StaticDispatchConstraint.SafeList.Range,
-        duplicate: StaticDispatchConstraint.SafeList.Range,
+        counterparts_start: usize,
+        counterparts_end: usize,
+    };
+
+    /// The callables of a requirement on a private variable of one callable
+    /// and of the same requirement on the other's.
+    const Counterparts = struct { retained_fn_var: Var, duplicate_fn_var: Var };
+
+    /// What a requirement states apart from its callable, and how many before
+    /// it on its variable state the same.
+    const CounterpartKey = struct {
+        fn_name: Ident.Idx,
+        origin_tag: std.meta.Tag(StaticDispatchConstraint.Origin),
+        origin_flag: bool,
+        literal: ?StaticDispatchConstraint.LiteralKind,
+        occurrence: u32,
     };
 
     const SeenRequirement = struct {
@@ -53006,6 +53026,9 @@ const DispatchDedupScratch = struct {
         self.retained_private.deinit(gpa);
         self.duplicate_private.deinit(gpa);
         self.merging.deinit(gpa);
+        self.counterparts.deinit(gpa);
+        self.counterpart_by_key.deinit(gpa);
+        self.counterpart_occurrences.deinit(gpa);
     }
 
     fn clearRetainingCapacity(self: *DispatchDedupScratch) void {
@@ -53040,11 +53063,11 @@ fn recordDeduplicatedDispatchRelation(self: *Self, dropped_fn_var: Var, retained
 /// Callables of one shape are the same but for the names of their private
 /// variables, so each requirement a private variable of one carries has its
 /// counterpart on the other's. Joining two such variables gives the joined one
-/// both lists. Each pair of counterparts is related as well, which makes the
-/// second list repeat the first, and the joined variable keeps one of them:
+/// both lists. Each pair of counterparts is related as well, which makes one
+/// list repeat the other, and the joined variable keeps each requirement once:
 /// merging any number of callables of one shape leaves the requirements one of
-/// them had. Lists that are not counterparts of each other, or hold a literal's
-/// conversion or a requirement about an open row's value, stay joined.
+/// them had. Lists that are not counterparts of each other, or hold a
+/// requirement about an open row's value, stay joined.
 fn mergeEquivalentGeneralizedCallables(
     self: *Self,
     retained_fn_var: Var,
@@ -53055,6 +53078,7 @@ fn mergeEquivalentGeneralizedCallables(
     if (self.types.sameCallable(retained_fn_var, duplicate_fn_var)) return false;
     const merging = &scratch.merging;
     merging.clearRetainingCapacity();
+    scratch.counterparts.clearRetainingCapacity();
     scratch.retained_private.clearRetainingCapacity();
     scratch.duplicate_private.clearRetainingCapacity();
     try self.canonical_key_writer.appendPrivateIdentityVars(retained_fn_var, &scratch.anchors, &scratch.retained_private);
@@ -53065,12 +53089,16 @@ fn mergeEquivalentGeneralizedCallables(
             if (self.types.sameVariable(retained_var, duplicate_var)) continue;
             const retained = contentConstraintRange(self.types.resolveVar(retained_var).desc.content) orelse continue;
             const duplicate = contentConstraintRange(self.types.resolveVar(duplicate_var).desc.content) orelse continue;
-            if (!self.requirementsCorrespond(retained, duplicate)) continue;
+            const counterparts_start = scratch.counterparts.items.len;
+            if (!try self.appendCounterparts(scratch, retained, duplicate)) {
+                scratch.counterparts.shrinkRetainingCapacity(counterparts_start);
+                continue;
+            }
             try merging.append(self.gpa, .{
                 .retained_var = retained_var,
                 .duplicate_var = duplicate_var,
-                .retained = retained,
-                .duplicate = duplicate,
+                .counterparts_start = counterparts_start,
+                .counterparts_end = scratch.counterparts.items.len,
             });
         }
     }
@@ -53082,40 +53110,117 @@ fn mergeEquivalentGeneralizedCallables(
     // that one, and joins its counterpart when that requirement is related.
     pairs: for (merging.items) |pair| {
         if (!self.types.sameVariable(pair.retained_var, pair.duplicate_var)) continue;
-        for (0..pair.retained.len()) |offset| {
-            const retained = self.types.static_dispatch_constraints.items()[@backingInt(pair.retained.start) + offset].fn_var;
-            const duplicate = self.types.static_dispatch_constraints.items()[@backingInt(pair.duplicate.start) + offset].fn_var;
-            if (self.types.sameCallable(retained, duplicate)) continue;
-            if (!try self.unifyEquivalentGeneralizedCallables(retained, duplicate, env)) continue :pairs;
+        for (scratch.counterparts.items[pair.counterparts_start..pair.counterparts_end]) |counterparts| {
+            if (self.types.sameCallable(counterparts.retained_fn_var, counterparts.duplicate_fn_var)) continue;
+            if (!try self.unifyEquivalentGeneralizedCallables(counterparts.retained_fn_var, counterparts.duplicate_fn_var, env)) continue :pairs;
         }
-        const joined = self.types.resolveVar(pair.retained_var);
-        const flex = switch (joined.desc.content) {
-            .flex => |flex| flex,
-            .rigid, .alias, .structure, .field_presence, .err => continue,
-        };
-        if (flex.constraints.len() != pair.retained.len() + pair.duplicate.len()) continue;
-        for (self.types.sliceStaticDispatchConstraints(pair.retained), self.types.sliceStaticDispatchConstraints(pair.duplicate)) |retained, duplicate| {
-            try self.recordDeduplicatedDispatchRelation(duplicate.fn_var, retained.fn_var);
-        }
-        try self.types.setVarContent(joined.var_, .{ .flex = flex.withConstraints(pair.retained) });
+        try self.keepEachRequirementOnce(pair.retained_var, scratch);
     }
     return true;
 }
 
-/// Whether each requirement of one list states what the one at its position in
-/// the other does, about its own callable.
-fn requirementsCorrespond(
-    self: *const Self,
-    a_range: StaticDispatchConstraint.SafeList.Range,
-    b_range: StaticDispatchConstraint.SafeList.Range,
-) bool {
-    if (a_range.len() == 0 or a_range.len() != b_range.len()) return false;
-    for (self.types.sliceStaticDispatchConstraints(a_range), self.types.sliceStaticDispatchConstraints(b_range)) |a, b| {
-        if (!a.fn_name.eql(b.fn_name) or
-            a.origin == .from_literal or b.origin == .from_literal or
-            a.receiver == .open_row_value or b.receiver == .open_row_value or
-            std.meta.activeTag(a.origin) != std.meta.activeTag(b.origin) or
-            dispatchConstraintOriginFlag(a.origin) != dispatchConstraintOriginFlag(b.origin)) return false;
+/// Pair each requirement of one private variable with the one on another that
+/// states the same, in `scratch.counterparts`. Returns whether every
+/// requirement of both lists has a counterpart.
+fn appendCounterparts(
+    self: *Self,
+    scratch: *DispatchDedupScratch,
+    retained: StaticDispatchConstraint.SafeList.Range,
+    duplicate: StaticDispatchConstraint.SafeList.Range,
+) Allocator.Error!bool {
+    if (retained.len() == 0 or retained.len() != duplicate.len()) return false;
+    if (builtin.is_test) self.test_deduplication_visits += retained.len();
+    scratch.counterpart_by_key.clearRetainingCapacity();
+    scratch.counterpart_occurrences.clearRetainingCapacity();
+    for (self.types.sliceStaticDispatchConstraints(retained)) |constraint| {
+        const key = try self.counterpartKey(scratch, constraint) orelse return false;
+        try scratch.counterpart_by_key.putNoClobber(self.gpa, key, constraint.fn_var);
+    }
+    scratch.counterpart_occurrences.clearRetainingCapacity();
+    for (self.types.sliceStaticDispatchConstraints(duplicate)) |constraint| {
+        const key = try self.counterpartKey(scratch, constraint) orelse return false;
+        try scratch.counterparts.append(self.gpa, .{
+            .retained_fn_var = scratch.counterpart_by_key.get(key) orelse return false,
+            .duplicate_fn_var = constraint.fn_var,
+        });
+    }
+    return true;
+}
+
+/// The key of the next requirement of a list whose earlier ones
+/// `scratch.counterpart_occurrences` counts, or null when it is about an open
+/// row's value.
+fn counterpartKey(self: *Self, scratch: *DispatchDedupScratch, constraint: StaticDispatchConstraint) Allocator.Error!?DispatchDedupScratch.CounterpartKey {
+    if (constraint.receiver == .open_row_value) return null;
+    var key: DispatchDedupScratch.CounterpartKey = .{
+        .fn_name = constraint.fn_name,
+        .origin_tag = std.meta.activeTag(constraint.origin),
+        .origin_flag = dispatchConstraintOriginFlag(constraint.origin),
+        .literal = constraint.origin.literalKind(),
+        .occurrence = 0,
+    };
+    const occurrences = try scratch.counterpart_occurrences.getOrPutValue(self.gpa, key, 0);
+    key.occurrence = occurrences.value_ptr.*;
+    occurrences.value_ptr.* += 1;
+    return key;
+}
+
+/// Drop each requirement on `var_`, a variable two lists of counterparts were
+/// joined on, that repeats an earlier one: the same callable for the same
+/// reason and, for an interpolation, the same parts. Joining two variables
+/// joins their numeral or quote conversions itself.
+fn keepEachRequirementOnce(self: *Self, var_: Var, scratch: *DispatchDedupScratch) Allocator.Error!void {
+    const joined = self.types.resolveVar(var_);
+    const flex = switch (joined.desc.content) {
+        .flex => |flex| flex,
+        .rigid, .alias, .structure, .field_presence, .err => return,
+    };
+    const retained_constraints = &scratch.retained_constraints;
+    retained_constraints.clearRetainingCapacity();
+    scratch.retained_by_callable.clearRetainingCapacity();
+    const constraints = self.types.sliceStaticDispatchConstraints(flex.constraints);
+    for (constraints) |constraint| {
+        switch (constraint.origin) {
+            .from_literal => |literal| switch (literal) {
+                .numeral, .quote => {
+                    try retained_constraints.append(self.gpa, constraint);
+                    continue;
+                },
+                .interpolation => {},
+            },
+            .desugared_binop, .desugared_unaryop, .method_call, .where_clause => {},
+        }
+        const entry = try scratch.retained_by_callable.getOrPut(self.gpa, .{
+            .fn_root = self.types.resolveVar(constraint.fn_var).var_,
+            .fn_name = constraint.fn_name,
+            .origin_tag = std.meta.activeTag(constraint.origin),
+            .origin_flag = dispatchConstraintOriginFlag(constraint.origin),
+        });
+        if (entry.found_existing) {
+            const retained = retained_constraints.items[entry.value_ptr.*];
+            if (constraint.receiver == .holder and retained.receiver == .holder and self.sameInterpolatedParts(retained, constraint)) {
+                try self.recordDeduplicatedDispatchRelation(constraint.fn_var, retained.fn_var);
+                continue;
+            }
+        } else entry.value_ptr.* = @intCast(retained_constraints.items.len);
+        try retained_constraints.append(self.gpa, constraint);
+    }
+    if (retained_constraints.items.len == constraints.len) return;
+    const kept = try self.types.appendStaticDispatchConstraints(retained_constraints.items);
+    try self.types.setVarContent(joined.var_, .{ .flex = flex.withConstraints(kept) });
+}
+
+/// Whether two requirements interpolate parts of the same types, as two that
+/// interpolate nothing do.
+fn sameInterpolatedParts(self: *const Self, a: StaticDispatchConstraint, b: StaticDispatchConstraint) bool {
+    const a_idx = a.interpolationIdx();
+    const b_idx = b.interpolationIdx();
+    if (a_idx == .none or b_idx == .none) return a_idx == b_idx;
+    const a_parts = self.types.sliceInterpolationParts(self.types.getInterpolationMetadata(a_idx).interpolated_parts);
+    const b_parts = self.types.sliceInterpolationParts(self.types.getInterpolationMetadata(b_idx).interpolated_parts);
+    if (a_parts.len != b_parts.len) return false;
+    for (a_parts, b_parts) |a_part, b_part| {
+        if (!self.types.sameVariable(a_part.var_, b_part.var_)) return false;
     }
     return true;
 }

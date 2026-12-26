@@ -366,6 +366,31 @@ const Shape = enum {
     interpolating_functions,
     /// The same functions, each called by the one around them.
     called_interpolating_functions,
+    /// Functions nested in one that each compare a method result on its
+    /// parameter with a string literal.
+    quote_result_functions,
+    /// The same functions, each called by the one around them.
+    called_quote_result_functions,
+    /// Functions nested in one that each compare a method result on its
+    /// parameter with a number literal.
+    numeral_result_functions,
+    /// The same functions, each called by the one around them.
+    called_numeral_result_functions,
+    /// Functions nested in one that each compare a method result on its
+    /// parameter with an interpolation.
+    interpolation_result_functions,
+    /// The same functions, each called by the one around them.
+    called_interpolation_result_functions,
+    /// Functions nested in one that each compare a method result on its
+    /// parameter with an interpolation of another method result.
+    method_part_result_functions,
+    /// The same functions, each called by the one around them.
+    called_method_part_result_functions,
+    /// Functions nested in one that each compare its parameter with an
+    /// interpolation, and a method result on it with a string literal.
+    two_literal_functions,
+    /// The same functions, each called by the one around them.
+    called_two_literal_functions,
     /// Functions that each have a parameter, a function nested in them that
     /// matches a method result on it, and one nested in that calling it.
     own_nested_functions,
@@ -417,7 +442,7 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         .shared_result => try w.writeAll("shared = str.to_utf8().get(0)\n\n"),
         .uses => try w.writeAll("f = |i| match str.to_utf8().get(i) { Ok(x) => x, Err(_) => 0 }\n\n"),
         .one_function, .local_strings => try w.writeAll("f = |i| {\n"),
-        .parameter, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .interpolating_functions, .called_interpolating_functions => try w.writeAll("f = |str, i| {\n"),
+        .parameter, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => try w.writeAll("f = |str, i| {\n"),
         .two_parameter_functions, .called_two_parameter_functions => try w.writeAll("f = |str, i, k| {\n"),
         .nested_functions, .called_functions => try w.writeAll("f = |i| {\n    str = \"12\"\n"),
         .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .decided_strings => {},
@@ -437,6 +462,16 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
             .called_two_parameter_functions => try w.print("    f{d} = |_| match str.to_utf8().get(k + 1) {{ Ok(_) => i + 1, Err(_) => i }}\n", .{i}),
             .interpolating_functions => try w.print("    _f{d} = |part| str == \"a${{part}}b\"\n", .{i}),
             .called_interpolating_functions => try w.print("    f{d} = |part| str == \"a${{part}}b\"\n", .{i}),
+            .quote_result_functions => try w.print("    _f{d} = |part| str.concat(part) == \"ab\"\n", .{i}),
+            .called_quote_result_functions => try w.print("    f{d} = |part| str.concat(part) == \"ab\"\n", .{i}),
+            .numeral_result_functions => try w.print("    _f{d} = |part| str.plus(part) == 3\n", .{i}),
+            .called_numeral_result_functions => try w.print("    f{d} = |part| str.plus(part) == 3\n", .{i}),
+            .interpolation_result_functions => try w.print("    _f{d} = |part| str.concat(part) == \"a${{part}}\"\n", .{i}),
+            .called_interpolation_result_functions => try w.print("    f{d} = |part| str.concat(part) == \"a${{part}}\"\n", .{i}),
+            .method_part_result_functions => try w.print("    _f{d} = |part| str.concat(part) == \"a${{part.trim()}}\"\n", .{i}),
+            .called_method_part_result_functions => try w.print("    f{d} = |part| str.concat(part) == \"a${{part.trim()}}\"\n", .{i}),
+            .two_literal_functions => try w.print("    _f{d} = |part| str == \"a${{part}}b\" and str.concat(part) == \"ab\"\n", .{i}),
+            .called_two_literal_functions => try w.print("    f{d} = |part| str == \"a${{part}}b\" and str.concat(part) == \"ab\"\n", .{i}),
             .own_nested_functions => try w.print(
                 \\f{d} = |str, i| {{
                 \\    g = |j| {{
@@ -457,15 +492,15 @@ fn workOf(shape: Shape, count: usize) TestEnv.TestEnvError!Work {
         }
         switch (shape) {
             .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .shared_result => try w.writeAll(" { Ok(x) => x, Err(_) => 0 }\n"),
-            .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions => {},
+            .own_nested_functions, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => {},
         }
         switch (shape) {
-            .called_functions, .called_parameter_functions, .called_outer_index_functions, .called_two_parameter_functions, .called_interpolating_functions => try w.print("    _a{d} = f{d}(i)\n", .{ i, i }),
-            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .outer_index_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .two_parameter_functions, .interpolating_functions => {},
+            .called_functions, .called_parameter_functions, .called_outer_index_functions, .called_two_parameter_functions, .called_interpolating_functions, .called_quote_result_functions, .called_numeral_result_functions, .called_interpolation_result_functions, .called_method_part_result_functions, .called_two_literal_functions => try w.print("    _a{d} = f{d}(i)\n", .{ i, i }),
+            .shared_string, .own_strings, .earlier_strings, .one_function, .parameter, .local_strings, .nested_functions, .parameter_functions, .outer_index_functions, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings, .two_parameter_functions, .interpolating_functions, .quote_result_functions, .numeral_result_functions, .interpolation_result_functions, .method_part_result_functions, .two_literal_functions => {},
         }
     }
     switch (shape) {
-        .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions => try w.writeAll("    i\n}\n"),
+        .one_function, .parameter, .local_strings, .nested_functions, .called_functions, .parameter_functions, .called_parameter_functions, .outer_index_functions, .called_outer_index_functions, .two_parameter_functions, .called_two_parameter_functions, .interpolating_functions, .called_interpolating_functions, .quote_result_functions, .called_quote_result_functions, .numeral_result_functions, .called_numeral_result_functions, .interpolation_result_functions, .called_interpolation_result_functions, .method_part_result_functions, .called_method_part_result_functions, .two_literal_functions, .called_two_literal_functions => try w.writeAll("    i\n}\n"),
         .shared_string, .own_strings, .earlier_strings, .own_nested_functions, .shared_result, .returned_results, .returned_strings, .returned_strings_and_literals, .returned_strings_and_nested, .uses, .decided_strings => {},
     }
 

@@ -20815,12 +20815,17 @@ Other solved-graph mutations:
   probe before the receiver's constraint list is rewritten without it; a probe
   that cannot establish the pair rolls back and keeps both. Callables of one
   shape differ only in their private variables, so a requirement on one's
-  private variable has a counterpart at the same position on the other's. The
-  counterparts are unified the same way, and the variable the two become keeps
-  one of the two lists, so a merged callable has the requirements one of its
-  sources had. Lists that are not counterparts, or that hold a literal's
-  conversion or a requirement about an open row's value, stay joined. Only a receiver the
-  scheme quantifies carries its evidence parameters. The requirements attached
+  private variable has a counterpart on the other's: the one that states the
+  same method, origin and kind of literal, in the same turn among those that
+  do. The counterparts are unified the same way, and the variable the two
+  become keeps each requirement once, so a merged callable has the
+  requirements one of its sources had. A requirement repeats another when it
+  has the same callable and origin and, for an interpolated string, its parts
+  are the same variables; every dropped one is journaled against the one that
+  stays. Unification itself keeps one conversion of a number or string literal
+  on a variable. Lists that are not counterparts, or that hold a requirement
+  about an open row's value, stay joined. Only a receiver the scheme quantifies
+  carries its evidence parameters. The requirements attached
   to a receiver of an enclosing scope are those of every definition that uses
   it, so they are left alone whether or not the scheme's type mentions the
   receiver; the scheme's own requirements on it are in its requirement list,

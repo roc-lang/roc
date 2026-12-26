@@ -141,3 +141,38 @@ enclosing_captured = |x, n| {
 }
 
 expect enclosing_captured("a", 2.U64) == "a"
+
+compared_strings = |r, s| {
+	a = |p| r.concat(p) == "ab"
+	b = |p| r.concat(p) == "ac"
+	c = |p| r.concat(p) == "a${p}"
+	d = |p| r.concat(p) == "a${s}"
+	e = |p| r.concat(p) == "a${p.trim()}"
+	f = |p| r.concat(p) == "${s}${p}"
+	g = |p| r == "a" and r.concat(p) == "a${p}" and r.concat(p) == "ab"
+	[a("b"), b("b"), c("b"), d("b"), e(" b"), e("b"), f("b"), g("b"), g("c")]
+}
+
+expect compared_strings("a", "b") == [Bool.True, Bool.False, Bool.True, Bool.True, Bool.False, Bool.True, Bool.False, Bool.True, Bool.False]
+expect compared_strings("c", "c") == [Bool.False, Bool.False, Bool.False, Bool.False, Bool.False, Bool.False, Bool.True, Bool.False, Bool.False]
+
+unused_comparisons = |r, s| {
+	_a = |p| r.concat(p) == "ab"
+	_b = |p| r.concat(p) == "ac"
+	_c = |p| r.concat(p) == "a${p}"
+	_d = |p| r.concat(p) == "a${s}"
+	_e = |p| r.concat(p) == "a${p.trim()}"
+	r.concat(s)
+}
+
+expect unused_comparisons("a", "b") == "ab"
+
+compared_numbers = |r| {
+	a = |p| r.plus(p) == 3
+	b = |p| r.plus(p) == 4
+	c = |p| r.plus(p) == 3 or r.plus(p) == 4
+	[a(1), b(1), c(1), a(2), b(2), c(2)]
+}
+
+expect compared_numbers(2.U8) == [Bool.True, Bool.False, Bool.True, Bool.False, Bool.True, Bool.True]
+expect compared_numbers(1.5) == [Bool.False, Bool.False, Bool.False, Bool.False, Bool.False, Bool.False]
