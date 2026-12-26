@@ -445,6 +445,11 @@ const DemandAnalyzer = struct {
     /// out.
     foreign: ?ForeignCallees = null,
     scheme_use_by_node: collections.DenseMap(CIR.Node.Idx, u32),
+    /// The fresh copy the scheme use at `translated_node` makes of each
+    /// variable of the scheme it uses, by the variable's class. A call
+    /// translates each of its callee's requirements in turn.
+    fresh_by_class: std.AutoArrayHashMapUnmanaged(Var, Var) = .empty,
+    translated_node: ?CIR.Node.Idx = null,
     /// The `iter` and `next` dispatch callables of each `for` loop, by node.
     for_loop_dispatch: std.AutoHashMapUnmanaged(u32, [2]Var) = .{},
     summaries: collections.DenseMap(CIR.Expr.Idx, DemandSummary),
@@ -588,6 +593,7 @@ const DemandAnalyzer = struct {
         while (intro_iter.next()) |roots| roots.deinit(self.allocator);
         self.dispatch_by_intro.deinit(self.allocator);
         self.scheme_use_by_node.deinit();
+        self.fresh_by_class.deinit(self.allocator);
         self.active_lambdas.deinit();
         self.summary_lambdas.deinit();
         self.walked_value_lambdas.deinit(self.allocator);
@@ -1808,7 +1814,7 @@ const DemandAnalyzer = struct {
         demand_node: ?CIR.Node.Idx,
     ) std.mem.Allocator.Error!DispatchTarget {
         const fn_var = if (demand_node) |node|
-            self.translateDispatchRequirement(source_fn_var, node)
+            try self.translateDispatchRequirement(source_fn_var, node)
         else
             source_fn_var;
         const fn_root = self.cir.types.resolveVar(fn_var).var_;
@@ -1847,20 +1853,24 @@ const DemandAnalyzer = struct {
     }
 
     fn translateDispatchRequirement(
-        self: *const DemandAnalyzer,
+        self: *DemandAnalyzer,
         fn_var: Var,
         demand_node: CIR.Node.Idx,
-    ) Var {
+    ) std.mem.Allocator.Error!Var {
         const record_index = self.scheme_use_by_node.get(demand_node) orelse return fn_var;
-        const record = self.cir.scheme_uses.items()[record_index];
-        const pairs = self.cir.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
-        const old_root = self.cir.types.resolveVar(fn_var).var_;
-        for (pairs) |pair| {
-            if (self.cir.types.resolveVar(@fromBackingInt(@intCast(pair.old_var))).var_ == old_root) {
-                return @fromBackingInt(@intCast(pair.fresh_var));
+        if (self.translated_node != demand_node) {
+            const record = self.cir.scheme_uses.items()[record_index];
+            const pairs = self.cir.scheme_use_pairs.items()[record.pairs_start .. record.pairs_start + record.pairs_len];
+            self.translated_node = null;
+            self.fresh_by_class.clearRetainingCapacity();
+            try self.fresh_by_class.ensureTotalCapacity(self.allocator, pairs.len);
+            for (pairs) |pair| {
+                const entry = self.fresh_by_class.getOrPutAssumeCapacity(self.cir.types.resolveVar(@fromBackingInt(@intCast(pair.old_var))).var_);
+                if (!entry.found_existing) entry.value_ptr.* = @fromBackingInt(@intCast(pair.fresh_var));
             }
+            self.translated_node = demand_node;
         }
-        return fn_var;
+        return self.fresh_by_class.get(self.cir.types.resolveVar(fn_var).var_) orelse fn_var;
     }
 
     fn callArgForPattern(

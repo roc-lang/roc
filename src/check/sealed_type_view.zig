@@ -106,7 +106,35 @@ pub const SealedVarFacts = packed struct(u8) {
     /// tag tail a scheme quantified (`SealedTypeView.uncommittedTagTail`).
     /// Marked, and meaningful, together with `identity_variables`.
     uncommitted_tag_tail: bool = false,
-    _padding: u3 = 0,
+    /// What the requirements of this flex or rigid class representative
+    /// decide about its defaults, read from its whole requirement list when
+    /// publication first reaches it.
+    requirement_defaults: RequirementDefaults = .{},
+
+    const RequirementDefaults = packed struct(u3) {
+        numeric: enum(u2) { none, dec, str } = .none,
+        row_default_discharges: bool = false,
+
+        fn of(env: *const ModuleEnv, constraints: types.StaticDispatchConstraint.SafeList.Range) RequirementDefaults {
+            const phase = checked_artifact.numericDefaultPhaseForConstraints(env, constraints);
+            return .{
+                .numeric = if (phase) |default| switch (default) {
+                    .mono_specialization => .dec,
+                    .mono_specialization_str => .str,
+                    .checking_finalized => invariant("a requirement list gave a variable a default checking applied", .{}),
+                } else .none,
+                .row_default_discharges = checked_artifact.rowDefaultDischargesConstraints(env, constraints),
+            };
+        }
+
+        fn numericDefaultPhase(self: RequirementDefaults) ?checked_artifact.NumericDefaultPhase {
+            return switch (self.numeric) {
+                .none => null,
+                .dec => .mono_specialization,
+                .str => .mono_specialization_str,
+            };
+        }
+    };
 
     /// Add what a child's type reaches to what this type reaches. Returns
     /// whether that was anything new.
@@ -375,14 +403,14 @@ pub const SealedTypeView = struct {
             } },
             .flex => {
                 const flex = type_store.flexAt(desc_idx);
-                const variable_facts = checked_artifact.flexVariableFacts(env, flex, flags.bounded_row_ext);
+                const defaults = self.requirementDefaults(var_, flex.constraints);
                 return .{ .flex = .{
                     .name = if (flex.name) |name| checked_artifact.checkedVariableNameText(env, name) else null,
                     .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(flex.constraints), .names = self.sealedNames() } },
-                    .numeric_default_phase = variable_facts.numeric_default_phase,
-                    .row_default = self.rowDefault(var_, .{ .flex = flex }),
-                    .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
-                    .row_tail = if (variable_facts.bounded_row_ext)
+                    .numeric_default_phase = defaults.numericDefaultPhase(),
+                    .row_default = self.rowDefault(var_, .{ .flex = flex }, defaults.row_default_discharges),
+                    .row_default_discharges_constraints = defaults.row_default_discharges,
+                    .row_tail = if (flags.bounded_row_ext)
                         .bounded
                     else if (flags.uncommitted_record_tail)
                         .uncommitted_record
@@ -392,15 +420,18 @@ pub const SealedTypeView = struct {
             },
             .rigid => {
                 const rigid = type_store.rigidAt(desc_idx);
-                const variable_facts = checked_artifact.rigidVariableFacts(env, rigid);
-                return .{ .rigid = .{
-                    .name = checked_artifact.checkedVariableNameText(env, rigid.name),
-                    .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .names = self.sealedNames() } },
-                    .numeric_default_phase = variable_facts.numeric_default_phase,
-                    .row_default = self.rowDefault(var_, .{ .rigid = rigid }),
-                    .row_default_discharges_constraints = variable_facts.row_default_discharges_constraints,
-                    .row_tail = if (variable_facts.bounded_row_ext) .bounded else .ordinary,
-                } };
+                const defaults = self.requirementDefaults(var_, rigid.constraints);
+                return .{
+                    .rigid = .{
+                        .name = checked_artifact.checkedVariableNameText(env, rigid.name),
+                        .constraints = .{ .sealed = .{ .constraints = type_store.sliceStaticDispatchConstraints(rigid.constraints), .names = self.sealedNames() } },
+                        .numeric_default_phase = defaults.numericDefaultPhase(),
+                        .row_default = self.rowDefault(var_, .{ .rigid = rigid }, false),
+                        .row_default_discharges_constraints = defaults.row_default_discharges,
+                        // Only an implicitly opened flex row is bounded.
+                        .row_tail = .ordinary,
+                    },
+                };
             },
             .alias => {
                 const alias = type_store.aliasAt(desc_idx);
@@ -471,12 +502,23 @@ pub const SealedTypeView = struct {
     /// from the row-tail positions publication reached it through. A
     /// variable required to be a record row is one wherever it is reached,
     /// such as a nominal type's argument for a formal its backing extends a
-    /// record with.
-    fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content) ?RowDefault {
+    /// record with. `flex_constraints_discharged` is a flex variable's
+    /// `RequirementDefaults.row_default_discharges`.
+    fn rowDefault(self: SealedTypeView, var_: Var, content: types.Content, flex_constraints_discharged: bool) ?RowDefault {
         const var_facts = self.facts(var_);
         const record_row = var_facts.record_tail or self.env.types.resolveVarWord(var_).word.requiresRecordRow();
         const candidate: ?RowDefault = if (record_row) .empty_record else if (var_facts.tag_tail) .empty_tag_union else null;
-        return checked_artifact.checkedRowDefaultForContent(self.env, content, candidate);
+        return checked_artifact.checkedTypeVariableRowDefault(content, candidate, flex_constraints_discharged);
+    }
+
+    /// What the requirements `constraints` of the variable `var_` decide
+    /// about its defaults.
+    fn requirementDefaults(self: SealedTypeView, var_: Var, constraints: types.StaticDispatchConstraint.SafeList.Range) SealedVarFacts.RequirementDefaults {
+        const defaults = self.facts(var_).requirement_defaults;
+        if (std.debug.runtime_safety and !std.meta.eql(defaults, SealedVarFacts.RequirementDefaults.of(self.env, constraints))) {
+            invariant("checked type {d}'s recorded defaults disagreed with its requirements", .{@backingInt(var_)});
+        }
+        return defaults;
     }
 };
 
@@ -685,6 +727,12 @@ fn markReachingFacts(allocator: Allocator, env: *const ModuleEnv, var_facts: []S
     var lister = IdentityEdgeLister{ .allocator = allocator, .env = env, .var_facts = var_facts, .scratch = scratch };
     for (reached, 0..) |var_, position| {
         lister.parent = @intCast(position);
+        const constraints: ?types.StaticDispatchConstraint.SafeList.Range = switch (env.types.kindOf(var_)) {
+            .flex => env.types.flexAt(env.types.resolveDescIdx(var_)).constraints,
+            .rigid => env.types.rigidAt(env.types.resolveDescIdx(var_)).constraints,
+            .err, .field_presence, .alias, .empty_record, .record, .tuple, .nominal_type, .fn_pure, .fn_unbound, .fn_effectful, .empty_tag_union, .tag_union => null,
+        };
+        if (constraints) |range| var_facts[@backingInt(var_)].requirement_defaults = .of(env, range);
         lister.reached = switch (env.types.kindOf(var_)) {
             .flex, .rigid => .{ .identity_variables = true },
             .empty_tag_union => .{ .uncommitted_tag_tail = isUncommittedTagTail(env, var_) },

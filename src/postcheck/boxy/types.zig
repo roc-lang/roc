@@ -525,6 +525,9 @@ pub const LazySubstitution = struct {
     module: ModuleIndex,
     vars: []const checked.CheckedTypeId,
     actuals: []const checked.CheckedTypeId,
+    /// The positions of a list that `vars` starts, when its owner built them
+    /// (`Env.positions`).
+    positions: ?*const VarPositions = null,
     source_module: ModuleIndex,
     source: Env,
     lexical: Env,
@@ -551,11 +554,25 @@ pub const LazySubstitution = struct {
         return .{ .module = module, .vars = &.{}, .bound = &.{}, .lazy_substitution = frame };
     }
 
+    /// Read this environment's own substitution through `positions`, those of
+    /// a list its variables start.
+    pub fn usePositions(env: Env, positions: *const VarPositions) void {
+        const frame = env.lazy_substitution orelse return;
+        std.debug.assert(positions.vars.ptr == frame.vars.ptr and positions.vars.len >= frame.vars.len);
+        frame.positions = positions;
+    }
+
+    fn position(frame: *const LazySubstitution, ty: checked.CheckedTypeId) ?usize {
+        const positions = frame.positions orelse return std.mem.findScalar(checked.CheckedTypeId, frame.vars, ty);
+        const index = positions.get(ty) orelse return null;
+        return if (index < frame.vars.len) index else null;
+    }
+
     fn binding(converter: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, original: Env) ?struct { source: Source, descend: bool = false } {
         var env = original;
         while (env.lazy_substitution) |frame| {
             if (module == frame.module) {
-                if (std.mem.findScalar(checked.CheckedTypeId, frame.vars, ty)) |index| {
+                if (frame.position(ty)) |index| {
                     const actual = frame.actuals[index];
                     return .{ .source = .{ .query = .{ .module = frame.source_module, .ty = actual, .env = frame.source } } };
                 }

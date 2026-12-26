@@ -5971,6 +5971,7 @@ pub const Builder = struct {
         const arena = self.program.arena.allocator();
         const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
         const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} });
+        if (variables.len != 0) types.LazySubstitution.usePositions(env, (try self.program.scopeEnv(callee)).positions.?);
         var requirements = self.ownScopeRequirements(callee, &.{});
         requirements.env = env;
         var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);

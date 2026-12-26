@@ -9635,6 +9635,7 @@ fn checkedTypeIdentityChildren(children: anytype, payload: CheckedTypePayload) A
 /// each formal stands for its actual. It keeps each cloned source root's
 /// image, so a root reached again reuses it.
 pub const CheckedTypeSubstitution = struct {
+    const Enclosing = struct { variables: *SchemeVariables, key: SchemeScopeKey };
     const TagLocation = struct { row: CheckedTypeId, index: u32 };
     const Labels = collections.DenseMapUnmanaged(canonical.TagLabelId, TagLocation);
     added_suffixes: collections.DenseMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty,
@@ -9643,8 +9644,12 @@ pub const CheckedTypeSubstitution = struct {
     images: collections.DenseMap(CheckedTypeId, CheckedTypeId),
     formals: []const CheckedTypeId,
     actuals: []const CheckedTypeId,
-    /// The identity origin of each formal, filled by the first `boundActual`.
-    formal_origins: std.ArrayListUnmanaged(CheckedTypeId) = .empty,
+    /// The actual of each formal's identity origin, filled by the first
+    /// `boundActual`.
+    actual_by_origin: std.AutoArrayHashMapUnmanaged(CheckedTypeId, CheckedTypeId) = .empty,
+    /// The schemes whose variables stand for themselves wherever no formal
+    /// stands for them.
+    enclosing: ?Enclosing = null,
     /// When set, every root outside it reaches no formal and is its own
     /// image.
     independent: ?*const CheckedTypeSet = null,
@@ -9669,7 +9674,7 @@ pub const CheckedTypeSubstitution = struct {
 
     pub fn deinit(self: *CheckedTypeSubstitution) void {
         const allocator = self.images.allocator;
-        self.formal_origins.deinit(allocator);
+        self.actual_by_origin.deinit(allocator);
         self.payload_pairs.deinit(allocator);
         var indexes = self.suffix_indexes.valueIterator();
         while (indexes.next()) |labels| labels.deinit(allocator);
@@ -9682,18 +9687,18 @@ pub const CheckedTypeSubstitution = struct {
     /// `source`, if any. `store` is the one store the substitution clones
     /// into.
     fn boundActual(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, source: CheckedTypeId) Allocator.Error!?CheckedTypeId {
-        if (self.formal_origins.items.len != self.formals.len) {
-            try self.formal_origins.ensureTotalCapacityPrecise(self.images.allocator, self.formals.len);
-            for (self.formals) |formal| {
+        if (self.actual_by_origin.count() == 0 and self.formals.len != 0) {
+            try self.actual_by_origin.ensureTotalCapacity(self.images.allocator, self.formals.len);
+            for (self.formals, self.actuals) |formal, actual| {
                 std.debug.assert(store.rootIdentity(formal) != .free);
-                self.formal_origins.appendAssumeCapacity(store.identityOrigin(formal));
+                const entry = self.actual_by_origin.getOrPutAssumeCapacity(store.identityOrigin(formal));
+                if (!entry.found_existing) entry.value_ptr.* = actual;
             }
         }
         const origin = store.identityOrigin(source);
-        for (self.formal_origins.items, self.actuals) |formal_origin, actual| {
-            if (formal_origin == origin) return actual;
-        }
-        return null;
+        if (self.actual_by_origin.get(origin)) |actual| return actual;
+        const enclosing = self.enclosing orelse return null;
+        return try enclosing.variables.boundBy(store, enclosing.key, origin);
     }
 
     fn suffixLabels(self: *CheckedTypeSubstitution, store: *const CheckedTypeStore, actual: CheckedTypeId, allocator: Allocator) Allocator.Error!*const Labels {
@@ -10225,33 +10230,6 @@ fn appendCheckedTypeRoot(
     return active.get(module, var_);
 }
 
-/// The facts a checked type variable carries besides its name, constraints
-/// and row default.
-pub const CheckedVariableFacts = struct {
-    numeric_default_phase: ?NumericDefaultPhase,
-    row_default_discharges_constraints: bool,
-    bounded_row_ext: bool,
-};
-
-/// A flex variable's facts. `bounded_row_ext` is its class's
-/// `DescriptorFlags.bounded_row_ext`.
-pub fn flexVariableFacts(module_env: *const ModuleEnv, flex: types.Flex, bounded_row_ext: bool) CheckedVariableFacts {
-    return .{
-        .numeric_default_phase = numericDefaultPhaseForFlex(module_env, flex),
-        .row_default_discharges_constraints = rowDefaultDischargesConstraints(module_env, flex.constraints),
-        .bounded_row_ext = bounded_row_ext,
-    };
-}
-
-/// A rigid variable's facts. Only an implicitly opened flex row is bounded.
-pub fn rigidVariableFacts(module_env: *const ModuleEnv, rigid: types.Rigid) CheckedVariableFacts {
-    return .{
-        .numeric_default_phase = numericDefaultPhaseForConstraints(module_env, rigid.constraints),
-        .row_default_discharges_constraints = rowDefaultDischargesConstraints(module_env, rigid.constraints),
-        .bounded_row_ext = false,
-    };
-}
-
 /// The row default a variable takes when reached through a row-tail position
 /// offering `candidate`; see `checkedTypeVariableRowDefault`.
 pub fn checkedRowDefaultForContent(module_env: *const ModuleEnv, content: types.Content, candidate: ?RowDefault) ?RowDefault {
@@ -10288,11 +10266,6 @@ pub fn rowDefaultDischargesConstraints(module_env: *const ModuleEnv, constraints
         if (!constraint.fn_name.eql(idents.is_eq) and !constraint.fn_name.eql(idents.to_hash)) return false;
     }
     return true;
-}
-
-/// The numeric default phase a flex variable's constraints give it.
-pub fn numericDefaultPhaseForFlex(module_env: *const ModuleEnv, flex: types.Flex) ?NumericDefaultPhase {
-    return numericDefaultPhaseForConstraints(module_env, flex.constraints);
 }
 
 /// The numeric default phase a variable with these constraints takes.
@@ -24591,36 +24564,71 @@ fn typeRootForIdentity(
     return slot.value_ptr.*;
 }
 
-/// Whether the scheme `key` names (a template's own, a defaulted-field
-/// expression's, or a generalized local scope's) or one enclosing it
-/// quantifies the variable whose identity origin is `origin`.
-fn literalRequirementVariableIsBound(
-    store: *const CheckedTypeStore,
+/// Where an edge or a literal sits: the template or the defaulted field
+/// expression whose body holds it, and its innermost generalized local scope
+/// (`scope == null` at the body's root). The schemes around it quantify the
+/// variables its instantiations leave open.
+const SchemeScopeKey = struct { template: ?u32, scope: ?u32, default: ?u32 = null };
+
+/// The variables the schemes of one module quantify, by identity origin. Each
+/// scheme's are indexed the first time it is asked about, so a function with
+/// many literals reads its scheme once.
+const SchemeVariables = struct {
+    allocator: Allocator,
     templates: *const CheckedProcedureTemplateTable,
-    key: anytype,
-    origin: CheckedTypeId,
-) bool {
-    var current: ?u32 = key.scope;
-    while (current) |id| {
-        const dispatch_scope = templates.dispatch_scopes.items()[id];
-        for (templates.scheme_vars_pool.items()[dispatch_scope.scheme_vars.start..][0..dispatch_scope.scheme_vars.len]) |bound| {
-            if (store.identityOrigin(bound) == origin) return true;
-        }
-        current = if (dispatch_scope.parent.get()) |parent| @backingInt(parent) else null;
+    by_scheme: std.AutoHashMapUnmanaged(Scheme, ByOrigin) = .empty,
+
+    const Scheme = union(enum) { template: u32, scope: u32, default: u32 };
+    const ByOrigin = std.AutoArrayHashMapUnmanaged(CheckedTypeId, CheckedTypeId);
+
+    fn deinit(self: *SchemeVariables) void {
+        var indexes = self.by_scheme.valueIterator();
+        while (indexes.next()) |by_origin| by_origin.deinit(self.allocator);
+        self.by_scheme.deinit(self.allocator);
     }
-    if (key.template) |template_index| {
-        const template = templates.templates.items()[template_index];
-        for (templates.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len]) |bound| {
-            if (store.identityOrigin(bound) == origin) return true;
+
+    /// The variable whose identity origin is `origin` that the scheme `key`
+    /// names (a template's own, a defaulted field expression's, or a
+    /// generalized local scope's) or one enclosing it quantifies, if any.
+    fn boundBy(self: *SchemeVariables, store: *const CheckedTypeStore, key: SchemeScopeKey, origin: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        const templates = self.templates;
+        var current = key.scope;
+        while (current) |id| {
+            const scope = templates.dispatch_scopes.items()[id];
+            const vars = templates.scheme_vars_pool.items()[scope.scheme_vars.start..][0..scope.scheme_vars.len];
+            if (try self.find(store, .{ .scope = id }, vars, origin)) |variable| return variable;
+            current = if (scope.parent.get()) |parent| @backingInt(parent) else null;
         }
-    }
-    if (key.default) |ordinal| {
-        for (templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal])) |bound| {
-            if (store.identityOrigin(bound) == origin) return true;
+        if (key.template) |index| {
+            const template = templates.templates.items()[index];
+            const vars = templates.scheme_vars_pool.items()[template.scheme_vars.start..][0..template.scheme_vars.len];
+            if (try self.find(store, .{ .template = index }, vars, origin)) |variable| return variable;
         }
+        if (key.default) |ordinal| {
+            const vars = templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal]);
+            if (try self.find(store, .{ .default = ordinal }, vars, origin)) |variable| return variable;
+        }
+        return null;
     }
-    return false;
-}
+
+    fn find(self: *SchemeVariables, store: *const CheckedTypeStore, scheme: Scheme, vars: []const CheckedTypeId, origin: CheckedTypeId) Allocator.Error!?CheckedTypeId {
+        if (vars.len == 0) return null;
+        const entry = try self.by_scheme.getOrPut(self.allocator, scheme);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .empty;
+            errdefer {
+                entry.value_ptr.deinit(self.allocator);
+                self.by_scheme.removeByPtr(entry.key_ptr);
+            }
+            try entry.value_ptr.ensureTotalCapacity(self.allocator, vars.len);
+            for (vars) |variable| {
+                const slot = entry.value_ptr.getOrPutAssumeCapacity(store.identityOrigin(variable));
+                if (!slot.found_existing) slot.value_ptr.* = variable;
+            }
+        }
+        return entry.value_ptr.get(origin);
+    }
+};
 
 /// The importers `publishLiteralArgumentRoots` reads other modules' types
 /// through, by artifact key.
@@ -25045,21 +25053,21 @@ const LiteralRequirementInstance = enum {
 fn literalRequirementInstance(
     store: *const CheckedTypeStore,
     orderer: *CheckedIdentityOrderer,
-    templates: *const CheckedProcedureTemplateTable,
-    key: anytype,
+    variables: *SchemeVariables,
+    key: ?SchemeScopeKey,
     ty: CheckedTypeId,
 ) Allocator.Error!LiteralRequirementInstance {
     // A quantified variable in the type's structure settles it, so the
     // requirements of a variable shared by many functions are not read again
     // for each of them.
     if (key) |scheme| for (try orderer.structuralIdentityRoots(ty)) |variable| {
-        if (literalRequirementVariableIsBound(store, templates, scheme, store.identityOrigin(variable))) return .open;
+        if (try variables.boundBy(store, scheme, store.identityOrigin(variable)) != null) return .open;
     };
     var any_quantified = false;
     var any_unbound = false;
     for (try orderer.identityRoots(ty)) |variable| {
         if (key) |scheme| {
-            if (literalRequirementVariableIsBound(store, templates, scheme, store.identityOrigin(variable))) {
+            if (try variables.boundBy(store, scheme, store.identityOrigin(variable)) != null) {
                 any_quantified = true;
                 continue;
             }
@@ -25261,11 +25269,7 @@ fn publishLiteralArgumentRoots(
     const template_count = templates.templates.items().len;
     const scopes = templates.dispatch_scopes.items();
 
-    // Where an edge or a literal sits: the template or the defaulted field
-    // expression whose body holds it, and its innermost generalized local
-    // scope (`scope == null` at the body's root). The schemes around it
-    // quantify the variables its instantiations leave open.
-    const ScopeKey = struct { template: ?u32, scope: ?u32, default: ?u32 = null };
+    const ScopeKey = SchemeScopeKey;
     // A scheme whose literal requirements are collected: a template's own,
     // a defaulted field expression's own, or a generalized local scope's. A
     // scope's requirements are one list whichever template's body reaches
@@ -25293,6 +25297,8 @@ fn publishLiteralArgumentRoots(
     defer identity_orderer.deinit();
     var type_identities = LiteralTypeIdentities.init(allocator, names, store);
     defer type_identities.deinit();
+    var scheme_variables: SchemeVariables = .{ .allocator = allocator, .templates = templates };
+    defer scheme_variables.deinit();
     // The one root each literal requirement type identity is recorded at.
     // Requirements forwarded along a chain of edges then name a few roots
     // that each edge instantiates once, rather than one root per
@@ -26349,8 +26355,6 @@ fn publishLiteralArgumentRoots(
     }.get;
     var formals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer formals.deinit(allocator);
-    var actuals = std.ArrayListUnmanaged(CheckedTypeId).empty;
-    defer actuals.deinit(allocator);
     const EdgeType = struct {
         instance: ?LiteralRequirementInstance,
         instantiated_is_flex: bool,
@@ -26427,37 +26431,16 @@ fn publishLiteralArgumentRoots(
             }
             formals.clearRetainingCapacity();
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
-            actuals.clearRetainingCapacity();
-            try actuals.appendSlice(allocator, edge.subst);
             // A generalized local's requirement can also name a variable a
             // scheme around the edge quantifies. The edge leaves it as it is,
             // so the requirement that scheme publishes names the scheme's own
             // variable, which an importing module substitutes at its use.
-            // The callee's own variables come first, since the first match
-            // wins: a local that calls itself at another type is also a
+            // The callee's own variables take precedence: a local that calls itself at another type is also a
             // scheme around the edge.
-            if (edge.subst.len != 0 and edge.callee == .scope) if (edge.scope) |around| {
-                var current = around.scope;
-                while (current) |id| {
-                    const enclosing = templates.dispatch_scopes.items()[id];
-                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
-                    try formals.appendSlice(allocator, vars);
-                    try actuals.appendSlice(allocator, vars);
-                    current = if (enclosing.parent.get()) |parent| @backingInt(parent) else null;
-                }
-                if (around.template) |template_index| {
-                    const enclosing = templates.templates.items()[template_index];
-                    const vars = templates.scheme_vars_pool.items()[enclosing.scheme_vars.start..][0..enclosing.scheme_vars.len];
-                    try formals.appendSlice(allocator, vars);
-                    try actuals.appendSlice(allocator, vars);
-                }
-                if (around.default) |ordinal| {
-                    const vars = templates.defaultSchemeVars(&templates.default_schemes.items()[ordinal]);
-                    try formals.appendSlice(allocator, vars);
-                    try actuals.appendSlice(allocator, vars);
-                }
+            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, edge.subst) else null;
+            if (substitution) |*s| if (edge.callee == .scope) if (edge.scope) |around| {
+                s.enclosing = .{ .variables = &scheme_variables, .key = around };
             };
-            var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, actuals.items) else null;
             defer if (substitution) |*s| s.deinit();
             // The callee's requirements name few distinct types: each is
             // instantiated and classified once for this edge.
@@ -26474,7 +26457,7 @@ fn publishLiteralArgumentRoots(
                     // whose every variable is decided at the edge: its root
                     // converts the literal at the type those variables seal to.
                     const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
-                        try literalRequirementInstance(store, &identity_orderer, templates, edge.scope, instantiated)
+                        try literalRequirementInstance(store, &identity_orderer, &scheme_variables, edge.scope, instantiated)
                     else
                         null;
                     const closed = instance == null or instance.? == .decided;
@@ -44887,9 +44870,10 @@ test "a literal requirement's instantiation is closed exactly when every variabl
         .dispatch_scopes = .fromBorrowedSlice(&scopes),
     };
 
-    const Key = struct { template: ?u32, scope: ?u32, default: ?u32 = null };
-    const in_scope: ?Key = .{ .template = null, .scope = 0 };
-    const no_scheme: ?Key = null;
+    var variables: SchemeVariables = .{ .allocator = allocator, .templates = &templates };
+    defer variables.deinit();
+    const in_scope: ?SchemeScopeKey = .{ .template = null, .scope = 0 };
+    const no_scheme: ?SchemeScopeKey = null;
 
     const unit = try store.appendSyntheticPayloadRoot(allocator, .empty_record);
     const over_decided = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, decided);
@@ -44899,27 +44883,27 @@ test "a literal requirement's instantiation is closed exactly when every variabl
     const over_quantified_and_rigid = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{quantified}, rigid);
     const over_numeric = try store.appendSyntheticFunctionRoot(allocator, .pure, &.{unit}, numeric);
 
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_both));
-    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_rigid));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_decided));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_quantified));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_both));
+    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_rigid));
     // A quantified variable makes the instance the enclosing scheme's, with
     // the unbound variable beside it left for the edge that fixes the
     // quantified one to seal.
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_and_rigid));
-    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_numeric));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_quantified_and_rigid));
+    try std.testing.expectEqual(LiteralRequirementInstance.unbound, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_numeric));
     // Where no scheme encloses the edge, the scope's variable is one
     // nothing quantifies.
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &variables, no_scheme, over_quantified));
 
     // An undetermined field kind's variable follows the same rule: decided
     // where nothing quantifies it, and open where the edge's scheme does.
     const decided_kind = try testRowTail(allocator, &store, .{ .flex = .{} });
     const over_decided_kind = try testCallableWithFieldKind(allocator, &names, &store, decided_kind);
     const over_quantified_kind = try testCallableWithFieldKind(allocator, &names, &store, quantified);
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_decided_kind));
-    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &templates, in_scope, over_quantified_kind));
-    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &templates, no_scheme, over_quantified_kind));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_decided_kind));
+    try std.testing.expectEqual(LiteralRequirementInstance.open, try literalRequirementInstance(&store, &orderer, &variables, in_scope, over_quantified_kind));
+    try std.testing.expectEqual(LiteralRequirementInstance.decided, try literalRequirementInstance(&store, &orderer, &variables, no_scheme, over_quantified_kind));
 }
 
 test "direct dispatch classification follows instantiation clones to the scheme that quantifies them" {

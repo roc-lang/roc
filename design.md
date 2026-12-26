@@ -27460,7 +27460,7 @@ that instantiates a scheme) exactly when all four of these hold:
    reaches (`EnclosingDispatchIdentity.quantifies`). For an edge, they are
    the scheme of the scope the edge is in, every scope enclosing that one,
    and their template or defaulted-field expression
-   (`literalRequirementVariableIsBound`). A variable reached
+   (`SchemeVariables.boundBy`). A variable reached
    through substitution clones is compared by its identity origin
    (`CheckedTypeStore.identityOrigin`).
 
