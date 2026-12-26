@@ -15,11 +15,16 @@ x86_above_baseline='^(v[a-z].*|popcnt|lzcnt|tzcnt|pshufb|pclmul.*|pext|pdep|pmov
 # sit between functions in `.text`, and reports whatever mnemonics that data
 # happens to decode to. See ci/x86_code_mnemonics.py.
 #
-# An optional second argument restricts the scan to functions whose names start
-# with it.
+# Any further arguments restrict the scan to functions whose names start with
+# one of them.
 x86_mnemonics() {
     python3 ci/x86_code_mnemonics.py "$@" | sort -u
 }
+
+# The functions the Roc compiler emitted into a default-platform program: its
+# procedures, and the entry point the runtime calls, which holds the whole
+# program when LLVM inlines every procedure into it.
+roc_function_prefixes=(roc__ roc_default_start_main)
 
 x86_above_baseline_mnemonics() { # read mnemonics on stdin
     # VERR and VERW predate x86-64; their leading `v` does not denote AVX.

@@ -64,7 +64,7 @@ check_x86() {
         # The procedures the Roc compiler emitted: every above-baseline
         # instruction is ruled out, `tzcnt` included.
         local roc_mnemonics
-        roc_mnemonics="$(x86_mnemonics "$tmp_dir/v1-$opt" roc__)"
+        roc_mnemonics="$(x86_mnemonics "$tmp_dir/v1-$opt" "${roc_function_prefixes[@]}")"
         if [[ -z "$roc_mnemonics" ]]; then
             echo "x64v1musl --opt=$opt has no disassembled Roc procedure; the check cannot pass vacuously" >&2
             exit 1
@@ -78,7 +78,7 @@ check_x86() {
         # Positive control: the same program's Roc procedures at the default
         # level must contain some of them, or the patterns above match nothing
         # and prove nothing.
-        if ! x86_mnemonics "$tmp_dir/default-$opt" roc__ | x86_above_baseline_mnemonics | grep -q .; then
+        if ! x86_mnemonics "$tmp_dir/default-$opt" "${roc_function_prefixes[@]}" | x86_above_baseline_mnemonics | grep -q .; then
             echo "x64musl --opt=$opt emitted no above-baseline instruction; the check is not discriminating" >&2
             exit 1
         fi

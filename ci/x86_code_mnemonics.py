@@ -20,8 +20,8 @@ Every executable section is scanned, not just `.text`: a fast dev link places
 the Roc program's code in its own `.text.roc` section beside the host's
 `.text`.
 
-An optional second argument restricts the scan to function symbols whose names
-start with it, such as `roc__` for the procedures the Roc compiler emitted.
+Any further arguments restrict the scan to function symbols whose names start
+with one of them, such as `roc__` for the procedures the Roc compiler emitted.
 """
 
 import bisect
@@ -40,9 +40,9 @@ def run(*command: str) -> str:
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
 
-def function_ranges(binary: str, name_prefix: str) -> list[tuple[int, int]]:
+def function_ranges(binary: str, name_prefixes: tuple[str, ...]) -> list[tuple[int, int]]:
     """Return the sorted, merged [start, end) ranges of sized function symbols
-    whose names start with `name_prefix`."""
+    whose names start with one of `name_prefixes`."""
     ranges = []
     # Columns: Num: Value Size Type Bind Vis Ndx Name. Value is hex and Size is
     # decimal, except that readelf switches Size to hex when it is large.
@@ -50,7 +50,7 @@ def function_ranges(binary: str, name_prefix: str) -> list[tuple[int, int]]:
         fields = line.split()
         if len(fields) < 8 or fields[3] not in CODE_SYMBOL_TYPES or fields[6] == "UND":
             continue
-        if not fields[7].startswith(name_prefix):
+        if not fields[7].startswith(name_prefixes):
             continue
         start = int(fields[1], 16)
         size = int(fields[2], 16) if fields[2].startswith("0x") else int(fields[2])
@@ -69,8 +69,8 @@ def function_ranges(binary: str, name_prefix: str) -> list[tuple[int, int]]:
 
 def main() -> None:
     binary = sys.argv[1]
-    name_prefix = sys.argv[2] if len(sys.argv) > 2 else ""
-    ranges = function_ranges(binary, name_prefix)
+    name_prefixes = tuple(sys.argv[2:]) or ("",)
+    ranges = function_ranges(binary, name_prefixes)
     if not ranges:
         raise SystemExit(f"{binary} has no sized function symbols; the scan would pass vacuously")
     starts = [start for start, _ in ranges]
