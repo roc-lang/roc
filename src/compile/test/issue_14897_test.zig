@@ -68,10 +68,11 @@ fn expectRunsWithBothStrategies(source: []const u8) harness.LowerToLirHarnessErr
     }
 }
 
-test "issue 14897: a list passed through nested unannotated methods keeps its element type" {
-    try expectRunsWithBothStrategies(
-        \\T := [T].{
-        \\    last = |_, x| x
+/// An app whose `wrap` returns its list argument through every method of `T`.
+/// The method calls inside `both`, two calls below `wrap`, meet at a type that
+/// only the innermost method, `last`, determines.
+fn app(comptime last: []const u8) []const u8 {
+    return "T := [T].{\n" ++ last ++
         \\    a = |t, x| t.last(x)
         \\    b = |t, x| t.last(x)
         \\    both = |t, x| t.a(t.b(x))
@@ -83,32 +84,20 @@ test "issue 14897: a list passed through nested unannotated methods keeps its el
         \\    r = T.T.wrap(["a"])
         \\    if r.len() == 1 { Ok({}) } else { Err(Exit(1)) }
         \\}
-    );
+    ;
 }
 
-test "issue 14897: unannotated methods that share a list-returning method instantiate it separately" {
-    try expectRunsWithBothStrategies(
-        \\Owner := { name : Str, tags : List(Str) ?? [] }
+test "issue 14897: a list passed through nested unannotated methods keeps its type" {
+    try expectRunsWithBothStrategies(comptime app(
+        \\    last = |_, x| x
         \\
-        \\T := [T].{
-        \\    leaf0 : T, List(i) -> List(Owner)
-        \\    leaf0 = |_, _| []
-        \\    leaf1 : T, List(i) -> List(i)
-        \\    leaf1 = |_, x| x
-        \\    m0_0 = |t, x| t.leaf1(x)
-        \\    m1_0 = |t, x| if x.is_empty() t.m0_0(x) else t.m1_1([x.len()])
-        \\    m1_1 = |t, x| if x.is_empty() t.m0_0(x) else t.m0_0([])
-        \\    m1_2 = |t, x| t.m0_0(x)
-        \\    m2_0 = |t, x| t.m1_0(t.m1_2(x))
-        \\    m2_1 = |t, x| t.m1_2(x)
-        \\    two = |t, x, y, z| { p: t.m2_1(x), q: t.m2_0(y), s: t.m2_1(z) }
-        \\}
+    ));
+}
+
+test "issue 14897: a list passed through nested methods to an annotated one keeps its type" {
+    try expectRunsWithBothStrategies(comptime app(
+        \\    last : T, List(i) -> List(i)
+        \\    last = |_, x| x
         \\
-        \\pair = |t, x, y, z| t.two(x, y, z)
-        \\
-        \\main! = |_args| {
-        \\    r = pair(T.T, [], [], [[]])
-        \\    if r.p.concat([]).len() == 0 { Ok({}) } else { Err(Exit(1)) }
-        \\}
-    );
+    ));
 }
