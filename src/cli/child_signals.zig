@@ -559,6 +559,12 @@ test "a signal is passed on only when the terminal did not send it to the childr
             },
         }
 
+        // Read what the terminal echoes, as a program that displays one does,
+        // until the process has closed it: Darwin does not let the process that
+        // controls a terminal exit while there is output left to read.
+        var output: [64]u8 = undefined;
+        while (master_open and std.c.read(master, &output, output.len) > 0) {}
+
         var status: c_int = undefined;
         try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
         const expected: u8 = switch (source) {
