@@ -13450,6 +13450,67 @@ test "issue 14088: two declared positions of one type wait" {
     try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
 }
 
+// `p` stands at the declared position and at the hole, so the hole has the
+// declared type. A use can widen both, as it can when both are declared.
+test "issue 14088: a value at a declared position and at a hole waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, A) => 10.U8
+        \\        T(B, B) => 20
+        \\        T(C, C) => 30
+        \\        _ => 40
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// The hole's type is built around the declared position's.
+test "issue 14088: a hole holding a value from a declared position waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\outer = |p| {
+        \\    inner : {} -> [T(AB, _)]
+        \\    inner = |_| T(p, Wrap(p))
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(A, _) => 10.U8
+        \\        T(B, _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
+// The declared position is inside an alias the annotation names.
+test "issue 14088: a value inside a declared alias and at a hole waits" {
+    const source =
+        \\AB : [A, B]
+        \\only_a : [A] -> U8
+        \\only_a = |_| 1
+        \\D : [W(AB)]
+        \\outer = |p| {
+        \\    inner : {} -> [T(D, _)]
+        \\    inner = |_| T(W(p), p)
+        \\    n = only_a(p)
+        \\    (match inner({}) {
+        \\        T(W(A), _) => 10.U8
+        \\        T(W(B), _) => 20
+        \\    }, n)
+        \\}
+    ;
+    try checkTypesModule(source, .{ .pass = .last_def }, "[A] -> (U8, U8)");
+}
+
 // Rejected side: the branches of an inferred payload share one type, as they do
 // without an annotation, so `p` is an `AB`.
 test "issue 14088: branches that fill one hole share its type" {
