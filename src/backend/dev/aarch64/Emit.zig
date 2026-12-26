@@ -2083,11 +2083,11 @@ test "mul and umulh encode the low and high halves of a 64-bit product" {
     defer asm_buf.deinit();
 
     // mul x3, x4, x5 = 0x9B057C83; umulh x0, x1, x2 = 0x9BC27C20;
-    // umulh x29, x30, x28 = 0x9BDC7FDD
+    // umulh x26, x27, x28 = 0x9BDC7F7A
     try asm_buf.mulRegRegReg(.w64, .X3, .X4, .X5);
     try asm_buf.umulhRegRegReg(.X0, .X1, .X2);
-    try asm_buf.umulhRegRegReg(.X29, .X30, .X28);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x83, 0x7C, 0x05, 0x9B, 0x20, 0x7C, 0xC2, 0x9B, 0xDD, 0x7F, 0xDC, 0x9B }, asm_buf.buf.items);
+    try asm_buf.umulhRegRegReg(.X26, .X27, .X28);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x83, 0x7C, 0x05, 0x9B, 0x20, 0x7C, 0xC2, 0x9B, 0x7A, 0x7F, 0xDC, 0x9B }, asm_buf.buf.items);
 }
 
 test "ldar encodes acquire loads" {
