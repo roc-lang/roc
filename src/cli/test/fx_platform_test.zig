@@ -434,9 +434,9 @@ test "fx platform host unwinds through Roc frames with call frame information (s
 }
 
 /// Where `unwind_check!` has an unwinder to walk with: the fx platform links
-/// LLVM's libunwind on its Linux targets.
+/// LLVM's libunwind on its Linux targets, and macOS has one in libSystem.
 fn unwindCheckSupported() bool {
-    return builtin.os.tag == .linux;
+    return builtin.os.tag == .linux or builtin.os.tag == .macos;
 }
 
 test "every function of a dev-built Linux executable's app is in its .eh_frame_hdr search table" {
@@ -598,6 +598,30 @@ test "fx platform record field is released right after its last read (dev backen
 
 test "fx platform record field is released right after its last read (speed backend)" {
     try runIoSpecTest("--opt=speed", fx_test_specs.record_field_release_test);
+}
+
+test "fx platform returned record storing a value directly and in a nested record (interpreter)" {
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.result_shares_nested_part_test);
+}
+
+test "fx platform returned record storing a value directly and in a nested record (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.result_shares_nested_part_test);
+}
+
+test "fx platform returned record storing a value directly and in a nested record (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.result_shares_nested_part_test);
+}
+
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (interpreter)" {
+    try runIoSpecTest("--opt=interpreter", fx_test_specs.constant_loop_argument_test);
+}
+
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (dev backend)" {
+    try runIoSpecTest("--opt=dev", fx_test_specs.constant_loop_argument_test);
+}
+
+test "fx platform tail call with a constant argument keeps the count of the caller's argument (speed backend)" {
+    try runIoSpecTest("--opt=speed", fx_test_specs.constant_loop_argument_test);
 }
 
 test "fx platform promoted byte-append loop matches a byte-at-a-time construction (interpreter)" {
