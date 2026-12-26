@@ -105,6 +105,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/call_effect_dependencies_test.zig"));
     std.testing.refAllDecls(@import("test/bodyless_local_declaration_test.zig"));
     std.testing.refAllDecls(@import("test/capturing_method_test.zig"));
+    std.testing.refAllDecls(@import("test/local_context_requirement_test.zig"));
     std.testing.refAllDecls(@import("test/local_type_escape_test.zig"));
     std.testing.refAllDecls(@import("test/local_value_method_test.zig"));
     std.testing.refAllDecls(@import("test/num_type_requirements_test.zig"));
@@ -284,6 +285,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13707_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13710_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13711_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_14171_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13731_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13761_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13767_test.zig"));
